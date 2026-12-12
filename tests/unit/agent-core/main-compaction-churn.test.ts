@@ -31,6 +31,10 @@ function ackHostRequests(eventFile: string, eventsDir: string, terminal: string,
   }
 }
 
+function waitReady(eventFile: string, timeout = 15_000): Promise<void> {
+  return expect.poll(() => rows(eventFile).some(row => row.t === "session_ready"), { timeout, interval: 20 }).toBe(true);
+}
+
 function waitSettled(eventFile: string, eventsDir: string, terminal: string, acked: Set<string>, count: number, timeout: number): Promise<void> {
   return expect.poll(() => {
     ackHostRequests(eventFile, eventsDir, terminal, acked);
@@ -97,6 +101,7 @@ describe("compaction churn in the main loop", () => {
     const ackTimer = setInterval(() => ackHostRequests(eventFile, events, terminal, acked), 10);
     const timeout = setTimeout(() => child.kill("SIGKILL"), 25_000);
     try {
+      await waitReady(eventFile);
       for (let turn = 1; turn <= 3; turn++) {
         child.stdin.write(`fixture prompt ${turn}\n`);
         await waitSettled(eventFile, events, terminal, acked, turn, 5_000);
@@ -170,6 +175,7 @@ describe("compaction churn in the main loop", () => {
     const ackTimer = setInterval(() => ackHostRequests(eventFile, events, terminal, acked), 10);
     const timeout = setTimeout(() => child.kill("SIGKILL"), 25_000);
     try {
+      await waitReady(eventFile);
       for (let turn = 1; turn <= 3; turn++) {
         child.stdin.write(`fixture prompt ${turn}\n`);
         await waitSettled(eventFile, events, terminal, acked, turn, 5_000);
@@ -270,6 +276,7 @@ describe("compaction churn in the main loop", () => {
     const ackTimer = setInterval(() => ackHostRequests(eventFile, events, terminal, acked), 10);
     const timeout = setTimeout(() => child.kill("SIGKILL"), 60_000);
     try {
+      await waitReady(eventFile);
       // P1-P4 read f1-f4, P5 bills high to trip the gate, P6 prunes f1-era
       // content, P7-P8 regrow with f5/f6, P9 settles.
       const prompts = ["read f1.txt", "read f2.txt", "read f3.txt", "read f4.txt", "go", "read f5.txt", "read f6.txt", "go", "go"];
