@@ -497,8 +497,10 @@ It rejects a symlinked notes directory and caps each note at 16 KiB. The skill
 forbids secrets and reads saved notes with the existing `read_file` tool on
 demand. Installing the template adds no memory service or startup hook.
 
-Normal bash approval and the host write lease still apply, including when
-another terminal is writing. Project notes are ordinary source files captured
+Normal bash approval and the terminal's source admission still apply; notes
+do not take the exclusive workspace write lease, and create-only UUID paths
+with `O_EXCL` prevent concurrent terminals from overwriting the same note.
+Project notes are ordinary source files captured
 by `core/`, subject to the project's ignore rules, and can follow normal
 promotion. Saving or reading a note does not run Verify or complete a Plan Board
 task. Notes about earlier checks are unverified context for the current task.

@@ -100,7 +100,7 @@ test.describe("notes through the existing skill and write paths", () => {
     }
   });
 
-  test("saves and captures notes through a leased tool, leaves checks pending, and recalls them only on request in another session", async ({ page, projectRoot, runRoot }) => {
+  test("saves and captures notes through an admitted tool, leaves checks pending, and recalls them only on request in another session", async ({ page, projectRoot, runRoot }) => {
     project = projectRoot;
     await expect(page.locator("#splash")).toBeHidden();
     const owner = (await page.evaluate(() => window.selt.getInstances())).find(inst => inst.type === "agent")!;

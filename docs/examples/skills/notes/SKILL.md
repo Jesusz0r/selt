@@ -41,7 +41,7 @@ the path to the user. Each save is a new note; correct an earlier observation
 by saving a new note that references it. Never edit, replace, or delete an
 existing note, including notes from another session. Never use `write_file`,
 `edit`, or a different shell command to bypass the helper's destination rules
-or Selt's approval and write-lease checks.
+or Selt's approval and source-admission checks.
 
 When asked to recall notes, use `read_file` on the supplied or previously
 returned path. If no path is known, use `glob` on `.selt-notes/*.md` only for
