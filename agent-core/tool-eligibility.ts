@@ -23,12 +23,12 @@ export function sessionOmitsTool(name: string, scope: SessionToolScope): boolean
   return scope.worldlineCandidate && name === "spawn_subagent";
 }
 
-/** True when a `/plan` turn must refuse the call. Reads and working-memory pruning stay admitted. */
+/** True when a `/plan` turn must refuse the call. Only local/read-only inspection stays admitted. */
 export function planTurnRejectsTool(name: string): boolean {
-  return !READ_TOOLS.has(name) && name !== "prune_context";
+  return !READ_TOOLS.has(name);
 }
 
-/** Read-only research children inspect local files without shell, network, MCP, or pruning. */
+/** Read-only research children inspect local files without shell or network. */
 export function readOnlyRejectsTool(name: string): boolean {
   return !READ_TOOLS.has(name) || name === "fetch";
 }

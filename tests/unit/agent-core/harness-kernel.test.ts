@@ -1751,7 +1751,7 @@ describe("Agent Core Kernel & TUI Harness Suite", () => {
         FROZEN_IDENTITY.includes("After 3 consecutive attempts") &&
         FROZEN_IDENTITY.includes("Support success and pre-existing-failure claims with evidence") &&
         FROZEN_IDENTITY.includes("[meter]") &&
-        FROZEN_IDENTITY.includes("prune_context") &&
+        !FROZEN_IDENTITY.includes("prune_context") &&
         !FROZEN_IDENTITY.includes("Feature: complete"),
     );
     check(

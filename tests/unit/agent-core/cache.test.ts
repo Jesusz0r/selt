@@ -530,5 +530,51 @@ describe("Agent Core Cache", () => {
       expect(policy.requestedMode).toBe("markers");
       expect(policy.retentionKnown).toBe(true);
     });
+
+    it("observes relay cache share and billed input even when cacheWriteTokens is omitted", () => {
+      const relayUsage = {
+        inputTokens: 7_166,
+        cacheReadTokens: 15_604,
+        cacheWriteTokens: null,
+        cacheWriteSupported: null,
+      };
+      expect(cache.cacheInputTokens(relayUsage)).toBeNull();
+      expect(cache.observedCacheUsage(relayUsage)).toEqual({
+        inputTokens: 22_770,
+        cacheReadShare: 15_604 / 22_770,
+      });
+
+      expect(cache.observedCacheUsage({
+        inputTokens: 1_000,
+        cacheReadTokens: 2_000,
+        cacheWriteTokens: 1_000,
+        cacheWriteSupported: true,
+      })).toEqual({
+        inputTokens: 4_000,
+        cacheReadShare: 0.5,
+      });
+
+      expect(cache.observedCacheUsage({
+        inputTokens: null,
+        cacheReadTokens: 2_000,
+        cacheWriteTokens: 0,
+        cacheWriteSupported: true,
+      })).toBeNull();
+      expect(cache.observedCacheUsage({
+        inputTokens: 1_000,
+        cacheReadTokens: null,
+        cacheWriteTokens: 0,
+        cacheWriteSupported: true,
+      })).toBeNull();
+      expect(cache.observedCacheUsage({
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        cacheWriteSupported: true,
+      })).toEqual({
+        inputTokens: 0,
+        cacheReadShare: null,
+      });
+    });
   });
 });

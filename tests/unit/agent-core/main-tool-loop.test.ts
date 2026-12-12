@@ -442,23 +442,20 @@ describe("real tool loop regressions", () => {
     });
   });
 
-  it("executes bash timeout_s, emits per-turn [meter], and applies durable prune_context without breaking cache prefix", async () => {
+  it("executes bash timeout_s and emits per-turn [meter] without breaking cache prefix", async () => {
     await scenario(`
       if (turn === 1) return [{ name: "read_file", input: { path: "big.txt" } }];
       if (turn === 2) return [{ name: "bash", input: { command: "printf ok", timeout_s: 15 } }];
-      if (turn === 3) return [{ name: "prune_context", input: { keep_recent: 2 } }];
       return [];
     `, ({ requests, messages, sessionRecords }) => {
       const results = toolResults(messages);
-      expect(results).toHaveLength(3);
+      expect(results).toHaveLength(2);
       expect(results[1]?.content).toContain("ok");
-      expect(results[2]?.content).toContain("pruned 1 block");
 
       const pruneRevisions = sessionRecords.filter((row) => row.type === "revision" && row.kind === "prune");
-      expect(pruneRevisions).toHaveLength(1);
-      expect(pruneRevisions[0]!.targets).toHaveLength(1);
+      expect(pruneRevisions).toHaveLength(0);
 
-      expect(requests).toHaveLength(4);
+      expect(requests).toHaveLength(3);
       for (const req of requests) {
         expect(req.instructions).toBe(requests[0]!.instructions);
         expect(req.tools).toEqual(requests[0]!.tools);
@@ -474,9 +471,7 @@ describe("real tool loop regressions", () => {
       );
       expect(spuriousMeterUsers).toHaveLength(0);
       expect(JSON.stringify(requests[2]!.input)).toContain("[meter] turn 2 |");
-      const serializedTurn4 = JSON.stringify(requests[3]!.input);
-      expect(serializedTurn4).toContain("[meter] turn 3 |");
-      expect(serializedTurn4).not.toContain("x".repeat(2_000));
+      expect(JSON.stringify(requests[2]!.input)).toContain("x".repeat(2_000));
       expectPaired(messages);
     }, 40_000, { "big.txt": "x".repeat(2_600) });
   });
@@ -523,35 +518,6 @@ describe("real tool loop regressions", () => {
     }, 40_000, {}, 'return "ok";', undefined, "empty truncation fail-closed", {
       extraEnv: openrouterEnv,
       customFetch: mockStream(true),
-    });
-  });
-
-  it("skips manual prune_context when prompt cache is warm at low context utilization", async () => {
-    await scenario(`
-      if (turn === 1) return [{ name: "read_file", input: { path: "big.txt" } }];
-      if (turn === 2) return [{ name: "bash", input: { command: "printf ok", timeout_s: 15 } }];
-      if (turn === 3) return [{ name: "prune_context", input: { keep_recent: 2 } }];
-      return [];
-    `, ({ requests, messages, sessionRecords }) => {
-      const results = toolResults(messages);
-      expect(results).toHaveLength(3);
-      expect(results[2]?.content).toContain("skipped prune");
-      expect(sessionRecords.filter((row) => row.type === "revision" && row.kind === "prune")).toHaveLength(0);
-      expect(requests).toHaveLength(4);
-      expect(JSON.stringify(requests[3]!.input)).toContain("x".repeat(2_000));
-      expectPaired(messages);
-    }, 40_000, { "big.txt": "x".repeat(2_600) }, 'return "finished";', undefined, "warm cache prune guard", {
-      customFetch: `
-        const tools = toolsFor(turn);
-        const items = tools.map((tool, i) => ({ type: "function_call", id: "item-" + turn + "-" + i,
-          call_id: tool.id ?? "call-" + turn + "-" + i, name: tool.name, arguments: JSON.stringify(tool.input) }));
-        const events = items.map((item) => ({ type: "response.output_item.done", item }));
-        if (!items.length) events.push({ type: "response.output_text.delta", delta: textFor(turn) });
-        events.push({ type: "response.completed", response: { status: "completed", output: items,
-          usage: { input_tokens: turn === 1 ? 21_000 : 21_000, output_tokens: 5, input_tokens_details: { cached_tokens: turn === 1 ? 0 : 20_000, cache_write_tokens: 0 } } } });
-        return new Response(events.map((event) => "data: " + JSON.stringify(event) + "\\n\\n").join(""),
-          { status: 200, headers: { "content-type": "text/event-stream" } });
-      `,
     });
   });
 });

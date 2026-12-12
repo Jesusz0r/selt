@@ -73,17 +73,12 @@ describe("tool batch admission and ordering", () => {
     expect(waves.flat().map((entry) => entry.index)).toEqual(calls.map((_, i) => i));
   });
 
-  it("places bash, same-file mutations, prune_context, subagents and unknown MCP actions behind barriers", () => {
-    for (const action of ["bash", "prune_context", "spawn_subagent", "message_subagent", "mcp_anything"]) {
+  it("places bash, same-file mutations, subagents and unknown MCP actions behind barriers", () => {
+    for (const action of ["bash", "spawn_subagent", "message_subagent", "mcp_anything"]) {
       const waves = toolExecutionWaves([call("read_file"), call("grep"), call(action), call("read_file"), call("glob")]);
       expect(waves.map((wave) => wave.map((entry) => entry.index))).toEqual([[0, 1], [2], [3, 4]]);
     }
-    const pruneSchema = builtinClientTools().find((tool) => tool.name === "prune_context")!;
-    expect(pruneSchema).toBeDefined();
-    expect(toolInputError(call("prune_context", {}), [pruneSchema])).toBeNull();
-    expect(toolInputError(call("prune_context", { keep_recent: 4 }), [pruneSchema])).toBeNull();
-    expect(toolInputError(call("prune_context", { keep_recent: 0 }), [pruneSchema])).toContain("at least 1");
-    expect(toolInputError(call("prune_context", { keep_recent: 21 }), [pruneSchema])).toContain("at most 20");
+    expect(builtinClientTools().find((tool) => tool.name === "prune_context")).toBeUndefined();
   });
 
   it("batches disjoint write_file and edit calls up to four while keeping same-file and unsafe paths sequential", () => {

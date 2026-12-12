@@ -541,6 +541,28 @@ export function cacheInputTokens(usage: CacheUsageSnapshot): number | null {
   );
 }
 
+/**
+ * Observed input total and cache-read share from reported input/cache counters.
+ * When a relay omits `cacheWriteTokens`, treats the absent write count as a
+ * lower-bound zero so pressure and cache-cost compaction stay observable without
+ * relaxing strict miss attribution in `cacheInputTokens` / `classifyCacheMiss`.
+ */
+export function observedCacheUsage(usage: CacheUsageSnapshot): {
+  inputTokens: number;
+  cacheReadShare: number | null;
+} | null {
+  const input = finiteNonnegative(usage.inputTokens);
+  const cacheRead = finiteNonnegative(usage.cacheReadTokens);
+  if (input === null || cacheRead === null) return null;
+  const cacheWrite = finiteNonnegative(usage.cacheWriteTokens) ?? 0;
+  const total = finiteNonnegative(input + cacheRead + cacheWrite);
+  if (total === null) return null;
+  return {
+    inputTokens: total,
+    cacheReadShare: total > 0 ? cacheRead / total : null,
+  };
+}
+
 function metadataMissing(previous: CacheRequestDiagnostics, current: CacheRequestDiagnostics): string[] {
   const missing: string[] = [];
   const fields: Array<keyof CacheRequestDiagnostics> = [

@@ -121,10 +121,10 @@ import { salvageAssistantBlocks, type SalvageBlock } from "./main/stream-salvage
 import { UsageIndicators, formatTurnMeter } from "./main/usage-indicators.ts";
 export { formatTurnMeter, formatUsageIndicators } from "./main/usage-indicators.ts";
 import {
-  cacheInputTokens,
   cacheWriteSupportedFor,
   classifyCacheMiss,
   emptyCacheFlipTally,
+  observedCacheUsage,
   tallyCacheFlip,
   type CacheFlipTally,
   type CacheAttemptSnapshot,
@@ -327,8 +327,6 @@ import {
 import {
   estimateReclaimTokens,
   makePruneRevision,
-  manualPruneCacheGuard,
-  planManualPruneStubs,
   planPruneStubs as planReclaimStubs,
   pruneCooldownHolds,
   type PruneCooldown,
@@ -2051,7 +2049,7 @@ async function executeTool(use: ToolUse, parentTruncated = false): Promise<ToolO
     return notExecuted("error: protected file edit denied");
   }
   let finish: (() => void) | undefined;
-  if (sessionEnvironment.SELT_HOST_PID && !READ_TOOLS.has(use.name) && use.name !== "prune_context") {
+  if (sessionEnvironment.SELT_HOST_PID && !READ_TOOLS.has(use.name)) {
     const admission = await requestToolWriteAccess(use);
     if (!admission.ok) return notExecuted(`error: ${admission.error}`);
     finish = admission.finish;
@@ -2164,17 +2162,6 @@ async function executeAdmittedTool(use: ToolUse, parentTruncated: boolean): Prom
       ...(sandboxProfile ? { sandboxProfile } : {}),
     });
     return done(use, got);
-  }
-  if (use.name === "prune_context") {
-    const keepRecent = typeof use.input.keep_recent === "number" ? use.input.keep_recent : undefined;
-    const pruned = await applyManualPrune(keepRecent);
-    if (pruned.skippedReason) {
-      return done(use, `skipped prune (${pruned.skippedReason})`);
-    }
-    if (pruned.targets === 0) {
-      return done(use, "nothing eligible to prune (working memory is already compact)");
-    }
-    return done(use, `pruned ${pruned.targets} block${pruned.targets === 1 ? "" : "s"} (~${pruned.tokens} tokens reclaimed; full records remain on disk)`);
   }
   if (use.name === "spawn_subagent") {
     // Worldline candidates run sandboxed with auto-approve; a host-spawned
@@ -2403,23 +2390,6 @@ const TOOLS: Array<Record<string, unknown>> = [
     name: "fetch",
     description: "Fetch an https URL. Output caps near 20 KB. No file or data URLs.",
     input_schema: { type: "object", additionalProperties: false, properties: { url: { type: "string" } }, required: ["url"] },
-  },
-  {
-    name: "prune_context",
-    description:
-      "Stub bulky older tool outputs and drop older thinking blocks from working memory via a durable session revision. Full records stay on disk. Use after finishing a subtask when old outputs are no longer needed.",
-    input_schema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        keep_recent: {
-          type: "integer",
-          minimum: 1,
-          maximum: 20,
-          description: "Recent messages to keep unpruned (default 2).",
-        },
-      },
-    },
   },
   ...(process.platform === "darwin" && interactivePrimarySession() ? [desktopToolDefinition()] : []),
   ...((process.platform === "darwin" || process.platform === "linux") && interactivePrimarySession() ? [browserToolDefinition()] : []),
@@ -2967,47 +2937,6 @@ async function applyPruneRevision(plan: ReclaimPick[]): Promise<{ targets: numbe
   };
   syncIndicators();
   return { targets: revision.targets.length, tokens: reclaimedTokens };
-}
-
-async function applyManualPrune(protectRecentMessages?: number): Promise<{ targets: number; tokens: number; skippedReason?: string }> {
-  const plan = planManualPruneStubs(
-    history.map((message) => ({
-      role: message.role,
-      content: message.content,
-      sseq: message.sseq,
-      tokens: message.tokens,
-    })),
-    { protectRecentMessages },
-  );
-  if (plan.length === 0) return { targets: 0, tokens: 0 };
-  const projectedTokens = plan.reduce((sum, pick) => sum + pick.reclaimedTokens, 0);
-  const guard = manualPruneCacheGuard({
-    reclaimedTokens: projectedTokens,
-    contextTokens: effectiveTotalTokens(),
-    usableTokens: usableTokens(),
-    cacheReadTokens: previousCacheAttempt?.usage.cacheReadTokens ?? null,
-    cacheReadShare: lastCacheReadShare,
-    noiseFloorTokens: NOISE_FLOOR_TOKENS,
-  });
-  if (!guard.allow) {
-    pendingReclaimEvidence = {
-      attempted: false,
-      planned: true,
-      applied: false,
-      recovered: null,
-      revisionId: null,
-      targetCount: 0,
-      reclaimedBytes: 0,
-      reclaimedTokens: 0,
-      source: null,
-      recovery: null,
-      error: null,
-      targets: [],
-      skipped: "warm-cache-guard",
-    };
-    return { targets: 0, tokens: 0, skippedReason: guard.reason };
-  }
-  return applyPruneRevision(plan as ReclaimPick[]);
 }
 
 /** Plan and durably apply the canonical reclaim receipt before changing the view.
@@ -4724,7 +4653,6 @@ function reportUsage(
     diagnostics: cache,
     postRevision,
   };
-  const cur = cacheInputTokens(snapshot.usage);
   let waste: { tokens: number; cause: string } | null = null;
   const classification = classifyCacheMiss({
     previous: previousCacheAttempt,
@@ -4752,9 +4680,10 @@ function reportUsage(
   lastRequestFollowedRevision = postRevision;
   postRevision = false;
   previousCacheAttempt = { ...snapshot, diagnostics: traceCache };
-  lastBilledTokens = cur;
-  billedHistoryLength = cur === null ? 0 : history.length;
-  lastCacheReadShare = cur !== null && cur > 0 && usage.cacheRead !== null ? usage.cacheRead / cur : null;
+  const observed = observedCacheUsage(snapshot.usage);
+  lastBilledTokens = observed?.inputTokens ?? null;
+  billedHistoryLength = lastBilledTokens === null ? 0 : history.length;
+  lastCacheReadShare = observed?.cacheReadShare ?? null;
   // Keep one cost calculation and its provenance. In particular, a catalog
   // miss must not turn a reported zero-token request into an artificial
   // non-null price (or erase a mathematically-known zero).
