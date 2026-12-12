@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { createAppUpdater, updateMenuCopy } from "../../../electron/app-update.ts";
 import type { AppUpdateState } from "../../../shared/types.ts";
 
-vi.mock("electron", () => ({ app: { isPackaged: true, getVersion: () => "0.1.43" } }));
+vi.mock("electron", () => ({ app: { isPackaged: true, getVersion: () => "0.1.43" }, autoUpdater: undefined }));
 
 describe("App Update Menu Contract", () => {
   it("shows 'Check for Updates…' when disabled or up to date", () => {
@@ -223,6 +223,111 @@ describe("App Update controller", () => {
       updater.emit("update-downloaded", { version: "0.2.0" });
       expect(ctl.getState()).toMatchObject({ status: "ready", version: "0.2.0" });
       expect(ctl.install()).toEqual({ ok: true });
+    } finally {
+      ctl.dispose();
+    }
+  });
+
+  it("waits for macOS nativeUpdater confirmation before marking update ready", async () => {
+    const updater = new FakeUpdater();
+    const nativeUpdater = new EventEmitter();
+    const ctl = createAppUpdater({
+      send: () => undefined,
+      updater: updater as never,
+      nativeUpdater,
+    });
+    try {
+      ctl.start();
+      const first = ctl.check();
+      updater.attempts[0]!.resolve({ isUpdateAvailable: true, updateInfo: { version: "0.2.0" } });
+      await first;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // Premature native event before electron-updater finishes downloading is ignored.
+      nativeUpdater.emit("update-downloaded");
+      expect(ctl.getState()).toMatchObject({ status: "available", version: "0.2.0" });
+
+      updater.emit("download-progress", { percent: 80 });
+      expect(ctl.getState()).toMatchObject({ status: "downloading", version: "0.2.0", percent: 80 });
+
+      // Zip finished downloading, but Squirrel hasn't validated/installed yet.
+      updater.emit("update-downloaded", { version: "0.2.0" });
+      expect(ctl.getState()).toMatchObject({ status: "downloading", version: "0.2.0", percent: 100 });
+      expect(ctl.install()).toEqual({ ok: false, error: "The update is still downloading." });
+
+      // Squirrel validates and marks update ready.
+      nativeUpdater.emit("update-downloaded");
+      expect(ctl.getState()).toMatchObject({ status: "ready", version: "0.2.0" });
+      expect(ctl.install()).toEqual({ ok: true });
+    } finally {
+      ctl.dispose();
+    }
+    expect(nativeUpdater.listenerCount("update-downloaded")).toBe(0);
+  });
+
+  it("surfaces Squirrel validation errors after zip download and allows retry", async () => {
+    const updater = new FakeUpdater();
+    const nativeUpdater = new EventEmitter();
+    const ctl = createAppUpdater({
+      send: () => undefined,
+      updater: updater as never,
+      nativeUpdater,
+    });
+    try {
+      ctl.start();
+      const first = ctl.check();
+      updater.attempts[0]!.resolve({ isUpdateAvailable: true, updateInfo: { version: "0.2.0" } });
+      await first;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      updater.emit("update-downloaded", { version: "0.2.0" });
+      expect(ctl.getState()).toMatchObject({ status: "downloading", version: "0.2.0", percent: 100 });
+
+      updater.emit("error", new Error("Code signature did not pass validation"));
+      expect(ctl.getState()).toMatchObject({
+        status: "error",
+        message: "Code signature did not pass validation",
+      });
+      expect(ctl.install()).toEqual({ ok: false, error: "No update is ready." });
+
+      // A late native event after error cannot mark it ready.
+      nativeUpdater.emit("update-downloaded");
+      expect(ctl.getState().status).toBe("error");
+
+      // Retrying via check starts a new attempt and can succeed.
+      const retry = ctl.check();
+      expect(updater.attempts).toHaveLength(2);
+      updater.attempts[1]!.resolve({ isUpdateAvailable: true, updateInfo: { version: "0.2.1" } });
+      await retry;
+      updater.emit("update-downloaded", { version: "0.2.1" });
+      nativeUpdater.emit("update-downloaded");
+      expect(ctl.getState()).toMatchObject({ status: "ready", version: "0.2.1" });
+      expect(ctl.install()).toEqual({ ok: true });
+    } finally {
+      ctl.dispose();
+    }
+  });
+
+  it("does not swallow errors that arrive after ready state", async () => {
+    const updater = new FakeUpdater();
+    const ctl = createAppUpdater({
+      send: () => undefined,
+      updater: updater as never,
+      nativeUpdater: null,
+    });
+    try {
+      ctl.start();
+      const first = ctl.check();
+      updater.attempts[0]!.resolve({ isUpdateAvailable: true, updateInfo: { version: "0.2.0" } });
+      await first;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      updater.emit("update-downloaded", { version: "0.2.0" });
+      expect(ctl.getState()).toMatchObject({ status: "ready", version: "0.2.0" });
+
+      updater.emit("error", new Error("Install failed"));
+      expect(ctl.getState()).toMatchObject({ status: "error", message: "Install failed" });
+      expect(ctl.install()).toEqual({ ok: false, error: "No update is ready." });
     } finally {
       ctl.dispose();
     }

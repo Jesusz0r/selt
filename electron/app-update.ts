@@ -5,7 +5,7 @@
  * checks that feed, downloads the artifact, and asks Electron to install
  * it. A source launch is unpackaged, so it stays disabled.
  */
-import { app } from "electron";
+import { app, autoUpdater as electronAutoUpdater } from "electron";
 import { createRequire } from "node:module";
 import type { AppUpdater, ProgressInfo, UpdateInfo } from "electron-updater";
 import type { AppUpdateState } from "../shared/types.js";
@@ -21,6 +21,11 @@ const CHECK_TIMEOUT_MS = 60 * 1000;
 const PROGRESS_THROTTLE_MS = 400;
 
 export type AppUpdateController = ReturnType<typeof createAppUpdater>;
+
+type NativeUpdateEvents = {
+  on(event: "update-downloaded", listener: () => void): unknown;
+  off(event: "update-downloaded", listener: () => void): unknown;
+};
 
 function currentVersion(): string {
   return typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0";
@@ -41,10 +46,20 @@ function isUpdateInFlight(state: AppUpdateState): boolean {
   return state.status === "available" || state.status === "downloading" || state.status === "ready";
 }
 
-export function createAppUpdater(opts: { send: (state: AppUpdateState) => void; updater?: AppUpdater }) {
+export function createAppUpdater(opts: {
+  send: (state: AppUpdateState) => void;
+  updater?: AppUpdater;
+  nativeUpdater?: NativeUpdateEvents | null;
+}) {
   // Injectable updater for isolated tests; production always resolves the
   // real autoUpdater through the module require below.
   const autoUpdater = (): AppUpdater => opts.updater ?? getAutoUpdater();
+  const nativeUpdater: NativeUpdateEvents | null =
+    opts.nativeUpdater !== undefined
+      ? opts.nativeUpdater
+      : process.platform === "darwin" && !opts.updater
+        ? (electronAutoUpdater ?? null)
+        : null;
   let state: AppUpdateState = app.isPackaged
     ? { status: "current", currentVersion: currentVersion() }
     : { status: "disabled", currentVersion: currentVersion() };
@@ -54,6 +69,7 @@ export function createAppUpdater(opts: { send: (state: AppUpdateState) => void; 
   let checkPromise: Promise<AppUpdateState> | null = null;
   let lastProgressAt = 0;
   let started = false;
+  let awaitingNativeReady = false;
   let checkSeq = 0;
 
   const setState = (next: AppUpdateState): void => {
@@ -70,6 +86,7 @@ export function createAppUpdater(opts: { send: (state: AppUpdateState) => void; 
     if (checkPromise) return checkPromise;
     if (isUpdateInFlight(state)) return Promise.resolve(state);
     const seq = ++checkSeq;
+    awaitingNativeReady = false;
     setState({ status: "checking", currentVersion: currentVersion() });
 
     checkPromise = new Promise<AppUpdateState>((resolve) => {
@@ -101,7 +118,9 @@ export function createAppUpdater(opts: { send: (state: AppUpdateState) => void; 
             : false;
           if (found && result && "updateInfo" in result && (result as { updateInfo?: { version?: string } }).updateInfo?.version) {
             version = (result as { updateInfo: { version: string } }).updateInfo.version;
-            setState({ status: "available", currentVersion: currentVersion(), version });
+            if (state.status === "checking") {
+              setState({ status: "available", currentVersion: currentVersion(), version });
+            }
           } else if (!found) {
             setState({ status: "current", currentVersion: currentVersion() });
           }
@@ -137,6 +156,7 @@ export function createAppUpdater(opts: { send: (state: AppUpdateState) => void; 
     // Late progress for a superseded or failed download must not resurrect
     // a downloading label: only an active available/downloading attempt
     // owns progress.
+    if (awaitingNativeReady) return;
     if (state.status !== "available" && state.status !== "downloading") return;
     if (!version && state.status === "available") version = state.version;
     if (!version) return;
@@ -150,19 +170,29 @@ export function createAppUpdater(opts: { send: (state: AppUpdateState) => void; 
     // A failed download reports through onError first; a late downloaded
     // event for it (or any download outside an active attempt) must not
     // mark bytes ready that were never verified for this attempt.
-    if (state.status !== "available" && state.status !== "downloading" && state.status !== "ready") return;
+    if (state.status !== "available" && state.status !== "downloading") return;
     version = info.version;
+    if (nativeUpdater) {
+      awaitingNativeReady = true;
+      setState({ status: "downloading", currentVersion: currentVersion(), version, percent: 100 });
+      return;
+    }
+    setState({ status: "ready", currentVersion: currentVersion(), version });
+  };
+  const onNativeUpdateDownloaded = (): void => {
+    if (!awaitingNativeReady) return;
+    if (state.status !== "available" && state.status !== "downloading") return;
+    awaitingNativeReady = false;
     setState({ status: "ready", currentVersion: currentVersion(), version });
   };
   const onError = (err: Error): void => {
-    console.warn(`[update] ${err.message}`);
-    if (state.status === "ready") return;
-    // A failed download is a recoverable error, not a return to "available":
-    // available/downloading/ready all refuse fresh checks and disable the
-    // menu, which would strand the updater with no working retry path. The
-    // error state re-enables the menu and lets the next scheduled or manual
-    // check start a new attempt through this same owner.
-    setState({ status: "error", currentVersion: currentVersion(), message: err.message });
+    const message = err?.message || String(err);
+    console.warn(`[update] ${message}`);
+    awaitingNativeReady = false;
+    // A failed download or native Squirrel validation error must surface as an
+    // error state so the UI/menu does not stay stuck claiming an update is
+    // ready or strand the updater with no working retry path.
+    setState({ status: "error", currentVersion: currentVersion(), message });
   };
 
   return {
@@ -207,26 +237,30 @@ export function createAppUpdater(opts: { send: (state: AppUpdateState) => void; 
       updater.on("download-progress", onDownloadProgress);
       updater.on("update-downloaded", onUpdateDownloaded);
       updater.on("error", onError);
+      nativeUpdater?.on("update-downloaded", onNativeUpdateDownloaded);
 
       void check();
       checkTimer = setInterval(() => void check(), CHECK_INTERVAL_MS);
     },
 
     dispose() {
+      const wasStarted = started;
       started = false;
+      awaitingNativeReady = false;
       checkSeq++;
       checkPromise = null;
       if (checkTimer) clearInterval(checkTimer);
       checkTimer = null;
       if (checkTimeout) clearTimeout(checkTimeout);
       checkTimeout = null;
-      if (app?.isPackaged) {
+      if (wasStarted && app?.isPackaged) {
         const updater = autoUpdater();
         updater.off("update-available", onUpdateAvailable);
         updater.off("update-not-available", onUpdateNotAvailable);
         updater.off("download-progress", onDownloadProgress);
         updater.off("update-downloaded", onUpdateDownloaded);
         updater.off("error", onError);
+        nativeUpdater?.off("update-downloaded", onNativeUpdateDownloaded);
       }
     },
   };

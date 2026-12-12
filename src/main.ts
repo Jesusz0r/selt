@@ -2839,13 +2839,14 @@ function appUpdateButtonLabel(
     case "ready":
       return { text: "↑", title: `Restart to install Selt ${state.version}` };
     case "error":
-      return { text: "!", title: `Could not check for updates: ${state.message}` };
+      return { text: "!", title: `Update failed: ${state.message}` };
   }
 }
 
 btnAppUpdate.addEventListener("click", () => {
   void window.selt.getUpdateState().then((state) => {
     if (state.status === "error") {
+      toast(`Update failed: ${state.message}`, "warning");
       void window.selt.checkUpdate().catch(() => undefined);
       return;
     }

@@ -11174,6 +11174,13 @@ class SeltApp {
       this.installingUpdate = false;
       return { ok: false, error: "Update cancelled." };
     }
+    const afterConfirm = updater.getState();
+    if (afterConfirm.status !== "ready") {
+      this.installingUpdate = false;
+      return afterConfirm.status === "error"
+        ? { ok: false, error: afterConfirm.message || "Update failed." }
+        : updater.install();
+    }
     // Finish app teardown before the installer quits the process. A
     // preventDefault on before-quit would stop macOS from installing.
     quitConfirmed = true;
@@ -11184,7 +11191,15 @@ class SeltApp {
       console.warn(`[main] dispose failed before update: ${(err as Error).message}`);
     }
     cleanupComplete = true;
-    updater.quitAndInstall();
+    try {
+      updater.quitAndInstall();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(`[main] quitAndInstall failed: ${message}`);
+      dialog.showErrorBox("Update Failed", `Selt could not start the update installer.\n\n${message}`);
+      app.quit();
+      return { ok: false, error: message };
+    }
     return { ok: true };
   }
 
