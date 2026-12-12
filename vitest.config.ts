@@ -6,6 +6,6 @@ export default defineConfig({
     include: ["tests/unit/**/*.{test,spec}.{ts,js,mjs}"],
     testTimeout: 60_000,
     pool: "forks",
-    maxWorkers: 3,
+    maxWorkers: process.env.CI ? 4 : 3,
   },
 });

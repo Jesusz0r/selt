@@ -120,6 +120,24 @@ jobs:
         # before anything is packaged.
         if: matrix.os == 'macos-15'
         run: pnpm run test:release-macos
+      - name: Cache Electron & electron-builder downloads (macOS)
+        if: matrix.os == 'macos-15'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: macos-15-${{ runner.arch }}-electron-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: macos-15-${{ runner.arch }}-electron-
+      - name: Cache Electron & electron-builder downloads (Linux)
+        if: matrix.os == 'ubuntu-22.04'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: ubuntu-22.04-${{ runner.arch }}-electron-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: ubuntu-22.04-${{ runner.arch }}-electron-
       - name: Package
         run: bash scripts/package-release.sh
         env:

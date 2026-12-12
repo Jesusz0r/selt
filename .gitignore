@@ -18,5 +18,6 @@ test-results/
 playwright-report/
 .e2e-tmp/
 .intent/
-# CI timing reports must not enter source snapshots.
+# CI timing reports and incremental caches must not enter source snapshots.
 .ci-results/
+.ci-cache/

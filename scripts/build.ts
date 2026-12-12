@@ -11,7 +11,9 @@ import { SELT_BUNDLES, seltBuildOptions } from "./bundle-defs.ts";
 generateThemeTokens();
 
 // The Rust snapshot core replaces the old snapshot worker thread.
-buildCore();
+// `--bundles-only` skips the Cargo build when only JS/TS bundles are needed.
+const bundlesOnly = process.argv.includes("--bundles-only");
+if (!bundlesOnly) buildCore();
 
 await Promise.all([
   build(seltBuildOptions(SELT_BUNDLES.main)),

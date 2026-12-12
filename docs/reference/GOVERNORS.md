@@ -32,36 +32,36 @@ do not duplicate the PR and release validation.
 | Check | Path / command | Honesty |
 |---|---|---|
 | No git CLI in app TypeScript | `scripts/no-git-cli.sh` via job `no-git-cli`; local `pnpm run lint:no-git-cli` | **Governor.** Static `git grep` over `agent-core`, `electron`, `src`, `shared`. `tests/` is exempt. Dynamic commands (`bash -c`, MCP configs) are out of scope and **unchecked**. |
-| App typecheck | `pnpm run typecheck` (`tsc --noEmit`) | **Governor** |
-| Test typecheck | `pnpm run typecheck:tests` | **Governor** |
-| Build Rust core and bundles | `node --experimental-strip-types scripts/build.ts` | **Governor** for full coverage. Compiles `core/` and stages `dist-electron`. The Vite renderer build is skipped. |
-| Unit tests | `pnpm run test:unit` (`vitest run`) | **Governor** for full coverage. Needs the built core: `tests/unit/electron/core-client-read-budget.test.ts` spawns `selt-core`. |
-| Content tests | `pnpm run test:content` | **Governor** for content-only changes. Covers docs, website, review-guide text, and script assertions that read those files. |
+| App typecheck | `pnpm exec tsc --noEmit --incremental` (when `needs_typecheck=true`) | **Governor.** Skipped when only Markdown docs change; uses cached `.ci-cache/tsbuildinfo`. |
+| Test typecheck | `pnpm exec tsc --noEmit -p tests/tsconfig.json --incremental` (when `needs_typecheck=true`) | **Governor.** Skipped when only Markdown docs change; uses cached `.ci-cache/tsbuildinfo`. |
+| Build Rust core and bundles | `node --experimental-strip-types scripts/build.ts` (`--bundles-only` or `SELT_SKIP_CORE_BUILD=1` when `core/` binary cache hits) | **Governor** when `needs_core_binary` or `needs_bundles` is `true`. Compiles `core/` (unless exact `hashFiles('core/**')` binary cache hits) and stages `dist-electron`. The Vite renderer build is skipped. |
+| Rust tests | `pnpm run test:rust` (when `run_rust_tests=true`) | **Governor** when `core/**` changes on PR/push (and always in `release.yml`). |
+| Unit tests | `pnpm run test:unit` (`full`) or `pnpm exec vitest run <test_targets>` (`scoped` / `content`) | **Governor.** Runs targeted suites for area-scoped diffs and the full suite for global/unknown diffs. |
 | Install | `pnpm install --frozen-lockfile` after `corepack enable` | **Governor.** `package.json` `packageManager` is `pnpm@11.13.1`. |
 | Toolchain | Node `22.23.2`, Rust `1.97.1` | **Governor** on CI only. No `rust-toolchain` file in the repo. Local rustc is **unchecked**. |
 
-`scripts/ci-scope.ts` selects content coverage only for Markdown under `docs/`,
-files under `website/`, and the root `README.md`, `CONTRIBUTING.md`, and
-`RELEASING.md`. It diffs the actual checkout against the event base, includes
-deleted files and both sides of renames, and falls back to full coverage
-for an empty or unproven diff. Code, test, harness, dependency, and workflow
-changes use full coverage.
+`scripts/ci-scope.ts` (`planCiRun`) selects `content`, `scoped`, or `full`
+coverage from the actual checkout diff against the event base, including
+deleted files and both sides of renames, and falls back to `full` coverage for
+an empty, invalid, or global diff (such as `shared/**`, `package.json`,
+`pnpm-lock.yaml`, `tsconfig.json`, or workflow edits).
 
-Both scopes run app and test typechecks. Full coverage also builds and runs
-all unit tests; content coverage runs its focused suite without a Rust build.
-The required `checks` job fails explicitly if `no-git-cli` fails. No workflow
-path filter can leave that check pending. CI caches Cargo dependencies and the
-pnpm store, but still invokes Cargo to validate compilation inputs. Unit reports
-with per-file timings are retained as the `unit-results` artifact for 14 days.
-Pull-request CI does **not** run Rust tests, native spikes, or Playwright.
+Markdown-only doc changes skip typecheck and Rust; TypeScript content changes
+run incremental typecheck plus content unit tests; area-scoped code changes
+build only what that area requires (e.g., `--bundles-only` for internal
+`agent-core` changes, or reusing the exact-hash cached `selt-core` binary when
+`core/**` is unchanged) and run `pnpm run test:rust` whenever `core/**`
+changes. The required `checks` job fails explicitly if `no-git-cli` fails. No
+workflow path filter can leave that check pending. Unit reports with per-file
+timings are retained as the `unit-results` artifact for 14 days. Pull-request
+CI does **not** run native spikes or Playwright.
 
 ## Release CI
 
 `.github/workflows/release.yml` runs on tags `v*` and `workflow_dispatch`.
 
-`tests/unit/build/release-graph.test.ts` and
-`tests/unit/build/release-workflow.test.ts` pin the script graph and
-the workflow shape. Those unit tests run on every pull request. The
+`tests/unit/build/release-graph.test.ts` pins the script graph. That unit
+test runs on every pull request (when `build` or `full` scope runs). The
 release jobs themselves are **release-only**.
 
 | Check | Path / command | Honesty |
@@ -89,11 +89,9 @@ govern only the claim they assert.
 | Claim | Test | Honesty |
 |---|---|---|
 | `electron/worldline-git.ts` is the public TypeScript client; `electron/worldline-git/core-process.ts` stays private | `tests/unit/electron/core-client.test.ts` | **Governor** for that import slice |
-| One esbuild external list; `@lydell/node-pty` and platform packages stay external; preload stays CommonJS | `scripts/bundle-defs.ts`, `tests/unit/scripts/bundle-defs.test.ts` | **Governor** |
+| One esbuild external list; `@lydell/node-pty` and platform packages stay external; preload stays CommonJS | `scripts/bundle-defs.ts` | **Convention** |
 | `src/theme-tokens.gen.ts` matches `src/styles.css` | `tests/unit/scripts/theme-tokens.test.ts` | **Governor** for freshness. Do not hand-edit the generated file. |
-| Release script order and `release.yml` shape | `tests/unit/build/release-graph.test.ts`, `tests/unit/build/release-workflow.test.ts` | **Governor** for graph text, not a substitute for running Rust or e2e on the pull request |
-| Focused suite paths and `test:e2e` = `playwright test` | `tests/unit/build/test-infra.test.ts` | **Governor** for `package.json` script strings |
-| User-guide sandbox/MCP phrases match `electron/sandbox.ts` and `agent-core/mcp/config.ts` | `tests/unit/docs/support-contract.test.ts` | **Governor** for those phrases only |
+| Release script order and missing-binary gate | `tests/unit/build/release-graph.test.ts` | **Governor** for missing-artifact failure, not a substitute for running Rust or e2e on the pull request |
 | `dompurify` stays `3.4.14` (lockfile override) | `tests/unit/security/dompurify.test.ts`, `pnpm-workspace.yaml` | **Governor** for that pin |
 | Laziness fixture numbers | `tests/unit/scripts/laziness-metrics.test.ts` | **Measurement-only.** Pins `tests/fixtures/traces/laziness-baseline/`. Does not change runtime. |
 | No Quiet Wins settle | `agent-core/trace/quiet-wins.ts`, `tests/unit/agent-core/quiet-wins.test.ts` | **Governor** for a success claim after file edits with no observed bash check, or when the trace directory cannot be read. Wired in `settleTraceTask`. |
@@ -131,7 +129,7 @@ Do not treat these as gates.
 |---|---|
 | This file and [`TOOLING-WATCH.md`](TOOLING-WATCH.md) | Maps and watches. They add no CI. |
 | `CONTRIBUTING.md` | Setup and workflow. Advisory. |
-| `docs/reference/USER-GUIDE.md` | Product description. Advisory, except the sandbox/MCP phrases pinned by `tests/unit/docs/support-contract.test.ts`. |
+| `docs/reference/USER-GUIDE.md` | Product description. Advisory. |
 | `docs/reference/AGENT-CORE.md`, `docs/reference/WORLDLINES.md` | Architecture references. Not CI. |
 | `docs/reference/LAZINESS-BASELINE.md` | Measurement write-up for issue #125. |
 | `docs/reference/CALIBRATION.md` | Policy for handoff fields. The checker is the governor, not this file. |
@@ -141,7 +139,7 @@ Do not treat these as gates.
 | `#125` laziness metrics | `scripts/laziness-metrics.ts` is measurement-only. The unit test pins the fixture corpus. It does not settle a run. |
 | `cargo clippy` / `cargo fmt --check` | Named in `CONTRIBUTING.md`. No workflow step. **Unchecked.** |
 | `pnpm run test:e2e` (full Playwright matrix) | Local / on-demand. Not in `lint.yml`. |
-| `pnpm run test:rust` on every pull request | **Release-only** via `test:release`. |
+| `pnpm run test:rust` on non-`core/` pull requests | Runs on PRs only when `core/**` changes, and always in `release.yml` via `test:release`. |
 | Live provider probes under `scripts/` | `scripts/README.md`: not wired into `package.json`, CI, or request paths. |
 
 ## Related

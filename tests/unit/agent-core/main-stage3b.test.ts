@@ -20,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-describe("Agent Core Main Stage 3B Retry Trace Contract", () => {
+describe.concurrent("Agent Core Main Stage 3B Retry Trace Contract", () => {
   it("passes Stage 3B retry trace contract", async () => {
     function readJsonLines(path: string) {
       if (!existsSync(path)) return [];

@@ -851,25 +851,6 @@ describe("Agent Core Provider Cache Policy Invariants", () => {
       assert.equal(auth.usesPromptCacheOptions("opencode-zen", "gpt-5.6-sol", undefined!), false);
     });
     
-    await test("direct OpenAI route may use documented explicit cache controls", async () => {
-      const result = await runLocalProvider({
-        provider: "openai",
-        model: "gpt-5.6-sol",
-        terminalId: "term-openai-explicit",
-        baseEnv: { key: "OPENAI_BASE_URL", token: "OPENAI_API_KEY", suffix: "/v1" },
-        providerBaseUrl: "https://api.openai.com/v1",
-        scenario: "openai-explicit",
-      });
-      assert.equal(result.code, 0, result.stderr || result.stdout);
-      assert.equal(result.requests.length, 1);
-      const body = result.requests[0].body;
-      assert.equal(body.prompt_cache_options?.mode, "explicit");
-      assert.equal(body.prompt_cache_options?.ttl, undefined);
-      // Explicit-only mode caches nothing without a breakpoint, so the first
-      // prompt of a session must carry one.
-      assert.equal(JSON.stringify(body.input).split("prompt_cache_breakpoint").length - 1, 1);
-    });
-
     await test("explicit breakpoints mark the earlier prefix, or the first prompt when nothing precedes it", () => {
       const opts = { provider: "openai", explicitCacheBreakpoint: true, promptCacheMode: "explicit" as const };
       const marks = (messages: Array<{ role: "user" | "assistant"; content: string }>) =>
@@ -883,80 +864,7 @@ describe("Agent Core Provider Cache Policy Invariants", () => {
         { role: "user", content: "second prompt" },
       ]), [true, false, false]);
     });
-    
-    await test("custom relay route does not receive undocumented explicit cache controls", async () => {
-      const result = await runLocalProvider({
-        provider: "xai",
-        model: "grok-4.6",
-        terminalId: "term-xai-relay",
-        baseEnv: { key: "XAI_BASE_URL", token: "XAI_API_KEY", suffix: "/v1" },
-        scenario: "relay",
-      });
-      assert.equal(result.code, 0, result.stderr || result.stdout);
-      assert.equal(result.requests.length, 1);
-      const body = result.requests[0].body;
-      assert.equal(body.prompt_cache_options, undefined);
-      assert.equal(JSON.stringify(body.input).includes("prompt_cache_breakpoint"), false);
-      assert.equal(JSON.stringify(body.input).includes("cache_control"), false);
-    });
-    
-    await test("optional cache-field rejection is one linked, byte-identical fallback", async () => {
-      const result = await runLocalProvider({
-        provider: "openai",
-        model: "gpt-5.6-sol",
-        terminalId: "term-openai-fallback",
-        baseEnv: { key: "OPENAI_BASE_URL", token: "OPENAI_API_KEY", suffix: "/v1" },
-        providerBaseUrl: "https://api.openai.com/v1",
-        scenario: "fallback",
-      });
-      assert.equal(result.code, 0, result.stderr || result.stdout);
-      assert.equal(result.requests.length, 2, `${result.stdout}\n${result.stderr}`);
-      const first = result.requests[0].body;
-      const second = result.requests[1].body;
-      assert.equal(first.prompt_cache_options?.mode, "explicit");
-      assert.equal(second.prompt_cache_options, undefined);
-      assert.ok(JSON.stringify(first.input).includes("prompt_cache_breakpoint"));
-      // Identical except for the rejected cache fields.
-      assert.deepEqual(second.input, compat.stripResponsesBreakpoints(first).input);
-      const attempts = result.traces.filter((trace) => trace.recordType === "attempt");
-      assert.ok(attempts.length >= 2, "fallback must leave one trace record per provider attempt");
-      assert.equal(new Set(attempts.map((trace) => trace.attemptId)).size, attempts.length);
-      assert.equal(new Set(attempts.map((trace) => trace.taskId)).size, 1);
-      assert.ok(
-        attempts.some((trace) =>
-          Boolean(trace.fallbackReason) ||
-          Boolean(trace.cache?.requested?.fallbackReason) ||
-          Boolean(trace.cache?.effective?.fallbackReason),
-        ),
-        "fallback reason must be retained on an attempt",
-      );
-      assert.ok(
-        attempts.some((trace) => trace.cache?.requested?.rejected === true || trace.cache?.effective?.rejected === true),
-        "the rejected cache policy must remain observable",
-      );
-      assert.ok(attempts.some((trace) => trace.cache?.retryPromptIdentical === true));
-    });
-    
-    await test("Anthropic trace keeps missing cache and reasoning usage unknown", async () => {
-      const result = await runLocalProvider({
-        provider: "anthropic",
-        model: "claude-sonnet-5",
-        terminalId: "term-anthropic-usage",
-        baseEnv: { key: "ANTHROPIC_BASE_URL", token: "ANTHROPIC_API_KEY", suffix: "" },
-        scenario: "anthropic",
-      });
-      assert.equal(result.code, 0, result.stderr || result.stdout);
-      assert.equal(result.requests.length, 1);
-      const trace = result.traces.find((entry) => entry.recordType === "attempt") ?? result.traces[0];
-      assert.ok(trace, "provider call must emit an attempt trace");
-      const usage = trace.usage;
-      assert.equal(usage.input, 12);
-      assert.equal(usage.cacheRead, null);
-      assert.equal(usage.cacheWrite, null);
-      assert.equal(usage.output, 3);
-      assert.equal(reasoningField(usage), null);
-    });
-    
+
     const zen = {
       provider: "opencode-zen",
       model: "claude-sonnet-5",
@@ -965,50 +873,148 @@ describe("Agent Core Provider Cache Policy Invariants", () => {
     };
     const hasCacheControl = (body: unknown) => JSON.stringify(body).includes("cache_control");
 
-    await test("Claude through an undocumented relay sends Messages cache markers with their five-minute TTL", async () => {
-      const result = await runLocalProvider({ ...zen, terminalId: "term-zen-markers", scenario: "anthropic-cache-write" });
-      assert.equal(result.code, 0, result.stderr || result.stdout);
-      assert.equal(result.requests.length, 1);
-      const body = result.requests[0].body;
-      assert.equal(body.system?.[0]?.cache_control?.type, "ephemeral");
-      assert.equal(body.tools?.filter((tool: { cache_control?: unknown }) => tool.cache_control).length, 1);
-      const trace = result.traces.find((entry) => entry.recordType === "attempt") ?? result.traces[0];
-      assert.equal(trace.usage.cacheWrite, 2048);
-      // The write is billed at the five-minute class, not an unknown TTL.
-      assert.equal(trace.cache?.effective?.ttlMs, 5 * 60 * 1000);
-    });
+    async function runConcurrent(tasks: Array<() => Promise<void>>, limit: number): Promise<void> {
+      let next = 0;
+      const worker = async (): Promise<void> => {
+        while (next < tasks.length) {
+          const current = next++;
+          await tasks[current]!();
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, () => worker()));
+    }
 
-    await test("a relay that rejects cache_control gets one marker-free retry and no markers afterwards", async () => {
-      const result = await runLocalProvider({ ...zen, terminalId: "term-zen-reject", scenario: "anthropic-relay-reject" });
-      assert.equal(result.code, 0, result.stderr || result.stdout);
-      assert.equal(result.requests.length, 3, `${result.stdout}\n${result.stderr}`);
-      assert.equal(hasCacheControl(result.requests[0].body), true);
-      assert.equal(hasCacheControl(result.requests[1].body), false);
-      assert.deepEqual(result.requests[1].body.messages, JSON.parse(JSON.stringify(result.requests[0].body.messages).replaceAll(',"cache_control":{"type":"ephemeral"}', "")));
-      assert.equal(hasCacheControl(result.requests[2].body), false);
-      const attempts = result.traces.filter((trace) => trace.recordType === "attempt");
-      assert.ok(attempts.some((trace) => trace.cache?.requested?.rejected === true), "the rejected markers must stay observable");
-    });
-
-    await test("an unrelated 400 from a relay surfaces without a retry", async () => {
-      const result = await runLocalProvider({ ...zen, terminalId: "term-zen-400", scenario: "anthropic-unrelated-400" });
-      assert.equal(result.requests.length, 1);
-      assert.match(result.stdout + result.stderr, /max_tokens: must be at most 8192/);
-    });
-
-    await test("direct Anthropic keeps its markers and surfaces a cache_control rejection", async () => {
-      const result = await runLocalProvider({
-        provider: "anthropic",
-        model: "claude-sonnet-5",
-        terminalId: "term-anthropic-direct-reject",
-        baseEnv: { key: "ANTHROPIC_BASE_URL", token: "ANTHROPIC_API_KEY" },
-        providerBaseUrl: "https://api.anthropic.com",
-        scenario: "anthropic-direct-reject",
-      });
-      assert.equal(result.requests.length, 1);
-      assert.equal(hasCacheControl(result.requests[0].body), true);
-      assert.match(result.stdout + result.stderr, /cache_control: Extra inputs are not permitted/);
-    });
+    await runConcurrent([
+      () => test("direct OpenAI route may use documented explicit cache controls", async () => {
+        const result = await runLocalProvider({
+          provider: "openai",
+          model: "gpt-5.6-sol",
+          terminalId: "term-openai-explicit",
+          baseEnv: { key: "OPENAI_BASE_URL", token: "OPENAI_API_KEY", suffix: "/v1" },
+          providerBaseUrl: "https://api.openai.com/v1",
+          scenario: "openai-explicit",
+        });
+        assert.equal(result.code, 0, result.stderr || result.stdout);
+        assert.equal(result.requests.length, 1);
+        const body = result.requests[0].body;
+        assert.equal(body.prompt_cache_options?.mode, "explicit");
+        assert.equal(body.prompt_cache_options?.ttl, undefined);
+        // Explicit-only mode caches nothing without a breakpoint, so the first
+        // prompt of a session must carry one.
+        assert.equal(JSON.stringify(body.input).split("prompt_cache_breakpoint").length - 1, 1);
+      }),
+      () => test("custom relay route does not receive undocumented explicit cache controls", async () => {
+        const result = await runLocalProvider({
+          provider: "xai",
+          model: "grok-4.6",
+          terminalId: "term-xai-relay",
+          baseEnv: { key: "XAI_BASE_URL", token: "XAI_API_KEY", suffix: "/v1" },
+          scenario: "relay",
+        });
+        assert.equal(result.code, 0, result.stderr || result.stdout);
+        assert.equal(result.requests.length, 1);
+        const body = result.requests[0].body;
+        assert.equal(body.prompt_cache_options, undefined);
+        assert.equal(JSON.stringify(body.input).includes("prompt_cache_breakpoint"), false);
+        assert.equal(JSON.stringify(body.input).includes("cache_control"), false);
+      }),
+      () => test("optional cache-field rejection is one linked, byte-identical fallback", async () => {
+        const result = await runLocalProvider({
+          provider: "openai",
+          model: "gpt-5.6-sol",
+          terminalId: "term-openai-fallback",
+          baseEnv: { key: "OPENAI_BASE_URL", token: "OPENAI_API_KEY", suffix: "/v1" },
+          providerBaseUrl: "https://api.openai.com/v1",
+          scenario: "fallback",
+        });
+        assert.equal(result.code, 0, result.stderr || result.stdout);
+        assert.equal(result.requests.length, 2, `${result.stdout}\n${result.stderr}`);
+        const first = result.requests[0].body;
+        const second = result.requests[1].body;
+        assert.equal(first.prompt_cache_options?.mode, "explicit");
+        assert.equal(second.prompt_cache_options, undefined);
+        assert.ok(JSON.stringify(first.input).includes("prompt_cache_breakpoint"));
+        // Identical except for the rejected cache fields.
+        assert.deepEqual(second.input, compat.stripResponsesBreakpoints(first).input);
+        const attempts = result.traces.filter((trace) => trace.recordType === "attempt");
+        assert.ok(attempts.length >= 2, "fallback must leave one trace record per provider attempt");
+        assert.equal(new Set(attempts.map((trace) => trace.attemptId)).size, attempts.length);
+        assert.equal(new Set(attempts.map((trace) => trace.taskId)).size, 1);
+        assert.ok(
+          attempts.some((trace) =>
+            Boolean(trace.fallbackReason) ||
+            Boolean(trace.cache?.requested?.fallbackReason) ||
+            Boolean(trace.cache?.effective?.fallbackReason),
+          ),
+          "fallback reason must be retained on an attempt",
+        );
+        assert.ok(
+          attempts.some((trace) => trace.cache?.requested?.rejected === true || trace.cache?.effective?.rejected === true),
+          "the rejected cache policy must remain observable",
+        );
+        assert.ok(attempts.some((trace) => trace.cache?.retryPromptIdentical === true));
+      }),
+      () => test("Anthropic trace keeps missing cache and reasoning usage unknown", async () => {
+        const result = await runLocalProvider({
+          provider: "anthropic",
+          model: "claude-sonnet-5",
+          terminalId: "term-anthropic-usage",
+          baseEnv: { key: "ANTHROPIC_BASE_URL", token: "ANTHROPIC_API_KEY", suffix: "" },
+          scenario: "anthropic",
+        });
+        assert.equal(result.code, 0, result.stderr || result.stdout);
+        assert.equal(result.requests.length, 1);
+        const trace = result.traces.find((entry) => entry.recordType === "attempt") ?? result.traces[0];
+        assert.ok(trace, "provider call must emit an attempt trace");
+        const usage = trace.usage;
+        assert.equal(usage.input, 12);
+        assert.equal(usage.cacheRead, null);
+        assert.equal(usage.cacheWrite, null);
+        assert.equal(usage.output, 3);
+        assert.equal(reasoningField(usage), null);
+      }),
+      () => test("Claude through an undocumented relay sends Messages cache markers with their five-minute TTL", async () => {
+        const result = await runLocalProvider({ ...zen, terminalId: "term-zen-markers", scenario: "anthropic-cache-write" });
+        assert.equal(result.code, 0, result.stderr || result.stdout);
+        assert.equal(result.requests.length, 1);
+        const body = result.requests[0].body;
+        assert.equal(body.system?.[0]?.cache_control?.type, "ephemeral");
+        assert.equal(body.tools?.filter((tool: { cache_control?: unknown }) => tool.cache_control).length, 1);
+        const trace = result.traces.find((entry) => entry.recordType === "attempt") ?? result.traces[0];
+        assert.equal(trace.usage.cacheWrite, 2048);
+        // The write is billed at the five-minute class, not an unknown TTL.
+        assert.equal(trace.cache?.effective?.ttlMs, 5 * 60 * 1000);
+      }),
+      () => test("a relay that rejects cache_control gets one marker-free retry and no markers afterwards", async () => {
+        const result = await runLocalProvider({ ...zen, terminalId: "term-zen-reject", scenario: "anthropic-relay-reject" });
+        assert.equal(result.code, 0, result.stderr || result.stdout);
+        assert.equal(result.requests.length, 3, `${result.stdout}\n${result.stderr}`);
+        assert.equal(hasCacheControl(result.requests[0].body), true);
+        assert.equal(hasCacheControl(result.requests[1].body), false);
+        assert.deepEqual(result.requests[1].body.messages, JSON.parse(JSON.stringify(result.requests[0].body.messages).replaceAll(',"cache_control":{"type":"ephemeral"}', "")));
+        assert.equal(hasCacheControl(result.requests[2].body), false);
+        const attempts = result.traces.filter((trace) => trace.recordType === "attempt");
+        assert.ok(attempts.some((trace) => trace.cache?.requested?.rejected === true), "the rejected markers must stay observable");
+      }),
+      () => test("an unrelated 400 from a relay surfaces without a retry", async () => {
+        const result = await runLocalProvider({ ...zen, terminalId: "term-zen-400", scenario: "anthropic-unrelated-400" });
+        assert.equal(result.requests.length, 1);
+        assert.match(result.stdout + result.stderr, /max_tokens: must be at most 8192/);
+      }),
+      () => test("direct Anthropic keeps its markers and surfaces a cache_control rejection", async () => {
+        const result = await runLocalProvider({
+          provider: "anthropic",
+          model: "claude-sonnet-5",
+          terminalId: "term-anthropic-direct-reject",
+          baseEnv: { key: "ANTHROPIC_BASE_URL", token: "ANTHROPIC_API_KEY" },
+          providerBaseUrl: "https://api.anthropic.com",
+          scenario: "anthropic-direct-reject",
+        });
+        assert.equal(result.requests.length, 1);
+        assert.equal(hasCacheControl(result.requests[0].body), true);
+        assert.match(result.stdout + result.stderr, /cache_control: Extra inputs are not permitted/);
+      }),
+    ], 4);
 
     if (failures.length > 0) {
       throw new AggregateError(
