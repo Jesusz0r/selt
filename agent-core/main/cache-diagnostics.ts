@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { cacheSessionHeaders, type CacheIdentity, type ProviderId } from "../auth.ts";
 import {
   cacheRequestDiagnostics,
+  withoutBlockMarkers,
   type CachePolicyDiagnostics,
   type CacheRequestDiagnostics,
 } from "../cache.ts";
@@ -187,7 +188,7 @@ export function buildCacheRequestDiagnostics(input: {
   const serializedToolsHash = memoizedTools ? memoizedTools.hash.slice(0, 16) : null;
   const serializedToolsBytes = memoizedTools ? memoizedTools.bytes : null;
   delete settings.tools;
-  let stableSystem = settings.instructions ?? settings.system ?? settings.systemInstruction ?? null;
+  let stableSystem: unknown = settings.instructions ?? settings.system ?? settings.systemInstruction ?? null;
   delete settings.instructions;
   delete settings.system;
   delete settings.systemInstruction;
@@ -195,7 +196,13 @@ export function buildCacheRequestDiagnostics(input: {
   delete settings.input;
   delete settings.messages;
   delete settings.contents;
-  if (stableSystem === null && Array.isArray(messages) && messages[0]?.role === "system") {
+  if (Array.isArray(messages) && messages[0]?.role === "developer") {
+    const strippedDeveloper = withoutBlockMarkers(messages[0]);
+    stableSystem = stableSystem === null
+      ? strippedDeveloper
+      : { instructions: stableSystem, developer: strippedDeveloper };
+    messages = messages.slice(1);
+  } else if (stableSystem === null && Array.isArray(messages) && messages[0]?.role === "system") {
     stableSystem = messages[0];
     messages = messages.slice(1);
   }

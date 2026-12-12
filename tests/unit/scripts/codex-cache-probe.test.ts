@@ -115,8 +115,9 @@ describe("bounded OpenAI cache parity experiment", () => {
     for (const name of ["sse-full", "ws-full"]) {
       const requests = sent.get(name)!;
       expect(requests[1]!.previous_response_id).toBeUndefined();
-      expect(requests[1]!.input).toHaveLength(4);
-      expect((requests[1]!.input as Json[])[2]!.id).toBe("msg_fixture");
+      expect(requests[1]!.input).toHaveLength(5);
+      expect((requests[1]!.input as Json[])[0]!.role).toBe("developer");
+      expect((requests[1]!.input as Json[])[3]!.id).toBe("msg_fixture");
     }
   });
 

@@ -654,10 +654,10 @@ describe("Agent Core Provider Cache Policy Invariants", () => {
       assert.equal(openai.prompt_cache_key, opts.cacheKey);
       assert.equal(openai.session_id, opts.sessionId);
       assert.deepEqual(openai.prompt_cache_options, { mode: "explicit" });
-      // The latest four texts before the current prompt.
+      // Leading developer item + the latest four user texts before the current prompt, capped at 4 markers.
       assert.deepEqual(
         responsesInputItems(openai).map((item) => item.content?.[0]?.prompt_cache_breakpoint?.mode ?? null),
-        ["explicit", "explicit", "explicit", "explicit", null],
+        [null, "explicit", "explicit", "explicit", "explicit", null],
       );
 
       const xai = compat.responsesBody(
@@ -856,13 +856,13 @@ describe("Agent Core Provider Cache Policy Invariants", () => {
       const marks = (messages: Array<{ role: "user" | "assistant"; content: string }>) =>
         responsesInputItems(compat.responsesBody("gpt-5.6-sol", "sys", messages, [], opts))
           .map((item) => Boolean(item.content?.some((part) => part.prompt_cache_breakpoint)));
-      assert.deepEqual(marks([{ role: "user", content: "first prompt" }]), [true]);
-      assert.deepEqual(marks([{ role: "user", content: "host context" }, { role: "user", content: "first prompt" }]), [true, false]);
+      assert.deepEqual(marks([{ role: "user", content: "first prompt" }]), [true, false]);
+      assert.deepEqual(marks([{ role: "user", content: "host context" }, { role: "user", content: "first prompt" }]), [true, true, false]);
       assert.deepEqual(marks([
         { role: "user", content: "first prompt" },
         { role: "assistant", content: "answer" },
         { role: "user", content: "second prompt" },
-      ]), [true, false, false]);
+      ]), [true, true, false, false]);
     });
 
     const zen = {

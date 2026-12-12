@@ -18,7 +18,17 @@ const test = base.extend({
   },
 });
 type Call = { name: string; input: Record<string, unknown> };
-type ModelRequest = { instructions: string; input: Array<{ type?: string; output?: unknown }> };
+type ModelRequest = {
+  instructions?: string;
+  input: Array<{ type?: string; role?: string; content?: string | Array<{ text?: string }>; output?: unknown }>;
+};
+function systemPrefixText(request: ModelRequest): string {
+  const first = request.input[0];
+  const devText = first?.role === "developer"
+    ? (Array.isArray(first.content) ? first.content.map(part => part.text ?? "").join("") : String(first.content ?? ""))
+    : "";
+  return `${request.instructions ?? ""}\n${devText}`.trim();
+}
 type Phase = "plan" | "save" | "fresh" | "recall";
 let sequence = 0;
 function complete(response: ServerResponse, text: string, call?: Call): void {
@@ -119,8 +129,9 @@ test.describe("notes through the existing skill and write paths", () => {
     const saved = readFileSync(join(projectRoot, savedPath), "utf8");
     expect(saved).toContain(text);
     expect(JSON.stringify(requests.save[3]!.input)).toContain("CURRENT_NOTE_SENTINEL");
-    expect(requests.save.every(request => request.instructions === requests.plan[0]!.instructions)).toBe(true);
-    for (const request of requests.save) expect(request.instructions).not.toContain("CURRENT_NOTE_SENTINEL");
+    expect(systemPrefixText(requests.plan[0]!)).toBeTruthy();
+    expect(requests.save.every(request => systemPrefixText(request) === systemPrefixText(requests.plan[0]!))).toBe(true);
+    for (const request of requests.save) expect(systemPrefixText(request)).not.toContain("CURRENT_NOTE_SENTINEL");
     const mutations = records(sidecar).filter(record => record.t === "mutation_request");
     expect(mutations).toHaveLength(1);
     expect(records(sidecar).some(record => record.t === "mutation_finished" && record.requestId === mutations[0]!.requestId)).toBe(true);
@@ -150,7 +161,8 @@ test.describe("notes through the existing skill and write paths", () => {
     await expect.poll(async () => (await page.evaluate(id => window.selt.getRuns(id), secondId)).filter(run => run.settledStateId).length).toBe(2);
     await waitForInput(page, secondId);
     expect(JSON.stringify(requests.recall[2]!.input)).toContain("CURRENT_NOTE_SENTINEL");
-    for (const request of requests.recall) expect(request.instructions).toBe(requests.fresh[0]!.instructions);
+    expect(systemPrefixText(requests.fresh[0]!)).toBeTruthy();
+    for (const request of requests.recall) expect(systemPrefixText(request)).toBe(systemPrefixText(requests.fresh[0]!));
     expect(readFileSync(join(projectRoot, savedPath), "utf8")).toBe(saved);
   });
 });

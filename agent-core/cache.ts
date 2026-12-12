@@ -365,7 +365,7 @@ type PrefixEvidence = Pick<CacheRequestDiagnostics,
 
 /** Cache markers move independently of message content. Strip only protocol
  * block metadata, never nested tool arguments or user-supplied text. */
-function withoutBlockMarkers(item: unknown): unknown {
+export function withoutBlockMarkers(item: unknown): unknown {
   if (!item || typeof item !== "object" || Array.isArray(item)) return item;
   const record = item as Record<string, unknown>;
   let next: Record<string, unknown> | null = null;

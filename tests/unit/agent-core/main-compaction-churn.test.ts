@@ -56,7 +56,8 @@ describe("compaction churn in the main loop", () => {
       globalThis.fetch = async (url, init) => {
         if (String(url) === "https://models.dev/api.json") return new Response("{}");
         const body = JSON.parse(init.body);
-        const summary = String(body.instructions).includes("compress coding-agent");
+        const sys = JSON.stringify([body.instructions ?? "", Array.isArray(body.input) && body.input[0]?.role === "developer" ? body.input[0] : ""]);
+        const summary = sys.includes("compress coding-agent");
         appendFileSync(${JSON.stringify(requestFile)}, JSON.stringify({ summary }) + "\\n");
         if (!summary && ++turn > 4) throw new Error("fixture request bound");
         const output = !summary && turn === 1 ? [{ type: "function_call", id: "fc-1", call_id: "call-1",
@@ -133,7 +134,8 @@ describe("compaction churn in the main loop", () => {
       globalThis.fetch = async (url, init) => {
         if (String(url) === "https://models.dev/api.json") return new Response("{}");
         const body = JSON.parse(init.body);
-        const summary = String(body.instructions).includes("compress coding-agent");
+        const sys = JSON.stringify([body.instructions ?? "", Array.isArray(body.input) && body.input[0]?.role === "developer" ? body.input[0] : ""]);
+        const summary = sys.includes("compress coding-agent");
         appendFileSync(${JSON.stringify(requestFile)}, JSON.stringify({ summary, model: body.model }) + "\\n");
         if (summary && ++summaries === 1) return new Response("unauthorized", { status: 401 });
         if (!summary && ++turn > 5) throw new Error("fixture request bound");
@@ -215,7 +217,8 @@ describe("compaction churn in the main loop", () => {
       globalThis.fetch = async (url, init) => {
         if (String(url) === "https://models.dev/api.json") return new Response("{}");
         const body = JSON.parse(init.body);
-        const summary = String(body.instructions).includes("compress coding-agent");
+        const sys = JSON.stringify([body.instructions ?? "", Array.isArray(body.input) && body.input[0]?.role === "developer" ? body.input[0] : ""]);
+        const summary = sys.includes("compress coding-agent");
         appendFileSync(${JSON.stringify(requestFile)}, JSON.stringify({ summary }) + "\\n");
         if (!summary && ++turn > 20) throw new Error("fixture request bound");
         if (!summary && reads[turn]) {

@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import * as auth from "../../../agent-core/auth.ts";
 import * as cache from "../../../agent-core/cache.ts";
 import { cacheRouteForProvider, createCacheCapabilityGate } from "../../../agent-core/main/cache-capabilities.ts";
-import { cacheMarkerDetails, cachePolicyFromBody } from "../../../agent-core/main/cache-diagnostics.ts";
+import { buildCacheRequestDiagnostics, cacheMarkerDetails, cachePolicyFromBody } from "../../../agent-core/main/cache-diagnostics.ts";
+import { responsesBody } from "../../../agent-core/openai-compat.ts";
 
 const {
   CACHE_KEY_MAX_LENGTH,
@@ -575,6 +576,108 @@ describe("Agent Core Cache", () => {
         inputTokens: 0,
         cacheReadShare: null,
       });
+    });
+
+    it("hashes leading Responses developer item into stablePrefixHash and strips sliding markers", () => {
+      const codexIdentity = cacheIdentityFor({
+        sessionSeed: base.sessionSeed,
+        role: "main",
+        provider: "openai-codex",
+        protocol: "openai-codex-responses",
+        route: "chatgpt.com",
+      });
+      const openaiIdentity = cacheIdentityFor({
+        sessionSeed: base.sessionSeed,
+        role: "main",
+        provider: "openai",
+        protocol: "openai-responses",
+        route: "api.openai.com",
+      });
+
+      const openaiWithMarker = buildCacheRequestDiagnostics({
+        body: responsesBody("gpt-6.2-sol", "sys-prefix", [{ role: "user", content: "turn-1" }], [], {
+          provider: "openai",
+          explicitCacheBreakpoint: true,
+          promptCacheMode: "explicit",
+        }),
+        identity: { provider: "openai", protocol: "openai-responses", model: "gpt-6.2-sol" },
+        cacheIdentity: openaiIdentity,
+        overlay: null,
+        hostContext: null,
+        cacheKeySupported: true,
+        codexTurnStateUsed: false,
+        noiseFloorTokens: 1_024,
+      });
+      const openaiWithoutMarker = buildCacheRequestDiagnostics({
+        body: responsesBody("gpt-6.2-sol", "sys-prefix", [
+          { role: "user", content: "turn-1" },
+          { role: "user", content: "turn-2" },
+          { role: "user", content: "turn-3" },
+          { role: "user", content: "turn-4" },
+          { role: "user", content: "turn-5" },
+          { role: "user", content: "turn-6" },
+        ], [], {
+          provider: "openai",
+          explicitCacheBreakpoint: true,
+          promptCacheMode: "explicit",
+        }),
+        identity: { provider: "openai", protocol: "openai-responses", model: "gpt-6.2-sol" },
+        cacheIdentity: openaiIdentity,
+        overlay: null,
+        hostContext: null,
+        cacheKeySupported: true,
+        codexTurnStateUsed: false,
+        noiseFloorTokens: 1_024,
+      });
+      expect(openaiWithMarker.reusablePrefixItems).toBe(1);
+      expect(openaiWithoutMarker.stablePrefixHash).toBe(openaiWithMarker.stablePrefixHash);
+
+      const codexTurn1 = buildCacheRequestDiagnostics({
+        body: responsesBody("gpt-6.2-sol", "sys-v1", [{ role: "user", content: "turn-1" }], [], {
+          provider: "openai-codex",
+        }),
+        identity: { provider: "openai-codex", protocol: "openai-codex-responses", model: "gpt-6.2-sol" },
+        cacheIdentity: codexIdentity,
+        overlay: null,
+        hostContext: null,
+        cacheKeySupported: false,
+        codexTurnStateUsed: false,
+        noiseFloorTokens: 1_024,
+      });
+      const codexTurn2ChangedDev = buildCacheRequestDiagnostics({
+        body: responsesBody("gpt-6.2-sol", "sys-v2", [{ role: "user", content: "turn-1" }, { role: "user", content: "turn-2" }], [], {
+          provider: "openai-codex",
+        }),
+        identity: { provider: "openai-codex", protocol: "openai-codex-responses", model: "gpt-6.2-sol" },
+        cacheIdentity: codexIdentity,
+        overlay: null,
+        hostContext: null,
+        cacheKeySupported: false,
+        codexTurnStateUsed: true,
+        previousDiagnostics: codexTurn1,
+        noiseFloorTokens: 1_024,
+      });
+      expect(codexTurn1.reusablePrefixItems).toBe(1);
+      expect(codexTurn2ChangedDev.stablePrefixHash).not.toBe(codexTurn1.stablePrefixHash);
+      expect(codexTurn2ChangedDev.comparedPrefixHash).toBe(codexTurn1.reusablePrefixHash);
+
+      const miss = cache.classifyCacheMiss({
+        previous: {
+          atMs: 0,
+          usage: { inputTokens: 200, cacheReadTokens: 8_000, cacheWriteTokens: 0, cacheWriteSupported: true },
+          diagnostics: codexTurn1,
+          postRevision: false,
+        },
+        current: {
+          atMs: 1_000,
+          usage: { inputTokens: 9_000, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWriteSupported: true },
+          diagnostics: codexTurn2ChangedDev,
+          postRevision: false,
+        },
+        noiseFloorTokens: 1_024,
+      });
+      expect(miss.attributed).toBe(true);
+      expect(miss.primary).toBe("stable-prefix-changed");
     });
   });
 });

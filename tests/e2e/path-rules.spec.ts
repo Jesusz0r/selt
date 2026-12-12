@@ -30,7 +30,18 @@ const test = base.extend({
 });
 
 type Call = { name: string; input: Record<string, unknown> };
-type ModelRequest = { instructions: string; tools: unknown[]; input: Array<{ type?: string; call_id?: string; output?: string | Array<{ text?: string }> }> };
+type ModelRequest = {
+  instructions?: string;
+  tools: unknown[];
+  input: Array<{ type?: string; role?: string; content?: string | Array<{ text?: string }>; call_id?: string; output?: string | Array<{ text?: string }> }>;
+};
+function systemPrefixText(request: ModelRequest): string {
+  const first = request.input[0];
+  const devText = first?.role === "developer"
+    ? (Array.isArray(first.content) ? first.content.map(part => part.text ?? "").join("") : String(first.content ?? ""))
+    : "";
+  return `${request.instructions ?? ""}\n${devText}`.trim();
+}
 
 function complete(response: ServerResponse, index: number, call?: Call): void {
   const id = `call-${index}`;
@@ -113,10 +124,11 @@ test.describe("Path-scoped rules through the real agent", () => {
     await page.evaluate(id => window.selt.writeTerminal(id, "Inspect the files, make the requested edits and verify them.\r"), owner.id);
     await expect.poll(() => records().some(record => record.t === "agent_settled"), { timeout: 30_000 }).toBe(true);
     expect(requests).toHaveLength(calls.length + 1);
+    expect(systemPrefixText(requests[0]!)).toBeTruthy();
     for (const request of requests) {
-      expect(request.instructions).toBe(requests[0]!.instructions);
-      expect(request.instructions).not.toContain("SCOPED_RULE_BODY");
-      expect(request.instructions).not.toContain("LARGE_RULE_BODY");
+      expect(systemPrefixText(request)).toBe(systemPrefixText(requests[0]!));
+      expect(systemPrefixText(request)).not.toContain("SCOPED_RULE_BODY");
+      expect(systemPrefixText(request)).not.toContain("LARGE_RULE_BODY");
       expect(request.tools).toEqual(requests[0]!.tools);
       expect(JSON.stringify(request)).not.toContain("ANCESTOR_RULE_BODY");
     }

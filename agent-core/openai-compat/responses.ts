@@ -5,8 +5,15 @@
  * Split from agent-core/openai-compat.ts (issue #38).
  */
 import { applyCacheOpts, blockText, hasToolResultImages, imageDataUrl, unmatchedToolCallError } from "./completions.ts";
+import { modelLooksCodex, modelLooksOpenAI } from "../models/families/openai.ts";
 import { TURN_METER_PREFIX } from "../main/usage-indicators.ts";
 import { supportsToolResultImages, type CompletionsOpts, type KernelMessage, type ToolDef } from "./types.ts";
+
+const CODEX_FALLBACK_INSTRUCTIONS = "You are a coding agent.";
+
+function usesDeveloperSystemInput(model: string): boolean {
+  return modelLooksOpenAI(model) || modelLooksCodex(model);
+}
 
 
 export function toResponsesTools(tools: ToolDef[]): Array<Record<string, unknown>> {
@@ -239,12 +246,26 @@ export function responsesBody(
   tools: ToolDef[],
   opts?: CompletionsOpts,
 ): Record<string, unknown> {
+  const conversationInput = toResponsesInput(messages, opts?.provider);
+  const developerSystem = usesDeveloperSystemInput(model);
+  const inputItems =
+    developerSystem && system
+      ? [{ role: "developer", content: [{ type: "input_text", text: system }] }, ...conversationInput]
+      : conversationInput;
   const body: Record<string, unknown> = {
     model,
     store: false,
     stream: true,
-    instructions: system || "You are a coding agent.",
-    input: toResponsesInput(messages, opts?.provider),
+    // Top-level `instructions` is turn-scoped and excluded from prefix caching
+    // on GPT-6.2+ Responses backends; OpenAI-family models carry Zone-1 system
+    // text as the leading `developer` input item so it stays in the KV cache.
+    // ChatGPT Codex still requires a non-empty `instructions` string.
+    ...(developerSystem
+      ? opts?.provider === "openai-codex"
+        ? { instructions: CODEX_FALLBACK_INSTRUCTIONS }
+        : {}
+      : { instructions: system || CODEX_FALLBACK_INSTRUCTIONS }),
+    input: inputItems,
     tools: toResponsesTools(tools),
     ...(tools.length > 0 ? { tool_choice: "auto" } : {}),
     parallel_tool_calls: true,

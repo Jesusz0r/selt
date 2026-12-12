@@ -13,6 +13,14 @@ function jsonLines(path: string): Row[] {
   });
 }
 
+function requestSystemPrompt(req: Row): string {
+  const first = Array.isArray(req.input) ? req.input[0] : undefined;
+  const devText = first?.role === "developer"
+    ? (Array.isArray(first.content) ? first.content.map((p: Row) => String(p?.text ?? "")).join("") : String(first.content ?? ""))
+    : "";
+  return `${typeof req.instructions === "string" ? req.instructions : ""}\n${devText}`.trim();
+}
+
 /** Real kernel + real local tools, mocked provider only. Every file and process
  * belongs to this fixture, including HOME, authentication, events and traces. */
 async function scenario(toolProgram: string, check: (result: {
@@ -163,8 +171,9 @@ describe("real tool loop regressions", () => {
       expect(results.every(result => result.is_error !== true)).toBe(true);
       expect(requests).toHaveLength(7);
       for (const request of requests) {
-        expect(request.instructions).toBe(requests[0]!.instructions);
-        expect(request.instructions).not.toContain("SCOPED_RULE_BODY");
+        expect(requestSystemPrompt(request)).toBeTruthy();
+        expect(requestSystemPrompt(request)).toBe(requestSystemPrompt(requests[0]!));
+        expect(requestSystemPrompt(request)).not.toContain("SCOPED_RULE_BODY");
         expect(request.tools).toEqual(requests[0]!.tools);
       }
       expectPaired(messages);
@@ -457,7 +466,8 @@ describe("real tool loop regressions", () => {
 
       expect(requests).toHaveLength(3);
       for (const req of requests) {
-        expect(req.instructions).toBe(requests[0]!.instructions);
+        expect(requestSystemPrompt(req)).toBeTruthy();
+        expect(requestSystemPrompt(req)).toBe(requestSystemPrompt(requests[0]!));
         expect(req.tools).toEqual(requests[0]!.tools);
       }
 

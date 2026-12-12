@@ -3117,7 +3117,9 @@ describe("Agent Core Kernel & TUI Harness Suite", () => {
       "summarize responses stream a list input",
       bodySummary.stream === true &&
         Array.isArray(bodySummary.input) &&
-        bodySummary.input[0]?.content?.[0]?.text === "fold me" &&
+        bodySummary.instructions === undefined &&
+        bodySummary.input[0]?.role === "developer" &&
+        bodySummary.input[1]?.content?.[0]?.text === "fold me" &&
         typeof bodySummary.input !== "string",
     );
     check("summarize responses omit prompt_cache_options", bodySummary.prompt_cache_options === undefined);
@@ -3168,11 +3170,14 @@ describe("Agent Core Kernel & TUI Harness Suite", () => {
       [],
       { cacheKey: "sess-2", explicitCacheBreakpoint: true, includeEncryptedReasoning: false },
     );
-    const gpt56FirstBreakpoint = inputBreakpoint(bodyGpt56.input, 0);
+    const gpt56DevBreakpoint = inputBreakpoint(bodyGpt56.input, 0);
+    const gpt56FirstBreakpoint = inputBreakpoint(bodyGpt56.input, 1);
     const gpt56LastBreakpoint = inputBreakpoint(bodyGpt56.input, -1);
     check(
-      "gpt-5.6 breakpoint sits before the overlay",
-      breakpointMode(gpt56FirstBreakpoint) === "explicit" && gpt56LastBreakpoint === undefined,
+      "gpt-5.6 breakpoint sits on developer + stable history before the overlay",
+      breakpointMode(gpt56DevBreakpoint) === "explicit" &&
+        breakpointMode(gpt56FirstBreakpoint) === "explicit" &&
+        gpt56LastBreakpoint === undefined,
     );
     check("gpt-5.6 breakpoint-only omits prompt_cache_options", bodyGpt56.prompt_cache_options === undefined);
     const bodyGpt56Explicit = compat.responsesBody(
@@ -3204,8 +3209,9 @@ describe("Agent Core Kernel & TUI Harness Suite", () => {
       includeEncryptedReasoning: false,
     });
     check(
-      "gpt-5.6 without overlay still pins the last user text",
-      breakpointMode(inputBreakpoint(bodyGpt56NoOverlay.input, 0)) === "explicit",
+      "gpt-5.6 without overlay pins the leading developer prompt before the first user turn",
+      breakpointMode(inputBreakpoint(bodyGpt56NoOverlay.input, 0)) === "explicit" &&
+        inputBreakpoint(bodyGpt56NoOverlay.input, 1) === undefined,
     );
     const bodyGpt56Assistant = compat.responsesBody(
       "gpt-5.6-sol",
@@ -3217,27 +3223,49 @@ describe("Agent Core Kernel & TUI Harness Suite", () => {
       [],
       { explicitCacheBreakpoint: true, includeEncryptedReasoning: false },
     );
-    // The host overlay precedes its prompt, so the tail is a persisted prompt.
-    // With no earlier input text to mark, the prompt carries the breakpoint:
-    // explicit-only mode caches nothing without one.
+    // With a leading developer item in input, the last user turn stays unmarked
+    // while the developer prefix carries the breakpoint and assistant items are skipped.
     check(
-      "gpt-5.6 breakpoint skips assistant output_text and marks the prompt",
-      inputBreakpoint(bodyGpt56Assistant.input, 0) === undefined &&
-        breakpointMode(inputBreakpoint(bodyGpt56Assistant.input, -1)) === "explicit",
+      "gpt-5.6 breakpoint marks developer prefix and skips assistant output_text",
+      breakpointMode(inputBreakpoint(bodyGpt56Assistant.input, 0)) === "explicit" &&
+        inputBreakpoint(bodyGpt56Assistant.input, 1) === undefined &&
+        inputBreakpoint(bodyGpt56Assistant.input, -1) === undefined,
     );
     const bodyGpt56Solo = compat.responsesBody("gpt-5.6-sol", "sys", [{ role: "user", content: "first prompt" }], [], {
       explicitCacheBreakpoint: true,
       includeEncryptedReasoning: false,
     });
     check(
-      "gpt-5.6 breakpoint marks a session's lone first prompt",
-      breakpointMode(inputBreakpoint(bodyGpt56Solo.input, 0)) === "explicit",
+      "gpt-5.6 breakpoint marks the leading developer item for a first prompt",
+      breakpointMode(inputBreakpoint(bodyGpt56Solo.input, 0)) === "explicit" &&
+        inputBreakpoint(bodyGpt56Solo.input, 1) === undefined,
     );
     const stripped = compat.stripResponsesBreakpoints(bodyGpt56Explicit);
     check(
       "stripResponsesBreakpoints removes options and input markers",
       stripped.prompt_cache_options === undefined &&
-        inputBreakpoint(stripped.input, 0) === undefined,
+        inputBreakpoint(stripped.input, 0) === undefined &&
+        inputBreakpoint(stripped.input, 1) === undefined,
+    );
+    const bodyOpenRouterGpt = compat.responsesBody("openai/gpt-6.2-sol", "sys", [{ role: "user", content: "hi" }], [], {
+      provider: "openrouter",
+    });
+    check(
+      "openrouter gpt responses move system into developer input and omit instructions",
+      bodyOpenRouterGpt.instructions === undefined &&
+        Array.isArray(bodyOpenRouterGpt.input) &&
+        bodyOpenRouterGpt.input[0]?.role === "developer" &&
+        bodyOpenRouterGpt.input[0]?.content?.[0]?.text === "sys",
+    );
+    const bodyCodexStub = compat.responsesBody("gpt-6-astra", "sys", [{ role: "user", content: "hi" }], [], {
+      provider: "openai-codex",
+    });
+    check(
+      "openai-codex responses move system into developer input and keep fallback stub instructions",
+      bodyCodexStub.instructions === "You are a coding agent." &&
+        Array.isArray(bodyCodexStub.input) &&
+        bodyCodexStub.input[0]?.role === "developer" &&
+        bodyCodexStub.input[0]?.content?.[0]?.text === "sys",
     );
     const bodyResponses = compat.responsesBody("gpt-5.6-sol", "sys", [], [], { maxTokens: 32_768, reasoningEffort: "max" });
     check("other responses set max_output_tokens", bodyResponses.max_output_tokens === 32_768);
