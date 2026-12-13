@@ -52,7 +52,7 @@ export const MCP_CATALOG: readonly McpPreset[] = [
     label: "GitHub",
     description: "Repositories, issues, pull requests, and actions on GitHub",
     url: "https://api.githubcopilot.com/mcp/",
-    auth: "oauth-or-bearer",
+    auth: "bearer",
     tokenLabel: "Personal Access Token",
   },
   {

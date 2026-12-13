@@ -34,6 +34,8 @@ export interface McpManagerDeps {
   homeDir?: () => string;
   projectRoot?: () => string;
   openExternal: (url: string) => Promise<void>;
+  resolveGhToken?: () => Promise<string | null>;
+  env?: NodeJS.ProcessEnv;
 }
 
 function cleanToken(raw: unknown): { ok: true; token: string } | { ok: false; error: string } {
@@ -61,16 +63,46 @@ function parseEnvRecord(raw: unknown): Record<string, string> | null {
   return out;
 }
 
+function formatMcpTestError(state: "failed" | "needs-authentication", errorCode: string): string {
+  if (state === "needs-authentication") return "Authentication required";
+  switch (errorCode) {
+    case "MCP_RESPONSE_TOO_LARGE":
+      return "Server response exceeded 4 MB limit";
+    case "MCP_INVALID_RESPONSE":
+      return "Server returned an invalid MCP response";
+    case "MCP_TIMEOUT":
+      return "Connection timed out";
+    case "MCP_HOST_UNAVAILABLE":
+      return "Host could not be resolved or is blocked";
+    case "MCP_INVALID_URL":
+      return "Invalid server URL";
+    case "MCP_CWD_OUTSIDE_PROJECT":
+      return "Working directory is outside the project";
+    case "HTTP_401":
+    case "HTTP_403":
+      return `Authentication failed (${errorCode.replace("_", " ")})`;
+    default: {
+      const httpMatch = /^HTTP_(\d+)$/.exec(errorCode);
+      if (httpMatch) return `Server returned HTTP ${httpMatch[1]}`;
+      return errorCode;
+    }
+  }
+}
+
 export class McpManager {
   private activeAuthAbort: AbortController | null = null;
   private readonly homeDir: () => string;
   private readonly projectRoot: () => string;
   private readonly openExternal: (url: string) => Promise<void>;
+  private readonly resolveGhToken?: () => Promise<string | null>;
+  private readonly env: NodeJS.ProcessEnv;
 
   constructor(deps: McpManagerDeps) {
     this.homeDir = deps.homeDir ?? (() => homedir());
     this.projectRoot = deps.projectRoot ?? (() => homedir());
     this.openExternal = deps.openExternal;
+    this.resolveGhToken = deps.resolveGhToken;
+    this.env = deps.env ?? process.env;
   }
 
   list(): McpOverview {
@@ -165,7 +197,37 @@ export class McpManager {
       return { ok: false, error: "Invalid preset options", overview: this.list() };
     }
     const opts = isRecord(rawOpts) ? rawOpts : {};
-    const authMode = opts.authMode === "token" ? "token" : opts.authMode === "oauth" ? "oauth" : undefined;
+    const authMode = opts.authMode === "token"
+      ? "token"
+      : opts.authMode === "oauth"
+        ? "oauth"
+        : opts.authMode === "gh"
+          ? "gh"
+          : undefined;
+
+    if (authMode === "gh") {
+      if (preset.id !== "github") {
+        return { ok: false, error: "GitHub CLI auth is only available for the GitHub preset", overview: this.list() };
+      }
+      const envToken = (this.env.GITHUB_TOKEN || this.env.GH_TOKEN)?.trim();
+      const rawToken = envToken || (await this.resolveGhToken?.())?.trim() || "";
+      if (!rawToken) {
+        return {
+          ok: false,
+          error: "GitHub CLI not signed in — run `gh auth login` or paste a Personal Access Token",
+          overview: this.list(),
+        };
+      }
+      const checked = cleanToken(rawToken);
+      if (!checked.ok) return { ok: false, error: checked.error, overview: this.list() };
+      const headers = { Authorization: `Bearer ${checked.token}` };
+      const existing = this.list().servers.find((server) => server.name === preset.id);
+      const saved = existing?.transport === "http"
+        ? await this.mutateConfig({ op: "set-headers", name: preset.id, headers })
+        : await this.mutateConfig({ op: "add-http", name: preset.id, url: preset.url, headers });
+      if (!saved.ok) return { ok: false, error: saved.error, overview: this.list() };
+      return { ok: true, overview: this.list() };
+    }
 
     let headers: Record<string, string> | undefined;
     if (authMode === "token" || typeof opts.token === "string") {
@@ -179,6 +241,12 @@ export class McpManager {
       const checked = cleanToken(opts.token);
       if (!checked.ok) return { ok: false, error: checked.error, overview: this.list() };
       headers = { Authorization: `Bearer ${checked.token}` };
+    } else if (preset.auth === "bearer") {
+      return {
+        ok: false,
+        error: `${preset.label} requires a ${preset.tokenLabel ?? "Bearer token"}`,
+        overview: this.list(),
+      };
     }
 
     const saved = await this.mutateConfig({
@@ -375,7 +443,7 @@ export class McpManager {
         state: report.state,
         tools: report.tools,
         errorCode: report.errorCode,
-        error: report.state === "needs-authentication" ? "Authentication required" : report.errorCode,
+        error: formatMcpTestError(report.state, report.errorCode),
       };
     } finally {
       session.shutdown();

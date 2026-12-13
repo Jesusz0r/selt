@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createServer } from "node:http";
 import { done, toolResult } from "../../../agent-core/main/tools.ts";
 import * as mcp from "../../../agent-core/mcp.ts";
+import { SCHEMA_CAP } from "../../../agent-core/mcp/config.ts";
 
 const {
   MCP_RESULT_BYTES,
@@ -444,6 +445,183 @@ describe("Agent Core MCP Protocol, Stability & Bounded Output", () => {
         new Set([vercelCanon]),
       );
       expect(rows[0]).toMatchObject({ name: "vercel", auth: "oauth", transport: "http", url: "https://mcp.vercel.com" });
+    });
+
+    it("accepts ~450 KiB SSE tools/list responses and surfaces MCP_RESPONSE_TOO_LARGE above 4 MiB", async () => {
+      const originalTestFlag = process.env.SELT_CORE_TEST;
+      process.env.SELT_CORE_TEST = "1";
+      const largeTools = Array.from({ length: 160 }, (_, idx) => ({
+        name: `tool_${idx}`,
+        description: "d".repeat(2_800),
+        inputSchema: { type: "object", properties: { q: { type: "string" } } },
+      }));
+      const server = createServer((req, res) => {
+        let raw = "";
+        req.on("data", (chunk) => { raw += chunk; });
+        req.on("end", () => {
+          const request = JSON.parse(raw || "{}");
+          if (req.url === "/huge" && request.method === "tools/list") {
+            const payload = `${"x".repeat(4 * 1024 * 1024 + 512)}`;
+            res.writeHead(200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(payload)) });
+            res.end(payload);
+            return;
+          }
+          const result = request.method === "tools/list"
+            ? { tools: largeTools }
+            : { protocolVersion: mcp.MCP_PROTOCOL, capabilities: {}, serverInfo: { name: "large", version: "1" } };
+          const sse = `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n\n`;
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(sse);
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("loopback server did not bind");
+        const port = address.port;
+        const session = await mcp.startMcp(
+          [
+            { name: "large-ok", args: [], env: {}, url: `http://127.0.0.1:${port}/ok` },
+            { name: "too-big", args: [], env: {}, url: `http://127.0.0.1:${port}/huge` },
+          ],
+          { projectRoot: ".", confineCwd: () => "." },
+        );
+        const okRow = session.servers.find((s) => s.name === "large-ok");
+        const hugeRow = session.servers.find((s) => s.name === "too-big");
+        expect(okRow).toMatchObject({ name: "large-ok", state: "connected", tools: 160 });
+        expect(session.tools.length).toBeLessThanOrEqual(MAX_MCP_TOOLS);
+        expect(hugeRow).toEqual({ name: "too-big", tools: 0, state: "failed", errorCode: "MCP_RESPONSE_TOO_LARGE" });
+        session.shutdown();
+      } finally {
+        server.close();
+        if (originalTestFlag === undefined) delete process.env.SELT_CORE_TEST;
+        else process.env.SELT_CORE_TEST = originalTestFlag;
+      }
+    });
+
+    it("negotiates Streamable HTTP protocolVersion without pre-init header, orders notifications/initialized, preserves long session IDs, and formats HTTP 400 cleanly", async () => {
+      const originalTestFlag = process.env.SELT_CORE_TEST;
+      process.env.SELT_CORE_TEST = "1";
+      const longSessionId = `sid-${"a".repeat(256)}`;
+      const seen: Array<{ method: string; protocolHeader: string | undefined; sessionHeader: string | undefined; bodyProtocol: unknown }> = [];
+      let initializedCompleted = false;
+      const server = createServer((req, res) => {
+        let raw = "";
+        req.on("data", (chunk) => { raw += chunk; });
+        req.on("end", () => {
+          if (req.url === "/bad400") {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32022, message: "Unsupported/unrecognized protocol version" } }));
+            return;
+          }
+          const request = JSON.parse(raw || "{}");
+          const protocolHeader = req.headers["mcp-protocol-version"];
+          const sessionHeader = req.headers["mcp-session-id"];
+          seen.push({
+            method: String(request.method ?? ""),
+            protocolHeader: typeof protocolHeader === "string" ? protocolHeader : undefined,
+            sessionHeader: typeof sessionHeader === "string" ? sessionHeader : undefined,
+            bodyProtocol: request.params?.protocolVersion,
+          });
+          if (request.method === "initialize") {
+            res.writeHead(200, { "content-type": "application/json", "mcp-session-id": longSessionId });
+            res.end(JSON.stringify({
+              jsonrpc: "2.0",
+              id: request.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "negotiate", version: "1" } },
+            }));
+            return;
+          }
+          if (request.method === "notifications/initialized") {
+            setTimeout(() => {
+              initializedCompleted = true;
+              res.writeHead(202);
+              res.end();
+            }, 30);
+            return;
+          }
+          expect(initializedCompleted).toBe(true);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: { tools: [{ name: "ping", description: "Ping", inputSchema: { type: "object", properties: {} } }] },
+          }));
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("loopback server did not bind");
+        const port = address.port;
+        const session = await mcp.startMcp(
+          [
+            { name: "ok", args: [], env: {}, url: `http://127.0.0.1:${port}/ok` },
+            { name: "stripe", args: [], env: {}, url: `http://127.0.0.1:${port}/bad400` },
+          ],
+          { projectRoot: ".", confineCwd: () => "." },
+        );
+        expect(seen).toEqual([
+          { method: "initialize", protocolHeader: undefined, sessionHeader: undefined, bodyProtocol: mcp.MCP_PROTOCOL },
+          { method: "notifications/initialized", protocolHeader: "2025-03-26", sessionHeader: longSessionId, bodyProtocol: undefined },
+          { method: "tools/list", protocolHeader: "2025-03-26", sessionHeader: longSessionId, bodyProtocol: undefined },
+        ]);
+        expect(session.servers.find((s) => s.name === "ok")).toEqual({ name: "ok", state: "connected", tools: 1 });
+        expect(session.servers.find((s) => s.name === "stripe")).toEqual({
+          name: "stripe",
+          state: "failed",
+          tools: 0,
+          errorCode: "HTTP_400",
+        });
+        expect(session.notes).toContain("mcp stripe: HTTP 400");
+        expect(session.notes.some((n) => n.includes("mcp stripe: mcp stripe"))).toBe(false);
+        session.shutdown();
+      } finally {
+        server.close();
+        if (originalTestFlag === undefined) delete process.env.SELT_CORE_TEST;
+        else process.env.SELT_CORE_TEST = originalTestFlag;
+      }
+    });
+
+    it("accepts ~24 KiB schemas through discovery without truncation, still caps above SCHEMA_CAP, and collapses bulk invalid-schema notes", () => {
+      const schema24k = {
+        type: "object",
+        properties: Object.fromEntries(
+          Array.from({ length: 120 }, (_, i) => [`field_${i}`, { type: "string", description: "d".repeat(140) }]),
+        ),
+      };
+      const encoded24k = JSON.stringify(schema24k);
+      expect(Buffer.byteLength(encoded24k, "utf8")).toBeGreaterThan(20 * 1024);
+      expect(Buffer.byteLength(encoded24k, "utf8")).toBeLessThan(SCHEMA_CAP);
+      expect(mcp.normalizeInputSchema(schema24k).ok).toBe(true);
+
+      const largeTool = tool({ server: "vercel", original: "update_flag", input_schema: schema24k });
+      const selected = selectMcpTools([largeTool]);
+      expect(selected).toHaveLength(1);
+      const result = done(
+        { id: "search", name: "search_mcp_tools", input: { query: "update_flag" } },
+        mcp.searchMcpTools(selected, { query: "update_flag" }),
+      );
+      expect(result.bounded?.truncated).toBe(false);
+      const page = JSON.parse(String(result.result.content));
+      expect(page.tools).toHaveLength(1);
+      expect(page.tools[0].input_schema).toEqual(selected[0]!.input_schema);
+
+      const overCapSchema = { type: "object", description: "x".repeat(SCHEMA_CAP + 64) };
+      expect(mcp.normalizeInputSchema(overCapSchema)).toEqual({
+        ok: false,
+        error: "mcp schema exceeds the byte cap",
+      });
+
+      const fiveBadTools = Array.from({ length: 5 }, (_, idx) =>
+        tool({ server: "noisy", original: `bad_${idx}`, input_schema: overCapSchema }),
+      );
+      const discovered = normalizeMcpDiscovery(fiveBadTools);
+      expect(discovered.tools).toEqual([]);
+      expect(discovered.conflicts).toHaveLength(1);
+      expect(discovered.conflicts[0]).toContain('mcp schema invalid for 5 tools on "noisy"');
+      expect(discovered.conflicts[0]).toContain("+2 more");
+      expect(discovered.conflicts[0]).toContain("mcp schema exceeds the byte cap");
     });
   });
 });

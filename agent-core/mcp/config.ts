@@ -14,9 +14,9 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const MAX_MCP_SERVERS = 8;
 
-export const MAX_MCP_TOOLS = 32;
+export const MAX_MCP_TOOLS = 512;
 
-export const MAX_MCP_TOOL_BYTES = 64 * 1024;
+export const MAX_MCP_TOOL_BYTES = 4 * 1024 * 1024;
 
 export const MAX_MCP_JSON_BYTES = 64 * 1024;
 
@@ -26,9 +26,11 @@ export const MCP_CALL_MS = 60_000;
 
 export const MCP_RESULT_BYTES = 20 * 1024;
 
-export const MCP_PROTOCOL = "2024-11-05";
+export const MCP_PROTOCOL = "2025-06-18";
 
-export const MCP_HTTP_BODY_BYTES = 256 * 1024;
+export const MCP_HTTP_BODY_BYTES = 4 * 1024 * 1024;
+
+export const MCP_OAUTH_BODY_BYTES = 256 * 1024;
 
 
 export type McpServerConfig = {
@@ -42,7 +44,7 @@ export type McpServerConfig = {
 };
 
 
-export const SCHEMA_CAP = 8 * 1024;
+export const SCHEMA_CAP = 56 * 1024;
 
 export const SCHEMA_MAX_DEPTH = 64;
 

@@ -5,7 +5,7 @@ import type { McpSession } from "./client.ts";
 import { mcpDiscoveryDeclared } from "../tool-eligibility.ts";
 import { mcpToolDefs, type McpClientTool } from "./tools.ts";
 
-const SEARCH_PAGE_BYTES = 18 * 1024;
+const SEARCH_PAGE_BYTES = 63 * 1024;
 const SEARCH_PAGE_TOOLS = 2;
 
 const DISCOVERY_TOOLS: Array<Record<string, unknown>> = [
@@ -59,8 +59,9 @@ export function searchMcpTools(catalog: readonly McpClientTool[], input: unknown
   for (const { tool } of matches.slice(offset, offset + SEARCH_PAGE_TOOLS)) {
     const definition = mcpToolDefs([tool])[0]!;
     const size = Buffer.byteLength(JSON.stringify(definition), "utf8");
-    // Selection caps each schema at 8 KiB and description at 1024 characters;
-    // one complete definition always fits. Never truncate a JSON schema.
+    // Selection caps each schema at 56 KiB and description at 1024 characters;
+    // one complete definition always fits within the 63 KiB page cap under
+    // the 64 KiB tool-result budget. Never truncate a JSON schema.
     if (bytes + size > SEARCH_PAGE_BYTES) break;
     definitions.push(definition);
     bytes += size;

@@ -13,7 +13,7 @@ import { durableAtomicWrite } from "../../shared/durable-write.ts";
 import { isRecord } from "../../shared/guards.ts";
 import { policyRequest } from "../main/policy-fetch.ts";
 import { outboundUrlError } from "../main/url.ts";
-import { MAX_MCP_JSON_BYTES, MCP_HANDSHAKE_MS, MCP_HTTP_BODY_BYTES, MCP_PROTOCOL, canonicalMcpResourceUrl, userMcpAuthPath } from "./config.ts";
+import { MAX_MCP_JSON_BYTES, MCP_HANDSHAKE_MS, MCP_OAUTH_BODY_BYTES, MCP_PROTOCOL, canonicalMcpResourceUrl, userMcpAuthPath } from "./config.ts";
 import { readCappedHttpBody } from "./http-body.ts";
 
 const DEFAULT_OAUTH_TIMEOUT_MS = 3 * 60 * 1000;
@@ -146,7 +146,7 @@ async function fetchJsonChecked(
     body: init.body,
     signal: mergeSignal(init.signal),
   });
-  const text = await readCappedHttpBody(res, MCP_HTTP_BODY_BYTES, init.label);
+  const text = await readCappedHttpBody(res, MCP_OAUTH_BODY_BYTES, init.label);
   if (res.status < 200 || res.status >= 300) return { status: res.status, json: null };
   try {
     const parsed = JSON.parse(text) as unknown;
@@ -165,7 +165,6 @@ async function probeChallengeHeader(serverUrl: string, signal?: AbortSignal): Pr
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
-        "mcp-protocol-version": MCP_PROTOCOL,
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -241,6 +240,7 @@ type AuthorizationServerMetadata = {
   authorizationEndpoint: string;
   tokenEndpoint: string;
   registrationEndpoint?: string;
+  supportsOfflineAccess?: boolean;
 };
 
 async function discoverAuthorizationServer(
@@ -275,7 +275,18 @@ async function discoverAuthorizationServer(
       }
       const regEpRaw = typeof res.json.registration_endpoint === "string" ? res.json.registration_endpoint.trim() : "";
       const registrationEndpoint = regEpRaw && !outboundUrlError(regEpRaw) ? regEpRaw : undefined;
-      return { authorizationEndpoint: authEp, tokenEndpoint: tokenEp, registrationEndpoint };
+      const scopesSupported = Array.isArray(res.json.scopes_supported) ? res.json.scopes_supported : null;
+      const grantsSupported = Array.isArray(res.json.grant_types_supported) ? res.json.grant_types_supported : null;
+      const supportsOfflineAccess = Boolean(
+        scopesSupported?.includes("offline_access")
+        && (!grantsSupported || grantsSupported.includes("refresh_token")),
+      );
+      return {
+        authorizationEndpoint: authEp,
+        tokenEndpoint: tokenEp,
+        registrationEndpoint,
+        ...(supportsOfflineAccess ? { supportsOfflineAccess: true } : {}),
+      };
     } catch (err) {
       if (err instanceof Error && err.message.includes("PKCE S256")) throw err;
     }
@@ -469,6 +480,12 @@ export async function authenticateMcpServer(opts: {
     const callback = await startLoopbackCallback(state, timeoutMs, opts.signal);
     callbackClose = callback.close;
 
+    const scopeTokens = (resourceInfo.scope ?? "").split(/\s+/).filter(Boolean);
+    if (asMeta.supportsOfflineAccess && !scopeTokens.includes("offline_access")) {
+      scopeTokens.push("offline_access");
+    }
+    const requestedScope = scopeTokens.length > 0 ? scopeTokens.join(" ") : undefined;
+
     const registered = await registerDynamicClient(asMeta.registrationEndpoint, callback.redirectUri, opts.signal);
     const authUrl = new URL(asMeta.authorizationEndpoint);
     authUrl.searchParams.set("response_type", "code");
@@ -478,7 +495,7 @@ export async function authenticateMcpServer(opts: {
     authUrl.searchParams.set("code_challenge_method", "S256");
     authUrl.searchParams.set("state", state);
     authUrl.searchParams.set("resource", resourceInfo.resource);
-    if (resourceInfo.scope) authUrl.searchParams.set("scope", resourceInfo.scope);
+    if (requestedScope) authUrl.searchParams.set("scope", requestedScope);
 
     const authUrlStr = authUrl.toString();
     const authUrlErr = outboundUrlError(authUrlStr);
@@ -513,7 +530,7 @@ export async function authenticateMcpServer(opts: {
       accessToken: exchanged.accessToken,
       ...(exchanged.refreshToken ? { refreshToken: exchanged.refreshToken } : {}),
       ...(exchanged.expiresAtMs ? { expiresAtMs: exchanged.expiresAtMs } : {}),
-      ...(exchanged.scope ? { scope: exchanged.scope } : resourceInfo.scope ? { scope: resourceInfo.scope } : {}),
+      ...(exchanged.scope ? { scope: exchanged.scope } : requestedScope ? { scope: requestedScope } : {}),
     };
     await updateMcpAuthStore(userMcpAuthPath(opts.homeDir), (store) => {
       store[canonicalUrl] = record;

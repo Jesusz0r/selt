@@ -213,14 +213,14 @@ export class McpSettingsPane {
     }
 
     if (overview.servers.length > 0) {
-      content.appendChild(this.renderConfiguredGroup(overview.servers));
+      content.appendChild(this.renderConfiguredGroup(overview.servers, overview.presets));
     }
 
     content.appendChild(this.renderPresetsGroup(overview.presets, overview.servers));
     content.appendChild(this.renderCustomGroup());
   }
 
-  private renderConfiguredGroup(servers: McpServerView[]): HTMLElement {
+  private renderConfiguredGroup(servers: McpServerView[], presets: McpPresetInfo[]): HTMLElement {
     const group = this.group("Configured");
     const list = document.createElement("div");
     list.className = "settings-mcp-list";
@@ -273,22 +273,45 @@ export class McpSettingsPane {
       actions.className = "settings-mcp-row-actions";
 
       if (server.transport === "http" && server.url) {
-        if (server.auth === "oauth") {
-          actions.appendChild(this.btn("Sign out", () => {
-            void this.runAction(() => window.selt.mcpLogout(server.name), { okMessage: `Signed out of ${server.name}.` });
-          }));
+        const preset = presets.find((p) => p.id === server.name.toLowerCase());
+        if (preset?.auth === "bearer") {
+          if (preset.id === "github" && server.auth === "none") {
+            actions.appendChild(this.btn("Use gh CLI", () => {
+              void this.runAction(() => window.selt.mcpAddPreset("github", { authMode: "gh" }), {
+                okMessage: "GitHub configured from gh CLI.",
+              });
+            }, { primary: true }));
+          }
+          actions.appendChild(this.btn(server.auth === "none" ? "Set token" : "Token", () => {
+            this.tokenEditorTarget = this.tokenEditorTarget === server.name ? null : server.name;
+            this.render();
+          }, { primary: server.auth === "none" && preset.id !== "github" }));
         } else {
-          actions.appendChild(this.btn(server.auth === "header" ? "OAuth" : "Sign in", () => {
-            void this.runAction(() => window.selt.mcpAuth(server.name), {
-              okMessage: `Signed in to ${server.name}.`,
-              authName: server.name,
-            });
+          if (server.auth === "oauth") {
+            if (tested?.state === "needs-authentication") {
+              actions.appendChild(this.btn("Sign in", () => {
+                void this.runAction(() => window.selt.mcpAuth(server.name), {
+                  okMessage: `Signed in to ${server.name}.`,
+                  authName: server.name,
+                });
+              }, { primary: true }));
+            }
+            actions.appendChild(this.btn("Sign out", () => {
+              void this.runAction(() => window.selt.mcpLogout(server.name), { okMessage: `Signed out of ${server.name}.` });
+            }));
+          } else {
+            actions.appendChild(this.btn(server.auth === "header" ? "OAuth" : "Sign in", () => {
+              void this.runAction(() => window.selt.mcpAuth(server.name), {
+                okMessage: `Signed in to ${server.name}.`,
+                authName: server.name,
+              });
+            }));
+          }
+          actions.appendChild(this.btn("Token", () => {
+            this.tokenEditorTarget = this.tokenEditorTarget === server.name ? null : server.name;
+            this.render();
           }));
         }
-        actions.appendChild(this.btn("Token", () => {
-          this.tokenEditorTarget = this.tokenEditorTarget === server.name ? null : server.name;
-          this.render();
-        }));
       }
 
       if (!server.disabled && server.transport !== "invalid") {
@@ -366,7 +389,15 @@ export class McpSettingsPane {
       label.textContent = preset.label;
       const badge = document.createElement("span");
       badge.className = `settings-mcp-pill${existing ? " is-ok" : " is-muted"}`;
-      badge.textContent = existing ? "Added" : preset.auth === "oauth" ? "OAuth" : "OAuth / Token";
+      badge.textContent = existing
+        ? "Added"
+        : preset.auth === "oauth"
+          ? "OAuth"
+          : preset.auth === "bearer"
+            ? "Token"
+            : preset.auth === "none"
+              ? "No auth"
+              : "OAuth / Token";
       head.append(label, badge);
 
       const desc = document.createElement("p");
@@ -376,26 +407,70 @@ export class McpSettingsPane {
       actions.className = "settings-mcp-preset-actions";
 
       if (!existing) {
-        actions.appendChild(this.btn("Connect", () => {
-          void this.runAction(() => window.selt.mcpAddPreset(preset.id, { authMode: "oauth" }), {
-            okMessage: `${preset.label} added and authorized.`,
-            authName: preset.label,
-          });
-        }, { primary: true }));
+        if (preset.auth === "bearer") {
+          if (preset.id === "github") {
+            actions.appendChild(this.btn("Use gh CLI", () => {
+              void this.runAction(() => window.selt.mcpAddPreset("github", { authMode: "gh" }), {
+                okMessage: "GitHub added from gh CLI.",
+              });
+            }, { primary: true }));
+            actions.appendChild(this.btn("Use token", () => {
+              this.presetTokenTarget = this.presetTokenTarget === preset.id ? null : preset.id;
+              this.render();
+            }));
+          } else {
+            actions.appendChild(this.btn("Use token", () => {
+              this.presetTokenTarget = this.presetTokenTarget === preset.id ? null : preset.id;
+              this.render();
+            }, { primary: true }));
+          }
+        } else if (preset.auth === "none") {
+          actions.appendChild(this.btn("Add", () => {
+            void this.runAction(() => window.selt.mcpAddPreset(preset.id), {
+              okMessage: `${preset.label} added.`,
+            });
+          }, { primary: true }));
+        } else {
+          actions.appendChild(this.btn("Connect", () => {
+            void this.runAction(() => window.selt.mcpAddPreset(preset.id, { authMode: "oauth" }), {
+              okMessage: `${preset.label} added and authorized.`,
+              authName: preset.label,
+            });
+          }, { primary: true }));
 
-        if (preset.auth === "oauth-or-bearer") {
-          actions.appendChild(this.btn("Use token", () => {
-            this.presetTokenTarget = this.presetTokenTarget === preset.id ? null : preset.id;
-            this.render();
-          }));
+          if (preset.auth === "oauth-or-bearer") {
+            actions.appendChild(this.btn("Use token", () => {
+              this.presetTokenTarget = this.presetTokenTarget === preset.id ? null : preset.id;
+              this.render();
+            }));
+          }
         }
       } else if (existing.auth === "none") {
-        actions.appendChild(this.btn("Sign in", () => {
-          void this.runAction(() => window.selt.mcpAuth(existing.name), {
-            okMessage: `Signed in to ${preset.label}.`,
-            authName: preset.label,
-          });
-        }, { primary: true }));
+        if (preset.auth === "bearer") {
+          if (preset.id === "github") {
+            actions.appendChild(this.btn("Use gh CLI", () => {
+              void this.runAction(() => window.selt.mcpAddPreset("github", { authMode: "gh" }), {
+                okMessage: "GitHub configured from gh CLI.",
+              });
+            }, { primary: true }));
+            actions.appendChild(this.btn("Use token", () => {
+              this.presetTokenTarget = this.presetTokenTarget === preset.id ? null : preset.id;
+              this.render();
+            }));
+          } else {
+            actions.appendChild(this.btn("Set token", () => {
+              this.presetTokenTarget = this.presetTokenTarget === preset.id ? null : preset.id;
+              this.render();
+            }, { primary: true }));
+          }
+        } else {
+          actions.appendChild(this.btn("Sign in", () => {
+            void this.runAction(() => window.selt.mcpAuth(existing.name), {
+              okMessage: `Signed in to ${preset.label}.`,
+              authName: preset.label,
+            });
+          }, { primary: true }));
+        }
       } else {
         const addedHost = document.createElement("small");
         addedHost.className = "settings-mcp-meta";
@@ -405,12 +480,18 @@ export class McpSettingsPane {
 
       card.append(head, desc, actions);
 
-      if (!existing && this.presetTokenTarget === preset.id) {
+      if (this.presetTokenTarget === preset.id && (!existing || (existing.auth === "none" && preset.auth === "bearer"))) {
         const placeholder = preset.tokenLabel ? `Paste ${preset.tokenLabel}` : "Paste Bearer token";
         card.appendChild(this.renderTokenInlineEditor(placeholder, (token) => {
-          void this.runAction(() => window.selt.mcpAddPreset(preset.id, { authMode: "token", token }), {
-            okMessage: `${preset.label} added.`,
-          });
+          if (existing) {
+            void this.runAction(() => window.selt.mcpSetToken(existing.name, token), {
+              okMessage: `Saved token for ${preset.label}.`,
+            });
+          } else {
+            void this.runAction(() => window.selt.mcpAddPreset(preset.id, { authMode: "token", token }), {
+              okMessage: `${preset.label} added.`,
+            });
+          }
         }, () => {
           this.presetTokenTarget = null;
           this.render();

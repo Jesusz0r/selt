@@ -218,7 +218,13 @@ export function formatMcpPresets(entries: readonly McpInventoryEntry[]): string 
   const lines = MCP_CATALOG.map((preset) => {
     const existing = byName.get(preset.id);
     const status = existing ? (existing.disabled ? "disabled" : `added (${existing.auth})`) : "available";
-    const authLabel = preset.auth === "oauth" ? "OAuth 2.1" : "OAuth 2.1 or --token";
+    const authLabel = preset.auth === "oauth"
+      ? "OAuth 2.1"
+      : preset.auth === "bearer"
+        ? "Token (--token)"
+        : preset.auth === "none"
+          ? "No auth"
+          : "OAuth 2.1 or --token";
     return `  ${preset.id.padEnd(11)} ${preset.label.padEnd(11)} [${status}]  ${authLabel}  ${preset.url}\n    ${preset.description}`;
   });
   return [

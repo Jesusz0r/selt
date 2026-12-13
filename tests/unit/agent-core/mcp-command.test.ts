@@ -179,6 +179,9 @@ describe("/mcp config", () => {
     expect(formatted).toContain("vercel");
     expect(formatted).toContain("[added (header)]");
     expect(formatted).not.toContain("hidden-secret");
+    const githubLine = formatted.split("\n").find((line) => line.trimStart().startsWith("github "));
+    expect(githubLine).toContain("Token (--token)");
+    expect(githubLine).not.toContain("OAuth 2.1");
     expect(MCP_CATALOG.map((p) => p.id)).toEqual(["railway", "vercel", "cloudflare", "stripe", "github", "supabase"]);
   });
 

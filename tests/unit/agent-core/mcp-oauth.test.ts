@@ -253,4 +253,88 @@ describe("MCP OAuth 2.1 (RFC 9728 + RFC 8414 + RFC 7591 + PKCE)", () => {
       scope: "mcp:tools",
     });
   });
+
+  it("appends offline_access once when advertised by AS metadata alongside refresh_token grant", async () => {
+    process.env.SELT_CORE_TEST = "1";
+    const home = mkdtempSync(join(tmpdir(), "mcp-oauth-offline-"));
+    roots.push(home);
+    let prScopes = ["openid"];
+    let lastChallenge = "";
+    const seenScopes: Array<string | null> = [];
+
+    const srv = createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c as Uint8Array));
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+      if (req.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({
+          resource: `${origin}/mcp`,
+          authorization_servers: [origin],
+          scopes_supported: prScopes,
+        }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/.well-known/oauth-authorization-server") {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({
+          issuer: origin,
+          authorization_endpoint: `${origin}/oauth/authorize`,
+          token_endpoint: `${origin}/oauth/token`,
+          registration_endpoint: `${origin}/oauth/register`,
+          code_challenge_methods_supported: ["S256"],
+          scopes_supported: ["openid", "offline_access"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+        }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/oauth/register") {
+        const reg = JSON.parse(bodyText) as { redirect_uris?: string[] };
+        res.statusCode = 201;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ client_id: "dyn-offline", redirect_uris: reg.redirect_uris ?? [] }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/oauth/token") {
+        const form = new URLSearchParams(bodyText);
+        const expected = createHash("sha256").update(form.get("code_verifier") ?? "").digest("base64url");
+        if (expected !== lastChallenge) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ error: "invalid_grant" }));
+          return;
+        }
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ access_token: "access-off", refresh_token: "refresh-off", expires_in: 3600 }));
+        return;
+      }
+      res.statusCode = 401;
+      res.setHeader("www-authenticate", `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`);
+      res.end();
+    });
+    servers.push(srv);
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const port = (srv.address() as { port: number }).port;
+    const mcpUrl = `http://127.0.0.1:${port}/mcp`;
+
+    const runAuth = () => authenticateMcpServer({
+      homeDir: home,
+      serverUrl: mcpUrl,
+      timeoutMs: 5_000,
+      openUrl: async (authUrl) => {
+        const parsed = new URL(authUrl);
+        seenScopes.push(parsed.searchParams.get("scope"));
+        lastChallenge = parsed.searchParams.get("code_challenge")!;
+        await fetch(`${parsed.searchParams.get("redirect_uri")}?code=ok&state=${encodeURIComponent(parsed.searchParams.get("state")!)}`);
+      },
+    });
+
+    expect(await runAuth()).toEqual({ ok: true });
+    prScopes = ["openid", "offline_access"];
+    expect(await runAuth()).toEqual({ ok: true });
+    expect(seenScopes).toEqual(["openid offline_access", "openid offline_access"]);
+    expect(readMcpAuthStore(userMcpAuthPath(home))[canonicalMcpResourceUrl(mcpUrl)!]?.scope).toBe("openid offline_access");
+  });
 });

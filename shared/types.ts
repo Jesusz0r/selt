@@ -1270,7 +1270,7 @@ export interface SeltBridge {
 
   // MCP servers & OAuth
   mcpList(): Promise<McpOverview>;
-  mcpAddPreset(presetId: string, opts?: { authMode?: "oauth" | "token"; token?: string }): Promise<McpActionResult>;
+  mcpAddPreset(presetId: string, opts?: { authMode?: "oauth" | "token" | "gh"; token?: string }): Promise<McpActionResult>;
   mcpAddCustom(input: McpAddCustomInput): Promise<McpActionResult>;
   mcpToggle(name: string, enabled: boolean): Promise<McpActionResult>;
   mcpRemove(name: string): Promise<McpActionResult>;

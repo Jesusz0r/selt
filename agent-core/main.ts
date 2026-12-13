@@ -2652,6 +2652,11 @@ function startMcpCommand(line: string): void {
       showPrompt();
       return;
     }
+    if (!parsed.token && preset.auth === "bearer") {
+      out(`(${preset.label} requires a ${preset.tokenLabel ?? "Bearer token"}; run /mcp add ${preset.id} --token <token>)\n`);
+      showPrompt();
+      return;
+    }
     const edited = editMcpConfig(file.value, {
       op: "add-http",
       name: preset.id,

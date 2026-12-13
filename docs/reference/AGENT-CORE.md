@@ -703,7 +703,7 @@ MCP is a stdio client, not a plugin surface. Servers come from the user-owned
 `~/.selt/agent/mcp.json`. The kernel does not execute project-owned MCP
 configuration. It spawns user servers at process start, lists tools once,
 prefixes names `mcp_<server>_<tool>`, and freezes a bounded server catalog
-(32 tools, 64 KiB of definitions) for that session. Server schemas are not
+(512 tools, 4 MiB of definitions) for that session. Server schemas are not
 sent in the provider tool prefix. When a catalog is available, the prefix
 contains only `search_mcp_tools` and `call_mcp_tool` alongside the built-ins.
 Search returns up to two complete schemas per page; an empty query browses,

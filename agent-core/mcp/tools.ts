@@ -154,7 +154,13 @@ function mcpConflictNote(tool: McpClientTool, variants: number): string {
 }
 
 
-function cloneMcpTool(tool: McpClientTool): { tool: McpClientTool } | { error: string } | null {
+type SchemaError = {
+  server: string;
+  original: string;
+  reason: string;
+};
+
+function cloneMcpTool(tool: McpClientTool): { tool: McpClientTool } | { schemaError: SchemaError } | null {
   if (!tool || typeof tool !== "object") return null;
   const server = typeof tool.server === "string" ? tool.server : "";
   const original = typeof tool.original === "string"
@@ -163,8 +169,7 @@ function cloneMcpTool(tool: McpClientTool): { tool: McpClientTool } | { error: s
   if (!server || !original) return null;
   const schema = normalizeInputSchema(tool.input_schema);
   if (!schema.ok) {
-    const label = JSON.stringify(`${server.slice(0, 96)}/${original.slice(0, 128)}`);
-    return { error: `mcp schema invalid for ${label}: ${schema.error}` };
+    return { schemaError: { server, original, reason: schema.error } };
   }
   return {
     tool: {
@@ -191,14 +196,31 @@ export function normalizeMcpDiscovery(discovered: readonly McpClientTool[]): {
 } {
   const candidates: McpClientTool[] = [];
   const conflicts: string[] = [];
+  const schemaErrorsByServer = new Map<string, SchemaError[]>();
   for (const raw of discovered) {
     const copy = cloneMcpTool(raw);
     if (!copy) continue;
-    if ("error" in copy) {
-      conflicts.push(copy.error);
+    if ("schemaError" in copy) {
+      const list = schemaErrorsByServer.get(copy.schemaError.server) ?? [];
+      list.push(copy.schemaError);
+      schemaErrorsByServer.set(copy.schemaError.server, list);
       continue;
     }
     candidates.push(copy.tool);
+  }
+  for (const [server, errors] of schemaErrorsByServer) {
+    if (errors.length <= 3) {
+      for (const err of errors) {
+        const label = JSON.stringify(`${err.server.slice(0, 96)}/${err.original.slice(0, 128)}`);
+        conflicts.push(`mcp schema invalid for ${label}: ${err.reason}`);
+      }
+      continue;
+    }
+    const sample = errors.slice(0, 3).map((err) => JSON.stringify(err.original.slice(0, 128))).join(", ");
+    const rest = errors.length - 3;
+    conflicts.push(
+      `mcp schema invalid for ${errors.length} tools on ${JSON.stringify(server.slice(0, 96))} (${sample}, +${rest} more): ${errors[0]!.reason}`,
+    );
   }
   candidates.sort(compareMcpTools);
 

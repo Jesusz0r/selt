@@ -3484,10 +3484,12 @@ describe("Agent Core Kernel & TUI Harness Suite", () => {
           { name: "echo", description: "echo", input_schema: {}, server: "x", original: "echo" },
         ]).length === 1,
     );
-    const manyMcpTools = Array.from({ length: 20 }, (_, i) => ({
+    const schemaSize = 50_000;
+    const manyCount = Math.ceil(mcp.MAX_MCP_TOOL_BYTES / schemaSize) + 4;
+    const manyMcpTools = Array.from({ length: manyCount }, (_, i) => ({
       name: `tool_${i}`,
       description: "x".repeat(1000),
-      input_schema: { type: "object", description: "y".repeat(7000) },
+      input_schema: { type: "object", description: "y".repeat(schemaSize) },
       server: "large",
       original: `tool_${i}`,
     }));
@@ -3767,9 +3769,10 @@ describe("Agent Core Kernel & TUI Harness Suite", () => {
     );
     redirMcp.shutdown();
     redirStub.close();
+    const { MCP_HTTP_BODY_BYTES } = await import("../../../agent-core/mcp/config.ts");
     const hugeStub = createServer((_req, res) => {
       res.setHeader("content-type", "application/json");
-      res.end(`${"x".repeat(300 * 1024)}`);
+      res.end(`${"x".repeat(MCP_HTTP_BODY_BYTES + 512)}`);
     });
     await new Promise<void>((resolve) => hugeStub.listen(0, "127.0.0.1", resolve));
     const hugeAddress = hugeStub.address();

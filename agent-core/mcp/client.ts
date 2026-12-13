@@ -11,7 +11,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { homedir } from "node:os";
 import { MAX_MCP_SERVERS, MCP_CALL_MS, MCP_HANDSHAKE_MS, MCP_HTTP_BODY_BYTES, MCP_PROTOCOL, mcpHttpUrlError, parseHeaderMap } from "./config.ts";
 import type { McpServerConfig } from "./config.ts";
-import { readCappedHttpBody } from "./http-body.ts";
+import { McpHttpBodyError, readCappedHttpBody } from "./http-body.ts";
 import { mcpOAuthTokenForRequest } from "./oauth.ts";
 import { createMcpContinuation, mcpErrorResult, normalizeMcpCallResult } from "./results.ts";
 import type { McpCallResult, McpCancellationScope } from "./results.ts";
@@ -31,8 +31,8 @@ export class McpTransportError extends Error {
 
 export class McpHttpStatusError extends Error {
   readonly status: number;
-  constructor(name: string, status: number) {
-    super(`mcp ${name} HTTP ${status}`);
+  constructor(_name: string, status: number) {
+    super(`HTTP ${status}`);
     this.name = "McpHttpStatusError";
     this.status = status;
   }
@@ -43,13 +43,17 @@ export type McpServerState = "connected" | "failed" | "needs-authentication";
 
 const MCP_NODE_ERROR_CODES = ["ENOENT", "EACCES", "EPERM", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EPIPE"] as const;
 type McpFailureCode = typeof MCP_NODE_ERROR_CODES[number] | `HTTP_${number}`
-  | "MCP_TIMEOUT" | "MCP_INTERRUPTED" | "MCP_INVALID_URL" | "MCP_HOST_UNAVAILABLE" | "MCP_CWD_OUTSIDE_PROJECT" | "MCP_CONNECT_FAILED";
+  | "MCP_TIMEOUT" | "MCP_INTERRUPTED" | "MCP_INVALID_URL" | "MCP_HOST_UNAVAILABLE" | "MCP_CWD_OUTSIDE_PROJECT"
+  | "MCP_RESPONSE_TOO_LARGE" | "MCP_INVALID_RESPONSE" | "MCP_CONNECT_FAILED";
 type McpConnectionStatus = { state: "connected" }
   | { state: Exclude<McpServerState, "connected">; errorCode: McpFailureCode };
 
 /** Messages, stderr and arbitrary error codes can contain credentials. */
 function connectionFailureCode(error: unknown): McpFailureCode {
   if (error instanceof McpHttpStatusError) return `HTTP_${error.status}`;
+  if (error instanceof McpHttpBodyError) {
+    return error.kind === "too-large" ? "MCP_RESPONSE_TOO_LARGE" : "MCP_INVALID_RESPONSE";
+  }
   if (error instanceof McpTransportError) return error.why === "timeout" ? "MCP_TIMEOUT" : "MCP_INTERRUPTED";
   const code = errorCode(error);
   return MCP_NODE_ERROR_CODES.find(known => known === code) ?? "MCP_CONNECT_FAILED";
@@ -91,7 +95,7 @@ type McpConn = {
   name: string;
   dead: boolean;
   request(method: string, params: unknown, timeoutMs: number): Promise<unknown>;
-  notify(method: string, params?: unknown): void;
+  notify(method: string, params?: unknown): void | Promise<void>;
   kill(err?: Error): void;
 };
 
@@ -138,7 +142,7 @@ class McpProcess {
 
   private onStdout(chunk: string): void {
     this.buf += chunk;
-    if (this.buf.length > 2 * 1024 * 1024) this.buf = this.buf.slice(-1024 * 1024);
+    if (this.buf.length > 4 * 1024 * 1024) this.buf = this.buf.slice(-2 * 1024 * 1024);
     let nl = this.buf.indexOf("\n");
     while (nl >= 0) {
       const line = this.buf.slice(0, nl).replace(/\r$/, "");
@@ -271,6 +275,7 @@ class McpHttp implements McpConn {
   dead = false;
   private nextId = 1;
   private sessionId = "";
+  private protocolVersion = "";
   private inflight = new Set<AbortController>();
   private lastErr: Error | null = null;
 
@@ -292,8 +297,8 @@ class McpHttp implements McpConn {
       ...this.extraHeaders,
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
-      "mcp-protocol-version": MCP_PROTOCOL,
     };
+    if (this.protocolVersion) headers["mcp-protocol-version"] = this.protocolVersion;
     if (this.sessionId) headers["mcp-session-id"] = this.sessionId;
     return headers;
   }
@@ -316,7 +321,7 @@ class McpHttp implements McpConn {
         signal: ac.signal,
       });
       const sid = res.headers.get("mcp-session-id");
-      if (sid && /^[\x21-\x7E]{1,128}$/.test(sid)) this.sessionId = sid;
+      if (sid && /^[\x21-\x7E]{1,1024}$/.test(sid)) this.sessionId = sid;
       if (res.status >= 300 && res.status < 400) {
         try {
           await readCappedHttpBody(res, MCP_HTTP_BODY_BYTES, this.name);
@@ -330,6 +335,15 @@ class McpHttp implements McpConn {
       const ctype = res.headers.get("content-type") ?? "";
       const msg = ctype.includes("text/event-stream") ? parseSseRpc(text, id) : (JSON.parse(text) as RpcMsg);
       if (msg.error) throw rpcError(this.name, msg.error);
+      if (method === "initialize") {
+        const result = msg.result && typeof msg.result === "object"
+          ? (msg.result as { protocolVersion?: unknown })
+          : null;
+        const negotiated = typeof result?.protocolVersion === "string" && /^[\x21-\x7E]{1,64}$/.test(result.protocolVersion)
+          ? result.protocolVersion
+          : MCP_PROTOCOL;
+        this.protocolVersion = negotiated;
+      }
       return msg.result;
     } catch (err) {
       if (this.lastErr) throw this.lastErr;
@@ -343,11 +357,12 @@ class McpHttp implements McpConn {
     }
   }
 
-  notify(method: string, params?: unknown): void {
-    if (this.dead) return;
+  notify(method: string, params?: unknown): Promise<void> {
+    if (this.dead) return Promise.resolve();
     const ac = new AbortController();
     this.inflight.add(ac);
-    void policyRequest({
+    const timer = setTimeout(() => ac.abort(), MCP_HANDSHAKE_MS);
+    return policyRequest({
       url: this.url,
       method: "POST",
       headers: this.headers(),
@@ -362,7 +377,10 @@ class McpHttp implements McpConn {
       .catch(() => {
         /* ignore notify failures */
       })
-      .finally(() => this.inflight.delete(ac));
+      .finally(() => {
+        clearTimeout(timer);
+        this.inflight.delete(ac);
+      });
   }
 
   kill(err = new Error(`mcp ${this.name} stopped`)): void {
@@ -439,7 +457,7 @@ async function handshake(proc: McpConn): Promise<McpClientTool[]> {
     },
     MCP_HANDSHAKE_MS,
   );
-  proc.notify("notifications/initialized");
+  await proc.notify("notifications/initialized");
   const out: McpClientTool[] = [];
   let cursor: unknown;
   for (let page = 0; page < 4; page++) {
