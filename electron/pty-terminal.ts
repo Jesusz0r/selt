@@ -220,6 +220,12 @@ export class PtyTerminal {
     }
   }
 
+  /** Ask a live child (TUI or shell) to redraw on renderer reattach. */
+  requestRepaint(): void {
+    if (this.exited || !this.pty || process.platform === "win32") return;
+    this.killGroup("SIGWINCH");
+  }
+
   kill(signal?: string): void {
     const name = signal ?? "SIGTERM";
     // Signal the group even after node-pty has reported exit. The session

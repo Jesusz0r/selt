@@ -131,9 +131,17 @@ export class PtyView {
     // document.fonts.ready only tracks families loading at startup, so
     // explicitly load the initial family too (hot reload re-applies a
     // persisted family after ready has resolved) and keep ready as backstop.
-    void this.ensureFamilyLoaded(this.fontFamily, this.fontSize).then(() => this.scheduleFit());
+    void this.ensureFamilyLoaded(this.fontFamily, this.fontSize).then(() => {
+      if (this.disposed) return;
+      this.refreshFont = true;
+      this.scheduleFit();
+    });
     if (typeof document !== "undefined" && document.fonts?.ready) {
-      void document.fonts.ready.then(() => this.scheduleFit()).catch(() => undefined);
+      void document.fonts.ready.then(() => {
+        if (this.disposed) return;
+        this.refreshFont = true;
+        this.scheduleFit();
+      }).catch(() => undefined);
     }
     try {
       this.resizeObserver = new ResizeObserver(() => {
@@ -511,13 +519,16 @@ export class PtyView {
     const cols = this.correctedCols(container as HTMLElement, dims.cols);
     const refreshFont = this.refreshFont;
     this.refreshFont = false;
-    if (!refreshFont && cols === this.term.cols && dims.rows === this.term.rows) return;
-    const scroll = this.readScrollAnchor();
-    try {
-      this.term.resize(cols, dims.rows);
-    } catch {
-      this.refreshFont = refreshFont;
-      return;
+    const sizeChanged = cols !== this.term.cols || dims.rows !== this.term.rows;
+    if (!refreshFont && !sizeChanged) return;
+    const scroll = sizeChanged ? this.readScrollAnchor() : null;
+    if (sizeChanged) {
+      try {
+        this.term.resize(cols, dims.rows);
+      } catch {
+        this.refreshFont = refreshFont;
+        return;
+      }
     }
     if (refreshFont) {
       try {
@@ -528,7 +539,7 @@ export class PtyView {
         /* ignore */
       }
     }
-    this.restoreScrollAnchor(scroll);
+    if (scroll) this.restoreScrollAnchor(scroll);
   }
 
   /** Fit against the full parent width instead of the addon's proposal.
@@ -579,8 +590,8 @@ export class PtyView {
     return this.term;
   }
 
-  private ensureWebglLoaded(): void {
-    if (this.webglAttempted || this.disposed) return;
+  private ensureWebglLoaded(): boolean {
+    if (this.webglAttempted || this.disposed) return false;
     this.webglAttempted = true;
     try {
       // WebGL is the only renderer: xterm 6 removed canvas. Defer installing
@@ -588,6 +599,14 @@ export class PtyView {
       const addon = new WebglAddon();
       addon.onContextLoss(() => {
         if (this.disposed) return;
+        // Disposing the lost WebGL addon restores xterm's built-in DOM renderer
+        // instead of refreshing a dead black canvas context.
+        if (this.webglAddon === addon) this.webglAddon = null;
+        try {
+          addon.dispose();
+        } catch {
+          /* ignore */
+        }
         try {
           this.term.refresh(0, this.term.rows - 1);
           this.lastRender = Date.now();
@@ -597,8 +616,10 @@ export class PtyView {
       });
       this.term.loadAddon(addon);
       this.webglAddon = addon;
+      return true;
     } catch {
       /* xterm retains its built-in DOM renderer */
+      return false;
     }
   }
 
@@ -613,8 +634,21 @@ export class PtyView {
       this.watchdog = null;
       return;
     }
-    this.ensureWebglLoaded();
+    const loadedNow = this.ensureWebglLoaded();
     this.lastRender = Date.now();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (this.disposed || !this.visible) return;
+        if (this.container.clientWidth === 0 || this.container.clientHeight === 0) return;
+        try {
+          if (loadedNow) this.webglAddon?.clearTextureAtlas();
+          this.term.refresh(0, this.term.rows - 1);
+          this.lastRender = Date.now();
+        } catch {
+          /* ignore */
+        }
+      });
+    }
   }
 
   focus(): void {

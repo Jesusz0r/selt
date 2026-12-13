@@ -98,7 +98,9 @@ export class AgentTui {
   private onData: ((chunk: Buffer | string) => void) | null = null;
   private decoder = new TextDecoder("utf8");
   private lastPainted: string[] | null = null;
+  private needsScreenInit = false;
   private lastDim = { cols: 0, rows: 0 };
+  private onSigwinch: (() => void) | null = null;
   private escTimer: ReturnType<typeof setTimeout> | null = null;
   private modelRows: SlashCommand[] = [];
   private effortRows: SlashCommand[] = effortCommandRows();
@@ -753,6 +755,14 @@ export class AgentTui {
     this.scroll = 0;
   }
 
+  /** Force a full alternate-screen redraw (e.g. after a fresh host terminal attaches). */
+  repaint(): void {
+    if (!this.started) return;
+    this.lastPainted = null;
+    this.needsScreenInit = true;
+    this.schedule();
+  }
+
   start(): boolean {
     if (this.started) return true;
     try {
@@ -776,6 +786,7 @@ export class AgentTui {
     this.onResize = () => {
       // Reflow can shorten the transcript below the current scroll offset.
       if (!this.follow) this.scrollLines(0);
+      this.lastPainted = null;
       this.render();
     };
     this.onData = (chunk) => {
@@ -788,6 +799,10 @@ export class AgentTui {
     };
     this.out.on?.("resize", this.onResize);
     this.inp.on?.("data", this.onData);
+    if (this.out === process.stdout && typeof process !== "undefined" && typeof process.on === "function") {
+      this.onSigwinch = () => this.repaint();
+      process.on("SIGWINCH", this.onSigwinch);
+    }
     if (this.busy) this.startSpin();
     this.render();
     return true;
@@ -797,6 +812,7 @@ export class AgentTui {
     if (!this.started) return;
     this.started = false;
     this.lastPainted = null;
+    this.needsScreenInit = false;
     this.stopSpin();
     if (this.paintTimer) {
       clearTimeout(this.paintTimer);
@@ -808,6 +824,10 @@ export class AgentTui {
     }
     if (this.onResize) this.out.off?.("resize", this.onResize);
     if (this.onData) this.inp.off?.("data", this.onData);
+    if (this.onSigwinch) {
+      process.off("SIGWINCH", this.onSigwinch);
+      this.onSigwinch = null;
+    }
     try {
       this.decoder.decode();
     } catch {
@@ -1631,7 +1651,9 @@ export class AgentTui {
     const built = this.buildFrame(size);
     const { cols, rows } = size;
     const reset = !this.lastPainted || this.lastDim.cols !== cols || this.lastDim.rows !== rows;
-    let tty = "\x1b[?2026h";
+    const initModes = this.needsScreenInit ? "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?7l" : "";
+    this.needsScreenInit = false;
+    let tty = `${initModes}\x1b[?2026h`;
     if (reset) tty += "\x1b[2J";
     for (let i = 0; i < rows; i++) {
       const line = built.painted[i] ?? "";

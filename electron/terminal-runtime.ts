@@ -147,6 +147,7 @@ export class TerminalRuntime {
   private readonly closeWaiters = new Set<() => void>();
   private terminalSeq = 0;
   private readonly terminals = new Map<string, AgentTerminalInstance>();
+  private readonly lastAttachedViewer = new Map<string, string>();
   /** A forced logical release does not complete node-pty's native callback. */
   private readonly nativeExits = new Set<AgentTerminalInstance>();
   private egressDisposed = false;
@@ -313,6 +314,7 @@ export class TerminalRuntime {
     }
     this.candidateSidecars.clear();
     this.terminals.clear();
+    this.lastAttachedViewer.clear();
     this.viewers.clear();
   }
 
@@ -483,7 +485,15 @@ export class TerminalRuntime {
     const inst = this.terminals.get(terminalId);
     if (!inst || inst.closed || inst.generation !== terminalGeneration) return false;
     const hydrated = this.egress.hydrateTerminal(terminalId, terminalGeneration, windowGeneration, rendererGeneration);
-    if (hydrated) this.subscribe(terminalId, RENDERER_VIEWER_ID);
+    if (hydrated) {
+      this.subscribe(terminalId, RENDERER_VIEWER_ID);
+      const viewerKey = `${windowGeneration}:${rendererGeneration}`;
+      const previousViewer = this.lastAttachedViewer.get(terminalId);
+      this.lastAttachedViewer.set(terminalId, viewerKey);
+      if (previousViewer !== undefined && previousViewer !== viewerKey && !inst.pty.hasExited) {
+        inst.pty.requestRepaint?.();
+      }
+    }
     return hydrated;
   }
 
@@ -695,6 +705,7 @@ export class TerminalRuntime {
     const generation = this.instanceSidecarGenerations.get(inst);
     if (this.terminals.get(inst.id) === inst) {
       this.terminals.delete(inst.id);
+      this.lastAttachedViewer.delete(inst.id);
       this.viewers.delete(inst.id);
       this.sidecarQueues.delete(inst.id);
       this.egress.cancel(inst.id, inst.generation);

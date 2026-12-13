@@ -626,4 +626,42 @@ describe("TerminalRuntime", () => {
     assert.equal(runtime.enqueueSidecar("term-live", event).accepted, true);
     runtime.disposeEgress();
   });
+
+  it("requests a child repaint only when a new renderer or window generation reattaches to a live PTY", () => {
+    const runtime = new TerminalRuntime(hostWithSends([]), { flushIntervalMs: 0 });
+    const requestRepaint = vi.fn();
+    let hasExited = false;
+    const { inst } = fakeTerminal("term-1", 1);
+    Object.defineProperty(inst.pty, "hasExited", { get: () => hasExited });
+    Object.assign(inst.pty, { requestRepaint });
+    runtime.adopt(inst, { tailer: fakeTailer(), rendererTarget: null });
+    runtime.openWindow(1);
+    runtime.attachViewer(1, 1);
+
+    // Initial attach and duplicate attach from the same document do not repaint.
+    assert.equal(runtime.attach(inst.id, inst.generation, 1, 1), true);
+    assert.equal(runtime.attach(inst.id, inst.generation, 1, 1), true);
+    assert.equal(requestRepaint.mock.calls.length, 0);
+
+    // New renderer document generation triggers repaint.
+    runtime.detachViewer(1, 1);
+    runtime.attachViewer(1, 2);
+    assert.equal(runtime.attach(inst.id, inst.generation, 1, 2), true);
+    assert.equal(requestRepaint.mock.calls.length, 1);
+
+    // New window generation triggers repaint.
+    runtime.detachViewer(1, 2);
+    runtime.openWindow(2);
+    runtime.attachViewer(2, 1);
+    assert.equal(runtime.attach(inst.id, inst.generation, 2, 1), true);
+    assert.equal(requestRepaint.mock.calls.length, 2);
+
+    // Already-exited PTY does not repaint on subsequent reattach.
+    hasExited = true;
+    runtime.detachViewer(2, 1);
+    runtime.attachViewer(2, 2);
+    assert.equal(runtime.attach(inst.id, inst.generation, 2, 2), true);
+    assert.equal(requestRepaint.mock.calls.length, 2);
+    runtime.disposeEgress();
+  });
 });

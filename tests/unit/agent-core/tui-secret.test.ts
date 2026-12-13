@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentTui } from "../../../agent-core/tui.ts";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 const SECRET = "sk-secret-key-value-T12";
 
@@ -44,5 +48,32 @@ describe("TUI secret input (refs #212)", () => {
     tui.setRawInput(false);
     tui.feed("\x1b[A\r");
     expect(submitted.at(-1)).toBe("visible-line");
+  });
+});
+
+describe("AgentTui repaint on reattach", () => {
+  it("re-emits alternate-screen init and full frame on repaint() without dimension changes", () => {
+    vi.useFakeTimers();
+    const writes: string[] = [];
+    const tui = new AgentTui({
+      stdout: { write: (chunk) => { writes.push(chunk); return true; }, columns: 80, rows: 24, isTTY: true },
+      stdin: { isTTY: true, setRawMode: () => {}, resume: () => {} },
+      onSubmit: () => {},
+      onInterrupt: () => {},
+      onExit: () => {},
+    });
+    expect(tui.start()).toBe(true);
+    expect(writes.length).toBeGreaterThan(0);
+    writes.length = 0;
+
+    tui.repaint();
+    vi.advanceTimersByTime(32);
+
+    const redrawn = writes.join("");
+    expect(redrawn).toContain("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?7l");
+    expect(redrawn).toContain("\x1b[2J");
+    const plain = redrawn.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    expect(plain).toContain("▸ selt");
+    tui.stop();
   });
 });
