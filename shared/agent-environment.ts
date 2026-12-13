@@ -16,6 +16,7 @@ export function consumeAgentSessionEnvironment(): Readonly<Record<string, string
     "SELT_CORE_RESUME",
     "SELT_CORE_READ_ONLY",
     "SELT_CORE_COMPANION",
+    "SELT_PERMISSIONS_FILE",
     "SELT_HOST_PID",
   ];
   const captured: Record<string, string | undefined> = {};

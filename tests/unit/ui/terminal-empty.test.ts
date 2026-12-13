@@ -50,20 +50,21 @@ describe("terminal empty state", () => {
     expect(h.onOpenProject).not.toHaveBeenCalled();
   });
 
-  it("shows the Selt welcome placeholder when no project is open and ignores hidden terminal actions", async () => {
+  it("shows the Selt welcome placeholder when no project is open and allows starting a chat or opening a folder", async () => {
     const h = harness();
     view.sync("no-project");
     expect(h.element.hidden).toBe(false);
-    expect(h.element.getAttribute("aria-label")).toBe("Open a project");
+    expect(h.element.getAttribute("aria-label")).toBe("Start a chat or open a project");
     expect(h.welcome.hidden).toBe(false);
     expect(h.terminalView.hidden).toBe(true);
     expect(h.openProject.hidden).toBe(false);
-    expect(h.agent.hidden).toBe(true);
-    expect(h.shell.hidden).toBe(true);
+    expect(h.agent.hidden).toBe(false);
+    expect(h.shell.hidden).toBe(false);
 
-    h.agent.click(); h.shell.click();
-    expect(h.onCreateAgent).not.toHaveBeenCalled();
-    expect(h.onOpenShell).not.toHaveBeenCalled();
+    h.agent.click(); await Promise.resolve();
+    expect(h.onCreateAgent).toHaveBeenCalledTimes(1);
+    h.shell.click(); await Promise.resolve();
+    expect(h.onOpenShell).toHaveBeenCalledTimes(1);
 
     let resolve!: (result: { ok: boolean }) => void;
     h.onOpenProject.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));

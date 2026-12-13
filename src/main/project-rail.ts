@@ -15,6 +15,7 @@ export function createProjectRail(bindings: {
   list: HTMLElement;
   newProject: HTMLButtonElement;
   onActivate(projectId: string): void;
+  onActivateStandalone?: () => void;
   onClose(projectId: string): void;
   onReorder(ids: string[]): void;
   onEmptyFocus?: () => void;
@@ -36,6 +37,63 @@ export function createProjectRail(bindings: {
   let facts = new Map<string, WorkOverview["projects"][number]>();
   let activeId: string | null = null;
   let disposed = false;
+
+  let standaloneRow: HTMLElement | null = null;
+  let standaloneBtn: HTMLButtonElement | null = null;
+  let standaloneCounts: HTMLElement | null = null;
+  let standaloneWorking: HTMLElement | null = null;
+  let standaloneAttention: HTMLElement | null = null;
+  if (container && bindings.onActivateStandalone) {
+    standaloneRow = document.createElement("div");
+    standaloneRow.className = "project-rail-standalone";
+    standaloneBtn = document.createElement("button");
+    standaloneBtn.type = "button";
+    standaloneBtn.className = "project-select";
+    standaloneBtn.setAttribute("aria-label", "Open General workspace");
+    standaloneBtn.title = "General workspace (chats without a project folder)";
+    const monogram = document.createElement("span");
+    monogram.className = "project-monogram";
+    monogram.setAttribute("aria-hidden", "true");
+    monogram.textContent = "GN";
+    const name = document.createElement("span");
+    name.className = "tab-name";
+    name.textContent = "General";
+    const path = document.createElement("span");
+    path.className = "project-path";
+    path.textContent = "No folder";
+    standaloneCounts = document.createElement("span");
+    standaloneCounts.className = "project-counts";
+    standaloneCounts.hidden = true;
+    standaloneWorking = document.createElement("span");
+    standaloneWorking.className = "project-working";
+    standaloneAttention = document.createElement("span");
+    standaloneAttention.className = "project-attention";
+    standaloneCounts.append(standaloneWorking, standaloneAttention);
+    standaloneBtn.append(monogram, name, path, standaloneCounts);
+    standaloneBtn.addEventListener("click", () => {
+      if (!disposed) bindings.onActivateStandalone?.();
+    });
+    standaloneRow.append(standaloneBtn);
+    container.insertBefore(standaloneRow, list);
+  }
+
+  function paintStandalone(): void {
+    if (!standaloneRow || !standaloneBtn) return;
+    const isActive = activeId === null;
+    standaloneRow.classList.toggle("active", isActive);
+    if (isActive) standaloneBtn.setAttribute("aria-current", "page");
+    else standaloneBtn.removeAttribute("aria-current");
+    const standalone = facts.get("standalone");
+    if (standaloneCounts && standaloneWorking && standaloneAttention) {
+      standaloneCounts.hidden = !standalone;
+      if (standalone) {
+        standaloneWorking.textContent = `${standalone.working} working`;
+        standaloneAttention.textContent = `${standalone.attentionCount} attention`;
+        standaloneWorking.classList.toggle("has-work", !!standalone.working);
+        standaloneAttention.classList.toggle("has-attention", !!standalone.attentionCount);
+      }
+    }
+  }
 
   function orderedIds(): string[] {
     return [...list.children].flatMap((element) => {
@@ -163,9 +221,14 @@ export function createProjectRail(bindings: {
         else bindings.onEmptyFocus?.();
       }
     },
-    setActive: (id) => { activeId = id; for (const id of rows.keys()) paint(id); },
+    setActive: (id) => {
+      activeId = id;
+      paintStandalone();
+      for (const pid of rows.keys()) paint(pid);
+    },
     setOverview: (overview) => {
       facts = new Map(overview?.projects.map((project) => [project.projectId, project]) ?? []);
+      paintStandalone();
       for (const id of rows.keys()) paint(id);
     },
     orderedIds,
@@ -181,6 +244,7 @@ export function createProjectRail(bindings: {
       disposed = true;
       list.removeEventListener("click", onClick);
       list.removeEventListener("keydown", onKey);
+      standaloneRow?.remove();
       rows.clear(); facts.clear();
     },
   };

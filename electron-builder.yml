@@ -26,6 +26,8 @@ extraResources:
     to: bin
   - from: companion
     to: companion
+  - from: build/icon.png
+    to: icon.png
 mac:
   target:
     - dmg

@@ -7,6 +7,7 @@ import {
   MAX_OPEN_PREVIEWS,
   WebPreviewManager,
   type WebPreviewBeforeRequestDetails,
+  type WebPreviewContextMenuRequest,
   type WebPreviewDeps,
   type WebPreviewErrorRequestDetails,
   type WebPreviewIpcEvent,
@@ -14,6 +15,7 @@ import {
   type WebPreviewIpcMain,
   type WebPreviewRequestDetails,
   type WebPreviewSession,
+  type WebPreviewStageWindow,
   type WebPreviewTerminalTarget,
   type WebPreviewView,
   type WebPreviewWindow,
@@ -48,6 +50,11 @@ class FakeWebContents {
   devToolsOpened = false;
   devToolsOpenCalls: Array<{ mode?: string } | undefined> = [];
   devToolsCloseCalls = 0;
+  backgroundThrottlingCalls: boolean[] = [];
+  invalidateCalls = 0;
+  focused = false;
+  editCalls = { undo: 0, redo: 0, cut: 0, copy: 0, paste: 0, pasteAndMatchStyle: 0, selectAll: 0 };
+  inspectedCoords: Array<{ x: number; y: number }> = [];
   canGoBack = false;
   canGoForward = false;
   wentBack = 0;
@@ -70,6 +77,27 @@ class FakeWebContents {
   sendInputEvent(event: { type: "mouseMove"; x: number; y: number }): void {
     this.inputEvents.push(event);
   }
+
+  setBackgroundThrottling(allowed: boolean): void {
+    this.backgroundThrottlingCalls.push(allowed);
+  }
+
+  invalidate(): void {
+    this.invalidateCalls += 1;
+  }
+
+  isFocused(): boolean {
+    return this.focused;
+  }
+
+  undo(): void { this.editCalls.undo += 1; }
+  redo(): void { this.editCalls.redo += 1; }
+  cut(): void { this.editCalls.cut += 1; }
+  copy(): void { this.editCalls.copy += 1; }
+  paste(): void { this.editCalls.paste += 1; }
+  pasteAndMatchStyle(): void { this.editCalls.pasteAndMatchStyle += 1; }
+  selectAll(): void { this.editCalls.selectAll += 1; }
+  inspectElement(x: number, y: number): void { this.inspectedCoords.push({ x, y }); }
 
   openDevTools(options?: { mode: "detach" }): void {
     this.devToolsOpenCalls.push(options);
@@ -239,15 +267,50 @@ function makeWindow(): FakeWindow {
   return win;
 }
 
+interface FakeStageWindow extends WebPreviewStageWindow {
+  readonly children: Set<WebPreviewView>;
+  readonly contentSizes: Array<{ width: number; height: number }>;
+  destroyed: boolean;
+}
+
+function makeStageWindow(initial: { width: number; height: number }): FakeStageWindow {
+  const children = new Set<WebPreviewView>();
+  const contentSizes = [{ width: initial.width, height: initial.height }];
+  const win: FakeStageWindow = {
+    children,
+    contentSizes,
+    destroyed: false,
+    contentView: {
+      addChildView: (view) => {
+        children.add(view);
+      },
+      removeChildView: (view) => {
+        children.delete(view);
+      },
+    },
+    setContentSize: (width, height) => {
+      contentSizes.push({ width, height });
+    },
+    isDestroyed: () => win.destroyed,
+    destroy: () => {
+      win.destroyed = true;
+      children.clear();
+    },
+  };
+  return win;
+}
+
 interface Harness {
   manager: WebPreviewManager;
   window: FakeWindow;
+  stageWindows: FakeStageWindow[];
   ipc: FakeIpcMain;
   sessions: Map<string, FakeSession>;
   views: FakeView[];
   viewOptions: Array<{ preload: string; session: WebPreviewSession }>;
   states: WebPreviewState[];
   picked: WebPreviewPickedElement[];
+  contextMenus: WebPreviewContextMenuRequest[];
   attached: Array<{ terminalId: string; png: Buffer; mediaType: string }>;
   written: Array<{ terminalId: string; data: string }>;
   target: { value: WebPreviewTerminalTarget | null };
@@ -259,16 +322,18 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function harness(): Harness {
+function harness(opts?: { withStageWindow?: boolean }): Harness {
   const tempDir = mkdtempSync(join(tmpdir(), "selt-web-preview-"));
   tempDirs.push(tempDir);
   const window = makeWindow();
+  const stageWindows: FakeStageWindow[] = [];
   const ipc = new FakeIpcMain();
   const sessions = new Map<string, FakeSession>();
   const views: FakeView[] = [];
   const viewOptions: Array<{ preload: string; session: WebPreviewSession }> = [];
   const states: WebPreviewState[] = [];
   const picked: WebPreviewPickedElement[] = [];
+  const contextMenus: WebPreviewContextMenuRequest[] = [];
   const attached: Array<{ terminalId: string; png: Buffer; mediaType: string }> = [];
   const written: Array<{ terminalId: string; data: string }> = [];
   const target: { value: WebPreviewTerminalTarget | null } = { value: null };
@@ -282,15 +347,25 @@ function harness(): Harness {
       sessions.set(partition, created);
       return created;
     },
-    createView: (opts) => {
-      viewOptions.push(opts);
+    createView: (viewOpts) => {
+      viewOptions.push(viewOpts);
       const view = new FakeView(++webContentsSeq);
       views.push(view);
       return view;
     },
+    ...(opts?.withStageWindow
+      ? {
+          createStageWindow: (size: { width: number; height: number }) => {
+            const stage = makeStageWindow(size);
+            stageWindows.push(stage);
+            return stage;
+          },
+        }
+      : {}),
     ipcMain: ipc,
     emitState: (state) => states.push(state),
     emitPicked: (element) => picked.push(element),
+    showContextMenu: (req) => contextMenus.push(req),
     getTerminalDeliveryTarget: () => target.value,
     attachAgentImage: async (terminalId, png, mediaType) => {
       attached.push({ terminalId, png, mediaType });
@@ -304,7 +379,22 @@ function harness(): Harness {
     randomId: () => `preview-${++previewSeq}`,
   };
   const manager = new WebPreviewManager({ window, preloadPath: "/app/web-preview-preload.cjs", deps });
-  return { manager, window, ipc, sessions, views, viewOptions, states, picked, attached, written, target, tempDir };
+  return {
+    manager,
+    window,
+    stageWindows,
+    ipc,
+    sessions,
+    views,
+    viewOptions,
+    states,
+    picked,
+    contextMenus,
+    attached,
+    written,
+    target,
+    tempDir,
+  };
 }
 
 async function openPreview(h: Harness, url = "http://localhost:3000"): Promise<{ id: string; view: FakeView }> {
@@ -1265,6 +1355,287 @@ describe("WebPreviewManager", () => {
       h.target.value = { kind: "agent", busy: true, blocked: true, sessionFile: "/tmp/s.jsonl", pendingImageCount: 0 };
       h.manager.close(pid);
       await vi.waitFor(() => expect(h.written.at(-1)?.data).toBe("\x05\x15/approve deny\r"));
+    });
+
+    it("toggles backgroundThrottling dynamically when previews hide, load, or run DOM actions", async () => {
+      const h = harness();
+      const { id, view } = await openPreview(h);
+      const wc = view.webContents;
+
+      // Finish loading while hidden -> enters background throttling
+      wc.emit("did-stop-loading");
+      expect(wc.backgroundThrottlingCalls.at(-1)).toBe(true);
+
+      // Show preview -> disables background throttling
+      h.manager.setBounds(id, { x: 0, y: 0, width: 800, height: 600, visible: true });
+      expect(wc.backgroundThrottlingCalls.at(-1)).toBe(false);
+
+      // Hide preview -> re-enables background throttling
+      h.manager.setBounds(id, { x: 0, y: 0, width: 0, height: 0, visible: false });
+      expect(wc.backgroundThrottlingCalls.at(-1)).toBe(true);
+
+      // Background DOM action temporarily unthrottles while running, then re-throttles on completion
+      const snapPromise = h.manager.runAction(id, { action: "snapshot" });
+      await vi.waitFor(() => expect(wc.sent.some((m) => m.channel === "preview-view:action")).toBe(true));
+      expect(wc.backgroundThrottlingCalls.at(-1)).toBe(false);
+      const reqId = (wc.sent.at(-1)!.args[0] as { requestId: string }).requestId;
+      h.ipc.emit(
+        "preview-view:action-result",
+        { sender: { id: wc.id } },
+        { requestId: reqId, ok: true, data: { snapshot: "", count: 0, truncated: false, refs: [] } },
+      );
+      await snapPromise;
+      expect(wc.backgroundThrottlingCalls.at(-1)).toBe(true);
+    });
+
+    it("stages hidden previews offscreen for screenshots with retry and restores cleanly to main window", async () => {
+      const h = harness({ withStageWindow: true });
+      const { id, view } = await openPreview(h);
+
+      h.manager.setBounds(id, { x: 100, y: 80, width: 900, height: 700, visible: true });
+      expect(view.visible).toBe(true);
+
+      // Simulate Settings modal suspending the preview
+      h.manager.setBounds(id, { x: 0, y: 0, width: 0, height: 0, visible: false });
+      expect(view.visible).toBe(false);
+
+      // Capture succeeds on stage window at last visible bounds even if first attempt returns empty frame
+      let calls = 0;
+      view.webContents.capturePage = async () => {
+        calls += 1;
+        if (calls === 1) {
+          return { toPNG: () => Buffer.alloc(0), getSize: () => ({ width: 0, height: 0 }) };
+        }
+        return { toPNG: () => Buffer.from("staged-png"), getSize: () => ({ width: 900, height: 700 }) };
+      };
+
+      const shot = await h.manager.captureScreenshot(id);
+      expect(shot.ok).toBe(true);
+      if (!shot.ok) throw new Error(shot.error);
+      expect(calls).toBe(2);
+      expect(h.stageWindows).toHaveLength(1);
+      const stage = h.stageWindows[0]!;
+      expect(stage.children.has(view)).toBe(true);
+      expect(stage.contentSizes.at(-1)).toEqual({ width: 900, height: 700 });
+      expect(view.bounds).toEqual({ x: 0, y: 0, width: 900, height: 700 });
+      expect(view.visible).toBe(true);
+      expect(readFileSync(shot.imagePath)).toEqual(Buffer.from("staged-png"));
+
+      // Redundant hidden setBounds from suspended renderer does not hide or unstage the view
+      h.manager.setBounds(id, { x: 0, y: 0, width: 0, height: 0, visible: false });
+      expect(stage.children.has(view)).toBe(true);
+      expect(view.visible).toBe(true);
+
+      // Closing Settings sends visible bounds -> reparents back to main window
+      h.manager.setBounds(id, { x: 100, y: 80, width: 900, height: 700, visible: true });
+      expect(stage.children.has(view)).toBe(false);
+      expect(view.bounds).toEqual({ x: 100, y: 80, width: 900, height: 700 });
+      expect(view.visible).toBe(true);
+      expect(view.webContents.invalidateCalls).toBeGreaterThanOrEqual(2);
+    });
+
+    it("sizes freshly opened hidden previews on demand for actions, viewports, and cropped captures", async () => {
+      const h = harness({ withStageWindow: true });
+      h.window.zoom = 1.5;
+      const { id, view } = await openPreview(h);
+
+      const snapPromise = h.manager.runAction(id, { action: "snapshot" });
+      await vi.waitFor(() => expect(view.webContents.sent.some((m) => m.channel === "preview-view:action")).toBe(true));
+      const stage = h.stageWindows[0]!;
+      expect(stage.children.has(view)).toBe(true);
+      expect(view.bounds).toEqual({ x: 0, y: 0, width: 1280, height: 800 });
+      const snapReqId = (view.webContents.sent.at(-1)!.args[0] as { requestId: string }).requestId;
+      h.ipc.emit(
+        "preview-view:action-result",
+        { sender: { id: view.webContents.id } },
+        { requestId: snapReqId, ok: true, data: { snapshot: "ok", count: 1, truncated: false, refs: [] } },
+      );
+      expect((await snapPromise).ok).toBe(true);
+
+      expect(h.manager.setViewport(id, "mobile")).toEqual({ ok: true, changed: true });
+      expect(stage.contentSizes.at(-1)).toEqual({ width: 390, height: 844 });
+      expect(h.manager.getStatus(id)).toMatchObject({ ok: true, bounds: { width: 390, height: 844 }, viewport: "mobile" });
+
+      expect(h.manager.setViewport(id, "tablet")).toEqual({ ok: true, changed: true });
+      expect(stage.contentSizes.at(-1)).toEqual({ width: 768, height: 1024 });
+
+      // Stage window stays at zoom 1, so crops near right edge clamp to 768 even when main window zoom != 1
+      const cropped = await h.manager.captureScreenshot(id, { x: 700, y: 50, width: 200, height: 100 });
+      expect(cropped.ok).toBe(true);
+      expect(view.webContents.captured.at(-1)).toEqual({ x: 700, y: 50, width: 68, height: 100 });
+    });
+
+    it("recovers via offscreen stage if view becomes hidden mid-capture", async () => {
+      const h = harness({ withStageWindow: true });
+      const { id, view } = await openPreview(h);
+      h.manager.setBounds(id, { x: 0, y: 0, width: 800, height: 600, visible: true });
+
+      let attempt = 0;
+      view.webContents.capturePage = async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          h.manager.setBounds(id, { x: 0, y: 0, width: 0, height: 0, visible: false });
+          throw new Error("Current display surface not available for capture");
+        }
+        return { toPNG: () => Buffer.from("recovered-png"), getSize: () => ({ width: 800, height: 600 }) };
+      };
+
+      const shot = await h.manager.captureScreenshot(id);
+      expect(shot.ok).toBe(true);
+      if (!shot.ok) throw new Error(shot.error);
+      expect(attempt).toBe(2);
+      expect(h.stageWindows[0]!.children.has(view)).toBe(true);
+      expect(readFileSync(shot.imagePath)).toEqual(Buffer.from("recovered-png"));
+    });
+
+    it("serializes concurrent hidden captures across previews and destroys the stage window when empty", async () => {
+      const h = harness({ withStageWindow: true });
+      const first = await openPreview(h, "http://localhost:3000");
+      const second = await openPreview(h, "http://localhost:3001");
+
+      let firstCaptured = false;
+      first.view.webContents.capturePage = async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        firstCaptured = true;
+        return { toPNG: () => Buffer.from("first"), getSize: () => ({ width: 1280, height: 800 }) };
+      };
+      let sawFirstDone = false;
+      second.view.webContents.capturePage = async () => {
+        sawFirstDone = firstCaptured;
+        return { toPNG: () => Buffer.from("second"), getSize: () => ({ width: 1280, height: 800 }) };
+      };
+
+      const [resA, resB] = await Promise.all([
+        h.manager.captureScreenshot(first.id),
+        h.manager.captureScreenshot(second.id),
+      ]);
+      expect(resA.ok).toBe(true);
+      expect(resB.ok).toBe(true);
+      expect(sawFirstDone).toBe(true);
+      expect(h.stageWindows).toHaveLength(1);
+      const stage = h.stageWindows[0]!;
+      expect(first.view.visible).toBe(false);
+      expect(second.view.visible).toBe(true);
+
+      h.manager.close(first.id);
+      expect(stage.destroyed).toBe(false);
+      h.manager.close(second.id);
+      expect(stage.destroyed).toBe(true);
+    });
+
+    it("reloads only the visible focused preview and wires native context-menu edit & nav actions", async () => {
+      const h = harness();
+      const first = await openPreview(h, "http://localhost:3000");
+      const second = await openPreview(h, "http://localhost:3001");
+
+      // Hidden view does not reload even if marked focused
+      first.view.webContents.focused = true;
+      expect(h.manager.reloadFocused()).toBe(false);
+      expect(first.view.webContents.reloaded).toBe(false);
+
+      // Visible unfocused view does not reload
+      h.manager.setBounds(first.id, { x: 0, y: 0, width: 800, height: 600, visible: true });
+      first.view.webContents.focused = false;
+      expect(h.manager.reloadFocused()).toBe(false);
+
+      // Visible focused view reloads
+      first.view.webContents.focused = true;
+      expect(h.manager.reloadFocused()).toBe(true);
+      expect(first.view.webContents.reloaded).toBe(true);
+      expect(second.view.webContents.reloaded).toBe(false);
+
+      // Focus/blur event tracking works even when native isFocused() is false (hidden E2E window),
+      // and hiding or clearFocus() drops preview focus cleanly.
+      first.view.webContents.focused = false;
+      first.view.webContents.emit("focus");
+      expect(h.manager.runFocusedEditCommand("copy")).toBe(true);
+      expect(h.manager.runFocusedEditCommand("cut")).toBe(true);
+      expect(h.manager.runFocusedEditCommand("paste")).toBe(true);
+      expect(h.manager.runFocusedEditCommand("select-all")).toBe(true);
+      expect(h.manager.runFocusedEditCommand("undo")).toBe(true);
+      expect(h.manager.runFocusedEditCommand("redo")).toBe(true);
+      expect(first.view.webContents.editCalls).toEqual({
+        undo: 1,
+        redo: 1,
+        cut: 1,
+        copy: 1,
+        paste: 1,
+        pasteAndMatchStyle: 0,
+        selectAll: 1,
+      });
+
+      h.manager.clearFocus();
+      expect(h.manager.runFocusedEditCommand("copy")).toBe(false);
+
+      first.view.webContents.emit("focus");
+      expect(h.manager.reloadFocused()).toBe(true);
+      first.view.webContents.emit("blur");
+      expect(h.manager.runFocusedEditCommand("paste")).toBe(false);
+
+      first.view.webContents.emit("focus");
+      h.manager.setBounds(first.id, { x: 0, y: 0, width: 0, height: 0, visible: false });
+      expect(h.manager.runFocusedEditCommand("cut")).toBe(false);
+      h.manager.setBounds(first.id, { x: 0, y: 0, width: 800, height: 600, visible: true });
+
+      // Context menu is suppressed while inspecting
+      h.manager.setInspect(first.id, true);
+      first.view.webContents.emit("context-menu", {}, { x: 10, y: 20, isEditable: true });
+      expect(h.contextMenus).toHaveLength(0);
+      h.manager.setInspect(first.id, false);
+
+      // Context menu filters disallowed linkURLs and wires edit + history actions
+      first.view.webContents.canGoBack = true;
+      first.view.webContents.emit("context-menu", {}, {
+        x: 42.6,
+        y: 88.2,
+        isEditable: true,
+        selectionText: "hello",
+        linkURL: "javascript:alert(1)",
+        editFlags: { canUndo: true, canRedo: false, canCut: true, canCopy: true, canPaste: true, canSelectAll: true },
+      });
+      first.view.webContents.emit("context-menu", {}, {
+        x: 100,
+        y: 200,
+        isEditable: false,
+        selectionText: "",
+        linkURL: "https://example.com/docs",
+        editFlags: { canCopy: false },
+      });
+      expect(h.contextMenus).toHaveLength(2);
+      const editableReq = h.contextMenus[0]!;
+      expect(editableReq).toMatchObject({
+        previewId: first.id,
+        x: 43,
+        y: 88,
+        isEditable: true,
+        selectionText: "hello",
+        linkURL: "",
+        canGoBack: true,
+        canGoForward: false,
+        editFlags: { canUndo: true, canRedo: false, canCut: true, canCopy: true, canPaste: true, canSelectAll: true },
+      });
+      expect(h.contextMenus[1]!.linkURL).toBe("https://example.com/docs");
+
+      editableReq.actions.undo();
+      editableReq.actions.redo();
+      editableReq.actions.cut();
+      editableReq.actions.copy();
+      editableReq.actions.paste();
+      editableReq.actions.pasteAndMatchStyle();
+      editableReq.actions.selectAll();
+      editableReq.actions.back();
+      editableReq.actions.inspectElement();
+      expect(first.view.webContents.editCalls).toEqual({
+        undo: 2,
+        redo: 2,
+        cut: 2,
+        copy: 2,
+        paste: 2,
+        pasteAndMatchStyle: 1,
+        selectAll: 2,
+      });
+      expect(first.view.webContents.wentBack).toBe(1);
+      expect(first.view.webContents.inspectedCoords).toEqual([{ x: 43, y: 88 }]);
     });
   });
 });

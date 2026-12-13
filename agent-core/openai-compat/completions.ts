@@ -41,6 +41,32 @@ export function hasToolResultImages(b: Record<string, unknown>): boolean {
 }
 
 
+export function splitToolResultParts(block: Record<string, unknown>): { text: string; images: string[] } {
+  if (!hasToolResultImages(block)) return { text: blockText(block), images: [] };
+  const callId = String(block.tool_use_id ?? block.toolUseId ?? block.call_id ?? block.id ?? "unknown");
+  const texts: string[] = [];
+  const images: string[] = [];
+  for (const part of block.content as unknown[]) {
+    if (!part || typeof part !== "object") {
+      throw new Error(`provider protocol error: invalid image tool result for ${callId}`);
+    }
+    const rec = part as Record<string, unknown>;
+    if (rec.type === "text" && typeof rec.text === "string") {
+      texts.push(rec.text);
+      continue;
+    }
+    if (rec.type === "image") {
+      const url = imageDataUrl(rec);
+      if (url) {
+        images.push(url);
+        continue;
+      }
+    }
+    throw new Error(`provider protocol error: invalid image tool result for ${callId}`);
+  }
+  return { text: texts.join("\n"), images };
+}
+
 export function blockText(b: Record<string, unknown>): string {
   // Text-only mappers must never silently discard a tool's observation.
   if (hasToolResultImages(b)) throw new Error("provider protocol error: tool-result images are not supported by this text-only mapper");
@@ -167,11 +193,16 @@ export function toCompletionsMessages(
         if (!callId) continue;
         const at = openToolCalls.indexOf(callId);
         if (at >= 0) openToolCalls.splice(at, 1);
+        const { text, images } = splitToolResultParts(b);
         out.push({
           role: "tool",
           tool_call_id: callId,
-          content: blockText(b),
+          content: text,
         });
+        for (const url of images) {
+          parts.push({ type: "text", text: `[Image returned by tool ${callId}]` });
+          parts.push({ type: "image_url", image_url: { url } });
+        }
       } else if (b.type === "text") {
         const text = blockText(b);
         texts.push(text);

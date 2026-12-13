@@ -31,6 +31,7 @@ const AGENT_ENV_DENY_EXACT = new Set([
   "SELT_CORE_RESUME",
   "SELT_CORE_READ_ONLY",
   "SELT_CORE_COMPANION",
+  "SELT_PERMISSIONS_FILE",
 ]);
 
 /** Host variable prefixes that never reach an agent child. */

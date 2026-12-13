@@ -80,6 +80,8 @@ const NON_INTERACTIVE_TEXT_TAGS = new Set(["P", "LABEL", "LI", "DT", "DD"]);
 function isHiddenElement(el: Element, win: Window): boolean {
   if (el.hasAttribute("hidden") || el.hasAttribute("inert") || el.hasAttribute("data-selt-inspector")) return true;
   if ((el.getAttribute("aria-hidden") || "").toLowerCase() === "true") return true;
+  const inlineStyle = (el as { style?: { display?: string; visibility?: string } }).style;
+  if (inlineStyle && (inlineStyle.display === "none" || inlineStyle.visibility === "hidden")) return true;
   if (typeof win.getComputedStyle === "function") {
     try {
       const style = win.getComputedStyle(el);
@@ -123,15 +125,41 @@ function elementText(el: Element, max = 160): string {
   return sanitizePreviewText(raw, max);
 }
 
-function elementLabel(el: Element, doc: Document): string {
+type LabelLookupRoot = {
+  getElementById?: (id: string) => Element | null;
+  querySelector?: (selector: string) => Element | null;
+  querySelectorAll?: (selector: string) => ArrayLike<Element>;
+};
+
+function getLabelForMap(
+  root: object,
+  cache: Map<object, Map<string, Element>>,
+): Map<string, Element> | null {
+  const cached = cache.get(root);
+  if (cached) return cached;
+  const qsa = (root as LabelLookupRoot).querySelectorAll;
+  if (typeof qsa !== "function") return null;
+  const map = new Map<string, Element>();
+  try {
+    const labels = qsa.call(root, "label[for]");
+    for (let i = 0; i < labels.length; i += 1) {
+      const lbl = labels[i]!;
+      const targetId = lbl.getAttribute("for");
+      if (targetId && !map.has(targetId)) map.set(targetId, lbl);
+    }
+  } catch {
+    /* ignore minimal querySelectorAll mocks */
+  }
+  cache.set(root, map);
+  return map;
+}
+
+function elementLabel(el: Element, doc: Document, labelCache?: Map<object, Map<string, Element>>): string {
   const aria = sanitizePreviewText(el.getAttribute("aria-label") ?? "", 120);
   if (aria) return aria;
 
   const rawRoot = typeof el.getRootNode === "function" ? el.getRootNode() : doc;
-  const queryRoot = rawRoot as unknown as {
-    getElementById?: (id: string) => Element | null;
-    querySelector?: (selector: string) => Element | null;
-  };
+  const queryRoot = rawRoot as unknown as LabelLookupRoot;
   const findById = (id: string): Element | null => {
     if (typeof queryRoot?.getElementById === "function") return queryRoot.getElementById(id);
     if (typeof queryRoot?.querySelector === "function") {
@@ -160,21 +188,33 @@ function elementLabel(el: Element, doc: Document): string {
   const tag = el.tagName.toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
     const id = el.getAttribute("id");
-    const selectorFn = typeof queryRoot?.querySelector === "function"
-      ? queryRoot.querySelector.bind(queryRoot)
-      : typeof doc.querySelector === "function"
-        ? doc.querySelector.bind(doc)
-        : null;
-    if (id && selectorFn) {
-      try {
-        const escapedId = id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        const lbl = selectorFn(`label[for="${escapedId}"]`);
+    if (id) {
+      const mapRoot = (rawRoot && typeof rawRoot === "object" ? rawRoot : doc) as object;
+      const precomputed = labelCache ? getLabelForMap(mapRoot, labelCache) : null;
+      if (precomputed) {
+        const lbl = precomputed.get(id);
         if (lbl) {
           const text = elementText(lbl, 120);
           if (text) return text;
         }
-      } catch {
-        /* ignore invalid selector */
+      } else {
+        const selectorFn = typeof queryRoot?.querySelector === "function"
+          ? queryRoot.querySelector.bind(queryRoot)
+          : typeof doc.querySelector === "function"
+            ? doc.querySelector.bind(doc)
+            : null;
+        if (selectorFn) {
+          try {
+            const escapedId = id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+            const lbl = selectorFn(`label[for="${escapedId}"]`);
+            if (lbl) {
+              const text = elementText(lbl, 120);
+              if (text) return text;
+            }
+          } catch {
+            /* ignore invalid selector */
+          }
+        }
       }
     }
     if (typeof el.closest === "function") {
@@ -416,6 +456,7 @@ function runSnapshot(
 
   const lines: string[] = [];
   const exportedRefs: Array<{ ref: string; label: string }> = [];
+  const labelCache = new Map<object, Map<string, Element>>();
   let bytes = 0;
   let refNum = 0;
   let truncated = false;
@@ -443,7 +484,7 @@ function runSnapshot(
         return;
       }
       const ref = `@e${refNum + 1}`;
-      const label = elementLabel(el, curDoc);
+      const label = elementLabel(el, curDoc, labelCache);
       const attrs: string[] = [];
       if (tag === "INPUT") {
         const inputType = (el.getAttribute("type") || "text").toLowerCase();
@@ -509,13 +550,15 @@ function runSnapshot(
 
     const shadow = (el as { shadowRoot?: ShadowRoot | null }).shadowRoot;
     if (shadow && !el.hasAttribute("data-selt-inspector")) {
-      for (const child of Array.from(shadow.children)) {
-        walk(child, curDoc, curWin, frameDepth);
+      const shadowChildren = shadow.children;
+      for (let i = 0; i < shadowChildren.length; i += 1) {
+        walk(shadowChildren[i]!, curDoc, curWin, frameDepth);
         if (truncated) return;
       }
     }
-    for (const child of Array.from(el.children)) {
-      walk(child, curDoc, curWin, frameDepth);
+    const children = el.children;
+    for (let i = 0; i < children.length; i += 1) {
+      walk(children[i]!, curDoc, curWin, frameDepth);
       if (truncated) return;
     }
   };
@@ -559,17 +602,19 @@ function parseKeyChord(rawKey: string): {
   return { key: mainKey, ctrlKey, metaKey, altKey, shiftKey };
 }
 
-function collectVisibleText(root: Element, frameDepth = 0): string {
+function collectExtraVisibleText(root: Element, frameDepth = 0, includeSelf = false): string {
   const htmlRoot = root as { innerText?: unknown; textContent?: string | null; shadowRoot?: ShadowRoot | null; children: HTMLCollection };
   const chunks: string[] = [];
-  const base = typeof htmlRoot.innerText === "string" ? htmlRoot.innerText : htmlRoot.textContent ?? "";
-  if (base) chunks.push(base);
+  if (includeSelf) {
+    const base = typeof htmlRoot.innerText === "string" ? htmlRoot.innerText : htmlRoot.textContent ?? "";
+    if (base) chunks.push(base);
+  }
   const walkNodes = (node: Element, depth: number): void => {
     if (node.tagName.toUpperCase() === "IFRAME" && depth < MAX_IFRAME_DEPTH) {
       try {
         const childDoc = (node as { contentDocument?: Document | null }).contentDocument;
         const childBody = childDoc?.body ?? childDoc?.documentElement;
-        if (childBody) chunks.push(collectVisibleText(childBody, depth + 1));
+        if (childBody) chunks.push(collectExtraVisibleText(childBody, depth + 1, true));
       } catch {
         /* cross-origin iframe */
       }
@@ -577,13 +622,16 @@ function collectVisibleText(root: Element, frameDepth = 0): string {
     }
     const shadow = (node as { shadowRoot?: ShadowRoot | null }).shadowRoot;
     if (shadow && !node.hasAttribute("data-selt-inspector")) {
-      for (const child of Array.from(shadow.children)) {
+      const shadowChildren = shadow.children;
+      for (let i = 0; i < shadowChildren.length; i += 1) {
+        const child = shadowChildren[i]!;
         const childText = elementText(child, 2_000);
         if (childText) chunks.push(childText);
         walkNodes(child, depth);
       }
     }
-    for (const child of Array.from(node.children)) walkNodes(child, depth);
+    const children = node.children;
+    for (let i = 0; i < children.length; i += 1) walkNodes(children[i]!, depth);
   };
   walkNodes(root, frameDepth);
   return chunks.join("\n");
@@ -1048,8 +1096,7 @@ export async function runPreviewDomAction(
       const timeout = typeof payload.timeoutMs === "number" && Number.isFinite(payload.timeoutMs)
         ? Math.min(PREVIEW_WAIT_MAX_MS, Math.max(100, Math.round(payload.timeoutMs)))
         : PREVIEW_WAIT_DEFAULT_MS;
-      const deadline = Date.now() + timeout;
-      while (Date.now() <= deadline) {
+      const checkCondition = (): PreviewDomActionResult | null => {
         if (payload.selector !== undefined) {
           const found = resolveTarget(doc, refs, payload.selector);
           if (found.ok && !isHiddenElement(found.element, elementWindow(found.element, win))) {
@@ -1060,10 +1107,59 @@ export async function runPreviewDomAction(
           const bodyText = body && typeof body.innerText === "string"
             ? body.innerText
             : body?.textContent ?? "";
-          if (bodyText.includes(payload.text) || (doc.body && collectVisibleText(doc.body).includes(payload.text))) {
+          if (bodyText.includes(payload.text) || (doc.body && collectExtraVisibleText(doc.body).includes(payload.text))) {
             return { ok: true, data: { text: sanitizePreviewText(payload.text, 80) } };
           }
         }
+        return null;
+      };
+
+      const immediate = checkCondition();
+      if (immediate) return immediate;
+
+      const ObserverCtor = (win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver
+        ?? (typeof MutationObserver === "function" ? MutationObserver : undefined);
+      if (typeof ObserverCtor === "function" && doc.documentElement) {
+        return await new Promise<PreviewDomActionResult>((resolve) => {
+          let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+          let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+          let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+          let observer: MutationObserver | null = null;
+          const finish = (result: PreviewDomActionResult): void => {
+            observer?.disconnect();
+            if (debounceTimer) clearTimeout(debounceTimer);
+            if (fallbackTimer) clearTimeout(fallbackTimer);
+            if (deadlineTimer) clearTimeout(deadlineTimer);
+            resolve(result);
+          };
+          const probe = (): void => {
+            const matched = checkCondition();
+            if (matched) finish(matched);
+          };
+          observer = new ObserverCtor(() => {
+            if (debounceTimer) return;
+            debounceTimer = setTimeout(() => {
+              debounceTimer = null;
+              probe();
+            }, 16);
+          });
+          observer.observe(doc.documentElement, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+            attributes: true,
+          });
+          fallbackTimer = setInterval(probe, 250);
+          deadlineTimer = setTimeout(() => {
+            finish(checkCondition() ?? { ok: false, error: "timed out waiting for condition in preview" });
+          }, timeout);
+        });
+      }
+
+      const deadline = Date.now() + timeout;
+      while (Date.now() <= deadline) {
+        const matched = checkCondition();
+        if (matched) return matched;
         await new Promise<void>((resolve) => setTimeout(resolve, PREVIEW_WAIT_POLL_MS));
       }
       return { ok: false, error: "timed out waiting for condition in preview" };

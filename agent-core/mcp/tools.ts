@@ -27,12 +27,20 @@ const IDENT = /[^A-Za-z0-9_-]+/g;
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
 
+export type McpToolAnnotations = {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
+
 export type McpClientTool = {
   name: string;
   description: string;
   input_schema: Record<string, unknown>;
   server: string;
   original: string;
+  annotations?: McpToolAnnotations;
 };
 
 
@@ -128,22 +136,25 @@ function compareStrings(a: string, b: string): number {
 }
 
 
-function toolIdentity(tool: McpClientTool): string {
-  return JSON.stringify([tool.server, tool.original]);
+function toolTieBreakKey(tool: McpClientTool, cache: WeakMap<McpClientTool, string>): string {
+  const cached = cache.get(tool);
+  if (cached !== undefined) return cached;
+  const key = JSON.stringify([tool.description, tool.input_schema]);
+  cache.set(tool, key);
+  return key;
 }
 
 
-function toolTieBreakKey(tool: McpClientTool): string {
-  return JSON.stringify([tool.description, tool.input_schema]);
-}
-
-
-function compareMcpTools(a: McpClientTool, b: McpClientTool): number {
-  return (
+function makeMcpToolComparator(cache: WeakMap<McpClientTool, string>): (a: McpClientTool, b: McpClientTool) => number {
+  return (a, b) =>
     compareStrings(a.server, b.server) ||
     compareStrings(a.original, b.original) ||
-    compareStrings(toolTieBreakKey(a), toolTieBreakKey(b))
-  );
+    compareStrings(toolTieBreakKey(a, cache), toolTieBreakKey(b, cache));
+}
+
+
+function sameToolIdentity(a: McpClientTool, b: McpClientTool): boolean {
+  return a.server === b.server && a.original === b.original;
 }
 
 
@@ -222,17 +233,19 @@ export function normalizeMcpDiscovery(discovered: readonly McpClientTool[]): {
       `mcp schema invalid for ${errors.length} tools on ${JSON.stringify(server.slice(0, 96))} (${sample}, +${rest} more): ${errors[0]!.reason}`,
     );
   }
-  candidates.sort(compareMcpTools);
+  const tieBreakCache = new WeakMap<McpClientTool, string>();
+  candidates.sort(makeMcpToolComparator(tieBreakCache));
 
   const tools: McpClientTool[] = [];
   for (let i = 0; i < candidates.length;) {
     const first = candidates[i]!;
-    const identity = toolIdentity(first);
     let end = i + 1;
-    while (end < candidates.length && toolIdentity(candidates[end]!) === identity) end++;
-    const variants = new Set<string>();
-    for (let index = i; index < end; index++) variants.add(toolTieBreakKey(candidates[index]!));
-    if (variants.size > 1) conflicts.push(mcpConflictNote(first, variants.size));
+    while (end < candidates.length && sameToolIdentity(candidates[end]!, first)) end++;
+    if (end - i > 1) {
+      const variants = new Set<string>();
+      for (let index = i; index < end; index++) variants.add(toolTieBreakKey(candidates[index]!, tieBreakCache));
+      if (variants.size > 1) conflicts.push(mcpConflictNote(first, variants.size));
+    }
     tools.push(first);
     i = end;
   }
@@ -293,12 +306,10 @@ export function selectMcpTools(
     let suffix = 1;
     let name = base;
     while (used.has(name)) name = addMcpNameSuffix(base, ++suffix);
-    const schema = normalizeInputSchema(tool.input_schema);
-    if (!schema.ok) continue;
     const next = {
       name,
       description: tool.description,
-      input_schema: schema.schema,
+      input_schema: tool.input_schema,
       server: tool.server,
       original: tool.original,
     } satisfies McpClientTool;

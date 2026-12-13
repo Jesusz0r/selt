@@ -619,7 +619,7 @@ describe("/plan tool admission", () => {
       expectOneRun(events);
       expect(requests).toHaveLength(2);
       for (const request of requests) {
-        expect(request.tools.some((tool: Row) => ["search_mcp_tools", "call_mcp_tool"].includes(tool.name))).toBe(false);
+        expect(request.tools.some((tool: Row) => ["search_mcp_tools", "call_mcp_tool"].includes(tool.name))).toBe(true);
       }
       const results = toolResults(messages);
       expect(results).toHaveLength(2);
@@ -650,7 +650,7 @@ describe("/plan tool admission", () => {
       expect(results).toHaveLength(3);
       expect(results[0].is_error).toBe(true);
       expect(results.slice(1).every(result => result.is_error !== true)).toBe(true);
-      expect(results[0].content).toContain("unknown tool search_mcp_tools");
+      expect(results[0].content).toContain("search_mcp_tools is not executed on a /plan turn");
       expect(results[1].content).toBe("executed");
       expect(results[2].content).toContain("[exit 0]");
       expect(readFileSync(join(project, "mcp-called"), "utf8")).toBe("executed");

@@ -13,6 +13,7 @@ import {
 import { normalizeAppPreferences } from "../shared/preferences";
 import { formatShortcut, shortcutForEvent } from "./settings-shortcuts";
 import { McpSettingsPane } from "./settings-mcp";
+import { PermissionsSettingsPane } from "./settings-permissions";
 
 interface SettingsCallbacks {
   onChange: (preferences: AppPreferences) => void;
@@ -41,6 +42,7 @@ export class SettingsView {
   private backdrop: HTMLElement | null = null;
   private activeSection: "general" | "appearance" | "shortcuts" | "mcp" = "general";
   private readonly mcpPane = new McpSettingsPane();
+  private readonly permissionsPane = new PermissionsSettingsPane();
   private recording: ShortcutCommand | null = null;
   private captureError: string | null = null;
   /** True when the boot prefs read has not succeeded. Do not treat defaults as saved. */
@@ -74,6 +76,7 @@ export class SettingsView {
     if (!this.unavailable) {
       this.callbacks.onOpen();
       this.refreshCompanionStatus(0);
+      this.permissionsPane.resetAndLoad();
     }
 
     const backdrop = document.createElement("div");
@@ -239,6 +242,13 @@ export class SettingsView {
         "Automatically open a file in the editor when an agent starts editing it. Opens as a preview tab — edit, double-click, or Keep Open to pin it.",
       ),
     )));
+    content.appendChild(this.settingGroup(
+      "Agent Permissions",
+      this.permissionsPane.render(this.preferences.defaultPermissions, (mode) => {
+        this.preferences.defaultPermissions = mode;
+        this.notify();
+      }),
+    ));
     content.appendChild(this.settingGroup("Notifications", this.checkList(
       this.checkRow(
         "notifyOnBlocked",

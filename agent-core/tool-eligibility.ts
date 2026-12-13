@@ -33,7 +33,7 @@ export function readOnlyRejectsTool(name: string): boolean {
   return !READ_TOOLS.has(name) || name === "fetch";
 }
 
-/** Discovery adapters are declared only while a catalog exists. */
-export function mcpDiscoveryDeclared(catalogSize: number): boolean {
-  return catalogSize > 0;
+/** Discovery adapters are declared while a catalog or configured server exists. */
+export function mcpDiscoveryDeclared(catalogSize: number, configuredServers = 0): boolean {
+  return catalogSize > 0 || configuredServers > 0;
 }

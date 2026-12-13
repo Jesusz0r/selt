@@ -6,10 +6,20 @@
  */
 
 
-/** Only first-party protocols whose image tool-result wire shape is verified. */
-export function supportsToolResultImages(provider: string, protocol: string): boolean {
-  return (provider === "anthropic" && protocol === "anthropic-messages")
-    || (provider === "openai" && protocol === "openai-responses");
+import { gemini3Model } from "../models/families/google.ts";
+
+/** Protocols whose verified wire mapping preserves tool-result images. */
+export function supportsToolResultImages(_provider: string, protocol: string, model = ""): boolean {
+  if (
+    protocol === "anthropic-messages"
+    || protocol === "openai-responses"
+    || protocol === "openai-codex-responses"
+    || protocol === "openai-completions"
+  ) {
+    return true;
+  }
+  if (protocol === "google-generate") return gemini3Model(model);
+  return false;
 }
 
 

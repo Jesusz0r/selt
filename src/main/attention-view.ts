@@ -14,8 +14,8 @@ export function createAttentionView(bindings: {
   bridge: SeltBridge;
   onOverview(overview: WorkOverview | null): void;
   onInspect(result: Extract<WorkAttentionInspectResult, { ok: true }>, isCurrent: () => boolean): Promise<boolean>;
-  onNavigate(projectId: string, action: WorkSummaryAction | null, isCurrent: () => boolean): Promise<boolean>;
-  onReveal(projectId: string, action: WorkSummaryAction | null): void;
+  onNavigate(projectId: string | null, action: WorkSummaryAction | null, isCurrent: () => boolean): Promise<boolean>;
+  onReveal(projectId: string | null, action: WorkSummaryAction | null): void;
 }): {
   focus(): void;
   revealWork(target: WorkSearchTarget, isCurrent: () => boolean): Promise<boolean>;
@@ -66,7 +66,7 @@ export function createAttentionView(bindings: {
       if (!isCurrent()) return;
       if (opened) {
         cancelNavigation();
-        bindings.onReveal(result.folder.projectId, result.action);
+        bindings.onReveal(result.standalone ? null : (result.folder?.projectId ?? null), result.action);
       } else {
         message.textContent = "The target changed or closed. Choose its current owner.";
         refresh();
@@ -126,7 +126,8 @@ export function createAttentionView(bindings: {
         + `${item.taskText ?? "No single task assignment recorded"} · ${item.terminalId} · ${item.model ?? "model unknown"}`;
       row.area.textContent = item.candidate
         ? `Separate candidate result · ${item.candidate.root} · version ${item.candidate.version}`
-        : item.workArea ? `${item.workArea.kind === "project" ? "Shared project files" : "Separate candidate tree"} · ${item.workArea.root}` : "Assigned work area unavailable";
+        : item.workArea ? `${item.workArea.kind === "project" ? "Shared project files" : "Separate candidate tree"} · ${item.workArea.root}`
+        : item.projectId === "standalone" ? "General workspace (no project folder)" : "Assigned work area unavailable";
       row.detail.textContent = item.reason === "blocked" ? presentBlockedLabel(item.detail) : item.detail ?? "";
       row.detail.hidden = !row.detail.textContent;
       row.button.textContent = ACTION_LABELS[item.action.kind];

@@ -68,12 +68,12 @@ export function createTerminalEmpty(bindings: {
         terminalView.hidden = true;
       } else if (next === "no-project") {
         element.hidden = false;
-        element.setAttribute("aria-label", "Open a project");
+        element.setAttribute("aria-label", "Start a chat or open a project");
         welcome.hidden = false;
         terminalView.hidden = true;
         openProject.hidden = false;
-        agent.hidden = true;
-        shell.hidden = true;
+        agent.hidden = false;
+        shell.hidden = false;
       } else {
         element.hidden = false;
         element.setAttribute("aria-label", "Start a terminal");

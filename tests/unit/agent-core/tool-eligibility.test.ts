@@ -28,8 +28,10 @@ describe("tool eligibility", () => {
     expect(sessionOmitsTool("read_file", capped)).toBe(false);
   });
 
-  it("declares MCP discovery adapters only when a catalog exists", () => {
+  it("declares MCP discovery adapters when a catalog or configured server exists", () => {
     expect(mcpDiscoveryDeclared(0)).toBe(false);
+    expect(mcpDiscoveryDeclared(0, 0)).toBe(false);
+    expect(mcpDiscoveryDeclared(0, 1)).toBe(true);
     expect(mcpDiscoveryDeclared(2)).toBe(true);
   });
 });

@@ -126,6 +126,11 @@ export class FakeEl {
     if (this.document) this.document.activeElement = this;
     this.dispatch("focus");
   }
+  blur(): void {
+    if (this.document?.activeElement === this) this.document.activeElement = null;
+    this.dispatch("blur");
+  }
+  select(): void {}
   appendChild<T extends FakeEl>(child: T): T {
     child.parent?.removeChild(child);
     child.parent = this;
@@ -275,6 +280,9 @@ export class FakeDocument {
     const el = new FakeEl(tagName);
     el.document = this;
     return el;
+  }
+  createElementNS(_ns: string, tagName: string): FakeEl {
+    return this.createElement(tagName);
   }
   createTextNode(text: string): FakeEl {
     const el = this.createElement("#text");

@@ -44,8 +44,44 @@ describe("deferred MCP definitions", () => {
     expect(page.next_offset).toBe(1);
   });
 
+  it("declares discovery tools for configured servers before connection and reports status on search", () => {
+    expect(mcpClientTools([], [])).toEqual([]);
+    const declared = mcpClientTools([], [], ["vercel", "github", "github"]);
+    expect(declared.map((tool) => tool.name)).toEqual(["search_mcp_tools", "call_mcp_tool"]);
+    expect(String(declared[0]?.description)).toContain("Configured servers: github, vercel.");
+
+    const statusOnly = JSON.parse(searchMcpTools([], { query: "" }, {
+      configured: ["github", "stripe", "vercel"],
+      connected: [],
+      failed: [{ name: "stripe", errorCode: "unauthorized" }],
+    }));
+    expect(statusOnly).toEqual({
+      tools: [],
+      total: 0,
+      next_offset: null,
+      configured_servers: ["github", "stripe", "vercel"],
+      connected_servers: [],
+      unconnected_servers: ["github", "vercel"],
+      failed_servers: [{ name: "stripe", errorCode: "unauthorized" }],
+      hint: "Pass server with one of [github, vercel] to connect and search its tools.",
+    });
+
+    const filtered = JSON.parse(searchMcpTools([
+      ...catalog(2),
+      {
+        name: "mcp_other_ping",
+        original: "ping",
+        server: "other",
+        description: "ping service",
+        input_schema: { type: "object", properties: {} },
+      },
+    ], { query: "", server: "other" }));
+    expect(filtered.total).toBe(1);
+    expect(filtered.tools[0].name).toBe("mcp_other_ping");
+  });
+
   it("rejects invalid queries and call envelopes before contacting a server", async () => {
-    for (const input of [{}, { query: 5 }, { query: "x".repeat(1025) }, { query: "", offset: -1 }, { query: "", offset: 0.5 }]) {
+    for (const input of [{}, { query: 5 }, { query: "x".repeat(1025) }, { query: "", server: 5 }, { query: "", server: "x".repeat(129) }, { query: "", offset: -1 }, { query: "", offset: 0.5 }]) {
       expect(searchMcpTools(catalog(), input)).toMatch(/^error:/);
     }
     const definitions = mcpClientTools([], catalog());

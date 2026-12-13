@@ -367,4 +367,16 @@ describe("factual project/task summary", () => {
     expect(summary).not.toHaveProperty("modified");
     expect(summary).not.toHaveProperty("verifyOutput");
   });
+
+  it("supports standalone General summaries with custom display name and blocked attention", () => {
+    const standalone = projectWorkSummary(
+      { id: "standalone", cwd: "/Users/test", name: "General" },
+      [terminal({ id: "term-9", generation: 2, workspace: null, activity: { state: "blocked", reason: "permission-required", intervention: null } })],
+    );
+    expect(standalone.name).toBe("General");
+    const overview = workOverview([standalone]);
+    expect(overview.projects[0]).toMatchObject({ projectId: "standalone", name: "General", attentionCount: 1 });
+    expect(overview.items).toHaveLength(1);
+    expect(overview.items[0]).toMatchObject({ projectId: "standalone", terminalId: "term-9", reason: "blocked", workArea: null });
+  });
 });

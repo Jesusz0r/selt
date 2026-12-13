@@ -17,7 +17,12 @@ import {
   queryPreviewLiveOrigin,
   runPreviewRequest,
 } from "../../../agent-core/main/preview.ts";
-import { toResponsesInput } from "../../../agent-core/openai-compat.ts";
+import {
+  googleGenerateBody,
+  supportsToolResultImages,
+  toCompletionsMessages,
+  toResponsesInput,
+} from "../../../agent-core/openai-compat.ts";
 import { projectRequest } from "../../../agent-core/request-projection.ts";
 import { toolInputError } from "../../../agent-core/tool-dispatch.ts";
 import { toolResultContent } from "../../../agent-core/tool-output.ts";
@@ -516,5 +521,98 @@ describe("Agent Core preview tool", () => {
     ]);
     expect(extractPreviewIdFromOutput("[Web Preview — untrusted page data]\naction: handoff\npreviewId: prev-42\nurl: https://example.com/")).toBe("prev-42");
     expect(extractPreviewIdFromOutput("no preview id here")).toBeUndefined();
+  });
+
+  it("wires inline tool-result images across Responses, Codex, Completions, and Gemini 3+ protocols", () => {
+    expect(supportsToolResultImages("openai-codex", "openai-codex-responses", "gpt-5.6-sol")).toBe(true);
+    expect(supportsToolResultImages("opencode-zen", "anthropic-messages", "claude-opus-4-6")).toBe(true);
+    expect(supportsToolResultImages("openrouter", "openai-responses", "openai/gpt-5.6-terra")).toBe(true);
+    expect(supportsToolResultImages("google", "openai-completions", "gemini-3.7-flash")).toBe(true);
+    expect(supportsToolResultImages("opencode-zen", "google-generate", "gemini-3.7-flash")).toBe(true);
+    expect(supportsToolResultImages("opencode-zen", "google-generate", "gemini-2.5-pro")).toBe(false);
+
+    const base64 = "iVBORw0KGgo=";
+    const imageMessages = [
+      { role: "user" as const, content: "inspect pricing" },
+      {
+        role: "assistant" as const,
+        content: [
+          { type: "tool_use", id: "call-shot", name: "preview", input: { action: "screenshot" } },
+          { type: "tool_use", id: "call-status", name: "preview", input: { action: "status" } },
+        ],
+      },
+      {
+        role: "user" as const,
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "call-shot",
+            content: [
+              { type: "text", text: "action: screenshot" },
+              { type: "image", source: { type: "base64", media_type: "image/png", data: base64 } },
+            ],
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call-status",
+            content: "action: status",
+          },
+        ],
+      },
+    ];
+
+    const codexInput = toResponsesInput(imageMessages, "openai-codex");
+    expect(codexInput[3]).toEqual({
+      type: "function_call_output",
+      call_id: "call-shot",
+      output: [
+        { type: "input_text", text: "action: screenshot" },
+        { type: "input_image", image_url: `data:image/png;base64,${base64}` },
+      ],
+    });
+
+    const completions = toCompletionsMessages("", imageMessages);
+    expect(completions.map((m) => m.role)).toEqual(["user", "assistant", "tool", "tool", "user"]);
+    expect(completions[2]).toEqual({ role: "tool", tool_call_id: "call-shot", content: "action: screenshot" });
+    expect(completions[3]).toEqual({ role: "tool", tool_call_id: "call-status", content: "action: status" });
+    expect(completions[4]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "[Image returned by tool call-shot]" },
+        { type: "image_url", image_url: { url: `data:image/png;base64,${base64}` } },
+      ],
+    });
+
+    const googleBody = googleGenerateBody("", imageMessages, []) as {
+      contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+    };
+    const userTurn = googleBody.contents.find((c) => c.role === "user" && c.parts.some((p) => "functionResponse" in p));
+    expect(userTurn?.parts).toHaveLength(2);
+    expect(userTurn?.parts[0]).toEqual({
+      functionResponse: {
+        name: "preview",
+        id: "call-shot",
+        response: { output: "action: screenshot" },
+        parts: [{ inlineData: { mimeType: "image/png", data: base64 } }],
+      },
+    });
+    expect(userTurn?.parts.some((p) => "inlineData" in p)).toBe(false);
+
+    const malformed = [
+      { role: "assistant" as const, content: [{ type: "tool_use", id: "call-bad", name: "preview", input: { action: "screenshot" } }] },
+      {
+        role: "user" as const,
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "call-bad",
+            content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "" } }],
+          },
+        ],
+      },
+    ];
+    expect(() => toResponsesInput(malformed, "openai-codex")).toThrow(/provider protocol error: invalid image tool result/);
+    expect(() => toCompletionsMessages("", malformed)).toThrow(/provider protocol error: invalid image tool result/);
+    expect(() => googleGenerateBody("", malformed, [])).toThrow(/provider protocol error: invalid image tool result/);
   });
 });

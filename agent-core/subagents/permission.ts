@@ -6,7 +6,7 @@
  * approval.ts; the TUI picker queue stays in main.ts next to executeTool.
  * Extracted from agent-core/main.ts (issue #324).
  */
-import type { PermissionMode } from "../main/tools.ts";
+import type { PermissionMode } from "../main/permissions.ts";
 
 /** True when a submitted line answers the approval picker (deny/once/always/protected). */
 export function isApprovalAnswer(line: string): boolean {

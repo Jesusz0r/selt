@@ -80,6 +80,10 @@ describe("IPC request-shape checks", () => {
       ok: true,
       value: { type: "agent", shell: undefined, engine: undefined, fromTerminalId: undefined, projectId: "proj-1" },
     });
+    expect(parseTerminalCreateOptions({ type: "agent", projectId: null })).toEqual({
+      ok: true,
+      value: { type: "agent", shell: undefined, engine: undefined, fromTerminalId: undefined, projectId: null },
+    });
     expect(parseTerminalCreateOptions("bad")).toEqual({ ok: false, error: "invalid terminal options" });
     expect(parseTerminalCreateOptions({ type: "pty" })).toEqual({ ok: false, error: "invalid terminal type" });
     expect(parseTerminalCreateOptions({ engine: "other" })).toEqual({ ok: false, error: "invalid agent engine" });

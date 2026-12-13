@@ -176,10 +176,10 @@
           <button type="button" id="btn-topbar-explorer" class="topbar-btn" title="Toggle Files (Cmd+B)" aria-label="Toggle files" aria-pressed="false" hidden>
             <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
           </button>
-          <div id="topbar-project-pill" class="project-pill" title="Active project">
+          <div id="topbar-project-pill" class="project-pill" title="Active workspace">
             <svg class="brand-mark-mini" viewBox="0 0 1024 1024" aria-hidden="true" focusable="false"><use href="#selt-mark" /></svg>
             <span id="topbar-project-name">Selt</span>
-            <span id="topbar-project-meta" class="branch-tag">no project</span>
+            <span id="topbar-project-meta" class="branch-tag">General</span>
           </div>
         </div>
         <button type="button" id="btn-topbar-omnibar" class="omnibar" title="Search files, commands, or paste GitHub Issue / PR URL">
@@ -248,29 +248,29 @@
               <button type="button" id="btn-min-terminal" class="pane-toggle" title="Minimize terminal" aria-label="Minimize terminal" hidden>–</button>
             </div>
             <div id="terminal-container">
-              <section id="terminal-empty" class="terminal-empty" aria-label="Start a terminal" hidden>
+              <section id="terminal-empty" class="terminal-empty" aria-label="Start a chat or open a project" hidden>
                 <div id="terminal-empty-welcome" class="terminal-empty-welcome" hidden>
                   <svg class="empty-logo brand-mark" viewBox="0 0 1024 1024" aria-hidden="true" focusable="false"><use href="#selt-mark" /></svg>
                   <div class="empty-title">Selt</div>
                   <div class="empty-sub empty-welcome">
-                    Open a folder to start — the agent edits live beside its terminal.
+                    Start a chat right away, or open a folder to edit code beside the agent.
                     <div class="empty-hints">
+                      <span><kbd data-shortcut-mod>⌘</kbd><kbd>T</kbd> new chat</span>
                       <span><kbd data-shortcut-mod>⌘</kbd><kbd>O</kbd> open folder</span>
                       <span><kbd>@</kbd> attach file</span>
                       <span><kbd>/</kbd> commands</span>
-                      <span><kbd>^J</kbd> newline</span>
                     </div>
                   </div>
-                  <button id="btn-empty-open-project" type="button" class="empty-open-folder" hidden>Open folder</button>
                   <div class="empty-foot muted">Drop files onto the terminal to attach them · Drag the divider to resize panes</div>
                 </div>
                 <div id="terminal-empty-terminal" class="terminal-empty-terminal" hidden>
                   <h3 id="terminal-empty-title">No terminal open</h3>
-                  <p id="terminal-empty-copy">Create an agent or open a shell in this project.</p>
-                  <div class="terminal-empty-actions">
-                    <button id="btn-empty-create-agent" type="button">Create agent</button>
-                    <button id="btn-empty-open-shell" type="button">Open shell</button>
-                  </div>
+                  <p id="terminal-empty-copy">Start a chat or open a shell.</p>
+                </div>
+                <div class="terminal-empty-actions">
+                  <button id="btn-empty-create-agent" type="button">New chat</button>
+                  <button id="btn-empty-open-shell" type="button">Open shell</button>
+                  <button id="btn-empty-open-project" type="button" hidden>Open folder</button>
                 </div>
                 <p id="terminal-empty-status" role="status" aria-live="polite" aria-atomic="true"></p>
               </section>

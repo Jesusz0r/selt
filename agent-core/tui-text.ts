@@ -22,7 +22,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "/mcp", hint: "session · list, add, or reconnect MCP servers" },
   { name: "/doctor", hint: "session · report instruction, skill, and MCP loading" },
   { name: "/effort", hint: "model · show or set reasoning effort" },
-  { name: "/permissions", hint: "danger · set bash approval policy" },
+  { name: "/permissions", hint: "danger · set approval policy or reset project rules" },
   { name: "/exit", hint: "danger · quit the engine" },
 ];
 
@@ -33,9 +33,10 @@ export function formatToolSummary(name: string, detail: string | undefined, stat
 }
 
 const PERMISSION_COMMANDS: SlashCommand[] = [
-  { name: "Always ask", hint: "ask before every bash command", submit: "/permissions ask" },
+  { name: "Always ask", hint: "ask before bash, MCP writes, and sensitive files", submit: "/permissions ask" },
   { name: "Ask on dangerous requests", hint: "ask before recognized destructive commands", submit: "/permissions dangerous" },
-  { name: "Always approve", hint: "run bash without asking this terminal", submit: "/permissions always" },
+  { name: "Always approve", hint: "run commands without asking this terminal", submit: "/permissions always" },
+  { name: "Reset saved project rules", hint: "clear allowed bash prefixes, MCP tools, and preview origins", submit: "/permissions reset" },
 ];
 
 const EFFORT_HINTS: Record<string, string> = {

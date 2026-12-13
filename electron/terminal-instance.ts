@@ -151,17 +151,18 @@ export class AgentTerminalInstance {
     shellName: string | undefined,
     cmd: string,
     args: string[],
-    env: Record<string, string | undefined>,
+    env: Readonly<Record<string, string | undefined>>,
     cols: number,
     rows: number,
-    beforeSpawn?: (target: { id: string; generation: number }) => void,
+    beforeSpawn?: (target: { id: string; generation: number }) => Record<string, string | undefined> | void,
   ) {
-    beforeSpawn?.({ id, generation: this.generation });
+    const extraEnv = beforeSpawn?.({ id, generation: this.generation });
+    const spawnEnv: Record<string, string | undefined> = extraEnv ? { ...env, ...extraEnv } : { ...env };
     this.id = id;
     this.cwd = cwd;
     this.workspaceId = workspaceId;
     this.type = type;
     this.shellName = shellName;
-    this.pty = new PtyTerminal({ id, cwd, cmd, args, env, cols, rows });
+    this.pty = new PtyTerminal({ id, cwd, cmd, args, env: spawnEnv, cols, rows });
   }
 }

@@ -1,6 +1,21 @@
 /**
  * Types shared between the Electron main process, preload and renderer.
  */
+export {
+  AGENT_PERMISSION_MODES,
+  emptyProjectPermissionRules,
+  normalizeProjectPermissionRules,
+  sanitizePermissionMode,
+  type AgentPermissionMode,
+  type PermissionRuleKind,
+  type ProjectPermissionRules,
+  type ProjectPermissionsSnapshot,
+} from "./permissions";
+import type {
+  AgentPermissionMode,
+  PermissionRuleKind,
+  ProjectPermissionsSnapshot,
+} from "./permissions";
 
 export interface ModifiedFile {
   path: string;
@@ -360,7 +375,8 @@ export interface WorkSummaryAction {
 
 /** Main-initiated reveal after a native attention notification is clicked. */
 export interface WorkRevealPayload {
-  folder: FolderOpenedPayload;
+  folder?: FolderOpenedPayload;
+  standalone?: boolean;
   action: WorkSummaryAction;
 }
 
@@ -433,7 +449,7 @@ export interface WorkOverview {
 }
 
 export type WorkAttentionInspectResult =
-  | { ok: true; folder: FolderOpenedPayload; action: WorkSummaryAction }
+  | { ok: true; folder?: FolderOpenedPayload; standalone?: boolean; action: WorkSummaryAction }
   | { ok: false; error: string };
 
 /** One lossless, sequenced PTY egress quantum. */
@@ -604,6 +620,8 @@ export interface AppPreferences {
   /** Last-used reasoning effort for fresh core sessions. Main owns this
    *  field; agent-core owns the level vocabulary and clamps per model. */
   defaultEffort: string | null;
+  /** Default bash/MCP approval policy for newly launched primary agent terminals. */
+  defaultPermissions: AgentPermissionMode;
   /** Native OS notification when an agent becomes blocked. Flat on purpose:
    *  preference commits are a shallow spread, so nested objects would drop siblings. */
   notifyOnBlocked: boolean;
@@ -675,6 +693,7 @@ export function defaultAppPreferences(): AppPreferences {
     recentModels: [],
     recentFiles: [],
     defaultEffort: null,
+    defaultPermissions: "ask",
     notifyOnBlocked: true,
     notifyOnVerify: true,
     notifyOnTaskDone: false,
@@ -876,6 +895,10 @@ export interface FolderOpenedPayload {
 
 export type ProjectActivateResult =
   | { ok: true; folder: FolderOpenedPayload }
+  | { ok: false };
+
+export type TerminalSelectResult =
+  | { ok: true; folder?: FolderOpenedPayload }
   | { ok: false };
 
 export interface LoginHintPayload {
@@ -1094,14 +1117,14 @@ export interface SeltBridge {
   onWorkReveal(cb: (p: WorkRevealPayload) => void): () => void;
 
   // terminals (agent = core TUI, shell = a real shell like zsh)
-  createTerminal(opts?: { type?: "agent" | "shell"; shell?: string; engine?: "core"; cli?: ExternalCli; fromTerminalId?: string; projectId?: string }): Promise<{ ok: boolean; id?: string; error?: string }>;
+  createTerminal(opts?: { type?: "agent" | "shell"; shell?: string; engine?: "core"; cli?: ExternalCli; fromTerminalId?: string; projectId?: string | null }): Promise<{ ok: boolean; id?: string; error?: string }>;
   getShells(): Promise<{ name: string; path: string }[]>;
   /** Complete the renderer-side pane hydration fence for this PTY generation. */
   readyTerminal(id: string, generation: number): void;
   /** Retire one PTY sequence after xterm has consumed it. */
   acknowledgePtyData(payload: Pick<PtyDataPayload, "id" | "generation" | "windowGeneration" | "rendererGeneration" | "sequence">): void;
   /** Report the selected pane for native actions; main validates ownership and generation. */
-  selectTerminal(id: string, generation: number): Promise<ProjectActivateResult>;
+  selectTerminal(id: string, generation: number): Promise<TerminalSelectResult>;
   closeTerminal(id: string, generation: number): Promise<TerminalCloseResult>;
   writeTerminal(id: string, data: string): Promise<void>;
   resizeTerminal(id: string, cols: number, rows: number): Promise<void>;
@@ -1122,6 +1145,9 @@ export interface SeltBridge {
   getPreferences(): Promise<AppPreferences>;
   updatePreferences(update: PreferenceUpdate): Promise<AppPreferences>;
   setKeyboardShortcuts(shortcuts: ShortcutMap): Promise<ShortcutMap>;
+  getProjectPermissions(): Promise<ProjectPermissionsSnapshot>;
+  removeProjectPermission(kind: PermissionRuleKind, value: string): Promise<ProjectPermissionsSnapshot>;
+  clearProjectPermissions(): Promise<ProjectPermissionsSnapshot>;
   /** Tell main whether a core TUI owns keyboard focus, so the menu blanks the Ctrl+P / Ctrl+R accelerators it would otherwise steal. */
   setTerminalFocus(focused: boolean): Promise<void>;
 
@@ -1242,6 +1268,8 @@ export interface SeltBridge {
   /** Open a project by path (the test suites cannot drive the dialog). */
   projectOpenPath(cwd: string): Promise<{ cwd: string } | { cancelled: true }>;
   projectActivate(projectId: string, intent: "entry" | "context"): Promise<ProjectActivateResult>;
+  /** Switch main focus to the standalone ("General") workspace when no project is selected. */
+  projectActivateStandalone(): Promise<{ ok: boolean }>;
   projectClose(projectId: string): Promise<{ ok: boolean; error?: string; cancelled?: boolean }>;
   /** Persist project tab order. `ids` is every open project, in strip order. */
   reorderProjects(ids: string[]): Promise<{ ok: boolean }>;
@@ -1261,7 +1289,7 @@ export interface SeltBridge {
   saveFile(path: string, content: string, owner: ProjectWorkspaceRef, restore?: boolean): Promise<{ ok: boolean; error?: string }>;
 
   // live web preview & visual inspector
-  previewOpen(owner: ProjectWorkspaceRef, url: string): Promise<WebPreviewOpenResult>;
+  previewOpen(owner: ProjectWorkspaceRef | null, url: string): Promise<WebPreviewOpenResult>;
   previewSetBounds(previewId: string, bounds: WebPreviewBounds): Promise<void>;
   previewNavigate(previewId: string, url: string): Promise<{ ok: boolean; url?: string; error?: string }>;
   previewReload(previewId: string): Promise<{ ok: boolean; error?: string }>;

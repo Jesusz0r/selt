@@ -96,7 +96,12 @@ test.describe("agent activity roster and timeline (issue #291)", () => {
     await appendSidecarRecord(sidecarFile, { t: "intervention_requested", ...replacement });
     await expect.poll(readIntervention).toEqual(replacement);
     expect(await activeTab.evaluate((tab) => [...tab.parentElement!.children].indexOf(tab))).toBe(tabIndex);
-    await expect(page.locator("#attention-view")).toBeVisible();
+    await expect(page.locator("#btn-topbar-attention")).toBeVisible();
+    await expect(page.locator("#topbar-attention-count")).toHaveText("1");
+    await page.locator("#btn-topbar-attention").click();
+    await expect(page.locator("#topbar #attention-view")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#topbar #attention-view")).toBeHidden();
     await appendSidecarRecord(sidecarFile, { t: "intervention_resolved", requestId: intervention.requestId });
     await expect.poll(readIntervention).toEqual(replacement);
     await appendSidecarRecord(sidecarFile, { t: "intervention_resolved", requestId: replacement.requestId });
@@ -224,10 +229,13 @@ test.describe("agent activity roster and timeline (issue #291)", () => {
     await expect.poll(requests).toEqual(["entry-recent", "entry-oldest"]);
     expect(await selected()).toBe(firstId);
     expect(await page.evaluate((id) => (window as unknown as PaneWindow).__panes.get(id)!.container.contains(document.activeElement), firstId)).toBe(true);
-    await expect(page.locator("#project-bar #attention-view")).toBeVisible();
+    await expect(page.locator("#btn-topbar-attention")).toBeVisible();
+    await expect(page.locator("#topbar-attention-count")).toHaveText("2");
+    await page.locator("#btn-topbar-attention").click();
+    await expect(page.locator("#topbar #attention-view")).toBeVisible();
     await expect(page.locator("#attention-heading")).toContainText("Attention");
     await page.locator(`#project-tabs .project-tab[data-project-id="${projectId}"] .project-select`).click();
-    await expect(page.locator("#attention-view")).toBeVisible();
+    await expect(page.locator("#topbar-attention-count")).toHaveText("2");
     await expect.poll(selected).toBe(secondId);
     await clickTab(firstId);
     for (const [id, requestId] of [[firstId, "entry-recent"], [secondId, "entry-oldest"]] as const) {

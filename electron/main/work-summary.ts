@@ -22,7 +22,7 @@ export interface WorkSummaryTerminalFacts {
 
 /** Presentation projection only. Activity, tasks, source validity and lifecycle stay with their owners. */
 export function projectWorkSummary(
-  project: { id: string; cwd: string },
+  project: { id: string; cwd: string; name?: string },
   facts: readonly WorkSummaryTerminalFacts[],
   candidateRecoveries: CandidateRecoverySummary[] = [],
   candidates: readonly WorldlineSummary[] = [],
@@ -88,7 +88,7 @@ export function projectWorkSummary(
       tasks, attention,
     };
   });
-  return { projectId: project.id, name: basename(project.cwd) || project.cwd, root: project.cwd, terminals, candidateRecoveries };
+  return { projectId: project.id, name: project.name ?? (basename(project.cwd) || project.cwd), root: project.cwd, terminals, candidateRecoveries };
 }
 
 const ATTENTION_PRIORITY: Record<WorkAttentionReason, number> = {

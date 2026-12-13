@@ -289,22 +289,3 @@ export function toolTranscriptOutput(use: ToolUse, outcome: ToolOutcome): string
   if (use.name === "write_file") return `${output}\n\nWritten content:\n${preview(use.input.content ?? "")}`;
   return output;
 }
-
-export type PermissionMode = "always" | "dangerous" | "ask";
-
-export function isDangerousBash(command: string): boolean {
-  const text = command.replace(/\\\n/g, " ");
-  return (
-    /\b(?:sudo|doas|su|rm|rmdir|unlink|shred|truncate|mkfs|fdisk|parted|shutdown|reboot|halt|poweroff|chmod|chown|kill|pkill|killall)\b/i.test(text) ||
-    /\bdd\b[^\n]*\bof=/i.test(text) ||
-    /\bfind\b[^\n]*(?:\s-delete\b|\s-exec\b)/i.test(text) ||
-    /\bgit\b[^\n;&|]*\b(?:clean\b|restore\b|push\b|reset\s+--hard\b|checkout\s+--\b)/i.test(text) ||
-    /\b(?:npm|pnpm|yarn)\s+publish\b/i.test(text) ||
-    /\b(?:curl|wget)\b[^\n]*\|\s*(?:env\s+)?(?:ba|z|k|c)?sh\b/i.test(text) ||
-    /\b(?:python\d*|node|ruby|perl|(?:ba|z|k|c)?sh)\b[^\n]*(?:\s-c\b|\s-e\b)/i.test(text)
-  );
-}
-
-export function shouldAskPermission(mode: PermissionMode, command: string): boolean {
-  return mode === "ask" || (mode === "dangerous" && isDangerousBash(command));
-}

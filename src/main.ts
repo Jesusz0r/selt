@@ -104,9 +104,11 @@ const projectViews = new Map<string, ProjectView>();
 (window as unknown as Record<string, unknown>).__projectViews = projectViews;
 /** Latest main-owned preview state, mirrored so open replies and pushes agree. */
 const previewStates = new Map<string, WebPreviewState>();
-/** previewId → owning project, for routing picked-element pushes. */
+/** previewId → owning project (or "standalone"), for routing picked-element pushes. */
 const previewProjects = new Map<string, string>();
+const STANDALONE_PREVIEW_BUCKET = "standalone";
 let activeProjectId: string | null = null;
+let lastStandalonePaneId: string | null = null;
 let activeProjectGeneration = 0;
 /** Highest activation epoch observed from main; stale folder pushes are inert. */
 let latestProjectActivationGeneration = 0;
@@ -156,6 +158,11 @@ const projectRail = createProjectRail({
       toast(`could not switch projects: ${(err as Error).message}`, "warning");
     });
   },
+  onActivateStandalone: () => {
+    void enterStandalone().catch((err) => {
+      toast(`could not switch to General: ${(err as Error).message}`, "warning");
+    });
+  },
   onClose: (projectId) => {
     void window.selt.projectClose(projectId).then((res) => {
       if (res.ok) removeProjectView(projectId);
@@ -164,8 +171,8 @@ const projectRail = createProjectRail({
   },
   onReorder: (ids) => { void persistProjectOrder(ids); },
   onEmptyFocus: () => {
-    terminalEmpty.sync("no-project");
-    (document.getElementById("btn-empty-open-project") as HTMLButtonElement | null)?.focus();
+    renderChrome();
+    (document.getElementById("btn-empty-create-agent") as HTMLButtonElement | null)?.focus();
   },
 });
 let projectOrderRequest = 0;
@@ -260,9 +267,13 @@ function applySharedEditorHooks(editor: EditorManagerInstance, projectId: string
   editor.tabBadge = (path) => worldlinesView.labelOfPath(path);
   editor.onFileOpened = () => {
     if (projectId !== null && activeProjectId !== projectId) return;
+    if (projectId === null && activeProjectId === null) syncProjectPanelControls(false);
     layout.revealEditor();
   };
-  editor.onBecameEmpty = () => layout.collapseEditorIfIdle();
+  editor.onBecameEmpty = () => {
+    if (projectId === null && activeProjectId === null) syncProjectPanelControls(false);
+    layout.collapseEditorIfIdle();
+  };
   editor.onCloseWebPreview = (previewId) => {
     previewStates.delete(previewId);
     previewProjects.delete(previewId);
@@ -334,6 +345,19 @@ function enterProject(projectId: string): Promise<boolean> {
   return activateProject(projectId, "entry");
 }
 
+async function enterStandalone(): Promise<void> {
+  attentionView.cancelNavigation();
+  layout.revealTerminal();
+  await window.selt.projectActivateStandalone();
+  projectCwd = null;
+  projectTerminalTarget = null;
+  appliedProjectFolder = null;
+  setActiveProject(null);
+  explorer.setProject(null, null, null, false);
+  activateProjectPane();
+  hydrateWorldlines(null);
+}
+
 function activateProject(projectId: string, intent: "entry" | "context"): Promise<boolean> {
   return activateProjectContext(projectId, {
     request: (id) => window.selt.projectActivate(id, intent),
@@ -365,6 +389,7 @@ function setActiveProject(projectId: string | null): void {
   baseContainer.style.display = noProject ? "" : "none";
   // The base overlay sits on #right-pane. Hide it while a project view is shown.
   if (!noProject) {
+    baseEditorInstance?.hideWebPreviewView();
     baseEditorInstance?.setProjectOpen(true);
     baseEmptyEl.hidden = true;
   } else if (editorModule) {
@@ -381,12 +406,12 @@ function setActiveProject(projectId: string | null): void {
   syncProjectPanelControls(!noProject);
   if (noProject) {
     layout.setExplorerMinimized(true);
-    layout.revealTerminal();
+    if (!baseEditorInstance?.hasOpenTabs()) layout.revealTerminal();
   }
   topbarProjectName.textContent = view ? (pathBasename(view.cwd) || view.cwd) : "Selt";
   paintTopbarProjectMeta(view);
   void refreshTopbarBranch(view?.id ?? null);
-  topbarProjectPill.title = view ? view.cwd : "No project open";
+  topbarProjectPill.title = view ? view.cwd : "General workspace (no project folder)";
   placeEditorToggle(activeProjectId);
   syncPaneVisibility();
   syncExplorerChanged();
@@ -396,6 +421,9 @@ function setActiveProject(projectId: string | null): void {
   if (view?.editorMgr) {
     view.editorMgr.setWebPreviewSuspended(previewSuspension.isSuspended);
     view.editorMgr.showWebPreviewView();
+  } else if (noProject && baseEditorInstance?.hasOpenTabs()) {
+    baseEditorInstance.setWebPreviewSuspended(previewSuspension.isSuspended);
+    baseEditorInstance.showWebPreviewView();
   }
   timelinePane.invalidateJumps();
   updateEditorLock();
@@ -433,6 +461,21 @@ function syncPaneVisibility(): void {
 
 /** Display only the main-admitted target, including when folder and roster arrive out of order. */
 function activateProjectPane(): void {
+  if (!activeProjectId) {
+    const preferred = lastStandalonePaneId ? panes.get(lastStandalonePaneId) : undefined;
+    const standalone = preferred && preferred.projectId === null && !preferred.exited
+      ? preferred
+      : [...panes.values()].find((p) => p.projectId === null && !p.exited);
+    if (standalone) {
+      showPane(standalone);
+      void window.selt.selectTerminal(standalone.instanceId, standalone.generation).catch(() => undefined);
+      return;
+    }
+    activeId = null;
+    syncPaneVisibility();
+    renderChrome();
+    return;
+  }
   const pane = projectTerminalTarget ? panes.get(projectTerminalTarget.id) : undefined;
   const view = activeProjectId ? projectViews.get(activeProjectId) : undefined;
   if (pane && pane.projectId === activeProjectId && pane.generation === projectTerminalTarget!.generation
@@ -550,8 +593,8 @@ let branchReqSeq = 0;
 
 function paintTopbarProjectMeta(view: ProjectView | undefined): void {
   if (!view) {
-    topbarProjectMeta.textContent = "no project";
-    topbarProjectMeta.title = "";
+    topbarProjectMeta.textContent = "General";
+    topbarProjectMeta.title = "General workspace";
     topbarProjectMeta.hidden = false;
     return;
   }
@@ -597,14 +640,15 @@ const btnMinEditor = document.getElementById("btn-min-editor") as HTMLButtonElem
 const btnOpenPreview = document.getElementById("btn-open-preview") as HTMLButtonElement | null;
 
 function syncProjectPanelControls(hasProject: boolean): void {
-  const hidden = !hasProject;
-  btnNewTerminal.hidden = hidden;
-  btnTopbarExplorer.hidden = hidden;
-  if (btnTopbarEditor) btnTopbarEditor.hidden = hidden;
-  btnMinExplorer.hidden = hidden;
-  btnMinTerminal.hidden = hidden;
-  btnMinEditor.hidden = hidden;
-  if (btnOpenPreview) btnOpenPreview.hidden = hidden;
+  const hasBaseTabs = baseEditorInstance?.hasOpenTabs() === true;
+  btnNewTerminal.hidden = false;
+  if (btnOpenPreview) btnOpenPreview.hidden = false;
+  btnTopbarExplorer.hidden = !hasProject;
+  btnMinExplorer.hidden = !hasProject;
+  const hideEditorToggle = !hasProject && !hasBaseTabs;
+  if (btnTopbarEditor) btnTopbarEditor.hidden = hideEditorToggle;
+  btnMinEditor.hidden = hideEditorToggle;
+  btnMinTerminal.hidden = hideEditorToggle;
 }
 const btnAppUpdate = document.getElementById("btn-app-update") as HTMLButtonElement;
 const modifiedList = document.getElementById("modified-list")!;
@@ -714,9 +758,9 @@ const checksPanel = createChecksPanel({
   },
 });
 
-async function navigateWorkAction(action: WorkSummaryAction, projectId: string): Promise<boolean> {
+async function navigateWorkAction(action: WorkSummaryAction, projectId: string | null): Promise<boolean> {
   const pane = panes.get(action.terminalId);
-  if (activeProjectId !== projectId || pane?.projectId !== projectId || pane.generation !== action.generation) return false;
+  if (activeProjectId !== projectId || !pane || pane.projectId !== projectId || pane.generation !== action.generation) return false;
   layout.revealTerminal();
   // Renderer tab selection is immediate, but canonical workspace selection is asynchronous.
   if (!await activatePane(pane.instanceId)) return false;
@@ -734,7 +778,7 @@ async function navigateWorkAction(action: WorkSummaryAction, projectId: string):
 }
 
 // Focus the canonical project context after Attention or work-search navigation.
-function focusWorkContext(projectId: string, action: WorkSummaryAction | null): void {
+function focusWorkContext(projectId: string | null, action: WorkSummaryAction | null): void {
   if (activeProjectId !== projectId) return;
   const pane = activeId ? panes.get(activeId) : undefined;
   if (action && (pane?.instanceId !== action.terminalId || pane.generation !== action.generation)) return;
@@ -752,6 +796,14 @@ const attentionView = createAttentionView({
   bridge: window.selt,
   onOverview: (overview) => { projectRail.setOverview(overview); quickOpen.setWorkOverview(overview); },
   onNavigate: async (projectId, action, isCurrent) => {
+    if (projectId === null || projectId === STANDALONE_PREVIEW_BUCKET) {
+      if (!isCurrent()) return false;
+      await enterStandalone();
+      if (!isCurrent() || activeProjectId !== null) return false;
+      if (action) return navigateWorkAction(action, null);
+      layout.revealTerminal();
+      return true;
+    }
     if (!isCurrent() || !await activateProject(projectId, action ? "context" : "entry") || !isCurrent()) return false;
     if (action) return navigateWorkAction(action, projectId);
     layout.revealTerminal();
@@ -763,17 +815,23 @@ const attentionView = createAttentionView({
   },
   onInspect: async (result, isCurrent) => {
     if (!isCurrent()) return false;
-    const activated = await activateProjectContext(result.folder.projectId, {
-      request: async () => result,
+    if (result.standalone || !result.folder) {
+      await enterStandalone();
+      if (!isCurrent() || activeProjectId !== null) return false;
+      return navigateWorkAction(result.action, null);
+    }
+    const folder = result.folder;
+    const activated = await activateProjectContext(folder.projectId, {
+      request: async () => ({ ok: true as const, folder }),
       prepareRenderer: ensureEditorModule,
       applyFolder: applyFolderOpened,
       hasProject: (id) => isCurrent() && projectViews.has(id),
-      isCurrent: (folder) => isCurrent() && activeProjectId === folder.projectId
-        && latestProjectActivationGeneration === folder.activationGeneration
-        && appliedProjectFolder?.activationGeneration === folder.activationGeneration,
+      isCurrent: (applied) => isCurrent() && activeProjectId === applied.projectId
+        && latestProjectActivationGeneration === applied.activationGeneration
+        && appliedProjectFolder?.activationGeneration === applied.activationGeneration,
     });
     if (!activated || !isCurrent()) return false;
-    return navigateWorkAction(result.action, result.folder.projectId);
+    return navigateWorkAction(result.action, folder.projectId);
   },
 });
 // The topbar Attention pill mirrors the canonical count the Attention view
@@ -838,10 +896,19 @@ document.addEventListener("keydown", onAttentionKeyDown, true);
 // A clicked native attention notification resolves in main and asks this
 // document to reveal the same target the Attention view would navigate to.
 let workRevealSeq = 0;
-window.selt.onWorkReveal(({ folder, action }) => {
+window.selt.onWorkReveal(({ folder, standalone, action }) => {
   const seq = ++workRevealSeq;
   const isCurrent = (): boolean => seq === workRevealSeq;
   void (async () => {
+    if (standalone || !folder) {
+      await enterStandalone();
+      if (!isCurrent() || activeProjectId !== null) return;
+      const pane = panes.get(action.terminalId);
+      if (!pane || pane.generation !== action.generation) return;
+      const opened = await navigateWorkAction(action, null);
+      if (opened && isCurrent()) focusWorkContext(null, action);
+      return;
+    }
     const activated = await activateProjectContext(folder.projectId, {
       request: async () => ({ ok: true as const, folder }),
       prepareRenderer: ensureEditorModule,
@@ -1303,7 +1370,7 @@ function activatePane(instanceId: string): Promise<boolean> {
     if (!result.ok) return false;
     await ensureEditorModule();
     if (activeId !== instanceId || panes.get(instanceId) !== pane || pane.generation !== generation) return false;
-    applyFolderOpened(result.folder);
+    if (result.folder) applyFolderOpened(result.folder);
     const view = pane.projectId ? projectViews.get(pane.projectId) : undefined;
     return activeId === instanceId && (!view || view.workspace.id === pane.workspaceId);
   }).catch((err) => {
@@ -1319,6 +1386,7 @@ function showPane(pane: Pane): void {
   removeSplash();
   const instanceId = pane.instanceId;
   activeId = instanceId;
+  if (pane.projectId === null) lastStandalonePaneId = instanceId;
   // Viewing clears the unseen-failure nudge, including automatic project entry.
   if (pane.verifyAttention) {
     pane.verifyAttention = false;
@@ -1579,7 +1647,7 @@ function updatePaneTab(pane: Pane): void {
 function renderChrome(): void {
   checksPanel.syncContext();
   const pane = activeId ? panes.get(activeId) : undefined;
-  terminalEmpty.sync(!activeProjectId ? "no-project" : pane ? "hidden" : "no-terminal");
+  terminalEmpty.sync(pane ? "hidden" : activeProjectId ? "no-terminal" : "no-project");
   if (!pane) {
     statusState.textContent = "no terminal";
     statusCwd.textContent = "";
@@ -1967,7 +2035,6 @@ async function openFileSmartInner(
 async function createExternalTerminal(cli: ExternalCli): Promise<{ ok: boolean; error?: string }> {
   const projectId = activeProjectId;
   const projectGeneration = activeProjectGeneration;
-  if (!projectId) return { ok: false, error: "Open a project first." };
   try {
     const result = await window.selt.createTerminal({ type: "shell", cli, projectId });
     if (result.ok && result.id && activeProjectId === projectId && activeProjectGeneration === projectGeneration) {
@@ -1982,9 +2049,8 @@ async function createExternalTerminal(cli: ExternalCli): Promise<{ ok: boolean; 
 async function createProjectTerminal(type: "agent" | "shell", shell?: string): Promise<{ ok: boolean; error?: string }> {
   const projectId = activeProjectId;
   const projectGeneration = activeProjectGeneration;
-  if (!projectId) return { ok: false, error: "Open a project first." };
   const source = activeId ? panes.get(activeId) : undefined;
-  const fromTerminalId = type === "agent" && source?.projectId === projectId && !source.error && !source.exited
+  const fromTerminalId = type === "agent" && source && source.projectId === projectId && !source.error && !source.exited
     ? source.instanceId : undefined;
   try {
     const result = await window.selt.createTerminal({
@@ -2028,7 +2094,7 @@ window.selt.onProjectClosed(({ projectId, activationGeneration }) => {
   if (projectViews.size === 0) {
     projectCwd = null;
     explorer.setProject(null, null, null, false);
-    getBaseEditor().setProjectOpen(false);
+    baseEditorInstance?.setProjectOpen(false);
   }
 });
 btnNewProject.addEventListener("click", () => {
@@ -2623,9 +2689,9 @@ attachTabReorder(termTabsList, {
   tabClass: "terminal-tab",
   canDrag: (tab) => tab.style.display !== "none",
   onCommit: () => {
-    if (!activeProjectId) return;
+    const targetProject = activeProjectId ?? STANDALONE_PREVIEW_BUCKET;
     const ids = orderedProjectPanes().map((pane) => pane.instanceId);
-    void window.selt.reorderTerminals(activeProjectId, ids).catch((err) => {
+    void window.selt.reorderTerminals(targetProject, ids).catch((err) => {
       toast(`could not save terminal tab order: ${(err as Error).message}`, "warning");
     });
   },
@@ -3024,19 +3090,27 @@ function syncExplorerChanged(): void {
 
 // -------------------------------------------------------------- web preview --
 
+function previewEditorFor(projectId: string): EditorManagerInstance | null {
+  if (projectId === STANDALONE_PREVIEW_BUCKET) {
+    return editorModule ? getBaseEditor() : null;
+  }
+  return projectViews.get(projectId)?.editorMgr ?? null;
+}
+
 /** Show one preview tab from the newest known state, creating the entry when absent. */
 function showWebPreviewTab(
-  view: ProjectView,
+  ownerId: string,
+  editorMgr: EditorManagerInstance,
   previewId: string,
   url: string,
   opts?: { activateView?: boolean },
 ): void {
-  previewProjects.set(previewId, view.id);
+  previewProjects.set(previewId, ownerId);
   // The manager pushes state before the open reply can land; share one map
   // so the tab starts from the newest known state either way.
   const state = previewStates.get(previewId) ?? {
     previewId,
-    projectId: view.id,
+    projectId: ownerId,
     url,
     title: "",
     loading: true,
@@ -3046,12 +3120,11 @@ function showWebPreviewTab(
     canSend: false,
   };
   previewStates.set(previewId, state);
-  const editorMgr = view.editorMgr ?? ensureProjectEditor(view);
   if (opts?.activateView !== false) editorMgr.setWebPreviewSuspended(previewSuspension.isSuspended);
   editorMgr.openWebPreview(state, opts);
 }
 
-/** Open a localhost preview for the active project's selected workspace. */
+/** Open a localhost or https:// preview in the active workspace (project or General). */
 function openWebPreview(rawUrl: string): void {
   const normalized = normalizePreviewUrl(rawUrl);
   if (!normalized.ok) {
@@ -3059,19 +3132,21 @@ function openWebPreview(rawUrl: string): void {
     return;
   }
   const view = activeProjectId ? projectViews.get(activeProjectId) : undefined;
-  if (!view) {
-    toast("Open a project first", "warning");
-    return;
-  }
-  const owner: ProjectWorkspaceRef = { projectId: view.id, workspaceId: view.workspace.id };
-  void window.selt.previewOpen(owner, normalized.url).then((result) => {
+  const targetId = view ? view.id : STANDALONE_PREVIEW_BUCKET;
+  const owner: ProjectWorkspaceRef | null = view ? { projectId: view.id, workspaceId: view.workspace.id } : null;
+  void window.selt.previewOpen(owner, normalized.url).then(async (result) => {
     if (!result.ok) {
       toast(result.error, "warning");
       return;
     }
-    if (projectViews.get(view.id) !== view) return;
+    if (view && projectViews.get(view.id) !== view) return;
+    await ensureEditorModule();
+    if (view && projectViews.get(view.id) !== view) return;
+    if (!view && activeProjectId !== null) return;
+    const editorMgr = view ? (view.editorMgr ?? ensureProjectEditor(view)) : getBaseEditor();
+    showWebPreviewTab(targetId, editorMgr, result.previewId, result.url);
+    if (!view) syncProjectPanelControls(false);
     layout.revealEditor();
-    showWebPreviewTab(view, result.previewId, result.url);
   }).catch((error) => toast(`could not open the web preview: ${(error as Error).message}`, "warning"));
 }
 
@@ -3108,30 +3183,33 @@ async function sendPreviewErrors(previewId: string, note: string): Promise<WebPr
 window.selt.onPreviewState((state) => {
   previewStates.set(state.previewId, state);
   previewProjects.set(state.previewId, state.projectId);
-  projectViews.get(state.projectId)?.editorMgr?.updateWebPreviewState(state);
+  previewEditorFor(state.projectId)?.updateWebPreviewState(state);
 });
 
 // A CLI `selt preview` opened a main-side preview: show its tab.
 window.selt.onPreviewOpenTab((payload) => {
   void (async () => {
     await ensureEditorModule();
-    const view = projectViews.get(payload.projectId);
-    if (!view) return;
-    const isActive = view.id === activeProjectId;
+    const isStandalone = payload.projectId === STANDALONE_PREVIEW_BUCKET;
+    const view = isStandalone ? undefined : projectViews.get(payload.projectId);
+    if (!isStandalone && !view) return;
+    const isActive = isStandalone ? activeProjectId === null : view!.id === activeProjectId;
+    const editorMgr = isStandalone ? getBaseEditor() : ensureProjectEditor(view!);
+    showWebPreviewTab(payload.projectId, editorMgr, payload.previewId, payload.url, { activateView: isActive });
+    if (isStandalone && activeProjectId === null) syncProjectPanelControls(false);
     if (isActive) layout.revealEditor();
-    showWebPreviewTab(view, payload.previewId, payload.url, { activateView: isActive });
   })();
 });
 
 window.selt.onPreviewPicked((picked) => {
   const projectId = previewProjects.get(picked.previewId);
-  if (projectId) projectViews.get(projectId)?.editorMgr?.showWebPreviewPicked(picked);
+  if (projectId) previewEditorFor(projectId)?.showWebPreviewPicked(picked);
 });
 
 window.selt.onPreviewCloseTab((payload) => {
   previewStates.delete(payload.previewId);
   previewProjects.delete(payload.previewId);
-  projectViews.get(payload.projectId)?.editorMgr?.closeWebPreview(payload.previewId);
+  previewEditorFor(payload.projectId)?.closeWebPreview(payload.previewId);
 });
 
 window.selt.onFolderOpened((e) => {

@@ -69,7 +69,7 @@ export type TerminalCreateRequest = {
   engine?: "core";
   cli?: ExternalCli;
   fromTerminalId?: string;
-  projectId?: string;
+  projectId?: string | null;
 };
 
 /** Shape-check terminals:create options. Shell existence stays in the handler. */
@@ -91,7 +91,7 @@ export function parseTerminalCreateOptions(opts: unknown):
   }
   if (rec.shell !== undefined && typeof rec.shell !== "string") return { ok: false, error: "invalid shell" };
   let fromTerminalId: string | undefined;
-  let projectId: string | undefined;
+  let projectId: string | null | undefined;
   if (rec.fromTerminalId != null) {
     if (typeof rec.fromTerminalId !== "string" || rec.fromTerminalId.length > 64) {
       return { ok: false, error: "invalid source terminal" };
@@ -99,7 +99,9 @@ export function parseTerminalCreateOptions(opts: unknown):
     const id = rec.fromTerminalId.trim();
     if (id) fromTerminalId = id;
   }
-  if (rec.projectId != null) {
+  if (rec.projectId === null) {
+    projectId = null;
+  } else if (rec.projectId != null) {
     if (typeof rec.projectId !== "string" || rec.projectId.length > 64) {
       return { ok: false, error: "invalid project" };
     }

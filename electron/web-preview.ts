@@ -50,6 +50,13 @@ export const MAX_OPEN_PREVIEWS = 8;
 const MAX_TEMP_IMAGES = 64;
 const DNS_CACHE_TTL_MS = 30_000;
 const MAX_DNS_CACHE = 256;
+const OFFSCREEN_VIEWPORT_SIZES: Record<WebPreviewViewport, { width: number; height: number }> = {
+  desktop: { width: 1280, height: 800 },
+  tablet: { width: 768, height: 1024 },
+  mobile: { width: 390, height: 844 },
+};
+const STAGE_PAINT_SETTLE_MS = 60;
+const STAGE_CAPTURE_RETRY_DELAYS_MS = [50, 100, 150, 250] as const;
 
 export interface WebPreviewRect {
   x: number;
@@ -139,6 +146,17 @@ export interface WebPreviewWebContents {
   capturePage(rect?: WebPreviewRect): Promise<WebPreviewImage>;
   send(channel: string, ...args: unknown[]): void;
   sendInputEvent?(event: { type: "mouseMove"; x: number; y: number }): void;
+  setBackgroundThrottling?(allowed: boolean): void;
+  invalidate?(): void;
+  isFocused?(): boolean;
+  undo?(): void;
+  redo?(): void;
+  cut?(): void;
+  copy?(): void;
+  paste?(): void;
+  pasteAndMatchStyle?(): void;
+  selectAll?(): void;
+  inspectElement?(x: number, y: number): void;
   openDevTools?(options?: { mode: "detach" }): void;
   closeDevTools?(): void;
   isDevToolsOpened?(): boolean;
@@ -167,6 +185,17 @@ export interface WebPreviewWindow {
   readonly webContents: {
     getZoomFactor(): number;
   };
+}
+
+/** Hidden offscreen staging window used to paint and capture occluded previews. */
+export interface WebPreviewStageWindow {
+  readonly contentView: {
+    addChildView(view: WebPreviewView): void;
+    removeChildView(view: WebPreviewView): void;
+  };
+  setContentSize(width: number, height: number): void;
+  isDestroyed?(): boolean;
+  destroy(): void;
 }
 
 export interface WebPreviewRequestDetails {
@@ -237,11 +266,47 @@ export interface WebPreviewTerminalTarget {
   pendingImageCount: number;
 }
 
+export interface WebPreviewContextMenuRequest {
+  previewId: string;
+  x: number;
+  y: number;
+  isEditable: boolean;
+  selectionText: string;
+  linkURL: string;
+  editFlags: {
+    canUndo: boolean;
+    canRedo: boolean;
+    canCut: boolean;
+    canCopy: boolean;
+    canPaste: boolean;
+    canSelectAll: boolean;
+  };
+  canGoBack: boolean;
+  canGoForward: boolean;
+  actions: {
+    undo: () => void;
+    redo: () => void;
+    cut: () => void;
+    copy: () => void;
+    paste: () => void;
+    pasteAndMatchStyle: () => void;
+    selectAll: () => void;
+    back: () => void;
+    forward: () => void;
+    reload: () => void;
+    inspectElement: () => void;
+  };
+}
+
 export interface WebPreviewDeps {
   /** In-memory partition for one project (`session.fromPartition`). */
   sessionForPartition(partition: string): WebPreviewSession;
   /** Production builds a WebContentsView with sandboxed webPreferences. */
   createView(opts: { preload: string; session: WebPreviewSession }): WebPreviewView;
+  /** Optional hidden offscreen window for capturing occluded or background previews. */
+  createStageWindow?(opts: { width: number; height: number }): WebPreviewStageWindow;
+  /** Optional native context menu handler for right-clicks inside the preview page. */
+  showContextMenu?(request: WebPreviewContextMenuRequest): void;
   ipcMain: WebPreviewIpcMain;
   emitState(state: WebPreviewState): void;
   emitPicked(picked: WebPreviewPickedElement): void;
@@ -304,7 +369,15 @@ interface PreviewEntry {
   devToolsOpen: boolean;
   handoff: { reason: string; terminalId: string | null } | null;
   visible: boolean;
+  focused: boolean;
+  throttled: boolean;
   bounds: WebPreviewRect;
+  mountedOn: "main" | "stage";
+  stageActive: boolean;
+  stageBounds: WebPreviewRect | null;
+  lastMainBounds: WebPreviewRect | null;
+  lastMainViewport: WebPreviewViewport | null;
+  activeCaptures: number;
   selection: PreviewSelection | null;
 }
 
@@ -420,6 +493,10 @@ export class WebPreviewManager {
   private readonly onPicked: WebPreviewIpcListener;
   private readonly onCancelInspect: WebPreviewIpcListener;
   private readonly onActionResult: WebPreviewIpcListener;
+  private stageWindow: WebPreviewStageWindow | null = null;
+  private activeStagePreviewId: string | null = null;
+  private stageCapturePreviewId: string | null = null;
+  private stageLock: Promise<void> = Promise.resolve();
   private disposed = false;
 
   constructor(options: WebPreviewManagerOptions) {
@@ -448,6 +525,7 @@ export class WebPreviewManager {
       const pending = entry.pendingActions.get(raw.requestId);
       if (!pending) return;
       entry.pendingActions.delete(raw.requestId);
+      this.syncBackgroundThrottling(entry);
       clearTimeout(pending.timer);
       if (raw.ok === true && isRecord(raw.data)) {
         pending.resolve({ ok: true, data: raw.data });
@@ -518,7 +596,15 @@ export class WebPreviewManager {
       devToolsOpen: false,
       handoff: null,
       visible: false,
+      focused: false,
+      throttled: false,
       bounds: { x: 0, y: 0, width: 0, height: 0 },
+      mountedOn: "main",
+      stageActive: false,
+      stageBounds: null,
+      lastMainBounds: null,
+      lastMainViewport: null,
+      activeCaptures: 0,
       selection: null,
     };
 
@@ -537,6 +623,7 @@ export class WebPreviewManager {
     this.previews.set(id, entry);
     this.byWebContentsId.set(view.webContents.id, entry);
     this.installViewEvents(entry);
+    this.syncBackgroundThrottling(entry);
     this.emitState(entry);
 
     // Fire-and-forget: the tab appears immediately and failures land in the
@@ -544,6 +631,7 @@ export class WebPreviewManager {
     void view.webContents.loadURL(normalized.url).catch((err: unknown) => {
       if (!this.previews.has(id) || isAbortedLoadError(err)) return;
       entry.loading = false;
+      this.syncBackgroundThrottling(entry);
       entry.lastLoadError = `Could not load ${normalized.displayUrl}`;
       this.notifyWaiters(entry.loadWaiters);
       this.pushError(
@@ -559,10 +647,14 @@ export class WebPreviewManager {
   setBounds(previewId: string, bounds: WebPreviewBounds): void {
     const entry = this.previews.get(previewId);
     if (!entry || this.disposed) return;
-    const scaled = scalePreviewBounds(bounds, this.window.webContents.getZoomFactor());
+    const rawZoom = this.window.webContents.getZoomFactor();
+    const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
+    const scaled = scalePreviewBounds(bounds, zoom);
     if (!bounds.visible || scaled.width < 1 || scaled.height < 1) {
-      entry.view.setVisible(false);
+      if (entry.mountedOn === "main") entry.view.setVisible(false);
       entry.visible = false;
+      entry.focused = false;
+      this.syncBackgroundThrottling(entry);
       this.notifyWaiters(entry.boundsWaiters);
       return;
     }
@@ -570,12 +662,25 @@ export class WebPreviewManager {
       if (other !== entry && other.visible) {
         other.view.setVisible(false);
         other.visible = false;
+        other.focused = false;
+        this.syncBackgroundThrottling(other);
       }
     }
+    const wasStaged = entry.mountedOn === "stage";
+    if (wasStaged) this.unstageToMain(entry);
+    entry.lastMainBounds = {
+      x: 0,
+      y: 0,
+      width: Math.max(1, Math.round(scaled.width / zoom)),
+      height: Math.max(1, Math.round(scaled.height / zoom)),
+    };
+    entry.lastMainViewport = entry.viewport;
     entry.bounds = scaled;
     entry.view.setBounds(scaled);
     entry.view.setVisible(true);
+    if (wasStaged) entry.view.webContents.invalidate?.();
     entry.visible = true;
+    this.syncBackgroundThrottling(entry);
     this.notifyWaiters(entry.boundsWaiters);
   }
 
@@ -609,6 +714,7 @@ export class WebPreviewManager {
     entry.url = normalized.url;
     entry.loading = true;
     entry.lastLoadError = null;
+    this.syncBackgroundThrottling(entry);
     this.emitState(entry);
     try {
       await entry.view.webContents.loadURL(normalized.url);
@@ -617,6 +723,7 @@ export class WebPreviewManager {
       if (isAbortedLoadError(err)) return { ok: true, url: entry.url };
       entry.loading = false;
       entry.lastLoadError = `Could not load ${normalized.displayUrl}`;
+      this.syncBackgroundThrottling(entry);
       this.notifyWaiters(entry.loadWaiters);
       this.pushError(
         entry,
@@ -658,6 +765,13 @@ export class WebPreviewManager {
     }
     const changed = entry.viewport !== viewport;
     entry.viewport = viewport;
+    if (
+      !entry.visible &&
+      this.deps.createStageWindow &&
+      (this.stageCapturePreviewId === null || this.stageCapturePreviewId === entry.id)
+    ) {
+      this.stageOffscreen(entry);
+    }
     this.emitState(entry);
     return { ok: true, changed };
   }
@@ -733,8 +847,11 @@ export class WebPreviewManager {
       } catch {
         return { ok: false, persistent: entry.persistent, error: "Could not switch preview session" };
       }
+      const onStage =
+        entry.mountedOn === "stage" && this.stageWindow !== null && !this.stageWindow.isDestroyed?.();
+      const targetContentView = onStage ? this.stageWindow!.contentView : this.window.contentView;
       try {
-        this.window.contentView.addChildView(nextView);
+        targetContentView.addChildView(nextView);
       } catch {
         try {
           nextView.webContents.close();
@@ -761,16 +878,30 @@ export class WebPreviewManager {
       entry.consoleLogs.length = 0;
       entry.networkLogs.length = 0;
       entry.loading = true;
+      entry.focused = false;
+      entry.throttled = false;
       this.byWebContentsId.set(nextView.webContents.id, entry);
-      nextView.setBounds(entry.bounds);
-      nextView.setVisible(entry.visible);
+      if (onStage) {
+        const bounds = entry.stageBounds ?? { x: 0, y: 0, ...this.offscreenSizeFor(entry) };
+        entry.stageBounds = bounds;
+        nextView.setBounds(bounds);
+        nextView.setVisible(entry.stageActive);
+      } else {
+        entry.mountedOn = "main";
+        entry.stageActive = false;
+        entry.stageBounds = null;
+        nextView.setBounds(entry.bounds);
+        nextView.setVisible(entry.visible);
+      }
       this.installViewEvents(entry);
+      this.syncBackgroundThrottling(entry);
       this.emitState(entry);
 
       const loadUrl = entry.url;
       void nextView.webContents.loadURL(loadUrl).catch((err: unknown) => {
         if (this.disposed || this.previews.get(entry.id) !== entry || isAbortedLoadError(err)) return;
         entry.loading = false;
+        this.syncBackgroundThrottling(entry);
         entry.lastLoadError = `Could not load ${loadUrl}`;
         this.notifyWaiters(entry.loadWaiters);
         this.pushError(entry, formatPreviewErrorLine({ source: "load", message: `Could not load ${loadUrl}`, url: loadUrl }));
@@ -844,6 +975,8 @@ export class WebPreviewManager {
       this.emitState(entry);
     }
     const history = entry.view.webContents.navigationHistory;
+    const reportedBounds =
+      entry.mountedOn === "stage" && entry.stageBounds ? entry.stageBounds : entry.bounds;
     return {
       ok: true,
       previewId: entry.id,
@@ -854,7 +987,7 @@ export class WebPreviewManager {
       ...(history ? { canGoBack: history.canGoBack(), canGoForward: history.canGoForward() } : {}),
       viewport: entry.viewport,
       visible: entry.visible,
-      bounds: { width: entry.bounds.width, height: entry.bounds.height },
+      bounds: { width: reportedBounds.width, height: reportedBounds.height },
       errors,
     };
   }
@@ -900,12 +1033,14 @@ export class WebPreviewManager {
       if (!history.canGoBack()) return { ok: false, error: "Preview has no previous page in history" };
       entry.loading = true;
       entry.lastLoadError = null;
+      this.syncBackgroundThrottling(entry);
       this.emitState(entry);
       try {
         history.goBack();
         return { ok: true };
       } catch {
         entry.loading = false;
+        this.syncBackgroundThrottling(entry);
         this.notifyWaiters(entry.loadWaiters);
         this.emitState(entry);
         return { ok: false, error: "Could not navigate preview history" };
@@ -914,12 +1049,14 @@ export class WebPreviewManager {
     if (!history.canGoForward()) return { ok: false, error: "Preview has no next page in history" };
     entry.loading = true;
     entry.lastLoadError = null;
+    this.syncBackgroundThrottling(entry);
     this.emitState(entry);
     try {
       history.goForward();
       return { ok: true };
     } catch {
       entry.loading = false;
+      this.syncBackgroundThrottling(entry);
       this.notifyWaiters(entry.loadWaiters);
       this.emitState(entry);
       return { ok: false, error: "Could not navigate preview history" };
@@ -993,7 +1130,126 @@ export class WebPreviewManager {
     });
   }
 
+  private offscreenSizeFor(entry: PreviewEntry): { width: number; height: number } {
+    if (entry.lastMainBounds && entry.lastMainViewport === entry.viewport) {
+      return { width: entry.lastMainBounds.width, height: entry.lastMainBounds.height };
+    }
+    return OFFSCREEN_VIEWPORT_SIZES[entry.viewport];
+  }
+
+  private ensureStageWindow(size: { width: number; height: number }): WebPreviewStageWindow | null {
+    if (this.stageWindow && !this.stageWindow.isDestroyed?.()) return this.stageWindow;
+    this.stageWindow = null;
+    this.activeStagePreviewId = null;
+    if (!this.deps.createStageWindow) return null;
+    try {
+      this.stageWindow = this.deps.createStageWindow(size);
+      return this.stageWindow;
+    } catch {
+      this.stageWindow = null;
+      return null;
+    }
+  }
+
+  private destroyStageWindow(): void {
+    const win = this.stageWindow;
+    this.stageWindow = null;
+    this.activeStagePreviewId = null;
+    if (!win) return;
+    try {
+      if (!win.isDestroyed?.()) win.destroy();
+    } catch {
+      /* already destroyed */
+    }
+  }
+
+  private withStageLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.stageLock.then(fn, fn);
+    this.stageLock = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private stageOffscreen(entry: PreviewEntry): { staged: boolean; needsPaint: boolean } {
+    if (entry.visible || !this.deps.createStageWindow) return { staged: false, needsPaint: false };
+    const target = this.offscreenSizeFor(entry);
+    const stage = this.ensureStageWindow(target);
+    if (!stage) return { staged: false, needsPaint: false };
+
+    for (const other of this.previews.values()) {
+      if (other !== entry && other.mountedOn === "stage" && other.stageActive) {
+        other.view.setVisible(false);
+        other.stageActive = false;
+        this.syncBackgroundThrottling(other);
+      }
+    }
+
+    let needsPaint = false;
+    if (entry.mountedOn !== "stage") {
+      try {
+        this.window.contentView.removeChildView(entry.view);
+      } catch {
+        /* view may not be attached */
+      }
+      try {
+        stage.contentView.addChildView(entry.view);
+      } catch {
+        return { staged: false, needsPaint: false };
+      }
+      entry.mountedOn = "stage";
+      needsPaint = true;
+    }
+
+    if (
+      !entry.stageBounds ||
+      entry.stageBounds.width !== target.width ||
+      entry.stageBounds.height !== target.height ||
+      needsPaint
+    ) {
+      stage.setContentSize(target.width, target.height);
+      entry.stageBounds = { x: 0, y: 0, width: target.width, height: target.height };
+      entry.view.setBounds(entry.stageBounds);
+      needsPaint = true;
+    }
+
+    if (!entry.stageActive) {
+      entry.view.setVisible(true);
+      entry.stageActive = true;
+      needsPaint = true;
+    }
+
+    this.activeStagePreviewId = entry.id;
+    this.syncBackgroundThrottling(entry);
+    if (needsPaint) entry.view.webContents.invalidate?.();
+    return { staged: true, needsPaint };
+  }
+
+  private unstageToMain(entry: PreviewEntry): void {
+    if (entry.mountedOn !== "stage") return;
+    try {
+      this.stageWindow?.contentView.removeChildView(entry.view);
+    } catch {
+      /* stage window may be gone */
+    }
+    try {
+      this.window.contentView.addChildView(entry.view);
+    } catch {
+      /* main window may be gone */
+    }
+    entry.mountedOn = "main";
+    entry.stageActive = false;
+    entry.stageBounds = null;
+    if (this.activeStagePreviewId === entry.id) this.activeStagePreviewId = null;
+  }
+
   private viewportBounds(entry: PreviewEntry): WebPreviewRect {
+    if (entry.mountedOn === "stage" && entry.stageBounds) {
+      return {
+        x: 0,
+        y: 0,
+        width: entry.stageBounds.width,
+        height: entry.stageBounds.height,
+      };
+    }
     const rawZoom = this.window.webContents.getZoomFactor();
     const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
     return {
@@ -1004,29 +1260,119 @@ export class WebPreviewManager {
     };
   }
 
+  private async tryCapturePage(
+    entry: PreviewEntry,
+    cropRect?: WebPreviewRect,
+  ): Promise<
+    | { kind: "ok"; image: WebPreviewImage; size: { width: number; height: number }; buf: Buffer }
+    | { kind: "empty" | "invalid-crop" }
+  > {
+    let crop: WebPreviewRect | undefined;
+    if (cropRect) {
+      crop = clampCrop(cropRect, this.viewportBounds(entry));
+      if (crop.width < 1 || crop.height < 1) return { kind: "invalid-crop" };
+    }
+    const image = crop ? await entry.view.webContents.capturePage(crop) : await entry.view.webContents.capturePage();
+    const size = image.getSize();
+    const buf = Buffer.from(image.toPNG());
+    if (size.width < 1 || size.height < 1 || buf.length === 0) return { kind: "empty" };
+    return { kind: "ok", image, size, buf };
+  }
+
   async captureScreenshot(previewId: string, cropRect?: WebPreviewRect): Promise<WebPreviewScreenshotResult> {
     if (this.disposed) return { ok: false, error: "Web Preview is unavailable" };
     const entry = this.previews.get(previewId);
     if (!entry) return { ok: false, error: "Preview is closed" };
-    let captured: WebPreviewImage;
+
+    entry.activeCaptures += 1;
+    this.syncBackgroundThrottling(entry);
+
+    let captured: { image: WebPreviewImage; size: { width: number; height: number }; buf: Buffer } | null = null;
     try {
-      if (cropRect) {
-        const crop = clampCrop(cropRect, this.viewportBounds(entry));
-        if (crop.width < 1 || crop.height < 1) {
-          return { ok: false, error: "Selected element is not visible in the preview viewport" };
+      if (entry.visible || !this.deps.createStageWindow) {
+        try {
+          const direct = await this.tryCapturePage(entry, cropRect);
+          if (direct.kind === "invalid-crop") {
+            return { ok: false, error: "Selected element is not visible in the preview viewport" };
+          }
+          if (direct.kind === "ok") {
+            captured = direct;
+          } else if (!this.deps.createStageWindow) {
+            return { ok: false, error: "Could not capture the preview (empty image)" };
+          }
+        } catch {
+          if (entry.visible || !this.deps.createStageWindow) {
+            return { ok: false, error: "Could not capture the preview" };
+          }
         }
-        captured = await entry.view.webContents.capturePage(crop);
-      } else {
-        captured = await entry.view.webContents.capturePage();
       }
-    } catch {
-      return { ok: false, error: "Could not capture the preview" };
+
+      if (!captured) {
+        if (!this.previews.has(previewId) || this.disposed) return { ok: false, error: "Preview is closed" };
+        const stagedResult = await this.withStageLock(async (): Promise<
+          | { ok: true; image: WebPreviewImage; size: { width: number; height: number }; buf: Buffer }
+          | { ok: false; error: string }
+        > => {
+          this.stageCapturePreviewId = entry.id;
+          try {
+            if (!this.previews.has(previewId) || this.disposed) return { ok: false, error: "Preview is closed" };
+            if (!entry.visible) {
+              const { staged, needsPaint } = this.stageOffscreen(entry);
+              if (!staged) return { ok: false, error: "Could not capture the preview" };
+              if (needsPaint) {
+                await new Promise<void>((resolve) => {
+                  const timer = setTimeout(resolve, STAGE_PAINT_SETTLE_MS);
+                  timer.unref?.();
+                });
+              }
+            }
+
+            let lastHadError = false;
+            for (let attempt = 0; attempt <= STAGE_CAPTURE_RETRY_DELAYS_MS.length; attempt += 1) {
+              if (!this.previews.has(previewId) || this.disposed) return { ok: false, error: "Preview is closed" };
+              try {
+                const res = await this.tryCapturePage(entry, cropRect);
+                if (res.kind === "invalid-crop") {
+                  return { ok: false, error: "Selected element is not visible in the preview viewport" };
+                }
+                if (res.kind === "ok") return { ok: true, ...res };
+                lastHadError = false;
+              } catch {
+                lastHadError = true;
+              }
+
+              const delay = STAGE_CAPTURE_RETRY_DELAYS_MS[attempt];
+              if (delay === undefined) break;
+              if (!entry.visible) {
+                this.stageOffscreen(entry);
+                entry.view.webContents.invalidate?.();
+              }
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, delay);
+                timer.unref?.();
+              });
+            }
+            return {
+              ok: false,
+              error: lastHadError ? "Could not capture the preview" : "Could not capture the preview (empty image)",
+            };
+          } finally {
+            if (this.stageCapturePreviewId === entry.id) this.stageCapturePreviewId = null;
+          }
+        });
+        if (!stagedResult.ok) return stagedResult;
+        captured = stagedResult;
+      }
+    } finally {
+      entry.activeCaptures = Math.max(0, entry.activeCaptures - 1);
+      this.syncBackgroundThrottling(entry);
     }
+
     if (!this.previews.has(previewId) || this.disposed) return { ok: false, error: "Preview is closed" };
 
-    let targetImg = captured;
-    let size = targetImg.getSize();
-    let buf = Buffer.from(targetImg.toPNG());
+    let targetImg = captured.image;
+    let size = captured.size;
+    let buf = captured.buf;
     let mediaType: "image/png" | "image/jpeg" = "image/png";
 
     if (buf.length > MAX_IMAGE_BYTES && typeof targetImg.resize === "function" && size.width > 1440) {
@@ -1103,10 +1449,12 @@ export class WebPreviewManager {
       const waited = await new Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; error: string }>((resolve) => {
         const timer = setTimeout(() => {
           entry.pendingActions.delete(requestId);
+          this.syncBackgroundThrottling(entry);
           resolve({ ok: true, data: { waitedMs: waitMs } });
         }, waitMs);
         timer.unref?.();
         entry.pendingActions.set(requestId, { payload, deadlineMs, resumeOnLoad: false, resolve, timer });
+        this.syncBackgroundThrottling(entry);
       });
       if (!waited.ok) return waited;
       if (this.disposed || !this.previews.has(previewId)) return { ok: false, error: "Preview is closed" };
@@ -1122,17 +1470,44 @@ export class WebPreviewManager {
       };
     }
 
+    if (
+      !entry.visible &&
+      this.deps.createStageWindow &&
+      (entry.mountedOn === "stage" ||
+        entry.bounds.width < 1 ||
+        entry.bounds.height < 1 ||
+        entry.lastMainViewport !== entry.viewport)
+    ) {
+      if (this.stageCapturePreviewId !== null && this.stageCapturePreviewId !== entry.id) {
+        await this.stageLock;
+      }
+      if (this.disposed || !this.previews.has(previewId)) return { ok: false, error: "Preview is closed" };
+      if (!entry.visible) {
+        const { staged, needsPaint } = this.stageOffscreen(entry);
+        if (staged && needsPaint) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, STAGE_PAINT_SETTLE_MS);
+            timer.unref?.();
+          });
+        }
+        if (this.disposed || !this.previews.has(previewId)) return { ok: false, error: "Preview is closed" };
+      }
+    }
+
     const rawResult = await new Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; error: string }>((resolve) => {
       const timer = setTimeout(() => {
         entry.pendingActions.delete(requestId);
+        this.syncBackgroundThrottling(entry);
         resolve({ ok: false, error: `Preview ${payload.action} timed out` });
       }, timeoutMs);
       timer.unref?.();
       entry.pendingActions.set(requestId, { payload, deadlineMs, resumeOnLoad: false, resolve, timer });
+      this.syncBackgroundThrottling(entry);
       try {
         entry.view.webContents.send("preview-view:action", { requestId, ...payload });
       } catch {
         entry.pendingActions.delete(requestId);
+        this.syncBackgroundThrottling(entry);
         clearTimeout(timer);
         resolve({ ok: false, error: "The preview page is not available" });
       }
@@ -1142,7 +1517,7 @@ export class WebPreviewManager {
 
     if (
       payload.action === "hover" &&
-      entry.visible &&
+      (entry.visible || entry.stageActive) &&
       typeof rawResult.data.x === "number" &&
       typeof rawResult.data.y === "number"
     ) {
@@ -1188,14 +1563,66 @@ export class WebPreviewManager {
     try {
       entry.loading = true;
       entry.lastLoadError = null;
+      this.syncBackgroundThrottling(entry);
       this.emitState(entry);
       entry.view.webContents.reload();
       return { ok: true };
     } catch {
       entry.loading = false;
+      this.syncBackgroundThrottling(entry);
       this.notifyWaiters(entry.loadWaiters);
       return { ok: false, error: "Could not reload the preview" };
     }
+  }
+
+  clearFocus(): void {
+    for (const entry of this.previews.values()) {
+      entry.focused = false;
+    }
+  }
+
+  private getFocusedEntry(): PreviewEntry | null {
+    if (this.disposed) return null;
+    for (const entry of this.previews.values()) {
+      if (entry.visible && entry.view.webContents.isFocused?.()) return entry;
+    }
+    for (const entry of this.previews.values()) {
+      if (entry.visible && entry.focused) return entry;
+    }
+    return null;
+  }
+
+  /** Execute a native clipboard/edit action on whichever visible preview holds focus. */
+  runFocusedEditCommand(command: "undo" | "redo" | "cut" | "copy" | "paste" | "select-all"): boolean {
+    const entry = this.getFocusedEntry();
+    if (!entry) return false;
+    const wc = entry.view.webContents;
+    switch (command) {
+      case "undo":
+        wc.undo?.();
+        return true;
+      case "redo":
+        wc.redo?.();
+        return true;
+      case "cut":
+        wc.cut?.();
+        return true;
+      case "copy":
+        wc.copy?.();
+        return true;
+      case "paste":
+        wc.paste?.();
+        return true;
+      case "select-all":
+        wc.selectAll?.();
+        return true;
+    }
+  }
+
+  /** Reload whichever visible preview currently holds keyboard focus. */
+  reloadFocused(): boolean {
+    const entry = this.getFocusedEntry();
+    return entry ? this.reload(entry.id).ok : false;
   }
 
   /** Destroy one preview view and its webContents. */
@@ -1211,9 +1638,11 @@ export class WebPreviewManager {
     entry.handoff = null;
     this.previews.delete(previewId);
     this.byWebContentsId.delete(entry.view.webContents.id);
+    if (this.activeStagePreviewId === entry.id) this.activeStagePreviewId = null;
     this.notifyWaiters(entry.loadWaiters);
     this.notifyWaiters(entry.boundsWaiters);
     this.teardownView(entry.view, entry.listeners.splice(0), entry.pendingActions, "Preview is closed");
+    if (this.previews.size === 0) this.destroyStageWindow();
   }
 
   private teardownView(
@@ -1238,6 +1667,11 @@ export class WebPreviewManager {
       this.window.contentView.removeChildView(view);
     } catch {
       /* the window may already be gone */
+    }
+    try {
+      this.stageWindow?.contentView.removeChildView(view);
+    } catch {
+      /* the stage window may already be gone */
     }
     try {
       if (view.webContents.isDevToolsOpened?.()) view.webContents.closeDevTools?.();
@@ -1374,6 +1808,7 @@ export class WebPreviewManager {
     if (this.disposed) return;
     this.disposed = true;
     for (const id of [...this.previews.keys()]) this.close(id);
+    this.destroyStageWindow();
     this.deps.ipcMain.removeListener("preview-view:picked", this.onPicked);
     this.deps.ipcMain.removeListener("preview-view:cancel-inspect", this.onCancelInspect);
     this.deps.ipcMain.removeListener("preview-view:action-result", this.onActionResult);
@@ -1536,10 +1971,18 @@ export class WebPreviewManager {
     listen("will-navigate", blockForeignNavigation);
     listen("will-redirect", blockForeignNavigation);
     listen("will-frame-navigate", blockForeignFrame);
+    listen("focus", () => {
+      for (const other of this.previews.values()) other.focused = false;
+      entry.focused = true;
+    });
+    listen("blur", () => {
+      entry.focused = false;
+    });
 
     listen("did-start-loading", () => {
       entry.loading = true;
       entry.lastLoadError = null;
+      this.syncBackgroundThrottling(entry);
       this.emitState(entry);
     });
     listen("did-stop-loading", () => {
@@ -1563,6 +2006,7 @@ export class WebPreviewManager {
           pending.resolve({ ok: false, error: "The preview page is not available" });
         }
       }
+      this.syncBackgroundThrottling(entry);
       this.emitState(entry);
     });
     listen("page-title-updated", (...args) => {
@@ -1588,11 +2032,13 @@ export class WebPreviewManager {
           error: `Preview navigated while running ${pending.payload.action}; retry on the new page`,
         });
       }
+      this.syncBackgroundThrottling(entry);
       this.noteNavigated(entry, args[1]);
     });
     listen("did-navigate-in-page", (...args) => {
       if (args[2] === false) return;
       entry.loading = false;
+      this.syncBackgroundThrottling(entry);
       this.notifyWaiters(entry.loadWaiters);
       this.noteNavigated(entry, args[1]);
     });
@@ -1604,6 +2050,7 @@ export class WebPreviewManager {
       if (isMainFrame) {
         entry.lastLoadError = description;
         entry.loading = false;
+        this.syncBackgroundThrottling(entry);
         this.notifyWaiters(entry.loadWaiters);
       }
       this.pushError(
@@ -1621,6 +2068,7 @@ export class WebPreviewManager {
         entry.pendingActions.delete(reqId);
         pending.resolve({ ok: false, error: "Preview page crashed; reload or reopen the preview" });
       }
+      this.syncBackgroundThrottling(entry);
       this.pushError(entry, formatPreviewErrorLine({ source: "load", message: "Preview page crashed" }));
     });
     listen("devtools-opened", () => {
@@ -1645,6 +2093,49 @@ export class WebPreviewManager {
           }),
         );
       }
+    });
+    listen("context-menu", (...args) => {
+      if (this.disposed || entry.inspecting || !this.deps.showContextMenu) return;
+      const params = isRecord(args[1]) ? args[1] : null;
+      if (!params) return;
+      const rawFlags = isRecord(params.editFlags) ? params.editFlags : {};
+      const x = typeof params.x === "number" && Number.isFinite(params.x) ? Math.round(params.x) : 0;
+      const y = typeof params.y === "number" && Number.isFinite(params.y) ? Math.round(params.y) : 0;
+      const linkURL = typeof params.linkURL === "string" && isAllowedPreviewUrl(params.linkURL) ? params.linkURL : "";
+      const selectionText = typeof params.selectionText === "string" ? params.selectionText : "";
+      const history = entry.view.webContents.navigationHistory;
+      const alive = (): boolean => !this.disposed && this.previews.get(entry.id) === entry;
+      this.deps.showContextMenu({
+        previewId: entry.id,
+        x,
+        y,
+        isEditable: params.isEditable === true,
+        selectionText,
+        linkURL,
+        editFlags: {
+          canUndo: rawFlags.canUndo === true,
+          canRedo: rawFlags.canRedo === true,
+          canCut: rawFlags.canCut === true,
+          canCopy: rawFlags.canCopy === true,
+          canPaste: rawFlags.canPaste === true,
+          canSelectAll: rawFlags.canSelectAll !== false,
+        },
+        canGoBack: history?.canGoBack() ?? false,
+        canGoForward: history?.canGoForward() ?? false,
+        actions: {
+          undo: () => { if (alive()) entry.view.webContents.undo?.(); },
+          redo: () => { if (alive()) entry.view.webContents.redo?.(); },
+          cut: () => { if (alive()) entry.view.webContents.cut?.(); },
+          copy: () => { if (alive()) entry.view.webContents.copy?.(); },
+          paste: () => { if (alive()) entry.view.webContents.paste?.(); },
+          pasteAndMatchStyle: () => { if (alive()) entry.view.webContents.pasteAndMatchStyle?.(); },
+          selectAll: () => { if (alive()) entry.view.webContents.selectAll?.(); },
+          back: () => { if (alive()) this.navigateHistory(entry.id, "back"); },
+          forward: () => { if (alive()) this.navigateHistory(entry.id, "forward"); },
+          reload: () => { if (alive()) this.reload(entry.id); },
+          inspectElement: () => { if (alive()) entry.view.webContents.inspectElement?.(x, y); },
+        },
+      });
     });
   }
 
@@ -1685,6 +2176,18 @@ export class WebPreviewManager {
       hasScreenshot: png !== null,
     });
     this.emitState(entry);
+  }
+
+  private syncBackgroundThrottling(entry: PreviewEntry): void {
+    const shouldThrottle =
+      !entry.visible && !entry.loading && entry.pendingActions.size === 0 && entry.activeCaptures === 0;
+    if (entry.throttled === shouldThrottle) return;
+    entry.throttled = shouldThrottle;
+    try {
+      entry.view.webContents.setBackgroundThrottling?.(shouldThrottle);
+    } catch {
+      /* ignore throttling failures on destroyed/mock views */
+    }
   }
 
   private notifyWaiters(waiters: Set<() => void>): void {

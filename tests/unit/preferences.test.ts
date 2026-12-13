@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppPreferencesStore } from "../../electron/preferences.ts";
 import { syncParentDir } from "../../shared/fsync.ts";
-import { normalizeAppPreferences } from "../../shared/preferences.ts";
+import { normalizeAppPreferences, normalizeUserPreferencePatch } from "../../shared/preferences.ts";
 import { defaultAppPreferences } from "../../shared/types.ts";
 
 const tempFileSync = vi.hoisted(() => vi.fn());
@@ -102,5 +102,17 @@ describe("AppPreferencesStore", () => {
       previewPersistProjects: ["proj-a", "proj-a", "invalid/slash", "", "  proj_b.1  ", 42],
     });
     expect(prefs.previewPersistProjects).toEqual(["proj-a", "proj_b.1"]);
+  });
+
+  it("normalizes defaultPermissions and admits user patches for it", () => {
+    expect(normalizeAppPreferences({ defaultPermissions: "dangerous" }).defaultPermissions).toBe("dangerous");
+    expect(normalizeAppPreferences({ defaultPermissions: "always" }).defaultPermissions).toBe("always");
+    expect(normalizeAppPreferences({ defaultPermissions: "bogus" }).defaultPermissions).toBe("ask");
+    expect(normalizeUserPreferencePatch({ defaultPermissions: "dangerous" })).toEqual({
+      defaultPermissions: "dangerous",
+    });
+    expect(normalizeUserPreferencePatch({ defaultPermissions: "bogus" })).toEqual({
+      defaultPermissions: "ask",
+    });
   });
 });

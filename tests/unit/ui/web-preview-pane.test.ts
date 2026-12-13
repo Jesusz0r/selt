@@ -10,6 +10,8 @@ let prevWindow: unknown;
 let prevRaf: unknown;
 let prevCancelRaf: unknown;
 
+let windowStub: ReturnType<typeof makeWindowStub>;
+
 function makeWindowStub() {
   const listeners = new Map<string, Set<() => void>>();
   return {
@@ -21,6 +23,9 @@ function makeWindowStub() {
     removeEventListener(type: string, fn: () => void) {
       listeners.get(type)?.delete(fn);
     },
+    emit(type: string) {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn();
+    },
   };
 }
 
@@ -31,7 +36,8 @@ beforeAll(async () => {
   prevWindow = globals.window;
   prevRaf = globals.requestAnimationFrame;
   prevCancelRaf = globals.cancelAnimationFrame;
-  globals.window = makeWindowStub();
+  windowStub = makeWindowStub();
+  globals.window = windowStub;
   globals.requestAnimationFrame = (cb: () => void) => setTimeout(cb, 0) as unknown as number;
   globals.cancelAnimationFrame = (id: number) => clearTimeout(id);
   ({ WebPreviewPane: WebPreviewPaneClass } = await import("../../../src/web-preview.ts"));
@@ -160,6 +166,11 @@ function createHarness(opts?: {
       if (!btn) throw new Error(`Missing button "${text}"`);
       return btn;
     },
+    actionButton(action: string): FakeEl {
+      const btn = el.querySelector(`[data-preview-action="${action}"]`);
+      if (!btn) throw new Error(`Missing [data-preview-action="${action}"] button`);
+      return btn;
+    },
     errorsToggleBtn(): FakeEl {
       const btn = el.querySelector(".web-preview-errors");
       if (!btn) throw new Error("Missing .web-preview-errors button");
@@ -182,19 +193,37 @@ describe("WebPreviewPane", () => {
     });
 
     h.pane.showPreview(baseState({ canGoBack: true, canGoForward: false, loading: true, devToolsOpen: true }));
-    const backBtn = h.buttonByText("←");
-    const forwardBtn = h.buttonByText("→");
-    const reloadBtn = h.buttonByText("↻");
-    const viewportBtn = h.buttonByText("Desktop");
-    const devToolsBtn = h.buttonByText("DevTools");
-    const externalBtn = h.buttonByText("↗");
-    const clearBtn = h.buttonByText("Clear");
+    const toolbar = h.el.querySelector(".web-preview-toolbar")!;
+    const siteIcon = h.el.querySelector(".web-preview-site-icon")!;
+    const urlInput = h.el.querySelector(".web-preview-url")!;
+    const backBtn = h.actionButton("back");
+    const forwardBtn = h.actionButton("forward");
+    const reloadBtn = h.actionButton("reload");
+    const viewportBtn = h.actionButton("viewport");
+    const viewportTag = viewportBtn.querySelector(".web-preview-viewport-tag")!;
+    const devToolsBtn = h.actionButton("devtools");
+    const externalBtn = h.actionButton("external");
+    const clearBtn = h.actionButton("clear");
 
     expect(backBtn.disabled).toBe(false);
     expect(forwardBtn.disabled).toBe(true);
+    expect(toolbar.classList.contains("loading")).toBe(true);
     expect(reloadBtn.classList.contains("loading")).toBe(true);
+    expect(siteIcon.classList.contains("secure")).toBe(false);
     expect(devToolsBtn.classList.contains("active")).toBe(true);
     expect(devToolsBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(h.el.querySelectorAll("button").some((b) => b.textContent === "Go")).toBe(false);
+
+    h.pane.updateState(baseState({ url: "https://example.com/docs", loading: false }));
+    expect(siteIcon.classList.contains("secure")).toBe(true);
+    expect(toolbar.classList.contains("loading")).toBe(false);
+
+    // Escape in URL omnibox restores current page URL and blurs input
+    urlInput.focus();
+    urlInput.value = "https://typed-draft";
+    urlInput.dispatch("keydown", { key: "Escape" });
+    expect(urlInput.value).toBe("https://example.com/docs");
+    expect(fake.document.activeElement).not.toBe(urlInput);
 
     backBtn.click();
     reloadBtn.click();
@@ -203,18 +232,25 @@ describe("WebPreviewPane", () => {
     expect(h.historyCalls).toEqual([{ previewId: "prev-1", direction: "back" }]);
     expect(h.reloadCalls).toEqual(["prev-1"]);
     expect(h.devToolsCalls).toEqual(["prev-1"]);
-    expect(h.openExternalCalls).toEqual(["http://localhost:3000/"]);
+    expect(h.openExternalCalls).toEqual(["https://example.com/docs"]);
 
     // Viewport cycles Desktop -> Tablet 768px -> Mobile 390px -> Desktop
     const stage = h.el.querySelector(".web-preview-stage")!;
+    expect(viewportTag.hidden).toBe(true);
+    expect(viewportTag.textContent).toBe("");
     viewportBtn.click();
-    expect(viewportBtn.textContent).toBe("Tablet 768px");
+    expect(viewportTag.hidden).toBe(false);
+    expect(viewportTag.textContent).toBe("768");
+    expect(viewportBtn.classList.contains("active")).toBe(true);
     expect(stage.classList.contains("tablet")).toBe(true);
     viewportBtn.click();
-    expect(viewportBtn.textContent).toBe("Mobile 390px");
+    expect(viewportTag.hidden).toBe(false);
+    expect(viewportTag.textContent).toBe("390");
     expect(stage.classList.contains("mobile")).toBe(true);
     viewportBtn.click();
-    expect(viewportBtn.textContent).toBe("Desktop");
+    expect(viewportTag.hidden).toBe(true);
+    expect(viewportTag.textContent).toBe("");
+    expect(viewportBtn.classList.contains("active")).toBe(false);
     expect(stage.classList.contains("tablet")).toBe(false);
     expect(stage.classList.contains("mobile")).toBe(false);
     expect(h.viewports).toEqual(["tablet", "mobile", "desktop"]);
@@ -324,7 +360,7 @@ describe("WebPreviewPane", () => {
     });
 
     h.pane.showPreview(baseState({ persistent: true, handoff: { reason: "Log in with SSO" }, errorCount: 2, errors: ["[console] e1", "[console] e2"] }));
-    const keepBtn = h.buttonByText("Keep");
+    const keepBtn = h.actionButton("keep");
     expect(keepBtn.classList.contains("active")).toBe(true);
     expect(keepBtn.getAttribute("aria-pressed")).toBe("true");
     keepBtn.click();
@@ -364,6 +400,33 @@ describe("WebPreviewPane", () => {
     await vi.waitFor(() =>
       expect(h.sendSelectionCalls).toEqual([{ previewId: "prev-1", note: "", includeErrors: false }]),
     );
+    h.pane.dispose();
+  });
+
+  it("avoids rebuilding unchanged errors DOM and skips hidden-pane window focus/resize bounds IPC", async () => {
+    const h = createHarness();
+    h.pane.showPreview(baseState({ errorCount: 1, errors: ["[console] persistent bug"] }));
+    h.errorsToggleBtn().click();
+    const firstLi = h.el.querySelectorAll(".web-preview-errors-item")[0]!;
+
+    // Unchanged errors on loading/title state update preserve existing <li> node
+    h.pane.updateState(baseState({ loading: true, title: "Updated Title", errorCount: 1, errors: ["[console] persistent bug"] }));
+    expect(h.el.querySelectorAll(".web-preview-errors-item")[0]).toBe(firstLi);
+
+    // Changing errors updates the list cleanly
+    h.pane.updateState(baseState({ loading: false, errorCount: 2, errors: ["[console] persistent bug", "[network] 500"] }));
+    expect(h.el.querySelectorAll(".web-preview-errors-item")).toHaveLength(2);
+    expect(h.el.querySelectorAll(".web-preview-errors-item")[0]).not.toBe(firstLi);
+
+    // Hidden pane skips redundant window focus/resize IPC
+    const beforeHide = h.boundsCalls.length;
+    h.pane.hideView();
+    expect(h.boundsCalls.length).toBe(beforeHide + 1);
+    const afterHide = h.boundsCalls.length;
+    windowStub.emit("focus");
+    windowStub.emit("resize");
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    expect(h.boundsCalls.length).toBe(afterHide);
     h.pane.dispose();
   });
 });

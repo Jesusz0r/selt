@@ -120,15 +120,15 @@ export interface TerminalRuntimeSpawnOptions {
   shellName?: string;
   cmd: string;
   args: string[];
-  env: Record<string, string | undefined>;
+  env: Readonly<Record<string, string | undefined>>;
   cols?: number;
   rows?: number;
   tailer: RuntimeSidecarTailer;
   /** Candidate watchReady already armed this id; do not reset its cursor. */
   skipSidecarWatch?: boolean;
   rendererTarget: PtyRendererSendTarget | null;
-  /** Main's synchronous admission boundary, before a child process exists. */
-  beforeSpawn?: (target: { id: string; generation: number }) => void;
+  /** Main's synchronous admission boundary, before a child process exists; may return extra target-scoped env vars to merge. */
+  beforeSpawn?: (target: { id: string; generation: number }) => Record<string, string | undefined> | void;
   /** Mutate the instance before it enters the live map. */
   setup?: (inst: AgentTerminalInstance) => void;
 }

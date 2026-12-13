@@ -4,7 +4,7 @@
  * Owns contents mapping, the generate body, and Google streaming results.
  * Split from agent-core/openai-compat.ts (issue #38).
  */
-import { blockText, imageDataUrl } from "./completions.ts";
+import { blockText, imageDataUrl, splitToolResultParts } from "./completions.ts";
 import { parseGoogleStreamEvent } from "./parsers.ts";
 import type { CallResultLike, CompletionsOpts, KernelMessage, ToolDef } from "./types.ts";
 import { mergeUsageRecords, tokenCount, uncachedInput } from "./usage.ts";
@@ -80,11 +80,20 @@ function toGoogleContents(messages: KernelMessage[]): Array<Record<string, unkno
         const id = String(b.tool_use_id ?? b.toolUseId ?? b.call_id ?? b.id ?? "");
         const name = names.get(id);
         if (!name) continue;
+        const { text, images } = splitToolResultParts(b);
+        const inlineParts = images.map((url) => {
+          const match = url.match(/^data:([^;]+);base64,(.+)$/);
+          if (!match) {
+            throw new Error(`provider protocol error: invalid image tool result for ${id || "unknown"}`);
+          }
+          return { inlineData: { mimeType: match[1], data: match[2] } };
+        });
         parts.push({
           functionResponse: {
             name,
-            response: { output: blockText(b) },
+            response: { output: text },
             id,
+            ...(inlineParts.length ? { parts: inlineParts } : {}),
           },
         });
       } else if (b.type === "text") {

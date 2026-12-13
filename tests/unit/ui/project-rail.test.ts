@@ -276,4 +276,33 @@ describe("persistent project rail", () => {
     expect(dom.document.activeElement).not.toBe(newProject);
     scoped.dispose();
   });
+
+  it("renders a pinned General entry when onActivateStandalone is provided without listing it in orderedIds", () => {
+    const container = dom.document.createElement("aside");
+    const list = dom.document.createElement("div");
+    const newProject = dom.document.createElement("button");
+    container.append(list, newProject);
+    dom.document.body.append(container);
+    const onActivateStandalone = vi.fn();
+    const scoped = createProjectRail({
+      container: container as unknown as HTMLElement,
+      list: list as unknown as HTMLElement,
+      newProject: newProject as unknown as HTMLButtonElement,
+      onActivate: vi.fn(),
+      onActivateStandalone,
+      onClose: vi.fn(),
+      onReorder: vi.fn(),
+    });
+    const standaloneRow = (container as unknown as FakeEl).querySelector(".project-rail-standalone");
+    expect(standaloneRow).not.toBeNull();
+    scoped.upsert({ id: "p1", cwd: "/projects/p1" });
+    expect(scoped.orderedIds()).toEqual(["p1"]);
+    scoped.setActive(null);
+    expect(standaloneRow!.classList.contains("active")).toBe(true);
+    control(standaloneRow!).click();
+    expect(onActivateStandalone).toHaveBeenCalledTimes(1);
+    scoped.setActive("p1");
+    expect(standaloneRow!.classList.contains("active")).toBe(false);
+    scoped.dispose();
+  });
 });

@@ -50,6 +50,7 @@ export function userPatch(prev: AppPreferences, next: AppPreferences): UserPrefe
   if (JSON.stringify(prev.shortcuts) !== JSON.stringify(next.shortcuts)) patch.shortcuts = next.shortcuts;
   if (prev.showThinking !== next.showThinking) patch.showThinking = next.showThinking;
   if (prev.autoOpenAgentFiles !== next.autoOpenAgentFiles) patch.autoOpenAgentFiles = next.autoOpenAgentFiles;
+  if (prev.defaultPermissions !== next.defaultPermissions) patch.defaultPermissions = next.defaultPermissions;
   if (prev.notifyOnBlocked !== next.notifyOnBlocked) patch.notifyOnBlocked = next.notifyOnBlocked;
   if (prev.notifyOnVerify !== next.notifyOnVerify) patch.notifyOnVerify = next.notifyOnVerify;
   if (prev.notifyOnTaskDone !== next.notifyOnTaskDone) patch.notifyOnTaskDone = next.notifyOnTaskDone;

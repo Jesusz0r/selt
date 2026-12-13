@@ -52,6 +52,9 @@ describe("/mcp config", () => {
     expect(mcpServersNamedIn("Use BLENDER-MCP, github_tools and docs.api.", ["docs.api", "github_tools", "Blender-MCP"])).toEqual([
       "docs.api", "github_tools", "Blender-MCP",
     ]);
+    expect(mcpServersNamedIn("¿Tenemos acceso a vercel? ¡Revisa github!", ["github", "vercel"])).toEqual([
+      "github", "vercel",
+    ]);
   });
 
   it.each([

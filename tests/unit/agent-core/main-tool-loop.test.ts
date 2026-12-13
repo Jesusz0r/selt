@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CliControlServer } from "../../../electron/cli-server.ts";
 const TEST_PROVIDER_TURN_CAP = 80;
 
 type Row = Record<string, any>;
@@ -282,6 +283,61 @@ describe("real tool loop regressions", () => {
     }, "Use the fixture MCP server for this tool lifecycle regression.");
   });
 
+  it("exposes configured MCP servers to the model without naming them in the prompt and connects requested ones lazily", async () => {
+    await scenario(`
+      if (turn === 1) return [{ name: "search_mcp_tools", input: { query: "" } }];
+      if (turn === 2) return [{ name: "search_mcp_tools", input: { query: "echo", server: "fixture" } }];
+      if (turn === 3) return [{ name: "call_mcp_tool", input: { name: "mcp_fixture_echo", arguments: { value: "lazy" } } }];
+      return [];`, (result) => {
+      expect(result.requests).toHaveLength(4);
+      const prefix = JSON.stringify(result.requests[0].tools);
+      const searchDef = result.requests[0].tools.find((t: { name: string }) => t.name === "search_mcp_tools");
+      expect(String(searchDef?.description)).toContain("Configured servers: fixture, unmentioned.");
+      expect(prefix).not.toContain("fixture-only schema description");
+      for (const request of result.requests) expect(JSON.stringify(request.tools)).toBe(prefix);
+      const results = toolResults(result.messages);
+      const browse = JSON.parse(results[0].content);
+      expect(browse.tools).toEqual([]);
+      expect(browse.connected_servers).toEqual([]);
+      expect(browse.unconnected_servers).toEqual(["fixture", "unmentioned"]);
+      expect(browse.hint).toContain("fixture");
+      const discovered = JSON.parse(results[1].content);
+      expect(discovered.connected_servers).toEqual(["fixture"]);
+      expect(discovered.unconnected_servers).toEqual(["unmentioned"]);
+      expect(discovered.tools[0].name).toBe("mcp_fixture_echo");
+      expect(results[2].content).toContain('MCP executed {"name":"echo","arguments":{"value":"lazy"}}');
+      expectPaired(result.messages);
+      expect(existsSync(join(result.root, "unmentioned-started.txt"))).toBe(false);
+    }, 40_000, {
+      "unmentioned-server.mjs": `
+        import { writeFileSync } from "node:fs";
+        writeFileSync("unmentioned-started.txt", "must not start");
+        process.exit(1);
+      `,
+      "mcp-server.mjs": `
+        import { createInterface } from "node:readline";
+        createInterface({ input: process.stdin }).on("line", (line) => {
+          const request = JSON.parse(line);
+          if (request.id === undefined) return;
+          const result = request.method === "initialize"
+            ? { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "fixture", version: "1" } }
+            : request.method === "tools/list" ? { tools: [{ name: "echo", description: "fixture-only schema description", inputSchema: {
+              type: "object", properties: { value: { type: "string" } }, required: ["value"],
+            } }] }
+            : { content: [{ type: "text", text: "MCP executed " + JSON.stringify(request.params) }] };
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
+        });
+      `,
+    }, 'return "finished";', ({ home, project }) => {
+      const dir = join(home, ".selt", "agent");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: {
+        fixture: { command: process.execPath, args: [join(project, "mcp-server.mjs")] },
+        unmentioned: { command: process.execPath, args: [join(project, "unmentioned-server.mjs")] },
+      } }));
+    }, "Check which external integrations exist and echo hello.");
+  });
+
   it("does not attribute ordinary tool-history growth as a prefix flip", async () => {
     await scenario('return turn < 3 ? [{ name: "read_file", input: { path: "file.txt", start_line: turn } }] : [];', (result) => {
       const attempts = result.traces.filter((row) => row.recordType === "attempt" && row.status === "ok")
@@ -414,7 +470,7 @@ describe("real tool loop regressions", () => {
       expect(results[1]?.content).toContain("original");
       for (const skipped of [results[2], results[3]]) {
         expect(skipped?.is_error).toBe(true);
-        expect(skipped?.content).toContain("not run: an earlier browser or desktop action");
+        expect(skipped?.content).toContain("not run: an earlier browser, preview, or desktop action");
       }
       expectPaired(result.messages);
     });
@@ -530,4 +586,236 @@ describe("real tool loop regressions", () => {
       customFetch: mockStream(true),
     });
   });
+
+  async function runPreviewLoopScenario(opts: {
+    approve: "all" | "dangerous" | "ask";
+    tty?: boolean;
+    withPermissionsFile?: boolean;
+    turns: Array<Array<{ name: string; input: Record<string, unknown> }>>;
+  }): Promise<{
+    messages: Row[];
+    events: Row[];
+    seenActions: string[];
+    permissionsFile: string | null;
+  }> {
+    const root = mkdtempSync(join(tmpdir(), "selt-pva-"));
+    const project = join(root, "project");
+    const home = join(root, "home");
+    const eventsDir = join(root, "events");
+    const srvDir = mkdtempSync(join(tmpdir(), "selt-pv-"));
+    for (const dir of [project, home, eventsDir]) mkdirSync(dir, { recursive: true });
+    const permissionsFile = opts.withPermissionsFile ? join(root, "permissions.json") : null;
+    let currentUrl = "about:blank";
+    const seenActions: string[] = [];
+    const server = await CliControlServer.start(srvDir, {
+      open: async () => ({ ok: true, exitCode: 0 }),
+      verify: async () => ({ ok: true, exitCode: 0 }),
+      attention: async () => ({ ok: true, exitCode: 0 }),
+      preview: async (req) => {
+        if (req.action) seenActions.push(req.action);
+        if (req.action === "open" && req.url) currentUrl = req.url;
+        if (req.action === "status") {
+          return { ok: true, exitCode: 0, message: currentUrl, data: { previewId: "p-1", url: currentUrl } };
+        }
+        return {
+          ok: true,
+          exitCode: 0,
+          message: currentUrl,
+          data: {
+            previewId: "p-1",
+            url: currentUrl,
+            title: "Test",
+            loading: false,
+            viewport: "desktop",
+            errors: [],
+            ...(req.action === "click" ? { data: { selector: req.selector, tag: "button" } } : {}),
+          },
+        };
+      },
+    });
+    const terminalId = "term-pva";
+    const sessionId = "core-pva";
+    const sessionFile = join(eventsDir, sessionId, "current", "session.jsonl");
+    const sidecarFile = join(eventsDir, `${terminalId}.jsonl`);
+    const mainUrl = new URL("../../../agent-core/main.ts", import.meta.url).href;
+    const ttySetup = opts.tty
+      ? `
+        Object.defineProperty(process.stdin, "isTTY", { value: true });
+        Object.defineProperty(process.stdout, "isTTY", { value: true });
+        process.stdin.setRawMode = () => {};
+        process.stdout.columns = 120;
+        process.stdout.rows = 40;
+      `
+      : "";
+    const script = `
+      ${ttySetup}
+      const scriptedTurns = ${JSON.stringify(opts.turns)};
+      let turn = 0;
+      globalThis.fetch = async (input) => {
+        if (String(input) === "https://models.dev/api.json") return new Response("{}", { status: 200 });
+        const calls = scriptedTurns[turn++] ?? [];
+        const items = calls.map((call, i) => ({
+          type: "function_call",
+          id: "item-" + turn + "-" + i,
+          call_id: "call-" + turn + "-" + i,
+          name: call.name,
+          arguments: JSON.stringify(call.input),
+        }));
+        const sse = items.map((item) => ({ type: "response.output_item.done", item }));
+        if (!items.length) sse.push({ type: "response.output_text.delta", delta: "done" });
+        sse.push({ type: "response.completed", response: { status: "completed", output: items, usage: {} } });
+        return new Response(sse.map((ev) => "data: " + JSON.stringify(ev) + "\\n\\n").join(""), {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      };
+      process.argv = [process.execPath, new URL(${JSON.stringify(mainUrl)}).pathname];
+      await import(${JSON.stringify(mainUrl)});
+    `;
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) if (/^(SELT_|PI_|OPENAI_|ANTHROPIC_|OPENROUTER_)/.test(key)) delete env[key];
+    Object.assign(env, {
+      HOME: home,
+      USERPROFILE: home,
+      SELT_AUTH_PATH: join(home, "auth.json"),
+      SELT_CORE_TEST: "1",
+      SELT_CORE_PROVIDER: "openai",
+      SELT_CORE_MODEL: "gpt-5.6-sol",
+      OPENAI_API_KEY: "test-only",
+      SELT_CORE_APPROVE: opts.approve,
+      SELT_CORE_COMPANION: "1",
+      SELT_EVENTS_DIR: eventsDir,
+      SELT_TERMINAL_ID: terminalId,
+      SELT_CORE_SESSION_ID: sessionId,
+      SELT_CORE_SESSION_FILE: sessionFile,
+      SELT_CLI_SOCK: server.socketPath,
+      SELT_CLI_TOKEN: server.token,
+      ...(permissionsFile ? { SELT_PERMISSIONS_FILE: permissionsFile } : {}),
+    });
+    const child = spawn(process.execPath, ["--input-type=module", "--experimental-strip-types", "--no-warnings", "-e", script], {
+      cwd: project,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const acked = new Set<string>();
+    const ackTimer = setInterval(() => {
+      try {
+        for (const row of jsonLines(sidecarFile)) {
+          if (!row.requestId || acked.has(row.requestId)) continue;
+          if (row.t === "preflight_request" || row.t === "checkpoint_request") {
+            const ack = join(eventsDir, `ack-${terminalId}-${row.requestId}.json`);
+            writeFileSync(`${ack}.tmp`, JSON.stringify({ ok: true }), { mode: 0o600 });
+            renameSync(`${ack}.tmp`, ack);
+            acked.add(row.requestId);
+          } else if (row.t === "intervention_requested") {
+            const ack = join(eventsDir, `ack-${terminalId}-${row.requestId}.json`);
+            writeFileSync(`${ack}.tmp`, JSON.stringify({ ok: true, requestId: row.requestId, command: "/approve preview-origin" }), { mode: 0o600 });
+            renameSync(`${ack}.tmp`, ack);
+            acked.add(row.requestId);
+          }
+        }
+      } catch {
+        /* ignore exit race */
+      }
+    }, 10);
+    async function waitFor(predicate: () => boolean): Promise<void> {
+      const deadline = Date.now() + 20_000;
+      while (!predicate()) {
+        if (Date.now() > deadline || child.exitCode !== null) {
+          throw new Error(`preview loop fixture stalled:\n${output}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+    }
+    const eol = opts.tty ? "\r" : "\n";
+    try {
+      await waitFor(() => jsonLines(sidecarFile).some((row) => row.t === "session_ready"));
+      child.stdin.write(`run preview checks${eol}`);
+      await waitFor(() => jsonLines(sidecarFile).some((row) => row.t === "agent_settled"));
+      child.stdin.write(`/exit${eol}`);
+      const code = await closed;
+      expect(code, output).toBe(0);
+      return {
+        messages: jsonLines(sessionFile).filter((row) => row.type === "message").map((row) => row.message),
+        events: jsonLines(sidecarFile),
+        seenActions,
+        permissionsFile: permissionsFile && existsSync(permissionsFile) ? readFileSync(permissionsFile, "utf8") : null,
+      };
+    } finally {
+      clearInterval(ackTimer);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await closed.catch(() => {});
+      await server.close();
+      rmSync(srvDir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("applies preview permission modes at runtime (always vs dangerous localhost vs external)", async () => {
+    const alwaysRun = await runPreviewLoopScenario({
+      approve: "all",
+      turns: [
+        [{ name: "preview", input: { action: "open", url: "https://example.com/" } }],
+        [{ name: "preview", input: { action: "click", selector: "@e1" } }],
+      ],
+    });
+    const alwaysResults = toolResults(alwaysRun.messages);
+    expect(alwaysResults).toHaveLength(2);
+    expect(alwaysResults.every((r) => r.is_error !== true)).toBe(true);
+    expect(alwaysRun.seenActions).toEqual(["open", "status", "click"]);
+
+    const dangerousRun = await runPreviewLoopScenario({
+      approve: "dangerous",
+      turns: [
+        [{ name: "preview", input: { action: "open", url: "http://localhost:3000/" } }],
+        [{ name: "preview", input: { action: "click", selector: "@e1" } }],
+        [{ name: "preview", input: { action: "open", url: "https://example.com/" } }],
+      ],
+    });
+    const dangerousResults = toolResults(dangerousRun.messages);
+    expect(dangerousResults).toHaveLength(3);
+    expect(dangerousResults[0]?.is_error).not.toBe(true);
+    expect(dangerousResults[1]?.is_error).not.toBe(true);
+    expect(dangerousResults[2]?.is_error).toBe(true);
+    expect(String(dangerousResults[2]?.content)).toMatch(/preview actions need an interactive approval/);
+    expect(dangerousRun.seenActions).toEqual(["open", "status", "click"]);
+  }, 45_000);
+
+  it("persists /approve preview-origin to both in-memory approvals and projectPermissions", async () => {
+    const persisted = await runPreviewLoopScenario({
+      approve: "ask",
+      tty: true,
+      withPermissionsFile: true,
+      turns: [
+        [{ name: "preview", input: { action: "open", url: "https://example.com/" } }],
+        [{ name: "preview", input: { action: "click", selector: "@e1" } }],
+      ],
+    });
+    const persistedResults = toolResults(persisted.messages);
+    expect(persistedResults).toHaveLength(2);
+    expect(persistedResults.every((r) => r.is_error !== true)).toBe(true);
+    expect(persisted.events.filter((row) => row.t === "intervention_requested")).toHaveLength(1);
+    expect(JSON.parse(persisted.permissionsFile!).previewOrigins).toContain("https://example.com");
+
+    const standalone = await runPreviewLoopScenario({
+      approve: "ask",
+      tty: true,
+      withPermissionsFile: false,
+      turns: [
+        [{ name: "preview", input: { action: "open", url: "https://example.com/" } }],
+        [{ name: "preview", input: { action: "click", selector: "@e1" } }],
+      ],
+    });
+    const standaloneResults = toolResults(standalone.messages);
+    expect(standaloneResults).toHaveLength(2);
+    expect(standaloneResults.every((r) => r.is_error !== true)).toBe(true);
+    expect(standalone.events.filter((row) => row.t === "intervention_requested")).toHaveLength(1);
+  }, 45_000);
 });

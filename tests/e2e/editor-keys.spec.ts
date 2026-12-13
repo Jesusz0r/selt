@@ -23,6 +23,9 @@ function editorText(page: any): Promise<string | null> {
 
 async function openGreeting(page: any): Promise<void> {
   await expect(page.locator("#splash")).toBeHidden({ timeout: 15_000 });
+  if (await page.locator("#explorer").isHidden()) {
+    await page.locator("#btn-topbar-explorer").click();
+  }
   await page.locator("#explorer-tree .explorer-row").filter({ hasText: "greeting.ts" }).dblclick();
   await expect(page.locator(".editor-tab .tab-name").getByText("greeting.ts")).toBeVisible();
 }

@@ -169,10 +169,10 @@ describe("main CLI wiring", () => {
       spawn.indexOf("if (!opts?.launch) {"),
       spawn.indexOf('if (type === "shell" && this.externalHooks) {'),
     );
-    expect(guarded).toContain("env.SELT_TERMINAL_ID = target.id;");
-    expect(guarded).toContain("env.SELT_TERMINAL_GENERATION = String(target.generation);");
-    expect(guarded).toContain("env.SELT_CLI_SOCK = this.cliServer.socketPath;");
-    expect(guarded).toContain("env.SELT_CLI_TOKEN = this.cliServer.token;");
+    expect(guarded).toContain("targetEnv.SELT_TERMINAL_ID = target.id;");
+    expect(guarded).toContain("targetEnv.SELT_TERMINAL_GENERATION = String(target.generation);");
+    expect(guarded).toContain("targetEnv.SELT_CLI_SOCK = this.cliServer.socketPath;");
+    expect(guarded).toContain("targetEnv.SELT_CLI_TOKEN = this.cliServer.token;");
     // Exactly one injection site for each capability value.
     expect(main.match(/SELT_CLI_SOCK/g)).toHaveLength(1);
     expect(main.match(/SELT_CLI_TOKEN/g)).toHaveLength(1);

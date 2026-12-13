@@ -246,18 +246,19 @@ export function sanitizePreviewUrlForPrompt(raw: string): string {
 /** Cap a string by encoded UTF-8 bytes without splitting a code point. */
 export function truncateUtf8Bytes(raw: string, maxBytes: number): string {
   const cap = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
-  if (cap === 0) return "";
-  const encoder = new TextEncoder();
-  if (encoder.encode(raw).length <= cap) return raw;
-  let out = "";
+  if (cap === 0 || raw.length === 0) return "";
+  if (raw.length * 3 <= cap) return raw;
   let used = 0;
-  for (const ch of raw) {
-    const bytes = encoder.encode(ch).length;
+  let i = 0;
+  while (i < raw.length) {
+    const cp = raw.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const bytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
     if (used + bytes > cap) break;
-    out += ch;
     used += bytes;
+    i += step;
   }
-  return out;
+  return i === raw.length ? raw : raw.slice(0, i);
 }
 
 /** One bounded error line. Never carries headers, cookies or page HTML. */

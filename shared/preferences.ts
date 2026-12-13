@@ -1,3 +1,4 @@
+import { sanitizePermissionMode } from "./permissions";
 import {
   CODE_FONT_FAMILIES,
   DEFAULT_SHORTCUTS,
@@ -222,6 +223,7 @@ export function normalizeAppPreferences(raw: unknown): AppPreferences {
     recentModels: sanitizeRecentModels(input.recentModels),
     recentFiles: sanitizeRecentFiles(input.recentFiles),
     defaultEffort: sanitizeDefaultEffort(input.defaultEffort),
+    defaultPermissions: sanitizePermissionMode(input.defaultPermissions, defaults.defaultPermissions),
     notifyOnBlocked: typeof input.notifyOnBlocked === "boolean" ? input.notifyOnBlocked : defaults.notifyOnBlocked,
     notifyOnVerify: typeof input.notifyOnVerify === "boolean" ? input.notifyOnVerify : defaults.notifyOnVerify,
     notifyOnTaskDone: typeof input.notifyOnTaskDone === "boolean" ? input.notifyOnTaskDone : defaults.notifyOnTaskDone,
@@ -252,6 +254,7 @@ const USER_PATCH_KEYS = [
   "shortcuts",
   "showThinking",
   "autoOpenAgentFiles",
+  "defaultPermissions",
   "notifyOnBlocked",
   "notifyOnVerify",
   "notifyOnTaskDone",

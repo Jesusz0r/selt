@@ -10,7 +10,7 @@
 // First import: installs on evaluation, before any other module can stat into asar.
 import "./asar-stats-deprecation.ts";
 import { renameBoundEntry } from "./worldline-git.js";
-import { app, BrowserWindow, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeTheme, net, Notification, protocol, session, shell, WebContentsView, type MessageBoxOptions, type Session } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, net, Notification, protocol, session, shell, webContents, WebContentsView, type MessageBoxOptions, type Session } from "electron";
 
 // Name the app for the macOS menu bar and user-data paths. Unpackaged runs default to "Electron".
 app.setName("Selt");
@@ -135,7 +135,15 @@ import { ProjectKeyRegistry } from "./project-keys.js";
 import { processCwd } from "./process-cwd.js";
 import { terminalWebUrl } from "../shared/terminal-link.js";
 import { AgentTerminalInstance } from "./terminal-instance.js";
-import { WebPreviewManager, type WebPreviewSession, type WebPreviewTerminalTarget, type WebPreviewView, type WebPreviewWindow } from "./web-preview.js";
+import {
+  WebPreviewManager,
+  type WebPreviewContextMenuRequest,
+  type WebPreviewSession,
+  type WebPreviewStageWindow,
+  type WebPreviewTerminalTarget,
+  type WebPreviewView,
+  type WebPreviewWindow,
+} from "./web-preview.js";
 import type { PreviewDomActionPayload } from "./web-preview-dom.js";
 import { TerminalRuntime, dispatchViewerId, worldlineViewerId } from "./terminal-runtime.js";
 import {
@@ -179,6 +187,16 @@ import { suggestCommitMessage, type CommitDiffFile } from "./commit-message.js";
 import { isReviewHunkSpec } from "../shared/review-hunk.js";
 import { EditorDraftStore } from "./editor-drafts.js";
 import { EditorDraftSession } from "./main/editor-draft-session.js";
+import {
+  emptyProjectPermissionRules,
+  normalizeProjectPermissionRules,
+  removePermissionRule,
+  sanitizePermissionMode,
+  type AgentPermissionMode,
+  type PermissionRuleKind,
+  type ProjectPermissionRules,
+  type ProjectPermissionsSnapshot,
+} from "../shared/permissions.js";
 import { MAX_OPEN_PROJECTS, normalizeAppPreferences, normalizeUserPreferencePatch, recordRecentFile, recordRecentModel, sanitizeShortcutMap } from "../shared/preferences.js";
 import { HIDE_THINKING_CSI, SHOW_THINKING_CSI, quoteShellArg, thinkingStartupArgs } from "../shared/terminal-control.js";
 import { evictOldest } from "../shared/evict-oldest.js";
@@ -375,8 +393,6 @@ function verifyEnv(): Record<string, string | undefined> {
 
 /** Thinking levels the agent accepts. Reject anything else at spawn. */
 const AGENT_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-const AGENT_PERMISSION_MODES = new Set(["always", "dangerous", "ask"]);
-type AgentPermissionMode = "always" | "dangerous" | "ask";
 const MAX_AGENT_MODEL_CHARS = 256;
 const MAX_AGENT_USAGE_CHARS = 512;
 
@@ -564,6 +580,7 @@ class SeltApp {
   private win: BrowserWindow | null = null;
   /** Live localhost previews for this window, created lazily on first open. */
   private webPreview: WebPreviewManager | null = null;
+  private webPreviewFocusCleanup: (() => void) | null = null;
   /** Authenticated local control server for `selt` CLI subcommands, or null. */
   private cliServer: CliControlServer | null = null;
   /** Opt-in loopback/Tailscale Remote Companion HTTP + SSE server, or null. */
@@ -622,7 +639,14 @@ class SeltApp {
     },
   });
   /** Exit owner snapshot taken while the instance is still mapped. */
-  private readonly ptyExitOwners = new WeakMap<AgentTerminalInstance, { exitOwner: ProjectState | null; persistOwner: ProjectState | null }>();
+  private readonly ptyExitOwners = new WeakMap<
+    AgentTerminalInstance,
+    { exitOwner: ProjectState | null; persistOwner: ProjectState | null; standalonePersist?: boolean }
+  >();
+  private static readonly STANDALONE_PROJECT_ID = "standalone";
+  private static readonly STANDALONE_SESSION_KEY = "standalone";
+  private standaloneTerminalIds = new Set<string>();
+  private standaloneUnrestoredTerminals: TerminalRosterEntry[] = [];
   /** In-flight initial project/terminal restoration on app boot. */
   private initialRestorePromise: Promise<void> | null = null;
   /** True only while the current renderer can consume pushed IPC. */
@@ -881,10 +905,31 @@ class SeltApp {
   private lastActivityKey = new Map<string, string>();
   /** Native attention popups kept alive until clicked or closed. */
   private attentionPopups = new Set<Notification>();
+  private cachedNotificationIcon: Electron.NativeImage | null | undefined = undefined;
+  private appIconPath(): string {
+    return app.isPackaged ? join(process.resourcesPath, "icon.png") : join(__dirname, "..", "build", "icon.png");
+  }
+  private notificationIcon(): Electron.NativeImage | undefined {
+    if (this.cachedNotificationIcon === undefined) {
+      const iconPath = this.appIconPath();
+      if (existsSync(iconPath)) {
+        const img = nativeImage.createFromPath(iconPath);
+        this.cachedNotificationIcon = img.isEmpty() ? null : img;
+      } else {
+        this.cachedNotificationIcon = null;
+      }
+    }
+    return this.cachedNotificationIcon ?? undefined;
+  }
   /** Native OS attention notifications. One owner: `electron/attention-notifier.ts`. */
   private attentionNotifier = new AttentionNotifier({
     show: (notification) => {
-      const popup = new Notification({ title: notification.title, body: notification.body });
+      const icon = this.notificationIcon();
+      const popup = new Notification({
+        title: notification.title,
+        body: notification.body,
+        ...(icon ? { icon } : {}),
+      });
       this.attentionPopups.add(popup);
       const release = (): void => {
         this.attentionPopups.delete(popup);
@@ -1369,7 +1414,7 @@ class SeltApp {
     // Dev runs the Electron binary, whose Dock icon is Electron's. The
     // packaged bundle carries the Selt icon; override the Dock here.
     if (!app.isPackaged) {
-      const icon = join(__dirname, "..", "build", "icon.png");
+      const icon = this.appIconPath();
       try {
         app.dock?.setIcon(icon);
       } catch {
@@ -1637,6 +1682,38 @@ class SeltApp {
     return isTuiOwnedShortcut(resolved) ? undefined : value;
   }
 
+  /** Forward menu edit chords to a focused child WebContents (Web Preview / DevTools) instead of trapping them on the app renderer. */
+  private routeFocusedSubWebContentsEdit(
+    command: "undo" | "redo" | "cut" | "copy" | "paste" | "select-all",
+  ): boolean {
+    const focused = webContents.getFocusedWebContents();
+    if (focused && !focused.isDestroyed()) {
+      if (this.win && !this.win.isDestroyed() && focused === this.win.webContents) return false;
+      switch (command) {
+        case "undo":
+          focused.undo();
+          return true;
+        case "redo":
+          focused.redo();
+          return true;
+        case "cut":
+          focused.cut();
+          return true;
+        case "copy":
+          focused.copy();
+          return true;
+        case "paste":
+          focused.paste();
+          return true;
+        case "select-all":
+          focused.selectAll();
+          return true;
+      }
+    }
+    if (this.win && !this.win.isDestroyed() && this.win.webContents.isFocused()) return false;
+    return this.webPreview?.runFocusedEditCommand(command) ?? false;
+  }
+
   private buildMenu(): void {
     const slot = this.coreTerminalFocused ? 1 : 0;
     const cached = this.menuCache[slot];
@@ -1645,6 +1722,10 @@ class SeltApp {
       return;
     }
     const send = (command: CommandId) => () => this.send("menu:command", { command });
+    const sendEdit = (command: "undo" | "redo" | "cut" | "copy" | "paste" | "select-all") => () => {
+      if (this.routeFocusedSubWebContentsEdit(command)) return;
+      this.send("menu:command", { command });
+    };
     const shortcut = (command: ShortcutCommand): string | undefined => this.tuiScopedAccelerator(this.shortcutMap[command] || undefined);
     const update = updateMenuCopy(
       this.appUpdater?.getState() ?? { status: "disabled", currentVersion: app.getVersion() },
@@ -1698,21 +1779,22 @@ class SeltApp {
       {
         label: "Edit",
         submenu: [
-          { label: "Undo", accelerator: shortcut("undo"), click: send("undo") },
-          { label: "Redo", accelerator: shortcut("redo"), click: send("redo") },
+          { label: "Undo", accelerator: shortcut("undo"), click: sendEdit("undo") },
+          { label: "Redo", accelerator: shortcut("redo"), click: sendEdit("redo") },
           { type: "separator" },
-          // Cut/Copy/Paste route through the focused surface: the terminal
-          // owns a canvas selection no system role can read, and Monaco's
+          // Cut/Copy/Paste route through the focused surface: sub-WebContents
+          // (Web Preview / DevTools) use Chromium's native edit commands; the
+          // terminal owns a canvas selection no system role can read, and Monaco's
           // EditContext renderer has no focused textarea for a native
           // cut/copy/paste to act on. System roles would eat the keystroke
           // and then no-op in the editor.
-          { label: "Cut", accelerator: shortcut("cut"), click: send("cut") },
-          { label: "Copy", accelerator: shortcut("copy"), click: send("copy") },
-          { label: "Paste", accelerator: shortcut("paste"), click: send("paste") },
+          { label: "Cut", accelerator: shortcut("cut"), click: sendEdit("cut") },
+          { label: "Copy", accelerator: shortcut("copy"), click: sendEdit("copy") },
+          { label: "Paste", accelerator: shortcut("paste"), click: sendEdit("paste") },
           { role: "pasteAndMatchStyle" },
           { role: "delete" },
           { type: "separator" },
-          { label: "Select All", accelerator: shortcut("select-all"), click: send("select-all") },
+          { label: "Select All", accelerator: shortcut("select-all"), click: sendEdit("select-all") },
         ],
       },
       {
@@ -1764,7 +1846,14 @@ class SeltApp {
           { label: "Command Palette…", accelerator: shortcut("command-palette"), click: send("command-palette") },
           { type: "separator" },
           { label: "Toggle DevTools", accelerator: "Alt+Cmd+I", role: "toggleDevTools" },
-          { label: "Reload", accelerator: this.tuiScopedAccelerator("CmdOrCtrl+R"), role: "reload" },
+          {
+            label: "Reload",
+            accelerator: this.tuiScopedAccelerator("CmdOrCtrl+R"),
+            click: () => {
+              if (this.webPreview?.reloadFocused()) return;
+              this.win?.webContents.reload();
+            },
+          },
           { type: "separator" },
           { label: "Zoom In", role: "zoomIn" },
           { label: "Zoom Out", role: "zoomOut" },
@@ -1925,6 +2014,61 @@ class SeltApp {
     });
     this.preferenceCommits = operation.then(() => undefined, () => undefined);
     return operation;
+  }
+
+  private async projectPermissionsFile(cwd: string): Promise<string> {
+    const key = await this.projectKeys.keyFor(cwd);
+    return join(app.getPath("userData"), "permissions", `${key}.json`);
+  }
+
+  private async readProjectPermissionRules(filePath: string): Promise<ProjectPermissionRules> {
+    try {
+      const info = await stat(filePath);
+      if (!info.isFile() || info.size > 64 * 1024) return emptyProjectPermissionRules();
+      const raw = await readFile(filePath, "utf8");
+      return normalizeProjectPermissionRules(JSON.parse(raw));
+    } catch {
+      return emptyProjectPermissionRules();
+    }
+  }
+
+  private async getProjectPermissionsSnapshot(): Promise<ProjectPermissionsSnapshot> {
+    const project = this.activeProjectId ? this.projects.get(this.activeProjectId) ?? null : null;
+    const root = project ? project.canonicalRoot : homedir();
+    const filePath = await this.projectPermissionsFile(root);
+    return {
+      projectName: project ? (basename(project.canonicalRoot) || project.canonicalRoot) : "General",
+      rules: await this.readProjectPermissionRules(filePath),
+    };
+  }
+
+  private async removeProjectPermissionRule(
+    rawKind: unknown,
+    rawValue: unknown,
+  ): Promise<ProjectPermissionsSnapshot> {
+    const project = this.activeProjectId ? this.projects.get(this.activeProjectId) ?? null : null;
+    const projectName = project ? (basename(project.canonicalRoot) || project.canonicalRoot) : "General";
+    const kind: PermissionRuleKind | null =
+      rawKind === "bash" || rawKind === "mcp" || rawKind === "preview" ? rawKind : null;
+    if (!kind || typeof rawValue !== "string") {
+      return this.getProjectPermissionsSnapshot();
+    }
+    const filePath = await this.projectPermissionsFile(project ? project.canonicalRoot : homedir());
+    const current = await this.readProjectPermissionRules(filePath);
+    const { rules, removed } = removePermissionRule(current, kind, rawValue);
+    if (removed) {
+      await durableAtomicWrite(filePath, `${JSON.stringify(rules, null, 2)}\n`);
+    }
+    return { projectName, rules };
+  }
+
+  private async clearProjectPermissionRules(): Promise<ProjectPermissionsSnapshot> {
+    const project = this.activeProjectId ? this.projects.get(this.activeProjectId) ?? null : null;
+    const projectName = project ? (basename(project.canonicalRoot) || project.canonicalRoot) : "General";
+    const filePath = await this.projectPermissionsFile(project ? project.canonicalRoot : homedir());
+    const rules = emptyProjectPermissionRules();
+    await durableAtomicWrite(filePath, `${JSON.stringify(rules, null, 2)}\n`);
+    return { projectName, rules };
   }
 
   private async updatePreferences(raw: unknown, activateShortcuts: boolean): Promise<AppPreferences> {
@@ -3074,6 +3218,30 @@ class SeltApp {
     );
   }
 
+  private saveStandaloneRoster(): void {
+    const live: RosterTerminal[] = [];
+    for (const id of this.standaloneTerminalIds) {
+      const inst = this.runtime.get(id);
+      if (!inst?.persist || inst.closed) continue;
+      live.push(inst);
+    }
+    this.runtime.saveRoster(
+      rosterFilePath(this.userDataDir, SeltApp.STANDALONE_SESSION_KEY),
+      live,
+      this.standaloneUnrestoredTerminals,
+    );
+  }
+
+  private saveOwnerRoster(inst: AgentTerminalInstance): void {
+    if (!inst.persist) return;
+    const owner = this.projectOfTerminal(inst.id);
+    if (owner) {
+      if (!this.projectIsSwitching(owner.id)) this.saveTerminalRoster(owner);
+    } else if (inst.projectId === null && !this.disposed) {
+      this.saveStandaloneRoster();
+    }
+  }
+
   private sessionFileInUse(path: string | null | undefined): boolean {
     if (!path) return false;
     for (const inst of this.runtime.values()) {
@@ -3213,6 +3381,68 @@ class SeltApp {
     if (reasons.length > 0) void this.noteRosterRestoreProblem(project, unrestored, reasons, { held });
   }
 
+  private async restoreStandaloneTerminals(): Promise<void> {
+    const loaded = await this.runtime.loadRoster(rosterFilePath(this.userDataDir, SeltApp.STANDALONE_SESSION_KEY));
+    if (loaded.entries.length === 0) return;
+    const standaloneRoot = homedir();
+    const unrestored: TerminalRosterEntry[] = [];
+    const spawned: { rec: TerminalRosterEntry; id: string }[] = [];
+    for (const rec of loaded.entries) {
+      this.noteTerminalId(rec.id);
+      try {
+        const inst = rec.type === "agent"
+          ? await this.createUserTerminal({
+            id: rec.id,
+            type: "agent",
+            engine: "core",
+            projectId: null,
+            persist: true,
+            skipRosterSave: true,
+            resume: { sessionId: rec.sessionId ?? null, sessionFile: rec.sessionFile ?? null },
+            model: rec.model ?? null,
+          }, true)
+          : await this.createTerminal(await this.shellRestoreCwd(rec, standaloneRoot), {
+            id: rec.id,
+            type: rec.type,
+            engine: "core",
+            shell: rec.shell,
+            cli: rec.cli,
+            cliSession: rec.cliSession,
+            projectId: null,
+            persist: true,
+            skipRosterSave: true,
+            resume: { sessionId: rec.sessionId ?? null, sessionFile: null },
+            model: rec.model ?? null,
+          });
+        if (rec.type === "agent" && rec.plan && rec.plan.length > 0) {
+          inst.plan = rec.plan.map((t) => {
+            const model = parsePlanModelMarker(t.text);
+            return {
+              text: t.text,
+              paths: t.paths,
+              state: t.state === "done" ? "done" : "pending",
+              ...(t.dispatchResult ? { dispatchResult: t.dispatchResult } : {}),
+              ...(t.candidate ? { candidate: { ...t.candidate } } : {}),
+              ...(t.source ? { source: { ...t.source } } : {}),
+              ...(model ? { model } : {}),
+            };
+          });
+          this.sendPlan(inst);
+        }
+        spawned.push({ rec, id: inst.id });
+      } catch (err) {
+        unrestored.push(rec);
+        console.warn(`[main] could not restore standalone terminal ${rec.id}: ${(err as Error).message}`);
+      }
+    }
+    for (const item of spawned) {
+      const live = this.runtime.get(item.id);
+      if (!live?.persist) unrestored.push(item.rec);
+    }
+    this.standaloneUnrestoredTerminals = unrestored;
+    this.saveStandaloneRoster();
+  }
+
   /**
    * Tell the user which saved tabs did not come back. Failed tabs have no
    * pane, so this notice is the only place to discard them; keeping them
@@ -3293,7 +3523,7 @@ class SeltApp {
   private usableAgentPermission(mode: string | null | undefined): AgentPermissionMode | null {
     if (typeof mode !== "string") return null;
     const next = mode.trim().toLowerCase();
-    return AGENT_PERMISSION_MODES.has(next) ? next as AgentPermissionMode : null;
+    return sanitizePermissionMode(next, "ask") === next ? (next as AgentPermissionMode) : null;
   }
 
   private applyAgentSettings(
@@ -3406,11 +3636,14 @@ class SeltApp {
     this.userTerminalCreation = new Promise<void>((done) => { release = done; });
     await previous;
     try {
-      if (opts?.projectId && !this.projects.has(opts.projectId)) throw new Error("unknown project");
-      const project = (opts?.projectId ? this.projects.get(opts.projectId) : undefined) ?? this.project();
+      const explicitStandalone = opts?.projectId === null;
+      if (!explicitStandalone && opts?.projectId && !this.projects.has(opts.projectId)) throw new Error("unknown project");
+      const project = explicitStandalone ? null : ((opts?.projectId ? this.projects.get(opts.projectId) : undefined) ?? this.project());
       if (this.disposed || (!restoring && project && this.projectIsSwitching(project.id))) throw new Error("the project is changing");
-      const sourceSessionFile = project && opts?.resume?.sessionId
-        ? await this.coreSessionFile(opts.resume.sessionId, project.cwd) : opts?.resume?.sessionFile;
+      const standaloneCwd = homedir();
+      const sourceSessionFile = opts?.resume?.sessionId
+        ? await this.coreSessionFile(opts.resume.sessionId, project?.cwd ?? standaloneCwd)
+        : opts?.resume?.sessionFile;
       if (restoring && sourceSessionFile && project?.worldlines) {
         const existing = await project.worldlines.openMigratedSession(sourceSessionFile);
         if (existing) {
@@ -3420,7 +3653,7 @@ class SeltApp {
           return restored;
         }
       }
-      return await this.createTerminal(project?.cwd, opts);
+      return await this.createTerminal(project ? project.cwd : standaloneCwd, opts);
     } finally { release(); }
   }
 
@@ -3433,7 +3666,7 @@ class SeltApp {
       engine?: "core";
       readOnly?: boolean;
       workspaceId?: string;
-      projectId?: string;
+      projectId?: string | null;
       id?: string;
       fromTerminalId?: string;
       launch?: { cmd: string; args: string[]; env: Record<string, string | undefined> };
@@ -3463,10 +3696,12 @@ class SeltApp {
     const externalCli: ExternalCli | undefined = opts?.cli;
     const type = externalCli ? "shell" : (opts?.type ?? "agent");
     const persist = opts?.persist ?? (!opts?.launch && !opts?.id);
-    const requestedProject = opts?.projectId ? this.projects.get(opts.projectId) ?? null : null;
-    const workspaceId =
-      opts?.workspaceId ?? requestedProject?.workspaces.values().next().value?.id ?? this.primaryWorkspace(requestedProject ?? undefined)?.id ?? this.primaryWorkspace()?.id ?? "";
-    const owner = this.projectOfWorkspace(workspaceId) ?? requestedProject ?? this.project();
+    const explicitStandalone = opts?.projectId === null;
+    const requestedProject = !explicitStandalone && opts?.projectId ? this.projects.get(opts.projectId) ?? null : null;
+    const workspaceId = explicitStandalone
+      ? ""
+      : (opts?.workspaceId ?? requestedProject?.workspaces.values().next().value?.id ?? this.primaryWorkspace(requestedProject ?? undefined)?.id ?? this.primaryWorkspace()?.id ?? "");
+    const owner = explicitStandalone ? null : (this.projectOfWorkspace(workspaceId) ?? requestedProject ?? this.project());
     const terminalRoot = cwd ?? owner?.workspaces.get(workspaceId)?.root ?? owner?.cwd ?? this.terminalCwd();
     let id = opts?.id;
     if (id && this.runtime.has(id)) {
@@ -3607,9 +3842,14 @@ class SeltApp {
           env.SELT_CORE_MODEL = remembered.slice(cut + 1);
         }
       }
-      // No SELT_CORE_APPROVE bypass here: primary terminals ask the host
-      // (dialog outside the pty) for every bash run. Sandboxed worldline
-      // candidates alone auto-approve via electron/worldlines/.
+      if (!opts?.launch) {
+        env.SELT_PERMISSIONS_FILE = await this.projectPermissionsFile(terminalRoot);
+        if (env.SELT_CORE_APPROVE === undefined) {
+          if (this.preferences.defaultPermissions === "always") env.SELT_CORE_APPROVE = "all";
+          else if (this.preferences.defaultPermissions === "dangerous") env.SELT_CORE_APPROVE = "dangerous";
+        }
+      }
+      // Sandboxed worldline candidates auto-approve via electron/worldlines/.
     } else {
       throw new Error("unsupported terminal type");
     }
@@ -3632,21 +3872,22 @@ class SeltApp {
         rendererTarget,
         beforeSpawn: (target) => {
           opts?.spawnGuard?.();
+          const targetEnv: Record<string, string | undefined> = {};
           // CLI control is a primary-terminal capability. Worldline candidates
           // run sandboxed copies and must never reach the app's control socket.
           if (!opts?.launch) {
-            env.SELT_TERMINAL_ID = target.id;
-            env.SELT_TERMINAL_GENERATION = String(target.generation);
+            targetEnv.SELT_TERMINAL_ID = target.id;
+            targetEnv.SELT_TERMINAL_GENERATION = String(target.generation);
             if (this.cliServer) {
-              env.SELT_CLI_SOCK = this.cliServer.socketPath;
-              env.SELT_CLI_TOKEN = this.cliServer.token;
+              targetEnv.SELT_CLI_SOCK = this.cliServer.socketPath;
+              targetEnv.SELT_CLI_TOKEN = this.cliServer.token;
             }
           }
           if (type === "shell" && this.externalHooks) {
-            env.SELT_EXTERNAL_HOOK_TOKEN = this.externalHooks.server.issue(target.id, target.generation);
+            targetEnv.SELT_EXTERNAL_HOOK_TOKEN = this.externalHooks.server.issue(target.id, target.generation);
           }
           if (this.disposed || (owner && this.projects.get(owner.id) !== owner)) throw new Error("project closed before terminal startup");
-          if (!shellRoot) return;
+          if (!shellRoot) return targetEnv;
           const writer = this.sourceWorkspaceWriter(shellRoot);
           if (writer) throw new Error(`Source files overlap with a file operation in ${writer.root}. Try again after it finishes.`);
           const admission = this.sourceAdmissions.admit({
@@ -3655,6 +3896,7 @@ class SeltApp {
           if (!admission.ok) throw new Error(this.sourceConflictText(admission.conflict));
           admittedGeneration = target.generation;
           this.sourceAdmissions.start(target.id, target.generation);
+          return targetEnv;
         },
         setup: (created) => {
           created.projectId = owner?.id ?? null;
@@ -3690,6 +3932,9 @@ class SeltApp {
       owner.workspaces.get(workspaceId)?.terminalIds.add(id);
       owner.terminalIds.add(id);
       if (persist && !opts?.skipRosterSave) this.saveTerminalRoster(owner);
+    } else if (inst.projectId === null) {
+      this.standaloneTerminalIds.add(id);
+      if (persist && !opts?.skipRosterSave) this.saveStandaloneRoster();
     }
     // watchReady for candidates runs before the instance exists; publish a
     // hold that landed in that window now that foldActivity can see the pane.
@@ -3752,8 +3997,9 @@ class SeltApp {
     // is independent of that roster write — quit and project switch still
     // have to free unused sessions.
     const exitOwner = this.projectOfTerminal(inst.id);
+    const standalonePersist = inst.persist && inst.projectId === null && !this.disposed;
     const persistOwner = inst.persist && exitOwner && !this.disposed && !this.projectIsSwitching(exitOwner.id) ? exitOwner : null;
-    this.ptyExitOwners.set(inst, { exitOwner, persistOwner });
+    this.ptyExitOwners.set(inst, { exitOwner, persistOwner, standalonePersist });
     await this.discardCoreSession(inst).catch((error) => {
       console.warn(`[main] could not discard exited core session ${inst.id}: ${(error as Error).message}`);
     });
@@ -3783,7 +4029,9 @@ class SeltApp {
     }
     exitOwner?.workspaces.get(inst.workspaceId)?.terminalIds.delete(inst.id);
     exitOwner?.terminalIds.delete(inst.id);
+    if (!exitOwner && inst.projectId === null) this.standaloneTerminalIds.delete(inst.id);
     if (persistOwner) this.saveTerminalRoster(persistOwner);
+    else if (captured?.standalonePersist) this.saveStandaloneRoster();
     exitOwner?.worldlines?.terminalExited(inst.id);
     // A closed owner takes its background runs with it: no API burns for
     // a dead terminal, and no orphan results land nowhere.
@@ -4254,7 +4502,7 @@ class SeltApp {
    * Skipped silently without an events binding.
    */
   private async writeProjectSnapshot(inst: AgentTerminalInstance): Promise<void> {
-    if (inst.type !== "agent" || inst.closed) return;
+    if (inst.type !== "agent" || inst.closed || !inst.projectId) return;
     const ws = this.workspaceById(inst.workspaceId);
     const root = ws?.root ?? inst.cwd;
     if (!root) return;
@@ -4319,9 +4567,7 @@ class SeltApp {
   /** Persist board/verdict handoff after a mutation. Skipped for transient
    *  terminals and mid-switch projects; the save itself is serialized. */
   private savePlanRoster(inst: AgentTerminalInstance): void {
-    if (!inst.persist) return;
-    const project = this.projectOfTerminal(inst.id);
-    if (project && !this.projectIsSwitching(project.id)) this.saveTerminalRoster(project);
+    this.saveOwnerRoster(inst);
   }
 
   /** Callers supply current ownership already validated against the runtime. */
@@ -4409,10 +4655,10 @@ class SeltApp {
    */
   private async searchSessions(rawQuery: string): Promise<{ hits: SessionHit[]; error?: string }> {
     const project = this.project();
-    const cwd = project?.cwd ?? null;
+    const cwd = project?.cwd ?? homedir();
     // Bound the IPC/worker payload up front; the worker re-bounds defensively.
     const query = rawQuery.trim().slice(0, MAX_SESSION_SEARCH_QUERY);
-    if (!project || !cwd || query.length < 2) return { hits: [] };
+    if (query.length < 2) return { hits: [] };
     const projectCwd = await this.canonicalPath(cwd);
     const key = await this.projectKeys.keyFor(projectCwd);
     const coreDir = join(this.coreSessionRoot(), key);
@@ -5480,20 +5726,33 @@ class SeltApp {
       // discards them, never an unrelated close.
       owner.unrestoredTerminals = owner.unrestoredTerminals.filter((entry) => entry.id !== id);
       this.saveTerminalRoster(owner);
+    } else if (inst.persist && inst.projectId === null) {
+      this.standaloneTerminalIds.delete(id);
+      this.standaloneUnrestoredTerminals = this.standaloneUnrestoredTerminals.filter((entry) => entry.id !== id);
+      this.saveStandaloneRoster();
     }
     // Closed terminals remain in the process map until ordered PTY output
     // drains, but must disappear from the authoritative renderer roster now.
     this.sendInstances();
   }
 
-  private async selectTerminal(id: unknown, generation: unknown): Promise<import("../shared/types.js").ProjectActivateResult> {
+  private async selectTerminal(id: unknown, generation: unknown): Promise<import("../shared/types.js").TerminalSelectResult> {
     const ref = parseTerminalTarget(id, generation);
     const inst = ref ? this.runtime.get(ref.id) : undefined;
     const target = this.captureRendererSendTarget();
     const project = inst ? this.projectOfTerminal(inst.id) : null;
     const workspace = inst ? this.workspaceOfTerminal(inst) : null;
-    if (!ref || !inst || inst.closed || inst.generation !== ref.generation || !target || !project || !workspace
-      || this.disposed || this.projectIsSwitching(project.id) || project.id !== this.activeProjectId) return { ok: false };
+    if (!ref || !inst || inst.closed || inst.generation !== ref.generation || !target || this.disposed) {
+      return { ok: false };
+    }
+    if (inst.projectId === null) {
+      if (this.activeProjectId !== null) return { ok: false };
+      this.terminalSelection = { ...ref, target };
+      return { ok: true };
+    }
+    if (!project || !workspace || this.projectIsSwitching(project.id) || project.id !== this.activeProjectId) {
+      return { ok: false };
+    }
     this.terminalSelection = { ...ref, target };
     const activation = this.workspaceActivation;
     // Repeated selection waits for the same in-flight activation rather than
@@ -5514,8 +5773,11 @@ class SeltApp {
     const selected = this.terminalSelection;
     if (!selected || !isPtyRendererSendTargetCurrent(this.captureRendererSendTarget(), selected.target)) return null;
     const inst = this.runtime.get(selected.id);
-    if (!inst || inst.closed || inst.generation !== selected.generation
-      || this.disposed || this.projectIsSwitching(this.activeProjectId ?? undefined)
+    if (!inst || inst.closed || inst.generation !== selected.generation || this.disposed) return null;
+    if (inst.projectId === null) {
+      return this.activeProjectId === null ? inst : null;
+    }
+    if (this.projectIsSwitching(this.activeProjectId ?? undefined)
       || this.projectOfTerminal(inst.id)?.id !== this.activeProjectId
       || !this.projectWorkspace({ projectId: inst.projectId, workspaceId: inst.workspaceId })) return null;
     return inst;
@@ -5624,7 +5886,10 @@ class SeltApp {
   private instanceList(): InstanceSummary[] {
     const live = orderByStrip(
       [...this.runtime.values()].filter((t) => !t.closed),
-      [...this.projects.values()].map((project) => ({ id: project.id, terminalIds: [...project.terminalIds] })),
+      [
+        ...[...this.projects.values()].map((project) => ({ id: project.id, terminalIds: [...project.terminalIds] })),
+        { id: SeltApp.STANDALONE_PROJECT_ID, terminalIds: [...this.standaloneTerminalIds] },
+      ],
     );
     return live.map((t) => ({
       id: t.id,
@@ -5653,6 +5918,22 @@ class SeltApp {
     this.send("instances:list", this.instanceList(), expected);
   }
 
+  private workSummaryTerminalFacts(id: string, inst: AgentTerminalInstance, workspace: WorkspaceState | null) {
+    return {
+      id: inst.id,
+      generation: inst.generation,
+      type: inst.type,
+      model: inst.model,
+      activity: inst.type === "agent" || (inst.observesExternalHooks && this.activityInputs.has(id))
+        ? activityView(activityFor(this.activityInputs.get(id) ?? emptyActivityInput())) : null,
+      workspace,
+      verify: inst.verify,
+      dispatchAssignment: this.dispatchRuns.get(inst.id) ?? null,
+      trackedChanges: inst.modified.size,
+      plan: inst.plan,
+    };
+  }
+
   private workSummary(projectId: unknown) {
     if (typeof projectId !== "string" || projectId.length > 64) return null;
     const project = this.projects.get(projectId);
@@ -5661,25 +5942,32 @@ class SeltApp {
       const inst = this.runtime.get(id);
       if (!inst || inst.closed || inst.projectId !== project.id) return [];
       const workspace = project.workspaces.get(inst.workspaceId) ?? null;
-      return [{
-        id: inst.id, generation: inst.generation, type: inst.type, model: inst.model,
-        activity: inst.type === "agent" || (inst.observesExternalHooks && this.activityInputs.has(id))
-          ? activityView(activityFor(this.activityInputs.get(id) ?? emptyActivityInput())) : null,
-        workspace, verify: inst.verify,
-        dispatchAssignment: this.dispatchRuns.get(inst.id) ?? null,
-        trackedChanges: inst.modified.size, plan: inst.plan,
-      }];
+      return [this.workSummaryTerminalFacts(id, inst, workspace)];
     });
     return projectWorkSummary(project, terminals, project.worldlines?.recoverySummaries() ?? [], project.worldlines?.list() ?? []);
+  }
+
+  private standaloneWorkSummary() {
+    if (this.standaloneTerminalIds.size === 0) return null;
+    const terminals = [...this.standaloneTerminalIds].flatMap((id) => {
+      const inst = this.runtime.get(id);
+      if (!inst || inst.closed || inst.projectId !== null) return [];
+      return [this.workSummaryTerminalFacts(id, inst, null)];
+    });
+    if (terminals.length === 0) return null;
+    return projectWorkSummary({ id: SeltApp.STANDALONE_PROJECT_ID, cwd: homedir(), name: "General" }, terminals);
   }
 
   private workOverview(): WorkOverview {
     // workSummary walks each project's authoritative ids with direct Map lookups.
     // Across all projects this collects each owned terminal once, not once per project.
-    return workOverview([...this.projects.keys()].flatMap((id) => {
+    const summaries = [...this.projects.keys()].flatMap((id) => {
       const summary = this.workSummary(id);
       return summary ? [summary] : [];
-    }));
+    });
+    const standalone = this.standaloneWorkSummary();
+    if (standalone) summaries.push(standalone);
+    return workOverview(summaries);
   }
 
   private async inspectWorkAttention(id: unknown): Promise<WorkAttentionInspectResult> {
@@ -5687,8 +5975,18 @@ class SeltApp {
       return { ok: false, error: "Invalid attention target." };
     }
     const item = this.workOverview().items.find((item) => item.id === id);
-    const project = item ? this.projects.get(item.projectId) : undefined;
-    if (!item || !project || this.disposed || this.projectIsSwitching(project.id)) {
+    if (!item || this.disposed) {
+      return { ok: false, error: "This attention item is no longer available." };
+    }
+    if (item.projectId === SeltApp.STANDALONE_PROJECT_ID) {
+      const activated = this.activateStandalone();
+      if (!activated.ok) return { ok: false, error: "Attention navigation was superseded." };
+      const current = this.workOverview().items.find((entry) => entry.id === id);
+      if (!current) return { ok: false, error: "This attention item changed while opening." };
+      return { ok: true, standalone: true, action: current.action };
+    }
+    const project = this.projects.get(item.projectId);
+    if (!project || this.projectIsSwitching(project.id)) {
       return { ok: false, error: "This attention item is no longer available." };
     }
     const selectionAction = this.beginProjectSelectionAction();
@@ -5714,6 +6012,24 @@ class SeltApp {
   private async openAttentionTarget(target: AttentionTarget): Promise<void> {
     if (this.disposed) return;
     const live = this.runtime.get(target.terminalId);
+    if (live && live.projectId === null) {
+      const items = this.workOverview().items.filter((item) => item.terminalId === target.terminalId);
+      const mapped = ATTENTION_WORK_REASON[target.reason];
+      const item = (target.taskText ? items.find((entry) => entry.taskText === target.taskText) : undefined)
+        ?? (mapped ? items.find((entry) => entry.reason === mapped) : undefined);
+      if (item) {
+        const result = await this.inspectWorkAttention(item.id);
+        if (result.ok) this.send("work:reveal", { standalone: true, action: result.action });
+        return;
+      }
+      const res = this.activateStandalone();
+      if (!res.ok || live.closed) return;
+      this.send("work:reveal", {
+        standalone: true,
+        action: { kind: "terminal", terminalId: live.id, generation: live.generation },
+      });
+      return;
+    }
     const project = (target.projectId ? this.projects.get(target.projectId) : undefined)
       ?? (live ? this.projectOfTerminal(live.id) : undefined);
     if (!project || this.projectIsSwitching(project.id)) return;
@@ -6352,6 +6668,17 @@ class SeltApp {
     // the producer's 50 ms poll. Work that misses this shared deadline must
     // release its lease rather than creating an orphaned one-use token.
     const remainingBudget = (): number => deadlineAt - Date.now() - 250;
+    if (inst.projectId === null) {
+      if (this.disposed || inst.closed || inst.pty.hasExited || this.runtime.get(inst.id) !== inst) {
+        acknowledgeFailure("terminal closed before preflight");
+        return;
+      }
+      // Standalone ("General") sessions have no project workspace, write lease,
+      // or snapshot store: allow the run immediately without a snapshot token.
+      this.writeAck(inst.id, requestId, { ok: true, token: null });
+      report("ok");
+      return;
+    }
     const ws = this.workspaceOfTerminal(inst);
     if (!ws) {
       acknowledgeFailure("source folder is no longer open");
@@ -6637,8 +6964,7 @@ class SeltApp {
         }
       }
     }
-    const rosterOwner = this.projectOfTerminal(inst.id);
-    if (inst.persist && rosterOwner) this.saveTerminalRoster(rosterOwner);
+    this.saveOwnerRoster(inst);
     // The staged prompt belongs to one run start. Clear it so a later
     // retry cannot reuse the previous run's payload.
     inst.pendingPrompt = null;
@@ -6721,6 +7047,23 @@ class SeltApp {
       this.setRecorderState(inst, "degraded", expected, error.slice(0, 160));
       this.writeAck(inst.id, requestId, { ok: false, error });
     };
+    if (inst.projectId === null) {
+      const run = inst.currentRun;
+      if (kind === "settled" && run && !run.settledAt) {
+        run.settledAt = Date.now();
+        inst.currentRun = null;
+        this.pushTimeline(inst, {
+          t: "agent_settled",
+          ts: run.settledAt,
+          stateId: null,
+          entryId: entryId || null,
+          model: run.model,
+          runStartStateId: run.startStateId,
+        }, expected);
+      }
+      this.writeAck(inst.id, requestId, { ok: true, stateId: null });
+      return;
+    }
     const ws = this.workspaceOfTerminal(inst);
     if (!ws || (!ws.lastStateCommit && !ws.primary)) {
       rejectCheckpoint("recording is not available");
@@ -7449,8 +7792,7 @@ class SeltApp {
         ? hookSessionId(inst.externalCli, observed) : null;
       if (sessionId && sessionId !== inst.externalSessionId) {
         inst.externalSessionId = sessionId;
-        const owner = this.projectOfTerminal(inst.id);
-        if (inst.persist && owner && !this.projectIsSwitching(owner.id)) this.saveTerminalRoster(owner);
+        this.saveOwnerRoster(inst);
       }
     } catch {
       /* A bad hook must not throw out of the socket server. */
@@ -7460,10 +7802,11 @@ class SeltApp {
   /** Safe notification identity: project name and terminal id only. */
   private attentionSource(terminalId: string): AttentionSource {
     const project = this.projectOfTerminal(terminalId);
+    const inst = this.runtime.get(terminalId);
     return {
       terminalId,
       projectId: project?.id ?? null,
-      projectName: project ? basename(project.cwd) || project.cwd : null,
+      projectName: project ? basename(project.cwd) || project.cwd : inst?.projectId === null ? "General" : null,
     };
   }
 
@@ -8273,6 +8616,17 @@ class SeltApp {
     );
     if (sent) void this.persistOpenProjects();
     return sent;
+  }
+
+  private activateStandalone(): { ok: boolean } {
+    if (this.disposed) return { ok: false };
+    this.beginProjectSelectionAction();
+    this.nextProjectActivationGeneration();
+    this.activeProjectId = null;
+    const selected = this.terminalSelection ? this.runtime.get(this.terminalSelection.id) : null;
+    if (selected && selected.projectId !== null) this.terminalSelection = null;
+    void this.persistOpenProjects();
+    return { ok: true };
   }
 
   /** Select only admitted terminals; activity notifications never call this policy. */
@@ -9264,6 +9618,16 @@ class SeltApp {
             backgroundThrottling: false,
           },
         }) as unknown as WebPreviewView,
+        createStageWindow: ({ width, height }) => new BrowserWindow({
+          width,
+          height,
+          show: false,
+          frame: false,
+          focusable: false,
+          skipTaskbar: true,
+          paintWhenInitiallyHidden: true,
+          enableLargerThanScreen: true,
+        }) as unknown as WebPreviewStageWindow,
         // The manager only needs one-way listeners; every invoke stays on the
         // capability-gated registrar.
         ipcMain: {
@@ -9279,6 +9643,9 @@ class SeltApp {
         },
         emitPicked: (picked) => {
           this.send("preview:picked", picked);
+        },
+        showContextMenu: (req) => {
+          this.showWebPreviewContextMenu(req);
         },
         getTerminalDeliveryTarget: (terminalId) => this.webPreviewTerminalTarget(terminalId),
         resolveHostError: (hostname) => resolvedHostError(hostname, { signal: AbortSignal.timeout(5_000) }),
@@ -9300,11 +9667,60 @@ class SeltApp {
         writeTerminal: (terminalId, data) => this.writeTerminalInput(terminalId, data),
       },
     });
+    const onMainWebContentsFocus = () => {
+      this.webPreview?.clearFocus();
+    };
+    win.webContents.on("focus", onMainWebContentsFocus);
+    this.webPreviewFocusCleanup = () => {
+      if (!win.isDestroyed()) win.webContents.removeListener("focus", onMainWebContentsFocus);
+    };
     return this.webPreview;
+  }
+
+  /** Show a native edit/navigation context menu for right-clicks inside Web Preview. */
+  private showWebPreviewContextMenu(req: WebPreviewContextMenuRequest): void {
+    const win = this.win;
+    if (!win || win.isDestroyed()) return;
+    const template: Electron.MenuItemConstructorOptions[] = [];
+    if (req.isEditable) {
+      template.push(
+        { label: "Undo", enabled: req.editFlags.canUndo, click: req.actions.undo },
+        { label: "Redo", enabled: req.editFlags.canRedo, click: req.actions.redo },
+        { type: "separator" },
+        { label: "Cut", enabled: req.editFlags.canCut, click: req.actions.cut },
+        { label: "Copy", enabled: req.editFlags.canCopy, click: req.actions.copy },
+        { label: "Paste", enabled: req.editFlags.canPaste, click: req.actions.paste },
+        { label: "Paste and Match Style", enabled: req.editFlags.canPaste, click: req.actions.pasteAndMatchStyle },
+        { label: "Select All", enabled: req.editFlags.canSelectAll, click: req.actions.selectAll },
+        { type: "separator" },
+      );
+    } else if (req.selectionText) {
+      template.push(
+        { label: "Copy", enabled: req.editFlags.canCopy, click: req.actions.copy },
+        { label: "Select All", enabled: req.editFlags.canSelectAll, click: req.actions.selectAll },
+        { type: "separator" },
+      );
+    }
+    if (req.linkURL) {
+      template.push(
+        { label: "Copy Link Address", click: () => clipboard.writeText(req.linkURL) },
+        { type: "separator" },
+      );
+    }
+    template.push(
+      { label: "Back", enabled: req.canGoBack, click: req.actions.back },
+      { label: "Forward", enabled: req.canGoForward, click: req.actions.forward },
+      { label: "Reload", click: req.actions.reload },
+      { type: "separator" },
+      { label: "Inspect Element", click: req.actions.inspectElement },
+    );
+    Menu.buildFromTemplate(template).popup({ window: win });
   }
 
   /** Drop native previews bound to a renderer document or window. */
   private disposeWebPreview(): void {
+    this.webPreviewFocusCleanup?.();
+    this.webPreviewFocusCleanup = null;
     const preview = this.webPreview;
     this.webPreview = null;
     void preview?.dispose().catch(() => undefined);
@@ -9417,6 +9833,7 @@ class SeltApp {
       const folder = await this.activateProject(projectId, undefined, undefined, undefined, undefined, intent);
       return folder ? { ok: true, folder } : { ok: false };
     });
+    ipcMain.handle("project:activate-standalone", () => this.activateStandalone());
     ipcMain.handle("project:close", async (_e, projectId: unknown) => {
       if (typeof projectId !== "string") return { ok: false, error: "invalid project" };
       return this.closeProject(projectId);
@@ -9449,13 +9866,14 @@ class SeltApp {
 
     // ---- live web preview & visual inspector ----
     ipcMain.handle("preview:open", async (_e, owner: unknown, url: unknown) => {
-      const target = this.projectWorkspace(owner);
-      if (!target) return { ok: false, error: "Open a project first" };
+      const target = owner == null ? null : this.projectWorkspace(owner);
+      if (owner != null && !target) return { ok: false, error: "Open a project first" };
       if (typeof url !== "string") return { ok: false, error: "Enter a localhost or https:// URL" };
       const preview = this.ensureWebPreview();
       if (!preview) return { ok: false, error: "Web Preview is unavailable" };
-      const storageKey = await this.previewStorageKey(target.project);
-      return preview.open(target.project.id, url, {
+      const projectId = target ? target.project.id : SeltApp.STANDALONE_PROJECT_ID;
+      const storageKey = target ? await this.previewStorageKey(target.project) : SeltApp.STANDALONE_PROJECT_ID;
+      return preview.open(projectId, url, {
         persistent: this.isPreviewPersistent(storageKey),
         storageKey,
       });
@@ -9544,9 +9962,11 @@ class SeltApp {
       const preview = this.webPreview;
       if (!preview) return { ok: false, error: "Preview is unavailable" };
       const projectId = preview.getProjectId(previewId);
-      const project = projectId ? this.projects.get(projectId) : undefined;
-      if (!project) return { ok: false, error: "Open a project first" };
-      const storageKey = await this.previewStorageKey(project);
+      if (!projectId) return { ok: false, error: "Preview tab not found" };
+      const isStandalone = projectId === SeltApp.STANDALONE_PROJECT_ID;
+      const project = isStandalone ? null : this.projects.get(projectId);
+      if (!isStandalone && !project) return { ok: false, error: "Open a project first" };
+      const storageKey = project ? await this.previewStorageKey(project) : SeltApp.STANDALONE_PROJECT_ID;
       try {
         await this.setPreviewPersistent(storageKey, persistent);
       } catch (err) {
@@ -9555,7 +9975,7 @@ class SeltApp {
           error: err instanceof Error ? err.message : "Could not save preview persistence setting",
         };
       }
-      return preview.setProjectPersistent(project.id, persistent, storageKey);
+      return preview.setProjectPersistent(projectId, persistent, storageKey);
     });
     ipcMain.handle("preview:resolve-handoff", async (_e, previewId: unknown, decision: unknown) => {
       if (typeof previewId !== "string" || (decision !== "continue" && decision !== "cancel")) {
@@ -9588,6 +10008,11 @@ class SeltApp {
       this.updatePreferences(update, activateShortcuts === true),
     );
     ipcMain.handle("settings:shortcuts", (_e, shortcuts: unknown) => this.setKeyboardShortcuts(shortcuts));
+    ipcMain.handle("permissions:get", () => this.getProjectPermissionsSnapshot());
+    ipcMain.handle("permissions:remove", (_e, kind: unknown, value: unknown) =>
+      this.removeProjectPermissionRule(kind, value),
+    );
+    ipcMain.handle("permissions:clear", () => this.clearProjectPermissionRules());
     ipcMain.handle("menu:terminal-focus", (_e, focused: unknown) => this.setCoreTerminalFocused(focused));
     ipcMain.handle("update:get", () => this.appUpdater?.getState() ?? { status: "disabled" as const, currentVersion: app.getVersion() });
     ipcMain.handle("update:check", async () => {
@@ -9612,7 +10037,9 @@ class SeltApp {
         // never closed and runs degraded: refuse creation into a switching
         // project. Restore/promotion/candidate creation bypass this IPC gate
         // internally and legitimately run while switching.
-        const createTarget = (projectId ? this.projects.get(projectId) : undefined) ?? this.project();
+        const createTarget = projectId === null
+          ? null
+          : ((projectId ? this.projects.get(projectId) : undefined) ?? this.project());
         if (this.disposed || (createTarget && this.projectIsSwitching(createTarget.id))) {
           return { ok: false, error: "the project is changing" };
         }
@@ -10763,20 +11190,25 @@ class SeltApp {
   private async handleCliPreview(req: Extract<CliCommandRequest, { type: "preview" }>): Promise<CliResponseEnvelope> {
     if (this.initialRestorePromise) await this.initialRestorePromise;
     const action = req.action ?? "open";
-    const project = await this.resolveCliProject(req.cwd, req.terminalId);
-    if (!project) return { ok: false, exitCode: 2, error: "Open a project first" };
+    const reqInst = req.terminalId ? this.runtime.get(req.terminalId) ?? null : null;
+    const project = reqInst?.projectId === null ? null : await this.resolveCliProject(req.cwd, req.terminalId);
+    const bucketId = project ? project.id : SeltApp.STANDALONE_PROJECT_ID;
+    const isBucketActive = project ? project.id === this.activeProjectId : this.activeProjectId === null;
 
     if (action === "open") {
       const normalized = normalizePreviewUrl(req.url ?? "");
       if (!normalized.ok) return { ok: false, exitCode: 2, error: normalized.error };
-      if (project.id !== this.activeProjectId && req.noFocus !== true) await this.activateProject(project.id);
+      if (!isBucketActive && req.noFocus !== true) {
+        if (project) await this.activateProject(project.id);
+        else this.activateStandalone();
+      }
       if (req.noFocus !== true) this.revealWindowForSheet();
       const preview = this.ensureWebPreview();
       if (!preview) return { ok: false, exitCode: 2, error: "Web Preview is unavailable" };
 
-      const existingId = preview.getProjectPreviewId(project.id, req.previewId);
+      const existingId = preview.getProjectPreviewId(bucketId, req.previewId);
       if (req.previewId && !existingId) {
-        return { ok: false, exitCode: 2, error: "Preview tab not found in this project" };
+        return { ok: false, exitCode: 2, error: "Preview tab not found in this workspace" };
       }
 
       let previewId: string;
@@ -10789,8 +11221,8 @@ class SeltApp {
         if (nav.ok) url = nav.url ?? normalized.url;
         else navError = nav.error ?? "Could not load the preview";
       } else {
-        const storageKey = await this.previewStorageKey(project);
-        const result = await preview.open(project.id, normalized.url, {
+        const storageKey = project ? await this.previewStorageKey(project) : SeltApp.STANDALONE_PROJECT_ID;
+        const result = await preview.open(bucketId, normalized.url, {
           persistent: this.isPreviewPersistent(storageKey),
           storageKey,
         });
@@ -10799,7 +11231,7 @@ class SeltApp {
         url = result.url;
       }
 
-      this.send("preview:open-tab", { projectId: project.id, previewId, url });
+      this.send("preview:open-tab", { projectId: bucketId, previewId, url });
       if (!navError) await preview.waitForLoad(previewId, 8_000);
       const status = preview.getStatus(previewId);
       const loadError = navError ?? preview.getLastLoadError(previewId);
@@ -10815,25 +11247,25 @@ class SeltApp {
         ok: true,
         exitCode: 0,
         message: url,
-        data: status.ok ? status : { projectId: project.id, previewId, url },
+        data: status.ok ? status : { projectId: bucketId, previewId, url },
       };
     }
 
     const preview = this.webPreview;
-    const targetId = preview?.getProjectPreviewId(project.id, req.previewId) ?? null;
+    const targetId = preview?.getProjectPreviewId(bucketId, req.previewId) ?? null;
     if (!preview || !targetId) {
       return {
         ok: false,
         exitCode: 2,
         error: req.previewId
-          ? "Preview tab not found in this project"
-          : "No Web Preview tab is open for this project. Open a URL first.",
+          ? "Preview tab not found in this workspace"
+          : "No Web Preview tab is open for this workspace. Open a URL first.",
       };
     }
 
     if (action === "close") {
       preview.close(targetId);
-      this.send("preview:close-tab", { projectId: project.id, previewId: targetId });
+      this.send("preview:close-tab", { projectId: bucketId, previewId: targetId });
       return { ok: true, exitCode: 0, message: "Preview closed", data: { previewId: targetId, closed: true } };
     }
 
@@ -10844,11 +11276,11 @@ class SeltApp {
     }
 
     const focusPreviewTab = (): void => {
-      if (preview.isVisible(targetId) && project.id === this.activeProjectId) return;
-      if (project.id !== this.activeProjectId) return;
+      if (preview.isVisible(targetId) && isBucketActive) return;
+      if (!isBucketActive) return;
       const cur = preview.getStatus(targetId);
       this.send("preview:open-tab", {
-        projectId: project.id,
+        projectId: bucketId,
         previewId: targetId,
         url: cur.ok ? cur.url : "",
       });
@@ -10874,7 +11306,13 @@ class SeltApp {
       focusPreviewTab();
       const changed = preview.setViewport(targetId, req.viewport);
       if (!changed.ok) return { ok: false, exitCode: 1, error: changed.error ?? "Could not update preview viewport" };
-      if (changed.changed) await preview.waitForBoundsChange(targetId, 600);
+      if (changed.changed) {
+        if (preview.isVisible(targetId)) {
+          await preview.waitForBoundsChange(targetId, 600);
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+      }
       const status = preview.getStatus(targetId);
       if (!status.ok) return { ok: false, exitCode: 1, error: status.error };
       return { ok: true, exitCode: 0, message: `${req.viewport} (${status.url})`, data: status };
@@ -10916,21 +11354,9 @@ class SeltApp {
     }
 
     if (action === "screenshot") {
-      if (project.id !== this.activeProjectId && !preview.isVisible(targetId)) {
-        return {
-          ok: false,
-          exitCode: 2,
-          error: "Web Preview belongs to an inactive project tab; switch to that project to capture a screenshot (DOM actions like snapshot/click/fill/get still work in the background)",
-        };
-      }
       focusPreviewTab();
-      const visible = await preview.waitForVisible(targetId, 2_000);
-      if (!visible) {
-        return {
-          ok: false,
-          exitCode: 2,
-          error: "Web Preview tab is not visible yet; try again after the editor pane is open",
-        };
+      if (isBucketActive && !preview.isVisible(targetId)) {
+        await preview.waitForVisible(targetId, 250);
       }
       await preview.waitForLoad(targetId, 5_000);
       let cropRect: { x: number; y: number; width: number; height: number } | undefined;
@@ -11414,6 +11840,7 @@ class SeltApp {
           }
         }
       }
+      await this.restoreStandaloneTerminals();
     } catch (err) {
       console.warn(`[main] project restore stopped: ${(err as Error).message}`);
     } finally {
@@ -11440,6 +11867,16 @@ class SeltApp {
   /** Write one project's terminal-tab order. The roster restores tabs in this sequence. */
   private reorderProjectTerminals(projectId: unknown, ids: unknown): { ok: boolean } {
     if (typeof projectId !== "string" || !Array.isArray(ids) || ids.some((id) => typeof id !== "string")) return { ok: false };
+    if (projectId === SeltApp.STANDALONE_PROJECT_ID) {
+      const current = [...this.standaloneTerminalIds];
+      const next = reorderPermutation(current, ids as string[]);
+      if (!next) return { ok: false };
+      if (next.every((id, index) => id === current[index])) return { ok: true };
+      this.standaloneTerminalIds.clear();
+      for (const id of next) this.standaloneTerminalIds.add(id);
+      this.saveStandaloneRoster();
+      return { ok: true };
+    }
     const project = this.projects.get(projectId);
     if (!project) return { ok: false };
     const current = [...project.terminalIds];
@@ -11614,6 +12051,13 @@ class SeltApp {
     await this.refreshShellDirectories();
     for (const project of this.projects.values()) {
       if (!this.projectIsSwitching(project.id)) this.saveTerminalRoster(project);
+    }
+    if (
+      this.standaloneTerminalIds.size > 0
+      || this.standaloneUnrestoredTerminals.length > 0
+      || existsSync(rosterFilePath(this.userDataDir, SeltApp.STANDALONE_SESSION_KEY))
+    ) {
+      this.saveStandaloneRoster();
     }
     await this.runtime.drainRoster();
     // Shutdown is an intentional cancellation boundary: no queued bytes or

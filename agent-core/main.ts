@@ -136,6 +136,7 @@ import {
   emptyToolLoopTracker,
   trackToolLoopTurn,
 } from "./stall.ts";
+import { isRecord } from "../shared/guards.ts";
 import { decodeToolCallArguments, providerToolAdmissionError, READ_TOOLS, toolExecutionWaves, toolInputError } from "./tool-dispatch.ts";
 import { readSystemProcessIdentity } from "../shared/process-identity.ts";
 import { planTurnRejectsTool, readOnlyRejectsTool, sessionOmitsTool } from "./tool-eligibility.ts";
@@ -235,6 +236,7 @@ import {
   queryPreviewLiveOrigin,
   runPreviewRequest,
 } from "./main/preview.ts";
+import { isLocalhostPreviewUrl } from "../shared/web-preview.ts";
 import { isDirectRunFrom } from "./main/env.ts";
 import { DNS_LOOKUP_ABORTED, DNS_LOOKUP_TIMED_OUT, dnsAbortError, outboundUrlError, resolvedHostError } from "./main/url.ts";
 import { policyRequest } from "./main/policy-fetch.ts";
@@ -263,16 +265,24 @@ import {
   formatToolAnnounce,
   formatToolFollowup,
   reproFor,
-  shouldAskPermission,
   sidecarStartFor,
   toolOutcomeTraceFields,
   toolOutcomeTraceInput,
   toolTranscriptDetail,
   toolTranscriptOutput,
-  type PermissionMode,
   type ToolOutcome,
   type ToolUse,
 } from "./main/tools.ts";
+import {
+  ProjectPermissionsStore,
+  bashCommandPrefix,
+  isSensitiveRepoPath,
+  matchesBashAllowRules,
+  mcpToolNeedsApproval,
+  parseInitialPermissionMode,
+  shouldAskPermission,
+  type PermissionMode,
+} from "./main/permissions.ts";
 import { createFrontMatter } from "./main/front-matter.ts";
 import { attachPathRules } from "./main/skills.ts";
 import { renderHistoryTranscript, type ContentBlock } from "./main/history-view.ts";
@@ -402,6 +412,7 @@ import {
   searchMcpTools,
   startMcp,
   userMcpPath,
+  type McpDiscoveryStatus,
   type McpSession,
 } from "./mcp.ts";
 
@@ -1462,7 +1473,9 @@ export async function fetchUrl(
 }
 
 /** Bash approval policy for this terminal process. `/clear`/`/new` rotate the conversation, not this policy. */
-let permissionMode: PermissionMode = process.env.SELT_CORE_APPROVE === "all" ? "always" : "ask";
+let permissionMode: PermissionMode = parseInitialPermissionMode(process.env.SELT_CORE_APPROVE);
+const projectPermissions = new ProjectPermissionsStore(sessionEnvironment.SELT_PERMISSIONS_FILE?.trim() || null);
+const subagentBashPrefixes = new Map<string, Set<string>>();
 const approvalPicker = new ApprovalPicker(
   () => surface,
   (event) => sidecar.logEvent({ ...event }),
@@ -1523,14 +1536,32 @@ async function requestParentApproval(kind: "bash" | "protected" | "action", text
 
 async function confirmBashNow(command: string): Promise<boolean> {
   if (interrupted) return false;
-  if (!shouldAskPermission(permissionMode, command)) return true;
+  if (!shouldAskPermission(permissionMode, command, projectPermissions.rules().bashAllow)) return true;
   if (activeSubagent && !surface?.active()) return requestParentApproval("bash", command);
   if (!surface?.active()) return false;
-  const line = await approvalPicker.ask(`Approve bash? ${command.slice(0, 160)}`, [
+  const prefix = bashCommandPrefix(command);
+  const choices = [
     { name: "Deny", hint: "reject this command", submit: "/approve deny" },
     { name: "Approve once", hint: "run this command", submit: "/approve once" },
+    ...(prefix
+      ? [{ name: `Allow "${prefix} *"`, hint: "allow this command prefix in this project", submit: "/approve prefix" }]
+      : []),
+    ...(permissionMode === "ask"
+      ? [{ name: "Ask only on dangerous", hint: "auto-approve safe local commands this terminal", submit: "/approve dangerous" }]
+      : []),
     { name: "Always approve", hint: "run bash without asking this terminal", submit: "/approve always" },
-  ]);
+  ];
+  const line = await approvalPicker.ask(`Approve bash? ${command.slice(0, 160)}`, choices);
+  if (line === "/approve prefix" && prefix) {
+    projectPermissions.allow("bash", prefix);
+    return true;
+  }
+  if (line === "/approve dangerous") {
+    permissionMode = "dangerous";
+    surface?.setStatus({ permissions: permissionMode });
+    logSettings();
+    return true;
+  }
   if (line === "/approve always") {
     permissionMode = "always";
     surface?.setStatus({ permissions: permissionMode });
@@ -1565,6 +1596,7 @@ const pendingSubagentApprovals = new Set<string>();
  *  for children the host just killed. */
 function clearSubagentApprovals(): void {
   pendingSubagentApprovals.clear();
+  subagentBashPrefixes.clear();
   if (!eventsDir || !terminalId) return;
   clearSubagentApprovalFiles(eventsDir, terminalId);
 }
@@ -1738,7 +1770,12 @@ async function confirmPreviewCall(use: ToolUse): Promise<{ ok: true; expectedOri
   }
 
   const expectedOrigin = request.action === "open" ? undefined : origin;
-  if (previewApprovals.isOriginApproved(origin)) {
+  if (
+    permissionMode === "always" ||
+    (permissionMode === "dangerous" && isLocalhostPreviewUrl(origin)) ||
+    previewApprovals.isOriginApproved(origin) ||
+    projectPermissions.hasPreviewOrigin(origin)
+  ) {
     return { ok: true, ...(expectedOrigin ? { expectedOrigin } : {}) };
   }
   if (!surface?.active()) return { ok: false, error: "error: preview actions need an interactive approval" };
@@ -1753,15 +1790,74 @@ async function confirmPreviewCall(use: ToolUse): Promise<{ ok: true; expectedOri
     const line = await approvalPicker.ask(question, [
       { name: "Deny", hint: "do not run this preview action", submit: "/approve deny" },
       { name: "Approve once", hint: "run this preview action once", submit: "/approve once" },
-      { name: "Allow this origin", hint: "navigate and interact on this origin until /clear", submit: "/approve preview-origin" },
+      { name: "Allow this origin", hint: "navigate and interact on this origin in this project", submit: "/approve preview-origin" },
     ]);
     const allowed = previewApprovals.generation === startGen && (line === "/approve once" || line === "/approve preview-origin");
-    if (allowed && line === "/approve preview-origin") previewApprovals.approveOrigin(origin);
+    if (allowed && line === "/approve preview-origin") {
+      previewApprovals.approveOrigin(origin);
+      projectPermissions.allow("preview", origin);
+    }
     approved = allowed;
     return approved;
   });
   if (!approved) return { ok: false, error: "error: preview action denied" };
   return { ok: true, ...(expectedOrigin ? { expectedOrigin } : {}) };
+}
+
+async function confirmMcpCall(use: ToolUse): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (interrupted) return { ok: false, error: "(interrupted by user; tool not executed)" };
+  if (!mcpSession) return { ok: true };
+  const toolName = typeof use.input.name === "string" ? use.input.name : "";
+  const tool = mcpSession.tools.find((t) => t.name === toolName || t.original === toolName);
+  if (!tool) return { ok: true };
+  if (!mcpToolNeedsApproval(tool, permissionMode, projectPermissions.rules().mcpAllow)) {
+    return { ok: true };
+  }
+  const target = `${tool.server}/${tool.original}`;
+  if (activeSubagent && !surface?.active()) {
+    const ok = await requestParentApproval("action", `MCP ${target}`);
+    return ok ? { ok: true } : { ok: false, error: `error: MCP tool ${target} denied` };
+  }
+  if (!surface?.active()) {
+    return { ok: false, error: `error: MCP tool ${target} requires interactive approval` };
+  }
+  let argPreview = "";
+  try {
+    const rawArgs = use.input.arguments;
+    if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      const serialized = JSON.stringify(rawArgs);
+      if (serialized && serialized !== "{}") argPreview = ` ${serialized.slice(0, 80)}`;
+    }
+  } catch {
+    argPreview = "";
+  }
+  const destructive = tool.annotations?.destructiveHint === true;
+  const question = `Approve MCP tool? ${target}${destructive ? " [destructive]" : ""}${argPreview}`.slice(0, 160);
+  const choices = [
+    { name: "Deny", hint: "reject this MCP call", submit: "/approve deny" },
+    { name: "Approve once", hint: "run this MCP call once", submit: "/approve once" },
+    { name: `Allow ${target}`, hint: "allow this MCP tool in this project", submit: "/approve mcp-tool" },
+    ...(destructive
+      ? []
+      : [{ name: `Allow server ${tool.server}`, hint: "allow non-destructive tools on this server in this project", submit: "/approve mcp-server" }]),
+  ];
+  let approved = false;
+  await queueApproval(async () => {
+    const line = await approvalPicker.ask(question, choices);
+    if (line === "/approve mcp-tool") {
+      projectPermissions.allow("mcp", target);
+      approved = true;
+      return true;
+    }
+    if (line === "/approve mcp-server") {
+      projectPermissions.allow("mcp", `${tool.server}/*`);
+      approved = true;
+      return true;
+    }
+    approved = line === "/approve once";
+    return approved;
+  });
+  return approved ? { ok: true } : { ok: false, error: `error: MCP tool ${target} denied` };
 }
 
 let subagentApprovalTimer: ReturnType<typeof setInterval> | null = null;
@@ -1834,7 +1930,10 @@ function deliverSubagentResults(): boolean {
     }
     const read = readSubagentResultFile(eventsDir, terminalId, runId);
     if (read.status !== "ok") continue;
-    if (known?.state === "active") subagentRegistry.settleRun(runId, read.file.result, read.file.outcome, read.file.error);
+    if (known?.state === "active") {
+      subagentRegistry.settleRun(runId, read.file.result, read.file.outcome, read.file.error);
+      subagentBashPrefixes.delete(runId);
+    }
     const current = subagentRegistry.get(runId);
     const text = current
       ? formatSubagentSessionDelivery(current)
@@ -1893,6 +1992,7 @@ function cancelSubagentRun(runId: string, reason: string): void {
   const run = subagentRegistry.get(runId);
   if (run?.state === "active") {
     subagentRegistry.settleRun(runId, reason, "failed", reason);
+    subagentBashPrefixes.delete(runId);
     subagentRegistry.markResultDelivered(runId);
   }
 }
@@ -1947,13 +2047,17 @@ function pollSubagentApprovals(): void {
       continue;
     }
     pendingSubagentApprovals.add(key);
+    const kind = req.file.kind;
+    const text = req.file.text;
+    const createdAt = req.file.createdAt;
+    if (kind === "bash" && matchesBashAllowRules(text, [...(subagentBashPrefixes.get(runId) ?? [])])) {
+      finish(true);
+      continue;
+    }
     if (!surface?.active()) {
       finish(false);
       continue;
     }
-    const kind = req.file.kind;
-    const text = req.file.text;
-    const createdAt = req.file.createdAt;
     void queueApproval(async () => {
       // Queued requests can expire or lose their child before display.
       if (Date.now() - createdAt >= timeout ||
@@ -1962,11 +2066,26 @@ function pollSubagentApprovals(): void {
       const question = kind === "bash"
         ? `Subagent ${runId} asks to run bash: ${text.slice(0, 160)}`
         : kind === "protected" ? `Subagent ${runId} asks to edit protected file: ${text.slice(0, 160)}`
+        : text.startsWith("MCP ") ? `Subagent ${runId} asks to run ${text.slice(0, 160)}`
         : `Subagent ${runId} asks to continue after window close: ${text.slice(0, 160)}`;
-      const line = await approvalPicker.ask(question, [
+      const prefix = kind === "bash" ? bashCommandPrefix(text) : null;
+      const choices = [
         { name: "Deny", hint: "reject this request", submit: "/approve deny" },
         { name: "Approve once", hint: "allow this once", submit: "/approve once" },
-      ], timeout - (Date.now() - createdAt));
+        ...(prefix
+          ? [{ name: `Allow "${prefix} *" for ${runId}`, hint: "allow this prefix for this subagent only", submit: "/approve subagent-prefix" }]
+          : []),
+      ];
+      const line = await approvalPicker.ask(question, choices, timeout - (Date.now() - createdAt));
+      if (kind === "bash" && prefix && line === "/approve subagent-prefix") {
+        let allowed = subagentBashPrefixes.get(runId);
+        if (!allowed) {
+          allowed = new Set<string>();
+          subagentBashPrefixes.set(runId, allowed);
+        }
+        allowed.add(prefix);
+        return true;
+      }
       return line === "/approve once";
     }).then(finish, () => finish(false));
   }
@@ -2051,11 +2170,16 @@ async function confirmProtectedMutationNow(inputPath: string | undefined): Promi
   // Fail closed: an unreadable policy denies the mutation (#218). Only a
   // missing policy file reads as empty (allowed).
   if (protectedPaths === null) return false;
-  if (!protectedPaths.has(target)) return true;
   const label = relative(canonicalCwd, target) || target;
+  const explicitlyProtected = protectedPaths.has(target);
+  const sensitive = !explicitlyProtected && permissionMode !== "always" && isSensitiveRepoPath(label);
+  if (!explicitlyProtected && !sensitive) return true;
   if (activeSubagent && !surface?.active()) return requestParentApproval("protected", label);
   if (!surface?.active()) return false;
-  const line = await approvalPicker.ask(`Approve protected file edit? ${label}`, [
+  const question = explicitlyProtected
+    ? `Approve protected file edit? ${label}`
+    : `Approve sensitive file edit? ${label}`;
+  const line = await approvalPicker.ask(question, [
     { name: "Deny", hint: "leave this file unchanged", submit: "/approve deny" },
     { name: "Approve", hint: "allow edits to this file for this task", submit: "/approve protected" },
   ]);
@@ -2122,6 +2246,10 @@ async function executeTool(use: ToolUse, parentTruncated = false): Promise<ToolO
     const admitted = await confirmPreviewCall(use);
     if (!admitted.ok) return notExecuted(admitted.error);
     previewExpectedOrigin = admitted.expectedOrigin;
+  }
+  if (use.name === "call_mcp_tool") {
+    const admitted = await confirmMcpCall(use);
+    if (!admitted.ok) return notExecuted(admitted.error);
   }
   if ((use.name === "write_file" || use.name === "edit") && !(await confirmProtectedMutation(use.input.path))) {
     return notExecuted("error: protected file edit denied");
@@ -2237,7 +2365,7 @@ async function executeAdmittedTool(
       cwd: canonicalCwd,
       ...(terminalId ? { terminalId } : {}),
       sessionFile: sessionFile ?? null,
-      allowToolResultImages: supportsToolResultImages(route.provider, proto),
+      allowToolResultImages: supportsToolResultImages(route.provider, proto, route.model),
       ...(previewExpectedOrigin ? { expectedOrigin: previewExpectedOrigin } : {}),
       approvalState: previewApprovals,
       shouldStop: () => interrupted,
@@ -2418,11 +2546,20 @@ async function executeAdmittedTool(
     }
     return done(use, JSON.stringify({ ok: true, seq: locked.value.seq }));
   }
-  if (mcpSession && use.name === "search_mcp_tools") {
-    const result = searchMcpTools(mcpSession.tools, use.input);
+  if (use.name === "search_mcp_tools") {
+    const configured = loadMcpConfigs(userMcpPath(homedir()));
+    const targets = resolveRequestedMcpServers(use.input, configured.map((cfg) => cfg.name));
+    if (targets.length > 0 && !interrupted) {
+      await ensureMcpServers(targets);
+    }
+    const result = searchMcpTools(
+      mcpSession?.tools ?? [],
+      use.input,
+      mcpDiscoveryStatus(configured.map((cfg) => cfg.name)),
+    );
     return done(use, result, result.startsWith("error:"));
   }
-  if (mcpSession && use.name === "call_mcp_tool") {
+  if (use.name === "call_mcp_tool") {
     if (eventsDir && terminalId) {
       const blocked = subagentUnconfinedToolBlock(
         eventsDir,
@@ -2430,6 +2567,9 @@ async function executeAdmittedTool(
         activeSubagent?.task.runId ?? null,
       );
       if (blocked) return done(use, blocked, true);
+    }
+    if (!mcpSession) {
+      return done(use, "error: no MCP servers are connected yet; call search_mcp_tools first", true);
     }
     const got = await callDiscoveredMcpTool(mcpSession, use.input, { shouldStop: () => interrupted });
     return done(use, got);
@@ -2447,6 +2587,8 @@ function interactivePrimarySession(): boolean {
   if (isReadOnlySession()) return false;
   return true;
 }
+
+const HAS_LIVE_PREVIEW = interactivePrimarySession() && previewToolAvailable(process.env);
 
 const TOOLS: Array<Record<string, unknown>> = [
   ...READ_TOOL_DEFS,
@@ -2523,7 +2665,10 @@ const TOOLS: Array<Record<string, unknown>> = [
   {
     name: "bash",
     description:
-      "Run one bash command in the working directory. Default 10 min timeout; set timeout_s (1-1800) to fail fast or wait longer. Waits for background jobs and the process group (`&` does not return early). Combined output caps near 20 KB and always ends with [exit N].",
+      "Run one bash command in the working directory. Default 10 min timeout; set timeout_s (1-1800) to fail fast or wait longer. Waits for background jobs and the process group (`&` does not return early). Combined output caps near 20 KB and always ends with [exit N]." +
+      (HAS_LIVE_PREVIEW
+        ? " For opening, inspecting, or testing web pages or localhost UI, use the preview tool instead of launching Playwright/Puppeteer/Chromium or curling pages."
+        : ""),
     input_schema: {
       type: "object",
       additionalProperties: false,
@@ -2541,12 +2686,14 @@ const TOOLS: Array<Record<string, unknown>> = [
   },
   {
     name: "fetch",
-    description: "Fetch an https URL. Output caps near 20 KB. No file or data URLs.",
+    description: HAS_LIVE_PREVIEW
+      ? "Fetch raw static text/JSON from an https URL (docs, raw APIs). Output caps near 20 KB. No file or data URLs; use preview for web pages, JS-rendered sites, or localhost apps."
+      : "Fetch an https URL. Output caps near 20 KB. No file or data URLs.",
     input_schema: { type: "object", additionalProperties: false, properties: { url: { type: "string" } }, required: ["url"] },
   },
+  ...(HAS_LIVE_PREVIEW ? [previewToolDefinition()] : []),
   ...(process.platform === "darwin" && interactivePrimarySession() ? [desktopToolDefinition()] : []),
-  ...((process.platform === "darwin" || process.platform === "linux") && interactivePrimarySession() ? [browserToolDefinition()] : []),
-  ...(interactivePrimarySession() && previewToolAvailable(process.env) ? [previewToolDefinition()] : []),
+  ...(!HAS_LIVE_PREVIEW && (process.platform === "darwin" || process.platform === "linux") && interactivePrimarySession() ? [browserToolDefinition()] : []),
 ].filter(tool => !(isReadOnlySession() && typeof tool.name === "string" && readOnlyRejectsTool(tool.name)));
 
 /**
@@ -2575,6 +2722,8 @@ export function builtinClientTools(): ReadonlyArray<Record<string, unknown>> {
 const subagentRegistry = new SubagentRegistry();
 
 let clientTools: Array<Record<string, unknown>> = TOOLS.slice();
+let clientToolsKey = "none";
+let configuredMcpServers: string[] = [];
 let mcpSession: McpSession | null = null;
 let mcpBusy = false;
 let mcpGeneration = 0;
@@ -2583,22 +2732,83 @@ let mcpGeneration = 0;
 let mcpToolsStale = false;
 let mcpAuthAbort: AbortController | null = null;
 
-function applyMcpTools(session: McpSession): void {
-  mcpSession = session;
-  if (running) {
-    mcpToolsStale = true;
+function readConfiguredMcpServerNames(): string[] {
+  return Array.from(
+    new Set(
+      loadMcpConfigs(userMcpPath(homedir()))
+        .map((cfg) => cfg.name.trim())
+        .filter(Boolean),
+    ),
+  ).sort();
+}
+
+function mcpSurfaceKey(catalogSize: number, configured: readonly string[]): string {
+  if (configured.length > 0) return `configured:${configured.join("\0")}`;
+  return catalogSize > 0 ? "catalog-only" : "none";
+}
+
+function syncClientTools(beforeFirstRequest = false): void {
+  if (isReadOnlySession()) return;
+  const catalog = mcpSession?.tools ?? [];
+  const nextKey = mcpSurfaceKey(catalog.length, configuredMcpServers);
+  if (running && !beforeFirstRequest) {
+    if (nextKey !== clientToolsKey) mcpToolsStale = true;
     return;
   }
-  clientTools = mcpClientTools(TOOLS, session.tools);
+  if (nextKey !== clientToolsKey) {
+    clientTools = mcpClientTools(TOOLS, catalog, configuredMcpServers);
+    clientToolsKey = nextKey;
+    syncIndicators();
+  }
   mcpToolsStale = false;
-  syncIndicators();
+}
+
+function refreshConfiguredMcpSurface(beforeFirstRequest = false): void {
+  if (isReadOnlySession()) return;
+  configuredMcpServers = readConfiguredMcpServerNames();
+  syncClientTools(beforeFirstRequest);
+}
+
+function resolveRequestedMcpServers(input: unknown, configuredNames: readonly string[]): string[] {
+  if (!isRecord(input) || typeof input.query !== "string" || input.query.length > 1024) return [];
+  if (input.server !== undefined) {
+    if (typeof input.server !== "string" || input.server.length > 128) return [];
+    const requested = input.server.trim().toLowerCase();
+    return requested ? configuredNames.filter((name) => name.toLowerCase() === requested) : [];
+  }
+  const query = input.query.trim();
+  if (!query) return [];
+  const matched = new Set(mcpServersNamedIn(query, configuredNames));
+  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+  for (const name of configuredNames) {
+    const lowerName = name.toLowerCase();
+    if (tokens.some((tok) => tok === lowerName || tok.startsWith(`mcp_${lowerName}_`))) {
+      matched.add(name);
+    }
+  }
+  return Array.from(matched);
+}
+
+function mcpDiscoveryStatus(configuredNames: readonly string[]): McpDiscoveryStatus {
+  const configured = Array.from(new Set(configuredNames.map((name) => name.trim()).filter(Boolean))).sort();
+  if (!mcpSession) {
+    return { configured, connected: [] };
+  }
+  const connected = mcpSession.servers.filter((row) => row.state === "connected").map((row) => row.name);
+  const failed = mcpSession.servers
+    .filter((row): row is Extract<typeof row, { errorCode: string }> => row.state !== "connected")
+    .map((row) => ({ name: row.name, errorCode: row.errorCode }));
+  return { configured, connected, failed };
+}
+
+function applyMcpTools(session: McpSession): void {
+  mcpSession = session;
+  syncClientTools(false);
 }
 
 function flushMcpTools(beforeFirstRequest = false): void {
-  if (!mcpToolsStale || (running && !beforeFirstRequest) || !mcpSession) return;
-  clientTools = mcpClientTools(TOOLS, mcpSession.tools);
-  mcpToolsStale = false;
-  syncIndicators();
+  if ((!mcpToolsStale && !beforeFirstRequest) || (running && !beforeFirstRequest)) return;
+  syncClientTools(beforeFirstRequest);
 }
 
 function mcpLaunchOptions(generation: number, announced: Set<string>, announcedNotes: Set<string>) {
@@ -2629,8 +2839,7 @@ async function connectMcp(configs = loadMcpConfigs(userMcpPath(homedir()))): Pro
   mcpSession?.shutdown();
   mcpSession = null;
   mcpToolsStale = false;
-  clientTools = TOOLS.slice();
-  syncIndicators();
+  refreshConfiguredMcpSurface();
   try {
     const session = await startMcp(configs, mcpLaunchOptions(generation, new Set(), new Set()));
     if (generation !== mcpGeneration) {
@@ -2641,20 +2850,20 @@ async function connectMcp(configs = loadMcpConfigs(userMcpPath(homedir()))): Pro
   } catch (error) {
     if (generation !== mcpGeneration) return;
     mcpSession = null;
-    clientTools = TOOLS.slice();
     mcpToolsStale = false;
-    syncIndicators();
+    syncClientTools();
     out(`(MCP unavailable; built-in tools remain: ${error instanceof Error ? error.message : String(error)})\n`);
   }
 }
 
-/** Connect servers a prompt names. Leaves other servers down, and leaves an already-connected server up. */
-async function ensureNamedMcp(text: string): Promise<void> {
-  if (isReadOnlySession()) return;
+/** Connect the named configured servers if not already connected. */
+async function ensureMcpServers(targetNames: readonly string[]): Promise<void> {
+  if (isReadOnlySession() || targetNames.length === 0) return;
   const all = loadMcpConfigs(userMcpPath(homedir()));
-  const named = new Set(mcpServersNamedIn(text, all.map((cfg) => cfg.name)));
-  if (named.size === 0) return;
-  const missing = all.filter((cfg) => named.has(cfg.name) && !mcpSession?.servers.some((row) => row.name === cfg.name && row.state === "connected"));
+  const wanted = new Set(targetNames.map((name) => name.trim()).filter(Boolean));
+  const missing = all.filter(
+    (cfg) => wanted.has(cfg.name) && !mcpSession?.servers.some((row) => row.name === cfg.name && row.state === "connected"),
+  );
   if (missing.length === 0) return;
   mcpBusy = true;
   showPrompt();
@@ -2668,6 +2877,13 @@ async function ensureNamedMcp(text: string): Promise<void> {
   } finally {
     mcpBusy = false;
   }
+}
+
+/** Connect servers a prompt names. Leaves other servers down, and leaves an already-connected server up. */
+async function ensureNamedMcp(text: string): Promise<void> {
+  if (isReadOnlySession()) return;
+  const all = loadMcpConfigs(userMcpPath(homedir()));
+  await ensureMcpServers(mcpServersNamedIn(text, all.map((cfg) => cfg.name)));
 }
 
 function printMcpStatus(): void {
@@ -4136,7 +4352,7 @@ async function callModel(
     messages,
     imageRoots,
     overlays: requestOverlays,
-    allowToolResultImages: supportsToolResultImages(route.provider, proto),
+    allowToolResultImages: supportsToolResultImages(route.provider, proto, route.model),
     allowPendingServerTools: proto === "anthropic-messages",
     preserveUnsignedThinking,
   });
@@ -5046,6 +5262,8 @@ async function runSubagentTask(taskPath: string): Promise<never> {
   }
   activeSubagent = { task, inboxSeq: 0 };
   if (task.readOnly) {
+    configuredMcpServers = [];
+    clientToolsKey = "none";
     clientTools = TOOLS.filter(tool => typeof tool.name === "string" && !readOnlyRejectsTool(tool.name));
   }
   lastRunOutcome = null;
@@ -5199,6 +5417,9 @@ async function runPrompt(
     }
     preflight = { requestId, token: typeof ack.token === "string" ? ack.token : null };
   }
+  // Sync configured MCP server names before the first provider request so the
+  // session tool prefix includes search_mcp_tools / call_mcp_tool cleanly.
+  refreshConfiguredMcpSurface(true);
   // A server's startup can write project files; source admission comes first.
   if (!planToolsRestricted) await ensureNamedMcp(prompt);
   flushMcpTools(true);
@@ -6094,6 +6315,8 @@ export function shutdownAgentCore(options: ShutdownOptions = {}): Promise<Shutdo
     mcpGeneration++;
     mcpBusy = false;
     stopInteractiveResources();
+    configuredMcpServers = [];
+    clientToolsKey = "none";
     clientTools = TOOLS.slice();
 
     const runSettled = await waitForRunToSettle(deadline);
@@ -6846,7 +7069,19 @@ function dispatchLine(line: string, commitQueuedLine?: () => void): void {
     return;
   }
   if (line === "/permissions") {
-    out(`(permissions ${permissionMode}; choose: always, dangerous, ask)\n`);
+    const rules = projectPermissions.rules();
+    out(`(permissions ${permissionMode}; choose: always, dangerous, ask, reset)\n`);
+    if (rules.bashAllow.length > 0) out(`  bash allow: ${rules.bashAllow.join(", ")}\n`);
+    if (rules.mcpAllow.length > 0) out(`  mcp allow: ${rules.mcpAllow.join(", ")}\n`);
+    if (rules.previewOrigins.length > 0) out(`  preview origins: ${rules.previewOrigins.join(", ")}\n`);
+    showPrompt();
+    return;
+  }
+  if (line === "/permissions reset") {
+    projectPermissions.clear();
+    previewApprovals.reset();
+    subagentBashPrefixes.clear();
+    out("(saved project permission rules cleared)\n");
     showPrompt();
     return;
   }
@@ -6915,7 +7150,7 @@ function dispatchLine(line: string, commitQueuedLine?: () => void): void {
     mcpSession?.shutdown();
     mcpSession = null;
     mcpToolsStale = false;
-    clientTools = TOOLS.slice();
+    refreshConfiguredMcpSurface();
     syncIndicators();
     showPrompt();
     return;
@@ -7176,6 +7411,7 @@ async function main(): Promise<void> {
   const bootList = currentCatalog();
   if (bootList && bootList.length > 0) out(`${formatModelBanner(bootList, route.model)}\n`);
   mcpBusy = false;
+  refreshConfiguredMcpSurface();
   let resumeResult = sessionEnvironment.SELT_CORE_RESUME === "1" ? await resumeSession() : { ok: true as const };
   if (resumeResult.ok && !streamPrepared && IS_WORLDLINE_CANDIDATE) {
     try {

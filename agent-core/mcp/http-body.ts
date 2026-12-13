@@ -30,11 +30,12 @@ export async function readCappedHttpBody(
   let used = 0;
   try {
     for await (const chunk of res.body) {
-      const bytes = (chunk as Uint8Array).byteLength;
+      const raw = chunk as Uint8Array;
+      const bytes = raw.byteLength;
       if (used + bytes > maxBytes) {
         throw new McpHttpBodyError("too-large", `mcp ${label} response too large`);
       }
-      chunks.push(Buffer.from(chunk as Uint8Array));
+      chunks.push(Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength));
       used += bytes;
     }
   } catch (err) {

@@ -116,6 +116,7 @@ test("discarding dirty buffers then cancelling close retains text and recovery c
   const agent = await firstAgent(page);
   const path = join(projectRoot, "greeting.ts");
   const original = readFileSync(path, "utf8");
+  await page.locator("#btn-topbar-explorer").click();
   await page.locator("#explorer-tree .explorer-row").filter({ hasText: "greeting.ts" }).dblclick();
   await expect(page.locator(".editor-tab .tab-name").getByText("greeting.ts")).toBeVisible();
   await page.evaluate(() => {

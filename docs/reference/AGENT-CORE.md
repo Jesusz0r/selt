@@ -699,19 +699,28 @@ file and web links keep their Cmd/Ctrl-click behavior.
 Resume paints stored messages into that transcript. Scroll position, fold
 choices, and pending tool widgets are not restored from session JSONL.
 
-MCP is a stdio client, not a plugin surface. Servers come from the user-owned
+MCP is a stdio/HTTP client, not a plugin surface. Servers come from the user-owned
 `~/.selt/agent/mcp.json`. The kernel does not execute project-owned MCP
-configuration. It spawns user servers at process start, lists tools once,
-prefixes names `mcp_<server>_<tool>`, and freezes a bounded server catalog
-(512 tools, 4 MiB of definitions) for that session. Server schemas are not
-sent in the provider tool prefix. When a catalog is available, the prefix
-contains only `search_mcp_tools` and `call_mcp_tool` alongside the built-ins.
-Search returns up to two complete schemas per page; an empty query browses,
-and `next_offset` continues with the same query. Calls pass the discovered
-name and argument object through the existing MCP transport. Discovery never
-changes the tool prefix: schemas enter ordinary conversation history only
-when requested. This saves initial context but adds discovery turns; it does
-not imply a measured reduction in provider-billed tokens.
+configuration. Servers connect lazily — either when a prompt names a configured
+server, or on demand during a turn when the model calls `search_mcp_tools` with
+`server` or a matching `query` — list tools once, prefix names
+`mcp_<server>_<tool>`, and freeze a bounded server catalog (512 tools, 4 MiB of
+definitions) for that session. Server schemas are not sent in the provider tool
+prefix. While any enabled server is configured (or connected), the prefix
+contains only `search_mcp_tools` (including the configured server names in its
+description) and `call_mcp_tool` alongside the built-ins. Search returns up to
+two complete schemas per page plus server connection status (`configured_servers`,
+`connected_servers`, `unconnected_servers`, `failed_servers`); an empty query
+without `server` inspects status and connected tools without spawning new
+servers, and `next_offset` continues with the same query. Calls pass the
+discovered name and argument object through the existing MCP transport.
+Discovery never changes the tool prefix mid-session: connecting a server adds
+tools to the session catalog without altering provider tool schemas, keeping
+prompt-cache prefixes intact while schemas enter ordinary conversation history
+only when requested. On `/plan` turns and read-only subagents, MCP servers are
+never connected or executed. This saves initial context and avoids spawning
+unused servers, though discovery adds turns and does not imply a measured
+reduction in provider-billed tokens.
 `/clear` reconnects and is the boundary for catalog changes. The same client also speaks Streamable HTTP and SSE
 when `mcp.json` lists a `url` (`type: "http"` or `"sse"`, https only), supports OAuth 2.1 PKCE + Dynamic Client Registration
 (RFC 9728 / RFC 8414 / RFC 7591) with tokens stored per canonical server URL in `~/.selt/agent/mcp-auth.json`, and ships built-in

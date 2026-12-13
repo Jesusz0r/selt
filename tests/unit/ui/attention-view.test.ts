@@ -600,4 +600,18 @@ describe("explicit current-owner inspection", () => {
     expect(h.count.textContent).toBe("1");
     expect(text(h.list)).toContain("Task attempt incomplete");
   });
+
+  it("routes standalone General attention inspection with null reveal owner and clean workspace label", async () => {
+    const standaloneAction: WorkSummaryAction = { kind: "terminal", terminalId: "term-1", generation: 1 };
+    const h = harness({
+      projects: [{ projectId: "standalone", name: "General", root: "/Users/test", terminals: [], candidateRecoveries: [], working: 0, attentionCount: 1 }],
+      items: [item({ projectId: "standalone", workArea: null, action: standaloneAction })],
+    });
+    h.inspectWorkAttention.mockResolvedValue({ ok: true, standalone: true, action: standaloneAction });
+    h.onInspect.mockResolvedValue(true);
+    await h.ready();
+    expect(text(h.list)).toContain("General workspace (no project folder)");
+    h.inspectButton().click(); await flush();
+    expect(h.onReveal).toHaveBeenCalledWith(null, standaloneAction);
+  });
 });

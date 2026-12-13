@@ -84,10 +84,12 @@ describe("Agent Core Kernel & TUI Harness Suite", () => {
       sidecarStartFor,
       formatToolAnnounce,
       formatToolFollowup,
-      isDangerousBash,
-      shouldAskPermission,
       displayToolOutput,
     } = await import("../../../agent-core/main/tools.ts");
+    const {
+      isDangerousBash,
+      shouldAskPermission,
+    } = await import("../../../agent-core/main/permissions.ts");
     const { buildCachedPrefix, anthropicCacheMark, stampHistoryCache } = anthropicCache;
     const { FROZEN_IDENTITY, buildFrozenSystem } = await import("../../../agent-core/main/front-matter.ts");
     const { renderHistoryTranscript } = await import("../../../agent-core/main/history-view.ts");
@@ -4584,7 +4586,7 @@ describe("Agent Core Kernel & TUI Harness Suite", () => {
     check(
       "slash /permissions lists policies",
       matchingSlashCommands("/permissions").map((c) => c.name).join(" ") ===
-        "Always ask Ask on dangerous requests Always approve",
+        "Always ask Ask on dangerous requests Always approve Reset saved project rules",
     );
     check("slash /permissions filters dangerous", matchingSlashCommands("/permissions dangerous")[0]?.submit === "/permissions dangerous");
     check(

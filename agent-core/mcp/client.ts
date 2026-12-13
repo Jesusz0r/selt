@@ -466,14 +466,31 @@ async function handshake(proc: McpConn): Promise<McpClientTool[]> {
     const tools = rec && Array.isArray(rec.tools) ? rec.tools : [];
     for (const item of tools) {
       if (!item || typeof item !== "object") continue;
-      const tool = item as { name?: unknown; description?: unknown; inputSchema?: unknown; input_schema?: unknown };
+      const tool = item as {
+        name?: unknown;
+        description?: unknown;
+        inputSchema?: unknown;
+        input_schema?: unknown;
+        annotations?: unknown;
+      };
       if (typeof tool.name !== "string" || !tool.name) continue;
+      let annotations: McpClientTool["annotations"];
+      if (tool.annotations && typeof tool.annotations === "object" && !Array.isArray(tool.annotations)) {
+        const rawAnn = tool.annotations as Record<string, unknown>;
+        const parsedAnn: NonNullable<McpClientTool["annotations"]> = {};
+        if (typeof rawAnn.readOnlyHint === "boolean") parsedAnn.readOnlyHint = rawAnn.readOnlyHint;
+        if (typeof rawAnn.destructiveHint === "boolean") parsedAnn.destructiveHint = rawAnn.destructiveHint;
+        if (typeof rawAnn.idempotentHint === "boolean") parsedAnn.idempotentHint = rawAnn.idempotentHint;
+        if (typeof rawAnn.openWorldHint === "boolean") parsedAnn.openWorldHint = rawAnn.openWorldHint;
+        if (Object.keys(parsedAnn).length > 0) annotations = parsedAnn;
+      }
       out.push({
         name: tool.name,
         description: typeof tool.description === "string" ? tool.description.slice(0, 1024) : tool.name,
         input_schema: (tool.inputSchema ?? tool.input_schema) as Record<string, unknown>,
         server: proc.name,
         original: tool.name,
+        ...(annotations ? { annotations } : {}),
       });
     }
     if (typeof rec?.nextCursor !== "string" || !rec.nextCursor) break;

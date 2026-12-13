@@ -113,6 +113,9 @@ const bridge: SeltBridge = {
   updatePreferences: (update: PreferenceUpdate): Promise<AppPreferences> =>
     ipcRenderer.invoke("settings:update", update),
   setKeyboardShortcuts: (shortcuts: ShortcutMap) => ipcRenderer.invoke("settings:shortcuts", shortcuts),
+  getProjectPermissions: () => ipcRenderer.invoke("permissions:get"),
+  removeProjectPermission: (kind, value) => ipcRenderer.invoke("permissions:remove", kind, value),
+  clearProjectPermissions: () => ipcRenderer.invoke("permissions:clear"),
   setTerminalFocus: (focused: boolean) => ipcRenderer.invoke("menu:terminal-focus", focused),
   getTimeline: (terminalId) => ipcRenderer.invoke("timeline:get", terminalId),
   getTimelinePrefix: (terminalId) => ipcRenderer.invoke("timeline:prefix", terminalId),
@@ -171,6 +174,7 @@ const bridge: SeltBridge = {
   projectOpenPath: (cwd) => ipcRenderer.invoke("project:open-path", cwd),
   onProjectClosed: (cb) => bindPushEvent("project:closed", cb),
   projectActivate: (projectId, intent) => ipcRenderer.invoke("project:activate", projectId, intent),
+  projectActivateStandalone: () => ipcRenderer.invoke("project:activate-standalone"),
   projectClose: (projectId) => ipcRenderer.invoke("project:close", projectId),
   reorderProjects: (ids) => ipcRenderer.invoke("project:reorder", ids),
   reorderTerminals: (projectId, ids) => ipcRenderer.invoke("terminals:reorder", projectId, ids),

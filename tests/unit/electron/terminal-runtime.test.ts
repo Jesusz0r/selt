@@ -1,5 +1,23 @@
 import { afterEach, describe, it, vi } from "vitest";
 import assert from "node:assert/strict";
+
+const ptySpawns = vi.hoisted(() => [] as Array<{ cmd: string; args: string[]; env?: Record<string, string | undefined> }>);
+vi.mock("@lydell/node-pty", () => ({
+  spawn: (cmd: string, args: string[], opts: { env?: Record<string, string | undefined> }) => {
+    ptySpawns.push({ cmd, args, env: opts.env });
+    return {
+      pid: 999,
+      onData: () => ({ dispose() {} }),
+      onExit: () => ({ dispose() {} }),
+      write: () => {},
+      resize: () => {},
+      kill: () => {},
+      pause: () => {},
+      resume: () => {},
+    };
+  },
+}));
+
 import { TerminalRuntime, type TerminalRuntimeHost } from "../../../electron/terminal-runtime.ts";
 import type { AgentTerminalInstance } from "../../../electron/terminal-instance.ts";
 import type { SidecarEvent } from "../../../electron/sidecar.ts";
@@ -662,6 +680,43 @@ describe("TerminalRuntime", () => {
     runtime.attachViewer(2, 2);
     assert.equal(runtime.attach(inst.id, inst.generation, 2, 2), true);
     assert.equal(requestRepaint.mock.calls.length, 2);
+    runtime.disposeEgress();
+  });
+
+  it("merges beforeSpawn returned env and SELT_HOST_PID into spawned agent PTYs without mutating caller env", () => {
+    ptySpawns.length = 0;
+    const runtime = new TerminalRuntime(hostWithSends([]), {
+      eventsDir: "/tmp/selt-beforespawn-env-test",
+      flushIntervalMs: 0,
+    });
+    const tailer = fakeTailer();
+    const env = Object.freeze({ PATH: "/usr/bin" });
+    const inst = runtime.spawn({
+      id: "term-agent-1",
+      cwd: process.cwd(),
+      workspaceId: "ws-1",
+      type: "agent",
+      cmd: "/bin/echo",
+      args: [],
+      env,
+      tailer,
+      rendererTarget: null,
+      beforeSpawn: (target) => ({
+        SELT_TERMINAL_ID: target.id,
+        SELT_TERMINAL_GENERATION: String(target.generation),
+        SELT_CLI_SOCK: "/tmp/selt-cli.sock",
+        SELT_CLI_TOKEN: "tok-secret",
+      }),
+    });
+    assert.equal(ptySpawns.length, 1);
+    const spawnedEnv = ptySpawns[0]!.env;
+    assert.ok(spawnedEnv);
+    assert.equal(spawnedEnv.PATH, "/usr/bin");
+    assert.equal(spawnedEnv.SELT_TERMINAL_ID, "term-agent-1");
+    assert.equal(spawnedEnv.SELT_TERMINAL_GENERATION, String(inst.generation));
+    assert.equal(spawnedEnv.SELT_CLI_SOCK, "/tmp/selt-cli.sock");
+    assert.equal(spawnedEnv.SELT_CLI_TOKEN, "tok-secret");
+    assert.equal(spawnedEnv.SELT_HOST_PID, String(process.pid));
     runtime.disposeEgress();
   });
 });

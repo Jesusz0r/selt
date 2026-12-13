@@ -176,7 +176,7 @@ export function parseMcpSlash(line: string): McpSlash | { error: string } {
 
 
 const MCP_MENTION_SEPARATOR = /[\s,;]/u;
-const MCP_MENTION_OPENING = "\"'`([{<";
+const MCP_MENTION_OPENING = "\"'`([{<¿¡";
 const MCP_MENTION_CLOSING = "\"'`])}>.!?:";
 
 /** Names a prompt actually says. Short names are ignored so ordinary words do not connect a server. */

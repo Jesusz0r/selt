@@ -32,6 +32,11 @@ let dragging = false;
 let dragMoved = false;
 let dragStart: { x: number; y: number } | null = null;
 let dragTarget: Element | null = null;
+let hoverRaf = 0;
+let pendingMove: { clientX: number; clientY: number; buttons: number; target: EventTarget | null } | null = null;
+let lastHoveredEl: Element | null = null;
+let lastHoverScrollX = 0;
+let lastHoverScrollY = 0;
 
 /** Prefer the platform escaper; fall back to CSS identifier escaping. */
 function escapeIdentifier(value: string): string {
@@ -102,6 +107,53 @@ function resetDrag(): void {
   dragMoved = false;
   dragStart = null;
   dragTarget = null;
+  lastHoveredEl = null;
+}
+
+function flushMouseMove(): void {
+  hoverRaf = 0;
+  const move = pendingMove;
+  pendingMove = null;
+  if (!move || !inspecting || !highlightBox) return;
+  if (dragging && (move.buttons & 1) === 0) {
+    resetDrag();
+  }
+  if (dragging && dragStart) {
+    const dx = move.clientX - dragStart.x;
+    const dy = move.clientY - dragStart.y;
+    const x = Math.min(dragStart.x, move.clientX);
+    const y = Math.min(dragStart.y, move.clientY);
+    const width = Math.abs(dx);
+    const height = Math.abs(dy);
+    if (!dragMoved && Math.hypot(dx, dy) >= 10) dragMoved = true;
+    if (dragMoved) {
+      lastHoveredEl = null;
+      const style = highlightBox.style;
+      style.display = "block";
+      style.border = "2px dashed #7aa2f7";
+      style.left = `${x}px`;
+      style.top = `${y}px`;
+      style.width = `${width}px`;
+      style.height = `${height}px`;
+      return;
+    }
+  }
+  const element = elementFromTarget(move.target);
+  if (!element) return;
+  const sx = window.scrollX;
+  const sy = window.scrollY;
+  if (element === lastHoveredEl && sx === lastHoverScrollX && sy === lastHoverScrollY) return;
+  lastHoveredEl = element;
+  lastHoverScrollX = sx;
+  lastHoverScrollY = sy;
+  const rect = element.getBoundingClientRect();
+  const style = highlightBox.style;
+  style.display = "block";
+  style.border = "2px solid #7aa2f7";
+  style.left = `${rect.x}px`;
+  style.top = `${rect.y}px`;
+  style.width = `${rect.width}px`;
+  style.height = `${rect.height}px`;
 }
 
 function onBlur(): void {
@@ -125,42 +177,22 @@ function onMouseDown(event: MouseEvent): void {
   dragMoved = false;
   dragStart = { x: event.clientX, y: event.clientY };
   dragTarget = elementFromTarget(event.target);
+  lastHoveredEl = null;
 }
 
 function onMouseMove(event: MouseEvent): void {
   if (!inspecting || !highlightBox) return;
-  if (dragging && (event.buttons & 1) === 0) {
-    resetDrag();
+  pendingMove = {
+    clientX: event.clientX,
+    clientY: event.clientY,
+    buttons: event.buttons,
+    target: event.target,
+  };
+  if (typeof requestAnimationFrame === "function") {
+    if (!hoverRaf) hoverRaf = requestAnimationFrame(flushMouseMove);
+  } else {
+    flushMouseMove();
   }
-  if (dragging && dragStart) {
-    const dx = event.clientX - dragStart.x;
-    const dy = event.clientY - dragStart.y;
-    const x = Math.min(dragStart.x, event.clientX);
-    const y = Math.min(dragStart.y, event.clientY);
-    const width = Math.abs(dx);
-    const height = Math.abs(dy);
-    if (!dragMoved && Math.hypot(dx, dy) >= 10) dragMoved = true;
-    if (dragMoved) {
-      const style = highlightBox.style;
-      style.display = "block";
-      style.border = "2px dashed #7aa2f7";
-      style.left = `${x}px`;
-      style.top = `${y}px`;
-      style.width = `${width}px`;
-      style.height = `${height}px`;
-      return;
-    }
-  }
-  const element = elementFromTarget(event.target);
-  if (!element) return;
-  const rect = element.getBoundingClientRect();
-  const style = highlightBox.style;
-  style.display = "block";
-  style.border = "2px solid #7aa2f7";
-  style.left = `${rect.x}px`;
-  style.top = `${rect.y}px`;
-  style.width = `${rect.width}px`;
-  style.height = `${rect.height}px`;
 }
 
 function onMouseUp(event: MouseEvent): void {
@@ -260,6 +292,11 @@ function startInspect(): void {
 function stopInspect(): void {
   if (!inspecting) return;
   inspecting = false;
+  if (hoverRaf && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(hoverRaf);
+  }
+  hoverRaf = 0;
+  pendingMove = null;
   resetDrag();
   document.removeEventListener("mousedown", onMouseDown, true);
   document.removeEventListener("mousemove", onMouseMove, true);

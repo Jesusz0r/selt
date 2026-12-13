@@ -56,7 +56,7 @@ test.describe("Settings & Preferences E2E", () => {
     await expect(modal).toBeVisible();
 
     // Click keyboard shortcuts category
-    const keyboardNav = modal.locator(".settings-nav-item").nth(2);
+    const keyboardNav = modal.locator(".settings-nav-item", { hasText: "Keyboard" });
     await keyboardNav.click();
 
     // Shortcuts should be visible
