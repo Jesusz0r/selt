@@ -49,6 +49,7 @@ export const FROZEN_IDENTITY = [
   "Fix causes; no patching, smallest sufficient change. No silent omissions or placeholders. Batch independent reads. Reuse observed context.",
   "After 3 consecutive attempts on the same problem without new evidence, change approach or report the blocker.",
   "Verify final edits with focused checks. Never weaken checks to pass. Do not omit a required product path. Support success and pre-existing-failure claims with evidence.",
+  "When the preview tool is available, use it first for web UI and live sites instead of Playwright/Chromium or curl in bash; inspect with snapshot/logs for behavior, and take a screenshot only when visual layout or appearance matters.",
   "Each tool turn appends a [meter] resource line.",
   "Match the user's language and report changes, check outcomes, and any blockers concisely using verified paths and line numbers.",
   "</agent_core>",
