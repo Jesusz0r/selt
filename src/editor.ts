@@ -299,7 +299,13 @@ export class EditorManager {
     void window.selt.previewClose(previewId).catch(() => undefined);
   };
   /** Deliver a staged inspector selection to the active terminal. */
-  onSendWebPreviewSelection: (previewId: string, note: string) => Promise<WebPreviewSendResult> = async () => ({
+  onSendWebPreviewSelection: (previewId: string, note: string, includeErrors?: boolean) => Promise<WebPreviewSendResult> = async () => ({
+    ok: false,
+    attachedImage: false,
+    error: "No active terminal is available",
+  });
+  /** Deliver captured console/network errors to the active terminal. */
+  onSendWebPreviewErrors: (previewId: string, note: string) => Promise<WebPreviewSendResult> = async () => ({
     ok: false,
     attachedImage: false,
     error: "No active terminal is available",
@@ -341,15 +347,61 @@ export class EditorManager {
           if (!result.ok) toast(result.error ?? "could not reload the preview", "warning");
         }).catch(() => undefined);
       },
+      onHistory: (previewId, direction) => {
+        void window.selt.previewHistory(previewId, direction).then((result) => {
+          if (!result.ok) toast(result.error ?? `could not navigate ${direction}`, "warning");
+        }).catch(() => undefined);
+      },
+      onSetViewport: (previewId, viewport) => {
+        void window.selt.previewSetViewport(previewId, viewport).then((result) => {
+          if (!result.ok) toast(result.error ?? "could not change the preview viewport", "warning");
+        }).catch(() => undefined);
+      },
       onSetInspect: (previewId, enabled) => {
         void window.selt.previewSetInspect(previewId, enabled).then((result) => {
           if (!result.ok) toast(result.error ?? "could not toggle the inspector", "warning");
         }).catch(() => undefined);
       },
+      onToggleDevTools: (previewId) => {
+        void window.selt.previewToggleDevTools(previewId).then((result) => {
+          if (!result.ok) toast(result.error ?? "could not toggle preview DevTools", "warning");
+        }).catch(() => undefined);
+      },
+      onOpenExternal: (url) => {
+        void window.selt.openExternal(url).then((result) => {
+          if (!result.ok) toast(result.error ?? "could not open URL in browser", "warning");
+        }).catch(() => undefined);
+      },
+      onClearErrors: (previewId) => {
+        void window.selt.previewClearErrors(previewId).catch(() => undefined);
+      },
+      onSendErrors: (previewId, note) => this.onSendWebPreviewErrors(previewId, note),
+      onClearSession: (previewId) =>
+        window.selt.previewClearSession(previewId).then((result) => {
+          if (result.ok) toast("Preview session cookies & storage cleared", "info");
+          else toast(result.error ?? "could not clear preview session", "warning");
+        }).catch(() => undefined),
+      onSetPersistent: (previewId, persistent) =>
+        window.selt.previewSetPersistent(previewId, persistent).then((result) => {
+          if (result.ok) {
+            toast(
+              result.persistent
+                ? "Keeping preview session cookies across restarts for this project"
+                : "Switched preview session back to temporary (in-memory)",
+              "info",
+            );
+          } else {
+            toast(result.error ?? "could not change preview session persistence", "warning");
+          }
+        }).catch(() => undefined),
+      onResolveHandoff: (previewId, decision) =>
+        window.selt.previewResolveHandoff(previewId, decision).then((result) => {
+          if (!result.ok) toast(result.error ?? "could not resolve preview handoff", "warning");
+        }).catch(() => undefined),
       onSetBounds: (previewId, bounds) => {
         void window.selt.previewSetBounds(previewId, bounds).catch(() => undefined);
       },
-      onSendSelection: (previewId, note) => this.onSendWebPreviewSelection(previewId, note),
+      onSendSelection: (previewId, note, includeErrors) => this.onSendWebPreviewSelection(previewId, note, includeErrors),
     });
     this.webPreviewEl.append(this.webPreviewPane.element);
 
@@ -1015,15 +1067,30 @@ export class EditorManager {
   // ------------------------------------------------------- web preview tabs --
 
   /** Open or focus one live preview tab. Later state pushes update it in place. */
-  openWebPreview(state: WebPreviewState): void {
+  openWebPreview(state: WebPreviewState, opts?: { activateView?: boolean }): void {
     if (this.disposed) return;
+    const activateView = opts?.activateView !== false;
     this.webPreviewStates.set(state.previewId, state);
     const key = `preview:${state.previewId}`;
     const existing = this.tabs.get(key);
     if (existing && isWebPreviewTab(existing)) {
       existing.webPreview = { previewId: state.previewId, url: state.url, title: state.title };
       this.updateWebPreviewTabChrome(existing);
-      this.activate(key);
+      if (this.activeKey === key) {
+        if (activateView) {
+          this.editorContainer.hidden = true;
+          this.previewEl.hidden = true;
+          this.webPreviewEl.hidden = false;
+          this.webPreviewPane.updateState(state);
+          this.webPreviewPane.restoreView();
+        }
+      } else if (activateView) {
+        this.activate(key);
+      } else {
+        this.activeKey = key;
+        this.renderTabs();
+        this.syncEmptyState();
+      }
       return;
     }
     const dom = document.createElement("div");
@@ -1064,10 +1131,16 @@ export class EditorManager {
     this.updateWebPreviewTabChrome(tab);
     this.tabs.set(key, tab);
     this.order.push(key);
-    this.renderTabs();
-    this.syncEmptyState();
-    this.activate(key);
-    this.onFileOpened();
+    if (activateView) {
+      this.renderTabs();
+      this.syncEmptyState();
+      this.activate(key);
+      this.onFileOpened();
+    } else {
+      this.activeKey = key;
+      this.renderTabs();
+      this.syncEmptyState();
+    }
   }
 
   /** Apply one main-owned preview state push to its tab. */
@@ -1087,6 +1160,23 @@ export class EditorManager {
     if (this.activeKey === `preview:${picked.previewId}`) this.webPreviewPane.showPicked(picked);
   }
 
+  /** Close a preview tab on behalf of main/CLI without re-emitting previewClose. */
+  closeWebPreview(previewId: string): void {
+    const key = `preview:${previewId}`;
+    const tab = this.tabs.get(key);
+    this.webPreviewStates.delete(previewId);
+    this.webPreviewPicked.delete(previewId);
+    if (!tab || !isWebPreviewTab(tab)) return;
+    const removedActive = this.activeKey === key;
+    if (removedActive) this.webPreviewPane.hideView();
+    this.tabs.delete(key);
+    this.order = this.order.filter((k) => k !== key);
+    this.userDirty.delete(key);
+    this.deletedOnDisk.delete(key);
+    if (this.previewKey === key) this.previewKey = null;
+    this.finishTabRemoval(removedActive);
+  }
+
   /** Hide the native view while an overlay covers it; never closes it. */
   setWebPreviewSuspended(suspended: boolean): void {
     this.webPreviewPane.setSuspended(suspended);
@@ -1095,6 +1185,14 @@ export class EditorManager {
   /** Re-measure the active preview after layout or project changes. */
   syncWebPreviewBounds(): void {
     this.webPreviewPane.syncBounds();
+  }
+
+  /** Restore the native preview if the active tab in this editor is a preview tab. */
+  showWebPreviewView(): void {
+    if (!this.activeKey) return;
+    const tab = this.tabs.get(this.activeKey);
+    if (!tab || !isWebPreviewTab(tab)) return;
+    this.showTabContent(tab);
   }
 
   /** Report the native view invisible without touching its page. */

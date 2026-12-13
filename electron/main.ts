@@ -98,6 +98,7 @@ import {
 } from "./companion-server.js";
 import { McpManager } from "./mcp-manager.js";
 import { anchorClaimPath, isSubagentManagedFile } from "../agent-core/subagents.js";
+import { resolvedHostError } from "../agent-core/main/url.js";
 import { MAX_SESSION_SEARCH_QUERY } from "./session-search.js";
 import { DiagnosticsRunner } from "./diagnostics.js";
 import { ScheduleRunner, type ScheduleTickTask } from "./schedule.js";
@@ -135,6 +136,7 @@ import { processCwd } from "./process-cwd.js";
 import { terminalWebUrl } from "../shared/terminal-link.js";
 import { AgentTerminalInstance } from "./terminal-instance.js";
 import { WebPreviewManager, type WebPreviewSession, type WebPreviewTerminalTarget, type WebPreviewView, type WebPreviewWindow } from "./web-preview.js";
+import type { PreviewDomActionPayload } from "./web-preview-dom.js";
 import { TerminalRuntime, dispatchViewerId, worldlineViewerId } from "./terminal-runtime.js";
 import {
   activityFor,
@@ -1891,6 +1893,9 @@ class SeltApp {
       if (!Object.prototype.hasOwnProperty.call(patch, "activeProject")) {
         candidate.activeProject = this.preferences.activeProject;
       }
+      if (!Object.prototype.hasOwnProperty.call(patch, "previewPersistProjects")) {
+        candidate.previewPersistProjects = this.preferences.previewPersistProjects;
+      }
       await this.preferencesStore.save(candidate, confirmReset ? { confirmReset: true } : undefined);
       const thinkingChanged = this.preferences.showThinking !== candidate.showThinking;
       const companionChanged = this.preferences.companionEnabled !== candidate.companionEnabled
@@ -1945,6 +1950,25 @@ class SeltApp {
       }
       throw err;
     }
+  }
+
+  /** Canonical per-project key used for persistent Web Preview sessions. */
+  private previewStorageKey(project: ProjectState): Promise<string> {
+    return this.projectKeys.keyFor(project.canonicalRoot);
+  }
+
+  private isPreviewPersistent(storageKey: string): boolean {
+    return this.preferences.previewPersistProjects.includes(storageKey);
+  }
+
+  private async setPreviewPersistent(storageKey: string, persistent: boolean): Promise<void> {
+    await this.preferenceCommits;
+    const current = this.preferences.previewPersistProjects;
+    const next = persistent
+      ? [storageKey, ...current.filter((k) => k !== storageKey)]
+      : current.filter((k) => k !== storageKey);
+    if (next.length === current.length && next.every((v, i) => v === current[i])) return;
+    await this.commitPreferencePatch({ previewPersistProjects: next }, false);
   }
 
   /** True when the prefs store refused a save pending reset confirmation. */
@@ -2122,6 +2146,7 @@ class SeltApp {
       if (!safe) throw new Error("invalid OAuth authorization URL");
       await shell.openExternal(safe);
     },
+    resolveGhToken: createDefaultGhTokenResolver(this.paths),
   });
 
   private githubIntake = new GithubIntakeService({
@@ -9236,6 +9261,7 @@ class SeltApp {
             sandbox: true,
             contextIsolation: true,
             nodeIntegration: false,
+            backgroundThrottling: false,
           },
         }) as unknown as WebPreviewView,
         // The manager only needs one-way listeners; every invoke stays on the
@@ -9255,6 +9281,7 @@ class SeltApp {
           this.send("preview:picked", picked);
         },
         getTerminalDeliveryTarget: (terminalId) => this.webPreviewTerminalTarget(terminalId),
+        resolveHostError: (hostname) => resolvedHostError(hostname, { signal: AbortSignal.timeout(5_000) }),
         attachAgentImage: async (terminalId, png, mediaType) => {
           const inst = this.runtime.get(terminalId);
           if (!inst || inst.closed || inst.type !== "agent") return { ok: false, error: "terminal closed" };
@@ -9424,10 +9451,14 @@ class SeltApp {
     ipcMain.handle("preview:open", async (_e, owner: unknown, url: unknown) => {
       const target = this.projectWorkspace(owner);
       if (!target) return { ok: false, error: "Open a project first" };
-      if (typeof url !== "string") return { ok: false, error: "Enter a localhost URL" };
+      if (typeof url !== "string") return { ok: false, error: "Enter a localhost or https:// URL" };
       const preview = this.ensureWebPreview();
       if (!preview) return { ok: false, error: "Web Preview is unavailable" };
-      return preview.open(target.project.id, url);
+      const storageKey = await this.previewStorageKey(target.project);
+      return preview.open(target.project.id, url, {
+        persistent: this.isPreviewPersistent(storageKey),
+        storageKey,
+      });
     });
     ipcMain.handle("preview:set-bounds", (_e, previewId: unknown, rawBounds: unknown) => {
       if (typeof previewId !== "string") return;
@@ -9449,13 +9480,48 @@ class SeltApp {
       if (typeof previewId !== "string") return;
       this.webPreview?.close(previewId);
     });
+    ipcMain.handle("preview:set-viewport", (_e, previewId: unknown, viewport: unknown) => {
+      if (typeof previewId !== "string" || (viewport !== "desktop" && viewport !== "tablet" && viewport !== "mobile")) {
+        return { ok: false, error: "invalid preview viewport" };
+      }
+      return this.webPreview?.setViewport(previewId, viewport) ?? { ok: false, error: "Preview is unavailable" };
+    });
     ipcMain.handle("preview:set-inspect", (_e, previewId: unknown, enabled: unknown) => {
       if (typeof previewId !== "string" || typeof enabled !== "boolean") {
         return { ok: false, error: "invalid preview target" };
       }
       return this.webPreview?.setInspect(previewId, enabled) ?? { ok: false, error: "Preview is unavailable" };
     });
-    ipcMain.handle("preview:send-selection", async (_e, previewId: unknown, terminalId: unknown, note: unknown) => {
+    ipcMain.handle("preview:send-selection", async (_e, previewId: unknown, terminalId: unknown, note: unknown, includeErrors: unknown) => {
+      if (typeof previewId !== "string" || typeof terminalId !== "string") {
+        return { ok: false, attachedImage: false, error: "invalid preview target" };
+      }
+      if (note !== undefined && typeof note !== "string") {
+        return { ok: false, attachedImage: false, error: "invalid note" };
+      }
+      if (includeErrors !== undefined && typeof includeErrors !== "boolean") {
+        return { ok: false, attachedImage: false, error: "invalid includeErrors flag" };
+      }
+      const inst = this.runtime.get(terminalId);
+      if (!inst || inst.closed) return { ok: false, attachedImage: false, error: "terminal closed" };
+      return this.webPreview?.sendSelection(previewId, terminalId, note, includeErrors ?? true)
+        ?? { ok: false, attachedImage: false, error: "Preview is unavailable" };
+    });
+    ipcMain.handle("preview:history", (_e, previewId: unknown, direction: unknown) => {
+      if (typeof previewId !== "string" || (direction !== "back" && direction !== "forward")) {
+        return { ok: false, error: "invalid preview history target" };
+      }
+      return this.webPreview?.navigateHistory(previewId, direction) ?? { ok: false, error: "Preview is unavailable" };
+    });
+    ipcMain.handle("preview:devtools", (_e, previewId: unknown) => {
+      if (typeof previewId !== "string") return { ok: false, error: "invalid preview target" };
+      return this.webPreview?.toggleDevTools(previewId) ?? { ok: false, error: "Preview is unavailable" };
+    });
+    ipcMain.handle("preview:clear-errors", (_e, previewId: unknown) => {
+      if (typeof previewId !== "string") return;
+      this.webPreview?.clearErrors(previewId);
+    });
+    ipcMain.handle("preview:send-errors", async (_e, previewId: unknown, terminalId: unknown, note: unknown) => {
       if (typeof previewId !== "string" || typeof terminalId !== "string") {
         return { ok: false, attachedImage: false, error: "invalid preview target" };
       }
@@ -9464,8 +9530,39 @@ class SeltApp {
       }
       const inst = this.runtime.get(terminalId);
       if (!inst || inst.closed) return { ok: false, attachedImage: false, error: "terminal closed" };
-      return this.webPreview?.sendSelection(previewId, terminalId, note)
+      return this.webPreview?.sendErrors(previewId, terminalId, note)
         ?? { ok: false, attachedImage: false, error: "Preview is unavailable" };
+    });
+    ipcMain.handle("preview:clear-session", (_e, previewId: unknown) => {
+      if (typeof previewId !== "string") return { ok: false, error: "invalid preview target" };
+      return this.webPreview?.clearSession(previewId) ?? { ok: false, error: "Preview is unavailable" };
+    });
+    ipcMain.handle("preview:set-persistent", async (_e, previewId: unknown, persistent: unknown) => {
+      if (typeof previewId !== "string" || typeof persistent !== "boolean") {
+        return { ok: false, error: "invalid preview target" };
+      }
+      const preview = this.webPreview;
+      if (!preview) return { ok: false, error: "Preview is unavailable" };
+      const projectId = preview.getProjectId(previewId);
+      const project = projectId ? this.projects.get(projectId) : undefined;
+      if (!project) return { ok: false, error: "Open a project first" };
+      const storageKey = await this.previewStorageKey(project);
+      try {
+        await this.setPreviewPersistent(storageKey, persistent);
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Could not save preview persistence setting",
+        };
+      }
+      return preview.setProjectPersistent(project.id, persistent, storageKey);
+    });
+    ipcMain.handle("preview:resolve-handoff", async (_e, previewId: unknown, decision: unknown) => {
+      if (typeof previewId !== "string" || (decision !== "continue" && decision !== "cancel")) {
+        return { ok: false, error: "invalid preview handoff decision" };
+      }
+      return this.webPreview?.resolveHandoff(previewId, decision)
+        ?? { ok: false, error: "Preview is unavailable" };
     });
 
     ipcMain.handle("clipboard:write", (_e, text: unknown) => {
@@ -10662,26 +10759,272 @@ class SeltApp {
     };
   }
 
-  /** Open a localhost URL in the preview pane on behalf of `selt preview`. */
+  /** Handle `selt preview` and agent `preview` tool actions over the control socket. */
   private async handleCliPreview(req: Extract<CliCommandRequest, { type: "preview" }>): Promise<CliResponseEnvelope> {
     if (this.initialRestorePromise) await this.initialRestorePromise;
-    const normalized = normalizePreviewUrl(req.url);
-    if (!normalized.ok) return { ok: false, exitCode: 2, error: normalized.error };
+    const action = req.action ?? "open";
     const project = await this.resolveCliProject(req.cwd, req.terminalId);
     if (!project) return { ok: false, exitCode: 2, error: "Open a project first" };
-    if (project.id !== this.activeProjectId) await this.activateProject(project.id);
-    this.revealWindowForSheet();
-    const preview = this.ensureWebPreview();
-    if (!preview) return { ok: false, exitCode: 2, error: "Web Preview is unavailable" };
-    const result = await preview.open(project.id, normalized.url);
-    if (!result.ok) return { ok: false, exitCode: 2, error: result.error };
-    this.send("preview:open-tab", { projectId: project.id, previewId: result.previewId, url: result.url });
-    return {
-      ok: true,
-      exitCode: 0,
-      message: result.url,
-      data: { projectId: project.id, previewId: result.previewId, url: result.url },
+
+    if (action === "open") {
+      const normalized = normalizePreviewUrl(req.url ?? "");
+      if (!normalized.ok) return { ok: false, exitCode: 2, error: normalized.error };
+      if (project.id !== this.activeProjectId && req.noFocus !== true) await this.activateProject(project.id);
+      if (req.noFocus !== true) this.revealWindowForSheet();
+      const preview = this.ensureWebPreview();
+      if (!preview) return { ok: false, exitCode: 2, error: "Web Preview is unavailable" };
+
+      const existingId = preview.getProjectPreviewId(project.id, req.previewId);
+      if (req.previewId && !existingId) {
+        return { ok: false, exitCode: 2, error: "Preview tab not found in this project" };
+      }
+
+      let previewId: string;
+      let url = normalized.url;
+      let navError: string | undefined;
+      if (existingId) {
+        previewId = existingId;
+        if (req.clearErrors) preview.clearErrors(existingId);
+        const nav = await preview.navigate(existingId, normalized.url);
+        if (nav.ok) url = nav.url ?? normalized.url;
+        else navError = nav.error ?? "Could not load the preview";
+      } else {
+        const storageKey = await this.previewStorageKey(project);
+        const result = await preview.open(project.id, normalized.url, {
+          persistent: this.isPreviewPersistent(storageKey),
+          storageKey,
+        });
+        if (!result.ok) return { ok: false, exitCode: 2, error: result.error };
+        previewId = result.previewId;
+        url = result.url;
+      }
+
+      this.send("preview:open-tab", { projectId: project.id, previewId, url });
+      if (!navError) await preview.waitForLoad(previewId, 8_000);
+      const status = preview.getStatus(previewId);
+      const loadError = navError ?? preview.getLastLoadError(previewId);
+      if (loadError) {
+        return {
+          ok: false,
+          exitCode: 1,
+          error: loadError,
+          ...(status.ok ? { data: status } : {}),
+        };
+      }
+      return {
+        ok: true,
+        exitCode: 0,
+        message: url,
+        data: status.ok ? status : { projectId: project.id, previewId, url },
+      };
+    }
+
+    const preview = this.webPreview;
+    const targetId = preview?.getProjectPreviewId(project.id, req.previewId) ?? null;
+    if (!preview || !targetId) {
+      return {
+        ok: false,
+        exitCode: 2,
+        error: req.previewId
+          ? "Preview tab not found in this project"
+          : "No Web Preview tab is open for this project. Open a URL first.",
+      };
+    }
+
+    if (action === "close") {
+      preview.close(targetId);
+      this.send("preview:close-tab", { projectId: project.id, previewId: targetId });
+      return { ok: true, exitCode: 0, message: "Preview closed", data: { previewId: targetId, closed: true } };
+    }
+
+    if (action === "status") {
+      const status = preview.getStatus(targetId, { clearErrors: req.clearErrors === true });
+      if (!status.ok) return { ok: false, exitCode: 1, error: status.error };
+      return { ok: true, exitCode: 0, message: status.url, data: status };
+    }
+
+    const focusPreviewTab = (): void => {
+      if (preview.isVisible(targetId) && project.id === this.activeProjectId) return;
+      if (project.id !== this.activeProjectId) return;
+      const cur = preview.getStatus(targetId);
+      this.send("preview:open-tab", {
+        projectId: project.id,
+        previewId: targetId,
+        url: cur.ok ? cur.url : "",
+      });
     };
+
+    if (action === "reload") {
+      focusPreviewTab();
+      if (req.clearErrors !== false) preview.clearErrors(targetId);
+      const reloaded = preview.reload(targetId);
+      if (!reloaded.ok) return { ok: false, exitCode: 1, error: reloaded.error ?? "Could not reload the preview" };
+      await preview.waitForLoad(targetId, 8_000);
+      const status = preview.getStatus(targetId);
+      if (!status.ok) return { ok: false, exitCode: 1, error: status.error };
+      const loadError = preview.getLastLoadError(targetId);
+      if (loadError) return { ok: false, exitCode: 1, error: loadError, data: status };
+      return { ok: true, exitCode: 0, message: status.url, data: status };
+    }
+
+    if (action === "viewport") {
+      if (req.viewport !== "desktop" && req.viewport !== "tablet" && req.viewport !== "mobile") {
+        return { ok: false, exitCode: 2, error: "Invalid preview viewport" };
+      }
+      focusPreviewTab();
+      const changed = preview.setViewport(targetId, req.viewport);
+      if (!changed.ok) return { ok: false, exitCode: 1, error: changed.error ?? "Could not update preview viewport" };
+      if (changed.changed) await preview.waitForBoundsChange(targetId, 600);
+      const status = preview.getStatus(targetId);
+      if (!status.ok) return { ok: false, exitCode: 1, error: status.error };
+      return { ok: true, exitCode: 0, message: `${req.viewport} (${status.url})`, data: status };
+    }
+
+    if (action === "logs") {
+      const logs = preview.getLogs(targetId, { kind: req.kind ?? "all", clear: req.clear === true });
+      if (!logs.ok) return { ok: false, exitCode: 1, error: logs.error };
+      return { ok: true, exitCode: 0, message: logs.url, data: logs };
+    }
+
+    if (action === "handoff") {
+      if (req.clear === true) {
+        preview.clearHandoff(targetId);
+        return { ok: true, exitCode: 0, message: "Handoff cleared", data: { previewId: targetId } };
+      }
+      focusPreviewTab();
+      const set = preview.setHandoff(targetId, req.reason ?? "", req.terminalId ?? null);
+      if (!set.ok) return { ok: false, exitCode: 1, error: set.error ?? "Could not start preview handoff" };
+      const status = preview.getStatus(targetId);
+      return {
+        ok: true,
+        exitCode: 0,
+        message: "Waiting for user in Web Preview",
+        data: status.ok ? status : { previewId: targetId },
+      };
+    }
+
+    if (action === "back" || action === "forward") {
+      focusPreviewTab();
+      const moved = preview.navigateHistory(targetId, action);
+      if (!moved.ok) return { ok: false, exitCode: 1, error: moved.error ?? `Could not navigate ${action}` };
+      await preview.waitForLoad(targetId, 6_000);
+      const status = preview.getStatus(targetId);
+      if (!status.ok) return { ok: false, exitCode: 1, error: status.error };
+      const loadError = preview.getLastLoadError(targetId);
+      if (loadError) return { ok: false, exitCode: 1, error: loadError, data: status };
+      return { ok: true, exitCode: 0, message: status.url, data: status };
+    }
+
+    if (action === "screenshot") {
+      if (project.id !== this.activeProjectId && !preview.isVisible(targetId)) {
+        return {
+          ok: false,
+          exitCode: 2,
+          error: "Web Preview belongs to an inactive project tab; switch to that project to capture a screenshot (DOM actions like snapshot/click/fill/get still work in the background)",
+        };
+      }
+      focusPreviewTab();
+      const visible = await preview.waitForVisible(targetId, 2_000);
+      if (!visible) {
+        return {
+          ok: false,
+          exitCode: 2,
+          error: "Web Preview tab is not visible yet; try again after the editor pane is open",
+        };
+      }
+      await preview.waitForLoad(targetId, 5_000);
+      let cropRect: { x: number; y: number; width: number; height: number } | undefined;
+      if (req.selector) {
+        const rectRes = await preview.runAction(targetId, { action: "rect", selector: req.selector }, { timeoutMs: 8_000 });
+        if (!rectRes.ok) return { ok: false, exitCode: 1, error: rectRes.error };
+        const rawRect = isRecord(rectRes.data.rect) ? rectRes.data.rect : null;
+        if (
+          !rawRect ||
+          typeof rawRect.x !== "number" ||
+          typeof rawRect.y !== "number" ||
+          typeof rawRect.width !== "number" ||
+          typeof rawRect.height !== "number"
+        ) {
+          return { ok: false, exitCode: 1, error: "Selected element is not visible in the preview viewport" };
+        }
+        cropRect = { x: rawRect.x, y: rawRect.y, width: rawRect.width, height: rawRect.height };
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const shot = await preview.captureScreenshot(targetId, cropRect);
+      if (!shot.ok) return { ok: false, exitCode: 1, error: shot.error };
+      return { ok: true, exitCode: 0, message: shot.url, data: shot };
+    }
+
+    let payload: PreviewDomActionPayload;
+    switch (action) {
+      case "snapshot": {
+        const current = preview.getStatus(targetId);
+        if (current.ok && current.loading) await preview.waitForLoad(targetId, 4_000);
+        payload = {
+          action: "snapshot",
+          ...(req.interactive !== undefined ? { interactive: req.interactive } : {}),
+          ...(req.compact !== undefined ? { compact: req.compact } : {}),
+          ...(req.urls !== undefined ? { urls: req.urls } : {}),
+          ...(req.selector !== undefined ? { selector: req.selector } : {}),
+        };
+        break;
+      }
+      case "click":
+        focusPreviewTab();
+        payload = { action: "click", selector: req.selector ?? "" };
+        break;
+      case "hover":
+        focusPreviewTab();
+        payload = { action: "hover", selector: req.selector ?? "" };
+        break;
+      case "scroll":
+        focusPreviewTab();
+        payload = {
+          action: "scroll",
+          ...(req.direction !== undefined ? { direction: req.direction } : {}),
+          ...(req.amount !== undefined ? { amount: req.amount } : {}),
+          ...(req.selector !== undefined ? { selector: req.selector } : {}),
+        };
+        break;
+      case "fill":
+        focusPreviewTab();
+        payload = { action: "fill", selector: req.selector ?? "", text: req.text ?? "" };
+        break;
+      case "type":
+        focusPreviewTab();
+        payload = { action: "type", selector: req.selector ?? "", text: req.text ?? "" };
+        break;
+      case "press":
+        focusPreviewTab();
+        payload = { action: "press", key: req.key ?? "", ...(req.selector !== undefined ? { selector: req.selector } : {}) };
+        break;
+      case "wait":
+        payload = {
+          action: "wait",
+          ...(req.ms !== undefined ? { ms: req.ms } : {}),
+          ...(req.selector !== undefined ? { selector: req.selector } : {}),
+          ...(req.text !== undefined ? { text: req.text } : {}),
+        };
+        break;
+      case "get": {
+        const current = preview.getStatus(targetId);
+        if (current.ok && current.loading) await preview.waitForLoad(targetId, 4_000);
+        payload = {
+          action: "get",
+          property: req.property!,
+          ...(req.selector !== undefined ? { selector: req.selector } : {}),
+        };
+        break;
+      }
+    }
+
+    const actionTimeoutMs = action === "wait" ? Math.max(12_000, (req.ms ?? 10_000) + 5_000) : 12_000;
+    const res = await preview.runAction(targetId, payload, {
+      expectedOrigin: req.expectedOrigin,
+      timeoutMs: actionTimeoutMs,
+    });
+    if (!res.ok) return { ok: false, exitCode: 1, error: res.error };
+    return { ok: true, exitCode: 0, message: res.url, data: res };
   }
 
   /** Work overview for `selt attention`. */

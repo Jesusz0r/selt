@@ -75,6 +75,12 @@ export interface PreviewOpenTabEvent {
   url: string;
 }
 
+/** CLI-driven preview tab removal (main → renderer). */
+export interface PreviewCloseTabEvent {
+  projectId: string;
+  previewId: string;
+}
+
 /** Packaged-app update status pushed by main. */
 export type AppUpdateState =
   | { status: "disabled"; currentVersion: string }
@@ -613,6 +619,8 @@ export interface AppPreferences {
   companionBindMode: CompanionBindMode;
   /** Optional TCP port for Remote Companion (0 chooses an ephemeral port). */
   companionPort: number;
+  /** Project storage keys whose Web Preview session uses a persistent Chromium partition. Main owns this field. */
+  previewPersistProjects: string[];
 }
 
 export type CompanionBindMode = "loopback" | "tailscale";
@@ -646,7 +654,9 @@ export interface RecentFile {
   relPath: string;
 }
 
-export type UserPreferencePatch = Partial<Omit<AppPreferences, "openProjects" | "activeProject" | "recentModels" | "recentFiles">>;
+export type UserPreferencePatch = Partial<
+  Omit<AppPreferences, "openProjects" | "activeProject" | "recentModels" | "recentFiles" | "previewPersistProjects">
+>;
 export type PreferenceUpdate = { patch: UserPreferencePatch; activateShortcuts: boolean; confirmReset?: boolean };
 
 export function defaultAppPreferences(): AppPreferences {
@@ -672,6 +682,7 @@ export function defaultAppPreferences(): AppPreferences {
     companionEnabled: false,
     companionBindMode: "loopback",
     companionPort: 0,
+    previewPersistProjects: [],
   };
 }
 
@@ -938,7 +949,7 @@ export interface WebPreviewBounds {
   visible: boolean;
 }
 
-export type WebPreviewViewport = "desktop" | "mobile";
+export type WebPreviewViewport = "desktop" | "tablet" | "mobile";
 
 /** One preview tab's main-owned state, pushed on every change. */
 export interface WebPreviewState {
@@ -947,7 +958,14 @@ export interface WebPreviewState {
   url: string;
   title: string;
   loading: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  devToolsOpen?: boolean;
+  persistent?: boolean;
+  handoff?: { reason: string };
+  viewport: WebPreviewViewport;
   errorCount: number;
+  errors?: string[];
   inspecting: boolean;
   canSend: boolean;
   sendHint?: string;
@@ -956,6 +974,7 @@ export interface WebPreviewState {
 /** An element picked by the inspector, staged for confirmation. */
 export interface WebPreviewPickedElement {
   previewId: string;
+  kind?: "element" | "region";
   selector: string;
   tag: string;
   text: string;
@@ -1247,10 +1266,24 @@ export interface SeltBridge {
   previewNavigate(previewId: string, url: string): Promise<{ ok: boolean; url?: string; error?: string }>;
   previewReload(previewId: string): Promise<{ ok: boolean; error?: string }>;
   previewClose(previewId: string): Promise<void>;
+  previewSetViewport(previewId: string, viewport: WebPreviewViewport): Promise<{ ok: boolean; error?: string }>;
   previewSetInspect(previewId: string, enabled: boolean): Promise<{ ok: boolean; error?: string }>;
-  previewSendSelection(previewId: string, terminalId: string, note?: string): Promise<WebPreviewSendResult>;
+  previewSendSelection(
+    previewId: string,
+    terminalId: string,
+    note?: string,
+    includeErrors?: boolean,
+  ): Promise<WebPreviewSendResult>;
+  previewHistory(previewId: string, direction: "back" | "forward"): Promise<{ ok: boolean; error?: string }>;
+  previewToggleDevTools(previewId: string): Promise<{ ok: boolean; open?: boolean; error?: string }>;
+  previewClearErrors(previewId: string): Promise<void>;
+  previewSendErrors(previewId: string, terminalId: string, note?: string): Promise<WebPreviewSendResult>;
+  previewClearSession(previewId: string): Promise<{ ok: boolean; error?: string }>;
+  previewSetPersistent(previewId: string, persistent: boolean): Promise<{ ok: boolean; persistent?: boolean; error?: string }>;
+  previewResolveHandoff(previewId: string, decision: "continue" | "cancel"): Promise<{ ok: boolean; error?: string }>;
   onPreviewState(cb: (state: WebPreviewState) => void): () => void;
   onPreviewOpenTab(cb: (event: PreviewOpenTabEvent) => void): () => void;
+  onPreviewCloseTab(cb: (event: PreviewCloseTabEvent) => void): () => void;
   onPreviewPicked(cb: (picked: WebPreviewPickedElement) => void): () => void;
 
   // file explorer

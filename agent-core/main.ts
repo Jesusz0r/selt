@@ -100,6 +100,7 @@ import {
   providerReportedUsd,
   responsesResultFromEvents,
   stripResponsesBreakpoints,
+  supportsToolResultImages,
   textFromCompletionPayload,
   usageFromOpenAI,
   type ProviderUsage,
@@ -221,6 +222,19 @@ import {
   parseBrowserRequest,
   resolveAgentBrowserBinary,
 } from "./main/browser.ts";
+import {
+  PREVIEW_TOOL_NAME,
+  PreviewApprovalState,
+  clearPreviewHandoff,
+  extractPreviewIdFromOutput,
+  parsePreviewRequest,
+  previewApprovalPrompt,
+  previewRequestNeedsApproval,
+  previewToolAvailable,
+  previewToolDefinition,
+  queryPreviewLiveOrigin,
+  runPreviewRequest,
+} from "./main/preview.ts";
 import { isDirectRunFrom } from "./main/env.ts";
 import { DNS_LOOKUP_ABORTED, DNS_LOOKUP_TIMED_OUT, dnsAbortError, outboundUrlError, resolvedHostError } from "./main/url.ts";
 import { policyRequest } from "./main/policy-fetch.ts";
@@ -1698,6 +1712,58 @@ async function confirmBrowserCall(use: ToolUse): Promise<{ ok: true } | { ok: fa
   return approved ? { ok: true } : { ok: false, error: "error: browser action denied" };
 }
 
+const previewApprovals = new PreviewApprovalState();
+
+/** External preview open and click/fill/type/press ask once per origin until `/clear`. */
+async function confirmPreviewCall(use: ToolUse): Promise<{ ok: true; expectedOrigin?: string } | { ok: false; error: string }> {
+  if (interrupted) return { ok: false, error: "(interrupted by user; tool not executed)" };
+  const parsed = parsePreviewRequest(use.input);
+  if (!parsed.ok) return { ok: false, error: `error: ${parsed.error}` };
+  const request = parsed.request;
+  if (!previewRequestNeedsApproval(request)) return { ok: true };
+
+  let origin: string;
+  if (request.action === "open") {
+    origin = new URL(request.url).origin;
+  } else {
+    const live = await queryPreviewLiveOrigin({
+      env: process.env,
+      cwd: canonicalCwd,
+      ...(terminalId ? { terminalId } : {}),
+      ...(request.previewId ? { previewId: request.previewId } : {}),
+    });
+    if (interrupted) return { ok: false, error: "(interrupted by user; tool not executed)" };
+    if (!live.ok) return { ok: false, error: `error: ${live.error}` };
+    origin = live.origin;
+  }
+
+  const expectedOrigin = request.action === "open" ? undefined : origin;
+  if (previewApprovals.isOriginApproved(origin)) {
+    return { ok: true, ...(expectedOrigin ? { expectedOrigin } : {}) };
+  }
+  if (!surface?.active()) return { ok: false, error: "error: preview actions need an interactive approval" };
+
+  const ref = "selector" in request && request.selector?.startsWith("@")
+    ? previewApprovals.refLabel(request.selector, request.previewId)
+    : null;
+  const question = previewApprovalPrompt(request, origin, ref);
+  const startGen = previewApprovals.generation;
+  let approved = false;
+  await queueApproval(async () => {
+    const line = await approvalPicker.ask(question, [
+      { name: "Deny", hint: "do not run this preview action", submit: "/approve deny" },
+      { name: "Approve once", hint: "run this preview action once", submit: "/approve once" },
+      { name: "Allow this origin", hint: "navigate and interact on this origin until /clear", submit: "/approve preview-origin" },
+    ]);
+    const allowed = previewApprovals.generation === startGen && (line === "/approve once" || line === "/approve preview-origin");
+    if (allowed && line === "/approve preview-origin") previewApprovals.approveOrigin(origin);
+    approved = allowed;
+    return approved;
+  });
+  if (!approved) return { ok: false, error: "error: preview action denied" };
+  return { ok: true, ...(expectedOrigin ? { expectedOrigin } : {}) };
+}
+
 let subagentApprovalTimer: ReturnType<typeof setInterval> | null = null;
 
 /** True while the parent turn is live or a child can still ask for approval. */
@@ -2051,6 +2117,12 @@ async function executeTool(use: ToolUse, parentTruncated = false): Promise<ToolO
     const admitted = await confirmBrowserCall(use);
     if (!admitted.ok) return notExecuted(admitted.error);
   }
+  let previewExpectedOrigin: string | undefined;
+  if (use.name === PREVIEW_TOOL_NAME) {
+    const admitted = await confirmPreviewCall(use);
+    if (!admitted.ok) return notExecuted(admitted.error);
+    previewExpectedOrigin = admitted.expectedOrigin;
+  }
   if ((use.name === "write_file" || use.name === "edit") && !(await confirmProtectedMutation(use.input.path))) {
     return notExecuted("error: protected file edit denied");
   }
@@ -2062,13 +2134,17 @@ async function executeTool(use: ToolUse, parentTruncated = false): Promise<ToolO
   }
   try {
     if (interrupted) return notExecuted("(interrupted by user; tool not executed)");
-    return await executeAdmittedTool(use, parentTruncated);
+    return await executeAdmittedTool(use, parentTruncated, previewExpectedOrigin);
   } finally {
     finish?.();
   }
 }
 
-async function executeAdmittedTool(use: ToolUse, parentTruncated: boolean): Promise<ToolOutcome> {
+async function executeAdmittedTool(
+  use: ToolUse,
+  parentTruncated: boolean,
+  previewExpectedOrigin?: string,
+): Promise<ToolOutcome> {
   const notExecuted = (text: string): ToolOutcome => ({ ...done(use, text, true), executed: false });
   if (use.name === "read_file") {
     const got = readProjectFile(canonicalCwd, use.input, frontMatter.allowPaths);
@@ -2148,6 +2224,77 @@ async function executeAdmittedTool(use: ToolUse, parentTruncated: boolean): Prom
     try {
       const result = await session.run(parsed.request, () => interrupted);
       return done(use, { ...result.output, repro: reproFor(use) ?? null });
+    } catch (error) {
+      return done(use, `error: ${error instanceof Error ? error.message : String(error)}`, true);
+    }
+  }
+  if (use.name === PREVIEW_TOOL_NAME) {
+    const parsed = parsePreviewRequest(use.input);
+    if (!parsed.ok) return notExecuted(`error: ${parsed.error}`);
+    const proto = providerProtocol(route.provider, route.model);
+    const runOpts = {
+      env: process.env,
+      cwd: canonicalCwd,
+      ...(terminalId ? { terminalId } : {}),
+      sessionFile: sessionFile ?? null,
+      allowToolResultImages: supportsToolResultImages(route.provider, proto),
+      ...(previewExpectedOrigin ? { expectedOrigin: previewExpectedOrigin } : {}),
+      approvalState: previewApprovals,
+      shouldStop: () => interrupted,
+    };
+    if (parsed.request.action === "handoff") {
+      if (!surface?.active()) {
+        return notExecuted("error: preview handoff requires an interactive terminal");
+      }
+      try {
+        const started = await runPreviewRequest(parsed.request, runOpts);
+        if (started.isError) return done(use, { ...started, repro: reproFor(use) ?? null });
+
+        const targetPreviewId = parsed.request.previewId ?? extractPreviewIdFromOutput(started.content);
+        const startGen = previewApprovals.generation;
+        const prompt = `Web Preview handoff: ${parsed.request.reason}`;
+        let approved = false;
+        try {
+          await queueApproval(async () => {
+            const line = await approvalPicker.ask(prompt, [
+              { name: "Continue", hint: "I finished the step in Web Preview; resume the agent", submit: "/approve once" },
+              { name: "Cancel", hint: "tell the agent I did not complete this step", submit: "/approve deny" },
+            ]);
+            approved = previewApprovals.generation === startGen && line === "/approve once";
+            return approved;
+          });
+        } finally {
+          await clearPreviewHandoff({
+            env: process.env,
+            cwd: canonicalCwd,
+            ...(terminalId ? { terminalId } : {}),
+            ...(targetPreviewId ? { previewId: targetPreviewId } : {}),
+          });
+        }
+
+        if (interrupted) return done(use, "(interrupted by user; Web Preview handoff cancelled)", true);
+        if (!approved) return done(use, "error: user cancelled Web Preview handoff", true);
+
+        previewApprovals.clearRefs(targetPreviewId);
+        const statusOut = await runPreviewRequest(
+          { action: "status", ...(targetPreviewId ? { previewId: targetPreviewId } : {}) },
+          runOpts,
+        );
+        if (!statusOut.isError) {
+          return done(use, {
+            ...statusOut,
+            content: `Web Preview handoff completed by user.\n${statusOut.content}`,
+            repro: reproFor(use) ?? null,
+          });
+        }
+        return done(use, { ...statusOut, repro: reproFor(use) ?? null });
+      } catch (error) {
+        return done(use, `error: ${error instanceof Error ? error.message : String(error)}`, true);
+      }
+    }
+    try {
+      const output = await runPreviewRequest(parsed.request, runOpts);
+      return done(use, { ...output, repro: reproFor(use) ?? null });
     } catch (error) {
       return done(use, `error: ${error instanceof Error ? error.message : String(error)}`, true);
     }
@@ -2399,6 +2546,7 @@ const TOOLS: Array<Record<string, unknown>> = [
   },
   ...(process.platform === "darwin" && interactivePrimarySession() ? [desktopToolDefinition()] : []),
   ...((process.platform === "darwin" || process.platform === "linux") && interactivePrimarySession() ? [browserToolDefinition()] : []),
+  ...(interactivePrimarySession() && previewToolAvailable(process.env) ? [previewToolDefinition()] : []),
 ].filter(tool => !(isReadOnlySession() && typeof tool.name === "string" && readOnlyRejectsTool(tool.name)));
 
 /**
@@ -3988,6 +4136,7 @@ async function callModel(
     messages,
     imageRoots,
     overlays: requestOverlays,
+    allowToolResultImages: supportsToolResultImages(route.provider, proto),
     allowPendingServerTools: proto === "anthropic-messages",
     preserveUnsignedThinking,
   });
@@ -5446,7 +5595,7 @@ async function runPrompt(
         });
         const wrapped = wave.map((entry) => {
           const use = uses[entry.index]!;
-          const ui = use.name === "browser" || use.name === "desktop";
+          const ui = use.name === "browser" || use.name === "desktop" || use.name === PREVIEW_TOOL_NAME;
           const run = async (): Promise<ToolOutcome> => {
             if (inputErrors[entry.index]) return done(use, inputErrors[entry.index]!, true);
             if (entry.duplicateOf !== undefined) {
@@ -5458,7 +5607,7 @@ async function runPrompt(
           };
           const promise = (async (): Promise<ToolOutcome> => {
             if (ui && uiHalted) {
-              return done(use, "error: not run: an earlier browser or desktop action in this response failed or was denied. Check the current state before trying again.", true);
+              return done(use, "error: not run: an earlier browser, preview, or desktop action in this response failed or was denied. Check the current state before trying again.", true);
             }
             const outcome = await run();
             if (ui && outcome.isError) uiHalted = true;
@@ -5824,6 +5973,7 @@ function resetLiveSessionState(): void {
   clearSubagentApprovals();
   resetComputerUse();
   resetBrowserUse();
+  previewApprovals.reset();
   resetCacheContinuity();
   usageIndicators.reset();
   lastUsd = null;

@@ -1,11 +1,11 @@
 /**
- * Live localhost Web Preview and visual inspector.
+ * Live Web Preview (localhost + approved external https://) and visual inspector.
  *
  * This module owns the native view lifecycle: one WebContentsView per
  * preview tab, an isolated in-memory session per project (permissions denied,
- * navigation restricted to localhost), a bounded error buffer, the element
- * inspector handshake, PNG capture, and delivery of a staged selection to a
- * terminal.
+ * navigation restricted to localhost http(s) and public external https://),
+ * a bounded error buffer, the element inspector and DOM action handshakes,
+ * PNG capture, and delivery of a staged selection to a terminal.
  *
  * Electron stays behind WebPreviewDeps: unit tests drive fake views, sessions
  * and IPC, and electron/main.ts supplies the production adapters. Nothing
@@ -15,7 +15,8 @@ import { randomUUID } from "node:crypto";
 import { unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MAX_PENDING_IMAGES } from "../agent-core/host.js";
+import { MAX_IMAGE_BYTES, MAX_PENDING_IMAGES } from "../agent-core/host.js";
+import { evictOldest } from "../shared/evict-oldest.js";
 import { isRecord } from "../shared/guards.js";
 import type {
   WebPreviewBounds,
@@ -23,19 +24,32 @@ import type {
   WebPreviewPickedElement,
   WebPreviewSendResult,
   WebPreviewState,
+  WebPreviewViewport,
 } from "../shared/types.js";
 import {
+  formatPreviewConsoleLogLine,
   formatPreviewErrorLine,
+  formatPreviewErrorsDraft,
+  formatPreviewNetworkLogLine,
   formatPreviewSelectionDraft,
   isAllowedPreviewUrl,
+  isLocalhostPreviewHostname,
+  isLocalhostPreviewUrl,
+  MAX_PREVIEW_CONSOLE_LOGS,
   MAX_PREVIEW_ERRORS,
+  MAX_PREVIEW_NETWORK_LOGS,
   normalizePreviewUrl,
+  type PreviewLogKind,
   sanitizePreviewText,
   scalePreviewBounds,
 } from "../shared/web-preview.js";
+import type { PreviewDomActionPayload } from "./web-preview-dom.js";
 
 /** Hard cap on concurrently open preview views. */
 export const MAX_OPEN_PREVIEWS = 8;
+const MAX_TEMP_IMAGES = 64;
+const DNS_CACHE_TTL_MS = 30_000;
+const MAX_DNS_CACHE = 256;
 
 export interface WebPreviewRect {
   x: number;
@@ -48,7 +62,71 @@ export interface WebPreviewRect {
 export interface WebPreviewImage {
   toPNG(): Buffer;
   getSize(): { width: number; height: number };
+  resize?(options: { width?: number; height?: number }): WebPreviewImage;
+  toJPEG?(quality: number): Buffer;
 }
+
+export type WebPreviewStatusResult =
+  | {
+      ok: true;
+      previewId: string;
+      projectId: string;
+      url: string;
+      title: string;
+      loading: boolean;
+      canGoBack?: boolean;
+      canGoForward?: boolean;
+      viewport: WebPreviewViewport;
+      visible: boolean;
+      bounds: { width: number; height: number };
+      errors: string[];
+    }
+  | { ok: false; error: string };
+
+export type WebPreviewLogsResult =
+  | {
+      ok: true;
+      previewId: string;
+      url: string;
+      title: string;
+      loading: boolean;
+      viewport: WebPreviewViewport;
+      kind: PreviewLogKind;
+      console: string[];
+      network: string[];
+      errors: string[];
+    }
+  | { ok: false; error: string };
+
+export type WebPreviewScreenshotResult =
+  | {
+      ok: true;
+      previewId: string;
+      url: string;
+      title: string;
+      loading: boolean;
+      viewport: WebPreviewViewport;
+      width: number;
+      height: number;
+      bytes: number;
+      mediaType: "image/png" | "image/jpeg";
+      imagePath: string;
+      errors: string[];
+    }
+  | { ok: false; error: string };
+
+export type WebPreviewActionResult =
+  | {
+      ok: true;
+      previewId: string;
+      url: string;
+      title: string;
+      loading: boolean;
+      viewport: WebPreviewViewport;
+      errors: string[];
+      data: Record<string, unknown>;
+    }
+  | { ok: false; error: string };
 
 /** The preview page's webContents, structurally typed. */
 export interface WebPreviewWebContents {
@@ -60,6 +138,16 @@ export interface WebPreviewWebContents {
   reload(): void;
   capturePage(rect?: WebPreviewRect): Promise<WebPreviewImage>;
   send(channel: string, ...args: unknown[]): void;
+  sendInputEvent?(event: { type: "mouseMove"; x: number; y: number }): void;
+  openDevTools?(options?: { mode: "detach" }): void;
+  closeDevTools?(): void;
+  isDevToolsOpened?(): boolean;
+  readonly navigationHistory?: {
+    canGoBack(): boolean;
+    goBack(): void;
+    canGoForward(): boolean;
+    goForward(): void;
+  };
   close(): void;
 }
 
@@ -82,8 +170,28 @@ export interface WebPreviewWindow {
 }
 
 export interface WebPreviewRequestDetails {
+  readonly id?: number;
   readonly url: string;
+  readonly method?: string;
+  readonly resourceType?: string;
   readonly statusCode: number;
+  readonly webContentsId?: number;
+}
+
+export interface WebPreviewBeforeRequestDetails {
+  readonly id?: number;
+  readonly url: string;
+  readonly method?: string;
+  readonly resourceType?: string;
+  readonly webContentsId?: number;
+}
+
+export interface WebPreviewErrorRequestDetails {
+  readonly id?: number;
+  readonly url: string;
+  readonly method?: string;
+  readonly resourceType?: string;
+  readonly error?: string;
   readonly webContentsId?: number;
 }
 
@@ -93,8 +201,18 @@ export interface WebPreviewSession {
     handler: ((webContents: unknown, permission: string, callback: (granted: boolean) => void) => void) | null,
   ): void;
   setPermissionCheckHandler(handler: ((webContents: unknown, permission: string) => boolean) | null): void;
+  clearStorageData?(): Promise<void>;
+  clearCache?(): Promise<void>;
   readonly webRequest: {
+    onBeforeRequest?(
+      filter: { urls: string[] },
+      listener: (details: WebPreviewBeforeRequestDetails, callback: (response: { cancel?: boolean }) => void) => void,
+    ): void;
     onCompleted(filter: { urls: string[] }, listener: (details: WebPreviewRequestDetails) => void): void;
+    onErrorOccurred?(
+      filter: { urls: string[] },
+      listener: (details: WebPreviewErrorRequestDetails) => void,
+    ): void;
   };
 }
 
@@ -137,6 +255,8 @@ export interface WebPreviewDeps {
     terminalId: string,
     data: string,
   ): { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+  /** Optional DNS SSRF precheck for external preview hosts. */
+  resolveHostError?(hostname: string): Promise<string | null>;
   /** Private directory for external-CLI screenshots (defaults to tmpdir()). */
   tempDir?(): string;
   randomId?(): string;
@@ -149,21 +269,40 @@ export interface WebPreviewManagerOptions {
 }
 
 interface PreviewSelection {
-  payload: { selector: string; tag: string; text: string; rect: WebPreviewRect; url: string };
+  payload: { kind: "element" | "region"; selector: string; tag: string; text: string; rect: WebPreviewRect; url: string };
   /** Null when capture failed; the text draft can still be inspected. */
   png: Buffer | null;
+}
+
+interface PendingPreviewAction {
+  payload: PreviewDomActionPayload;
+  deadlineMs: number;
+  resumeOnLoad: boolean;
+  resolve: (res: { ok: true; data: Record<string, unknown> } | { ok: false; error: string }) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 interface PreviewEntry {
   readonly id: string;
   readonly projectId: string;
-  readonly view: WebPreviewView;
+  partition: string;
+  persistent: boolean;
+  view: WebPreviewView;
   readonly errors: string[];
+  readonly consoleLogs: string[];
+  readonly networkLogs: string[];
   readonly listeners: Array<{ event: string; listener: (...args: unknown[]) => void }>;
+  readonly loadWaiters: Set<() => void>;
+  readonly boundsWaiters: Set<() => void>;
+  readonly pendingActions: Map<string, PendingPreviewAction>;
   url: string;
   title: string;
   loading: boolean;
+  lastLoadError: string | null;
+  viewport: WebPreviewViewport;
   inspecting: boolean;
+  devToolsOpen: boolean;
+  handoff: { reason: string; terminalId: string | null } | null;
   visible: boolean;
   bounds: WebPreviewRect;
   selection: PreviewSelection | null;
@@ -198,7 +337,11 @@ function preventEventDefault(event: unknown): void {
   if (typeof preventDefault === "function") preventDefault.call(event);
 }
 
-/** Electron passes the URL both on the event object and as a legacy argument. */
+function isAbortedLoadError(err: unknown): boolean {
+  if (!isRecord(err)) return false;
+  return err.errno === -3 || err.code === "ERR_ABORTED";
+}
+
 function navigationUrl(args: readonly unknown[]): string | null {
   const first = args[0];
   if (isRecord(first) && typeof first.url === "string") return first.url;
@@ -206,37 +349,46 @@ function navigationUrl(args: readonly unknown[]): string | null {
   return typeof second === "string" ? second : null;
 }
 
-/** Console errors from either the details-object or legacy positional shape. */
-function readConsoleError(args: readonly unknown[]): { message: string; url?: string } | null {
+/** Console message from either the Electron 37 details-object or legacy positional shape. */
+function readConsoleEntry(
+  args: readonly unknown[],
+): { level: "log" | "info" | "warn" | "error"; message: string; url?: string } | null {
   const details = args[0];
-  let isError = false;
+  let level: "log" | "info" | "warn" | "error" | null = null;
   let message = "";
   let source: string | undefined;
+  const mapLevel = (raw: unknown): "log" | "info" | "warn" | "error" | null => {
+    if (raw === "error" || raw === 3) return "error";
+    if (raw === "warning" || raw === "warn" || raw === 2) return "warn";
+    if (raw === "info" || raw === 0) return "info";
+    if (raw === "debug" || raw === "verbose" || raw === 1) return "log";
+    if (typeof raw === "number") return raw >= 3 ? "error" : raw === 2 ? "warn" : raw === 1 ? "log" : "info";
+    return null;
+  };
   if (isRecord(details)) {
-    const level = details.level;
-    isError = level === "error" || (typeof level === "number" && level >= 3);
+    level = mapLevel(details.level);
     if (typeof details.message === "string") message = details.message;
     if (typeof details.sourceId === "string") source = details.sourceId;
   }
-  const legacyLevel = args[1];
-  if (typeof legacyLevel === "number" && legacyLevel >= 3) isError = true;
+  if (!level && args[1] !== undefined) level = mapLevel(args[1]);
   if (!message && typeof args[2] === "string") message = args[2];
   if (!source && typeof args[4] === "string") source = args[4];
-  if (!isError) return null;
+  if (!level || !message.trim()) return null;
   const url = source && /^https?:/i.test(source) ? source : undefined;
-  return { message: message || "Console error", ...(url ? { url } : {}) };
+  return { level, message, ...(url ? { url } : {}) };
 }
 
 function readPickedPayload(
   value: unknown,
-): { selector: string; tag: string; text: string; rect: WebPreviewRect } | null {
+): { kind: "element" | "region"; selector: string; tag: string; text: string; rect: WebPreviewRect } | null {
   if (!isRecord(value)) return null;
+  const kind = value.kind === "region" ? "region" : "element";
   const selector = typeof value.selector === "string" ? value.selector : "";
   const tag = typeof value.tag === "string" ? value.tag : "";
   const text = typeof value.text === "string" ? value.text : "";
   const rect = readRect(value.rect);
   if (!selector || !tag || !rect) return null;
-  return { selector, tag, text, rect };
+  return { kind, selector, tag, text, rect };
 }
 
 async function writeToTerminal(
@@ -259,10 +411,15 @@ export class WebPreviewManager {
   private readonly byWebContentsId = new Map<number, PreviewEntry>();
   /** Partitions that already have deny-all handlers and the error listener. */
   private readonly configuredPartitions = new Set<string>();
-  /** External-CLI screenshots retained until dispose(). */
+  /** Short-lived positive DNS check cache for external hosts on redirect/subframe. */
+  private readonly verifiedHosts = new Map<string, number>();
+  /** In-flight network request start timestamps keyed by webRequest details.id. */
+  private readonly requestStarts = new Map<number, number>();
+  /** External-CLI screenshots retained until dispose() (bounded to MAX_TEMP_IMAGES). */
   private readonly tempImages = new Set<string>();
   private readonly onPicked: WebPreviewIpcListener;
   private readonly onCancelInspect: WebPreviewIpcListener;
+  private readonly onActionResult: WebPreviewIpcListener;
   private disposed = false;
 
   constructor(options: WebPreviewManagerOptions) {
@@ -283,21 +440,51 @@ export class WebPreviewManager {
       entry.inspecting = false;
       this.emitState(entry);
     };
+    this.onActionResult = (event, ...args) => {
+      const entry = this.byWebContentsId.get(event.sender.id);
+      if (!entry || this.disposed) return;
+      const raw = args[0];
+      if (!isRecord(raw) || typeof raw.requestId !== "string") return;
+      const pending = entry.pendingActions.get(raw.requestId);
+      if (!pending) return;
+      entry.pendingActions.delete(raw.requestId);
+      clearTimeout(pending.timer);
+      if (raw.ok === true && isRecord(raw.data)) {
+        pending.resolve({ ok: true, data: raw.data });
+      } else {
+        const error = typeof raw.error === "string" && raw.error ? raw.error : "Preview DOM action failed";
+        pending.resolve({ ok: false, error });
+      }
+    };
     this.deps.ipcMain.on("preview-view:picked", this.onPicked);
     this.deps.ipcMain.on("preview-view:cancel-inspect", this.onCancelInspect);
+    this.deps.ipcMain.on("preview-view:action-result", this.onActionResult);
   }
 
-  /** Open one preview for a project. The URL must be a localhost http(s) URL. */
-  async open(projectId: string, rawUrl: string): Promise<WebPreviewOpenResult> {
+  /** Open one preview for a project (localhost http(s) or external https://). */
+  async open(
+    projectId: string,
+    rawUrl: string,
+    opts?: { persistent?: boolean; storageKey?: string },
+  ): Promise<WebPreviewOpenResult> {
     if (this.disposed) return { ok: false, error: "Web Preview is unavailable" };
     if (!projectId) return { ok: false, error: "Open a project first" };
     const normalized = normalizePreviewUrl(rawUrl);
     if (!normalized.ok) return normalized;
+    const host = new URL(normalized.url).hostname;
+    if (!isLocalhostPreviewHostname(host) && this.deps.resolveHostError) {
+      const hostErr = await this.deps.resolveHostError(host);
+      if (hostErr) return { ok: false, error: hostErr };
+      if (this.disposed) return { ok: false, error: "Web Preview is unavailable" };
+    }
     if (this.previews.size >= MAX_OPEN_PREVIEWS) {
       return { ok: false, error: `Close a preview tab first (limit ${MAX_OPEN_PREVIEWS})` };
     }
 
-    const partition = `selt-preview:${projectId}`;
+    const persistent = Boolean(opts?.persistent && opts.storageKey);
+    const partition = persistent && opts?.storageKey
+      ? `persist:selt-preview:${opts.storageKey}`
+      : `selt-preview:${projectId}`;
     const session = this.deps.sessionForPartition(partition);
     this.configureSession(partition, session);
 
@@ -312,13 +499,24 @@ export class WebPreviewManager {
     const entry: PreviewEntry = {
       id,
       projectId,
+      partition,
+      persistent,
       view,
       errors: [],
+      consoleLogs: [],
+      networkLogs: [],
       listeners: [],
+      loadWaiters: new Set(),
+      boundsWaiters: new Set(),
+      pendingActions: new Map(),
       url: normalized.url,
       title: "",
       loading: true,
+      lastLoadError: null,
+      viewport: "desktop",
       inspecting: false,
+      devToolsOpen: false,
+      handoff: null,
       visible: false,
       bounds: { x: 0, y: 0, width: 0, height: 0 },
       selection: null,
@@ -343,9 +541,11 @@ export class WebPreviewManager {
 
     // Fire-and-forget: the tab appears immediately and failures land in the
     // bounded error buffer instead of blocking the IPC call.
-    void view.webContents.loadURL(normalized.url).catch(() => {
-      if (!this.previews.has(id)) return;
+    void view.webContents.loadURL(normalized.url).catch((err: unknown) => {
+      if (!this.previews.has(id) || isAbortedLoadError(err)) return;
       entry.loading = false;
+      entry.lastLoadError = `Could not load ${normalized.displayUrl}`;
+      this.notifyWaiters(entry.loadWaiters);
       this.pushError(
         entry,
         formatPreviewErrorLine({ source: "load", message: `Could not load ${normalized.displayUrl}`, url: normalized.url }),
@@ -363,6 +563,7 @@ export class WebPreviewManager {
     if (!bounds.visible || scaled.width < 1 || scaled.height < 1) {
       entry.view.setVisible(false);
       entry.visible = false;
+      this.notifyWaiters(entry.boundsWaiters);
       return;
     }
     for (const other of this.previews.values()) {
@@ -375,6 +576,7 @@ export class WebPreviewManager {
     entry.view.setBounds(scaled);
     entry.view.setVisible(true);
     entry.visible = true;
+    this.notifyWaiters(entry.boundsWaiters);
   }
 
   /** Toggle the inspector overlay inside the preview page. */
@@ -396,14 +598,26 @@ export class WebPreviewManager {
     if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
     const normalized = normalizePreviewUrl(rawUrl);
     if (!normalized.ok) return normalized;
+    const host = new URL(normalized.url).hostname;
+    if (!isLocalhostPreviewHostname(host) && this.deps.resolveHostError) {
+      const hostErr = await this.deps.resolveHostError(host);
+      if (hostErr) return { ok: false, error: hostErr };
+      if (this.disposed || this.previews.get(previewId) !== entry) {
+        return { ok: false, error: "Preview is closed" };
+      }
+    }
     entry.url = normalized.url;
     entry.loading = true;
+    entry.lastLoadError = null;
     this.emitState(entry);
     try {
       await entry.view.webContents.loadURL(normalized.url);
       return { ok: true, url: normalized.url };
-    } catch {
+    } catch (err) {
+      if (isAbortedLoadError(err)) return { ok: true, url: entry.url };
       entry.loading = false;
+      entry.lastLoadError = `Could not load ${normalized.displayUrl}`;
+      this.notifyWaiters(entry.loadWaiters);
       this.pushError(
         entry,
         formatPreviewErrorLine({ source: "load", message: `Could not load ${normalized.displayUrl}`, url: normalized.url }),
@@ -412,13 +626,574 @@ export class WebPreviewManager {
     }
   }
 
+  isVisible(previewId: string): boolean {
+    const entry = this.previews.get(previewId);
+    return Boolean(entry && !this.disposed && entry.visible && entry.bounds.width > 0 && entry.bounds.height > 0);
+  }
+
+  getProjectId(previewId: string): string | null {
+    return this.previews.get(previewId)?.projectId ?? null;
+  }
+
+  getProjectPreviewId(projectId: string, previewId?: string): string | null {
+    if (!projectId) return null;
+    if (previewId !== undefined) {
+      const explicit = this.previews.get(previewId);
+      return explicit && explicit.projectId === projectId ? explicit.id : null;
+    }
+    let fallback: string | null = null;
+    for (const entry of this.previews.values()) {
+      if (entry.projectId !== projectId) continue;
+      if (entry.visible) return entry.id;
+      fallback = entry.id;
+    }
+    return fallback;
+  }
+
+  setViewport(previewId: string, viewport: WebPreviewViewport): { ok: boolean; changed?: boolean; error?: string } {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
+    if (viewport !== "desktop" && viewport !== "tablet" && viewport !== "mobile") {
+      return { ok: false, error: "Invalid preview viewport" };
+    }
+    const changed = entry.viewport !== viewport;
+    entry.viewport = viewport;
+    this.emitState(entry);
+    return { ok: true, changed };
+  }
+
+  toggleDevTools(previewId: string): { ok: boolean; open?: boolean; error?: string } {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
+    const wc = entry.view.webContents;
+    const currentlyOpen = wc.isDevToolsOpened?.() ?? entry.devToolsOpen;
+    if (currentlyOpen) {
+      try {
+        wc.closeDevTools?.();
+      } catch {
+        return { ok: false, error: "Could not close preview DevTools" };
+      }
+      entry.devToolsOpen = false;
+      this.emitState(entry);
+      return { ok: true, open: false };
+    }
+    if (typeof wc.openDevTools !== "function") {
+      return { ok: false, error: "DevTools are unavailable for this preview" };
+    }
+    try {
+      wc.openDevTools({ mode: "detach" });
+    } catch {
+      return { ok: false, error: "Could not open preview DevTools" };
+    }
+    entry.devToolsOpen = true;
+    this.emitState(entry);
+    return { ok: true, open: true };
+  }
+
+  async clearSession(previewId: string): Promise<{ ok: boolean; error?: string }> {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
+    const session = this.deps.sessionForPartition(entry.partition);
+    try {
+      await session.clearStorageData?.();
+      await session.clearCache?.();
+    } catch {
+      return { ok: false, error: "Could not clear preview session storage" };
+    }
+    if (!this.previews.has(previewId) || this.disposed) return { ok: false, error: "Preview is closed" };
+    entry.errors.length = 0;
+    entry.consoleLogs.length = 0;
+    entry.networkLogs.length = 0;
+    entry.lastLoadError = null;
+    entry.inspecting = false;
+    entry.selection = null;
+    this.emitState(entry);
+    const reloaded = this.reload(previewId);
+    return reloaded.ok ? { ok: true } : reloaded;
+  }
+
+  async setProjectPersistent(
+    projectId: string,
+    persistent: boolean,
+    storageKey: string,
+  ): Promise<{ ok: boolean; persistent: boolean; error?: string }> {
+    if (this.disposed) return { ok: false, persistent, error: "Web Preview is unavailable" };
+    if (!projectId || !storageKey) return { ok: false, persistent, error: "Open a project first" };
+    const targetPartition = persistent ? `persist:selt-preview:${storageKey}` : `selt-preview:${projectId}`;
+    const session = this.deps.sessionForPartition(targetPartition);
+    this.configureSession(targetPartition, session);
+
+    for (const entry of [...this.previews.values()]) {
+      if (entry.projectId !== projectId) continue;
+      if (entry.partition === targetPartition && entry.persistent === persistent) continue;
+
+      let nextView: WebPreviewView;
+      try {
+        nextView = this.deps.createView({ preload: this.preloadPath, session });
+      } catch {
+        return { ok: false, persistent: entry.persistent, error: "Could not switch preview session" };
+      }
+      try {
+        this.window.contentView.addChildView(nextView);
+      } catch {
+        try {
+          nextView.webContents.close();
+        } catch {
+          /* ignore */
+        }
+        return { ok: false, persistent: entry.persistent, error: "The application window is not available" };
+      }
+
+      const oldView = entry.view;
+      const oldListeners = entry.listeners.splice(0);
+      this.teardownView(oldView, oldListeners, entry.pendingActions, "Preview session switched");
+      this.byWebContentsId.delete(oldView.webContents.id);
+
+      entry.view = nextView;
+      entry.partition = targetPartition;
+      entry.persistent = persistent;
+      entry.inspecting = false;
+      entry.devToolsOpen = false;
+      entry.selection = null;
+      entry.lastLoadError = null;
+      entry.title = "";
+      entry.errors.length = 0;
+      entry.consoleLogs.length = 0;
+      entry.networkLogs.length = 0;
+      entry.loading = true;
+      this.byWebContentsId.set(nextView.webContents.id, entry);
+      nextView.setBounds(entry.bounds);
+      nextView.setVisible(entry.visible);
+      this.installViewEvents(entry);
+      this.emitState(entry);
+
+      const loadUrl = entry.url;
+      void nextView.webContents.loadURL(loadUrl).catch((err: unknown) => {
+        if (this.disposed || this.previews.get(entry.id) !== entry || isAbortedLoadError(err)) return;
+        entry.loading = false;
+        entry.lastLoadError = `Could not load ${loadUrl}`;
+        this.notifyWaiters(entry.loadWaiters);
+        this.pushError(entry, formatPreviewErrorLine({ source: "load", message: `Could not load ${loadUrl}`, url: loadUrl }));
+      });
+    }
+    return { ok: true, persistent };
+  }
+
+  setHandoff(previewId: string, reason: string, terminalId: string | null): { ok: boolean; error?: string } {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
+    const clean = sanitizePreviewText(reason, 240) || "Complete the step in Web Preview, then continue";
+    entry.handoff = { reason: clean, terminalId };
+    this.emitState(entry);
+    return { ok: true };
+  }
+
+  clearHandoff(previewId: string): void {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed || entry.handoff === null) return;
+    entry.handoff = null;
+    this.emitState(entry);
+  }
+
+  async resolveHandoff(previewId: string, decision: "continue" | "cancel"): Promise<{ ok: boolean; error?: string }> {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
+    if (!entry.handoff) return { ok: false, error: "No pending agent handoff on this preview" };
+    const { terminalId } = entry.handoff;
+    if (terminalId) {
+      const target = this.deps.getTerminalDeliveryTarget(terminalId);
+      if (target?.kind === "agent") {
+        if (!target.blocked) {
+          return {
+            ok: false,
+            error: "The agent is not waiting for handoff yet; try again or answer in the terminal",
+          };
+        }
+        const command = decision === "continue" ? "/approve once" : "/approve deny";
+        const written = await writeToTerminal(this.deps, terminalId, `\x05\x15${command}\r`);
+        if (!written.ok) {
+          return { ok: false, error: written.error ?? "Could not answer the agent handoff prompt" };
+        }
+      }
+    }
+    if (!this.previews.has(previewId) || this.disposed) return { ok: false, error: "Preview is closed" };
+    entry.handoff = null;
+    this.emitState(entry);
+    return { ok: true };
+  }
+
+  clearErrors(previewId: string): void {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return;
+    entry.lastLoadError = null;
+    if (entry.errors.length === 0) return;
+    entry.errors.length = 0;
+    this.emitState(entry);
+  }
+
+  getLastLoadError(previewId: string): string | null {
+    return this.previews.get(previewId)?.lastLoadError ?? null;
+  }
+
+  getStatus(previewId: string, opts?: { clearErrors?: boolean }): WebPreviewStatusResult {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
+    const errors = [...entry.errors];
+    if (opts?.clearErrors && entry.errors.length > 0) {
+      entry.errors.length = 0;
+      this.emitState(entry);
+    }
+    const history = entry.view.webContents.navigationHistory;
+    return {
+      ok: true,
+      previewId: entry.id,
+      projectId: entry.projectId,
+      url: entry.url,
+      title: entry.title,
+      loading: entry.loading,
+      ...(history ? { canGoBack: history.canGoBack(), canGoForward: history.canGoForward() } : {}),
+      viewport: entry.viewport,
+      visible: entry.visible,
+      bounds: { width: entry.bounds.width, height: entry.bounds.height },
+      errors,
+    };
+  }
+
+  getLogs(previewId: string, opts?: { kind?: PreviewLogKind; clear?: boolean }): WebPreviewLogsResult {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
+    const kind: PreviewLogKind = opts?.kind ?? "all";
+    const wantConsole = kind === "all" || kind === "console";
+    const wantNetwork = kind === "all" || kind === "network";
+    const wantErrors = kind === "all" || kind === "errors";
+    const result: WebPreviewLogsResult = {
+      ok: true,
+      previewId: entry.id,
+      url: entry.url,
+      title: entry.title,
+      loading: entry.loading,
+      viewport: entry.viewport,
+      kind,
+      console: wantConsole ? [...entry.consoleLogs] : [],
+      network: wantNetwork ? [...entry.networkLogs] : [],
+      errors: wantErrors ? [...entry.errors] : [],
+    };
+    if (opts?.clear) {
+      if (wantConsole) entry.consoleLogs.length = 0;
+      if (wantNetwork) entry.networkLogs.length = 0;
+      if (wantErrors && entry.errors.length > 0) {
+        entry.errors.length = 0;
+        this.emitState(entry);
+      }
+    }
+    return result;
+  }
+
+  navigateHistory(previewId: string, direction: "back" | "forward"): { ok: boolean; error?: string } {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
+    const history = entry.view.webContents.navigationHistory;
+    if (!history) {
+      return { ok: false, error: "Preview history navigation is unavailable" };
+    }
+    if (direction === "back") {
+      if (!history.canGoBack()) return { ok: false, error: "Preview has no previous page in history" };
+      entry.loading = true;
+      entry.lastLoadError = null;
+      this.emitState(entry);
+      try {
+        history.goBack();
+        return { ok: true };
+      } catch {
+        entry.loading = false;
+        this.notifyWaiters(entry.loadWaiters);
+        this.emitState(entry);
+        return { ok: false, error: "Could not navigate preview history" };
+      }
+    }
+    if (!history.canGoForward()) return { ok: false, error: "Preview has no next page in history" };
+    entry.loading = true;
+    entry.lastLoadError = null;
+    this.emitState(entry);
+    try {
+      history.goForward();
+      return { ok: true };
+    } catch {
+      entry.loading = false;
+      this.notifyWaiters(entry.loadWaiters);
+      this.emitState(entry);
+      return { ok: false, error: "Could not navigate preview history" };
+    }
+  }
+
+  waitForLoad(previewId: string, timeoutMs = 8_000): Promise<void> {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed || !entry.loading || timeoutMs <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = (): void => {
+        entry.loadWaiters.delete(done);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve();
+      };
+      entry.loadWaiters.add(done);
+      timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  waitForVisible(previewId: string, timeoutMs = 2_000): Promise<boolean> {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed) return Promise.resolve(false);
+    const isVisibleNow = (): boolean => entry.visible && entry.bounds.width > 0 && entry.bounds.height > 0;
+    if (isVisibleNow()) return Promise.resolve(true);
+    if (timeoutMs <= 0) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const check = (): void => {
+        if (!this.previews.has(previewId) || this.disposed) {
+          finish(false);
+          return;
+        }
+        if (isVisibleNow()) finish(true);
+      };
+      const finish = (ok: boolean): void => {
+        entry.boundsWaiters.delete(check);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(ok);
+      };
+      entry.boundsWaiters.add(check);
+      timer = setTimeout(() => finish(isVisibleNow()), timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  waitForBoundsChange(previewId: string, timeoutMs = 600): Promise<void> {
+    const entry = this.previews.get(previewId);
+    if (!entry || this.disposed || timeoutMs <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = (): void => {
+        entry.boundsWaiters.delete(done);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve();
+      };
+      entry.boundsWaiters.add(done);
+      timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  private viewportBounds(entry: PreviewEntry): WebPreviewRect {
+    const rawZoom = this.window.webContents.getZoomFactor();
+    const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
+    return {
+      x: 0,
+      y: 0,
+      width: Math.max(0, Math.round(entry.bounds.width / zoom)),
+      height: Math.max(0, Math.round(entry.bounds.height / zoom)),
+    };
+  }
+
+  async captureScreenshot(previewId: string, cropRect?: WebPreviewRect): Promise<WebPreviewScreenshotResult> {
+    if (this.disposed) return { ok: false, error: "Web Preview is unavailable" };
+    const entry = this.previews.get(previewId);
+    if (!entry) return { ok: false, error: "Preview is closed" };
+    let captured: WebPreviewImage;
+    try {
+      if (cropRect) {
+        const crop = clampCrop(cropRect, this.viewportBounds(entry));
+        if (crop.width < 1 || crop.height < 1) {
+          return { ok: false, error: "Selected element is not visible in the preview viewport" };
+        }
+        captured = await entry.view.webContents.capturePage(crop);
+      } else {
+        captured = await entry.view.webContents.capturePage();
+      }
+    } catch {
+      return { ok: false, error: "Could not capture the preview" };
+    }
+    if (!this.previews.has(previewId) || this.disposed) return { ok: false, error: "Preview is closed" };
+
+    let targetImg = captured;
+    let size = targetImg.getSize();
+    let buf = Buffer.from(targetImg.toPNG());
+    let mediaType: "image/png" | "image/jpeg" = "image/png";
+
+    if (buf.length > MAX_IMAGE_BYTES && typeof targetImg.resize === "function" && size.width > 1440) {
+      targetImg = targetImg.resize({ width: 1440 });
+      size = targetImg.getSize();
+      buf = Buffer.from(targetImg.toPNG());
+    }
+    if (buf.length > MAX_IMAGE_BYTES && typeof targetImg.toJPEG === "function") {
+      buf = Buffer.from(targetImg.toJPEG(85));
+      mediaType = "image/jpeg";
+    }
+    if (buf.length === 0) {
+      return { ok: false, error: "Could not capture the preview (empty image)" };
+    }
+    if (buf.length > MAX_IMAGE_BYTES) {
+      return { ok: false, error: "Preview screenshot exceeds size limit" };
+    }
+
+    const dir = this.deps.tempDir?.() ?? tmpdir();
+    const ext = mediaType === "image/jpeg" ? ".jpg" : ".png";
+    const imagePath = join(dir, `selt-preview-shot-${this.deps.randomId?.() ?? randomUUID()}${ext}`);
+    try {
+      await writeFile(imagePath, buf, { mode: 0o600, flag: "wx" });
+    } catch {
+      return { ok: false, error: "Could not save the preview screenshot" };
+    }
+    this.trackTempImage(imagePath);
+
+    return {
+      ok: true,
+      previewId: entry.id,
+      url: entry.url,
+      title: entry.title,
+      loading: entry.loading,
+      viewport: entry.viewport,
+      width: size.width,
+      height: size.height,
+      bytes: buf.length,
+      mediaType,
+      imagePath,
+      errors: [...entry.errors],
+    };
+  }
+
+  async runAction(
+    previewId: string,
+    payload: PreviewDomActionPayload,
+    opts?: { expectedOrigin?: string; timeoutMs?: number },
+  ): Promise<WebPreviewActionResult> {
+    if (this.disposed) return { ok: false, error: "Web Preview is unavailable" };
+    const entry = this.previews.get(previewId);
+    if (!entry) return { ok: false, error: "Preview is closed" };
+    if (opts?.expectedOrigin) {
+      let currentOrigin = "";
+      try {
+        currentOrigin = new URL(entry.url).origin;
+      } catch {
+        currentOrigin = "";
+      }
+      if (currentOrigin !== opts.expectedOrigin) {
+        return {
+          ok: false,
+          error: `Preview origin changed from ${opts.expectedOrigin} to ${currentOrigin || "unknown"}; inspect the page and approve the new origin`,
+        };
+      }
+    }
+
+    const requestId = this.deps.randomId?.() ?? randomUUID();
+    const timeoutMs = opts?.timeoutMs ?? 12_000;
+    const deadlineMs = Date.now() + timeoutMs;
+
+    if (payload.action === "wait" && payload.ms !== undefined) {
+      const waitMs = payload.ms;
+      const waited = await new Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; error: string }>((resolve) => {
+        const timer = setTimeout(() => {
+          entry.pendingActions.delete(requestId);
+          resolve({ ok: true, data: { waitedMs: waitMs } });
+        }, waitMs);
+        timer.unref?.();
+        entry.pendingActions.set(requestId, { payload, deadlineMs, resumeOnLoad: false, resolve, timer });
+      });
+      if (!waited.ok) return waited;
+      if (this.disposed || !this.previews.has(previewId)) return { ok: false, error: "Preview is closed" };
+      return {
+        ok: true,
+        previewId: entry.id,
+        url: entry.url,
+        title: entry.title,
+        loading: entry.loading,
+        viewport: entry.viewport,
+        errors: [...entry.errors],
+        data: waited.data,
+      };
+    }
+
+    const rawResult = await new Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; error: string }>((resolve) => {
+      const timer = setTimeout(() => {
+        entry.pendingActions.delete(requestId);
+        resolve({ ok: false, error: `Preview ${payload.action} timed out` });
+      }, timeoutMs);
+      timer.unref?.();
+      entry.pendingActions.set(requestId, { payload, deadlineMs, resumeOnLoad: false, resolve, timer });
+      try {
+        entry.view.webContents.send("preview-view:action", { requestId, ...payload });
+      } catch {
+        entry.pendingActions.delete(requestId);
+        clearTimeout(timer);
+        resolve({ ok: false, error: "The preview page is not available" });
+      }
+    });
+
+    if (!rawResult.ok) return rawResult;
+
+    if (
+      payload.action === "hover" &&
+      entry.visible &&
+      typeof rawResult.data.x === "number" &&
+      typeof rawResult.data.y === "number"
+    ) {
+      try {
+        entry.view.webContents.sendInputEvent?.({
+          type: "mouseMove",
+          x: Math.round(rawResult.data.x),
+          y: Math.round(rawResult.data.y),
+        });
+      } catch {
+        /* ignore input simulation failures on mock/destroyed views */
+      }
+    }
+
+    if (payload.action === "click" || payload.action === "press") {
+      await new Promise<void>((resolve) => {
+        const beat = setTimeout(resolve, 80);
+        beat.unref?.();
+      });
+      if (!this.disposed && this.previews.has(previewId) && entry.loading) {
+        await this.waitForLoad(previewId, 6_000);
+      }
+    }
+
+    if (this.disposed || !this.previews.has(previewId)) {
+      return { ok: false, error: "Preview is closed" };
+    }
+    return {
+      ok: true,
+      previewId: entry.id,
+      url: entry.url,
+      title: entry.title,
+      loading: entry.loading,
+      viewport: entry.viewport,
+      errors: [...entry.errors],
+      data: rawResult.data,
+    };
+  }
+
   reload(previewId: string): { ok: boolean; error?: string } {
     const entry = this.previews.get(previewId);
     if (!entry || this.disposed) return { ok: false, error: "Preview is closed" };
     try {
+      entry.loading = true;
+      entry.lastLoadError = null;
+      this.emitState(entry);
       entry.view.webContents.reload();
       return { ok: true };
     } catch {
+      entry.loading = false;
+      this.notifyWaiters(entry.loadWaiters);
       return { ok: false, error: "Could not reload the preview" };
     }
   }
@@ -427,22 +1202,50 @@ export class WebPreviewManager {
   close(previewId: string): void {
     const entry = this.previews.get(previewId);
     if (!entry) return;
+    if (!this.disposed && entry.handoff?.terminalId) {
+      const target = this.deps.getTerminalDeliveryTarget(entry.handoff.terminalId);
+      if (target?.kind === "agent" && target.blocked) {
+        void writeToTerminal(this.deps, entry.handoff.terminalId, "\x05\x15/approve deny\r");
+      }
+    }
+    entry.handoff = null;
     this.previews.delete(previewId);
     this.byWebContentsId.delete(entry.view.webContents.id);
-    for (const { event, listener } of entry.listeners) {
+    this.notifyWaiters(entry.loadWaiters);
+    this.notifyWaiters(entry.boundsWaiters);
+    this.teardownView(entry.view, entry.listeners.splice(0), entry.pendingActions, "Preview is closed");
+  }
+
+  private teardownView(
+    view: WebPreviewView,
+    listeners: Array<{ event: string; listener: (...args: unknown[]) => void }>,
+    pendingActions: Map<string, PendingPreviewAction>,
+    pendingError: string,
+  ): void {
+    for (const [reqId, pending] of pendingActions) {
+      clearTimeout(pending.timer);
+      pendingActions.delete(reqId);
+      pending.resolve({ ok: false, error: pendingError });
+    }
+    for (const { event, listener } of listeners) {
       try {
-        entry.view.webContents.removeListener(event, listener);
+        view.webContents.removeListener(event, listener);
       } catch {
         /* the webContents may already be gone */
       }
     }
     try {
-      this.window.contentView.removeChildView(entry.view);
+      this.window.contentView.removeChildView(view);
     } catch {
       /* the window may already be gone */
     }
     try {
-      entry.view.webContents.close();
+      if (view.webContents.isDevToolsOpened?.()) view.webContents.closeDevTools?.();
+    } catch {
+      /* already destroyed */
+    }
+    try {
+      view.webContents.close();
     } catch {
       /* already destroyed */
     }
@@ -459,7 +1262,12 @@ export class WebPreviewManager {
    * pending media plus a bracketed-paste draft; external CLIs receive a
    * private temp PNG path; plain shells are rejected.
    */
-  async sendSelection(previewId: string, terminalId: string, note?: string): Promise<WebPreviewSendResult> {
+  async sendSelection(
+    previewId: string,
+    terminalId: string,
+    note?: string,
+    includeErrors = true,
+  ): Promise<WebPreviewSendResult> {
     if (this.disposed) return { ok: false, attachedImage: false, error: "Web Preview is unavailable" };
     const entry = this.previews.get(previewId);
     if (!entry) return { ok: false, attachedImage: false, error: "Preview is closed" };
@@ -471,6 +1279,7 @@ export class WebPreviewManager {
     const target = this.deps.getTerminalDeliveryTarget(terminalId);
     if (!target) return { ok: false, attachedImage: false, error: "Select an active agent terminal to send visual context" };
     const safeNote = typeof note === "string" ? note : undefined;
+    const errors = includeErrors ? entry.errors : [];
 
     if (target.kind === "agent") {
       if (target.busy) {
@@ -498,7 +1307,7 @@ export class WebPreviewManager {
       if (!attached.ok) {
         return { ok: false, attachedImage: false, error: attached.error ?? "Could not attach the screenshot" };
       }
-      const draft = formatPreviewSelectionDraft({ ...selection.payload, note: safeNote, errors: entry.errors });
+      const draft = formatPreviewSelectionDraft({ ...selection.payload, note: safeNote, errors });
       // The trailing standalone paste-end refreshes AgentTui's pending-image
       // counter; no \r, so the draft is never auto-submitted.
       const written = await writeToTerminal(this.deps, terminalId, `\x1b[200~${draft}\x1b[201~\x1b[201~`);
@@ -516,12 +1325,12 @@ export class WebPreviewManager {
       } catch {
         return { ok: false, attachedImage: false, error: "Could not save the screenshot for the terminal" };
       }
-      this.tempImages.add(path);
+      this.trackTempImage(path);
       const draft = formatPreviewSelectionDraft({
         ...selection.payload,
         note: safeNote,
         imagePath: path,
-        errors: entry.errors,
+        errors,
       });
       const written = await writeToTerminal(this.deps, terminalId, `\x1b[200~${draft}\x1b[201~`);
       if (!written.ok) {
@@ -533,6 +1342,33 @@ export class WebPreviewManager {
     return { ok: false, attachedImage: false, error: "Select an active agent terminal to send visual context" };
   }
 
+  /** Deliver captured console/network errors to a terminal without auto-submitting. */
+  async sendErrors(previewId: string, terminalId: string, note?: string): Promise<WebPreviewSendResult> {
+    if (this.disposed) return { ok: false, attachedImage: false, error: "Web Preview is unavailable" };
+    const entry = this.previews.get(previewId);
+    if (!entry) return { ok: false, attachedImage: false, error: "Preview is closed" };
+    if (entry.errors.length === 0) return { ok: false, attachedImage: false, error: "No preview errors to send" };
+    const target = this.deps.getTerminalDeliveryTarget(terminalId);
+    if (!target || target.kind === "shell") {
+      return { ok: false, attachedImage: false, error: "Select an active agent terminal to send errors" };
+    }
+    if (target.kind === "agent") {
+      if (target.busy) {
+        return { ok: false, attachedImage: false, error: "The agent is busy. Wait for it to finish or stop it, then send." };
+      }
+      if (target.blocked) {
+        return { ok: false, attachedImage: false, error: "The agent is waiting for approval. Answer it, then send." };
+      }
+    }
+    const safeNote = typeof note === "string" ? note : undefined;
+    const draft = formatPreviewErrorsDraft({ url: entry.url, errors: entry.errors, note: safeNote });
+    const written = await writeToTerminal(this.deps, terminalId, `\x1b[200~${draft}\x1b[201~`);
+    if (!written.ok) {
+      return { ok: false, attachedImage: false, error: written.error ?? "Could not write preview errors to the terminal" };
+    }
+    return { ok: true, attachedImage: false };
+  }
+
   /** Close every preview, drop IPC listeners and prune temp screenshots. */
   async dispose(): Promise<void> {
     if (this.disposed) return;
@@ -540,9 +1376,34 @@ export class WebPreviewManager {
     for (const id of [...this.previews.keys()]) this.close(id);
     this.deps.ipcMain.removeListener("preview-view:picked", this.onPicked);
     this.deps.ipcMain.removeListener("preview-view:cancel-inspect", this.onCancelInspect);
+    this.deps.ipcMain.removeListener("preview-view:action-result", this.onActionResult);
     const temps = [...this.tempImages];
     this.tempImages.clear();
     await Promise.all(temps.map((path) => unlink(path).catch(() => {})));
+  }
+
+  private trackTempImage(path: string): void {
+    this.tempImages.add(path);
+    while (this.tempImages.size > MAX_TEMP_IMAGES) {
+      const oldest = this.tempImages.values().next().value;
+      if (oldest === undefined) break;
+      this.tempImages.delete(oldest);
+      void unlink(oldest).catch(() => {});
+    }
+  }
+
+  private async isHostVerified(hostname: string): Promise<boolean> {
+    if (!this.deps.resolveHostError) return true;
+    const key = hostname.trim().toLowerCase();
+    const now = Date.now();
+    const cachedUntil = this.verifiedHosts.get(key);
+    if (cachedUntil !== undefined && cachedUntil > now) return true;
+    if (cachedUntil !== undefined) this.verifiedHosts.delete(key);
+    const err = await this.deps.resolveHostError(key);
+    if (err) return false;
+    this.verifiedHosts.set(key, now + DNS_CACHE_TTL_MS);
+    evictOldest(this.verifiedHosts, MAX_DNS_CACHE);
+    return true;
   }
 
   private configureSession(partition: string, session: WebPreviewSession): void {
@@ -550,11 +1411,62 @@ export class WebPreviewManager {
     this.configuredPartitions.add(partition);
     session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
     session.setPermissionCheckHandler(() => false);
+    session.webRequest.onBeforeRequest?.({ urls: ["http://*/*", "https://*/*"] }, (details, callback) => {
+      if (typeof details.id === "number") {
+        this.requestStarts.set(details.id, Date.now());
+        evictOldest(this.requestStarts, 256);
+      }
+      if (details.resourceType !== "mainFrame" && details.resourceType !== "subFrame") {
+        callback({});
+        return;
+      }
+      if (details.resourceType === "subFrame" && (details.url === "about:blank" || details.url === "about:srcdoc")) {
+        callback({});
+        return;
+      }
+      const normalized = normalizePreviewUrl(details.url);
+      if (!normalized.ok) {
+        callback({ cancel: true });
+        return;
+      }
+      if (details.resourceType === "subFrame" && details.webContentsId !== undefined) {
+        const entry = this.byWebContentsId.get(details.webContentsId);
+        if (entry && isLocalhostPreviewUrl(normalized.url) && !isLocalhostPreviewUrl(entry.url)) {
+          callback({ cancel: true });
+          return;
+        }
+      }
+      const host = new URL(normalized.url).hostname;
+      if (isLocalhostPreviewHostname(host) || !this.deps.resolveHostError) {
+        callback({});
+        return;
+      }
+      void this.isHostVerified(host).then(
+        (ok) => callback(ok ? {} : { cancel: true }),
+        () => callback({ cancel: true }),
+      );
+    });
     session.webRequest.onCompleted({ urls: ["http://*/*", "https://*/*"] }, (details) => {
-      if (!Number.isFinite(details.statusCode) || details.statusCode < 400) return;
+      let durationMs: number | undefined;
+      if (typeof details.id === "number") {
+        const startedAt = this.requestStarts.get(details.id);
+        this.requestStarts.delete(details.id);
+        if (startedAt !== undefined) durationMs = Math.max(0, Date.now() - startedAt);
+      }
       if (details.webContentsId === undefined) return;
       const entry = this.byWebContentsId.get(details.webContentsId);
       if (!entry) return;
+      this.pushNetworkLog(
+        entry,
+        formatPreviewNetworkLogLine({
+          method: details.method,
+          statusCode: details.statusCode,
+          url: details.url,
+          resourceType: details.resourceType,
+          durationMs,
+        }),
+      );
+      if (!Number.isFinite(details.statusCode) || details.statusCode < 400) return;
       this.pushError(
         entry,
         formatPreviewErrorLine({
@@ -562,6 +1474,36 @@ export class WebPreviewManager {
           message: "Request failed",
           url: details.url,
           statusCode: details.statusCode,
+        }),
+      );
+    });
+    session.webRequest.onErrorOccurred?.({ urls: ["http://*/*", "https://*/*"] }, (details) => {
+      let durationMs: number | undefined;
+      if (typeof details.id === "number") {
+        const startedAt = this.requestStarts.get(details.id);
+        this.requestStarts.delete(details.id);
+        if (startedAt !== undefined) durationMs = Math.max(0, Date.now() - startedAt);
+      }
+      if (details.error === "net::ERR_ABORTED") return;
+      if (details.webContentsId === undefined) return;
+      const entry = this.byWebContentsId.get(details.webContentsId);
+      if (!entry) return;
+      this.pushNetworkLog(
+        entry,
+        formatPreviewNetworkLogLine({
+          method: details.method,
+          error: details.error || "FAILED",
+          url: details.url,
+          resourceType: details.resourceType,
+          durationMs,
+        }),
+      );
+      this.pushError(
+        entry,
+        formatPreviewErrorLine({
+          source: "network",
+          message: details.error || "Request failed",
+          url: details.url,
         }),
       );
     });
@@ -580,16 +1522,47 @@ export class WebPreviewManager {
       if (url === null || isAllowedPreviewUrl(url)) return;
       preventEventDefault(args[0]);
     };
+    const blockForeignFrame = (...args: unknown[]) => {
+      const url = navigationUrl(args);
+      if (url === null || url === "about:blank" || url === "about:srcdoc") return;
+      if (!isAllowedPreviewUrl(url)) {
+        preventEventDefault(args[0]);
+        return;
+      }
+      if (isLocalhostPreviewUrl(url) && !isLocalhostPreviewUrl(entry.url)) {
+        preventEventDefault(args[0]);
+      }
+    };
     listen("will-navigate", blockForeignNavigation);
     listen("will-redirect", blockForeignNavigation);
-    listen("will-frame-navigate", blockForeignNavigation);
+    listen("will-frame-navigate", blockForeignFrame);
 
     listen("did-start-loading", () => {
       entry.loading = true;
+      entry.lastLoadError = null;
       this.emitState(entry);
     });
     listen("did-stop-loading", () => {
       entry.loading = false;
+      this.notifyWaiters(entry.loadWaiters);
+      const now = Date.now();
+      for (const [reqId, pending] of [...entry.pendingActions]) {
+        if (!pending.resumeOnLoad) continue;
+        pending.resumeOnLoad = false;
+        const remaining = pending.deadlineMs - now;
+        if (remaining <= 150) continue;
+        try {
+          entry.view.webContents.send("preview-view:action", {
+            requestId: reqId,
+            ...pending.payload,
+            timeoutMs: Math.max(200, remaining - 100),
+          });
+        } catch {
+          clearTimeout(pending.timer);
+          entry.pendingActions.delete(reqId);
+          pending.resolve({ ok: false, error: "The preview page is not available" });
+        }
+      }
       this.emitState(entry);
     });
     listen("page-title-updated", (...args) => {
@@ -599,30 +1572,79 @@ export class WebPreviewManager {
       this.emitState(entry);
     });
     listen("did-navigate", (...args) => {
-      // A new document has a fresh preload; the old inspector is gone.
+      // A new document has a fresh preload; the old inspector and refs are gone.
       entry.inspecting = false;
+      entry.title = "";
+      entry.selection = null;
+      for (const [reqId, pending] of [...entry.pendingActions]) {
+        if (pending.payload.action === "wait") {
+          if (pending.payload.ms === undefined) pending.resumeOnLoad = true;
+          continue;
+        }
+        clearTimeout(pending.timer);
+        entry.pendingActions.delete(reqId);
+        pending.resolve({
+          ok: false,
+          error: `Preview navigated while running ${pending.payload.action}; retry on the new page`,
+        });
+      }
       this.noteNavigated(entry, args[1]);
     });
     listen("did-navigate-in-page", (...args) => {
       if (args[2] === false) return;
+      entry.loading = false;
+      this.notifyWaiters(entry.loadWaiters);
       this.noteNavigated(entry, args[1]);
     });
     listen("did-fail-load", (...args) => {
       if (args[1] === -3) return; // ERR_ABORTED: a superseded load, not a failure
-      const description = typeof args[2] === "string" ? args[2] : "Failed to load";
+      const description = typeof args[2] === "string" && args[2] ? args[2] : "Failed to load";
       const url = typeof args[3] === "string" ? args[3] : undefined;
+      const isMainFrame = args[4] !== false;
+      if (isMainFrame) {
+        entry.lastLoadError = description;
+        entry.loading = false;
+        this.notifyWaiters(entry.loadWaiters);
+      }
       this.pushError(
         entry,
         formatPreviewErrorLine({ source: "load", message: description, ...(url ? { url } : {}) }),
       );
     });
+    listen("render-process-gone", () => {
+      entry.loading = false;
+      entry.inspecting = false;
+      entry.lastLoadError = "Preview page crashed";
+      this.notifyWaiters(entry.loadWaiters);
+      for (const [reqId, pending] of [...entry.pendingActions]) {
+        clearTimeout(pending.timer);
+        entry.pendingActions.delete(reqId);
+        pending.resolve({ ok: false, error: "Preview page crashed; reload or reopen the preview" });
+      }
+      this.pushError(entry, formatPreviewErrorLine({ source: "load", message: "Preview page crashed" }));
+    });
+    listen("devtools-opened", () => {
+      entry.devToolsOpen = true;
+      this.emitState(entry);
+    });
+    listen("devtools-closed", () => {
+      entry.devToolsOpen = false;
+      this.emitState(entry);
+    });
     listen("console-message", (...args) => {
-      const error = readConsoleError(args);
-      if (!error) return;
-      this.pushError(
-        entry,
-        formatPreviewErrorLine({ source: "console", message: error.message, ...(error.url ? { url: error.url } : {}) }),
-      );
+      const consoleEntry = readConsoleEntry(args);
+      if (!consoleEntry) return;
+      this.pushConsoleLog(entry, formatPreviewConsoleLogLine(consoleEntry));
+      if (consoleEntry.level === "error") {
+        this.pushError(
+          entry,
+          formatPreviewErrorLine({
+            source: "console",
+            message: consoleEntry.message,
+            ...(consoleEntry.url ? { url: consoleEntry.url } : {}),
+          }),
+        );
+      }
     });
   }
 
@@ -636,11 +1658,11 @@ export class WebPreviewManager {
 
   private async capturePicked(
     entry: PreviewEntry,
-    payload: { selector: string; tag: string; text: string; rect: WebPreviewRect },
+    payload: { kind: "element" | "region"; selector: string; tag: string; text: string; rect: WebPreviewRect },
   ): Promise<void> {
     let png: Buffer | null = null;
     try {
-      const crop = clampCrop(payload.rect, entry.bounds);
+      const crop = clampCrop(payload.rect, this.viewportBounds(entry));
       const image =
         crop.width > 0 && crop.height > 0
           ? await entry.view.webContents.capturePage(crop)
@@ -654,6 +1676,7 @@ export class WebPreviewManager {
     entry.selection = { payload: { ...payload, url: entry.url }, png };
     this.deps.emitPicked({
       previewId: entry.id,
+      kind: payload.kind,
       selector: payload.selector,
       tag: payload.tag,
       text: payload.text,
@@ -664,6 +1687,20 @@ export class WebPreviewManager {
     this.emitState(entry);
   }
 
+  private notifyWaiters(waiters: Set<() => void>): void {
+    for (const waiter of [...waiters]) waiter();
+  }
+
+  private pushConsoleLog(entry: PreviewEntry, line: string): void {
+    entry.consoleLogs.push(line);
+    while (entry.consoleLogs.length > MAX_PREVIEW_CONSOLE_LOGS) entry.consoleLogs.shift();
+  }
+
+  private pushNetworkLog(entry: PreviewEntry, line: string): void {
+    entry.networkLogs.push(line);
+    while (entry.networkLogs.length > MAX_PREVIEW_NETWORK_LOGS) entry.networkLogs.shift();
+  }
+
   private pushError(entry: PreviewEntry, line: string): void {
     entry.errors.push(line);
     while (entry.errors.length > MAX_PREVIEW_ERRORS) entry.errors.shift();
@@ -672,13 +1709,20 @@ export class WebPreviewManager {
 
   private emitState(entry: PreviewEntry): void {
     if (this.disposed) return;
+    const history = entry.view.webContents.navigationHistory;
     this.deps.emitState({
       previewId: entry.id,
       projectId: entry.projectId,
       url: entry.url,
       title: entry.title,
       loading: entry.loading,
+      ...(history ? { canGoBack: history.canGoBack(), canGoForward: history.canGoForward() } : {}),
+      devToolsOpen: entry.devToolsOpen,
+      persistent: entry.persistent,
+      ...(entry.handoff ? { handoff: { reason: entry.handoff.reason } } : {}),
+      viewport: entry.viewport,
       errorCount: entry.errors.length,
+      errors: [...entry.errors],
       inspecting: entry.inspecting,
       canSend: entry.selection !== null,
       ...(entry.selection === null ? { sendHint: "Inspect an element to send visual context" } : {}),

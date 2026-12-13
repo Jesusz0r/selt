@@ -190,10 +190,20 @@ const bridge: SeltBridge = {
   previewNavigate: (previewId, url) => ipcRenderer.invoke("preview:navigate", previewId, url),
   previewReload: (previewId) => ipcRenderer.invoke("preview:reload", previewId),
   previewClose: (previewId) => ipcRenderer.invoke("preview:close", previewId),
+  previewSetViewport: (previewId, viewport) => ipcRenderer.invoke("preview:set-viewport", previewId, viewport),
   previewSetInspect: (previewId, enabled) => ipcRenderer.invoke("preview:set-inspect", previewId, enabled),
-  previewSendSelection: (previewId, terminalId, note) => ipcRenderer.invoke("preview:send-selection", previewId, terminalId, note),
+  previewSendSelection: (previewId, terminalId, note, includeErrors) =>
+    ipcRenderer.invoke("preview:send-selection", previewId, terminalId, note, includeErrors),
+  previewHistory: (previewId, direction) => ipcRenderer.invoke("preview:history", previewId, direction),
+  previewToggleDevTools: (previewId) => ipcRenderer.invoke("preview:devtools", previewId),
+  previewClearErrors: (previewId) => ipcRenderer.invoke("preview:clear-errors", previewId),
+  previewSendErrors: (previewId, terminalId, note) => ipcRenderer.invoke("preview:send-errors", previewId, terminalId, note),
+  previewClearSession: (previewId) => ipcRenderer.invoke("preview:clear-session", previewId),
+  previewSetPersistent: (previewId, persistent) => ipcRenderer.invoke("preview:set-persistent", previewId, persistent),
+  previewResolveHandoff: (previewId, decision) => ipcRenderer.invoke("preview:resolve-handoff", previewId, decision),
   onPreviewState: (cb) => bindPushEvent("preview:state", cb),
   onPreviewOpenTab: (cb) => bindPushEvent("preview:open-tab", cb),
+  onPreviewCloseTab: (cb) => bindPushEvent("preview:close-tab", cb),
   onPreviewPicked: (cb) => bindPushEvent("preview:picked", cb),
 
   // ---- file explorer ----

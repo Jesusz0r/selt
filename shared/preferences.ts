@@ -186,6 +186,24 @@ export function recordRecentFile(previous: readonly RecentFile[], projectId: str
   return sanitizeRecentFiles([{ projectId: cleanProject, relPath: cleanRel }, ...previous]);
 }
 
+const MAX_PERSIST_PREVIEW_PROJECTS = 64;
+const VALID_PERSIST_KEY = /^[a-zA-Z0-9._-]+$/;
+
+function sanitizePreviewPersistProjects(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed || trimmed.length > 128 || !VALID_PERSIST_KEY.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+    if (result.length >= MAX_PERSIST_PREVIEW_PROJECTS) break;
+  }
+  return result;
+}
+
 export function normalizeAppPreferences(raw: unknown): AppPreferences {
   const defaults = defaultAppPreferences();
   const input = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
@@ -214,6 +232,7 @@ export function normalizeAppPreferences(raw: unknown): AppPreferences {
     companionBindMode: input.companionBindMode === "loopback" || input.companionBindMode === "tailscale"
       ? input.companionBindMode : defaults.companionBindMode,
     companionPort: sanitizeCompanionPort(input.companionPort, defaults.companionPort),
+    previewPersistProjects: sanitizePreviewPersistProjects(input.previewPersistProjects),
   };
 }
 

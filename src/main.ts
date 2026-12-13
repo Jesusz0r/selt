@@ -268,7 +268,9 @@ function applySharedEditorHooks(editor: EditorManagerInstance, projectId: string
     previewProjects.delete(previewId);
     void window.selt.previewClose(previewId).catch(() => undefined);
   };
-  editor.onSendWebPreviewSelection = (previewId, note) => sendPreviewSelection(previewId, note);
+  editor.onSendWebPreviewSelection = (previewId, note, includeErrors) =>
+    sendPreviewSelection(previewId, note, includeErrors);
+  editor.onSendWebPreviewErrors = (previewId, note) => sendPreviewErrors(previewId, note);
 }
 
 /** Remove a closed project's tab, editor view, and panes. */
@@ -371,18 +373,9 @@ function setActiveProject(projectId: string | null): void {
   for (const item of projectViews.values()) {
     const active = item.id === activeProjectId;
     item.editorEl.style.display = active ? "" : "none";
-    // One native preview view is global: background projects must hide it,
-    // and the active project re-measures its visible tab.
-    if (item.editorMgr) {
-      if (active) {
-        // A switch while an overlay is open must carry the suspension state
-        // to the newly displayed editor, not just re-measure it.
-        item.editorMgr.setWebPreviewSuspended(previewSuspension.isSuspended);
-        item.editorMgr.syncWebPreviewBounds();
-      } else {
-        item.editorMgr.hideWebPreviewView();
-      }
-    }
+    // One native preview view is global: background projects must hide it
+    // before layout settles; the active project re-measures afterward.
+    if (!active) item.editorMgr?.hideWebPreviewView();
   }
   projectRail.setActive(activeProjectId);
   syncProjectPanelControls(!noProject);
@@ -400,6 +393,10 @@ function setActiveProject(projectId: string | null): void {
   layout.syncEditorMinimizedForProject();
   drainPendingToolTargets(activeProjectId);
   layout.fitPanes();
+  if (view?.editorMgr) {
+    view.editorMgr.setWebPreviewSuspended(previewSuspension.isSuspended);
+    view.editorMgr.showWebPreviewView();
+  }
   timelinePane.invalidateJumps();
   updateEditorLock();
 }
@@ -2167,33 +2164,28 @@ function modalOverlayOpen(): boolean {
   return false;
 }
 
-function floatingOverlayOpen(): boolean {
-  if (document.querySelector(".context-menu, .terminal-menu, .tab-grabbed")) return true;
-  const find = document.querySelector(".terminal-find") as HTMLElement | null;
-  if (find && !find.hidden) return true;
-  const toasts = document.querySelector(".toast-container");
-  return !!toasts && toasts.childElementCount > 0;
+function menuOverlapsRightPane(menu: Element): boolean {
+  if (menu instanceof HTMLElement && (menu.hidden || menu.style.display === "none")) return false;
+  const rightRect = rightPaneEl.getBoundingClientRect();
+  if (rightRect.width < 1 || rightRect.height < 1) return false;
+  const rect = menu.getBoundingClientRect();
+  if (rect.width < 1 || rect.height < 1) return false;
+  return rect.right > rightRect.left && rect.left < rightRect.right && rect.bottom > rightRect.top && rect.top < rightRect.bottom;
 }
 
-/** Follow the toast stack (it is created lazily and may be recreated). */
-let toastStack: Element | null = null;
-let toastStackObserver: MutationObserver | null = null;
-function syncToastStackObserver(): void {
-  const stack = document.querySelector(".toast-container");
-  if (stack === toastStack) return;
-  toastStackObserver?.disconnect();
-  toastStackObserver = null;
-  toastStack = stack;
-  if (!stack) return;
-  toastStackObserver = new MutationObserver(syncOverlayReasons);
-  toastStackObserver.observe(stack, { childList: true });
+function floatingOverlayOpen(): boolean {
+  if (document.querySelector(".tab-grabbed")) return true;
+  for (const menu of document.querySelectorAll(".context-menu, .terminal-menu")) {
+    if (menuOverlapsRightPane(menu)) return true;
+  }
+  return false;
 }
 
 function syncOverlayReasons(): void {
   setSuspensionReason("modal", modalOverlayOpen());
   setSuspensionReason("splash", document.getElementById("splash") !== null);
   setSuspensionReason("floating", floatingOverlayOpen());
-  syncToastStackObserver();
+  setSuspensionReason("layout", previewOccludedByLayout());
 }
 
 const modalOverlayObserver = new MutationObserver(syncOverlayReasons);
@@ -2208,19 +2200,17 @@ if (modalRoot) {
 }
 const floatingOverlayObserver = new MutationObserver(syncOverlayReasons);
 floatingOverlayObserver.observe(document.body, { childList: true });
-const hiddenAttributeObserver = new MutationObserver(syncOverlayReasons);
-hiddenAttributeObserver.observe(document.body, { attributes: true, attributeFilter: ["hidden"], subtree: true });
 const tabDragObserver = new MutationObserver(syncOverlayReasons);
 for (const strip of [termTabsList, projectTabsEl]) {
   tabDragObserver.observe(strip, { childList: true, attributes: true, attributeFilter: ["class"] });
 }
+window.addEventListener("resize", syncOverlayReasons);
 syncOverlayReasons();
 window.addEventListener("unload", () => {
   modalOverlayObserver.disconnect();
   floatingOverlayObserver.disconnect();
-  hiddenAttributeObserver.disconnect();
   tabDragObserver.disconnect();
-  toastStackObserver?.disconnect();
+  window.removeEventListener("resize", syncOverlayReasons);
 }, { once: true });
 
 // File-menu commands + layout/toggle commands
@@ -3035,7 +3025,12 @@ function syncExplorerChanged(): void {
 // -------------------------------------------------------------- web preview --
 
 /** Show one preview tab from the newest known state, creating the entry when absent. */
-function showWebPreviewTab(view: ProjectView, previewId: string, url: string): void {
+function showWebPreviewTab(
+  view: ProjectView,
+  previewId: string,
+  url: string,
+  opts?: { activateView?: boolean },
+): void {
   previewProjects.set(previewId, view.id);
   // The manager pushes state before the open reply can land; share one map
   // so the tab starts from the newest known state either way.
@@ -3045,12 +3040,15 @@ function showWebPreviewTab(view: ProjectView, previewId: string, url: string): v
     url,
     title: "",
     loading: true,
+    viewport: "desktop" as const,
     errorCount: 0,
     inspecting: false,
     canSend: false,
   };
   previewStates.set(previewId, state);
-  (view.editorMgr ?? ensureProjectEditor(view)).openWebPreview(state);
+  const editorMgr = view.editorMgr ?? ensureProjectEditor(view);
+  if (opts?.activateView !== false) editorMgr.setWebPreviewSuspended(previewSuspension.isSuspended);
+  editorMgr.openWebPreview(state, opts);
 }
 
 /** Open a localhost preview for the active project's selected workspace. */
@@ -3072,19 +3070,36 @@ function openWebPreview(rawUrl: string): void {
       return;
     }
     if (projectViews.get(view.id) !== view) return;
-    showWebPreviewTab(view, result.previewId, result.url);
     layout.revealEditor();
+    showWebPreviewTab(view, result.previewId, result.url);
   }).catch((error) => toast(`could not open the web preview: ${(error as Error).message}`, "warning"));
 }
 
 /** Deliver a staged selection to the active terminal (agent, CLI, or shell). */
-async function sendPreviewSelection(previewId: string, note: string): Promise<WebPreviewSendResult> {
+async function sendPreviewSelection(
+  previewId: string,
+  note: string,
+  includeErrors = true,
+): Promise<WebPreviewSendResult> {
   const terminalId = activeId;
   if (!terminalId || !panes.has(terminalId)) {
     return { ok: false, attachedImage: false, error: "Select an active terminal first" };
   }
   try {
-    return await window.selt.previewSendSelection(previewId, terminalId, note || undefined);
+    return await window.selt.previewSendSelection(previewId, terminalId, note || undefined, includeErrors);
+  } catch (error) {
+    return { ok: false, attachedImage: false, error: (error as Error).message };
+  }
+}
+
+/** Deliver captured console/network errors to the active terminal. */
+async function sendPreviewErrors(previewId: string, note: string): Promise<WebPreviewSendResult> {
+  const terminalId = activeId;
+  if (!terminalId || !panes.has(terminalId)) {
+    return { ok: false, attachedImage: false, error: "Select an active terminal first" };
+  }
+  try {
+    return await window.selt.previewSendErrors(previewId, terminalId, note || undefined);
   } catch (error) {
     return { ok: false, attachedImage: false, error: (error as Error).message };
   }
@@ -3102,14 +3117,21 @@ window.selt.onPreviewOpenTab((payload) => {
     await ensureEditorModule();
     const view = projectViews.get(payload.projectId);
     if (!view) return;
-    showWebPreviewTab(view, payload.previewId, payload.url);
-    layout.revealEditor();
+    const isActive = view.id === activeProjectId;
+    if (isActive) layout.revealEditor();
+    showWebPreviewTab(view, payload.previewId, payload.url, { activateView: isActive });
   })();
 });
 
 window.selt.onPreviewPicked((picked) => {
   const projectId = previewProjects.get(picked.previewId);
   if (projectId) projectViews.get(projectId)?.editorMgr?.showWebPreviewPicked(picked);
+});
+
+window.selt.onPreviewCloseTab((payload) => {
+  previewStates.delete(payload.previewId);
+  previewProjects.delete(payload.previewId);
+  projectViews.get(payload.projectId)?.editorMgr?.closeWebPreview(payload.previewId);
 });
 
 window.selt.onFolderOpened((e) => {

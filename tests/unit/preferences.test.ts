@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppPreferencesStore } from "../../electron/preferences.ts";
 import { syncParentDir } from "../../shared/fsync.ts";
+import { normalizeAppPreferences } from "../../shared/preferences.ts";
 import { defaultAppPreferences } from "../../shared/types.ts";
 
 const tempFileSync = vi.hoisted(() => vi.fn());
@@ -94,5 +95,12 @@ describe("AppPreferencesStore", () => {
     await store.load();
     await expect(store.save(defaultAppPreferences())).rejects.toThrow(/unreadable|reset is confirmed/);
     expect((await stat(filePath)).isDirectory()).toBe(true);
+  });
+
+  it("sanitizes previewPersistProjects in preferences normalization", () => {
+    const prefs = normalizeAppPreferences({
+      previewPersistProjects: ["proj-a", "proj-a", "invalid/slash", "", "  proj_b.1  ", 42],
+    });
+    expect(prefs.previewPersistProjects).toEqual(["proj-a", "proj_b.1"]);
   });
 });

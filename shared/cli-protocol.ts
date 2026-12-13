@@ -3,18 +3,66 @@
  * server. Pure TypeScript: no Electron, no filesystem, no socket I/O.
  */
 import { isAbsolute, resolve, sep } from "node:path";
-import type { VerifyState } from "./types.ts";
+import type { VerifyState, WebPreviewViewport } from "./types.ts";
+import type { PreviewGetProperty, PreviewLogKind, PreviewScrollDirection } from "./web-preview.ts";
 
 /** One newline-delimited JSON message, request or response. */
-export const MAX_CLI_MESSAGE_BYTES = 64 * 1024;
+export const MAX_CLI_MESSAGE_BYTES = 128 * 1024;
 
 export const CLI_SUBCOMMANDS = ["open", "verify", "preview", "attention"] as const;
 export type CliSubcommand = (typeof CLI_SUBCOMMANDS)[number];
 
+export const CLI_PREVIEW_ACTIONS = [
+  "open",
+  "reload",
+  "status",
+  "screenshot",
+  "viewport",
+  "close",
+  "snapshot",
+  "click",
+  "fill",
+  "type",
+  "press",
+  "wait",
+  "get",
+  "scroll",
+  "hover",
+  "back",
+  "forward",
+  "logs",
+  "handoff",
+] as const;
+export type CliPreviewAction = (typeof CLI_PREVIEW_ACTIONS)[number];
+
 export type CliCommandRequest =
   | { type: "open"; target: string; cwd: string; noFocus?: boolean; terminalId?: string }
   | { type: "verify"; cwd: string; wait?: boolean; json?: boolean; terminalId?: string }
-  | { type: "preview"; url: string; cwd: string; terminalId?: string }
+  | {
+      type: "preview";
+      action?: CliPreviewAction;
+      url?: string;
+      previewId?: string;
+      viewport?: WebPreviewViewport;
+      clearErrors?: boolean;
+      selector?: string;
+      text?: string;
+      key?: string;
+      ms?: number;
+      property?: PreviewGetProperty;
+      direction?: PreviewScrollDirection;
+      amount?: number;
+      kind?: PreviewLogKind;
+      clear?: boolean;
+      reason?: string;
+      interactive?: boolean;
+      compact?: boolean;
+      urls?: boolean;
+      expectedOrigin?: string;
+      noFocus?: boolean;
+      cwd: string;
+      terminalId?: string;
+    }
   | { type: "attention"; json?: boolean };
 
 export interface CliRequestEnvelope {

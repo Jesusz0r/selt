@@ -14,10 +14,20 @@ import { join } from "node:path";
 import { durableAtomicWrite } from "../shared/durable-write.ts";
 import { isRecord } from "../shared/guards.ts";
 import {
+  CLI_PREVIEW_ACTIONS,
   MAX_CLI_MESSAGE_BYTES,
   type CliCommandRequest,
+  type CliPreviewAction,
   type CliResponseEnvelope,
 } from "../shared/cli-protocol.ts";
+import {
+  PREVIEW_GET_PROPERTIES,
+  PREVIEW_LOG_KINDS,
+  PREVIEW_SCROLL_DIRECTIONS,
+  type PreviewGetProperty,
+  type PreviewLogKind,
+  type PreviewScrollDirection,
+} from "../shared/web-preview.ts";
 
 /** macOS `sun_path` is 104 bytes including the terminator. */
 const MAX_SOCKET_PATH_BYTES = 100;
@@ -61,15 +71,115 @@ function parseCommand(value: unknown): CliCommandRequest | null {
         ...(value.json !== undefined ? { json: value.json } : {}),
         ...(value.terminalId !== undefined ? { terminalId: value.terminalId } : {}),
       };
-    case "preview":
-      if (typeof value.url !== "string" || typeof value.cwd !== "string") return null;
+    case "preview": {
+      if (typeof value.cwd !== "string") return null;
+      let action: CliPreviewAction = "open";
+      if (value.action !== undefined) {
+        if (typeof value.action !== "string" || !(CLI_PREVIEW_ACTIONS as readonly string[]).includes(value.action)) {
+          return null;
+        }
+        action = value.action as CliPreviewAction;
+      }
+      const optBoundedStr = (raw: unknown, max: number, allowEmpty = false): string | undefined | null => {
+        if (raw === undefined) return undefined;
+        if (typeof raw !== "string" || raw.length > max || /\0/.test(raw)) return null;
+        if (!allowEmpty && raw.trim() === "") return null;
+        return raw;
+      };
       if (value.terminalId !== undefined && typeof value.terminalId !== "string") return null;
+      const previewId = optBoundedStr(value.previewId, 128);
+      if (previewId === null) return null;
+      if (value.clearErrors !== undefined && typeof value.clearErrors !== "boolean") return null;
+      if (value.url !== undefined && typeof value.url !== "string") return null;
+      if (value.viewport !== undefined && value.viewport !== "desktop" && value.viewport !== "tablet" && value.viewport !== "mobile") return null;
+      const selector = optBoundedStr(value.selector, 2_000);
+      if (selector === null) return null;
+      const text = optBoundedStr(value.text, 10_000, true);
+      if (text === null) return null;
+      const key = optBoundedStr(value.key, 80);
+      if (key === null) return null;
+      const expectedOrigin = optBoundedStr(value.expectedOrigin, 256);
+      if (expectedOrigin === null) return null;
+      if (value.ms !== undefined && (typeof value.ms !== "number" || !Number.isSafeInteger(value.ms) || value.ms < 1 || value.ms > 20_000)) {
+        return null;
+      }
+      if (value.amount !== undefined && (typeof value.amount !== "number" || !Number.isSafeInteger(value.amount) || value.amount < 1 || value.amount > 10_000)) {
+        return null;
+      }
+      let property: PreviewGetProperty | undefined;
+      if (value.property !== undefined) {
+        if (typeof value.property !== "string" || !(PREVIEW_GET_PROPERTIES as readonly string[]).includes(value.property)) {
+          return null;
+        }
+        property = value.property as PreviewGetProperty;
+      }
+      let direction: PreviewScrollDirection | undefined;
+      if (value.direction !== undefined) {
+        if (typeof value.direction !== "string" || !(PREVIEW_SCROLL_DIRECTIONS as readonly string[]).includes(value.direction)) {
+          return null;
+        }
+        direction = value.direction as PreviewScrollDirection;
+      }
+      let kind: PreviewLogKind | undefined;
+      if (value.kind !== undefined) {
+        if (typeof value.kind !== "string" || !(PREVIEW_LOG_KINDS as readonly string[]).includes(value.kind)) {
+          return null;
+        }
+        kind = value.kind as PreviewLogKind;
+      }
+      if (value.clear !== undefined && typeof value.clear !== "boolean") return null;
+      const reason = optBoundedStr(value.reason, 400);
+      if (reason === null) return null;
+      if (value.interactive !== undefined && typeof value.interactive !== "boolean") return null;
+      if (value.compact !== undefined && typeof value.compact !== "boolean") return null;
+      if (value.urls !== undefined && typeof value.urls !== "boolean") return null;
+      if (value.noFocus !== undefined && typeof value.noFocus !== "boolean") return null;
+
+      if (action === "open" && typeof value.url !== "string") return null;
+      if (action === "viewport" && value.viewport !== "desktop" && value.viewport !== "tablet" && value.viewport !== "mobile") return null;
+      if (action === "click" && selector === undefined) return null;
+      if (action === "hover" && selector === undefined) return null;
+      if (action === "scroll" && direction === undefined && selector === undefined) return null;
+      if (action === "fill" && (selector === undefined || text === undefined)) return null;
+      if (action === "type" && (selector === undefined || text === undefined || text.trim() === "")) return null;
+      if (action === "press" && key === undefined) return null;
+      if (action === "wait") {
+        const waitArgs = [value.ms !== undefined, selector !== undefined, text !== undefined && text.trim() !== ""];
+        if (text !== undefined && text.trim() === "") return null;
+        if (waitArgs.filter(Boolean).length !== 1) return null;
+      }
+      if (action === "get") {
+        if (!property) return null;
+        if ((property === "text" || property === "html" || property === "value") && selector === undefined) return null;
+      }
+      if (action === "handoff" && value.clear !== true && reason === undefined) return null;
+
       return {
         type: "preview",
-        url: value.url,
+        action,
         cwd: value.cwd,
+        ...(value.url !== undefined ? { url: value.url } : {}),
+        ...(previewId !== undefined ? { previewId } : {}),
+        ...(value.viewport !== undefined ? { viewport: value.viewport } : {}),
+        ...(value.clearErrors !== undefined ? { clearErrors: value.clearErrors } : {}),
+        ...(selector !== undefined ? { selector } : {}),
+        ...(text !== undefined ? { text } : {}),
+        ...(key !== undefined ? { key } : {}),
+        ...(value.ms !== undefined ? { ms: value.ms } : {}),
+        ...(property !== undefined ? { property } : {}),
+        ...(direction !== undefined ? { direction } : {}),
+        ...(value.amount !== undefined ? { amount: value.amount } : {}),
+        ...(kind !== undefined ? { kind } : {}),
+        ...(value.clear !== undefined ? { clear: value.clear } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        ...(value.interactive !== undefined ? { interactive: value.interactive } : {}),
+        ...(value.compact !== undefined ? { compact: value.compact } : {}),
+        ...(value.urls !== undefined ? { urls: value.urls } : {}),
+        ...(expectedOrigin !== undefined ? { expectedOrigin } : {}),
+        ...(value.noFocus !== undefined ? { noFocus: value.noFocus } : {}),
         ...(value.terminalId !== undefined ? { terminalId: value.terminalId } : {}),
       };
+    }
     case "attention":
       if (value.json !== undefined && typeof value.json !== "boolean") return null;
       return { type: "attention", ...(value.json !== undefined ? { json: value.json } : {}) };
@@ -230,7 +340,12 @@ export class CliControlServer {
     };
     const reply = (response: CliResponseEnvelope): void => {
       if (socket.destroyed) return;
-      socket.end(`${JSON.stringify(response)}\n`);
+      const payload = `${JSON.stringify(response)}\n`;
+      if (Buffer.byteLength(payload, "utf8") > MAX_CLI_MESSAGE_BYTES) {
+        socket.end(`${JSON.stringify({ ok: false, exitCode: 1, error: "Response exceeded protocol size limit" })}\n`);
+        return;
+      }
+      socket.end(payload);
     };
 
     socket.once("close", () => {

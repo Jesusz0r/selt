@@ -12,7 +12,7 @@ storage + `/resume` replay, reclamation hysteresis + summarization with
 handoff chaining + emergency overflow + truncate last resort, executable
 stubs + structured inventories, waste attribution with models.dev pricing,
 two-role routing map, bounded concurrency, cwd jail, grep/glob, unique first-occurrence
-edit (replace_all), interruptible bash (optional `timeout_s`), per-turn `[meter]` resource line, web_search, fetch, skill
+edit (replace_all), interruptible bash (optional `timeout_s`), per-turn `[meter]` resource line, web_search, fetch, preview, skill
 index, prefix `cache_control` on tools and system (`{ type: "ephemeral" }` with no `ttl`; Anthropic default is 5 minutes), last history-block cache pin, GPT-5.6 explicit prompt cache, leading `developer` input item for OpenAI-family Responses system prompts (with Codex keeping a minimal `instructions` stub), session `prompt_cache_key` by model family,
 429 and network retry, model-aware `/effort`, live provider reasoning, request-only working-set overlay,
 traces, provider auth, live model list, full-screen TUI, Selt sidecar host contract, core worldline session slice,

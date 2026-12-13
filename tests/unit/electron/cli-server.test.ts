@@ -185,12 +185,17 @@ describe("main CLI wiring", () => {
     expect(span("function candidateEnv(", "function verifyEnv(")).not.toContain("SELT_CLI_");
   });
 
-  it("rejects non-localhost URLs for the preview subcommand", () => {
-    expect(normalizePreviewUrl("https://example.com")).toEqual({
-      ok: false,
-      error: "Only localhost preview URLs are allowed",
-    });
+  it("allows localhost and public external https URLs while rejecting insecure or SSRF URLs", () => {
+    expect(normalizePreviewUrl("https://example.com").ok).toBe(true);
     expect(normalizePreviewUrl("http://localhost:5173").ok).toBe(true);
+    expect(normalizePreviewUrl("http://example.com")).toEqual({
+      ok: false,
+      error: "External preview URLs must use https://",
+    });
+    expect(normalizePreviewUrl("https://169.254.169.254")).toEqual({
+      ok: false,
+      error: "Preview URL host is not allowed",
+    });
   });
 });
 
@@ -227,10 +232,22 @@ describe("CliControlServer", () => {
     expect(response).toEqual({ ok: false, exitCode: 2, error: "Invalid request" });
   });
 
-  it("caps requests at 64 KiB", async () => {
-    const { server } = await startServer();
+  it("caps requests and oversized responses at MAX_CLI_MESSAGE_BYTES", async () => {
+    const { server } = await startServer({
+      preview: async () => ({
+        ok: true,
+        exitCode: 0,
+        data: { huge: "x".repeat(MAX_CLI_MESSAGE_BYTES) },
+      }),
+    });
     const reply = await rawRequest(server.socketPath, Buffer.alloc(MAX_CLI_MESSAGE_BYTES + 1, "a"));
     expect(JSON.parse(reply.trim())).toEqual({ ok: false, exitCode: 2, error: "Request too large" });
+
+    const oversized = await sendCliRequest(
+      { socketPath: server.socketPath, token: server.token },
+      { type: "preview", action: "status", cwd: "/work" },
+    );
+    expect(oversized).toEqual({ ok: false, exitCode: 1, error: "Response exceeded protocol size limit" });
   });
 
   it("lets a slow handler finish after the request line is read", async () => {
@@ -336,11 +353,11 @@ describe("runCliClient over the control socket", () => {
   });
 
   it("sends preview with the url", async () => {
-    const urls: string[] = [];
+    const urls: Array<string | undefined> = [];
     const { server } = await startServer({
       preview: async (req) => {
         urls.push(req.url);
-        return { ok: true, exitCode: 0, message: `preview ${req.url}` };
+        return { ok: true, exitCode: 0, message: `preview ${req.url ?? ""}` };
       },
     });
     const io = capture();
@@ -405,5 +422,64 @@ describe("runCliClient over the control socket", () => {
     const bad = capture();
     expect(await runCliClient(["verify", "--bogus"], { stdout: bad.stdout, stderr: bad.stderr })).toBe(2);
     expect(bad.err()).toContain("Unknown option");
+  });
+
+  it("validates structured preview actions over the control socket", async () => {
+    const seen: CliCommandRequest[] = [];
+    const { server } = await startServer({
+      preview: async (req) => {
+        seen.push(req);
+        return { ok: true, exitCode: 0, data: { action: req.action } };
+      },
+    });
+
+    for (const command of [
+      { type: "preview", action: "open", url: "http://localhost:3000/", noFocus: true, cwd: "/work" },
+      { type: "preview", action: "reload", previewId: "p1", clearErrors: true, cwd: "/work" },
+      { type: "preview", action: "status", previewId: "p1", clearErrors: false, cwd: "/work" },
+      { type: "preview", action: "screenshot", previewId: "p1", selector: "#card", cwd: "/work" },
+      { type: "preview", action: "viewport", previewId: "p1", viewport: "mobile", cwd: "/work" },
+      { type: "preview", action: "viewport", previewId: "p1", viewport: "tablet", cwd: "/work" },
+      { type: "preview", action: "snapshot", previewId: "p1", interactive: true, compact: true, urls: false, cwd: "/work" },
+      { type: "preview", action: "click", previewId: "p1", selector: "@e1", expectedOrigin: "http://localhost:3000", cwd: "/work" },
+      { type: "preview", action: "hover", previewId: "p1", selector: "@e1", cwd: "/work" },
+      { type: "preview", action: "scroll", previewId: "p1", direction: "down", amount: 400, cwd: "/work" },
+      { type: "preview", action: "scroll", previewId: "p1", selector: "#section", cwd: "/work" },
+      { type: "preview", action: "fill", previewId: "p1", selector: "@e2", text: "alice@example.com", cwd: "/work" },
+      { type: "preview", action: "type", previewId: "p1", selector: "@e2", text: "abc", cwd: "/work" },
+      { type: "preview", action: "press", previewId: "p1", key: "Enter", cwd: "/work" },
+      { type: "preview", action: "wait", previewId: "p1", ms: 250, cwd: "/work" },
+      { type: "preview", action: "get", previewId: "p1", property: "title", cwd: "/work" },
+      { type: "preview", action: "logs", previewId: "p1", kind: "network", clear: true, cwd: "/work" },
+      { type: "preview", action: "handoff", previewId: "p1", reason: "Complete 2FA login", cwd: "/work" },
+      { type: "preview", action: "handoff", previewId: "p1", clear: true, cwd: "/work" },
+      { type: "preview", action: "back", previewId: "p1", cwd: "/work" },
+      { type: "preview", action: "forward", previewId: "p1", cwd: "/work" },
+      { type: "preview", action: "close", previewId: "p1", cwd: "/work" },
+    ] satisfies CliCommandRequest[]) {
+      const res = await sendCliRequest({ socketPath: server.socketPath, token: server.token }, command);
+      expect(res.ok).toBe(true);
+    }
+    expect(seen).toHaveLength(22);
+
+    for (const invalid of [
+      { type: "preview", action: "bogus", cwd: "/work" },
+      { type: "preview", action: "open", cwd: "/work" },
+      { type: "preview", action: "viewport", viewport: "watch", cwd: "/work" },
+      { type: "preview", action: "click", cwd: "/work" },
+      { type: "preview", action: "hover", cwd: "/work" },
+      { type: "preview", action: "scroll", cwd: "/work" },
+      { type: "preview", action: "scroll", direction: "diagonal", cwd: "/work" },
+      { type: "preview", action: "logs", kind: "invalid", cwd: "/work" },
+      { type: "preview", action: "handoff", cwd: "/work" },
+      { type: "preview", action: "fill", selector: "@e1", cwd: "/work" },
+      { type: "preview", action: "type", selector: "@e1", text: "   ", cwd: "/work" },
+      { type: "preview", action: "wait", ms: 100, text: "ready", cwd: "/work" },
+      { type: "preview", action: "get", property: "text", cwd: "/work" },
+      { type: "preview", action: "open", url: "http://localhost:3000/", noFocus: "yes", cwd: "/work" },
+    ]) {
+      const raw = await rawRequest(server.socketPath, `${JSON.stringify({ token: server.token, command: invalid })}\n`);
+      expect(JSON.parse(raw)).toMatchObject({ ok: false, exitCode: 2, error: "Invalid request" });
+    }
   });
 });

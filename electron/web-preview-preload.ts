@@ -7,6 +7,9 @@
  * and the result crosses to main as plain JSON on a one-way channel.
  */
 import { ipcRenderer } from "electron";
+import { PreviewDomRefStore, runPreviewDomAction, type PreviewDomActionPayload } from "./web-preview-dom.js";
+
+const refStore = new PreviewDomRefStore();
 
 const HIGHLIGHT_STYLE = {
   position: "fixed",
@@ -25,6 +28,10 @@ const HIGHLIGHT_STYLE = {
 let inspecting = false;
 let highlightHost: HTMLDivElement | null = null;
 let highlightBox: HTMLDivElement | null = null;
+let dragging = false;
+let dragMoved = false;
+let dragStart: { x: number; y: number } | null = null;
+let dragTarget: Element | null = null;
 
 /** Prefer the platform escaper; fall back to CSS identifier escaping. */
 function escapeIdentifier(value: string): string {
@@ -75,17 +82,132 @@ function elementFromTarget(target: EventTarget | null): Element | null {
   return target;
 }
 
+function installClickSwallow(): void {
+  const swallow = (e: MouseEvent): void => {
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    cleanup();
+  };
+  const cleanup = (): void => {
+    document.removeEventListener("click", swallow, true);
+    clearTimeout(timer);
+  };
+  document.addEventListener("click", swallow, true);
+  const timer = setTimeout(cleanup, 120);
+}
+
+function resetDrag(): void {
+  dragging = false;
+  dragMoved = false;
+  dragStart = null;
+  dragTarget = null;
+}
+
+function onBlur(): void {
+  if (!inspecting || !dragging) return;
+  resetDrag();
+  if (highlightBox) highlightBox.style.display = "none";
+}
+
+function onDragStart(event: DragEvent): void {
+  if (!inspecting) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+function onMouseDown(event: MouseEvent): void {
+  if (!inspecting || event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation();
+  dragging = true;
+  dragMoved = false;
+  dragStart = { x: event.clientX, y: event.clientY };
+  dragTarget = elementFromTarget(event.target);
+}
+
 function onMouseMove(event: MouseEvent): void {
   if (!inspecting || !highlightBox) return;
+  if (dragging && (event.buttons & 1) === 0) {
+    resetDrag();
+  }
+  if (dragging && dragStart) {
+    const dx = event.clientX - dragStart.x;
+    const dy = event.clientY - dragStart.y;
+    const x = Math.min(dragStart.x, event.clientX);
+    const y = Math.min(dragStart.y, event.clientY);
+    const width = Math.abs(dx);
+    const height = Math.abs(dy);
+    if (!dragMoved && Math.hypot(dx, dy) >= 10) dragMoved = true;
+    if (dragMoved) {
+      const style = highlightBox.style;
+      style.display = "block";
+      style.border = "2px dashed #7aa2f7";
+      style.left = `${x}px`;
+      style.top = `${y}px`;
+      style.width = `${width}px`;
+      style.height = `${height}px`;
+      return;
+    }
+  }
   const element = elementFromTarget(event.target);
   if (!element) return;
   const rect = element.getBoundingClientRect();
   const style = highlightBox.style;
   style.display = "block";
+  style.border = "2px solid #7aa2f7";
   style.left = `${rect.x}px`;
   style.top = `${rect.y}px`;
   style.width = `${rect.width}px`;
   style.height = `${rect.height}px`;
+}
+
+function onMouseUp(event: MouseEvent): void {
+  if (!inspecting || !dragging || event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation();
+  const start = dragStart;
+  const target = dragTarget;
+  const moved = dragMoved;
+  const x = start ? Math.min(start.x, event.clientX) : event.clientX;
+  const y = start ? Math.min(start.y, event.clientY) : event.clientY;
+  const width = start ? Math.abs(event.clientX - start.x) : 0;
+  const height = start ? Math.abs(event.clientY - start.y) : 0;
+
+  installClickSwallow();
+
+  if (moved && width >= 8 && height >= 8) {
+    stopInspect();
+    const pointed = document.elementFromPoint(x + width / 2, y + height / 2);
+    const contextEl = pointed instanceof Element ? pointed : target;
+    const payload = {
+      kind: "region" as const,
+      selector: contextEl ? computeSelector(contextEl) : "body",
+      tag: "region",
+      text: contextEl ? (contextEl instanceof HTMLElement ? contextEl.innerText : contextEl.textContent ?? "").slice(0, 300) : "",
+      rect: { x, y, width, height },
+    };
+    ipcRenderer.send("preview-view:picked", payload);
+    return;
+  }
+
+  const element = elementFromTarget(event.target) ?? target;
+  if (!element) {
+    resetDrag();
+    return;
+  }
+  const rect = element.getBoundingClientRect();
+  const payload = {
+    kind: "element" as const,
+    selector: computeSelector(element),
+    tag: element.tagName.toLowerCase(),
+    text: (element instanceof HTMLElement ? element.innerText : element.textContent ?? "").slice(0, 300),
+    rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+  };
+  stopInspect();
+  ipcRenderer.send("preview-view:picked", payload);
 }
 
 function onClick(event: MouseEvent): void {
@@ -97,6 +219,7 @@ function onClick(event: MouseEvent): void {
   if (!element) return;
   const rect = element.getBoundingClientRect();
   const payload = {
+    kind: "element" as const,
     selector: computeSelector(element),
     tag: element.tagName.toLowerCase(),
     text: (element instanceof HTMLElement ? element.innerText : element.textContent ?? "").slice(0, 300),
@@ -119,12 +242,17 @@ function startInspect(): void {
   if (inspecting) return;
   inspecting = true;
   highlightHost = document.createElement("div");
+  highlightHost.setAttribute("data-selt-inspector", "1");
   const shadow = highlightHost.attachShadow({ mode: "closed" });
   highlightBox = document.createElement("div");
   Object.assign(highlightBox.style, HIGHLIGHT_STYLE);
   shadow.append(highlightBox);
   document.documentElement.append(highlightHost);
+  document.addEventListener("mousedown", onMouseDown, true);
   document.addEventListener("mousemove", onMouseMove, true);
+  window.addEventListener("mouseup", onMouseUp, true);
+  window.addEventListener("blur", onBlur);
+  document.addEventListener("dragstart", onDragStart, true);
   document.addEventListener("click", onClick, true);
   document.addEventListener("keydown", onKeyDown, true);
 }
@@ -132,7 +260,12 @@ function startInspect(): void {
 function stopInspect(): void {
   if (!inspecting) return;
   inspecting = false;
+  resetDrag();
+  document.removeEventListener("mousedown", onMouseDown, true);
   document.removeEventListener("mousemove", onMouseMove, true);
+  window.removeEventListener("mouseup", onMouseUp, true);
+  window.removeEventListener("blur", onBlur);
+  document.removeEventListener("dragstart", onDragStart, true);
   document.removeEventListener("click", onClick, true);
   document.removeEventListener("keydown", onKeyDown, true);
   highlightHost?.remove();
@@ -143,4 +276,22 @@ function stopInspect(): void {
 ipcRenderer.on("preview-view:set-inspect", (_event, enabled: unknown) => {
   if (enabled === true) startInspect();
   else stopInspect();
+});
+
+ipcRenderer.on("preview-view:action", (_event, raw: unknown) => {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const rec = raw as { requestId?: unknown } & PreviewDomActionPayload;
+  if (typeof rec.requestId !== "string" || !rec.requestId) return;
+  const requestId = rec.requestId;
+  void runPreviewDomAction(document, window, refStore, rec)
+    .then((result) => {
+      ipcRenderer.send("preview-view:action-result", { requestId, ...result });
+    })
+    .catch((err: unknown) => {
+      ipcRenderer.send("preview-view:action-result", {
+        requestId,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
 });

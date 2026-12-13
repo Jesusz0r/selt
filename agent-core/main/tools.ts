@@ -10,6 +10,7 @@ import { isReplaceAll, parseEditSpecs } from "./file-ops.ts";
 import { shellQuote } from "./files.ts";
 import { browserRequestLabel, parseBrowserRequest } from "./browser.ts";
 import { desktopRequestLabel, parseDesktopRequest } from "./desktop.ts";
+import { parsePreviewRequest, previewRequestLabel } from "./preview.ts";
 import { boundedSidecarEdits } from "./sidecar.ts";
 
 export const TOOL_DISPLAY_BYTES = 2 * 1024;
@@ -146,6 +147,12 @@ function browserLabelForUse(use: ToolUse): string | null {
   return parsed.ok ? browserRequestLabel(parsed.request) : null;
 }
 
+function previewLabelForUse(use: ToolUse): string | null {
+  if (use.name !== "preview") return null;
+  const parsed = parsePreviewRequest(use.input);
+  return parsed.ok ? previewRequestLabel(parsed.request) : null;
+}
+
 export function reproFor(use: ToolUse): string | undefined {
   // Error results also need reproduction metadata; malformed runtime values
   // must not throw while we are trying to report their validation failure.
@@ -154,6 +161,8 @@ export function reproFor(use: ToolUse): string | undefined {
   if (desktop) return `desktop ${desktop}`;
   const browser = browserLabelForUse(use);
   if (browser) return `browser ${browser}`;
+  const preview = previewLabelForUse(use);
+  if (preview) return `preview ${preview}`;
   if (use.name === "bash") return `bash ${shellQuote(text("command"))}`;
   if (use.name === "read_file") {
     return `read_file(${JSON.stringify(text("path"))})`;
@@ -199,7 +208,7 @@ export function sidecarStartFor(use: {
 }
 
 export function toolTranscriptDetail(use: ToolUse): string {
-  const uiLabel = desktopLabelForUse(use) ?? browserLabelForUse(use);
+  const uiLabel = desktopLabelForUse(use) ?? browserLabelForUse(use) ?? previewLabelForUse(use);
   if (uiLabel) return uiLabel;
   if (use.name === "edit" || use.name === "write_file") return use.input.path ?? "";
   if (use.name === "read_file") return use.input.path ?? "";
