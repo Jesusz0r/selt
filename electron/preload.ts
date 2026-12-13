@@ -13,6 +13,7 @@ import type {
   AppUpdateState,
   ProjectWorkspaceRef,
   RendererIpcCapability,
+  McpAddCustomInput,
 } from "../shared/types.js";
 
 // Main issues this capability synchronously for the exact main frame that is
@@ -207,6 +208,18 @@ const bridge: SeltBridge = {
   companionStatus: () => ipcRenderer.invoke("companion:status"),
   companionStartPairing: () => ipcRenderer.invoke("companion:pair-start"),
   companionRevokeAll: () => ipcRenderer.invoke("companion:revoke-all"),
+
+  // ---- MCP servers & OAuth ----
+  mcpList: () => ipcRenderer.invoke("mcp:list"),
+  mcpAddPreset: (presetId, opts) => ipcRenderer.invoke("mcp:add-preset", presetId, opts),
+  mcpAddCustom: (input: McpAddCustomInput) => ipcRenderer.invoke("mcp:add-custom", input),
+  mcpToggle: (name, enabled) => ipcRenderer.invoke("mcp:toggle", name, enabled),
+  mcpRemove: (name) => ipcRenderer.invoke("mcp:remove", name),
+  mcpAuth: (name) => ipcRenderer.invoke("mcp:auth", name),
+  mcpAuthCancel: () => ipcRenderer.invoke("mcp:auth-cancel"),
+  mcpLogout: (name) => ipcRenderer.invoke("mcp:logout", name),
+  mcpSetToken: (name, token) => ipcRenderer.invoke("mcp:set-token", name, token),
+  mcpTest: (name) => ipcRenderer.invoke("mcp:test", name),
 };
 
 // A foreign or stale document may still execute this preload during a

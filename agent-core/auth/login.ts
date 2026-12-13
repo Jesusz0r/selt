@@ -336,9 +336,10 @@ export function browserOpenArgs(
 }
 
 
-function openBrowser(url: string): void {
+export function openBrowserUrl(url: string): boolean {
+  if (!canOpenBrowser()) return false;
   const spec = browserOpenArgs(url);
-  if (!spec) return;
+  if (!spec) return false;
   try {
     spawn(spec.cmd, spec.args, {
       stdio: "ignore",
@@ -346,9 +347,14 @@ function openBrowser(url: string): void {
       windowsHide: spec.windowsHide === true,
       windowsVerbatimArguments: spec.windowsVerbatimArguments === true,
     }).unref();
+    return true;
   } catch {
-    /* ignore */
+    return false;
   }
+}
+
+function openBrowser(url: string): void {
+  openBrowserUrl(url);
 }
 
 

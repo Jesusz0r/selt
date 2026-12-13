@@ -2,7 +2,19 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { editMcpConfig, formatMcpStatus, inspectMcpConfig, mcpServersNamedIn, parseMcpSlash, readMcpConfigFile, writeMcpConfigFile, type McpConfigEdit } from "../../../agent-core/mcp.ts";
+import {
+  MCP_CATALOG,
+  canonicalMcpResourceUrl,
+  editMcpConfig,
+  formatMcpPresets,
+  formatMcpStatus,
+  inspectMcpConfig,
+  mcpServersNamedIn,
+  parseMcpSlash,
+  readMcpConfigFile,
+  writeMcpConfigFile,
+  type McpConfigEdit,
+} from "../../../agent-core/mcp.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -21,12 +33,12 @@ describe("/mcp config", () => {
       { name: "docs", state: "needs-authentication", tools: 0, errorCode: "HTTP_401" },
       { name: "local", state: "connected", tools: 2 },
     ]);
-    expect(text).toContain("docs  needs authentication  http example.com  auth header");
+    expect(text).toContain("docs  needs authentication (run /mcp auth docs)  http example.com  auth header");
     expect(text).toContain("local  connected  stdio npx  2 tools  auth env");
     expect(text).toContain("off  disabled  stdio npx  auth none");
     expect(text).not.toContain("secret");
     expect(text).not.toContain("Bearer");
-    expect(text).toContain("No OAuth login");
+    expect(text).not.toContain("No OAuth login");
     expect(text).toContain("names a server");
   });
 
@@ -77,30 +89,56 @@ describe("/mcp config", () => {
   
   
   
-  it("parses add, remove, and reconnect without treating server flags as its own", () => {
+  it("parses presets, auth, logout, add, remove, and reconnect without treating server flags as its own", () => {
     expect(parseMcpSlash("/mcp")).toEqual({ action: "list" });
+    expect(parseMcpSlash("/mcp presets")).toEqual({ action: "presets" });
+    expect(parseMcpSlash("/mcp catalog")).toEqual({ action: "presets" });
     expect(parseMcpSlash("/mcp reconnect")).toEqual({ action: "reconnect" });
+    expect(parseMcpSlash("/mcp auth vercel")).toEqual({ action: "auth", name: "vercel" });
+    expect(parseMcpSlash("/mcp logout vercel")).toEqual({ action: "logout", name: "vercel" });
+    expect(parseMcpSlash("/mcp add vercel")).toEqual({ action: "add-preset", presetId: "vercel" });
+    expect(parseMcpSlash("/mcp add stripe --token rk_test_123")).toEqual({
+      action: "add-preset",
+      presetId: "stripe",
+      token: "rk_test_123",
+    });
+    expect(parseMcpSlash("/mcp add stripe --token=rk_test_123")).toEqual({
+      action: "add-preset",
+      presetId: "stripe",
+      token: "rk_test_123",
+    });
+    expect(parseMcpSlash("/mcp add unknown-preset")).toHaveProperty("error");
     expect(parseMcpSlash("/mcp add http docs https://example.com/mcp")).toEqual({
       action: "edit",
       edit: { op: "add-http", name: "docs", url: "https://example.com/mcp" },
+    });
+    expect(parseMcpSlash("/mcp add http docs https://example.com/mcp --token tok-1")).toEqual({
+      action: "edit",
+      edit: { op: "add-http", name: "docs", url: "https://example.com/mcp", headers: { Authorization: "Bearer tok-1" } },
     });
     expect(parseMcpSlash("/mcp add stdio local -- npx -y server --port 9")).toEqual({
       action: "edit",
       edit: { op: "add-stdio", name: "local", command: "npx", args: ["-y", "server", "--port", "9"] },
     });
+    expect(parseMcpSlash("/mcp add stdio gh --env GITHUB_TOKEN=ghp_x -- npx -y srv")).toEqual({
+      action: "edit",
+      edit: { op: "add-stdio", name: "gh", command: "npx", args: ["-y", "srv"], env: { GITHUB_TOKEN: "ghp_x" } },
+    });
     expect(parseMcpSlash("/mcp add stdio local npx")).toHaveProperty("error");
   });
 
-  it("narrows the edit payload after list and reconnect return", () => {
+  it("narrows the edit payload after non-edit slash actions return", () => {
     const editFromSlash = (line: string): McpConfigEdit | null => {
       const parsed = parseMcpSlash(line);
       if ("error" in parsed) return null;
-      if (parsed.action === "list") return null;
-      if (parsed.action === "reconnect") return null;
+      if (parsed.action !== "edit") return null;
       return parsed.edit;
     };
     expect(editFromSlash("/mcp")).toBeNull();
+    expect(editFromSlash("/mcp presets")).toBeNull();
     expect(editFromSlash("/mcp reconnect")).toBeNull();
+    expect(editFromSlash("/mcp add vercel")).toBeNull();
+    expect(editFromSlash("/mcp auth vercel")).toBeNull();
     expect(editFromSlash("/mcp unknown")).toBeNull();
     for (const op of ["remove", "disable", "enable"] as const) {
       expect(editFromSlash(`/mcp ${op} local`)).toEqual({ op, name: "local" });
@@ -112,19 +150,36 @@ describe("/mcp config", () => {
 
   it("narrows the stdio payload after other config operations return", () => {
     const stdioPayload = (edit: McpConfigEdit) => {
-      if (edit.op === "remove") return null;
-      if (edit.op === "disable" || edit.op === "enable") return null;
-      if (edit.op === "add-http") return null;
+      if (edit.op !== "add-stdio") return null;
       return { command: edit.command, args: edit.args };
     };
     const edits: McpConfigEdit[] = [
       { op: "remove", name: "local" },
       { op: "disable", name: "local" },
       { op: "enable", name: "local" },
+      { op: "set-headers", name: "docs", headers: { Authorization: "Bearer x" } },
       { op: "add-http", name: "docs", url: "https://example.com/mcp" },
       { op: "add-stdio", name: "local", command: "node", args: ["server.mjs"] },
     ];
-    expect(edits.map(stdioPayload)).toEqual([null, null, null, null, { command: "node", args: ["server.mjs"] }]);
+    expect(edits.map(stdioPayload)).toEqual([null, null, null, null, null, { command: "node", args: ["server.mjs"] }]);
+  });
+
+  it("formats presets inventory and supports set-headers + oauth posture without leaking tokens", () => {
+    const edited = editMcpConfig(
+      { mcpServers: { vercel: { type: "http", url: "https://mcp.vercel.com" } } },
+      { op: "set-headers", name: "vercel", headers: { Authorization: "Bearer hidden-secret" } },
+    );
+    expect(edited.ok).toBe(true);
+    if (!edited.ok) return;
+    const oauthCanonical = canonicalMcpResourceUrl("https://mcp.stripe.com")!;
+    const entries = inspectMcpConfig(edited.value, new Set([oauthCanonical]));
+    expect(entries[0]).toMatchObject({ name: "vercel", auth: "header", target: "mcp.vercel.com" });
+    const formatted = formatMcpPresets(entries);
+    expect(formatted).toContain("railway");
+    expect(formatted).toContain("vercel");
+    expect(formatted).toContain("[added (header)]");
+    expect(formatted).not.toContain("hidden-secret");
+    expect(MCP_CATALOG.map((p) => p.id)).toEqual(["railway", "vercel", "cloudflare", "stripe", "github", "supabase"]);
   });
 
   it("refuses a non-https URL, a ninth server, and writes a durable config", async () => {

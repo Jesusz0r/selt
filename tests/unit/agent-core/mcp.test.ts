@@ -431,5 +431,19 @@ describe("Agent Core MCP Protocol, Stability & Bounded Output", () => {
         truncated: result.truncated,
       });
     });
+
+    it("keeps curated catalog presets valid for HTTPS MCP URLs and canonical OAuth binding", () => {
+      expect(mcp.MCP_CATALOG.length).toBeGreaterThanOrEqual(6);
+      for (const preset of mcp.MCP_CATALOG) {
+        expect(mcp.mcpHttpUrlError(preset.url)).toBeNull();
+        expect(mcp.canonicalMcpResourceUrl(preset.url)).toBeTruthy();
+      }
+      const vercelCanon = mcp.canonicalMcpResourceUrl("https://mcp.vercel.com/")!;
+      const rows = mcp.inspectMcpConfig(
+        { mcpServers: { vercel: { type: "http", url: "https://mcp.vercel.com" } } },
+        new Set([vercelCanon]),
+      );
+      expect(rows[0]).toMatchObject({ name: "vercel", auth: "oauth", transport: "http", url: "https://mcp.vercel.com" });
+    });
   });
 });

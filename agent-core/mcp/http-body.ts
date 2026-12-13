@@ -1,0 +1,40 @@
+import type { PolicyHttpResponse } from "../main/policy-fetch.ts";
+
+/**
+ * Fail-closed bounded UTF-8 reader for node:http PolicyHttpResponse streams.
+ */
+export async function readCappedHttpBody(
+  res: PolicyHttpResponse,
+  maxBytes: number,
+  label: string,
+): Promise<string> {
+  const declared = res.headers.get("content-length")?.trim() ?? "";
+  const declaredBytes = /^\d+$/.test(declared) ? Number(declared) : null;
+  if (declaredBytes !== null && !Number.isSafeInteger(declaredBytes)) {
+    throw new Error(`mcp ${label} response body cannot be bounded`);
+  }
+  if (declaredBytes !== null && declaredBytes > maxBytes) {
+    res.cancel();
+    throw new Error(`mcp ${label} response too large`);
+  }
+  const chunks: Buffer[] = [];
+  let used = 0;
+  try {
+    for await (const chunk of res.body) {
+      const bytes = (chunk as Uint8Array).byteLength;
+      if (used + bytes > maxBytes) {
+        throw new Error(`mcp ${label} response too large`);
+      }
+      chunks.push(Buffer.from(chunk as Uint8Array));
+      used += bytes;
+    }
+  } catch (err) {
+    res.cancel();
+    throw err;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, used));
+  } catch {
+    throw new Error(`mcp ${label} response is not valid UTF-8`);
+  }
+}

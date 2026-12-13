@@ -187,21 +187,46 @@ export function userMcpPath(home: string): string {
 }
 
 
+export function userMcpAuthPath(home: string): string {
+  return join(home, ".selt", "agent", "mcp-auth.json");
+}
+
+
+/**
+ * Canonical `origin + pathname` (no trailing slash except root, no query/hash)
+ * used strictly for OAuth token binding without mutating the wire URL.
+ */
+export function canonicalMcpResourceUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || mcpHttpUrlError(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, "") : "";
+    return `${parsed.origin}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+
 export type McpInventoryEntry = {
   name: string;
   disabled: boolean;
   transport: "stdio" | "http" | "invalid";
   /** Credential posture only. Never a header value, env value, or query string. */
-  auth: "header" | "env" | "none";
+  auth: "oauth" | "header" | "env" | "none";
   /** Command name or URL host. Not args, path, or query. */
   target: string;
+  /** Canonical public origin+pathname for HTTP entries (never query/credentials). */
+  url?: string;
   problem: string | null;
 };
 
 
 export type McpConfigEdit =
-  | { op: "add-http"; name: string; url: string }
-  | { op: "add-stdio"; name: string; command: string; args: string[] }
+  | { op: "add-http"; name: string; url: string; headers?: Record<string, string> }
+  | { op: "add-stdio"; name: string; command: string; args: string[]; env?: Record<string, string>; cwd?: string }
+  | { op: "set-headers"; name: string; headers: Record<string, string> }
   | { op: "remove"; name: string }
   | { op: "disable"; name: string }
   | { op: "enable"; name: string };
@@ -234,7 +259,7 @@ function authPosture(rec: Record<string, unknown>): McpInventoryEntry["auth"] {
 
 
 /** Every configured server, including disabled and invalid entries the connect path skips. */
-export function inspectMcpConfig(raw: unknown): McpInventoryEntry[] {
+export function inspectMcpConfig(raw: unknown, oauthUrls?: ReadonlySet<string>): McpInventoryEntry[] {
   if (!isRecord(raw) || !isRecord(raw.mcpServers)) return [];
   const rows: McpInventoryEntry[] = [];
   for (const [name, rec] of Object.entries(raw.mcpServers)) {
@@ -247,12 +272,16 @@ export function inspectMcpConfig(raw: unknown): McpInventoryEntry[] {
     const httpType = rec.type === "http" || rec.type === "sse";
     if (url || httpType) {
       const problem = !url ? "missing URL" : mcpHttpUrlError(url);
+      const canonical = !problem && url ? canonicalMcpResourceUrl(url) : null;
+      const baseAuth = authPosture(rec);
+      const auth = baseAuth === "none" && canonical && oauthUrls?.has(canonical) ? "oauth" : baseAuth;
       rows.push({
         name,
         disabled,
         transport: problem ? "invalid" : "http",
-        auth: authPosture(rec),
+        auth,
         target: url ? publicHttpTarget(url) : "http",
+        ...(canonical ? { url: canonical } : {}),
         problem,
       });
       continue;
@@ -301,17 +330,41 @@ export function editMcpConfig(raw: unknown, edit: McpConfigEdit): { ok: true; va
     if (edit.op === "enable") delete (servers[edit.name] as Record<string, unknown>).disabled;
     return { ok: true, value: root };
   }
+  if (edit.op === "set-headers") {
+    if (!isRecord(existing)) return { ok: false, error: `no MCP server ${edit.name}` };
+    const isHttp = typeof existing.url === "string" || existing.type === "http" || existing.type === "sse";
+    if (!isHttp) return { ok: false, error: `${edit.name} is not an HTTP MCP server` };
+    const headers = parseHeaderMap(edit.headers);
+    const updated: Record<string, unknown> = { ...existing };
+    if (Object.keys(headers).length > 0) updated.headers = headers;
+    else delete updated.headers;
+    servers[edit.name] = updated;
+    return { ok: true, value: root };
+  }
   if (isRecord(existing)) return { ok: false, error: `${edit.name} already exists; remove it first` };
   if (enabledCount(raw) >= MAX_MCP_SERVERS) return { ok: false, error: `at most ${MAX_MCP_SERVERS} MCP servers can be enabled` };
   if (edit.op === "add-http") {
     const urlError = mcpHttpUrlError(edit.url);
     if (urlError) return { ok: false, error: urlError };
-    servers[edit.name] = { type: "http", url: edit.url };
+    const headers = edit.headers ? parseHeaderMap(edit.headers) : {};
+    servers[edit.name] = {
+      type: "http",
+      url: edit.url,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    };
     return { ok: true, value: root };
   }
   if (!edit.command || edit.command.length > 512 || /[\0\n]/.test(edit.command)) return { ok: false, error: "invalid MCP command" };
   if (edit.args.length > 32 || edit.args.some((arg) => arg.length > 4096 || /[\0]/.test(arg))) return { ok: false, error: "invalid MCP arguments" };
-  servers[edit.name] = { command: edit.command, args: edit.args };
+  const env = edit.env ? parseStringMap(edit.env, 32) : {};
+  const cwd = typeof edit.cwd === "string" && edit.cwd.trim() ? edit.cwd.trim() : undefined;
+  if (cwd && (cwd.length > 1024 || /[\0]/.test(cwd))) return { ok: false, error: "invalid MCP cwd" };
+  servers[edit.name] = {
+    command: edit.command,
+    args: edit.args,
+    ...(Object.keys(env).length > 0 ? { env } : {}),
+    ...(cwd ? { cwd } : {}),
+  };
   return { ok: true, value: root };
 }
 

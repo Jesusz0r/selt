@@ -62,6 +62,7 @@ import {
   hasStoredCredential,
   isSupportedProvider,
   loginPickerItems,
+  openBrowserUrl,
   parseAuthCommand,
   parseModelRef,
   providerProtocol as configuredProviderProtocol,
@@ -368,14 +369,19 @@ import {
   type SessionResult,
 } from "./session.ts";
 import {
+  authenticateMcpServer,
+  findMcpPreset,
+  formatMcpPresets,
   jailMcpCwd,
   loadMcpConfigs,
   editMcpConfig,
   formatMcpStatus,
   inspectMcpConfig,
+  mcpOAuthResourceUrls,
   mcpServersNamedIn,
   parseMcpSlash,
   readMcpConfigFile,
+  removeMcpOAuthToken,
   writeMcpConfigFile,
   callDiscoveredMcpTool,
   mcpClientTools,
@@ -2427,6 +2433,7 @@ let mcpGeneration = 0;
 
 /** A turn started before a late server finished. Apply its tools when the turn ends. */
 let mcpToolsStale = false;
+let mcpAuthAbort: AbortController | null = null;
 
 function applyMcpTools(session: McpSession): void {
   mcpSession = session;
@@ -2521,7 +2528,28 @@ function printMcpStatus(): void {
     out(`(${file.error})\n`);
     return;
   }
-  out(`${formatMcpStatus(inspectMcpConfig(file.value), mcpSession?.servers ?? null)}\n`);
+  out(`${formatMcpStatus(inspectMcpConfig(file.value, mcpOAuthResourceUrls(homedir())), mcpSession?.servers ?? null)}\n`);
+}
+
+async function runMcpOAuthLogin(name: string, serverUrl: string): Promise<void> {
+  const abort = new AbortController();
+  mcpAuthAbort = abort;
+  out(`(mcp ${name}: starting OAuth sign-in...)\n`);
+  try {
+    const result = await authenticateMcpServer({
+      homeDir: homedir(),
+      serverUrl,
+      signal: abort.signal,
+      openUrl: (authUrl) => {
+        const opened = openBrowserUrl(authUrl);
+        out(opened ? `Open browser to authorize ${name}:\n  ${authUrl}\n` : `Authorize ${name} in a browser:\n  ${authUrl}\n`);
+      },
+    });
+    if (result.ok) out(`(mcp ${name}: OAuth signed in)\n`);
+    else out(`(mcp ${name}: ${result.error})\n`);
+  } finally {
+    if (mcpAuthAbort === abort) mcpAuthAbort = null;
+  }
 }
 
 function startMcpCommand(line: string): void {
@@ -2533,6 +2561,17 @@ function startMcpCommand(line: string): void {
   }
   if (parsed.action === "list") {
     printMcpStatus();
+    showPrompt();
+    return;
+  }
+  if (parsed.action === "presets") {
+    const file = readMcpConfigFile(userMcpPath(homedir()));
+    if (!file.ok) {
+      out(`(${file.error})\n`);
+      showPrompt();
+      return;
+    }
+    out(`${formatMcpPresets(inspectMcpConfig(file.value, mcpOAuthResourceUrls(homedir())))}\n`);
     showPrompt();
     return;
   }
@@ -2567,6 +2606,84 @@ function startMcpCommand(line: string): void {
     showPrompt();
     return;
   }
+  if (parsed.action === "auth" || parsed.action === "logout") {
+    const entries = inspectMcpConfig(file.value, mcpOAuthResourceUrls(homedir()));
+    const entry = entries.find((item) => item.name === parsed.name);
+    if (!entry) {
+      out(`(no MCP server ${parsed.name})\n`);
+      showPrompt();
+      return;
+    }
+    if (entry.transport !== "http" || !entry.url) {
+      out(`(${parsed.name} is not a valid HTTP MCP server)\n`);
+      showPrompt();
+      return;
+    }
+    const targetUrl = entry.url;
+    mcpBusy = true;
+    showPrompt();
+    void (async () => {
+      if (parsed.action === "logout") {
+        const removed = await removeMcpOAuthToken(homedir(), targetUrl);
+        out(removed ? `(mcp ${parsed.name}: signed out)\n` : `(mcp ${parsed.name}: no stored OAuth token)\n`);
+      } else {
+        await runMcpOAuthLogin(parsed.name, targetUrl);
+      }
+      await connectMcp();
+    })().catch((error: unknown) => {
+      out(`(mcp ${parsed.name}: ${error instanceof Error ? error.message : String(error)})\n`);
+    }).finally(() => {
+      printMcpStatus();
+      mcpBusy = false;
+      showPrompt();
+      drainQueuedLine();
+    });
+    return;
+  }
+  if (parsed.action === "add-preset") {
+    const preset = findMcpPreset(parsed.presetId);
+    if (!preset) {
+      out(`(unknown MCP preset ${parsed.presetId})\n`);
+      showPrompt();
+      return;
+    }
+    if (parsed.token && preset.auth === "oauth") {
+      out(`(${preset.label} requires OAuth 2.1 in a browser; run /mcp add ${preset.id} without --token)\n`);
+      showPrompt();
+      return;
+    }
+    const edited = editMcpConfig(file.value, {
+      op: "add-http",
+      name: preset.id,
+      url: preset.url,
+      ...(parsed.token ? { headers: { Authorization: `Bearer ${parsed.token}` } } : {}),
+    });
+    if (!edited.ok) {
+      out(`(${edited.error})\n`);
+      showPrompt();
+      return;
+    }
+    mcpBusy = true;
+    showPrompt();
+    void writeMcpConfigFile(path, edited.value).then(async () => {
+      out(`(mcp add ${preset.id})\n`);
+      if (!parsed.token && (preset.auth === "oauth" || preset.auth === "oauth-or-bearer")) {
+        await runMcpOAuthLogin(preset.id, preset.url);
+      }
+      return connectMcp();
+    }).catch((error: unknown) => {
+      out(`(could not update MCP config: ${error instanceof Error ? error.message : String(error)})\n`);
+    }).finally(() => {
+      printMcpStatus();
+      mcpBusy = false;
+      showPrompt();
+      drainQueuedLine();
+    });
+    return;
+  }
+  const previousUrl = parsed.edit.op === "remove"
+    ? inspectMcpConfig(file.value).find((item) => item.name === parsed.edit.name)?.url
+    : undefined;
   const edited = editMcpConfig(file.value, parsed.edit);
   if (!edited.ok) {
     out(`(${edited.error})\n`);
@@ -2575,8 +2692,12 @@ function startMcpCommand(line: string): void {
   }
   mcpBusy = true;
   showPrompt();
-  void writeMcpConfigFile(path, edited.value).then(() => {
+  void writeMcpConfigFile(path, edited.value).then(async () => {
     out(`(mcp ${parsed.edit.op} ${parsed.edit.name})\n`);
+    if (parsed.edit.op === "remove" && previousUrl) {
+      const stillReferenced = inspectMcpConfig(edited.value).some((item) => item.url === previousUrl);
+      if (!stillReferenced) await removeMcpOAuthToken(homedir(), previousUrl);
+    }
     return connectMcp();
   }).catch((error: unknown) => {
     out(`(could not update MCP config: ${error instanceof Error ? error.message : String(error)})\n`);
@@ -6870,7 +6991,8 @@ async function main(): Promise<void> {
         if (running) {
           interrupted = true;
           currentAbort?.abort();
-        } else if (authBusy) cancelLogin();
+        } else if (mcpAuthAbort) mcpAuthAbort.abort();
+        else if (authBusy) cancelLogin();
       },
       onExit: () => {
         requestProcessShutdown(0, "tui-exit");

@@ -555,6 +555,7 @@ export function buildSandboxProfile(p: SandboxPaths): string {
     // auth file, whose token refresh changes only that copy (§6.6). The
     // rest of the home (logs, caches) stays writable for tooling.
     deny("file-write*", join(agentHomeDir, "mcp.json")),
+    allow("file-write*", join(agentHomeDir, "mcp-auth.json")),
     allow("file-write*", join(agentHomeDir, "auth.json")),
     // Evidence and Verify processes run fully offline (WORLDLINES §6.8).
     ...(p.denyNetwork ? ["(deny network*)"] : []),

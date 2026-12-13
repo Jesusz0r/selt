@@ -5,11 +5,14 @@
  * Split from agent-core/mcp.ts (issue #38).
  */
 import { resolvedHostError } from "../main/url.ts";
-import { policyRequest, type PolicyHttpResponse } from "../main/policy-fetch.ts";
+import { policyRequest } from "../main/policy-fetch.ts";
 import { type CompletionState } from "../tool-output.ts";
 import { spawn, type ChildProcess } from "node:child_process";
+import { homedir } from "node:os";
 import { MAX_MCP_SERVERS, MCP_CALL_MS, MCP_HANDSHAKE_MS, MCP_HTTP_BODY_BYTES, MCP_PROTOCOL, mcpHttpUrlError, parseHeaderMap } from "./config.ts";
 import type { McpServerConfig } from "./config.ts";
+import { readCappedHttpBody } from "./http-body.ts";
+import { mcpOAuthTokenForRequest } from "./oauth.ts";
 import { createMcpContinuation, mcpErrorResult, normalizeMcpCallResult } from "./results.ts";
 import type { McpCallResult, McpCancellationScope } from "./results.ts";
 import { normalizeMcpDiscovery, selectMcpTools } from "./tools.ts";
@@ -263,47 +266,6 @@ function parseSseRpc(text: string, id: number): RpcMsg {
 }
 
 
-/**
- * Stream-based counterpart to readBoundedResponseBody (tool-output.ts, #210):
- * MCP HTTP runs on node:http, whose responses expose a stream rather than a
- * fetch body reader. Same fail-closed contract in throwing form: declared or
- * observed oversize and invalid UTF-8 throw instead of returning partial text.
- */
-async function readCappedBody(res: PolicyHttpResponse, max: number, name: string): Promise<string> {
-  const declared = res.headers.get("content-length")?.trim() ?? "";
-  const declaredBytes = /^\d+$/.test(declared) ? Number(declared) : null;
-  if (declaredBytes !== null && !Number.isSafeInteger(declaredBytes)) {
-    throw new Error(`mcp ${name} response body cannot be bounded`);
-  }
-  if (declaredBytes !== null && declaredBytes > max) {
-    res.cancel();
-    throw new Error(`mcp ${name} response too large`);
-  }
-  const chunks: Buffer[] = [];
-  let used = 0;
-  try {
-    for await (const chunk of res.body) {
-      const bytes = (chunk as Uint8Array).byteLength;
-      if (used + bytes > max) {
-        throw new Error(`mcp ${name} response too large`);
-      }
-      chunks.push(Buffer.from(chunk as Uint8Array));
-      used += bytes;
-    }
-  } catch (err) {
-    res.cancel();
-    throw err;
-  }
-  // Do not require Content-Length to equal decoded stream bytes: decoding
-  // may expand or shrink the wire length while the header stays wire-sized.
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, used));
-  } catch {
-    throw new Error(`mcp ${name} response is not valid UTF-8`);
-  }
-}
-
-
 class McpHttp implements McpConn {
   readonly name: string;
   dead = false;
@@ -357,13 +319,13 @@ class McpHttp implements McpConn {
       if (sid && /^[\x21-\x7E]{1,128}$/.test(sid)) this.sessionId = sid;
       if (res.status >= 300 && res.status < 400) {
         try {
-          await readCappedBody(res, MCP_HTTP_BODY_BYTES, this.name);
+          await readCappedHttpBody(res, MCP_HTTP_BODY_BYTES, this.name);
         } catch {
           /* drain */
         }
         throw new McpHttpStatusError(this.name, res.status);
       }
-      const text = await readCappedBody(res, MCP_HTTP_BODY_BYTES, this.name);
+      const text = await readCappedHttpBody(res, MCP_HTTP_BODY_BYTES, this.name);
       if (res.status < 200 || res.status >= 300) throw new McpHttpStatusError(this.name, res.status);
       const ctype = res.headers.get("content-type") ?? "";
       const msg = ctype.includes("text/event-stream") ? parseSseRpc(text, id) : (JSON.parse(text) as RpcMsg);
@@ -508,10 +470,12 @@ export async function startMcp(
   opts: {
     projectRoot: string;
     confineCwd: (cwd: string | undefined) => string | null;
+    homeDir?: string;
     /** Fired as each server finishes. The same session object grows until the promise resolves. */
     onUpdate?: (session: McpSession) => void;
   },
 ): Promise<McpSession> {
+  const homeDir = opts.homeDir ?? homedir();
   const procs: McpConn[] = [];
   const discovered: McpClientTool[] = [];
   const notes: string[] = [];
@@ -543,12 +507,35 @@ export async function startMcp(
       if (resolved) {
         return { cfg, proc: null, tools: [], note: `mcp ${cfg.name}: ${resolved}`, state: "failed", errorCode: "MCP_HOST_UNAVAILABLE" };
       }
-      const proc = new McpHttp(cfg.name, cfg.url, cfg.headers ?? {});
+      const explicitHeaders = parseHeaderMap(cfg.headers ?? {});
+      const hasAuthHeader = Object.keys(explicitHeaders).some((k) => k.toLowerCase() === "authorization");
+      let oauthToken = hasAuthHeader ? null : await mcpOAuthTokenForRequest(homeDir, cfg.url);
+      let proc = new McpHttp(
+        cfg.name,
+        cfg.url,
+        oauthToken ? { ...explicitHeaders, Authorization: `Bearer ${oauthToken}` } : explicitHeaders,
+      );
       try {
         const tools = await handshake(proc);
         return { cfg, proc, tools, note: "", state: "connected" };
       } catch (err) {
         proc.kill();
+        if (err instanceof McpHttpStatusError && err.status === 401 && oauthToken) {
+          const refreshed = await mcpOAuthTokenForRequest(homeDir, cfg.url, { forceRefresh: true });
+          if (refreshed) {
+            oauthToken = refreshed;
+            proc = new McpHttp(cfg.name, cfg.url, { ...explicitHeaders, Authorization: `Bearer ${oauthToken}` });
+            try {
+              const tools = await handshake(proc);
+              return { cfg, proc, tools, note: "", state: "connected" };
+            } catch (retryErr) {
+              proc.kill();
+              const retryWhy = retryErr instanceof Error ? retryErr.message : String(retryErr);
+              const retryState = retryErr instanceof McpHttpStatusError && retryErr.status === 401 ? "needs-authentication" : "failed";
+              return { cfg, proc: null, tools: [], note: `mcp ${cfg.name}: ${retryWhy}`, state: retryState, errorCode: connectionFailureCode(retryErr) };
+            }
+          }
+        }
         const why = err instanceof Error ? err.message : String(err);
         const state = err instanceof McpHttpStatusError && err.status === 401 ? "needs-authentication" : "failed";
         return { cfg, proc: null, tools: [], note: `mcp ${cfg.name}: ${why}`, state, errorCode: connectionFailureCode(err) };

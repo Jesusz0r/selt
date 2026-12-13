@@ -975,6 +975,69 @@ export interface WebPreviewSendResult {
   error?: string;
 }
 
+export type McpPresetAuthMode = "oauth" | "oauth-or-bearer" | "bearer" | "none";
+
+export interface McpPresetInfo {
+  id: string;
+  label: string;
+  description: string;
+  url: string;
+  auth: McpPresetAuthMode;
+  tokenLabel?: string;
+}
+
+export interface McpServerView {
+  name: string;
+  disabled: boolean;
+  transport: "stdio" | "http" | "invalid";
+  auth: "oauth" | "header" | "env" | "none";
+  target: string;
+  url?: string;
+  problem: string | null;
+}
+
+export interface McpOverview {
+  ok: boolean;
+  error?: string;
+  presets: McpPresetInfo[];
+  servers: McpServerView[];
+  maxServers: number;
+  configPath: string;
+}
+
+export type McpAddCustomInput =
+  | {
+      mode: "http";
+      name: string;
+      url: string;
+      authMode?: "oauth" | "token" | "none";
+      token?: string;
+    }
+  | {
+      mode: "stdio";
+      name: string;
+      command: string;
+      args: string[];
+      env?: Record<string, string>;
+      cwd?: string;
+    };
+
+export interface McpActionResult {
+  ok: boolean;
+  error?: string;
+  cancelled?: boolean;
+  overview?: McpOverview;
+}
+
+export interface McpTestResult {
+  ok: boolean;
+  name: string;
+  state: "connected" | "failed" | "needs-authentication";
+  tools: number;
+  errorCode?: string;
+  error?: string;
+}
+
 export interface SeltBridge {
   // push events (main → renderer)
   onPtyData(cb: (e: PtyDataPayload) => void): () => void;
@@ -1204,4 +1267,16 @@ export interface SeltBridge {
   companionStatus(): Promise<CompanionStatus>;
   companionStartPairing(): Promise<{ ok: true; pairing: CompanionPairingInfo } | { ok: false; error: string }>;
   companionRevokeAll(): Promise<{ ok: true; revoked: number }>;
+
+  // MCP servers & OAuth
+  mcpList(): Promise<McpOverview>;
+  mcpAddPreset(presetId: string, opts?: { authMode?: "oauth" | "token"; token?: string }): Promise<McpActionResult>;
+  mcpAddCustom(input: McpAddCustomInput): Promise<McpActionResult>;
+  mcpToggle(name: string, enabled: boolean): Promise<McpActionResult>;
+  mcpRemove(name: string): Promise<McpActionResult>;
+  mcpAuth(name: string): Promise<McpActionResult>;
+  mcpAuthCancel(): Promise<void>;
+  mcpLogout(name: string): Promise<McpActionResult>;
+  mcpSetToken(name: string, token: string): Promise<McpActionResult>;
+  mcpTest(name: string): Promise<McpTestResult>;
 }

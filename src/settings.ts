@@ -12,6 +12,7 @@ import {
 } from "../shared/types";
 import { normalizeAppPreferences } from "../shared/preferences";
 import { formatShortcut, shortcutForEvent } from "./settings-shortcuts";
+import { McpSettingsPane } from "./settings-mcp";
 
 interface SettingsCallbacks {
   onChange: (preferences: AppPreferences) => void;
@@ -38,7 +39,8 @@ type BooleanPreferenceKey = {
 export class SettingsView {
   private preferences: AppPreferences;
   private backdrop: HTMLElement | null = null;
-  private activeSection: "general" | "appearance" | "shortcuts" = "general";
+  private activeSection: "general" | "appearance" | "shortcuts" | "mcp" = "general";
+  private readonly mcpPane = new McpSettingsPane();
   private recording: ShortcutCommand | null = null;
   private captureError: string | null = null;
   /** True when the boot prefs read has not succeeded. Do not treat defaults as saved. */
@@ -102,6 +104,7 @@ export class SettingsView {
 
   close(): void {
     if (!this.backdrop) return;
+    this.mcpPane.dispose();
     const current = this.preferences;
     const unavailable = this.unavailable;
     this.backdrop.remove();
@@ -168,12 +171,13 @@ export class SettingsView {
     body.className = "settings-body";
     const nav = document.createElement("nav");
     nav.className = "settings-nav";
-    for (const section of ["general", "appearance", "shortcuts"] as const) {
+    for (const section of ["general", "appearance", "mcp", "shortcuts"] as const) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = `settings-nav-item${this.activeSection === section ? " active" : ""}`;
-      button.textContent = section === "general" ? "General" : section === "appearance" ? "Appearance" : "Keyboard";
+      button.textContent = section === "general" ? "General" : section === "appearance" ? "Appearance" : section === "mcp" ? "MCP" : "Keyboard";
       button.addEventListener("click", () => {
+        if (this.activeSection === "mcp" && section !== "mcp") this.mcpPane.dispose();
         this.activeSection = section;
         this.captureError = null;
         this.render(modal);
@@ -184,6 +188,7 @@ export class SettingsView {
     main.className = "settings-content";
     if (this.activeSection === "general") this.renderGeneral(main);
     else if (this.activeSection === "appearance") this.renderAppearance(main);
+    else if (this.activeSection === "mcp") this.mcpPane.mount(main);
     else this.renderShortcuts(main);
     body.append(nav, main);
     modal.appendChild(body);

@@ -713,6 +713,7 @@ changes the tool prefix: schemas enter ordinary conversation history only
 when requested. This saves initial context but adds discovery turns; it does
 not imply a measured reduction in provider-billed tokens.
 `/clear` reconnects and is the boundary for catalog changes. The same client also speaks Streamable HTTP and SSE
-when `mcp.json` lists a `url` (`type: "http"` or `"sse"`, https only).
-A marketplace, hot-reload, MCP OAuth, and project-owned MCP config stay
-out.
+when `mcp.json` lists a `url` (`type: "http"` or `"sse"`, https only), supports OAuth 2.1 PKCE + Dynamic Client Registration
+(RFC 9728 / RFC 8414 / RFC 7591) with tokens stored per canonical server URL in `~/.selt/agent/mcp-auth.json`, and ships built-in
+dev presets (`/mcp presets`, `/mcp add <preset>`, and Settings → MCP). A third-party marketplace, mid-run hot-reload, and
+project-owned MCP config stay out.

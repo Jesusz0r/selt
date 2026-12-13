@@ -96,6 +96,7 @@ import {
   type CompanionTerminalSummary,
   type CompanionTimelineStep,
 } from "./companion-server.js";
+import { McpManager } from "./mcp-manager.js";
 import { anchorClaimPath, isSubagentManagedFile } from "../agent-core/subagents.js";
 import { MAX_SESSION_SEARCH_QUERY } from "./session-search.js";
 import { DiagnosticsRunner } from "./diagnostics.js";
@@ -2114,6 +2115,15 @@ class SeltApp {
 
   /** Bounded GitHub issue/PR intake. Declared after `paths` because the gh
    *  resolver reads it during field initialization. Nothing touches disk. */
+  private mcpManager = new McpManager({
+    projectRoot: () => (this.activeProjectId ? this.projects.get(this.activeProjectId)?.canonicalRoot ?? homedir() : homedir()),
+    openExternal: async (url) => {
+      const safe = terminalWebUrl(url);
+      if (!safe) throw new Error("invalid OAuth authorization URL");
+      await shell.openExternal(safe);
+    },
+  });
+
   private githubIntake = new GithubIntakeService({
     fetchFn: (input, init) => net.fetch(
       typeof input === "string" ? input : input instanceof URL ? input.href : input,
@@ -10068,6 +10078,18 @@ class SeltApp {
     ipcMain.handle("companion:status", () => this.companionStatus());
     ipcMain.handle("companion:pair-start", () => this.companionStartPairing());
     ipcMain.handle("companion:revoke-all", () => this.companionRevokeAll());
+
+    // ---- MCP servers & OAuth ----
+    ipcMain.handle("mcp:list", () => this.mcpManager.list());
+    ipcMain.handle("mcp:add-preset", (_e, presetId: unknown, opts: unknown) => this.mcpManager.addPreset(presetId, opts));
+    ipcMain.handle("mcp:add-custom", (_e, input: unknown) => this.mcpManager.addCustom(input));
+    ipcMain.handle("mcp:toggle", (_e, name: unknown, enabled: unknown) => this.mcpManager.toggle(name, enabled));
+    ipcMain.handle("mcp:remove", (_e, name: unknown) => this.mcpManager.remove(name));
+    ipcMain.handle("mcp:auth", (_e, name: unknown) => this.mcpManager.auth(name));
+    ipcMain.handle("mcp:auth-cancel", () => this.mcpManager.cancelAuth());
+    ipcMain.handle("mcp:logout", (_e, name: unknown) => this.mcpManager.logout(name));
+    ipcMain.handle("mcp:set-token", (_e, name: unknown, token: unknown) => this.mcpManager.setToken(name, token));
+    ipcMain.handle("mcp:test", (_e, name: unknown) => this.mcpManager.test(name));
   }
 
   private async listEditorDrafts(projectId: unknown): Promise<{ ok: boolean; files: { path: string; owner: ProjectWorkspaceRef }[]; error?: string }> {
@@ -11206,6 +11228,7 @@ class SeltApp {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.mcpManager.cancelAuth();
     this.githubIntake.clear();
     for (const resolve of [...this.verifyWaiters.values()].flatMap((waiters) => [...waiters])) {
       resolve({ state: "cancelled", command: "", summary: "Selt is closing" });

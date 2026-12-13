@@ -1705,6 +1705,7 @@ export class WorldlineManager {
   private async copyCoreResources(cmp: ComparisonState): Promise<void> {
     const authSrc = join(this.deps.realHome, ".selt", "agent", "auth.json");
     const mcpSrc = join(this.deps.realHome, ".selt", "agent", "mcp.json");
+    const mcpAuthSrc = join(this.deps.realHome, ".selt", "agent", "mcp-auth.json");
     const agentsSrc = join(this.deps.realHome, ".agents");
     for (const cand of cmp.candidates.values()) {
       if (!cand.homeBinding) throw new Error(`candidate ${cand.label} home is not natively bound`);
@@ -1715,6 +1716,7 @@ export class WorldlineManager {
       );
       await this.copyOptionalAgentFile(authSrc, authDstDir, "auth.json", MAX_AGENT_RESOURCE_BYTES, cand.label);
       await this.copyOptionalAgentFile(mcpSrc, authDstDir, "mcp.json", MAX_MCP_JSON_BYTES, cand.label);
+      await this.copyOptionalAgentFile(mcpAuthSrc, authDstDir, "mcp-auth.json", MAX_MCP_JSON_BYTES, cand.label);
       await this.copyOptionalAgentsTree(agentsSrc, cand, cand.homeBinding);
     }
   }

@@ -52,7 +52,7 @@ export class EvidenceHomeStore {
       });
       if (!agent.identity) throw new Error("evidence agent directory was not created");
       const agentSrc = join(homedir(), ".selt", "agent");
-      for (const name of ["auth.json", "mcp.json"]) {
+      for (const name of ["auth.json", "mcp.json", "mcp-auth.json"]) {
         const source = join(agentSrc, name);
         let content: Buffer;
         try {
