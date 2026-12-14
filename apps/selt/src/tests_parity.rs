@@ -388,3 +388,28 @@ fn omnibar_content_search_regex_jumps_to_line_and_github_ref_detects() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
 }
+
+#[test]
+fn single_editor_and_terminal_tabs_stay_compact_instead_of_stretching() {
+    let mut state = AppState::with_data_dir(temp_dir("compact-tabs"));
+    state.seed_workspace_scene();
+    let rt = test_runtime_with(state);
+
+    let (ed_tab_rect, _) = rt.presented("editor-tab-0").unwrap();
+    let (ed_pane_rect, _) = rt.presented("editor-pane").unwrap();
+    assert!(
+        ed_tab_rect[2] < 200.0 && ed_tab_rect[2] < ed_pane_rect[2] * 0.5,
+        "single editor tab should stay compact, got width {} inside pane {}",
+        ed_tab_rect[2],
+        ed_pane_rect[2]
+    );
+
+    let (term_tab_rect, _) = rt.presented("terminal-tab-0").unwrap();
+    let (term_pane_rect, _) = rt.presented("terminal-pane").unwrap();
+    assert!(
+        term_tab_rect[2] < 260.0 && term_tab_rect[2] < term_pane_rect[2] * 0.7,
+        "single terminal tab should stay compact, got width {} inside pane {}",
+        term_tab_rect[2],
+        term_pane_rect[2]
+    );
+}

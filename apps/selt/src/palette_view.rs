@@ -124,7 +124,7 @@ fn result_row<S: 'static>(
         )
 }
 
-fn format_shortcut(raw: &str) -> String {
+pub(crate) fn format_shortcut(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }

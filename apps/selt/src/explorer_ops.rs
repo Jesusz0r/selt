@@ -3,11 +3,54 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use rune::{TextEdit, Tx};
+use rune::{Color, TextEdit, Tx};
 use selt_runtime::workspace::WorkspaceManager;
 
 use crate::app::AppState;
 use crate::explorer::NewEntryKind;
+use crate::theme::SeltPalette;
+
+pub(crate) fn project_monogram(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(['-', '_', ' ', '.'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    let chars: Vec<char> = if words.len() >= 2 {
+        words
+            .iter()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect()
+    } else {
+        name.chars().take(2).collect()
+    };
+    let code: String = chars.into_iter().collect();
+    if code.is_empty() {
+        "SE".to_string()
+    } else {
+        code.to_ascii_uppercase()
+    }
+}
+
+pub(crate) fn split_name_and_ext(name: &str) -> (&str, Option<&str>) {
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        return (&name[..dot], Some(&name[dot..]));
+    }
+    (name, None)
+}
+
+pub(crate) fn file_kind_color(name: &str, p: SeltPalette) -> Color {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" => p.purple,
+        "toml" | "json" | "yaml" | "yml" | "lock" => p.yellow,
+        "md" | "txt" | "rst" => p.green,
+        _ => p.text_dim,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExplorerClipboard {

@@ -54,7 +54,7 @@ fn activity_color(status: ActivityStatus, p: SeltPalette) -> Color {
 
 fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHooks<S>) -> El {
     let mono = TextStyle::new(11.5, 500.0).mono();
-    let mut list = row().grow(1.0).min_w(0.0).center_y().gap(4.0).scroll_x();
+    let mut list = row().center_y().gap(4.0);
 
     let tab_count = mgr.tabs.len();
     for (idx, tab) in mgr.tabs.iter().enumerate() {
@@ -139,6 +139,15 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
     let on_full = hooks.on_toggle_fullscreen.clone();
     let on_min = hooks.on_minimize.clone();
 
+    let list_scroll = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .center_y()
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .child(list);
+
     row()
         .key("terminal-tabs")
         .w_full()
@@ -148,7 +157,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         .gap(4.0)
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(list)
+        .child(list_scroll)
         .child(
             row()
                 .gap(4.0)

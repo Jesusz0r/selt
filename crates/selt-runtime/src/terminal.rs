@@ -50,19 +50,33 @@ pub fn default_shell() -> String {
 }
 
 /// Builds a sanitized child environment: preserves host env while stripping `PI_*`
-/// (including `PI_SESSION_*`), ensures `TERM`/`COLORTERM`, and applies overrides.
+/// (including `PI_SESSION_*`), ensures `TERM`/`COLORTERM`/UTF-8 locale, and applies overrides.
 pub fn sanitize_child_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
     let mut env: BTreeMap<String, String> = std::env::vars()
         .filter(|(k, _)| !k.starts_with("PI_"))
         .collect();
-    env.entry("TERM".to_string())
-        .or_insert_with(|| "xterm-256color".to_string());
-    env.entry("COLORTERM".to_string())
-        .or_insert_with(|| "truecolor".to_string());
     for (k, v) in extra {
         if !k.starts_with("PI_") {
             env.insert((*k).to_string(), (*v).to_string());
         }
+    }
+    if env
+        .get("TERM")
+        .is_none_or(|v| v.trim().is_empty() || v == "dumb")
+    {
+        env.insert("TERM".to_string(), "xterm-256color".to_string());
+    }
+    if env.get("COLORTERM").is_none_or(|v| v.trim().is_empty()) {
+        env.insert("COLORTERM".to_string(), "truecolor".to_string());
+    }
+    let has_utf8_locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|k| {
+        env.get(*k).is_some_and(|v| {
+            let lower = v.to_ascii_lowercase();
+            lower.contains("utf-8") || lower.contains("utf8")
+        })
+    });
+    if !has_utf8_locale {
+        env.insert("LANG".to_string(), "en_US.UTF-8".to_string());
     }
     env.into_iter().collect()
 }
@@ -99,7 +113,9 @@ impl PtySession {
         }
         cmd.env_clear();
 
-        let mut extra_pairs: Vec<(&str, &str)> = Vec::with_capacity(spec.extra_env.len() + 2);
+        let mut extra_pairs: Vec<(&str, &str)> = Vec::with_capacity(spec.extra_env.len() + 4);
+        extra_pairs.push(("TERM", "xterm-256color"));
+        extra_pairs.push(("COLORTERM", "truecolor"));
         extra_pairs.push(("SELT_TERMINAL_ID", &spec.terminal_id));
         let events_dir_str = spec
             .events_dir
@@ -241,6 +257,7 @@ mod tests {
         let cleaned = sanitize_child_env(&[
             ("PI_SESSION_ID", "should-be-stripped"),
             ("PI_OTHER", "nope"),
+            ("TERM", "dumb"),
             ("SELT_TERMINAL_ID", "term-1"),
         ]);
         assert!(!cleaned.iter().any(|(k, _)| k.starts_with("PI_")));
@@ -249,8 +266,13 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "SELT_TERMINAL_ID" && v == "term-1")
         );
-        assert!(cleaned.iter().any(|(k, _)| k == "TERM"));
+        assert!(
+            cleaned
+                .iter()
+                .any(|(k, v)| k == "TERM" && v == "xterm-256color")
+        );
         assert!(cleaned.iter().any(|(k, _)| k == "COLORTERM"));
+        assert!(cleaned.iter().any(|(k, _)| k == "LANG"));
     }
 
     #[test]

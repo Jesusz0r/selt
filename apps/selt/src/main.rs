@@ -14,6 +14,7 @@ mod palette;
 mod palette_view;
 mod preview;
 mod settings;
+mod settings_tabs;
 mod theme;
 mod topbar;
 
@@ -348,6 +349,10 @@ fn main() {
             ("palette", |s| {
                 s.seed_workspace_scene();
                 s.palette.open_with(PaletteMode::All, None, Vec::new());
+            }),
+            ("settings", |s| {
+                s.seed_workspace_scene();
+                s.settings_open = true;
             }),
             ("preview", |s| s.seed_preview_scene()),
         ],

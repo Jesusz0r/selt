@@ -4,11 +4,11 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, space, type_};
 use rune::{
-    Align, Color, El, Key, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text,
-    text_input,
+    Align, Color, El, Key, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row, spacer,
+    text, text_input,
 };
 use rune_kit_core::diff::{DiffState, DiffView};
-use rune_kit_core::{CodeEditor, Kit};
+use rune_kit_core::{CodeEditor, Kit, file_icon};
 use selt_shared::preferences::ThemeId;
 
 use crate::kit::{SeltPalette, code_font_family, palette, selt_kit};
@@ -71,7 +71,7 @@ fn toolbar_button<S: 'static>(
 
 fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<S>) -> El {
     let mono = TextStyle::new(11.5, 500.0).mono();
-    let mut tabs_row = row().center_y().gap(4.0).grow(1.0).min_w(0.0).scroll_x();
+    let mut tabs_row = row().center_y().gap(4.0);
 
     let tab_count = state.tabs.len();
     for (idx, tab) in state.tabs.iter().enumerate() {
@@ -135,6 +135,11 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
             .on_secondary_press(move |s: &mut S, press, tx| {
                 on_tab_menu(s, idx, press.x, press.y, tx);
             })
+            .child(
+                icon(file_icon(&tab.title), 12.0)
+                    .color(if is_active { p.accent } else { p.text_dim })
+                    .a11y_hidden(),
+            )
             .child(
                 text(label_text)
                     .font(if tab.is_preview { mono.italic() } else { mono })
@@ -228,6 +233,15 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
         move |s: &mut S, tx: &mut Tx| on_min(s, tx),
     ));
 
+    let tabs_scroll = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .center_y()
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .child(tabs_row);
+
     row()
         .key("editor-tabs")
         .w_full()
@@ -237,7 +251,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
         .gap(space::S2)
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(tabs_row)
+        .child(tabs_scroll)
         .child(actions)
 }
 

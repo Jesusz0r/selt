@@ -129,12 +129,7 @@ pub fn web_preview_pane<S: 'static>(
     let active_idx = props.previews.active_index();
 
     // 1. Tab header (38px, matching editor-tabs & terminal-tabs)
-    let mut tabs_row = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .center_y()
-        .gap(4.0)
-        .scroll(ScrollSpec::default());
+    let mut tabs_row = row().center_y().gap(4.0);
 
     for (idx, session) in props.previews.sessions().iter().enumerate() {
         let is_active = active_idx == Some(idx);
@@ -194,6 +189,15 @@ pub fn web_preview_pane<S: 'static>(
     let on_new = hooks.on_new_tab.clone();
     let on_switch_ed = hooks.on_switch_to_editor.clone();
     let on_min = hooks.on_minimize.clone();
+    let tabs_scroll = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .center_y()
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .child(tabs_row);
+
     let header = row()
         .key("preview-tabs")
         .w_full()
@@ -202,7 +206,7 @@ pub fn web_preview_pane<S: 'static>(
         .center_y()
         .gap(8.0)
         .fill(p.bg_panel)
-        .child(tabs_row)
+        .child(tabs_scroll)
         .child(toolbar_btn(
             "preview-new-tab",
             "+",

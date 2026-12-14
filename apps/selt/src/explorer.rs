@@ -6,12 +6,15 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, type_};
 use rune::{
-    Align, Color, El, FileDialogOptions, Key, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text,
+    Align, Color, El, FileDialogOptions, Key, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
     text_input,
 };
+use rune_kit_core::{file_icon, glyphs};
 use selt_runtime::workspace::{ProjectEntry, TreeNode};
 
-use crate::explorer_ops::{DeleteTarget, RenameTarget};
+use crate::explorer_ops::{
+    DeleteTarget, RenameTarget, file_kind_color, project_monogram, split_name_and_ext,
+};
 use crate::theme::SeltPalette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,28 +69,6 @@ pub struct ExplorerProps<'a> {
     pub working_count: usize,
 }
 
-fn project_monogram(name: &str) -> String {
-    let words: Vec<&str> = name
-        .split(['-', '_', ' ', '.'])
-        .filter(|w| !w.is_empty())
-        .collect();
-    let chars: Vec<char> = if words.len() >= 2 {
-        words
-            .iter()
-            .filter_map(|w| w.chars().next())
-            .take(2)
-            .collect()
-    } else {
-        name.chars().take(2).collect()
-    };
-    let code: String = chars.into_iter().collect();
-    if code.is_empty() {
-        "SE".to_string()
-    } else {
-        code.to_ascii_uppercase()
-    }
-}
-
 fn header_icon_btn<S: 'static>(
     key: &'static str,
     label: &'static str,
@@ -111,16 +92,6 @@ fn header_icon_btn<S: 'static>(
                 .color(p.text_dim)
                 .a11y_hidden(),
         )
-}
-
-fn split_name_and_ext(name: &str) -> (&str, Option<&str>) {
-    if let Some(dot) = name.rfind('.')
-        && dot > 0
-        && dot + 1 < name.len()
-    {
-        return (&name[..dot], Some(&name[dot..]));
-    }
-    (name, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -198,16 +169,6 @@ fn inline_entry_card<S: 'static>(
                 move |s: &mut S, tx: &mut Tx| on_confirm(s, tx),
             )),
     )
-}
-
-fn file_kind_color(name: &str, p: SeltPalette) -> Color {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" => p.purple,
-        "toml" | "json" | "yaml" | "yml" | "lock" => p.yellow,
-        "md" | "txt" | "rst" => p.green,
-        _ => p.text_dim,
-    }
 }
 
 pub fn project_rail<S: 'static>(
@@ -705,16 +666,28 @@ pub fn files_panel<S: 'static>(
                     on_menu(s, menu_rel.clone(), true, menu_mine, press.x, press.y, tx);
                 })
                 .child(
-                    text(if expanded { "▾" } else { "▸" })
-                        .font(TextStyle::new(10.0, 600.0))
-                        .color(p.text_dim)
-                        .a11y_hidden(),
+                    icon(
+                        if expanded {
+                            &glyphs::CHEVRON_DOWN
+                        } else {
+                            &glyphs::CHEVRON_RIGHT
+                        },
+                        11.0,
+                    )
+                    .color(p.text_dim)
+                    .a11y_hidden(),
                 )
                 .child(
-                    el().size(11.0, 9.0)
-                        .radius(2.0)
-                        .border(1.0, p.accent.alpha(0.65))
-                        .fill(p.accent.alpha(0.12)),
+                    icon(
+                        if expanded {
+                            &glyphs::FOLDER_OPEN
+                        } else {
+                            &glyphs::FOLDER
+                        },
+                        13.0,
+                    )
+                    .color(p.accent.alpha(0.85))
+                    .a11y_hidden(),
                 )
                 .child(
                     text(node.name.clone())
@@ -724,10 +697,11 @@ pub fn files_panel<S: 'static>(
                         } else {
                             p.text_dim
                         })
+                        .grow(1.0)
+                        .min_w(0.0)
                         .truncate()
                         .a11y_hidden(),
-                )
-                .child(spacer());
+                );
             if node.is_mine {
                 dir_row = dir_row.child(el().size(2.0, 12.0).radius(1.0).fill(p.accent));
             }
@@ -765,15 +739,20 @@ pub fn files_panel<S: 'static>(
                 .on_secondary_press(move |s: &mut S, press, tx| {
                     on_menu(s, menu_rel.clone(), false, menu_mine, press.x, press.y, tx);
                 })
-                .child(el().size(8.0, 10.0).radius(2.0).border(1.2, kind_color))
+                .child(
+                    icon(file_icon(&node.name), 13.0)
+                        .color(kind_color)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(stem.to_string())
                         .font(TextStyle::new(12.5, if selected { 500.0 } else { 400.0 }))
                         .color(if is_cut { p.text_dim } else { p.text })
+                        .grow(1.0)
+                        .min_w(0.0)
                         .truncate()
                         .a11y_hidden(),
-                )
-                .child(spacer());
+                );
 
             if let Some(ext_str) = ext {
                 file_row = file_row.child(
