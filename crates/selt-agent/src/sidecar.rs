@@ -1,0 +1,136 @@
+//! Canonical JSONL sidecar event writer compatible with `selt-runtime::sidecar::SidecarTailer`.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use selt_shared::fsync::sync_parent_dir;
+use serde_json::{Value, json};
+
+/// Appends sequenced, generation-fenced JSONL sidecar events for `SELT_EVENTS_DIR/<terminal_id>.jsonl`.
+#[derive(Debug)]
+pub struct SidecarWriter {
+    events_dir: Option<PathBuf>,
+    terminal_id: Option<String>,
+    generation: u64,
+    seq: AtomicU64,
+}
+
+impl SidecarWriter {
+    pub fn new(events_dir: Option<PathBuf>, terminal_id: Option<String>, generation: u64) -> Self {
+        Self {
+            events_dir,
+            terminal_id,
+            generation,
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn noop() -> Self {
+        Self::new(None, None, 1)
+    }
+
+    pub fn sidecar_path(&self) -> Option<PathBuf> {
+        let dir = self.events_dir.as_ref()?;
+        let id = self.terminal_id.as_deref().filter(|s| !s.is_empty())?;
+        Some(dir.join(format!("{id}.jsonl")))
+    }
+
+    fn emit(&self, mut obj: serde_json::Map<String, Value>) {
+        let Some(path) = self.sidecar_path() else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        obj.insert("generation".into(), json!(self.generation));
+        obj.insert("producerPid".into(), json!(std::process::id()));
+        obj.insert("seq".into(), json!(seq));
+
+        let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) else {
+            return;
+        };
+        line.push('\n');
+
+        let created_new = !path.exists();
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            if file.write_all(line.as_bytes()).is_ok() {
+                let _ = file.sync_data();
+            }
+            if created_new {
+                let _ = sync_parent_dir(&path);
+            }
+        }
+    }
+
+    pub fn emit_agent_start(&self, run_id: &str) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("agent_start"));
+        obj.insert("runId".into(), json!(run_id));
+        self.emit(obj);
+    }
+
+    pub fn emit_tool_start(&self, name: &str, path: Option<&str>) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("tool_start"));
+        obj.insert("name".into(), json!(name));
+        if let Some(p) = path {
+            obj.insert("path".into(), json!(p));
+        }
+        self.emit(obj);
+    }
+
+    /// Must only be called strictly AFTER `tool_result` has been persisted to `SessionBundle`.
+    pub fn emit_tool_end(&self, name: &str, ok: bool, path: Option<&str>, entry_id: Option<u64>) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("tool_end"));
+        obj.insert("name".into(), json!(name));
+        obj.insert("ok".into(), json!(ok));
+        if let Some(p) = path {
+            obj.insert("path".into(), json!(p));
+        }
+        if let Some(seq) = entry_id {
+            obj.insert("entryId".into(), json!(seq));
+        }
+        self.emit(obj);
+    }
+
+    pub fn emit_agent_settled(&self, outcome: &str, critical_class: Option<&str>) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("agent_settled"));
+        obj.insert("outcome".into(), json!(outcome));
+        if let Some(cls) = critical_class {
+            obj.insert("criticalClass".into(), json!(cls));
+        }
+        self.emit(obj);
+    }
+
+    pub fn emit_intervention_requested(
+        &self,
+        request_id: &str,
+        summary: &str,
+        choices: &[&str],
+        resolvable_remotely: bool,
+    ) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("intervention_requested"));
+        obj.insert("kind".into(), json!("permission"));
+        obj.insert("requestId".into(), json!(request_id));
+        obj.insert("promptSummary".into(), json!(summary));
+        obj.insert("choices".into(), json!(choices));
+        obj.insert("resolvableRemotely".into(), json!(resolvable_remotely));
+        self.emit(obj);
+    }
+
+    pub fn emit_intervention_resolved(&self, request_id: &str) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("intervention_resolved"));
+        obj.insert("requestId".into(), json!(request_id));
+        self.emit(obj);
+    }
+}

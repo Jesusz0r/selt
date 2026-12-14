@@ -3,20 +3,28 @@
 //! Pure domain crate (zero UI dependencies): providers, auth store compatibility,
 //! deterministic Zone 1 front matter, skills, append-only session bundles,
 //! reclamation/compaction planners, prompt-cache accounting, stall & No Quiet
-//! Wins safety guards, and tool eligibility/batching.
+//! Wins safety guards, tool eligibility/batching, wire protocols, core tools,
+//! sidecar writer, and agent execution loop.
 #![forbid(unsafe_code)]
 
 pub mod auth;
 pub mod cache;
 pub mod compaction;
+pub mod engine;
 pub mod front_matter;
 pub mod hash;
 pub mod models;
+pub mod permissions;
+pub mod projection;
+pub mod protocol;
 pub mod providers;
 pub mod quiet_wins;
 pub mod reclaim;
+pub mod retry;
 pub mod session;
+pub mod sidecar;
 pub mod skills;
 pub mod stall;
 pub mod tool_dispatch;
 pub mod tool_eligibility;
+pub mod tools;

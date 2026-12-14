@@ -1,0 +1,355 @@
+//! Built-in tool schemas, execution context, and dispatcher (`read_file`,
+//! `read_files`, `edit`, `write_file`, `grep`, `glob`, `bash`, `fetch`).
+
+pub mod bash;
+pub mod fs_tools;
+pub mod net;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+use serde_json::{Value, json};
+
+use crate::skills::SkillIndexSkill;
+use crate::tool_dispatch::{SchemaType, ToolSchema};
+
+pub type BashApprovalHook = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ToolContext {
+    pub cwd: PathBuf,
+    pub allow_paths: BTreeSet<PathBuf>,
+    pub skills: Vec<SkillIndexSkill>,
+    pub permission_mode: AgentPermissionMode,
+    pub permission_rules: ProjectPermissionRules,
+    pub cancel: Arc<AtomicBool>,
+    pub approve_bash: Option<BashApprovalHook>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExecResult {
+    pub content: String,
+    pub is_error: bool,
+    pub executed: bool,
+    pub exit_code: Option<i32>,
+    pub touched_path: Option<String>,
+    pub repro: Option<String>,
+}
+
+impl ToolExecResult {
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+            executed: true,
+            exit_code: None,
+            touched_path: None,
+            repro: None,
+        }
+    }
+
+    pub fn err(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: true,
+            executed: true,
+            exit_code: None,
+            touched_path: None,
+            repro: None,
+        }
+    }
+
+    pub fn refused(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: true,
+            executed: false,
+            exit_code: None,
+            touched_path: None,
+            repro: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BuiltinToolDef {
+    pub name: &'static str,
+    pub wire_definition: Value,
+    pub schema: ToolSchema,
+}
+
+fn str_prop(min_len: Option<usize>) -> ToolSchema {
+    ToolSchema {
+        kind: SchemaType::String,
+        min_length: min_len,
+        ..Default::default()
+    }
+}
+
+fn int_prop(min: Option<f64>, max: Option<f64>) -> ToolSchema {
+    ToolSchema {
+        kind: SchemaType::Integer,
+        minimum: min,
+        maximum: max,
+        ..Default::default()
+    }
+}
+
+fn obj_schema(required: Vec<&str>, props: Vec<(&str, ToolSchema)>) -> ToolSchema {
+    let mut map = BTreeMap::new();
+    for (k, v) in props {
+        map.insert(k.to_string(), v);
+    }
+    ToolSchema {
+        kind: SchemaType::Object,
+        additional_properties: Some(false),
+        required: required.into_iter().map(ToString::to_string).collect(),
+        properties: map,
+        ..Default::default()
+    }
+}
+
+/// All 8 built-in core tools with paired wire schemas and runtime validation schemas.
+pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
+    vec![
+        BuiltinToolDef {
+            name: "read_file",
+            wire_definition: json!({
+                "name": "read_file",
+                "description": "Read a project or allowed file with optional start_line/end_line or byte offset.",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string", "minLength": 1 },
+                        "start_line": { "type": "integer", "minimum": 1 },
+                        "end_line": { "type": "integer", "minimum": 1 },
+                        "offset": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            }),
+            schema: obj_schema(
+                vec!["path"],
+                vec![
+                    ("path", str_prop(Some(1))),
+                    ("start_line", int_prop(Some(1.0), None)),
+                    ("end_line", int_prop(Some(1.0), None)),
+                    ("offset", int_prop(Some(0.0), None)),
+                ],
+            ),
+        },
+        BuiltinToolDef {
+            name: "read_files",
+            wire_definition: json!({
+                "name": "read_files",
+                "description": "Read 1-10 whole files or list directories without offsets or line ranges.",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["paths"],
+                    "properties": {
+                        "paths": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 10,
+                            "items": { "type": "string", "minLength": 1 }
+                        }
+                    }
+                }
+            }),
+            schema: obj_schema(
+                vec!["paths"],
+                vec![(
+                    "paths",
+                    ToolSchema {
+                        kind: SchemaType::Array,
+                        min_items: Some(1),
+                        max_items: Some(10),
+                        items: Some(Box::new(str_prop(Some(1)))),
+                        ..Default::default()
+                    },
+                )],
+            ),
+        },
+        BuiltinToolDef {
+            name: "edit",
+            wire_definition: json!({
+                "name": "edit",
+                "description": "Replace exact matching text in an existing file (unique match unless replace_all or edits array).",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string", "minLength": 1 },
+                        "old_text": { "type": "string" },
+                        "new_text": { "type": "string" },
+                        "replace_all": { "type": "boolean" },
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "required": ["old_text", "new_text"],
+                                "properties": {
+                                    "old_text": { "type": "string" },
+                                    "new_text": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            schema: obj_schema(
+                vec!["path"],
+                vec![
+                    ("path", str_prop(Some(1))),
+                    ("old_text", str_prop(None)),
+                    ("new_text", str_prop(None)),
+                    (
+                        "replace_all",
+                        ToolSchema {
+                            kind: SchemaType::Boolean,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "edits",
+                        ToolSchema {
+                            kind: SchemaType::Array,
+                            min_items: Some(1),
+                            items: Some(Box::new(obj_schema(
+                                vec!["old_text", "new_text"],
+                                vec![("old_text", str_prop(None)), ("new_text", str_prop(None))],
+                            ))),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+            ),
+        },
+        BuiltinToolDef {
+            name: "write_file",
+            wire_definition: json!({
+                "name": "write_file",
+                "description": "Write full content to a project file, creating parent directories if needed.",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "content"],
+                    "properties": {
+                        "path": { "type": "string", "minLength": 1 },
+                        "content": { "type": "string" }
+                    }
+                }
+            }),
+            schema: obj_schema(
+                vec!["path", "content"],
+                vec![("path", str_prop(Some(1))), ("content", str_prop(None))],
+            ),
+        },
+        BuiltinToolDef {
+            name: "grep",
+            wire_definition: json!({
+                "name": "grep",
+                "description": "Search regex pattern across project files respecting .gitignore.",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["pattern"],
+                    "properties": {
+                        "pattern": { "type": "string", "minLength": 1 },
+                        "path": { "type": "string", "minLength": 1 },
+                        "glob": { "type": "string", "minLength": 1 }
+                    }
+                }
+            }),
+            schema: obj_schema(
+                vec!["pattern"],
+                vec![
+                    ("pattern", str_prop(Some(1))),
+                    ("path", str_prop(Some(1))),
+                    ("glob", str_prop(Some(1))),
+                ],
+            ),
+        },
+        BuiltinToolDef {
+            name: "glob",
+            wire_definition: json!({
+                "name": "glob",
+                "description": "Find project files matching a glob pattern (*, **, ?).",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["pattern"],
+                    "properties": {
+                        "pattern": { "type": "string", "minLength": 1 },
+                        "path": { "type": "string", "minLength": 1 }
+                    }
+                }
+            }),
+            schema: obj_schema(
+                vec!["pattern"],
+                vec![("pattern", str_prop(Some(1))), ("path", str_prop(Some(1)))],
+            ),
+        },
+        BuiltinToolDef {
+            name: "bash",
+            wire_definition: json!({
+                "name": "bash",
+                "description": "Execute a shell command inside the project working directory.",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["command"],
+                    "properties": {
+                        "command": { "type": "string", "minLength": 1 },
+                        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 1800 }
+                    }
+                }
+            }),
+            schema: obj_schema(
+                vec!["command"],
+                vec![
+                    ("command", str_prop(Some(1))),
+                    ("timeout_s", int_prop(Some(1.0), Some(1800.0))),
+                ],
+            ),
+        },
+        BuiltinToolDef {
+            name: "fetch",
+            wire_definition: json!({
+                "name": "fetch",
+                "description": "Fetch bounded text content from an HTTP/HTTPS URL.",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string", "minLength": 8 }
+                    }
+                }
+            }),
+            schema: obj_schema(vec!["url"], vec![("url", str_prop(Some(8)))]),
+        },
+    ]
+}
+
+/// Execute one validated built-in tool call under `ctx`.
+pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolExecResult {
+    match name {
+        "read_file" => fs_tools::run_read_file(ctx, input),
+        "read_files" => fs_tools::run_read_files(ctx, input),
+        "edit" | "edit_file" => fs_tools::run_edit(ctx, input),
+        "write_file" => fs_tools::run_write_file(ctx, input),
+        "grep" => fs_tools::run_grep(ctx, input),
+        "glob" => fs_tools::run_glob(ctx, input),
+        "bash" => bash::run_bash(ctx, input),
+        "fetch" => net::run_fetch(ctx, input),
+        other => ToolExecResult::refused(format!("error: unknown tool '{other}'")),
+    }
+}

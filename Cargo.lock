@@ -3714,6 +3714,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "selt-agent"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "globset",
+ "ignore",
+ "regex",
+ "selt-shared",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "selt-browser-engine"
 version = "0.2.0"
 dependencies = [

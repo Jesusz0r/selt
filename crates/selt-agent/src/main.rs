@@ -1,11 +1,27 @@
-//! CLI entry point for `selt-agent` prefix diagnostics and doctor checks.
+//! CLI entry point for `selt-agent` (`--prefix-measure`, `--doctor`, `-p`/`--print`).
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use selt_shared::permissions::{
+    AgentPermissionMode, ProjectPermissionRules, sanitize_permission_mode,
+};
+use serde_json::Value;
+
+use selt_agent::auth::{AuthStore, default_auth_path};
+use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent};
 use selt_agent::front_matter::{FrontMatterOpts, build_frozen_system};
+use selt_agent::models::EffortLevel;
+use selt_agent::protocol::client::UreqProviderClient;
+use selt_agent::providers::{
+    HeaderOptions, ProviderId, provider_definition, provider_headers, provider_protocol,
+};
+use selt_agent::session::SessionBundle;
+use selt_agent::sidecar::SidecarWriter;
 
 fn default_user_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty()) else {
@@ -18,9 +34,21 @@ fn default_user_paths() -> (Option<PathBuf>, Option<PathBuf>) {
 fn print_help() {
     println!("selt-agent {}", env!("CARGO_PKG_VERSION"));
     println!("Usage:");
-    println!("  selt-agent --prefix-measure [dir]   Measure deterministic Zone 1 byte breakdown");
-    println!("  selt-agent --doctor [dir]           Print frozen front-matter & skill diagnostics");
-    println!("  selt-agent --version                Print binary version");
+    println!(
+        "  selt-agent --prefix-measure [dir]       Measure deterministic Zone 1 byte breakdown"
+    );
+    println!(
+        "  selt-agent --doctor [dir]               Print frozen front-matter & skill diagnostics"
+    );
+    println!("  selt-agent -p <prompt> [options]        Run one headless prompt and print output");
+    println!(
+        "    --provider <id>                       Provider id (default: first authenticated)"
+    );
+    println!("    --model <id>                          Model id override");
+    println!("    --cwd <dir>                           Project working directory");
+    println!("    --effort <level>                      off|minimal|low|medium|high|xhigh|max");
+    println!("    --permissions <mode>                  ask|dangerous|always");
+    println!("  selt-agent --version                    Print binary version");
 }
 
 fn run_prefix_measure(dir: PathBuf) {
@@ -77,6 +105,178 @@ fn run_doctor(dir: PathBuf) {
     println!("  scan_capped: {}", frozen.diagnostics.scan_capped);
 }
 
+fn run_print_prompt(args: &[String]) -> ExitCode {
+    let mut prompt: Option<String> = None;
+    let mut provider_opt: Option<String> = None;
+    let mut model_opt: Option<String> = None;
+    let mut cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut effort = EffortLevel::Medium;
+    let mut perm_mode = AgentPermissionMode::Ask;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-p" | "--print" => {
+                idx += 1;
+                prompt = args.get(idx).cloned();
+            }
+            "--provider" => {
+                idx += 1;
+                provider_opt = args.get(idx).cloned();
+            }
+            "--model" => {
+                idx += 1;
+                model_opt = args.get(idx).cloned();
+            }
+            "--cwd" => {
+                idx += 1;
+                if let Some(d) = args.get(idx) {
+                    cwd = PathBuf::from(d);
+                }
+            }
+            "--effort" => {
+                idx += 1;
+                if let Some(e) = args.get(idx).and_then(|s| EffortLevel::parse(s)) {
+                    effort = e;
+                }
+            }
+            "--permissions" => {
+                idx += 1;
+                if let Some(p) = args.get(idx) {
+                    perm_mode = sanitize_permission_mode(
+                        Some(&Value::String(p.clone())),
+                        AgentPermissionMode::Ask,
+                    );
+                }
+            }
+            other if !other.starts_with('-') && prompt.is_none() => {
+                prompt = Some(other.to_string());
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    let Some(prompt_text) = prompt.filter(|s| !s.trim().is_empty()) else {
+        eprintln!("error: -p/--print requires a non-empty prompt");
+        return ExitCode::from(2);
+    };
+
+    let Some(auth_path) = default_auth_path() else {
+        eprintln!("error: HOME not set; cannot locate auth store");
+        return ExitCode::from(1);
+    };
+    let store = AuthStore::new(auth_path);
+    let env_lookup = |k: &str| env::var(k).ok();
+    let provider = match provider_opt.as_deref() {
+        Some(raw) => match ProviderId::from_id(raw) {
+            Some(id) => id,
+            None => {
+                eprintln!("error: unsupported provider '{raw}'");
+                return ExitCode::from(2);
+            }
+        },
+        None => match store.first_authenticated_provider(env_lookup) {
+            Some(id) => id,
+            None => {
+                eprintln!("error: no authenticated provider found");
+                return ExitCode::from(1);
+            }
+        },
+    };
+
+    let auth = match store.resolve_credential(provider, env_lookup) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let def = provider_definition(provider);
+    let model = model_opt.unwrap_or_else(|| def.default_models.main.to_string());
+    let protocol = provider_protocol(provider, &model, None);
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let headers = provider_headers(
+        provider,
+        &auth.token,
+        &HeaderOptions {
+            env_name: auth.env_name,
+            account_id: None,
+            session_id: Some(session_id.clone()),
+            protocol: Some(protocol),
+        },
+    );
+
+    let (user_agents_path, user_skill_dir) = default_user_paths();
+    let explicit_bundle = session_bundle_dir_from_env();
+    let is_temp_bundle = explicit_bundle.is_none();
+    let bundle_dir = explicit_bundle
+        .unwrap_or_else(|| env::temp_dir().join(format!("selt-agent-print-{session_id}")));
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider,
+            model,
+            cwd,
+            user_agents_path,
+            user_skill_dir,
+            session_id,
+            session_bundle: SessionBundle::new(&bundle_dir),
+            sidecar: SidecarWriter::noop(),
+            effort,
+            max_tokens: 8192,
+            context_window: None,
+            permission_mode: perm_mode,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        UreqProviderClient::new(provider, auth.base_url, headers),
+    );
+
+    if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
+        let _ = engine.replay_existing();
+    }
+
+    let result = engine.run_prompt(&prompt_text, None, &mut |ev| {
+        if let EngineEvent::TextDelta(t) = ev {
+            print!("{t}");
+        }
+    });
+    if is_temp_bundle {
+        let _ = std::fs::remove_dir_all(&bundle_dir);
+    }
+
+    match result {
+        Ok(summary) => {
+            println!();
+            if summary.status == "success" {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("settled: {} ({:?})", summary.status, summary.critical_class);
+                ExitCode::from(1)
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn session_bundle_dir_from_env() -> Option<PathBuf> {
+    let raw = env::var("SELT_CORE_SESSION_FILE").ok()?;
+    let p = PathBuf::from(raw.trim());
+    let current = p.parent()?;
+    if current.file_name().and_then(|n| n.to_str()) == Some("current") {
+        return current.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -96,6 +296,7 @@ fn main() -> ExitCode {
             run_doctor(dir);
             ExitCode::SUCCESS
         }
+        Some("-p" | "--print") => run_print_prompt(&args),
         Some("--version" | "-V") => {
             println!("selt-agent {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
