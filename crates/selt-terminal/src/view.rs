@@ -65,16 +65,28 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                 .label(format!("Terminal {}", tab.title))
                 .checked(is_active)
                 .focusable(true)
-                .h(24.0)
-                .px(space::S2)
+                .h(26.0)
+                .pl(10.0)
+                .pr(6.0)
                 .center_y()
                 .gap(6.0)
-                .radius(radius::SM)
-                .fill(if is_active { p.bg_raised } else { p.bg_panel })
+                .radius(7.0)
+                .fill(if is_active {
+                    p.bg_raised
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover(p.bg_hover)
-                .border(1.0, if is_active { p.accent } else { p.border })
+                .border(
+                    1.0,
+                    if is_active {
+                        p.border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
                 .on_press(move |s: &mut S, tx: &mut Tx| on_activate(s, idx, tx))
-                .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
                 .child(
                     text(tab.title.clone())
                         .font(mono)
@@ -86,7 +98,8 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                         .role("button")
                         .label(format!("Close {}", tab.id))
                         .focusable(true)
-                        .px(4.0)
+                        .size(16.0, 16.0)
+                        .center()
                         .radius(4.0)
                         .hover(p.bg_hover)
                         .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
@@ -101,10 +114,10 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
     row()
         .key("terminal-tabs")
         .w_full()
-        .h(34.0)
+        .h(38.0)
         .px(space::S2)
         .center_y()
-        .gap(space::S2)
+        .gap(4.0)
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
         .child(list)
@@ -112,14 +125,54 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
             row()
                 .gap(4.0)
                 .center_y()
-                .child(header_btn(
+                .child(icon_btn(
                     "terminal-find-btn",
-                    "Find",
+                    "⌕",
+                    "Find in terminal",
                     mgr.find_open,
                     p,
                     on_find,
                 ))
-                .child(header_btn("terminal-new", "+ Term", false, p, on_new)),
+                .child(icon_btn(
+                    "terminal-new",
+                    "+",
+                    "New terminal",
+                    false,
+                    p,
+                    on_new,
+                )),
+        )
+}
+
+fn icon_btn<S: 'static>(
+    key: &'static str,
+    glyph: &'static str,
+    a11y_label: &'static str,
+    active: bool,
+    p: SeltPalette,
+    on_press: TerminalTxHook<S>,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(a11y_label)
+        .checked(active)
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .fill(if active {
+            p.bg_raised
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.bg_raised)
+        .border(1.0, if active { p.accent } else { Color::TRANSPARENT })
+        .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
+        .child(
+            text(glyph)
+                .font(TextStyle::new(14.0, 500.0))
+                .color(if active { p.accent } else { p.text_dim })
+                .a11y_hidden(),
         )
 }
 
@@ -223,8 +276,10 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
+        .radius(10.0)
+        .clip_rounded(10.0)
         .fill(p.bg)
-        .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
+        .border(1.0, p.border)
         .child(tab_bar(mgr, p, hooks));
 
     if let Some(bar) = find_bar(mgr, p, hooks) {
@@ -255,7 +310,7 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
     let on_key = hooks.on_key.clone();
     let on_paste = hooks.on_paste.clone();
 
-    let mut rows_col = col().w_full().padding(8.0).gap(0.0);
+    let mut rows_col = col().w_full().padding(12.0).gap(0.0);
     for line in snap.lines {
         let mut t = text(line.text).font(mono).color(p.text).a11y_hidden();
         if !line.spans.is_empty() {
@@ -283,8 +338,8 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         .child(rows_col);
 
     if let Some(cursor) = snap.cursor {
-        let cx = 8.0 + (cursor.col as f32) * DEFAULT_CELL_WIDTH;
-        let cy = 8.0 + (cursor.row as f32) * DEFAULT_LINE_HEIGHT;
+        let cx = 12.0 + (cursor.col as f32) * DEFAULT_CELL_WIDTH;
+        let cy = 12.0 + (cursor.row as f32) * DEFAULT_LINE_HEIGHT;
         viewport = viewport.child(
             el().key("terminal-cursor")
                 .absolute(cx, cy + 1.0)

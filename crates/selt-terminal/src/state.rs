@@ -284,8 +284,8 @@ impl TerminalManager {
         if width_px < 40.0 || height_px < 24.0 {
             return false;
         }
-        let cols = ((width_px - 16.0).max(16.0) / DEFAULT_CELL_WIDTH).floor() as u16;
-        let rows = ((height_px - 12.0).max(18.0) / DEFAULT_LINE_HEIGHT).floor() as u16;
+        let cols = ((width_px - 24.0).max(16.0) / DEFAULT_CELL_WIDTH).floor() as u16;
+        let rows = ((height_px - 24.0).max(18.0) / DEFAULT_LINE_HEIGHT).floor() as u16;
         let cols = cols.max(10);
         let rows = rows.max(4);
 

@@ -6,24 +6,30 @@ mod app;
 mod explorer;
 mod palette;
 mod theme;
+mod topbar;
 
 use std::rc::Rc;
 
 use rune::tok::{TextStyle, space, type_};
-use rune::{AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el, row, text};
+use rune::{
+    App, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Titlebar, Tx, Waker, col, el, row,
+    spacer, text,
+};
 use selt_editor::view::{EditorHooks, editor_pane};
 use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
 use selt_terminal::view::{TerminalHooks, terminal_pane};
 
 use app::AppState;
-use explorer::{ExplorerHooks, ExplorerProps, project_rail};
+use explorer::{ExplorerHooks, ExplorerProps, files_panel, project_rail};
 use palette::{PaletteHooks, PaletteMode, palette_overlay};
 use theme::{SeltPalette, palette};
+use topbar::{TOPBAR_HEIGHT, TopbarHooks, TopbarProps, topbar, topbar_popovers};
 
 fn status_bar(state: &AppState, p: SeltPalette) -> El {
-    let mono = TextStyle::new(11.0, 500.0).mono();
-    let mut left = row().center_y().gap(space::S2);
+    let mono = TextStyle::new(11.0, 400.0).mono();
+    let mut left = row().grow(1.0).min_w(0.0).center_y().gap(10.0);
+
     if !state.show_explorer {
         left = left.child(
             el().key("restore-explorer")
@@ -33,9 +39,9 @@ fn status_bar(state: &AppState, p: SeltPalette) -> El {
                 .h(18.0)
                 .px(space::S2)
                 .center()
-                .radius(4.0)
-                .fill(p.bg_raised)
-                .hover(p.bg_hover)
+                .radius(5.0)
+                .fill(p.bg_panel)
+                .hover(p.bg_raised)
                 .border(1.0, p.border)
                 .on_press(|s: &mut AppState| s.show_explorer = true)
                 .child(
@@ -46,26 +52,44 @@ fn status_bar(state: &AppState, p: SeltPalette) -> El {
                 ),
         );
     }
-    left = left.child(
-        text(format!("Theme: {}", state.prefs.theme.label()))
-            .font(mono)
-            .color(p.text_dim),
-    );
-    if let Some(msg) = &state.status_message {
-        left = left.child(text(msg.clone()).font(mono).color(p.text_dim).truncate());
-    }
+
+    let cwd_or_status = state.status_message.clone().unwrap_or_else(|| {
+        state
+            .workspace
+            .active_project()
+            .map(|proj| proj.root.to_string_lossy().to_string())
+            .unwrap_or_else(|| "No folder open".to_string())
+    });
+
+    left = left.child(text(cwd_or_status).font(mono).color(p.text_dim).truncate());
+
+    let working = state.terminals.activity.working_count();
+    let attention = state.terminals.activity.attention_items().len();
+    let activity_label = if attention > 0 {
+        format!("{attention} blocked")
+    } else if working > 0 {
+        format!("{working} working")
+    } else {
+        "idle".to_string()
+    };
+    let activity_color = if attention > 0 {
+        p.yellow
+    } else if working > 0 {
+        p.accent
+    } else {
+        p.text_dim
+    };
 
     row()
         .key("status-bar")
         .w_full()
-        .h(26.0)
-        .px(space::S3)
+        .h(24.0)
+        .px(6.0)
         .center_y()
-        .justify_between()
-        .fill(p.bg_panel)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .gap(10.0)
         .child(left)
-        .child(text("Selt 0.2.0 · Rune").font(mono).color(p.accent))
+        .child(spacer())
+        .child(text(activity_label).font(mono).color(activity_color))
 }
 
 fn explorer_hooks() -> ExplorerHooks<AppState> {
@@ -79,12 +103,14 @@ fn explorer_hooks() -> ExplorerHooks<AppState> {
         on_select_project: Rc::new(|s, idx, _| {
             if s.workspace.set_active(idx) {
                 s.expanded_dirs.clear();
+                s.refresh_active_branch();
                 s.refresh_tree();
             }
         }),
         on_close_project: Rc::new(|s, idx, _| {
             s.workspace.close_project(idx);
             s.sync_watcher_roots();
+            s.refresh_active_branch();
             s.refresh_tree();
         }),
         get_filter_mut: Rc::new(|s| &mut s.explorer_filter),
@@ -107,9 +133,42 @@ fn explorer_hooks() -> ExplorerHooks<AppState> {
             s.refresh_tree();
         }),
         on_open_file: Rc::new(|s, rel, _| s.open_file(&rel, true)),
-        on_select_theme: Rc::new(|s, theme, _| {
+    }
+}
+
+fn topbar_hooks() -> TopbarHooks<AppState> {
+    TopbarHooks {
+        on_toggle_explorer: Rc::new(|s, _| s.show_explorer = !s.show_explorer),
+        on_open_palette: Rc::new(|s, _| {
+            s.attention_open = false;
+            s.settings_open = false;
+            let root = s.active_root();
+            s.palette.open_with(PaletteMode::Commands, root.as_deref());
+        }),
+        on_toggle_attention: Rc::new(|s, _| {
+            s.settings_open = false;
+            s.attention_open = !s.attention_open;
+        }),
+        on_toggle_editor: Rc::new(|s, _| s.show_editor = !s.show_editor),
+        on_toggle_settings: Rc::new(|s, _| {
+            s.attention_open = false;
+            s.settings_open = !s.settings_open;
+        }),
+        on_select_theme: Rc::new(|s, theme, tx| {
             s.prefs.theme = theme;
             let _ = s.workspace.save_preferences(&s.prefs);
+            tx.set_color_scheme(if theme == ThemeId::Light {
+                ColorScheme::Light
+            } else {
+                ColorScheme::Dark
+            });
+        }),
+        on_select_layout: Rc::new(|s, layout, _| {
+            s.terminals.layout = layout;
+        }),
+        on_close_popovers: Rc::new(|s, _| {
+            s.attention_open = false;
+            s.settings_open = false;
         }),
     }
 }
@@ -190,23 +249,52 @@ fn terminal_hooks() -> TerminalHooks<AppState> {
     }
 }
 
-fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
+fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = palette(state.prefs.theme);
-    let mut workspace = row().w_full().grow(1.0).min_h(0.0);
+    cx.caption_color(p.text);
+    let chrome_insets = cx.chrome_insets();
+    let attention_items = state.terminals.activity.attention_items();
+    let working_count = state.terminals.activity.working_count();
+    let project_name = state
+        .workspace
+        .active_project()
+        .map(|proj| proj.name.as_str());
+    let active_file = state.editor.active_tab().map(|tab| tab.rel_path.as_str());
+
+    let tb_props = TopbarProps {
+        theme: state.prefs.theme,
+        chrome_insets,
+        project_name,
+        branch: state.active_branch.as_deref(),
+        show_explorer: state.show_explorer,
+        show_editor: state.show_editor,
+        attention_count: attention_items.len(),
+        attention_items: &attention_items,
+        attention_open: state.attention_open,
+        settings_open: state.settings_open,
+        layout: state.terminals.layout,
+    };
+    let tb_hooks = topbar_hooks();
+
+    let mut workspace = row().w_full().grow(1.0).min_h(0.0).gap(6.0);
 
     if state.show_explorer {
-        let props = ExplorerProps {
-            theme: state.prefs.theme,
+        let ex_props = ExplorerProps {
             projects: state.workspace.projects(),
             active_project: state.workspace.active_index(),
+            active_file,
+            expanded_dirs: &state.expanded_dirs,
             filter_edit: &state.explorer_filter,
             new_entry_kind: state.new_entry_kind,
             new_entry_edit: &state.new_entry_input,
             tree: &state.cached_tree,
-            attention_count: state.terminals.activity.attention_items().len(),
-            working_count: state.terminals.activity.working_count(),
+            attention_count: attention_items.len(),
+            working_count,
         };
-        workspace = workspace.child(project_rail(props, p, &explorer_hooks()));
+        let ex_hooks = explorer_hooks();
+        workspace = workspace
+            .child(project_rail(&ex_props, p, &ex_hooks))
+            .child(files_panel(&ex_props, p, &ex_hooks));
     }
 
     let term_el = if state.show_terminal {
@@ -228,7 +316,8 @@ fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
     .grow(1.0)
     .min_w(0.0)
     .min_h(0.0)
-    .h_full();
+    .h_full()
+    .gap(6.0);
 
     match state.terminals.layout {
         TerminalLayout::Left | TerminalLayout::Top => {
@@ -250,13 +339,42 @@ fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
     }
     workspace = workspace.child(panes);
 
-    let mut root = col()
+    let body = col()
         .w_full()
-        .h_full()
-        .fill(p.bg)
+        .grow(1.0)
+        .min_h(0.0)
+        .px(6.0)
+        .pb(6.0)
+        .gap(6.0)
         .child(workspace)
         .child(status_bar(state, p));
 
+    let mut root = col()
+        .w_full()
+        .h_full()
+        .fill(p.chassis)
+        .child(topbar(
+            TopbarProps {
+                theme: tb_props.theme,
+                chrome_insets: tb_props.chrome_insets,
+                project_name: tb_props.project_name,
+                branch: tb_props.branch,
+                show_explorer: tb_props.show_explorer,
+                show_editor: tb_props.show_editor,
+                attention_count: tb_props.attention_count,
+                attention_items: tb_props.attention_items,
+                attention_open: tb_props.attention_open,
+                settings_open: tb_props.settings_open,
+                layout: tb_props.layout,
+            },
+            p,
+            &tb_hooks,
+        ))
+        .child(body);
+
+    if let Some(popover) = topbar_popovers(tb_props, p, &tb_hooks) {
+        root = root.child(popover);
+    }
     if let Some(overlay) = palette_overlay(&state.palette, p, &palette_hooks()) {
         root = root.child(overlay);
     }
@@ -269,6 +387,11 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bo
             state.palette.close();
             return true;
         }
+        if state.attention_open || state.settings_open {
+            state.attention_open = false;
+            state.settings_open = false;
+            return true;
+        }
         if state.new_entry_kind.is_some() {
             state.new_entry_kind = None;
             return true;
@@ -276,6 +399,8 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bo
         return false;
     }
     if event.is_command('k') {
+        state.attention_open = false;
+        state.settings_open = false;
         let root = state.active_root();
         state
             .palette
@@ -283,6 +408,8 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bo
         return true;
     }
     if event.is_command('p') {
+        state.attention_open = false;
+        state.settings_open = false;
         let root = state.active_root();
         state
             .palette
@@ -290,6 +417,8 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bo
         return true;
     }
     if event.is_command('f') && event.mods.alt {
+        state.attention_open = false;
+        state.settings_open = false;
         let root = state.active_root();
         state
             .palette
@@ -323,14 +452,24 @@ fn poll_app(state: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
 }
 
 fn main() {
-    rune::run(AppSpec::<AppState> {
+    let spec = AppSpec::<AppState> {
+        min_size: Some((960.0, 600.0)),
         setup: Some(setup_app),
         poll: Some(poll_app),
         on_key: Some(handle_global_key),
         scenes: &[
-            ("light", |s| s.prefs.theme = ThemeId::Light),
-            ("high-contrast", |s| s.prefs.theme = ThemeId::HighContrast),
-            ("atom", |s| s.prefs.theme = ThemeId::Atom),
+            ("light", |s| {
+                s.seed_workspace_scene();
+                s.prefs.theme = ThemeId::Light;
+            }),
+            ("high-contrast", |s| {
+                s.seed_workspace_scene();
+                s.prefs.theme = ThemeId::HighContrast;
+            }),
+            ("atom", |s| {
+                s.seed_workspace_scene();
+                s.prefs.theme = ThemeId::Atom;
+            }),
             ("workspace", |s| s.seed_workspace_scene()),
             ("terminal", |s| {
                 s.seed_workspace_scene();
@@ -342,8 +481,9 @@ fn main() {
                 s.palette.open_with(PaletteMode::Commands, None);
             }),
         ],
-        ..AppSpec::new("Selt", (1280.0, 800.0), AppState::from_cli_args, view)
-    });
+        ..AppSpec::new("Selt", (1440.0, 900.0), AppState::from_cli_args, view)
+    };
+    App::new(spec).titlebar(Titlebar::new(TOPBAR_HEIGHT)).run();
 }
 
 #[cfg(test)]
@@ -385,7 +525,9 @@ mod tests {
     #[test]
     fn default_layout_renders_all_primary_panes() {
         let rt = test_runtime();
+        assert!(rt.presented("topbar").is_some());
         assert!(rt.presented("project-rail").is_some());
+        assert!(rt.presented("files-panel").is_some());
         assert!(rt.presented("terminal-pane").is_some());
         assert!(rt.presented("editor-pane").is_some());
         assert!(rt.presented("status-bar").is_some());
@@ -394,29 +536,32 @@ mod tests {
     #[test]
     fn clicking_theme_pill_switches_active_theme() {
         let mut rt = test_runtime();
-        let (x, y) = rt.find("theme-light").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.click("topbar-settings");
+        assert!(rt.find("settings-popover").is_some());
+        rt.click("theme-light");
         assert_eq!(rt.state.prefs.theme, ThemeId::Light);
+    }
+
+    #[test]
+    fn omnibar_opens_command_palette() {
+        let mut rt = test_runtime();
+        rt.click("topbar-omnibar");
+        assert!(rt.state.palette.open);
+        assert!(rt.find("command-palette").is_some());
     }
 
     #[test]
     fn toggle_and_restore_explorer_updates_project_rail() {
         let mut rt = test_runtime();
-        let (hx, hy) = rt.find("toggle-explorer").unwrap();
-        rt.pointer_down(hx, hy);
-        rt.pointer_up(hx, hy);
-        rt.frame(1.0 / 60.0);
+        rt.click("toggle-explorer");
         assert!(!rt.state.show_explorer);
         assert!(rt.find("project-rail").is_none());
+        assert!(rt.find("files-panel").is_none());
 
-        let (rx, ry) = rt.find("restore-explorer").unwrap();
-        rt.pointer_down(rx, ry);
-        rt.pointer_up(rx, ry);
-        rt.frame(1.0 / 60.0);
+        rt.click("restore-explorer");
         assert!(rt.state.show_explorer);
         assert!(rt.find("project-rail").is_some());
+        assert!(rt.find("files-panel").is_some());
     }
 
     #[test]
@@ -429,10 +574,7 @@ mod tests {
         state.open_project_dir(&proj).unwrap();
 
         let mut rt = test_runtime_with(state);
-        let (fx, fy) = rt.find("tree-file-lib.rs").unwrap();
-        rt.pointer_down(fx, fy);
-        rt.pointer_up(fx, fy);
-        rt.frame(1.0 / 60.0);
+        rt.click("tree-file-lib.rs");
 
         assert_eq!(
             rt.state.editor.active_tab().map(|t| t.rel_path.as_str()),
@@ -446,10 +588,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.editor.active_tab().unwrap().dirty);
 
-        let (sx, sy) = rt.find("editor-save").unwrap();
-        rt.pointer_down(sx, sy);
-        rt.pointer_up(sx, sy);
-        rt.frame(1.0 / 60.0);
+        rt.click("editor-save");
 
         assert!(!rt.state.editor.active_tab().unwrap().dirty);
         assert_eq!(

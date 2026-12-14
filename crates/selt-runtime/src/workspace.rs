@@ -257,6 +257,20 @@ impl WorkspaceManager {
         }
     }
 
+    pub fn seed_demo_project(&mut self, name: &str, root: PathBuf) {
+        if !self.projects.is_empty() {
+            return;
+        }
+        self.projects.push(ProjectEntry {
+            id: "demo-project".to_string(),
+            name: name.to_string(),
+            root,
+            storage_key: "--demo--".to_string(),
+            mine_paths: BTreeSet::new(),
+        });
+        self.active_index = Some(0);
+    }
+
     pub fn close_project(&mut self, index: usize) -> Option<ProjectEntry> {
         if index >= self.projects.len() {
             return None;
@@ -291,6 +305,14 @@ impl WorkspaceManager {
     pub fn read_text_file(root: &Path, rel_path: &str) -> Result<String, WorkspaceError> {
         let target = resolve_under_root(root, rel_path)?;
         Ok(fs::read_to_string(target)?)
+    }
+
+    pub fn git_branch(root: &Path) -> Option<String> {
+        let val = selt_core::dispatch("git-branch", &serde_json::json!({ "root": root })).ok()?;
+        val.get("branch")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
     }
 
     pub fn read_bytes(root: &Path, rel_path: &str) -> Result<Vec<u8>, WorkspaceError> {

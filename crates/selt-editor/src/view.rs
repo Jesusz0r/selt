@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use rune::tok::{TextStyle, radius, space, type_};
-use rune::{El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text};
+use rune::tok::{TextStyle, space, type_};
+use rune::{Color, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit_core::diff::{DiffState, DiffView};
 use rune_kit_core::{CodeEditor, Kit};
 use selt_shared::preferences::ThemeId;
@@ -37,70 +37,95 @@ fn toolbar_button<S: 'static>(
         .label(label)
         .checked(active)
         .focusable(true)
-        .h(22.0)
+        .h(24.0)
         .px(space::S2)
         .center()
-        .radius(radius::SM)
-        .fill(if active { p.accent } else { p.bg_raised })
-        .hover(if active { p.accent } else { p.bg_hover })
-        .border(1.0, if active { p.accent } else { p.border })
+        .radius(6.0)
+        .fill(if active {
+            p.bg_raised
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.bg_hover)
+        .border(1.0, if active { p.accent } else { Color::TRANSPARENT })
         .on_press(on_press)
         .child(
             text(label)
                 .font(type_::LABEL)
-                .color(if active { p.on_accent } else { p.text_dim })
+                .color(if active { p.accent } else { p.text_dim })
                 .a11y_hidden(),
         )
 }
 
 fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<S>) -> El {
     let mono = TextStyle::new(11.5, 500.0).mono();
-    let mut tabs_row = row().center_y().gap(4.0).grow(1.0).min_w(0.0).scroll_x();
+    let mut tabs_row = row()
+        .center_y()
+        .gap(4.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .scroll(ScrollSpec::default());
 
     for (idx, tab) in state.tabs.iter().enumerate() {
         let is_active = state.active == Some(idx);
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();
-        let mut label_text = tab.title.clone();
-        if tab.dirty {
-            label_text.push_str(" ●");
-        }
+        let label_text = tab.title.clone();
         let close_key = format!("editor-tab-close-{idx}");
         let tab_key = format!("editor-tab-{idx}");
 
-        let pill = row()
+        let mut pill = row()
             .key(tab_key)
             .role("tab")
             .label(tab.rel_path.clone())
             .focusable(true)
-            .h(24.0)
-            .pl(space::S2)
-            .pr(4.0)
+            .h(26.0)
+            .pl(10.0)
+            .pr(6.0)
             .center_y()
             .gap(6.0)
-            .radius(radius::SM)
-            .fill(if is_active { p.bg_raised } else { p.bg_panel })
+            .radius(7.0)
+            .fill(if is_active {
+                p.bg_raised
+            } else {
+                Color::TRANSPARENT
+            })
             .hover(p.bg_hover)
-            .border(1.0, if is_active { p.accent } else { p.border })
+            .border(
+                1.0,
+                if is_active {
+                    p.border
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .on_press(move |s: &mut S, tx: &mut Tx| on_activate(s, idx, tx))
             .child(
                 text(label_text)
                     .font(if tab.is_preview { mono.italic() } else { mono })
                     .color(if is_active { p.text } else { p.text_dim })
                     .a11y_hidden(),
-            )
-            .child(
-                el().key(close_key)
-                    .role("button")
-                    .label(format!("Close {}", tab.title))
-                    .focusable(true)
-                    .size(16.0, 16.0)
-                    .center()
-                    .radius(4.0)
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-                    .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
             );
+        if tab.dirty {
+            pill = pill.child(
+                text("M")
+                    .font(TextStyle::new(10.5, 600.0).mono())
+                    .color(p.accent)
+                    .a11y_hidden(),
+            );
+        }
+        let pill = pill.child(
+            el().key(close_key)
+                .role("button")
+                .label(format!("Close {}", tab.title))
+                .focusable(true)
+                .size(16.0, 16.0)
+                .center()
+                .radius(4.0)
+                .hover(p.bg_hover)
+                .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
+                .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
+        );
         tabs_row = tabs_row.child(pill);
     }
 
@@ -150,7 +175,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
     row()
         .key("editor-tabs")
         .w_full()
-        .h(34.0)
+        .h(38.0)
         .px(space::S2)
         .center_y()
         .gap(space::S2)
@@ -200,21 +225,44 @@ fn diagnostics_strip(tab: &EditorTab, p: SeltPalette) -> Option<El> {
 }
 
 fn empty_editor(p: SeltPalette) -> El {
+    let mono = TextStyle::new(11.0, 500.0).mono();
+    let hint_chip = |key: &str, label: &str| -> El {
+        row()
+            .center_y()
+            .gap(4.0)
+            .child(
+                el().px(5.0)
+                    .h(20.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(p.bg_panel)
+                    .border(1.0, p.border)
+                    .child(text(key).font(mono).color(p.text)),
+            )
+            .child(text(label).font(type_::LABEL).color(p.text_dim))
+    };
+
     col()
         .grow(1.0)
         .w_full()
         .center()
-        .gap(space::S2)
+        .gap(10.0)
         .padding(space::S6)
+        .child(text("Selt").font(TextStyle::new(18.0, 600.0)).color(p.text))
         .child(
-            text("Files the agent edits open here live")
-                .font(type_::TITLE)
-                .color(p.text),
-        )
-        .child(
-            text("Open a project folder or pick a file in the explorer")
+            text("Open a folder to start — the agent edits live beside its terminal.")
                 .font(type_::BODY)
                 .color(p.text_dim),
+        )
+        .child(
+            row()
+                .pt(4.0)
+                .gap(12.0)
+                .center_y()
+                .child(hint_chip("⌘O", "open folder"))
+                .child(hint_chip("⌘K", "commands"))
+                .child(hint_chip("⌘P", "files"))
+                .child(hint_chip("⌘T", "terminal")),
         )
 }
 
@@ -454,7 +502,10 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
+        .radius(10.0)
+        .clip_rounded(10.0)
         .fill(p.bg)
+        .border(1.0, p.border)
         .child(tab_bar(state, p, hooks));
 
     if let Some(tab) = state.active_tab() {

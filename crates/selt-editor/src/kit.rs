@@ -7,6 +7,7 @@ use selt_shared::preferences::ThemeId;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SeltPalette {
+    pub chassis: Color,
     pub bg: Color,
     pub bg_panel: Color,
     pub bg_raised: Color,
@@ -35,6 +36,7 @@ pub fn palette(theme: ThemeId) -> SeltPalette {
     match theme {
         // Mineral Precision: obsidian base, amber signal, mineral telemetry.
         ThemeId::Dark => SeltPalette {
+            chassis: Color::srgb(0x07080b),
             bg: Color::srgb(0x0b0d11),
             bg_panel: Color::srgb(0x11141a),
             bg_raised: Color::srgb(0x171b23),
@@ -52,6 +54,7 @@ pub fn palette(theme: ThemeId) -> SeltPalette {
             selection: Color::srgb(0x2a3344),
         },
         ThemeId::Light => SeltPalette {
+            chassis: Color::srgb(0xe8ecf2),
             bg: Color::srgb(0xffffff),
             bg_panel: Color::srgb(0xf5f7fa),
             bg_raised: Color::srgb(0xffffff),
@@ -69,6 +72,7 @@ pub fn palette(theme: ThemeId) -> SeltPalette {
             selection: Color::srgb(0xf3d9a4),
         },
         ThemeId::HighContrast => SeltPalette {
+            chassis: Color::srgb(0x000000),
             bg: Color::srgb(0x000000),
             bg_panel: Color::srgb(0x080808),
             bg_raised: Color::srgb(0x161616),
@@ -86,6 +90,7 @@ pub fn palette(theme: ThemeId) -> SeltPalette {
             selection: Color::srgb(0x264f78),
         },
         ThemeId::Atom => SeltPalette {
+            chassis: Color::srgb(0x05070a),
             bg: Color::srgb(0x080b10),
             bg_panel: Color::srgb(0x10141c),
             bg_raised: Color::srgb(0x161c28),

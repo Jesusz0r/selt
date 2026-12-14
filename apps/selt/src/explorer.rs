@@ -1,13 +1,14 @@
-//! Project Rail and `.gitignore`-aware File Explorer view builder.
+//! Projects rail card (`#project-bar`) and Files explorer card (`#explorer`)
+//! following Selt `v0.1.80` Mineral Precision styling.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
-use rune::tok::{TextStyle, radius, space, type_};
+use rune::tok::{TextStyle, type_};
 use rune::{
-    El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text, text_input,
+    Color, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text, text_input,
 };
 use selt_runtime::workspace::{ProjectEntry, TreeNode};
-use selt_shared::preferences::ThemeId;
 
 use crate::theme::SeltPalette;
 
@@ -35,13 +36,13 @@ pub struct ExplorerHooks<S: 'static> {
     pub on_cancel_new_entry: ExplorerTxHook<S>,
     pub on_toggle_dir: ExplorerArgHook<S, String>,
     pub on_open_file: ExplorerArgHook<S, String>,
-    pub on_select_theme: ExplorerArgHook<S, ThemeId>,
 }
 
 pub struct ExplorerProps<'a> {
-    pub theme: ThemeId,
     pub projects: &'a [ProjectEntry],
     pub active_project: Option<usize>,
+    pub active_file: Option<&'a str>,
+    pub expanded_dirs: &'a HashSet<String>,
     pub filter_edit: &'a TextEdit,
     pub new_entry_kind: Option<NewEntryKind>,
     pub new_entry_edit: &'a TextEdit,
@@ -50,7 +51,29 @@ pub struct ExplorerProps<'a> {
     pub working_count: usize,
 }
 
-fn small_button<S: 'static>(
+fn project_monogram(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(['-', '_', ' ', '.'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    let chars: Vec<char> = if words.len() >= 2 {
+        words
+            .iter()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect()
+    } else {
+        name.chars().take(2).collect()
+    };
+    let code: String = chars.into_iter().collect();
+    if code.is_empty() {
+        "SE".to_string()
+    } else {
+        code.to_ascii_uppercase()
+    }
+}
+
+fn header_icon_btn<S: 'static>(
     key: &'static str,
     label: &'static str,
     a11y_label: &'static str,
@@ -61,89 +84,343 @@ fn small_button<S: 'static>(
         .role("button")
         .label(a11y_label)
         .focusable(true)
-        .h(22.0)
-        .px(space::S2)
+        .size(24.0, 24.0)
         .center()
-        .radius(radius::SM)
-        .fill(p.bg_raised)
-        .hover(p.bg_hover)
-        .border(1.0, p.border)
+        .radius(6.0)
+        .fill(Color::TRANSPARENT)
+        .hover(p.bg_raised)
         .on_press(on_press)
         .child(
             text(label)
-                .font(type_::LABEL)
+                .font(TextStyle::new(11.0, 500.0))
                 .color(p.text_dim)
                 .a11y_hidden(),
         )
 }
 
-fn theme_key(theme: ThemeId) -> &'static str {
-    match theme {
-        ThemeId::Dark => "theme-dark",
-        ThemeId::Light => "theme-light",
-        ThemeId::HighContrast => "theme-high-contrast",
-        ThemeId::Atom => "theme-atom",
+fn split_name_and_ext(name: &str) -> (&str, Option<&str>) {
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        return (&name[..dot], Some(&name[dot..]));
+    }
+    (name, None)
+}
+
+fn file_kind_color(name: &str, p: SeltPalette) -> Color {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" => p.purple,
+        "toml" | "json" | "yaml" | "yml" | "lock" => p.yellow,
+        "md" | "txt" | "rst" => p.green,
+        _ => p.text_dim,
     }
 }
 
-fn theme_pill<S: 'static>(
-    p: SeltPalette,
-    active: ThemeId,
-    target: ThemeId,
-    on_select: ExplorerArgHook<S, ThemeId>,
-) -> El {
-    let selected = active == target;
-    let fill = if selected { p.accent } else { p.bg_raised };
-    let fg = if selected { p.on_accent } else { p.text_dim };
-    let hover = if selected { p.accent } else { p.bg_hover };
-
-    el().key(theme_key(target))
-        .role("button")
-        .label(target.label())
-        .checked(selected)
-        .focusable(true)
-        .h(22.0)
-        .px(space::S2)
-        .center_y()
-        .radius(radius::SM)
-        .fill(fill)
-        .hover(hover)
-        .border(1.0, if selected { p.accent } else { p.border })
-        .on_press(move |s: &mut S, tx: &mut Tx| on_select(s, target, tx))
-        .child(
-            text(target.label())
-                .font(type_::LABEL)
-                .color(fg)
-                .a11y_hidden(),
-        )
-}
-
 pub fn project_rail<S: 'static>(
-    props: ExplorerProps<'_>,
+    props: &ExplorerProps<'_>,
     p: SeltPalette,
     hooks: &ExplorerHooks<S>,
 ) -> El {
-    let mono_label = TextStyle::new(11.0, 600.0).mono();
-    let mono_row = TextStyle::new(12.0, 400.0).mono();
+    let mono_small = TextStyle::new(9.5, 500.0).mono();
+    let mono_badge = TextStyle::new(9.5, 700.0).mono();
+
+    let mut cards = col()
+        .key("project-tabs")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0)
+        .scroll(ScrollSpec::default());
+
+    if props.projects.is_empty() {
+        cards = cards.child(
+            col()
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(p.bg_raised)
+                .border(1.0, p.border)
+                .child(
+                    text("No project")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(p.text_dim),
+                )
+                .child(
+                    text("Open a folder below")
+                        .font(mono_small)
+                        .color(p.text_dim),
+                ),
+        );
+    } else {
+        for (idx, proj) in props.projects.iter().enumerate() {
+            let is_active = props.active_project == Some(idx);
+            let on_select = hooks.on_select_project.clone();
+            let on_close = hooks.on_close_project.clone();
+            let working = if is_active { props.working_count } else { 0 };
+            let attention = if is_active { props.attention_count } else { 0 };
+
+            let card_bg = if is_active {
+                p.accent.alpha(0.10)
+            } else {
+                Color::TRANSPARENT
+            };
+            let card_border = if is_active {
+                p.accent.alpha(0.45)
+            } else {
+                p.border
+            };
+
+            let monogram = el()
+                .size(22.0, 22.0)
+                .center()
+                .radius(6.0)
+                .fill(p.bg_raised)
+                .border(
+                    1.0,
+                    if is_active {
+                        p.accent.alpha(0.45)
+                    } else {
+                        p.border
+                    },
+                )
+                .child(
+                    text(project_monogram(&proj.name))
+                        .font(mono_badge)
+                        .color(if is_active { p.accent } else { p.text_dim })
+                        .a11y_hidden(),
+                );
+
+            let meta_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(4.0)
+                        .child(
+                            text(proj.name.clone())
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(p.text)
+                                .truncate()
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            el().key(format!("close-project-{idx}"))
+                                .role("button")
+                                .label(format!("Close project {}", proj.name))
+                                .focusable(true)
+                                .size(16.0, 16.0)
+                                .center()
+                                .radius(4.0)
+                                .hover(p.bg_hover)
+                                .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
+                                .child(
+                                    text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden(),
+                                ),
+                        ),
+                )
+                .child(
+                    text(proj.root.to_string_lossy().to_string())
+                        .font(mono_small)
+                        .color(p.text_dim)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(
+                    col()
+                        .gap(2.0)
+                        .pt(2.0)
+                        .child(
+                            text(format!("{working} working"))
+                                .font(mono_small)
+                                .color(if working > 0 { p.accent } else { p.text_dim })
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(format!("{attention} attention"))
+                                .font(mono_small)
+                                .color(if attention > 0 { p.yellow } else { p.text_dim })
+                                .a11y_hidden(),
+                        ),
+                );
+
+            cards = cards.child(
+                row()
+                    .key(format!("project-tab-{idx}"))
+                    .role("button")
+                    .label(format!("Project {}", proj.name))
+                    .checked(is_active)
+                    .focusable(true)
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .items_start()
+                    .radius(8.0)
+                    .fill(card_bg)
+                    .hover(p.bg_hover)
+                    .border(1.0, card_border)
+                    .on_press(move |s: &mut S, tx: &mut Tx| on_select(s, idx, tx))
+                    .child(monogram)
+                    .child(meta_col),
+            );
+        }
+    }
 
     let on_picked = hooks.on_open_folder_picked.clone();
+    let new_project_btn = row()
+        .key("open-folder")
+        .role("button")
+        .label("New project")
+        .focusable(true)
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .center_y()
+        .gap(6.0)
+        .radius(8.0)
+        .fill(Color::TRANSPARENT)
+        .hover(p.bg_hover)
+        .border(1.0, p.border)
+        .on_press(move |_s: &mut S, tx: &mut Tx| {
+            let cb = on_picked.clone();
+            tx.open_folder(
+                FileDialogOptions {
+                    title: "Open project folder".into(),
+                    ..Default::default()
+                },
+                move |state: &mut S, result, tx| {
+                    if let Ok(Some(path)) = result {
+                        cb(state, path, tx);
+                    }
+                },
+            );
+        })
+        .child(
+            text("+")
+                .font(TextStyle::new(12.0, 600.0))
+                .color(p.text_dim)
+                .a11y_hidden(),
+        )
+        .child(
+            text("New project")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(p.text_dim)
+                .a11y_hidden(),
+        );
+
+    col()
+        .key("project-rail")
+        .w(188.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(8.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(p.bg_panel)
+        .border(1.0, p.border)
+        .child(
+            text("PROJECTS")
+                .font(TextStyle::new(10.0, 600.0))
+                .color(p.text_dim),
+        )
+        .child(cards)
+        .child(new_project_btn)
+}
+
+pub fn files_panel<S: 'static>(
+    props: &ExplorerProps<'_>,
+    p: SeltPalette,
+    hooks: &ExplorerHooks<S>,
+) -> El {
+    let has_content = props.active_project.is_some() || !props.tree.is_empty();
     let on_hide = hooks.on_hide_explorer.clone();
+    let on_new_file = hooks.on_start_new_entry.clone();
+    let on_new_dir = hooks.on_start_new_entry.clone();
+    let on_refresh = hooks.on_refresh_tree.clone();
+
+    let mut header_actions = row().center_y().gap(2.0);
+    if has_content {
+        header_actions = header_actions
+            .child(header_icon_btn(
+                "explorer-new-file",
+                "+F",
+                "New file",
+                p,
+                move |s: &mut S, tx: &mut Tx| on_new_file(s, NewEntryKind::File, tx),
+            ))
+            .child(header_icon_btn(
+                "explorer-new-dir",
+                "+D",
+                "New folder",
+                p,
+                move |s: &mut S, tx: &mut Tx| on_new_dir(s, NewEntryKind::Folder, tx),
+            ))
+            .child(header_icon_btn(
+                "explorer-refresh",
+                "↻",
+                "Refresh explorer",
+                p,
+                move |s: &mut S, tx: &mut Tx| on_refresh(s, tx),
+            ));
+    }
+    header_actions = header_actions.child(header_icon_btn(
+        "files-collapse",
+        "‹",
+        "Collapse files",
+        p,
+        move |s: &mut S, tx: &mut Tx| on_hide(s, tx),
+    ));
 
     let header = row()
         .w_full()
+        .h(38.0)
+        .pl(12.0)
+        .pr(6.0)
         .center_y()
         .justify_between()
-        .child(text("SELT").font(mono_label).color(p.accent))
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
         .child(
-            row()
-                .center_y()
-                .gap(4.0)
-                .child(small_button(
-                    "open-folder",
-                    "+ Open",
-                    "Open project folder",
-                    p,
-                    move |_s: &mut S, tx: &mut Tx| {
+            text("FILES")
+                .font(TextStyle::new(11.0, 600.0))
+                .color(p.text_dim),
+        )
+        .child(header_actions);
+
+    let mut panel = col()
+        .key("files-panel")
+        .w(224.0)
+        .h_full()
+        .min_h(0.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(p.bg_panel)
+        .border(1.0, p.border)
+        .child(header);
+
+    if !has_content {
+        let on_picked = hooks.on_open_folder_picked.clone();
+        return panel.child(
+            col().padding(8.0).child(
+                row()
+                    .key("explorer-empty-open")
+                    .role("button")
+                    .label("Open folder")
+                    .focusable(true)
+                    .w_full()
+                    .h(32.0)
+                    .px(10.0)
+                    .center_y()
+                    .radius(7.0)
+                    .fill(p.bg_raised)
+                    .hover(p.bg_hover)
+                    .border(1.0, p.border)
+                    .on_press(move |_s: &mut S, tx: &mut Tx| {
                         let cb = on_picked.clone();
                         tx.open_folder(
                             FileDialogOptions {
@@ -156,324 +433,203 @@ pub fn project_rail<S: 'static>(
                                 }
                             },
                         );
-                    },
-                ))
-                .child(small_button(
-                    "toggle-explorer",
-                    "Hide",
-                    "Hide explorer",
-                    p,
-                    move |s: &mut S, tx: &mut Tx| on_hide(s, tx),
-                )),
-        );
-
-    let attention_label = if props.attention_count == 1 {
-        "1 item".to_string()
-    } else {
-        format!("{} items", props.attention_count)
-    };
-    let mut attention = col()
-        .w_full()
-        .padding(space::S2)
-        .gap(4.0)
-        .radius(radius::SM)
-        .fill(p.bg_raised)
-        .border(
-            1.0,
-            if props.attention_count > 0 {
-                p.red
-            } else {
-                p.border
-            },
-        )
-        .child(text("ATTENTION").font(type_::SECTION).color(p.text_dim))
-        .child(
-            text(attention_label)
-                .font(type_::BODY)
-                .color(if props.attention_count > 0 {
-                    p.red
-                } else {
-                    p.text
-                }),
-        );
-    if props.working_count > 0 {
-        attention = attention.child(
-            text(format!("{} working", props.working_count))
-                .font(type_::LABEL)
-                .color(p.accent),
-        );
-    }
-
-    let mut projects_box = col()
-        .w_full()
-        .gap(4.0)
-        .child(text("PROJECTS").font(type_::SECTION).color(p.text_dim));
-
-    if props.projects.is_empty() {
-        projects_box =
-            projects_box.child(text("No folder open").font(type_::BODY).color(p.text_dim));
-    } else {
-        for (idx, proj) in props.projects.iter().enumerate() {
-            let is_active = props.active_project == Some(idx);
-            let on_select = hooks.on_select_project.clone();
-            let on_close = hooks.on_close_project.clone();
-            projects_box = projects_box.child(
-                row()
-                    .key(format!("project-item-{idx}"))
-                    .role("button")
-                    .label(proj.name.clone())
-                    .focusable(true)
-                    .w_full()
-                    .h(24.0)
-                    .px(space::S2)
-                    .center_y()
-                    .justify_between()
-                    .radius(radius::SM)
-                    .fill(if is_active { p.bg_raised } else { p.bg_panel })
-                    .hover(p.bg_hover)
-                    .border(1.0, if is_active { p.accent } else { p.border })
-                    .on_press(move |s: &mut S, tx: &mut Tx| on_select(s, idx, tx))
+                    })
                     .child(
-                        text(proj.name.clone())
-                            .font(type_::LABEL)
-                            .color(if is_active { p.text } else { p.text_dim })
-                            .truncate()
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        el().key(format!("project-close-{idx}"))
-                            .role("button")
-                            .label(format!("Close {}", proj.name))
-                            .focusable(true)
-                            .size(16.0, 16.0)
-                            .center()
-                            .radius(4.0)
-                            .hover(p.bg_hover)
-                            .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-                            .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
-                    ),
-            );
-        }
-    }
-
-    let mut explorer_section = col().w_full().grow(1.0).min_h(0.0).gap(6.0);
-    if props.active_project.is_some() || !props.tree.is_empty() {
-        let get_filter_mut = hooks.get_filter_mut.clone();
-        let on_filter_change = hooks.on_filter_change.clone();
-        let on_new_file = hooks.on_start_new_entry.clone();
-        let on_new_dir = hooks.on_start_new_entry.clone();
-        let on_refresh = hooks.on_refresh_tree.clone();
-
-        explorer_section = explorer_section
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(text("EXPLORER").font(type_::SECTION).color(p.text_dim))
-                    .child(
-                        row()
-                            .gap(4.0)
-                            .child(small_button(
-                                "explorer-new-file",
-                                "+F",
-                                "New file",
-                                p,
-                                move |s: &mut S, tx: &mut Tx| {
-                                    on_new_file(s, NewEntryKind::File, tx);
-                                },
-                            ))
-                            .child(small_button(
-                                "explorer-new-dir",
-                                "+D",
-                                "New folder",
-                                p,
-                                move |s: &mut S, tx: &mut Tx| {
-                                    on_new_dir(s, NewEntryKind::Folder, tx);
-                                },
-                            ))
-                            .child(small_button(
-                                "explorer-refresh",
-                                "↻",
-                                "Refresh explorer",
-                                p,
-                                move |s: &mut S, tx: &mut Tx| on_refresh(s, tx),
-                            )),
-                    ),
-            )
-            .child(
-                text_input(props.filter_edit, TextStyle::new(12.0, 400.0))
-                    .key("explorer-filter")
-                    .label("Filter files")
-                    .single_line()
-                    .w_full()
-                    .h(26.0)
-                    .px(space::S2)
-                    .radius(radius::SM)
-                    .fill(p.bg_raised)
-                    .border(1.0, p.border)
-                    .color(p.text)
-                    .placeholder("Filter files…", p.text_dim)
-                    .on_edit(move |s: &mut S| get_filter_mut(s))
-                    .on_input_change(move |s: &mut S, tx: &mut Tx| on_filter_change(s, tx)),
-            );
-
-        if let Some(kind) = props.new_entry_kind {
-            let get_new_mut = hooks.get_new_entry_mut.clone();
-            let on_confirm = hooks.on_confirm_new_entry.clone();
-            let on_confirm_submit = hooks.on_confirm_new_entry.clone();
-            let on_cancel = hooks.on_cancel_new_entry.clone();
-            let placeholder = match kind {
-                NewEntryKind::File => "path/to/file.rs",
-                NewEntryKind::Folder => "path/to/folder",
-            };
-            explorer_section = explorer_section.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .padding(6.0)
-                    .radius(radius::SM)
-                    .fill(p.bg_raised)
-                    .border(1.0, p.accent)
-                    .child(
-                        text_input(props.new_entry_edit, TextStyle::new(12.0, 400.0))
-                            .key("explorer-new-input")
-                            .label("New entry path")
-                            .single_line()
-                            .w_full()
-                            .h(24.0)
-                            .px(6.0)
-                            .fill(p.bg)
+                        text("Open folder…")
+                            .font(TextStyle::new(12.0, 500.0))
                             .color(p.text)
-                            .placeholder(placeholder, p.text_dim)
-                            .on_edit(move |s: &mut S| get_new_mut(s))
-                            .on_submit(move |s: &mut S, tx: &mut Tx| on_confirm_submit(s, tx)),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_end()
-                            .gap(4.0)
-                            .child(small_button(
-                                "explorer-new-cancel",
-                                "Cancel",
-                                "Cancel create",
-                                p,
-                                move |s: &mut S, tx: &mut Tx| on_cancel(s, tx),
-                            ))
-                            .child(small_button(
-                                "explorer-new-create",
-                                "Create",
-                                "Confirm create",
-                                p,
-                                move |s: &mut S, tx: &mut Tx| on_confirm(s, tx),
-                            )),
-                    ),
-            );
-        }
-
-        let mut tree_list = col()
-            .key("explorer-tree")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(1.0)
-            .scroll(ScrollSpec::default());
-
-        for node in props.tree {
-            let indent = (node.depth as f32) * 12.0 + 6.0;
-            if node.is_dir {
-                let rel = node.rel_path.clone();
-                let on_toggle = hooks.on_toggle_dir.clone();
-                tree_list = tree_list.child(
-                    row()
-                        .key(format!("tree-dir-{}", node.rel_path))
-                        .role("button")
-                        .label(format!("Folder {}", node.rel_path))
-                        .focusable(true)
-                        .w_full()
-                        .h(22.0)
-                        .pl(indent)
-                        .pr(6.0)
-                        .center_y()
-                        .gap(6.0)
-                        .radius(4.0)
-                        .hover(p.bg_hover)
-                        .on_press(move |s: &mut S, tx: &mut Tx| on_toggle(s, rel.clone(), tx))
-                        .child(
-                            text(format!("▸ {}", node.name))
-                                .font(mono_row)
-                                .color(p.text_dim)
-                                .truncate()
-                                .a11y_hidden(),
-                        ),
-                );
-            } else {
-                let rel = node.rel_path.clone();
-                let on_open = hooks.on_open_file.clone();
-                let mut row_el = row()
-                    .key(format!("tree-file-{}", node.rel_path))
-                    .role("button")
-                    .label(format!("File {}", node.rel_path))
-                    .focusable(true)
-                    .w_full()
-                    .h(22.0)
-                    .pl(indent)
-                    .pr(6.0)
-                    .center_y()
-                    .justify_between()
-                    .gap(6.0)
-                    .radius(4.0)
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut S, tx: &mut Tx| on_open(s, rel.clone(), tx))
-                    .child(
-                        text(node.name.clone())
-                            .font(mono_row)
-                            .color(p.text)
-                            .truncate()
                             .a11y_hidden(),
-                    );
-                if node.is_mine {
-                    row_el = row_el.child(text("M").font(mono_label).color(p.accent).a11y_hidden());
-                }
-                tree_list = tree_list.child(row_el);
-            }
-        }
-        explorer_section = explorer_section.child(tree_list);
-    } else {
-        explorer_section = explorer_section.child(spacer());
+                    ),
+            ),
+        );
     }
 
-    let theme_buttons =
-        ThemeId::ALL
-            .into_iter()
-            .fold(row().w_full().gap(4.0).flex_wrap(), |r, id| {
-                r.child(theme_pill(
-                    p,
-                    props.theme,
-                    id,
-                    hooks.on_select_theme.clone(),
-                ))
-            });
-
-    col()
-        .key("project-rail")
-        .w(240.0)
-        .h_full()
+    let get_filter_mut = hooks.get_filter_mut.clone();
+    let on_filter_change = hooks.on_filter_change.clone();
+    let mut body = col()
+        .w_full()
+        .grow(1.0)
         .min_h(0.0)
-        .padding(space::S3)
-        .gap(space::S2)
-        .fill(p.bg_panel)
-        .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
-        .child(header)
-        .child(attention)
-        .child(projects_box)
-        .child(explorer_section)
+        .padding(8.0)
+        .gap(6.0)
         .child(
+            text_input(props.filter_edit, TextStyle::new(12.0, 400.0))
+                .key("explorer-filter")
+                .label("Filter files")
+                .single_line()
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .radius(7.0)
+                .fill(p.bg)
+                .border(1.0, p.border)
+                .color(p.text)
+                .placeholder("Filter files", p.text_dim)
+                .on_edit(move |s: &mut S| get_filter_mut(s))
+                .on_input_change(move |s: &mut S, tx: &mut Tx| on_filter_change(s, tx)),
+        );
+
+    if let Some(kind) = props.new_entry_kind {
+        let get_new_mut = hooks.get_new_entry_mut.clone();
+        let on_confirm = hooks.on_confirm_new_entry.clone();
+        let on_confirm_submit = hooks.on_confirm_new_entry.clone();
+        let on_cancel = hooks.on_cancel_new_entry.clone();
+        let placeholder = match kind {
+            NewEntryKind::File => "path/to/file.rs",
+            NewEntryKind::Folder => "path/to/folder",
+        };
+        body = body.child(
             col()
                 .w_full()
                 .gap(4.0)
-                .child(text("THEME").font(type_::SECTION).color(p.text_dim))
-                .child(theme_buttons),
-        )
+                .padding(6.0)
+                .radius(7.0)
+                .fill(p.bg_raised)
+                .border(1.0, p.accent)
+                .child(
+                    text_input(props.new_entry_edit, TextStyle::new(12.0, 400.0))
+                        .key("explorer-new-input")
+                        .label("New entry path")
+                        .single_line()
+                        .w_full()
+                        .h(24.0)
+                        .px(6.0)
+                        .fill(p.bg)
+                        .color(p.text)
+                        .placeholder(placeholder, p.text_dim)
+                        .on_edit(move |s: &mut S| get_new_mut(s))
+                        .on_submit(move |s: &mut S, tx: &mut Tx| on_confirm_submit(s, tx)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_end()
+                        .gap(4.0)
+                        .child(header_icon_btn(
+                            "explorer-new-cancel",
+                            "✕",
+                            "Cancel create",
+                            p,
+                            move |s: &mut S, tx: &mut Tx| on_cancel(s, tx),
+                        ))
+                        .child(header_icon_btn(
+                            "explorer-new-create",
+                            "✓",
+                            "Confirm create",
+                            p,
+                            move |s: &mut S, tx: &mut Tx| on_confirm(s, tx),
+                        )),
+                ),
+        );
+    }
+
+    let mut tree_list = col()
+        .key("explorer-tree")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(1.0)
+        .scroll(ScrollSpec::default());
+
+    let mono_ext = TextStyle::new(10.5, 400.0).mono();
+
+    for node in props.tree {
+        let indent = (node.depth as f32) * 14.0 + 8.0;
+        if node.is_dir {
+            let rel = node.rel_path.clone();
+            let on_toggle = hooks.on_toggle_dir.clone();
+            let expanded = props.expanded_dirs.contains(&node.rel_path);
+            let mut dir_row = row()
+                .key(format!("tree-dir-{}", node.rel_path))
+                .role("button")
+                .label(format!("Folder {}", node.rel_path))
+                .focusable(true)
+                .w_full()
+                .h(26.0)
+                .pl(indent)
+                .pr(6.0)
+                .center_y()
+                .gap(6.0)
+                .radius(6.0)
+                .hover(p.bg_hover)
+                .on_press(move |s: &mut S, tx: &mut Tx| on_toggle(s, rel.clone(), tx))
+                .child(
+                    text(if expanded { "▾" } else { "▸" })
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(p.text_dim)
+                        .a11y_hidden(),
+                )
+                .child(
+                    el().size(11.0, 9.0)
+                        .radius(2.0)
+                        .border(1.0, p.accent.alpha(0.65))
+                        .fill(p.accent.alpha(0.12)),
+                )
+                .child(
+                    text(node.name.clone())
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(p.text_dim)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(spacer());
+            if node.is_mine {
+                dir_row = dir_row.child(el().size(2.0, 12.0).radius(1.0).fill(p.accent));
+            }
+            tree_list = tree_list.child(dir_row);
+        } else {
+            let rel = node.rel_path.clone();
+            let on_open = hooks.on_open_file.clone();
+            let selected = props.active_file == Some(node.rel_path.as_str());
+            let (stem, ext) = split_name_and_ext(&node.name);
+            let kind_color = file_kind_color(&node.name, p);
+
+            let mut file_row = row()
+                .key(format!("tree-file-{}", node.rel_path))
+                .role("button")
+                .label(format!("File {}", node.rel_path))
+                .checked(selected)
+                .focusable(true)
+                .w_full()
+                .h(26.0)
+                .pl(indent + 12.0)
+                .pr(6.0)
+                .center_y()
+                .gap(6.0)
+                .radius(6.0)
+                .fill(if selected {
+                    p.accent.alpha(0.14)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(p.bg_hover)
+                .on_press(move |s: &mut S, tx: &mut Tx| on_open(s, rel.clone(), tx))
+                .child(el().size(8.0, 10.0).radius(2.0).border(1.2, kind_color))
+                .child(
+                    text(stem.to_string())
+                        .font(TextStyle::new(12.5, if selected { 500.0 } else { 400.0 }))
+                        .color(p.text)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(spacer());
+
+            if let Some(ext_str) = ext {
+                file_row = file_row.child(
+                    text(ext_str.to_string())
+                        .font(mono_ext)
+                        .color(p.text_dim)
+                        .a11y_hidden(),
+                );
+            }
+            if node.is_mine {
+                file_row = file_row.child(el().size(2.0, 12.0).radius(1.0).fill(p.accent));
+            }
+            tree_list = tree_list.child(file_row);
+        }
+    }
+
+    body = body.child(tree_list);
+    panel = panel.child(body);
+    panel
 }

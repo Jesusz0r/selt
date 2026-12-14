@@ -38,6 +38,7 @@ pub(crate) struct AppState {
     pub(crate) lsp: LspManager,
     pub(crate) editor: EditorState,
     pub(crate) terminals: TerminalManager,
+    pub(crate) active_branch: Option<String>,
     pub(crate) cached_tree: Vec<TreeNode>,
     pub(crate) explorer_filter: TextEdit,
     pub(crate) expanded_dirs: HashSet<String>,
@@ -47,6 +48,8 @@ pub(crate) struct AppState {
     pub(crate) show_explorer: bool,
     pub(crate) show_terminal: bool,
     pub(crate) show_editor: bool,
+    pub(crate) attention_open: bool,
+    pub(crate) settings_open: bool,
     pub(crate) status_message: Option<String>,
 }
 
@@ -73,6 +76,7 @@ impl AppState {
             lsp: LspManager::new(None),
             editor: EditorState::default(),
             terminals: TerminalManager::new(Some(events_dir)),
+            active_branch: None,
             cached_tree: Vec::new(),
             explorer_filter: TextEdit::new(""),
             expanded_dirs: HashSet::new(),
@@ -82,6 +86,8 @@ impl AppState {
             show_explorer: true,
             show_terminal: true,
             show_editor: true,
+            attention_open: false,
+            settings_open: false,
             status_message: None,
         }
     }
@@ -110,6 +116,7 @@ impl AppState {
         {
             state.workspace.set_active(idx);
             state.refresh_tree();
+            state.refresh_active_branch();
         }
 
         let mut args = std::env::args().skip(1);
@@ -163,6 +170,12 @@ impl AppState {
         self.workspace.active_project().map(|p| p.root.clone())
     }
 
+    pub(crate) fn refresh_active_branch(&mut self) {
+        self.active_branch = self
+            .active_root()
+            .and_then(|root| WorkspaceManager::git_branch(&root));
+    }
+
     pub(crate) fn refresh_tree(&mut self) {
         let Some(project) = self.workspace.active_project() else {
             self.cached_tree.clear();
@@ -185,6 +198,7 @@ impl AppState {
         self.workspace.set_active(idx);
         self.expanded_dirs.clear();
         self.sync_watcher_roots();
+        self.refresh_active_branch();
         self.refresh_tree();
         if let Some(project) = self.workspace.active_project() {
             let drafts = self.drafts.load_drafts(&project.storage_key);
@@ -455,6 +469,10 @@ impl AppState {
     }
 
     pub(crate) fn seed_workspace_scene(&mut self) {
+        self.workspace
+            .seed_demo_project("selt-demo", PathBuf::from("~/projects/selt-demo"));
+        self.active_branch = Some("main".to_string());
+        self.expanded_dirs.insert("src".to_string());
         if self.terminals.tabs.is_empty() {
             let term_id = self.terminals.seed_demo_tab(
                 "Agent (core) · term-1",
