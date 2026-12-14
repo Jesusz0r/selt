@@ -1,6 +1,6 @@
 # AGENTS.md — Selt
 
-Hybrid coding tool: left = real agent TUI in a PTY, right = native GPU code editor + file explorer. Desktop app: Rust 2024 + `anomalyco/rune` (GPU UI), `crates/selt-core` (snapshots/Git), `crates/selt-shared`, and planned target crates (`selt-runtime`, `selt-terminal` via `alacritty_terminal`, `selt-editor` + LSP, `selt-agent`, and `apps/selt-browser-engine` via `cef-rs`).
+Hybrid coding tool: left = real agent TUI in a PTY, right = native GPU code editor + file explorer. Desktop app: Rust 2024 + `anomalyco/rune` (GPU UI), `crates/selt-core` (snapshots/Git), `crates/selt-shared`, `crates/selt-runtime` (workspace/watcher/leases/drafts/search/LSP), `crates/selt-editor` (code editor/diff/media previews), and planned target crates (`selt-terminal` via `alacritty_terminal`, `selt-agent`, and `apps/selt-browser-engine` via `cef-rs`).
 
 ## Decision priority (when rules conflict)
 
@@ -26,11 +26,12 @@ One responsibility → one owner. Reuse, extend, or replace — never add a para
 - `crates/selt-shared/src/project_keys.rs` — only per-project storage key registry (`ProjectKeyRegistry`, `sanitize_session_dir`). Never derive project storage keys ad hoc.
 - `crates/selt-shared/src/permissions.rs` — canonical permission modes and allow-rule normalizers.
 - `crates/selt-shared/src/commands.rs` — canonical command registry (`COMMAND_DEFINITIONS`) and shortcut defaults.
-- `apps/selt` owns the Rune desktop shell (`#![forbid(unsafe_code)]`), layout composition, and `apps/selt/src/theme.rs` palettes (`Dark`, `Light`, `HighContrast`, `Atom`). Only UI crates (`apps/selt`, and future `selt-terminal` / `selt-editor`) may depend on `rune*`.
-- Planned target owners (Phases 1–7):
-  - `crates/selt-runtime` — workspace/watcher/leases, PTY terminal lifecycle (`portable-pty`), sidecar tailer, `agent-activity` reducer, Verify/sandbox, Worldlines, Plan Board, subagent supervisor, LSP client, and preview host bridge.
+- `crates/selt-runtime` — workspace file I/O & tree, `notify` watcher, write leases, draft store, quick-open/content search, and JSON-RPC stdio LSP client (zero `rune*` deps).
+- `crates/selt-editor` — GPU code editor, diff view, media previews (image/PDF), and canonical Selt palettes (`crates/selt-editor/src/kit.rs`, re-exported by `apps/selt/src/theme.rs`) on `rune-kit-core` (`#![forbid(unsafe_code)]`).
+- `apps/selt` owns the Rune desktop shell (`#![forbid(unsafe_code)]`), layout composition, explorer rail, and command palette. Only UI crates (`apps/selt`, `crates/selt-editor`, and future `selt-terminal`) may depend on `rune*`.
+- Planned target owners (Phases 2–7):
+  - `crates/selt-runtime` (Phases 2–7 additions) — PTY terminal lifecycle (`portable-pty`), sidecar tailer, `agent-activity` reducer, Verify/sandbox, Worldlines, Plan Board, subagent supervisor, and preview host bridge.
   - `crates/selt-terminal` — GPU terminal widget on `alacritty_terminal` + `rune`.
-  - `crates/selt-editor` — GPU code editor & diff view on `rune-edit` + `tree-sitter` + `imara-diff` + LSP diagnostics/completions.
   - `crates/selt-agent` — Rust agent kernel, providers, MCP, skills, sessions, TUI, and `--subagent-task`.
   - `apps/selt-browser-engine` — lazy out-of-process CEF (`cef-rs`) sidecar for isolated Web Preview.
 
@@ -66,7 +67,7 @@ Keep the Rune UI thread at 60–120 Hz: no blocking fs/git/network calls inside 
 
 ## Styling
 
-Theme palettes live in `apps/selt/src/theme.rs` matching the 4 canonical Selt themes (`dark`, `light`, `high-contrast`, `atom`). Use `SeltPalette` and Rune tokens (`rune::tok`); don't scatter ad-hoc hex colors in view code.
+Theme palettes live in `crates/selt-editor/src/kit.rs` (re-exported via `apps/selt/src/theme.rs`) matching the 4 canonical Selt themes (`dark`, `light`, `high-contrast`, `atom`). Use `SeltPalette` and Rune tokens (`rune::tok`); don't scatter ad-hoc hex colors in view code.
 
 ## Live provider docs for `selt-agent`
 
@@ -103,10 +104,12 @@ Run = one agent session (`agent_start` → `agent_settled`). Sidecar = JSONL per
 - Unit & integration tests:
   - `cargo test --offline -p selt-core`
   - `cargo test --offline -p selt-shared`
+  - `cargo test --offline -p selt-runtime`
+  - `cargo test --offline -p selt-editor`
   - `cargo test --offline -p selt` (Rune `Runtime` UI tests)
 - Headless UI verification (always available via Rune):
-  - `cargo run --offline -p selt -- --snap /tmp/selt-check.png --tree`
-- Clean up temporary `/tmp/selt-*.png` artifacts after verification. Never modify the host `~/.selt/agent` tree in tests.
+  - `cargo run --offline -p selt -- --snap /tmp/selt-check.png --tree /tmp/selt-check.json`
+- Clean up temporary `/tmp/selt-*` artifacts after verification. Never modify the host `~/.selt/agent` tree in tests.
 
 ## Test scope
 

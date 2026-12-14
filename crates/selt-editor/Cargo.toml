@@ -1,0 +1,10 @@
+[package]
+name = "selt-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune = { workspace = true, default-features = true }
+rune-kit-core = { workspace = true }
+selt-shared = { path = "../selt-shared" }

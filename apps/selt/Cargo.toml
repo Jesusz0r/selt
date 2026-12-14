@@ -5,5 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rune = { workspace = true, default-features = true }
+rune = { workspace = true, default-features = true, features = ["native-file-dialog"] }
+rune-kit-core = { workspace = true }
+selt-editor = { path = "../../crates/selt-editor" }
+selt-runtime = { path = "../../crates/selt-runtime" }
 selt-shared = { path = "../../crates/selt-shared" }
