@@ -160,6 +160,14 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
+        command: "terminal.new_agent",
+        label: "New Agent (core) Terminal",
+        category: CommandCategory::Terminal,
+        description: "Launch native Rust selt-agent TUI in the active project",
+        default_shortcut: "CmdOrCtrl+Shift+T",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
         command: "close-terminal",
         label: "Close terminal",
         category: CommandCategory::Terminal,
@@ -453,8 +461,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_registry_contains_all_50_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 50);
+    fn command_registry_contains_all_commands() {
+        assert_eq!(COMMAND_DEFINITIONS.len(), 51);
+        assert!(
+            COMMAND_DEFINITIONS
+                .iter()
+                .any(|c| c.command == "terminal.new_agent")
+        );
         assert!(is_tui_owned_shortcut("Ctrl+P"));
         assert!(is_tui_owned_shortcut("ctrl+r"));
         assert!(!is_tui_owned_shortcut("Cmd+P"));

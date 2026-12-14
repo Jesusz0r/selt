@@ -13,6 +13,7 @@ use selt_runtime::github::GithubIntakeResult;
 use selt_runtime::leases::LeaseManager;
 use selt_runtime::lsp::{LspDiagnosticSeverity, LspManager};
 use selt_runtime::preview::WebPreviewManager;
+use selt_runtime::roster::TerminalRosterStore;
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 use selt_runtime::watcher::ProjectWatcher;
 use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_rel_path};
@@ -24,6 +25,7 @@ use crate::explorer::NewEntryKind;
 use crate::explorer_ops::{DeleteTarget, ExplorerClipboard, RenameTarget};
 use crate::palette::PaletteState;
 use crate::settings::SettingsTab;
+use crate::terminal_chooser::TerminalChooserState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ToastNotice {
@@ -54,6 +56,7 @@ pub(crate) struct AppState {
     pub(crate) leases: LeaseManager,
     pub(crate) watcher: Option<ProjectWatcher>,
     pub(crate) drafts: DraftStore,
+    pub(crate) roster: TerminalRosterStore,
     pub(crate) lsp: LspManager,
     pub(crate) editor: EditorState,
     pub(crate) terminals: TerminalManager,
@@ -98,6 +101,7 @@ pub(crate) struct AppState {
     pub(crate) last_github_ref: Option<String>,
     pub(crate) active_pane: ActivePane,
     pub(crate) context_menu: Option<ContextMenuState>,
+    pub(crate) terminal_chooser: TerminalChooserState,
     pub(crate) window_span: [f32; 2],
     pub(crate) status_message: Option<String>,
 }
@@ -122,6 +126,7 @@ impl AppState {
             leases: LeaseManager::new(),
             watcher: None,
             drafts: DraftStore::new(data_dir.clone()),
+            roster: TerminalRosterStore::new(data_dir.clone()),
             lsp: LspManager::new(None),
             editor: EditorState::default(),
             terminals: TerminalManager::new(Some(events_dir)),
@@ -146,9 +151,9 @@ impl AppState {
             preview_errors_open: false,
             preview_include_errors: true,
             last_preview_draft: None,
-            show_explorer: true,
+            show_explorer: false,
             show_terminal: true,
-            show_editor: true,
+            show_editor: false,
             show_preview: false,
             terminal_fullscreen: false,
             explorer_width: 224.0,
@@ -166,6 +171,7 @@ impl AppState {
             last_github_ref: None,
             active_pane: ActivePane::Terminal,
             context_menu: None,
+            terminal_chooser: TerminalChooserState::default(),
             window_span: [1440.0, 900.0],
             status_message: None,
         }
@@ -220,8 +226,7 @@ impl AppState {
 
         let is_headless_scene = std::env::args().any(|a| a == "--snap" || a == "--scene");
         if !is_headless_scene && self.terminals.tabs.is_empty() {
-            let cwd = self.default_terminal_cwd();
-            let _ = self.terminals.spawn_shell(cwd);
+            crate::terminal_chooser::restore_active_roster(self);
         }
     }
 
@@ -506,6 +511,7 @@ impl AppState {
             changed = true;
         }
         if self.terminals.poll() {
+            self.apply_agent_edited_paths();
             self.sync_attention_notifications();
             changed = true;
         }
@@ -695,6 +701,8 @@ impl AppState {
     }
 
     pub(crate) fn seed_workspace_scene(&mut self) {
+        self.show_explorer = true;
+        self.show_editor = true;
         self.workspace
             .seed_demo_project("selt-demo", PathBuf::from("~/projects/selt-demo"));
         self.active_branch = Some("main".to_string());

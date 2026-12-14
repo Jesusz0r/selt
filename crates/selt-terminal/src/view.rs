@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{
-    Align, Color, Cursor, El, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent, col, el,
-    row, spacer, text, text_input,
+    Align, Color, Cursor, El, Icon, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent, col,
+    el, icon, row, spacer, text, text_input,
 };
 use selt_editor::kit::{SeltPalette, code_font_family, palette};
 use selt_runtime::activity::ActivityStatus;
@@ -25,7 +25,11 @@ pub type TerminalKeyHook<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
 pub struct TerminalHooks<S: 'static> {
     pub get: Rc<dyn Fn(&S) -> &TerminalManager>,
     pub get_find_mut: Rc<dyn Fn(&mut S) -> &mut TextEdit>,
+    pub has_project: Rc<dyn Fn(&S) -> bool>,
     pub on_new_tab: TerminalTxHook<S>,
+    pub on_new_agent: TerminalTxHook<S>,
+    pub on_new_shell: TerminalTxHook<S>,
+    pub on_open_folder: TerminalTxHook<S>,
     pub on_activate_tab: TerminalArgHook<S, usize>,
     pub on_close_tab: TerminalArgHook<S, usize>,
     pub on_move_tab: TerminalMoveTabHook<S>,
@@ -41,6 +45,139 @@ pub struct TerminalHooks<S: 'static> {
     pub on_context_menu: TerminalMenuHook<S>,
     pub on_toggle_fullscreen: TerminalTxHook<S>,
     pub on_minimize: TerminalTxHook<S>,
+}
+
+static SELT_MARK: Icon = Icon {
+    name: "selt-mark",
+    view: 1024.0,
+    body: r#"<path d="M300 316 L548 512 L338 678" fill="none" stroke="currentColor" stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/><circle cx="300" cy="316" r="62" fill="currentColor"/><circle cx="300" cy="708" r="50" fill="none" stroke="currentColor" stroke-width="40"/><circle cx="548" cy="512" r="88" fill="currentColor"/><rect x="640" y="652" width="168" height="64" rx="14" fill="currentColor"/>"#,
+};
+
+fn kbd_chip(key_label: &str, p: SeltPalette) -> El {
+    el().h(20.0)
+        .px(6.0)
+        .center()
+        .radius(4.0)
+        .fill(p.bg_raised)
+        .border(1.0, p.border)
+        .child(
+            text(key_label)
+                .font(TextStyle::new(10.5, 500.0).mono())
+                .color(p.text_dim),
+        )
+}
+
+fn empty_hint(keys: &[&str], label: &str, p: SeltPalette) -> El {
+    let mut item = row().center_y().gap(4.0);
+    for k in keys {
+        item = item.child(kbd_chip(k, p));
+    }
+    item.child(
+        text(label)
+            .font(TextStyle::new(11.0, 400.0))
+            .color(p.text_dim),
+    )
+}
+
+fn empty_action_btn<S: 'static>(
+    key: &'static str,
+    label: &'static str,
+    primary: bool,
+    p: SeltPalette,
+    on_press: TerminalTxHook<S>,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(32.0)
+        .px(14.0)
+        .center()
+        .radius(7.0)
+        .fill(if primary { p.accent } else { p.bg_raised })
+        .hover(if primary { p.accent } else { p.bg_hover })
+        .border(1.0, if primary { p.accent } else { p.border })
+        .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
+        .child(
+            text(label)
+                .font(TextStyle::new(12.5, if primary { 600.0 } else { 500.0 }))
+                .color(if primary { p.on_accent } else { p.text })
+                .a11y_hidden(),
+        )
+}
+
+fn empty_placeholder<S: 'static>(
+    has_project: bool,
+    p: SeltPalette,
+    hooks: &TerminalHooks<S>,
+) -> El {
+    let mod_key = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    };
+    let subtitle = if has_project {
+        "Start a chat or open a shell."
+    } else {
+        "Start a chat right away, or open a folder to edit code beside the agent."
+    };
+
+    let mut actions = row()
+        .gap(space::S2)
+        .center_y()
+        .child(empty_action_btn(
+            "terminal-empty-agent",
+            "New chat",
+            true,
+            p,
+            hooks.on_new_agent.clone(),
+        ))
+        .child(empty_action_btn(
+            "terminal-empty-shell",
+            "Open shell",
+            false,
+            p,
+            hooks.on_new_shell.clone(),
+        ));
+    if !has_project {
+        actions = actions.child(empty_action_btn(
+            "terminal-empty-open-folder",
+            "Open folder",
+            false,
+            p,
+            hooks.on_open_folder.clone(),
+        ));
+    }
+
+    col()
+        .key("terminal-empty")
+        .grow(1.0)
+        .w_full()
+        .center()
+        .gap(12.0)
+        .padding(space::S6)
+        .child(icon(&SELT_MARK, 46.0).color(p.accent).a11y_hidden())
+        .child(text("Selt").font(TextStyle::new(24.0, 300.0)).color(p.text))
+        .child(
+            text(subtitle)
+                .font(TextStyle::new(12.5, 400.0))
+                .color(p.text_dim),
+        )
+        .child(
+            row()
+                .center()
+                .gap(12.0)
+                .child(empty_hint(&[mod_key, "T"], "new chat", p))
+                .child(empty_hint(&[mod_key, "O"], "open folder", p))
+                .child(empty_hint(&["@"], "attach file", p))
+                .child(empty_hint(&["/"], "commands", p)),
+        )
+        .child(actions)
+        .child(
+            text("Drop files onto the terminal to attach them · Drag the divider to resize panes")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(p.text_dim),
+        )
 }
 
 fn activity_color(status: ActivityStatus, p: SeltPalette) -> Color {
@@ -341,20 +478,7 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
     }
 
     let Some(tab) = mgr.active_tab() else {
-        return root.child(
-            col()
-                .grow(1.0)
-                .w_full()
-                .center()
-                .gap(space::S2)
-                .padding(space::S6)
-                .child(text("No active terminal").font(type_::TITLE).color(p.text))
-                .child(
-                    text("Press + Term or Cmd+T to start a shell or agent session")
-                        .font(type_::BODY)
-                        .color(p.text_dim),
-                ),
-        );
+        return root.child(empty_placeholder((hooks.has_project)(s), p, hooks));
     };
 
     let snap = tab.emulator.snapshot(p);
@@ -497,7 +621,11 @@ mod tests {
         TerminalHooks {
             get: Rc::new(|s| &s.mgr),
             get_find_mut: Rc::new(|s| &mut s.mgr.find_query),
+            has_project: Rc::new(|_| false),
             on_new_tab: Rc::new(|_, _| {}),
+            on_new_agent: Rc::new(|_, _| {}),
+            on_new_shell: Rc::new(|_, _| {}),
+            on_open_folder: Rc::new(|_, _| {}),
             on_activate_tab: Rc::new(|s, idx, _| s.mgr.activate_tab(idx)),
             on_close_tab: Rc::new(|s, idx, _| s.mgr.close_tab(idx)),
             on_move_tab: Rc::new(|s, from, to, _| s.mgr.move_tab(from, to)),

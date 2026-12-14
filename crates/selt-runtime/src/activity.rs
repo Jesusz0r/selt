@@ -22,6 +22,7 @@ pub struct TerminalActivity {
     pub status: ActivityStatus,
     pub active_tool: Option<String>,
     pub blocked_reason: Option<String>,
+    pub pending_intervention_id: Option<String>,
     pub consecutive_tool_failures: u32,
     pub run_active: bool,
 }
@@ -33,6 +34,7 @@ impl TerminalActivity {
             status: ActivityStatus::Unknown,
             active_tool: None,
             blocked_reason: None,
+            pending_intervention_id: None,
             consecutive_tool_failures: 0,
             run_active: false,
         }
@@ -101,11 +103,32 @@ impl ActivityReducer {
                 entry.status = ActivityStatus::Blocked;
                 entry.blocked_reason = Some(reason.clone());
             }
+            SidecarEventKind::InterventionRequested { request_id, reason } => {
+                entry.status = ActivityStatus::Blocked;
+                entry.blocked_reason = Some(reason.clone());
+                entry.pending_intervention_id = Some(request_id.clone());
+            }
+            SidecarEventKind::InterventionResolved { request_id } => {
+                let matches = entry
+                    .pending_intervention_id
+                    .as_deref()
+                    .is_some_and(|id| id == request_id);
+                if matches || request_id.is_empty() {
+                    entry.pending_intervention_id = None;
+                    entry.blocked_reason = None;
+                    entry.status = if entry.run_active {
+                        ActivityStatus::Working
+                    } else {
+                        ActivityStatus::Idle
+                    };
+                }
+            }
             SidecarEventKind::AgentSettled { .. } => {
                 entry.status = ActivityStatus::Idle;
                 entry.run_active = false;
                 entry.active_tool = None;
                 entry.blocked_reason = None;
+                entry.pending_intervention_id = None;
                 entry.consecutive_tool_failures = 0;
             }
             SidecarEventKind::Unknown(_) => {}
@@ -214,6 +237,23 @@ mod tests {
             },
         ));
         assert_eq!(r.status_for("term-1"), ActivityStatus::Blocked);
+
+        r.apply_sidecar_event(&ev("term-1", SidecarEventKind::AgentStart { run_id: None }));
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::InterventionRequested {
+                request_id: "req-9".to_string(),
+                reason: "Approve bash".to_string(),
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Blocked);
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::InterventionResolved {
+                request_id: "req-9".to_string(),
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Working);
 
         r.apply_sidecar_event(&ev("term-2", SidecarEventKind::AgentStart { run_id: None }));
         r.on_process_exit("term-2", Some(1));

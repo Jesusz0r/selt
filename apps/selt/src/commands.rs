@@ -1,10 +1,13 @@
 //! Application command execution, project cycling, and multi-file save helpers.
 
+use std::path::PathBuf;
+
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use selt_editor::model::EditorContent;
 use selt_runtime::github::{resolve_repo_for_root, spawn_github_intake};
 use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::github_ref::parse_github_ref_or_url;
+use selt_shared::project_keys::sanitize_session_dir;
 use selt_shared::web_preview::PreviewEditAction;
 use selt_terminal::state::TerminalLayout;
 
@@ -185,20 +188,21 @@ impl AppState {
             }
             "refresh" => self.refresh_tree(),
             "new-terminal" => {
-                let cwd = self.default_terminal_cwd();
-                match self.terminals.spawn_shell(cwd) {
-                    Ok(id) => {
-                        self.show_terminal = true;
-                        self.status_message = Some(format!("Opened {id}"));
-                    }
-                    Err(err) => {
-                        self.status_message = Some(format!("Terminal failed: {err}"));
-                    }
-                }
+                self.context_menu = None;
+                self.attention_open = false;
+                self.settings_open = false;
+                self.palette.close();
+                self.terminal_chooser.open();
+                tx.focus("terminal-chooser", false);
+            }
+            "terminal.new_agent" => {
+                self.terminal_chooser.close();
+                self.spawn_core_agent();
             }
             "close-terminal" => {
                 if let Some(idx) = self.terminals.active {
                     self.terminals.close_tab(idx);
+                    crate::terminal_chooser::save_active_roster(self);
                 }
             }
             "next-terminal" => self.terminals.next_tab(),
@@ -600,5 +604,162 @@ fn key_event_to_preview_spec(event: &KeyEvent) -> Option<String> {
     } else {
         parts.push(&base);
         Some(parts.join("+"))
+    }
+}
+
+pub(crate) fn resolve_core_agent_bin() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("SELT_CORE_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let sibling = exe.parent()?.join("selt-agent");
+    sibling.is_file().then_some(sibling)
+}
+
+impl AppState {
+    pub(crate) fn spawn_default_shell(&mut self) {
+        let cwd = self.default_terminal_cwd();
+        match self.terminals.spawn_shell(cwd) {
+            Ok(id) => {
+                self.show_terminal = true;
+                self.active_pane = ActivePane::Terminal;
+                self.terminal_fullscreen = false;
+                self.status_message = Some(format!("Opened {id}"));
+                crate::terminal_chooser::save_active_roster(self);
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Terminal failed: {err}"));
+            }
+        }
+    }
+
+    pub(crate) fn spawn_core_agent(&mut self) {
+        self.spawn_core_agent_with_resume(None, None, true);
+    }
+
+    pub(crate) fn spawn_core_agent_with_resume(
+        &mut self,
+        resume_session_id: Option<String>,
+        resume_session_file: Option<PathBuf>,
+        persist_roster: bool,
+    ) {
+        let Some(bin) = resolve_core_agent_bin() else {
+            self.status_message = Some(
+                "Could not locate selt-agent binary (build selt-agent or set SELT_CORE_BIN)"
+                    .to_string(),
+            );
+            return;
+        };
+        let cwd = self.default_terminal_cwd();
+        let proj_key = if self.workspace.active_project().is_some() {
+            self.active_project_key()
+        } else {
+            sanitize_session_dir(&cwd.to_string_lossy())
+        };
+        static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let session_id = resume_session_id.unwrap_or_else(|| {
+            let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("core-{}-{ms}-{seq}", std::process::id())
+        });
+        let session_file = resume_session_file.or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|home| {
+                    PathBuf::from(home)
+                        .join(".selt")
+                        .join("agent-sessions")
+                        .join(proj_key)
+                        .join(&session_id)
+                        .join("current")
+                        .join("session.jsonl")
+                })
+        });
+        let mut extra_env = Vec::new();
+        if let Some(ref file) = session_file {
+            extra_env.push((
+                "SELT_CORE_SESSION_FILE".to_string(),
+                file.to_string_lossy().into_owned(),
+            ));
+            if file.is_file() {
+                extra_env.push(("SELT_CORE_RESUME".to_string(), "1".to_string()));
+            }
+        }
+
+        let args = vec!["--cwd".to_string(), cwd.to_string_lossy().into_owned()];
+        match self.terminals.spawn_agent(
+            cwd,
+            bin.to_string_lossy().into_owned(),
+            args,
+            extra_env,
+            Some(session_id),
+            session_file,
+        ) {
+            Ok(id) => {
+                self.show_terminal = true;
+                self.active_pane = ActivePane::Terminal;
+                self.terminal_fullscreen = false;
+                self.status_message = Some(format!("Opened Agent (core) · {id}"));
+                if persist_roster {
+                    crate::terminal_chooser::save_active_roster(self);
+                }
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Agent (core) failed: {err}"));
+            }
+        }
+    }
+
+    pub(crate) fn apply_agent_edited_paths(&mut self) {
+        let edited = self.terminals.take_edited_paths();
+        if edited.is_empty() {
+            return;
+        }
+        let Some(root) = self.active_root() else {
+            return;
+        };
+        let canon_root = std::fs::canonicalize(&root).unwrap_or(root.clone());
+        let mut refreshed_tree = false;
+
+        for raw_path in edited {
+            let abs = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                canon_root.join(&raw_path)
+            };
+            let canon_file = std::fs::canonicalize(&abs).unwrap_or(abs);
+            let Ok(rel_os) = canon_file
+                .strip_prefix(&canon_root)
+                .or_else(|_| canon_file.strip_prefix(&root))
+            else {
+                continue;
+            };
+            let rel = rel_os.to_string_lossy().replace('\\', "/");
+            if rel.is_empty() || !canon_file.is_file() {
+                continue;
+            }
+            refreshed_tree = true;
+            if let Some(tab) = self.editor.tabs.iter().find(|t| t.rel_path == rel) {
+                if !tab.dirty
+                    && let Ok(text) = WorkspaceManager::read_text_file(&root, &rel)
+                {
+                    self.editor.apply_disk_change(&rel, &text);
+                }
+            } else {
+                self.open_file(&rel, true);
+            }
+        }
+        if refreshed_tree {
+            self.refresh_tree();
+        }
     }
 }

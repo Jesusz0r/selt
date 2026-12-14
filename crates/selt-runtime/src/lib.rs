@@ -9,6 +9,7 @@ pub mod github;
 pub mod leases;
 pub mod lsp;
 pub mod preview;
+pub mod roster;
 pub mod search;
 pub mod sidecar;
 pub mod terminal;

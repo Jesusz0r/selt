@@ -1,0 +1,455 @@
+//! Terminal chooser overlay opened by the `+` button or `Cmd+T`.
+//!
+//! Lists Selt's native `Agent (core)` (`selt-agent`), detected external CLIs
+//! (`codex`, `claude`, `grok`, `agy`/Gemini, `muse`), and available interactive shells.
+
+use std::path::PathBuf;
+
+use rune::tok::{TextStyle, radius, space};
+use rune::{Color, El, Key, KeyEvent, ScrollSpec, col, el, row, text};
+use selt_runtime::roster::RosterTerminalType;
+use selt_runtime::terminal::{
+    available_shells, default_shell, external_cli_options, resolve_external_cli,
+};
+
+use crate::app::{ActivePane, AppState};
+use crate::theme::SeltPalette;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalChoiceKind {
+    CoreAgent,
+    ExternalCli {
+        id: &'static str,
+        label: &'static str,
+        binary: &'static str,
+        resolved_path: Option<String>,
+    },
+    Shell {
+        name: String,
+        path: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalChoice {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) description: String,
+    pub(crate) badge: &'static str,
+    pub(crate) kind: TerminalChoiceKind,
+}
+
+#[derive(Default)]
+pub(crate) struct TerminalChooserState {
+    pub(crate) open: bool,
+    pub(crate) selected: usize,
+    pub(crate) items: Vec<TerminalChoice>,
+}
+
+impl TerminalChooserState {
+    pub(crate) fn open(&mut self) {
+        let mut items = Vec::new();
+        items.push(TerminalChoice {
+            key: "agent".to_string(),
+            label: "Agent (core)".to_string(),
+            description: "Selt's native Rust coding agent".to_string(),
+            badge: "agent",
+            kind: TerminalChoiceKind::CoreAgent,
+        });
+        for cli in external_cli_options() {
+            let installed = cli.resolved_path.is_some();
+            items.push(TerminalChoice {
+                key: format!("cli-{}", cli.id),
+                label: cli.label.to_string(),
+                description: cli.description.to_string(),
+                badge: if installed { "cli" } else { "not found" },
+                kind: TerminalChoiceKind::ExternalCli {
+                    id: cli.id,
+                    label: cli.label,
+                    binary: cli.binary,
+                    resolved_path: cli.resolved_path,
+                },
+            });
+        }
+        for shell in available_shells() {
+            items.push(TerminalChoice {
+                key: format!("shell-{}", shell.name),
+                label: shell.name.clone(),
+                description: format!("Interactive {} shell", shell.name),
+                badge: "shell",
+                kind: TerminalChoiceKind::Shell {
+                    name: shell.name,
+                    path: shell.path,
+                },
+            });
+        }
+        self.items = items;
+        self.open = true;
+        self.selected = 0;
+    }
+
+    pub(crate) fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub(crate) fn move_selection(&mut self, delta: isize) {
+        let len = self.items.len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        let next = (self.selected as isize + delta).rem_euclid(len as isize);
+        self.selected = next as usize;
+    }
+
+    pub(crate) fn select_first(&mut self) {
+        self.selected = 0;
+    }
+
+    pub(crate) fn select_last(&mut self) {
+        self.selected = self.items.len().saturating_sub(1);
+    }
+
+    pub(crate) fn selected_item(&self) -> Option<TerminalChoice> {
+        self.items.get(self.selected).cloned()
+    }
+}
+
+pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoice) {
+    state.terminal_chooser.close();
+    match choice.kind {
+        TerminalChoiceKind::CoreAgent => state.spawn_core_agent(),
+        TerminalChoiceKind::ExternalCli {
+            id,
+            label,
+            binary,
+            resolved_path,
+        } => {
+            let Some(path) = resolved_path.or_else(|| resolve_external_cli(binary)) else {
+                state.status_message = Some(format!(
+                    "{label} ({binary}) is not installed — not found in PATH"
+                ));
+                return;
+            };
+            let cwd = state.default_terminal_cwd();
+            let env = vec![("SELT_EXTERNAL_CLI".to_string(), id.to_string())];
+            match state
+                .terminals
+                .spawn_external_cli(cwd, id, label, path, env)
+            {
+                Ok(term_id) => {
+                    state.show_terminal = true;
+                    state.active_pane = ActivePane::Terminal;
+                    state.terminal_fullscreen = false;
+                    state.status_message = Some(format!("Opened {label} · {term_id}"));
+                    save_active_roster(state);
+                }
+                Err(err) => {
+                    state.status_message = Some(format!("{label} failed: {err}"));
+                }
+            }
+        }
+        TerminalChoiceKind::Shell { name, path } => {
+            let cwd = state.default_terminal_cwd();
+            match state.terminals.spawn_shell_path(cwd, path) {
+                Ok(term_id) => {
+                    state.show_terminal = true;
+                    state.active_pane = ActivePane::Terminal;
+                    state.terminal_fullscreen = false;
+                    state.status_message = Some(format!("Opened {name} · {term_id}"));
+                    save_active_roster(state);
+                }
+                Err(err) => {
+                    state.status_message = Some(format!("Terminal failed: {err}"));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn active_roster_key(state: &AppState) -> String {
+    state
+        .workspace
+        .active_project()
+        .map(|p| p.storage_key.clone())
+        .unwrap_or_else(|| "standalone".to_string())
+}
+
+pub(crate) fn save_active_roster(state: &AppState) {
+    let key = active_roster_key(state);
+    let entries = state.terminals.to_roster_entries();
+    let _ = state.roster.save(&key, &entries);
+}
+
+pub(crate) fn restore_active_roster(state: &mut AppState) {
+    let key = active_roster_key(state);
+    let loaded = state.roster.load(&key);
+    if loaded.entries.is_empty() {
+        return;
+    }
+
+    let cli_catalog = external_cli_options();
+    let fallback_cwd = state.default_terminal_cwd();
+    for entry in loaded.entries {
+        let cwd = entry
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| fallback_cwd.clone());
+        match entry.kind {
+            RosterTerminalType::Agent => {
+                state.spawn_core_agent_with_resume(
+                    entry.session_id,
+                    entry.session_file.map(PathBuf::from),
+                    false,
+                );
+            }
+            RosterTerminalType::Shell => {
+                if let Some(cli_id) = entry.cli.as_deref() {
+                    if let Some(spec) = cli_catalog.iter().find(|c| c.id == cli_id)
+                        && let Some(path) = spec
+                            .resolved_path
+                            .clone()
+                            .or_else(|| resolve_external_cli(spec.binary))
+                    {
+                        let env = vec![("SELT_EXTERNAL_CLI".to_string(), cli_id.to_string())];
+                        if state
+                            .terminals
+                            .spawn_external_cli(cwd, cli_id, spec.label, path, env)
+                            .is_ok()
+                        {
+                            state.show_terminal = true;
+                        }
+                    }
+                    continue;
+                }
+                let shell_path = entry
+                    .shell
+                    .filter(|s| std::path::Path::new(s).is_file())
+                    .unwrap_or_else(default_shell);
+                if state.terminals.spawn_shell_path(cwd, shell_path).is_ok() {
+                    state.show_terminal = true;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent) -> bool {
+    if !state.terminal_chooser.open {
+        return false;
+    }
+    match &event.key {
+        Key::Escape => {
+            state.terminal_chooser.close();
+        }
+        Key::Down => {
+            state.terminal_chooser.move_selection(1);
+        }
+        Key::Up => {
+            state.terminal_chooser.move_selection(-1);
+        }
+        Key::Tab => {
+            let step = if event.mods.shift { -1 } else { 1 };
+            state.terminal_chooser.move_selection(step);
+        }
+        Key::Home => {
+            state.terminal_chooser.select_first();
+        }
+        Key::End => {
+            state.terminal_chooser.select_last();
+        }
+        Key::Enter => {
+            if let Some(choice) = state.terminal_chooser.selected_item() {
+                launch_terminal_choice(state, choice);
+            }
+        }
+        Key::Text(s) if s == " " => {
+            if let Some(choice) = state.terminal_chooser.selected_item() {
+                launch_terminal_choice(state, choice);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El {
+    let is_agent = matches!(choice.kind, TerminalChoiceKind::CoreAgent);
+    let is_missing_cli = matches!(
+        choice.kind,
+        TerminalChoiceKind::ExternalCli {
+            resolved_path: None,
+            ..
+        }
+    );
+    let label_color = if is_missing_cli { p.text_dim } else { p.text };
+    let badge_bg = if is_agent {
+        p.accent.alpha(0.16)
+    } else {
+        p.bg_raised
+    };
+    let badge_fg = if is_agent { p.accent } else { p.text_dim };
+    let owned = choice.clone();
+
+    row()
+        .key(format!("terminal-chooser-item-{}", choice.key))
+        .role("menuitem")
+        .label(choice.label.clone())
+        .checked(is_selected)
+        .focusable(true)
+        .w_full()
+        .h(46.0)
+        .px(space::S2)
+        .center_y()
+        .justify_between()
+        .gap(space::S2)
+        .radius(radius::SM)
+        .fill(if is_selected {
+            p.bg_raised
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if is_selected {
+                p.accent
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(p.bg_hover)
+        .on_press(move |s: &mut AppState| launch_terminal_choice(s, owned.clone()))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(choice.label.clone())
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(label_color)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(choice.description.clone())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(p.text_dim)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            el().h(20.0)
+                .px(7.0)
+                .center()
+                .radius(radius::SM)
+                .fill(badge_bg)
+                .border(1.0, if is_agent { p.accent } else { p.border })
+                .child(
+                    text(choice.badge)
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(badge_fg)
+                        .a11y_hidden(),
+                ),
+        )
+}
+
+pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
+    if !state.terminal_chooser.open {
+        return None;
+    }
+
+    let mut list = col()
+        .key("terminal-chooser-list")
+        .w_full()
+        .max_h(440.0)
+        .gap(3.0)
+        .scroll(ScrollSpec::default());
+
+    for (idx, item) in state.terminal_chooser.items.iter().enumerate() {
+        list = list.child(choice_row(item, idx == state.terminal_chooser.selected, p));
+    }
+
+    let card = col()
+        .key("terminal-chooser")
+        .role("menu")
+        .label("New terminal")
+        .focusable(true)
+        .autofocus()
+        .modal_tx(true, |s: &mut AppState, _| s.terminal_chooser.close())
+        .on_key_preview(|s: &mut AppState, ev: &KeyEvent, _| handle_chooser_key(s, ev))
+        .on_key(|s: &mut AppState, ev: &KeyEvent, _| handle_chooser_key(s, ev))
+        .w(380.0)
+        .padding(space::S2)
+        .gap(space::S2)
+        .radius(10.0)
+        .fill(p.bg_panel)
+        .border(1.0, p.border)
+        .child(
+            row()
+                .w_full()
+                .px(4.0)
+                .pt(2.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text("New Terminal")
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(p.text),
+                )
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text("↑↓  Enter")
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(p.text_dim),
+                        )
+                        .child(
+                            el().key("terminal-chooser-close")
+                                .role("button")
+                                .label("Close terminal chooser")
+                                .focusable(true)
+                                .h(20.0)
+                                .px(6.0)
+                                .center()
+                                .radius(radius::SM)
+                                .fill(p.bg_raised)
+                                .hover(p.bg_hover)
+                                .border(1.0, p.border)
+                                .on_press(|s: &mut AppState| s.terminal_chooser.close())
+                                .child(
+                                    text("Esc")
+                                        .font(TextStyle::new(10.5, 500.0).mono())
+                                        .color(p.text_dim)
+                                        .a11y_hidden(),
+                                ),
+                        ),
+                ),
+        )
+        .child(list);
+
+    Some(
+        col()
+            .key("terminal-chooser-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .pt(72.0)
+            .items_center()
+            .fill(Color::BLACK.alpha(0.35))
+            .child(card),
+    )
+}

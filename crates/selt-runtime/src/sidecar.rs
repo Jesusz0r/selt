@@ -36,6 +36,13 @@ pub enum SidecarEventKind {
     PermissionRequest {
         reason: String,
     },
+    InterventionRequested {
+        request_id: String,
+        reason: String,
+    },
+    InterventionResolved {
+        request_id: String,
+    },
     Unknown(String),
 }
 
@@ -190,6 +197,19 @@ fn parse_line(terminal_id: &str, expected_generation: u64, line: &str) -> Option
             reason: str_field("reason")
                 .unwrap_or_else(|| "Permission approval requested".to_string()),
         },
+        "intervention_requested" => SidecarEventKind::InterventionRequested {
+            request_id: str_field("requestId")
+                .or_else(|| str_field("request_id"))
+                .unwrap_or_default(),
+            reason: str_field("promptSummary")
+                .or_else(|| str_field("reason"))
+                .unwrap_or_else(|| "Permission approval requested".to_string()),
+        },
+        "intervention_resolved" => SidecarEventKind::InterventionResolved {
+            request_id: str_field("requestId")
+                .or_else(|| str_field("request_id"))
+                .unwrap_or_default(),
+        },
         other => SidecarEventKind::Unknown(other.to_string()),
     };
 
@@ -259,6 +279,34 @@ mod tests {
             got[1].kind,
             SidecarEventKind::AgentSettled {
                 outcome: Some("ok".to_string()),
+            }
+        );
+
+        {
+            let mut f = OpenOptions::new().append(true).open(&file_path).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"intervention_requested\",\"requestId\":\"req-1\",\"promptSummary\":\"Approve bash: rm -rf tmp\",\"generation\":2}}"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"intervention_resolved\",\"requestId\":\"req-1\",\"generation\":2}}"
+            )
+            .unwrap();
+        }
+        let got2 = tailer.poll();
+        assert_eq!(
+            got2[0].kind,
+            SidecarEventKind::InterventionRequested {
+                request_id: "req-1".to_string(),
+                reason: "Approve bash: rm -rf tmp".to_string(),
+            }
+        );
+        assert_eq!(
+            got2[1].kind,
+            SidecarEventKind::InterventionResolved {
+                request_id: "req-1".to_string(),
             }
         );
 

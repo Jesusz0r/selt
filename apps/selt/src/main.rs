@@ -15,6 +15,7 @@ mod palette_view;
 mod preview;
 mod settings;
 mod settings_tabs;
+mod terminal_chooser;
 mod theme;
 mod topbar;
 
@@ -224,6 +225,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(overlay) = palette_overlay(&state.palette, p, &palette_hooks()) {
         root = root.child(overlay);
     }
+    if let Some(chooser) = terminal_chooser::terminal_chooser_overlay(state, p) {
+        root = root.child(chooser);
+    }
     if let Some(menu) = &state.context_menu {
         root = root.child(context_menu_overlay(menu, state.window_span, p));
     }
@@ -246,6 +250,7 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
     ("mod+shift+e", "toggle-terminal"),
     ("mod+e", "toggle-editor"),
     ("mod+b", "toggle-explorer"),
+    ("mod+shift+t", "terminal.new_agent"),
     ("mod+t", "new-terminal"),
     ("mod+shift+w", "close-terminal"),
     ("mod+period", "abort-terminal"),
@@ -260,6 +265,9 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
 ];
 
 fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.terminal_chooser.open {
+        return terminal_chooser::handle_chooser_key(state, event);
+    }
     if matches!(event.key, Key::Escape) {
         if state.context_menu.is_some() {
             state.context_menu = None;
@@ -345,6 +353,10 @@ fn main() {
                 s.seed_workspace_scene();
                 s.terminals.find_open = true;
                 s.terminals.find_query.text = "ok".into();
+            }),
+            ("terminal-chooser", |s| {
+                s.seed_workspace_scene();
+                s.terminal_chooser.open();
             }),
             ("palette", |s| {
                 s.seed_workspace_scene();

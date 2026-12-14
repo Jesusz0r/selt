@@ -41,17 +41,35 @@ fn test_runtime() -> Runtime<AppState> {
     test_runtime_with(AppState::with_data_dir(data_dir))
 }
 
+fn test_runtime_all_panes() -> Runtime<AppState> {
+    let data_dir = temp_dir("state-all");
+    let mut state = AppState::with_data_dir(data_dir);
+    state.show_explorer = true;
+    state.show_editor = true;
+    test_runtime_with(state)
+}
+
+fn right_click(rt: &mut Runtime<AppState>, key: &str) {
+    let (x, y) = rt.find(key).unwrap();
+    rt.pointer_move(x, y);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
 #[test]
-fn default_layout_renders_all_primary_panes() {
+fn default_layout_renders_projects_and_terminal_only() {
     let rt = test_runtime();
     assert!(rt.presented("topbar").is_some());
     assert!(rt.presented("project-rail").is_some());
-    assert!(rt.presented("files-panel").is_some());
-    assert!(rt.presented("explorer-divider").is_some());
     assert!(rt.presented("terminal-pane").is_some());
-    assert!(rt.presented("main-split-divider").is_some());
-    assert!(rt.presented("editor-pane").is_some());
     assert!(rt.presented("status-bar").is_some());
+    assert!(rt.find("files-panel").is_none());
+    assert!(rt.find("explorer-divider").is_none());
+    assert!(rt.find("editor-pane").is_none());
+    assert!(rt.find("main-split-divider").is_none());
+    assert!(rt.presented("restore-explorer").is_some());
+    assert!(rt.presented("restore-editor").is_some());
 }
 
 #[test]
@@ -78,6 +96,11 @@ fn omnibar_opens_command_palette() {
 #[test]
 fn toggle_and_restore_files_preserves_project_rail() {
     let mut rt = test_runtime();
+    assert!(!rt.state.show_explorer);
+    rt.click("toggle-explorer");
+    assert!(rt.state.show_explorer);
+    assert!(rt.presented("files-panel").is_some());
+
     rt.click("toggle-explorer");
     assert!(!rt.state.show_explorer);
     assert!(rt.presented("project-rail").is_some());
@@ -93,7 +116,7 @@ fn toggle_and_restore_files_preserves_project_rail() {
 
 #[test]
 fn minimize_and_restore_editor_and_terminal_panes() {
-    let mut rt = test_runtime();
+    let mut rt = test_runtime_all_panes();
 
     rt.click("editor-minimize");
     assert!(!rt.state.show_editor);
@@ -120,7 +143,7 @@ fn minimize_and_restore_editor_and_terminal_panes() {
 
 #[test]
 fn terminal_fullscreen_hides_chrome_and_restores_panes() {
-    let mut rt = test_runtime();
+    let mut rt = test_runtime_all_panes();
 
     rt.update(|s, tx| s.run_command("fullscreen", tx));
     rt.frame(1.0 / 60.0);
@@ -141,7 +164,7 @@ fn terminal_fullscreen_hides_chrome_and_restores_panes() {
 
 #[test]
 fn dragging_dividers_resizes_explorer_and_split_panes() {
-    let mut rt = test_runtime();
+    let mut rt = test_runtime_all_panes();
 
     let (ex, ey) = rt.find("explorer-divider").unwrap();
     rt.pointer_down(ex, ey);
@@ -243,6 +266,7 @@ fn open_project_explorer_edit_and_save_round_trip() {
     fs::write(proj.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
 
     let mut state = AppState::with_data_dir(data_dir.clone());
+    state.show_explorer = true;
     state.open_project_dir(&proj).unwrap();
 
     let mut rt = test_runtime_with(state);
@@ -280,6 +304,7 @@ fn explorer_filter_narrows_tree() {
     fs::write(proj.join("beta.txt"), "").unwrap();
 
     let mut state = AppState::with_data_dir(data_dir.clone());
+    state.show_explorer = true;
     state.open_project_dir(&proj).unwrap();
 
     let mut rt = test_runtime_with(state);
@@ -463,6 +488,7 @@ fn opening_file_while_preview_active_switches_back_to_editor() {
     fs::write(proj.join("app.rs"), "fn main() {}\n").unwrap();
 
     let mut state = AppState::with_data_dir(data_dir.clone());
+    state.show_explorer = true;
     state.open_project_dir(&proj).unwrap();
     state.show_preview = true;
 
@@ -636,14 +662,12 @@ fn explorer_context_menu_new_copy_paste_duplicate_rename_and_delete() {
     fs::write(proj.join("README.md"), "# Hello\n").unwrap();
 
     let mut state = AppState::with_data_dir(data_dir.clone());
+    state.show_explorer = true;
     state.open_project_dir(&proj).unwrap();
     let mut rt = test_runtime_with(state);
 
     // Right-click folder `src` -> New File… -> creates `src/util.rs`
-    let (dx, dy) = rt.find("tree-dir-src").unwrap();
-    rt.secondary_down(dx, dy);
-    rt.secondary_up(dx, dy);
-    rt.frame(1.0 / 60.0);
+    right_click(&mut rt, "tree-dir-src");
     assert!(rt.presented("context-menu").is_some());
     rt.click("context-menu-item-0");
     assert_eq!(rt.state.new_entry_input.text, "src/");
@@ -656,34 +680,21 @@ fn explorer_context_menu_new_copy_paste_duplicate_rename_and_delete() {
     );
 
     // Right-click `README.md` -> Duplicate (item 5) -> creates `README copy.md`
-    let (rx, ry) = rt.find("tree-file-README.md").unwrap();
-    rt.secondary_down(rx, ry);
-    rt.secondary_up(rx, ry);
-    rt.frame(1.0 / 60.0);
+    right_click(&mut rt, "tree-file-README.md");
     rt.click("context-menu-item-5");
     assert!(proj.join("README copy.md").is_file());
 
     // Right-click `src/util.rs` -> Copy (item 3), then `src` -> Paste (item 4)
-    let (ux, uy) = rt.find("tree-file-src/util.rs").unwrap();
-    rt.secondary_down(ux, uy);
-    rt.secondary_up(ux, uy);
-    rt.frame(1.0 / 60.0);
+    right_click(&mut rt, "tree-file-src/util.rs");
     rt.click("context-menu-item-3");
 
-    let (dx, dy) = rt.find("tree-dir-src").unwrap();
-    rt.secondary_down(dx, dy);
-    rt.secondary_up(dx, dy);
-    rt.frame(1.0 / 60.0);
+    right_click(&mut rt, "tree-dir-src");
     rt.click("context-menu-item-4");
     assert!(proj.join("src/util copy.rs").is_file());
 
     // Open `src/util copy.rs` in editor, Mark as Mine (item 10), then Rename (item 6)
     rt.click("tree-file-src/util copy.rs");
-    let (cx, cy) = rt.find("tree-file-src/util copy.rs").unwrap();
-    rt.pointer_move(cx, cy);
-    rt.secondary_down(cx, cy);
-    rt.secondary_up(cx, cy);
-    rt.frame(1.0 / 60.0);
+    right_click(&mut rt, "tree-file-src/util copy.rs");
     rt.click("context-menu-item-10");
     assert!(
         rt.state
@@ -692,11 +703,7 @@ fn explorer_context_menu_new_copy_paste_duplicate_rename_and_delete() {
             .any(|n| n.rel_path == "src/util copy.rs" && n.is_mine)
     );
 
-    let (cx, cy) = rt.find("tree-file-src/util copy.rs").unwrap();
-    rt.pointer_move(cx, cy);
-    rt.secondary_down(cx, cy);
-    rt.secondary_up(cx, cy);
-    rt.frame(1.0 / 60.0);
+    right_click(&mut rt, "tree-file-src/util copy.rs");
     rt.click("context-menu-item-6");
     assert!(rt.presented("explorer-rename-box").is_some());
     rt.update(|s, _| s.rename_input.text = "helper.rs".into());
@@ -715,19 +722,11 @@ fn explorer_context_menu_new_copy_paste_duplicate_rename_and_delete() {
     );
 
     // Cut `README copy.md` (item 2) and Paste (item 4) into `src` -> moves file and clears clipboard.
-    let (rcx, rcy) = rt.find("tree-file-README copy.md").unwrap();
-    rt.pointer_move(rcx, rcy);
-    rt.secondary_down(rcx, rcy);
-    rt.secondary_up(rcx, rcy);
-    rt.frame(1.0 / 60.0);
+    right_click(&mut rt, "tree-file-README copy.md");
     rt.click("context-menu-item-2");
     assert!(rt.state.explorer_clipboard.as_ref().is_some_and(|c| c.cut));
 
-    let (dx, dy) = rt.find("tree-dir-src").unwrap();
-    rt.pointer_move(dx, dy);
-    rt.secondary_down(dx, dy);
-    rt.secondary_up(dx, dy);
-    rt.frame(1.0 / 60.0);
+    right_click(&mut rt, "tree-dir-src");
     rt.click("context-menu-item-4");
     assert!(!proj.join("README copy.md").exists());
     assert!(proj.join("src/README copy.md").is_file());

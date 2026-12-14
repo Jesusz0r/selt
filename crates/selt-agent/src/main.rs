@@ -277,8 +277,105 @@ fn session_bundle_dir_from_env() -> Option<PathBuf> {
     None
 }
 
+fn run_interactive(args: &[String]) -> ExitCode {
+    let mut provider_override = None;
+    let mut model_override = None;
+    let mut cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut effort = EffortLevel::Medium;
+    let mut permission_mode = AgentPermissionMode::Ask;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--provider" => {
+                idx += 1;
+                if let Some(p) = args.get(idx).and_then(|s| ProviderId::from_id(s)) {
+                    provider_override = Some(p);
+                }
+            }
+            "--model" => {
+                idx += 1;
+                model_override = args.get(idx).cloned();
+            }
+            "--cwd" => {
+                idx += 1;
+                if let Some(d) = args.get(idx) {
+                    cwd = PathBuf::from(d);
+                }
+            }
+            "--effort" => {
+                idx += 1;
+                if let Some(e) = args.get(idx).and_then(|s| EffortLevel::parse(s)) {
+                    effort = e;
+                }
+            }
+            "--permissions" => {
+                idx += 1;
+                if let Some(p) = args.get(idx) {
+                    permission_mode = sanitize_permission_mode(
+                        Some(&Value::String(p.clone())),
+                        AgentPermissionMode::Ask,
+                    );
+                }
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                print_help();
+                return ExitCode::from(2);
+            }
+        }
+        idx += 1;
+    }
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let explicit_bundle = session_bundle_dir_from_env();
+    let is_temp = explicit_bundle.is_none();
+    let session_bundle_dir = explicit_bundle
+        .unwrap_or_else(|| env::temp_dir().join(format!("selt-agent-tui-{session_id}")));
+    let sidecar_events_dir = env::var_os("SELT_EVENTS_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let terminal_id = env::var("SELT_TERMINAL_ID").ok().filter(|s| !s.is_empty());
+    let generation = env::var("SELT_GENERATION")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1);
+    let resume = env::var("SELT_CORE_RESUME").as_deref() == Ok("1");
+    let (user_agents_path, user_skill_dir) = default_user_paths();
+
+    let res = selt_agent::tui::run_interactive_tui(selt_agent::tui::InteractiveLaunchOpts {
+        cwd,
+        provider_override,
+        model_override,
+        effort,
+        permission_mode,
+        session_bundle_dir: session_bundle_dir.clone(),
+        session_id,
+        resume,
+        sidecar_events_dir,
+        terminal_id,
+        generation,
+        auth_store_path: None,
+        user_agents_path,
+        user_skill_dir,
+    });
+    if is_temp {
+        let _ = std::fs::remove_dir_all(&session_bundle_dir);
+    }
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-p" || a == "--print") {
+        return run_print_prompt(&args);
+    }
     match args.first().map(String::as_str) {
         Some("--prefix-measure") => {
             let dir = args
@@ -296,19 +393,14 @@ fn main() -> ExitCode {
             run_doctor(dir);
             ExitCode::SUCCESS
         }
-        Some("-p" | "--print") => run_print_prompt(&args),
         Some("--version" | "-V") => {
             println!("selt-agent {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("--help" | "-h") | None => {
+        Some("--help" | "-h") => {
             print_help();
             ExitCode::SUCCESS
         }
-        Some(other) => {
-            eprintln!("unknown argument: {other}");
-            print_help();
-            ExitCode::from(2)
-        }
+        _ => run_interactive(&args),
     }
 }

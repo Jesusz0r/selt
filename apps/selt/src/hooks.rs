@@ -77,6 +77,7 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
         on_open_palette: Rc::new(|s, tx| {
             s.attention_open = false;
             s.settings_open = false;
+            s.terminal_chooser.close();
             s.run_command("command-palette", tx);
         }),
         on_toggle_attention: Rc::new(|s, tx| s.run_command("attention", tx)),
@@ -91,11 +92,13 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
         on_toggle_editor: Rc::new(|s, tx| s.run_command("toggle-editor", tx)),
         on_toggle_settings: Rc::new(|s, _| {
             s.attention_open = false;
+            s.terminal_chooser.close();
             s.settings_open = !s.settings_open;
         }),
         on_close_popovers: Rc::new(|s, _| {
             s.attention_open = false;
             s.settings_open = false;
+            s.terminal_chooser.close();
         }),
     }
 }
@@ -216,17 +219,37 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
     TerminalHooks {
         get: Rc::new(|s| &s.terminals),
         get_find_mut: Rc::new(|s| &mut s.terminals.find_query),
-        on_new_tab: Rc::new(|s, _| {
-            let cwd = s.default_terminal_cwd();
-            if let Err(err) = s.terminals.spawn_shell(cwd) {
-                s.status_message = Some(format!("Terminal failed: {err}"));
+        has_project: Rc::new(|s| s.workspace.active_project().is_some()),
+        on_new_tab: Rc::new(|s, tx| {
+            s.context_menu = None;
+            s.attention_open = false;
+            s.settings_open = false;
+            s.palette.close();
+            s.terminal_chooser.toggle();
+            if s.terminal_chooser.open {
+                tx.focus("terminal-chooser", false);
             }
+        }),
+        on_new_agent: Rc::new(|s, _| {
+            s.terminal_chooser.close();
+            s.spawn_core_agent();
+        }),
+        on_new_shell: Rc::new(|s, _| {
+            s.terminal_chooser.close();
+            s.spawn_default_shell();
+        }),
+        on_open_folder: Rc::new(|s, tx| {
+            s.terminal_chooser.close();
+            s.run_command("open-folder", tx);
         }),
         on_activate_tab: Rc::new(|s, idx, _| {
             s.active_pane = ActivePane::Terminal;
             s.terminals.activate_tab(idx);
         }),
-        on_close_tab: Rc::new(|s, idx, _| s.terminals.close_tab(idx)),
+        on_close_tab: Rc::new(|s, idx, _| {
+            s.terminals.close_tab(idx);
+            crate::terminal_chooser::save_active_roster(s);
+        }),
         on_move_tab: Rc::new(|s, from, to, _| {
             s.active_pane = ActivePane::Terminal;
             s.terminals.move_tab(from, to);
@@ -250,6 +273,9 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             true
         }),
         on_key: Rc::new(|s, ev, _| {
+            if s.terminal_chooser.open {
+                return crate::terminal_chooser::handle_chooser_key(s, ev);
+            }
             s.active_pane = ActivePane::Terminal;
             s.terminals.send_key(ev)
         }),

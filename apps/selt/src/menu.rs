@@ -141,6 +141,13 @@ pub(crate) fn attach_native_menus(app: App<AppState>) -> App<AppState> {
             |s, tx| s.run_command("new-terminal", tx),
         ))
         .menu_item(cmd_item(
+            "menu-new-agent",
+            "New Agent (core)",
+            Some("Terminal"),
+            Some("mod+shift+t"),
+            |s, tx| s.run_command("terminal.new_agent", tx),
+        ))
+        .menu_item(cmd_item(
             "menu-close-terminal",
             "Close Terminal",
             Some("Terminal"),

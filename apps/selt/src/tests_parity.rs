@@ -413,3 +413,185 @@ fn single_editor_and_terminal_tabs_stay_compact_instead_of_stretching() {
         term_pane_rect[2]
     );
 }
+
+#[test]
+fn terminal_new_agent_command_exists_and_sidecar_edit_opens_without_clobbering_dirty() {
+    assert!(
+        selt_shared::commands::COMMAND_DEFINITIONS
+            .iter()
+            .any(|c| c.command == "terminal.new_agent" && c.label == "New Agent (core) Terminal")
+    );
+
+    let data_dir = temp_dir("agent-edit-open-data");
+    let proj = temp_dir("agent-edit-open-proj");
+    let events_dir = temp_dir("agent-edit-open-events");
+    fs::write(proj.join("auto.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+    fs::write(proj.join("dirty.rs"), "original on disk\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.terminals = selt_terminal::state::TerminalManager::new(Some(events_dir.clone()));
+    state.open_project_dir(&proj).unwrap();
+
+    // Pre-open dirty.rs with unsaved local edits.
+    state.open_file("dirty.rs", false);
+    if let Some(tab) = state.editor.tabs.last_mut() {
+        tab.dirty = true;
+        if let selt_editor::model::EditorContent::Code { edit, .. } = &mut tab.content {
+            **edit = rune::TextEdit::new("unsaved user buffer\n");
+        }
+    }
+
+    let mut rt = test_runtime_with(state);
+    rt.update(|s, _| {
+        let term_id = s.terminals.seed_demo_tab("Agent (core) · term-1", b"ready");
+        let log_path = events_dir.join(format!("{term_id}.jsonl"));
+        fs::write(
+            &log_path,
+            format!(
+                "{{\"type\":\"tool_end\",\"name\":\"edit\",\"ok\":true,\"path\":\"{}\",\"generation\":1}}\n{{\"type\":\"tool_end\",\"name\":\"edit\",\"ok\":true,\"path\":\"{}\",\"generation\":1}}\n",
+                proj.join("auto.rs").display(),
+                proj.join("dirty.rs").display()
+            ),
+        )
+        .unwrap();
+        s.poll_background();
+    });
+
+    assert!(
+        rt.state
+            .editor
+            .tabs
+            .iter()
+            .any(|t| t.rel_path == "auto.rs" && t.is_preview),
+        "auto.rs should open in preview tab after sidecar edit"
+    );
+    let dirty_tab = rt
+        .state
+        .editor
+        .tabs
+        .iter()
+        .find(|t| t.rel_path == "dirty.rs")
+        .unwrap();
+    assert!(dirty_tab.dirty);
+    if let selt_editor::model::EditorContent::Code { edit, .. } = &dirty_tab.content {
+        assert_eq!(edit.text, "unsaved user buffer\n");
+    } else {
+        panic!("expected code content");
+    }
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+    let _ = fs::remove_dir_all(&events_dir);
+}
+
+#[test]
+fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
+    let data_dir = temp_dir("terminal-chooser");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.seed_workspace_scene();
+    let initial_tabs = state.terminals.tabs.len();
+
+    let mut rt = test_runtime_with(state);
+
+    // 1. Empty terminal state shows New Agent and Open Shell buttons.
+    rt.update(|s, _| {
+        s.terminals.tabs.clear();
+        s.terminals.active = None;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("terminal-empty-agent").is_some());
+    assert!(rt.presented("terminal-empty-shell").is_some());
+
+    // 2. Pressing the + button opens the Terminal Chooser with Agent (core) first + all 5 CLIs + shells.
+    rt.click("terminal-new");
+    assert!(rt.state.terminal_chooser.open);
+    assert_eq!(rt.state.terminal_chooser.selected, 0);
+    assert!(rt.presented("terminal-chooser").is_some());
+    assert!(rt.presented("terminal-chooser-item-agent").is_some());
+    for cli_id in ["codex", "claude", "grok", "gemini", "muse"] {
+        assert!(
+            rt.presented(&format!("terminal-chooser-item-cli-{cli_id}"))
+                .is_some(),
+            "expected CLI option {cli_id} in chooser"
+        );
+    }
+    let first_shell_key = rt
+        .state
+        .terminal_chooser
+        .items
+        .iter()
+        .find(|item| item.badge == "shell")
+        .map(|item| format!("terminal-chooser-item-{}", item.key))
+        .expect("expected at least one shell item in chooser");
+    assert!(rt.presented(&first_shell_key).is_some());
+
+    // 3. Escape dismisses the chooser.
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.terminal_chooser.open);
+    assert!(rt.find("terminal-chooser").is_none());
+
+    // 4. `new-terminal` (Cmd+T) reopens the chooser; arrow keys navigate selection.
+    rt.update(|s, tx| s.run_command("new-terminal", tx));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.terminal_chooser.open);
+    assert_eq!(rt.state.terminal_chooser.selected, 0);
+    rt.key(KeyEvent::from(Key::Down));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.terminal_chooser.selected, 1);
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.terminal_chooser.selected, 0);
+
+    // 5. Clicking a shell option closes the chooser and opens the shell tab cleanly.
+    rt.update(|s, _| s.seed_workspace_scene());
+    rt.update(|s, tx| s.run_command("new-terminal", tx));
+    rt.frame(1.0 / 60.0);
+    rt.click(&first_shell_key);
+    assert!(!rt.state.terminal_chooser.open);
+    assert_eq!(rt.state.terminals.tabs.len(), initial_tabs + 1);
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn welcome_placeholder_and_roster_restore_replace_auto_shell() {
+    let data_dir = temp_dir("welcome-roster");
+    let proj = temp_dir("welcome-proj");
+
+    // Fresh startup with no saved roster stays at 0 tabs and shows welcome actions.
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    crate::terminal_chooser::restore_active_roster(&mut state);
+    assert!(state.terminals.tabs.is_empty());
+
+    let mut rt = test_runtime_with(state);
+    assert!(rt.presented("terminal-empty").is_some());
+    assert!(rt.presented("terminal-empty-agent").is_some());
+    assert!(rt.presented("terminal-empty-shell").is_some());
+    assert!(rt.presented("terminal-empty-open-folder").is_some());
+
+    // Opening a project keeps Open folder hidden inside welcome state.
+    rt.update(|s, _| {
+        s.open_project_dir(&proj).unwrap();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("terminal-empty-open-folder").is_none());
+
+    // Saving a shell tab to the project's roster restores it in a fresh AppState.
+    rt.update(|s, _| {
+        s.terminals
+            .spawn_shell_path(proj.clone(), "/bin/sh".to_string())
+            .unwrap();
+        crate::terminal_chooser::save_active_roster(s);
+    });
+    assert_eq!(rt.state.terminals.tabs.len(), 1);
+
+    let mut reopened = AppState::with_data_dir(data_dir.clone());
+    reopened.open_project_dir(&proj).unwrap();
+    crate::terminal_chooser::restore_active_roster(&mut reopened);
+    assert_eq!(reopened.terminals.tabs.len(), 1);
+    assert!(reopened.terminals.tabs[0].title.starts_with("sh · term-"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}

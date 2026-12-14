@@ -28,3 +28,4 @@ pub mod stall;
 pub mod tool_dispatch;
 pub mod tool_eligibility;
 pub mod tools;
+pub mod tui;
