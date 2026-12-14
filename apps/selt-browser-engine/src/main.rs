@@ -1,38 +1,47 @@
 //! Out-of-process browser sidecar (`selt-browser-engine`) over line-delimited JSONL stdio.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "cef"), forbid(unsafe_code))]
 
+#[cfg(not(feature = "cef"))]
 mod backend;
-mod cef_backend;
+#[cfg(not(feature = "cef"))]
 mod dom;
+#[cfg(not(feature = "cef"))]
 mod local_engine;
+#[cfg(not(feature = "cef"))]
 mod raster;
 
-use std::io::{self, BufRead, BufWriter, Write};
+#[cfg(feature = "cef")]
+mod cef_app;
+#[cfg(feature = "cef")]
+mod cef_backend;
+#[cfg(feature = "cef")]
+mod cef_dom;
+#[cfg(feature = "cef")]
+mod cef_handlers;
+#[cfg(all(feature = "cef", target_os = "macos"))]
+mod cef_mac;
+#[cfg(feature = "cef")]
+mod cef_requests;
+#[cfg(feature = "cef")]
+mod cef_scheduler;
+#[cfg(feature = "cef")]
+mod cef_state;
 
-use selt_shared::web_preview::{BrowserEngineCommand, BrowserEngineEvent};
+#[cfg(not(feature = "cef"))]
+fn run_local_main() -> std::io::Result<()> {
+    use std::io::{self, BufRead, BufWriter, Write};
 
-use backend::BrowserBackend;
+    use backend::BrowserBackend;
+    use selt_shared::web_preview::{BrowserEngineCommand, BrowserEngineEvent};
 
-fn create_backend() -> Box<dyn BrowserBackend> {
-    #[cfg(feature = "cef")]
-    {
-        Box::new(cef_backend::CefBackend)
+    fn emit(writer: &mut impl Write, event: &BrowserEngineEvent) -> io::Result<()> {
+        serde_json::to_writer(&mut *writer, event).map_err(io::Error::other)?;
+        writer.write_all(b"\n")?;
+        writer.flush()
     }
-    #[cfg(not(feature = "cef"))]
-    {
-        Box::new(local_engine::LocalHttpBackend::default())
-    }
-}
 
-fn emit(writer: &mut impl Write, event: &BrowserEngineEvent) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, event).map_err(io::Error::other)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
-}
-
-fn main() -> io::Result<()> {
-    let mut backend = create_backend();
+    let mut backend = local_engine::LocalHttpBackend::default();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -72,4 +81,15 @@ fn main() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn main() -> std::io::Result<()> {
+    #[cfg(feature = "cef")]
+    {
+        cef_backend::run_cef_main()
+    }
+    #[cfg(not(feature = "cef"))]
+    {
+        run_local_main()
+    }
 }

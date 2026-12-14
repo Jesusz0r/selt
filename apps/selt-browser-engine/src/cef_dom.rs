@@ -1,0 +1,615 @@
+//! Renderer-side JS bridge scripts and input/pixel helpers for the `cef` backend.
+
+#![cfg(feature = "cef")]
+
+use selt_shared::web_preview::{
+    PREVIEW_GET_MAX_BYTES, PREVIEW_PASTE_CHORD_ERROR, PREVIEW_SNAPSHOT_MAX_BYTES,
+    PREVIEW_SNAPSHOT_MAX_REFS, PreviewDomAction, PreviewGetProperty, PreviewScrollDirection,
+    is_preview_paste_chord,
+};
+
+pub(crate) const DOM_MSG_NAME: &str = "selt.dom";
+pub(crate) const DOM_RESULT_MSG_NAME: &str = "selt.dom.result";
+pub(crate) const PICK_MSG_NAME: &str = "selt.pick";
+pub(crate) const PICK_RESULT_MSG_NAME: &str = "selt.pick.result";
+
+/// Common JS preamble resolved inside the page's V8 context via CEF process messages.
+/// Ref state (`@e1`..`@eN`) is attached via a non-enumerable `Symbol` on `document`
+/// so `window` / `document` enumerable properties stay clean.
+const JS_HELPERS: &str = r#"
+const REF_SYM = Symbol.for('selt.preview.refs');
+function getRefMap() {
+  const store = document[REF_SYM];
+  if (store && store.url === location.href && store.map instanceof Map) {
+    return store.map;
+  }
+  return null;
+}
+function setRefMap(map) {
+  document[REF_SYM] = { url: location.href, map };
+}
+function normText(s, maxLen) {
+  const cleaned = String(s || '').replace(/\s+/g, ' ').trim();
+  if (!maxLen || cleaned.length <= maxLen) return cleaned;
+  return cleaned.slice(0, maxLen);
+}
+function isVisible(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+  const st = getComputedStyle(el);
+  if (st.display === 'none' || st.visibility === 'hidden') return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 || r.height > 0 || el.getClientRects().length > 0;
+}
+function isInteractive(el) {
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'button' || tag === 'select' || tag === 'textarea' || tag === 'summary') return true;
+  if (tag === 'a' && el.hasAttribute('href')) return true;
+  if (tag === 'input' && (el.type || '').toLowerCase() !== 'hidden') return true;
+  const role = (el.getAttribute('role') || '').toLowerCase();
+  if (['button','link','textbox','checkbox','radio','combobox','switch','tab','menuitem','option'].includes(role)) return true;
+  const ti = el.getAttribute('tabindex');
+  return ti !== null && ti !== '-1';
+}
+function isDisabled(el) {
+  return Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+}
+function defaultRole(el) {
+  const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'a') return 'link';
+  if (tag === 'button') return 'button';
+  if (tag === 'input') {
+    const t = (el.type || 'text').toLowerCase();
+    if (t === 'checkbox') return 'checkbox';
+    if (t === 'radio') return 'radio';
+    if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
+    return 'textbox';
+  }
+  if (tag === 'textarea') return 'textbox';
+  if (tag === 'select') return 'combobox';
+  if (/^h[1-6]$/.test(tag)) return 'heading';
+  return tag;
+}
+function elementLabel(el) {
+  const aria = el.getAttribute('aria-label');
+  if (aria) return normText(aria, 200);
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea') {
+    const t = (el.type || '').toLowerCase();
+    if (t !== 'password' && el.value) return normText(el.value, 200);
+    if (el.placeholder) return normText(el.placeholder, 200);
+  }
+  return normText(el.innerText || el.textContent || el.title || '', 200);
+}
+function resolveElement(sel) {
+  const s = String(sel || '').trim();
+  if (!s) return null;
+  if (s.startsWith('@')) {
+    const map = getRefMap();
+    const el = map ? map.get(s) : null;
+    return el && el.isConnected ? el : null;
+  }
+  try {
+    const q = document.querySelector(s);
+    if (q) return q;
+  } catch (_) {}
+  const lower = s.toLowerCase();
+  const all = document.querySelectorAll('*');
+  for (const el of all) {
+    const tag = (el.tagName || '').toLowerCase();
+    const txt = normText(el.innerText || el.textContent || '', 200).toLowerCase();
+    const ph = normText(el.getAttribute('placeholder') || '', 200).toLowerCase();
+    if (tag === lower || (txt && txt === lower) || (ph && ph === lower)) {
+      return el;
+    }
+  }
+  return null;
+}
+function rectObj(el) {
+  const r = el.getBoundingClientRect();
+  return {
+    x: Math.round(r.left),
+    y: Math.round(r.top),
+    width: Math.max(0, Math.round(r.width)),
+    height: Math.max(0, Math.round(r.height))
+  };
+}
+function setNativeValue(el, val) {
+  const proto = el.tagName === 'TEXTAREA'
+    ? HTMLTextAreaElement.prototype
+    : (el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
+  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+  if (desc && typeof desc.set === 'function') {
+    desc.set.call(el, val);
+  } else {
+    el.value = val;
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+function cssSelectorFor(el) {
+  if (!el || el.nodeType !== 1) return 'body';
+  if (el.id) {
+    try {
+      if (document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
+        return '#' + CSS.escape(el.id);
+      }
+    } catch (_) {}
+  }
+  const parts = [];
+  let cur = el;
+  while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+    const tag = cur.tagName.toLowerCase();
+    if (cur.id) {
+      parts.unshift('#' + CSS.escape(cur.id));
+      break;
+    }
+    let nth = 1;
+    let sib = cur.previousElementSibling;
+    while (sib) {
+      if (sib.tagName === cur.tagName) nth++;
+      sib = sib.previousElementSibling;
+    }
+    parts.unshift(nth > 1 ? `${tag}:nth-of-type(${nth})` : tag);
+    if (cur === document.body) break;
+    cur = cur.parentElement;
+  }
+  return parts.join(' > ') || 'body';
+}
+"#;
+
+pub(crate) fn build_dom_action_js(action: &PreviewDomAction) -> Result<String, String> {
+    let body = match action {
+        PreviewDomAction::Snapshot {
+            interactive,
+            compact,
+            urls,
+            selector,
+        } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            format!(
+                r#"
+const rootSel = {sel_json};
+const root = rootSel ? resolveElement(rootSel) : (document.body || document.documentElement);
+if (rootSel && !root) return {{ ok: false, error: 'Target selector not found' }};
+if (!root) return {{ ok: true, data: {{ snapshot: '', refs: [] }} }};
+const interactiveOnly = {interactive};
+const compact = {compact};
+const includeUrls = {urls};
+const maxRefs = {PREVIEW_SNAPSHOT_MAX_REFS};
+const maxBytes = {PREVIEW_SNAPSHOT_MAX_BYTES};
+const map = new Map();
+const lines = [];
+const refs = [];
+const enc = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+const byteLen = (s) => enc ? enc.encode(s).length : s.length;
+let usedBytes = 0;
+const candidateSel = interactiveOnly
+  ? 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="tab"], [tabindex]:not([tabindex="-1"])'
+  : 'h1, h2, h3, h4, h5, h6, p, a, button, input:not([type="hidden"]), select, textarea, label, li, summary, [role], [tabindex]';
+const nodes = [];
+if (rootSel) nodes.push(root);
+for (const n of root.querySelectorAll(candidateSel)) nodes.push(n);
+for (const el of nodes) {{
+  if (el.id === '__selt_inspect_overlay__') continue;
+  if (!isVisible(el)) continue;
+  const inter = isInteractive(el);
+  if (interactiveOnly && !inter) continue;
+  const label = elementLabel(el);
+  if (compact && !label && !inter) continue;
+  if (!inter && !label) continue;
+  if (refs.length >= maxRefs) break;
+  const refId = '@e' + (refs.length + 1);
+  const role = defaultRole(el);
+  const tag = (el.tagName || '').toLowerCase();
+  const href = includeUrls && el.getAttribute('href') ? ` (${{el.getAttribute('href')}})` : '';
+  const line = `[${{refId}}] ${{role}} "${{label}}"${{href}}`;
+  const lineBytes = byteLen(line) + 1;
+  if (usedBytes + lineBytes > maxBytes) break;
+  usedBytes += lineBytes;
+  map.set(refId, el);
+  lines.push(line);
+  refs.push({{ ref: refId, label, tag, role, text: label, rect: rectObj(el) }});
+}}
+setRefMap(map);
+return {{ ok: true, data: {{ snapshot: lines.join('\n'), refs }} }};
+"#
+            )
+        }
+        PreviewDomAction::Click { selector } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            format!(
+                r#"
+const sel = {sel_json};
+const el = resolveElement(sel);
+if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+if (!isVisible(el) || isDisabled(el)) return {{ ok: false, error: 'Element is not interactive: ' + sel }};
+el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
+if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+el.click();
+return {{ ok: true, data: {{ clicked: sel, tag: (el.tagName || '').toLowerCase() }} }};
+"#
+            )
+        }
+        PreviewDomAction::Fill { selector, text } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            let text_json = serde_json::to_string(text).map_err(|e| e.to_string())?;
+            format!(
+                r#"
+const sel = {sel_json};
+const val = {text_json};
+const el = resolveElement(sel);
+if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+if (isDisabled(el)) return {{ ok: false, error: 'Element is disabled: ' + sel }};
+if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+setNativeValue(el, val);
+return {{ ok: true, data: {{ filled: sel }} }};
+"#
+            )
+        }
+        PreviewDomAction::Type { selector, text } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            let text_json = serde_json::to_string(text).map_err(|e| e.to_string())?;
+            format!(
+                r#"
+const sel = {sel_json};
+const val = {text_json};
+const el = resolveElement(sel);
+if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+if (isDisabled(el)) return {{ ok: false, error: 'Element is disabled: ' + sel }};
+if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+const cur = typeof el.value === 'string' ? el.value : '';
+setNativeValue(el, cur + val);
+return {{ ok: true, data: {{ typed: sel }} }};
+"#
+            )
+        }
+        PreviewDomAction::Press { key, selector } => {
+            if is_preview_paste_chord(key) {
+                return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
+            }
+            let key_json = serde_json::to_string(key).map_err(|e| e.to_string())?;
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            format!(
+                r#"
+const key = {key_json};
+const sel = {sel_json};
+let target = document.activeElement || document.body;
+if (sel) {{
+  target = resolveElement(sel);
+  if (!target) return {{ ok: false, error: 'Element not found: ' + sel }};
+  if (typeof target.focus === 'function') target.focus({{ preventScroll: true }});
+}}
+if (target) {{
+  target.dispatchEvent(new KeyboardEvent('keydown', {{ key, bubbles: true, cancelable: true }}));
+  target.dispatchEvent(new KeyboardEvent('keyup', {{ key, bubbles: true, cancelable: true }}));
+}}
+return {{ ok: true, data: {{ pressed: key }} }};
+"#
+            )
+        }
+        PreviewDomAction::Wait { selector, text, .. } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            let text_json = serde_json::to_string(text).map_err(|e| e.to_string())?;
+            format!(
+                r#"
+const sel = {sel_json};
+const needle = {text_json};
+if (sel) {{
+  const el = resolveElement(sel);
+  if (el && isVisible(el)) return {{ ok: true, data: {{ matched: sel }} }};
+  return {{ ok: false, error: 'Timed out waiting for ' + sel }};
+}}
+if (needle) {{
+  const bodyText = (document.body && document.body.innerText) || '';
+  if (bodyText.includes(needle) || (document.title || '').includes(needle)) {{
+    return {{ ok: true, data: {{ matchedText: needle }} }};
+  }}
+  return {{ ok: false, error: 'Timed out waiting for text: ' + needle }};
+}}
+return {{ ok: true, data: {{ waited: true }} }};
+"#
+            )
+        }
+        PreviewDomAction::Get { property, selector } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            let prop_str = match property {
+                PreviewGetProperty::Url => "url",
+                PreviewGetProperty::Title => "title",
+                PreviewGetProperty::Html => "html",
+                PreviewGetProperty::Text => "text",
+                PreviewGetProperty::Value => "value",
+            };
+            format!(
+                r#"
+const prop = '{prop_str}';
+const sel = {sel_json};
+if (prop === 'url') return {{ ok: true, data: {{ value: location.href }} }};
+if (prop === 'title') return {{ ok: true, data: {{ value: document.title || '' }} }};
+if (prop === 'html') {{
+  if (sel) {{
+    const el = resolveElement(sel);
+    if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+    return {{ ok: true, data: {{ value: el.outerHTML || '' }} }};
+  }}
+  return {{ ok: true, data: {{ value: document.documentElement ? document.documentElement.outerHTML : '' }} }};
+}}
+if (prop === 'text') {{
+  if (sel) {{
+    const el = resolveElement(sel);
+    if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+    return {{ ok: true, data: {{ value: (el.innerText || el.textContent || '').trim() }} }};
+  }}
+  return {{ ok: true, data: {{ value: (document.body && (document.body.innerText || document.body.textContent) || '').trim() }} }};
+}}
+if (!sel) return {{ ok: false, error: 'selector is required for get value' }};
+const el = resolveElement(sel);
+if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+if ((el.tagName || '').toLowerCase() === 'input' && (el.type || '').toLowerCase() === 'password') {{
+  return {{ ok: false, error: 'cannot read password field value' }};
+}}
+return {{ ok: true, data: {{ value: el.value !== undefined ? String(el.value) : '' }} }};
+"#
+            )
+        }
+        PreviewDomAction::Scroll {
+            direction,
+            amount,
+            selector,
+        } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            let dir = match direction.unwrap_or(PreviewScrollDirection::Down) {
+                PreviewScrollDirection::Up => "up",
+                PreviewScrollDirection::Down => "down",
+                PreviewScrollDirection::Left => "left",
+                PreviewScrollDirection::Right => "right",
+                PreviewScrollDirection::Top => "top",
+                PreviewScrollDirection::Bottom => "bottom",
+            };
+            let amt = amount.unwrap_or(240).clamp(0, 10_000);
+            format!(
+                r#"
+const sel = {sel_json};
+const dir = '{dir}';
+const amt = {amt};
+let scroller = null;
+if (sel) {{
+  scroller = resolveElement(sel);
+  if (!scroller) return {{ ok: false, error: 'Element not found: ' + sel }};
+}}
+const t = scroller || window;
+if (dir === 'up') t.scrollBy(0, -amt);
+else if (dir === 'down') t.scrollBy(0, amt);
+else if (dir === 'left') t.scrollBy(-amt, 0);
+else if (dir === 'right') t.scrollBy(amt, 0);
+else if (dir === 'top') t.scrollTo(0, 0);
+else if (dir === 'bottom') t.scrollTo(0, (scroller ? scroller.scrollHeight : document.documentElement.scrollHeight));
+const y = scroller ? Math.round(scroller.scrollTop) : Math.round(window.scrollY);
+return {{ ok: true, data: {{ scrollY: y }} }};
+"#
+            )
+        }
+        PreviewDomAction::Hover { selector } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            format!(
+                r#"
+const sel = {sel_json};
+const el = resolveElement(sel);
+if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
+el.dispatchEvent(new MouseEvent('mouseover', {{ bubbles: true }}));
+el.dispatchEvent(new MouseEvent('mouseenter', {{ bubbles: false }}));
+return {{ ok: true, data: {{ hovered: sel, rect: rectObj(el) }} }};
+"#
+            )
+        }
+        PreviewDomAction::Rect { selector } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            format!(
+                r#"
+const sel = {sel_json};
+const el = resolveElement(sel);
+if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+return {{ ok: true, data: {{ rect: rectObj(el) }} }};
+"#
+            )
+        }
+    };
+
+    Ok(format!(
+        "JSON.stringify((function(){{\n{JS_HELPERS}\n{body}\n}})())"
+    ))
+}
+
+pub(crate) fn build_pick_at_js(x: i32, y: i32) -> String {
+    format!(
+        r#"JSON.stringify((function(){{
+{JS_HELPERS}
+let ov = document.getElementById('__selt_inspect_overlay__');
+if (ov) ov.style.display = 'none';
+const el = document.elementFromPoint({x}, {y}) || document.body || document.documentElement;
+if (ov) ov.style.display = 'block';
+if (!el) return {{ ok: false, error: 'No element at point' }};
+const rect = rectObj(el);
+if (!ov) {{
+  ov = document.createElement('div');
+  ov.id = '__selt_inspect_overlay__';
+  ov.style.position = 'fixed';
+  ov.style.pointerEvents = 'none';
+  ov.style.zIndex = '2147483647';
+  ov.style.border = '2px solid #4c8bf5';
+  ov.style.background = 'rgba(76, 139, 245, 0.14)';
+  ov.style.boxSizing = 'border-box';
+  (document.documentElement || document.body).appendChild(ov);
+}}
+ov.style.left = rect.x + 'px';
+ov.style.top = rect.y + 'px';
+ov.style.width = rect.width + 'px';
+ov.style.height = rect.height + 'px';
+return {{
+  ok: true,
+  element: {{
+    kind: 'element',
+    selector: cssSelectorFor(el),
+    tag: (el.tagName || 'body').toLowerCase(),
+    text: elementLabel(el),
+    rect,
+    url: location.href
+  }}
+}};
+}})())"#
+    )
+}
+
+pub(crate) const CLEAR_INSPECT_OVERLAY_JS: &str = "(function(){ const ov = document.getElementById('__selt_inspect_overlay__'); if (ov) ov.remove(); })()";
+
+/// Converts a CEF BGRA8 pixel buffer to tightly packed RGBA8 bytes.
+pub(crate) fn bgra_to_rgba_into(bgra: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(bgra.len());
+    for px in bgra.as_chunks::<4>().0 {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+        out.push(px[3]);
+    }
+}
+
+/// Truncates `Get` response payload on UTF-8 boundaries when oversized.
+pub(crate) fn clamp_get_value_json(data: &mut serde_json::Value) {
+    let Some(val) = data.get("value").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if val.len() <= PREVIEW_GET_MAX_BYTES {
+        return;
+    }
+    let mut end = PREVIEW_GET_MAX_BYTES;
+    while !val.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clamped = val[..end].to_string();
+    data["value"] = serde_json::Value::String(clamped);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CefKeySpec {
+    pub windows_key_code: i32,
+    pub character: u16,
+    pub modifiers: u32,
+    pub is_char_input: bool,
+}
+
+const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
+const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
+const EVENTFLAG_ALT_DOWN: u32 = 1 << 3;
+const EVENTFLAG_COMMAND_DOWN: u32 = 1 << 7;
+
+pub(crate) fn parse_key_spec(key: &str) -> Option<CefKeySpec> {
+    if is_preview_paste_chord(key) {
+        return None;
+    }
+    let parts: Vec<&str> = key
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let main = *parts.last()?;
+    let mut modifiers = 0u32;
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        match part.to_ascii_lowercase().as_str() {
+            "shift" => modifiers |= EVENTFLAG_SHIFT_DOWN,
+            "ctrl" | "control" => modifiers |= EVENTFLAG_CONTROL_DOWN,
+            "alt" | "option" => modifiers |= EVENTFLAG_ALT_DOWN,
+            "meta" | "cmd" | "command" | "super" => modifiers |= EVENTFLAG_COMMAND_DOWN,
+            _ => {}
+        }
+    }
+
+    let (vk, ch, is_char) = match main.to_ascii_lowercase().as_str() {
+        "enter" | "return" => (0x0D, b'\r' as u16, true),
+        "tab" => (0x09, b'\t' as u16, true),
+        "backspace" => (0x08, 0, false),
+        "escape" | "esc" => (0x1B, 0, false),
+        "space" | " " => (0x20, b' ' as u16, true),
+        "delete" | "del" => (0x2E, 0, false),
+        "home" => (0x24, 0, false),
+        "end" => (0x23, 0, false),
+        "pageup" => (0x21, 0, false),
+        "pagedown" => (0x22, 0, false),
+        "arrowleft" | "left" => (0x25, 0, false),
+        "arrowup" | "up" => (0x26, 0, false),
+        "arrowright" | "right" => (0x27, 0, false),
+        "arrowdown" | "down" => (0x28, 0, false),
+        _ => {
+            let mut chars = main.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            let vk = if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase() as i32
+            } else {
+                c as i32
+            };
+            (
+                vk,
+                c as u16,
+                modifiers == 0 || modifiers == EVENTFLAG_SHIFT_DOWN,
+            )
+        }
+    };
+
+    Some(CefKeySpec {
+        windows_key_code: vk,
+        character: ch,
+        modifiers,
+        is_char_input: is_char,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_bgra_to_rgba() {
+        let bgra = [10, 20, 30, 255, 1, 2, 3, 128];
+        let mut rgba = Vec::new();
+        bgra_to_rgba_into(&bgra, &mut rgba);
+        assert_eq!(rgba, vec![30, 20, 10, 255, 3, 2, 1, 128]);
+    }
+
+    #[test]
+    fn clamps_get_value_bytes_at_utf8_boundary() {
+        let long = "é".repeat(PREVIEW_GET_MAX_BYTES);
+        let mut val = serde_json::json!({ "value": long });
+        clamp_get_value_json(&mut val);
+        let out = val["value"].as_str().unwrap();
+        assert!(out.len() <= PREVIEW_GET_MAX_BYTES);
+        assert!(out.len() > PREVIEW_GET_MAX_BYTES - 4);
+    }
+
+    #[test]
+    fn rejects_paste_chords_and_parses_enter() {
+        assert!(parse_key_spec("Cmd+V").is_none());
+        assert!(parse_key_spec("Ctrl+V").is_none());
+        let enter = parse_key_spec("Enter").unwrap();
+        assert_eq!(enter.windows_key_code, 0x0D);
+        assert!(enter.is_char_input);
+    }
+
+    #[test]
+    fn snapshot_js_counts_utf8_bytes_with_text_encoder() {
+        let js = build_dom_action_js(&PreviewDomAction::Snapshot {
+            interactive: false,
+            compact: false,
+            urls: false,
+            selector: None,
+        })
+        .unwrap();
+        assert!(js.contains("new TextEncoder()"));
+        assert!(js.contains("byteLen(line)"));
+    }
+}

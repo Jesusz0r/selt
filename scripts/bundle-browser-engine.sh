@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROFILE="${1:-debug}"
+case "$PROFILE" in
+    debug)
+        CARGO_PROFILE_FLAG=""
+        ;;
+    release)
+        CARGO_PROFILE_FLAG="--release"
+        ;;
+    *)
+        echo "Usage: $0 [debug|release]" >&2
+        exit 2
+        ;;
+esac
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CEF_PATH="${CEF_PATH:-$HOME/.local/share/cef}"
+FRAMEWORK_NAME="Chromium Embedded Framework.framework"
+
+if [[ ! -d "$CEF_PATH/$FRAMEWORK_NAME" ]]; then
+    echo "Missing $FRAMEWORK_NAME in CEF_PATH=$CEF_PATH" >&2
+    echo "Install it via: export-cef-dir --force \"$CEF_PATH\"" >&2
+    exit 1
+fi
+
+export CEF_PATH
+
+cd "$REPO_ROOT"
+if [[ -n "$CARGO_PROFILE_FLAG" ]]; then
+    cargo build --offline -p selt-browser-engine --features cef "$CARGO_PROFILE_FLAG"
+else
+    cargo build --offline -p selt-browser-engine --features cef
+fi
+
+TARGET_DIR="$REPO_ROOT/target/$PROFILE"
+BIN_SRC="$TARGET_DIR/selt-browser-engine"
+APP_DIR="$TARGET_DIR/SeltBrowserEngine.app"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR"
+
+cp "$BIN_SRC" "$MACOS_DIR/selt-browser-engine"
+chmod +x "$MACOS_DIR/selt-browser-engine"
+
+# Symlink the large CEF framework for fast local builds without duplicating ~200 MB.
+ln -sfn "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
+
+write_plist() {
+    local plist_path="$1"
+    local bundle_name="$2"
+    local exec_name="$3"
+    local bundle_id="$4"
+    cat > "$plist_path" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>English</string>
+    <key>CFBundleDisplayName</key>
+    <string>${bundle_name}</string>
+    <key>CFBundleExecutable</key>
+    <string>${exec_name}</string>
+    <key>CFBundleIdentifier</key>
+    <string>${bundle_id}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>${bundle_name}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.2.0</string>
+    <key>CFBundleSignature</key>
+    <string>????</string>
+    <key>CFBundleVersion</key>
+    <string>0.2.0</string>
+    <key>LSEnvironment</key>
+    <dict>
+        <key>MallocNanoZone</key>
+        <string>0</string>
+    </dict>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>
+EOF
+}
+
+write_plist "$CONTENTS_DIR/Info.plist" "SeltBrowserEngine" "selt-browser-engine" "com.selt.browser-engine"
+
+create_helper() {
+    local suffix="$1"
+    local id_suffix="$2"
+    local helper_name="SeltBrowserEngine ${suffix}"
+    local helper_app="$FRAMEWORKS_DIR/${helper_name}.app"
+    mkdir -p "$helper_app/Contents/MacOS" "$helper_app/Contents/Resources"
+    cp "$BIN_SRC" "$helper_app/Contents/MacOS/${helper_name}"
+    chmod +x "$helper_app/Contents/MacOS/${helper_name}"
+    write_plist \
+        "$helper_app/Contents/Info.plist" \
+        "$helper_name" \
+        "$helper_name" \
+        "com.selt.browser-engine.${id_suffix}"
+    codesign --force --sign - "$helper_app" >/dev/null 2>&1 || true
+}
+
+create_helper "Helper" "helper"
+create_helper "Helper (GPU)" "helper.gpu"
+create_helper "Helper (Renderer)" "helper.renderer"
+create_helper "Helper (Plugin)" "helper.plugin"
+create_helper "Helper (Alerts)" "helper.alerts"
+
+codesign --force --sign - "$MACOS_DIR/selt-browser-engine" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
+
+echo "Bundled $APP_DIR"

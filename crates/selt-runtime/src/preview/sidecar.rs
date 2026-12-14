@@ -1,7 +1,7 @@
 //! Lazy out-of-process `selt-browser-engine` process wrapper with clean teardown.
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
@@ -20,7 +20,10 @@ pub(crate) struct BrowserEngineProcess {
 }
 
 impl BrowserEngineProcess {
-    pub(crate) fn spawn(waker: Option<WakeCallback>) -> Result<Self, String> {
+    pub(crate) fn spawn(
+        waker: Option<WakeCallback>,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let bin = resolve_browser_engine_bin()?;
         let mut cmd = Command::new(&bin);
         cmd.stdin(Stdio::piped())
@@ -29,6 +32,9 @@ impl BrowserEngineProcess {
         cmd.env_clear();
         for (k, v) in sanitize_child_env(&[]) {
             cmd.env(k, v);
+        }
+        if let Some(dir) = cache_dir {
+            cmd.env("SELT_PREVIEW_CACHE_DIR", dir);
         }
 
         let mut child = cmd
@@ -119,7 +125,7 @@ impl Drop for BrowserEngineProcess {
     fn drop(&mut self) {
         let _ = self.send(&BrowserEngineCommand::Shutdown);
         self.stdin.take();
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
             if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
                 if let Some(handle) = self.reader_thread.take() {
@@ -137,6 +143,29 @@ impl Drop for BrowserEngineProcess {
     }
 }
 
+fn browser_engine_candidate_in(dir: &std::path::Path) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "selt-browser-engine.exe"
+    } else {
+        "selt-browser-engine"
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let bundled = dir
+            .join("SeltBrowserEngine.app")
+            .join("Contents")
+            .join("MacOS")
+            .join(bin_name);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+
+    let plain = dir.join(bin_name);
+    plain.is_file().then_some(plain)
+}
+
 pub fn resolve_browser_engine_bin() -> Result<PathBuf, String> {
     if let Ok(explicit) = std::env::var("SELT_BROWSER_ENGINE_BIN") {
         let trimmed = explicit.trim();
@@ -151,34 +180,25 @@ pub fn resolve_browser_engine_bin() -> Result<PathBuf, String> {
         }
     }
 
-    let bin_name = if cfg!(windows) {
-        "selt-browser-engine.exe"
-    } else {
-        "selt-browser-engine"
-    };
-
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join(bin_name);
-        if sibling.is_file() {
-            return Ok(sibling);
+        if let Some(found) = browser_engine_candidate_in(dir) {
+            return Ok(found);
         }
         // Unit test executables live in `target/debug/deps/`.
-        if let Some(parent) = dir.parent() {
-            let parent_bin = parent.join(bin_name);
-            if parent_bin.is_file() {
-                return Ok(parent_bin);
-            }
+        if let Some(parent) = dir.parent()
+            && let Some(found) = browser_engine_candidate_in(parent)
+        {
+            return Ok(found);
         }
     }
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(root) = manifest_dir.parent().and_then(|p| p.parent()) {
         for profile in ["debug", "release"] {
-            let candidate = root.join("target").join(profile).join(bin_name);
-            if candidate.is_file() {
-                return Ok(candidate);
+            if let Some(found) = browser_engine_candidate_in(&root.join("target").join(profile)) {
+                return Ok(found);
             }
         }
     }

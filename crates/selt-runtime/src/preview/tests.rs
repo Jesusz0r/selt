@@ -382,3 +382,95 @@ fn isolates_sessions_captures_logs_screenshots_and_ipc() {
     drop(srv);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn shares_project_session_times_out_wait_cleanly_and_persists_when_cef() {
+    let dir = temp_dir("persist");
+    let srv = spawn_test_http_server();
+    let port = srv.port;
+
+    let (is_cef, tab1_id) = {
+        let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+
+        // 1. Two ephemeral tabs for the same project share cookies.
+        let r1 = mgr.handle_agent_request(PreviewAgentRequest::Open {
+            url: format!("http://127.0.0.1:{port}/set-cookie"),
+            preview_id: None,
+            project_id: Some("proj-shared".into()),
+            clear_errors: false,
+        });
+        assert!(r1.ok, "tab1 open failed: {:?}", r1.error);
+        let tab1 = r1.preview_id.unwrap();
+
+        let r2 = mgr.handle_agent_request(PreviewAgentRequest::Open {
+            url: format!("http://127.0.0.1:{port}/whoami"),
+            preview_id: None,
+            project_id: Some("proj-shared".into()),
+            clear_errors: false,
+        });
+        assert!(r2.ok, "tab2 open failed: {:?}", r2.error);
+        assert_eq!(r2.data.unwrap()["title"], "Authed");
+
+        // 2. Wait on a missing selector returns failure before sidecar RPC timeout.
+        let started = std::time::Instant::now();
+        let wait = mgr.handle_agent_request(PreviewAgentRequest::Wait {
+            ms: None,
+            selector: Some("#does-not-exist".into()),
+            text: None,
+            preview_id: Some(tab1.clone()),
+        });
+        assert!(!wait.ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "wait took too long: {:?}",
+            started.elapsed()
+        );
+
+        let is_cef = mgr.sidecar_backend_name() == Some("cef-osr");
+        if is_cef {
+            // 3. Persistent session writes cookies to `dir/cef-profiles` and survives restart.
+            mgr.set_persistent(&tab1, true).unwrap();
+            let set_p = mgr.handle_agent_request(PreviewAgentRequest::Open {
+                url: format!("http://127.0.0.1:{port}/set-cookie"),
+                preview_id: Some(tab1.clone()),
+                project_id: None,
+                clear_errors: false,
+            });
+            assert!(set_p.ok, "persistent navigate failed: {:?}", set_p.error);
+            // Close all tabs so sidecar flushes cookies and shuts down cleanly.
+            mgr.handle_agent_request(PreviewAgentRequest::Close {
+                preview_id: Some(r2.preview_id.unwrap()),
+            });
+            mgr.handle_agent_request(PreviewAgentRequest::Close {
+                preview_id: Some(tab1.clone()),
+            });
+            assert!(!mgr.is_sidecar_running());
+        }
+        (is_cef, tab1)
+    };
+    let _ = tab1_id;
+
+    if is_cef {
+        let mut mgr2 = WebPreviewManager::new(Some(dir.clone()));
+        let boot = mgr2.handle_agent_request(PreviewAgentRequest::Open {
+            url: format!("http://127.0.0.1:{port}/"),
+            preview_id: None,
+            project_id: Some("proj-shared".into()),
+            clear_errors: false,
+        });
+        assert!(boot.ok);
+        let tab_reopened = boot.preview_id.unwrap();
+        mgr2.set_persistent(&tab_reopened, true).unwrap();
+        let whoami = mgr2.handle_agent_request(PreviewAgentRequest::Open {
+            url: format!("http://127.0.0.1:{port}/whoami"),
+            preview_id: Some(tab_reopened),
+            project_id: None,
+            clear_errors: false,
+        });
+        assert!(whoami.ok);
+        assert_eq!(whoami.data.unwrap()["title"], "Authed");
+    }
+
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}

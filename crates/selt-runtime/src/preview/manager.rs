@@ -21,7 +21,7 @@ use crate::preview::sidecar::BrowserEngineProcess;
 use crate::terminal::WakeCallback;
 
 const MAX_TEMP_IMAGES: usize = 64;
-const DEFAULT_SIDECAR_WAIT: Duration = Duration::from_secs(5);
+const DEFAULT_SIDECAR_WAIT: Duration = Duration::from_secs(12);
 static NEXT_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -66,6 +66,7 @@ pub struct WebPreviewManager {
     waker: Option<WakeCallback>,
     pending_dom: HashMap<String, (bool, Option<serde_json::Value>, Option<String>)>,
     temp_dir: PathBuf,
+    cache_dir: PathBuf,
     temp_images: VecDeque<PathBuf>,
 }
 
@@ -77,7 +78,19 @@ impl Default for WebPreviewManager {
 
 impl WebPreviewManager {
     pub fn new(temp_dir: Option<PathBuf>) -> Self {
-        let dir = temp_dir.unwrap_or_else(|| std::env::temp_dir().join("selt-preview"));
+        let (dir, cache_dir) = match temp_dir {
+            Some(dir) => {
+                let cache = dir.join("cef-profiles");
+                (dir, cache)
+            }
+            None => {
+                let dir = std::env::temp_dir().join("selt-preview");
+                let cache = std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".selt/preview-profiles"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("selt-preview-profiles"));
+                (dir, cache)
+            }
+        };
         Self {
             sessions: Vec::new(),
             active: None,
@@ -85,6 +98,7 @@ impl WebPreviewManager {
             waker: None,
             pending_dom: HashMap::new(),
             temp_dir: dir,
+            cache_dir,
             temp_images: VecDeque::new(),
         }
     }
@@ -902,7 +916,8 @@ impl WebPreviewManager {
 
     fn ensure_sidecar(&mut self) -> Result<(), String> {
         if !self.is_sidecar_running() {
-            let proc = BrowserEngineProcess::spawn(self.waker.clone())?;
+            let proc =
+                BrowserEngineProcess::spawn(self.waker.clone(), Some(self.cache_dir.as_path()))?;
             self.process = Some(proc);
         }
         Ok(())
