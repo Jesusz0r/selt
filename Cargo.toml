@@ -7,6 +7,7 @@ members = [
     "crates/selt-editor",
     "crates/selt-terminal",
     "apps/selt",
+    "apps/selt-browser-engine",
 ]
 
 [workspace.package]
@@ -27,6 +28,9 @@ regex = "1"
 sha2 = "0.11.0"
 portable-pty = "0.9"
 alacritty_terminal = "0.25"
+png = "0.18.1"
+base64 = "0.22.1"
+zune-jpeg = "0.5.15"
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "21a2a1912723fee14252cef8a1bf168faed0d14a" }

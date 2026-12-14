@@ -21,6 +21,7 @@ pub struct TopbarHooks<S: 'static> {
     pub on_toggle_explorer: TopbarTxHook<S>,
     pub on_open_palette: TopbarTxHook<S>,
     pub on_toggle_attention: TopbarTxHook<S>,
+    pub on_toggle_preview: TopbarTxHook<S>,
     pub on_toggle_editor: TopbarTxHook<S>,
     pub on_toggle_settings: TopbarTxHook<S>,
     pub on_select_theme: TopbarArgHook<S, ThemeId>,
@@ -34,6 +35,7 @@ pub struct TopbarProps<'a> {
     pub project_name: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub show_explorer: bool,
+    pub show_preview: bool,
     pub show_editor: bool,
     pub attention_count: usize,
     pub attention_items: &'a [AttentionItem],
@@ -174,7 +176,9 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .role("button")
         .label("Search files or run command")
         .focusable(true)
-        .w(420.0)
+        .grow(1.0)
+        .min_w(200.0)
+        .max_w(420.0)
         .h(30.0)
         .px(10.0)
         .center_y()
@@ -281,10 +285,18 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .gap(8.0)
         .child(attention_pill)
         .child(icon_btn(
+            "topbar-toggle-preview",
+            "◫",
+            "Toggle Web Preview",
+            props.show_preview,
+            p,
+            hooks.on_toggle_preview.clone(),
+        ))
+        .child(icon_btn(
             "topbar-toggle-editor",
             "◨",
             "Toggle editor",
-            props.show_editor,
+            props.show_editor && !props.show_preview,
             p,
             hooks.on_toggle_editor.clone(),
         ))

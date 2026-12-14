@@ -1,0 +1,15 @@
+[package]
+name = "selt-browser-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cef = []
+
+[dependencies]
+base64 = { workspace = true }
+selt-shared = { path = "../../crates/selt-shared" }
+serde = { workspace = true }
+serde_json = { workspace = true }

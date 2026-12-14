@@ -7,3 +7,4 @@ pub mod fsync;
 pub mod permissions;
 pub mod preferences;
 pub mod project_keys;
+pub mod web_preview;

@@ -7,6 +7,7 @@ pub mod activity;
 pub mod drafts;
 pub mod leases;
 pub mod lsp;
+pub mod preview;
 pub mod search;
 pub mod sidecar;
 pub mod terminal;

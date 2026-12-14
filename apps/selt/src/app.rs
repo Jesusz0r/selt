@@ -1,16 +1,17 @@
 //! Application state, lifecycle actions, background polling, and command execution.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rune::{TextEdit, Tx, Waker};
+use rune::{Pixels, TextEdit, Tx, Waker};
 use selt_editor::kit::{MediaKind, classify_media};
 use selt_editor::model::{EditorContent, EditorDiagnostic};
 use selt_editor::tabs::EditorState;
 use selt_runtime::drafts::DraftStore;
 use selt_runtime::leases::LeaseManager;
 use selt_runtime::lsp::{LspDiagnosticSeverity, LspManager};
+use selt_runtime::preview::WebPreviewManager;
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 use selt_runtime::watcher::ProjectWatcher;
 use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_rel_path};
@@ -45,9 +46,20 @@ pub(crate) struct AppState {
     pub(crate) new_entry_kind: Option<NewEntryKind>,
     pub(crate) new_entry_input: TextEdit,
     pub(crate) palette: PaletteState,
+    pub(crate) previews: WebPreviewManager,
+    pub(crate) preview_pixels: HashMap<String, Pixels>,
+    pub(crate) preview_synced_gen: HashMap<String, u64>,
+    pub(crate) preview_synced_url: Option<(String, String)>,
+    pub(crate) preview_url_input: TextEdit,
+    pub(crate) preview_note_input: TextEdit,
+    pub(crate) preview_errors_note_input: TextEdit,
+    pub(crate) preview_errors_open: bool,
+    pub(crate) preview_include_errors: bool,
+    pub(crate) last_preview_draft: Option<String>,
     pub(crate) show_explorer: bool,
     pub(crate) show_terminal: bool,
     pub(crate) show_editor: bool,
+    pub(crate) show_preview: bool,
     pub(crate) attention_open: bool,
     pub(crate) settings_open: bool,
     pub(crate) status_message: Option<String>,
@@ -72,7 +84,7 @@ impl AppState {
             workspace,
             leases: LeaseManager::new(),
             watcher: None,
-            drafts: DraftStore::new(data_dir),
+            drafts: DraftStore::new(data_dir.clone()),
             lsp: LspManager::new(None),
             editor: EditorState::default(),
             terminals: TerminalManager::new(Some(events_dir)),
@@ -83,9 +95,20 @@ impl AppState {
             new_entry_kind: None,
             new_entry_input: TextEdit::new(""),
             palette: PaletteState::default(),
+            previews: WebPreviewManager::new(Some(data_dir.join("preview-shots"))),
+            preview_pixels: HashMap::new(),
+            preview_synced_gen: HashMap::new(),
+            preview_synced_url: None,
+            preview_url_input: TextEdit::new("http://localhost:3000"),
+            preview_note_input: TextEdit::new(""),
+            preview_errors_note_input: TextEdit::new(""),
+            preview_errors_open: false,
+            preview_include_errors: true,
+            last_preview_draft: None,
             show_explorer: true,
             show_terminal: true,
             show_editor: true,
+            show_preview: false,
             attention_open: false,
             settings_open: false,
             status_message: None,
@@ -135,6 +158,7 @@ impl AppState {
         self.watcher = ProjectWatcher::new(Some(wake.clone())).ok();
         self.lsp = LspManager::new(Some(wake.clone()));
         self.editor.set_waker(wake.clone());
+        self.previews.set_waker(wake.clone());
         self.terminals.set_waker(wake);
         self.editor.word_wrap = self.prefs.word_wrap;
         self.editor.show_minimap = self.prefs.minimap;
@@ -228,6 +252,7 @@ impl AppState {
             MediaKind::Image => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_image(rel_path, bytes);
+                    self.show_preview = false;
                     self.show_editor = true;
                 }
                 Err(err) => self.status_message = Some(format!("Open image failed: {err}")),
@@ -235,6 +260,7 @@ impl AppState {
             MediaKind::Pdf => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_pdf(rel_path, bytes);
+                    self.show_preview = false;
                     self.show_editor = true;
                 }
                 Err(err) => self.status_message = Some(format!("Open PDF failed: {err}")),
@@ -242,6 +268,7 @@ impl AppState {
             MediaKind::Text => match WorkspaceManager::read_text_file(&root, rel_path) {
                 Ok(text) => {
                     let idx = self.editor.open_text(rel_path, &text, preview);
+                    self.show_preview = false;
                     self.show_editor = true;
                     if let Some(tab) = self.editor.tabs.get(idx)
                         && let EditorContent::Code {
@@ -413,6 +440,14 @@ impl AppState {
             "layout-terminal-right" => self.terminals.layout = TerminalLayout::Right,
             "layout-terminal-top" => self.terminals.layout = TerminalLayout::Top,
             "layout-terminal-bottom" => self.terminals.layout = TerminalLayout::Bottom,
+            "open-web-preview" => {
+                self.show_preview = true;
+                if self.previews.active_session().is_none()
+                    && self.preview_url_input.text.trim().is_empty()
+                {
+                    self.preview_url_input.text = "http://localhost:3000".into();
+                }
+            }
             _ => {
                 self.status_message = Some(format!("Command: {cmd}"));
             }
@@ -462,10 +497,142 @@ impl AppState {
                 }
             }
         }
+        if self.previews.poll() {
+            changed = true;
+        }
+        if self.sync_preview_pixels() {
+            changed = true;
+        }
         if self.terminals.poll() {
             changed = true;
         }
         changed
+    }
+
+    pub(crate) fn active_project_key(&self) -> String {
+        self.workspace
+            .active_project()
+            .map(|p| p.storage_key.clone())
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    pub(crate) fn sync_preview_pixels(&mut self) -> bool {
+        let mut changed = false;
+        let active_id = self
+            .previews
+            .active_session()
+            .map(|s| (s.state.preview_id.clone(), s.state.url.clone()));
+
+        for session in self.previews.sessions() {
+            let id = &session.state.preview_id;
+            if let Some(frame) = &session.frame
+                && self.preview_synced_gen.get(id).copied() != Some(frame.generation)
+            {
+                let pixels = self.preview_pixels.entry(id.clone()).or_default();
+                pixels.set(frame.width, frame.height, frame.rgba.clone());
+                self.preview_synced_gen.insert(id.clone(), frame.generation);
+                changed = true;
+            }
+        }
+        self.preview_pixels
+            .retain(|id, _| self.previews.session_by_id(id).is_some());
+        self.preview_synced_gen
+            .retain(|id, _| self.previews.session_by_id(id).is_some());
+
+        if let Some((id, url)) = active_id {
+            if url != "about:blank" {
+                let key = (id, url.clone());
+                if self.preview_synced_url.as_ref() != Some(&key) {
+                    self.preview_url_input.text = url;
+                    self.preview_synced_url = Some(key);
+                }
+            }
+        } else {
+            self.preview_synced_url = None;
+        }
+        changed
+    }
+
+    pub(crate) fn open_preview_url(&mut self, raw_url: &str) {
+        let project_id = self.active_project_key();
+        let active_id = self
+            .previews
+            .active_session()
+            .map(|s| s.state.preview_id.clone());
+        let res = if let Some(id) = active_id {
+            self.previews.navigate(&id, raw_url)
+        } else {
+            self.previews.open_preview(&project_id, raw_url).map(|_| ())
+        };
+        if let Err(err) = res {
+            self.status_message = Some(err);
+        } else {
+            self.show_preview = true;
+            let _ = self.sync_preview_pixels();
+        }
+    }
+
+    pub(crate) fn open_new_preview_tab(&mut self, raw_url: &str) {
+        let project_id = self.active_project_key();
+        match self.previews.open_preview(&project_id, raw_url) {
+            Ok(_) => {
+                self.show_preview = true;
+                let _ = self.sync_preview_pixels();
+            }
+            Err(err) => self.status_message = Some(err),
+        }
+    }
+
+    pub(crate) fn send_preview_selection_to_terminal(&mut self) {
+        let Some(id) = self
+            .previews
+            .active_session()
+            .map(|s| s.state.preview_id.clone())
+        else {
+            return;
+        };
+        let note = self.preview_note_input.text.clone();
+        let Some(draft) =
+            self.previews
+                .draft_for_selection(&id, Some(&note), self.preview_include_errors)
+        else {
+            return;
+        };
+        self.terminals.send_paste(&draft);
+        self.last_preview_draft = Some(draft);
+        self.preview_note_input = TextEdit::new("");
+        self.previews.clear_selection(&id);
+        self.status_message = Some("Sent preview selection to terminal".to_string());
+    }
+
+    pub(crate) fn send_preview_errors_to_terminal(&mut self) {
+        let Some(id) = self
+            .previews
+            .active_session()
+            .map(|s| s.state.preview_id.clone())
+        else {
+            return;
+        };
+        let note = self.preview_errors_note_input.text.clone();
+        let Some(draft) = self.previews.draft_for_errors(&id, Some(&note)) else {
+            return;
+        };
+        self.terminals.send_paste(&draft);
+        self.last_preview_draft = Some(draft);
+        self.preview_errors_note_input = TextEdit::new("");
+        self.preview_errors_open = false;
+        self.status_message = Some("Sent preview errors to terminal".to_string());
+    }
+
+    pub(crate) fn seed_preview_scene(&mut self) {
+        self.seed_workspace_scene();
+        self.previews.seed_demo_preview(
+            "selt-demo",
+            "http://localhost:3000/dashboard",
+            "Selt Demo Preview",
+        );
+        self.show_preview = true;
+        let _ = self.sync_preview_pixels();
     }
 
     pub(crate) fn seed_workspace_scene(&mut self) {

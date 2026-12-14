@@ -1,0 +1,1202 @@
+//! Shared Web Preview policy, untrusted-data sanitization, and sidecar IPC types.
+//!
+//! Zero UI, runtime, or networking dependencies: mirrors `v0.1.80:shared/web-preview.ts`
+//! so `selt-shared`, `selt-runtime`, `selt-browser-engine`, and `apps/selt` share one
+//! canonical URL policy, sanitization contract, and IPC wire schema.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use serde::{Deserialize, Serialize};
+
+pub const MAX_OPEN_PREVIEWS: usize = 8;
+pub const MAX_PREVIEW_ERRORS: usize = 10;
+pub const MAX_PREVIEW_CONSOLE_LOGS: usize = 50;
+pub const MAX_PREVIEW_NETWORK_LOGS: usize = 50;
+pub const MAX_PREVIEW_ERROR_BYTES: usize = 512;
+pub const MAX_PREVIEW_TEXT_CHARS: usize = 240;
+pub const MAX_PREVIEW_SELECTOR_CHARS: usize = 240;
+pub const PREVIEW_SNAPSHOT_MAX_BYTES: usize = 12 * 1024;
+pub const PREVIEW_SNAPSHOT_MAX_REFS: usize = 150;
+pub const PREVIEW_GET_MAX_BYTES: usize = 8 * 1024;
+pub const PREVIEW_PASTE_CHORD_ERROR: &str =
+    "press cannot paste the clipboard; use fill or type with the text";
+
+pub const PREVIEW_SELECTION_HEADER: &str = "[Web Preview selection — untrusted page data]";
+pub const PREVIEW_SELECTION_FOOTER: &str = "[/Web Preview selection]";
+pub const PREVIEW_ERRORS_HEADER: &str = "[Web Preview errors — untrusted page data]";
+pub const PREVIEW_ERRORS_FOOTER: &str = "[/Web Preview errors]";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebPreviewViewport {
+    #[default]
+    Desktop,
+    Tablet,
+    Mobile,
+}
+
+impl WebPreviewViewport {
+    pub const ALL: [Self; 3] = [Self::Desktop, Self::Tablet, Self::Mobile];
+
+    pub const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Desktop => (1280, 800),
+            Self::Tablet => (768, 1024),
+            Self::Mobile => (390, 844),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Tablet => "Tablet",
+            Self::Mobile => "Mobile",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Tablet => "tablet",
+            Self::Mobile => "mobile",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Desktop => Self::Tablet,
+            Self::Tablet => Self::Mobile,
+            Self::Mobile => Self::Desktop,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewGetProperty {
+    Text,
+    Html,
+    Value,
+    Title,
+    Url,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewLogKind {
+    #[default]
+    All,
+    Console,
+    Network,
+    Errors,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PickKind {
+    #[default]
+    Element,
+    Region,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPreviewRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WebPreviewBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPreviewPickedElement {
+    pub kind: PickKind,
+    pub selector: String,
+    pub tag: String,
+    pub text: String,
+    pub rect: WebPreviewRect,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPreviewHandoff {
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HandoffDecision {
+    Continue,
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPreviewState {
+    pub preview_id: String,
+    pub project_id: String,
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub viewport: WebPreviewViewport,
+    pub inspect: bool,
+    pub persistent: bool,
+    pub error_count: usize,
+    pub handoff: Option<WebPreviewHandoff>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalizedPreviewUrl {
+    pub url: String,
+    pub display_url: String,
+    pub host: String,
+    pub is_localhost: bool,
+    pub is_https: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewErrorSource {
+    Console,
+    Network,
+    Load,
+}
+
+impl PreviewErrorSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Console => "console",
+            Self::Network => "network",
+            Self::Load => "load",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewSnapshotRef {
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub label: String,
+    pub tag: String,
+    pub role: String,
+    pub text: String,
+    pub rect: WebPreviewRect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PreviewDomAction {
+    Snapshot {
+        #[serde(default)]
+        interactive: bool,
+        #[serde(default)]
+        compact: bool,
+        #[serde(default)]
+        urls: bool,
+        selector: Option<String>,
+    },
+    Click {
+        selector: String,
+    },
+    Fill {
+        selector: String,
+        text: String,
+    },
+    Type {
+        selector: String,
+        text: String,
+    },
+    Press {
+        key: String,
+        selector: Option<String>,
+    },
+    Wait {
+        ms: Option<u64>,
+        selector: Option<String>,
+        text: Option<String>,
+    },
+    Get {
+        property: PreviewGetProperty,
+        selector: Option<String>,
+    },
+    Scroll {
+        direction: Option<PreviewScrollDirection>,
+        amount: Option<i32>,
+        selector: Option<String>,
+    },
+    Hover {
+        selector: String,
+    },
+    Rect {
+        selector: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum BrowserEngineCommand {
+    CreateSession {
+        preview_id: String,
+        project_id: String,
+        viewport: WebPreviewViewport,
+        persistent: bool,
+    },
+    CloseSession {
+        preview_id: String,
+    },
+    Navigate {
+        preview_id: String,
+        url: String,
+    },
+    Reload {
+        preview_id: String,
+    },
+    Back {
+        preview_id: String,
+    },
+    Forward {
+        preview_id: String,
+    },
+    SetViewport {
+        preview_id: String,
+        viewport: WebPreviewViewport,
+    },
+    PointerClick {
+        preview_id: String,
+        x: i32,
+        y: i32,
+    },
+    KeyPress {
+        preview_id: String,
+        key: String,
+    },
+    Scroll {
+        preview_id: String,
+        dx: i32,
+        dy: i32,
+    },
+    SetInspect {
+        preview_id: String,
+        enabled: bool,
+    },
+    PickAt {
+        preview_id: String,
+        x: i32,
+        y: i32,
+    },
+    DomAction {
+        request_id: String,
+        preview_id: String,
+        action: PreviewDomAction,
+    },
+    ClearSession {
+        preview_id: String,
+    },
+    SetPersistent {
+        preview_id: String,
+        persistent: bool,
+    },
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum BrowserEngineEvent {
+    Ready {
+        backend: String,
+    },
+    SessionCreated {
+        preview_id: String,
+        project_id: String,
+    },
+    Navigated {
+        preview_id: String,
+        url: String,
+        title: String,
+        loading: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    Frame {
+        preview_id: String,
+        width: u32,
+        height: u32,
+        rgba_b64: String,
+    },
+    ConsoleLog {
+        preview_id: String,
+        level: String,
+        line: String,
+    },
+    NetworkLog {
+        preview_id: String,
+        line: String,
+        status: Option<u16>,
+    },
+    Error {
+        preview_id: String,
+        line: String,
+    },
+    Picked {
+        preview_id: String,
+        element: WebPreviewPickedElement,
+    },
+    DomActionResult {
+        request_id: String,
+        preview_id: String,
+        ok: bool,
+        data: Option<serde_json::Value>,
+        error: Option<String>,
+    },
+    SessionClosed {
+        preview_id: String,
+    },
+    Fault {
+        preview_id: Option<String>,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum PreviewAgentRequest {
+    Open {
+        url: String,
+        preview_id: Option<String>,
+        project_id: Option<String>,
+        #[serde(default)]
+        clear_errors: bool,
+    },
+    Reload {
+        preview_id: Option<String>,
+        #[serde(default)]
+        clear_errors: bool,
+    },
+    Status {
+        preview_id: Option<String>,
+        #[serde(default)]
+        clear_errors: bool,
+    },
+    Screenshot {
+        selector: Option<String>,
+        rect: Option<WebPreviewRect>,
+        format: Option<ScreenshotFormat>,
+        preview_id: Option<String>,
+    },
+    Viewport {
+        viewport: WebPreviewViewport,
+        preview_id: Option<String>,
+    },
+    Close {
+        preview_id: Option<String>,
+    },
+    Snapshot {
+        #[serde(default)]
+        interactive: bool,
+        #[serde(default)]
+        compact: bool,
+        #[serde(default)]
+        urls: bool,
+        selector: Option<String>,
+        preview_id: Option<String>,
+    },
+    Click {
+        selector: String,
+        preview_id: Option<String>,
+    },
+    Fill {
+        selector: String,
+        text: String,
+        preview_id: Option<String>,
+    },
+    Type {
+        selector: String,
+        text: String,
+        preview_id: Option<String>,
+    },
+    Press {
+        key: String,
+        selector: Option<String>,
+        preview_id: Option<String>,
+    },
+    Wait {
+        ms: Option<u64>,
+        selector: Option<String>,
+        text: Option<String>,
+        preview_id: Option<String>,
+    },
+    Get {
+        property: PreviewGetProperty,
+        selector: Option<String>,
+        preview_id: Option<String>,
+    },
+    Scroll {
+        direction: Option<PreviewScrollDirection>,
+        amount: Option<i32>,
+        selector: Option<String>,
+        preview_id: Option<String>,
+    },
+    Hover {
+        selector: String,
+        preview_id: Option<String>,
+    },
+    Back {
+        preview_id: Option<String>,
+    },
+    Forward {
+        preview_id: Option<String>,
+    },
+    Logs {
+        #[serde(default)]
+        kind: PreviewLogKind,
+        #[serde(default)]
+        clear: bool,
+        preview_id: Option<String>,
+    },
+    Handoff {
+        reason: String,
+        preview_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewAgentResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl PreviewAgentResponse {
+    pub fn ok(preview_id: impl Into<String>, data: serde_json::Value) -> Self {
+        Self {
+            ok: true,
+            preview_id: Some(preview_id.into()),
+            data: Some(data),
+            error: None,
+        }
+    }
+
+    pub fn err(error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            preview_id: None,
+            data: None,
+            error: Some(error.into()),
+        }
+    }
+}
+
+pub fn is_preview_paste_chord(key: &str) -> bool {
+    let parts: Vec<String> = key
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some(last) = parts.last().map(String::as_str) else {
+        return false;
+    };
+    let modified = parts.iter().any(|part| {
+        matches!(
+            part.as_str(),
+            "meta" | "cmd" | "command" | "control" | "ctrl"
+        )
+    });
+    (last == "v" && modified) || (last == "insert" && parts.iter().any(|part| part == "shift"))
+}
+
+fn normalize_hostname(hostname: &str) -> String {
+    let mut host = hostname.trim().to_ascii_lowercase();
+    if host.starts_with('[') && host.ends_with(']') && host.len() >= 2 {
+        host = host[1..host.len() - 1].to_string();
+    }
+    if let Some(zone) = host.find('%') {
+        host.truncate(zone);
+    }
+    host.trim_end_matches('.').to_string()
+}
+
+fn is_restricted_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    if a == 0 || a == 10 || a == 127 {
+        return true;
+    }
+    if a == 100 && (64..=127).contains(&b) {
+        return true;
+    }
+    if a == 169 && b == 254 {
+        return true;
+    }
+    if a == 172 && (16..=31).contains(&b) {
+        return true;
+    }
+    if a == 192 && b == 168 {
+        return true;
+    }
+    a >= 224
+}
+
+pub fn is_restricted_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_restricted_ipv4(v4),
+        IpAddr::V6(v6) => is_restricted_ipv6(v6),
+    }
+}
+
+fn is_restricted_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return true;
+    }
+    let segs = ip.segments();
+    if (segs[0] & 0xfe00) == 0xfc00 {
+        return true;
+    }
+    if (segs[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_restricted_ipv4(v4);
+    }
+    // RFC 6052 NAT64 well-known prefix 64:ff9b::/96
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|&s| s == 0) {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_restricted_ipv4(embedded);
+    }
+    false
+}
+
+pub fn is_localhost_preview_hostname(hostname: &str) -> bool {
+    let host = normalize_hostname(hostname);
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+        return true;
+    }
+    host.len() > ".localhost".len() && host.ends_with(".localhost")
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn looks_like_obfuscated_ipv4(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    (1..=4).contains(&parts.len()) && parts.iter().all(|part| is_numeric_label(part))
+}
+
+pub fn is_restricted_preview_hostname(hostname: &str) -> bool {
+    let host = normalize_hostname(hostname);
+    if host.is_empty() {
+        return true;
+    }
+    if host == "local"
+        || host.ends_with(".local")
+        || host == "internal"
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return is_restricted_ipv4(v4);
+    }
+    if looks_like_obfuscated_ipv4(&host) {
+        return true;
+    }
+    if let Ok(v6) = host.parse::<Ipv6Addr>() {
+        return is_restricted_ipv6(v6);
+    }
+    false
+}
+
+pub fn is_allowed_preview_hostname(hostname: &str) -> bool {
+    if is_localhost_preview_hostname(hostname) {
+        return true;
+    }
+    !is_restricted_preview_hostname(hostname)
+}
+
+fn looks_like_bare_local_host(value: &str) -> bool {
+    let authority = match value.find(['/', '?', '#']) {
+        Some(idx) => &value[..idx],
+        None => value,
+    };
+    let Some((host_part, port_part)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    if host_part.contains('@') || port_part.is_empty() || port_part.len() > 5 {
+        return false;
+    }
+    if !port_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let norm = normalize_hostname(host_part);
+    norm == "0.0.0.0" || is_localhost_preview_hostname(&norm)
+}
+
+fn parse_authority(authority: &str) -> Result<(String, Option<u16>), String> {
+    if authority.is_empty() {
+        return Err(
+            "Enter a valid URL, for example http://localhost:3000 or https://example.com"
+                .to_string(),
+        );
+    }
+    if authority.contains('@') {
+        return Err("URL credentials are not allowed".to_string());
+    }
+    if authority.starts_with('[') {
+        let Some(end_bracket) = authority.find(']') else {
+            return Err(
+                "Enter a valid URL, for example http://localhost:3000 or https://example.com"
+                    .to_string(),
+            );
+        };
+        let host = &authority[..=end_bracket];
+        let rest = &authority[end_bracket + 1..];
+        let norm_inner = normalize_hostname(host);
+        if norm_inner.parse::<Ipv6Addr>().is_err() {
+            return Err(
+                "Enter a valid URL, for example http://localhost:3000 or https://example.com"
+                    .to_string(),
+            );
+        }
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            let p: u16 = port_str
+                .parse()
+                .map_err(|_| "Invalid port in preview URL".to_string())?;
+            if p == 0 {
+                return Err("Invalid port in preview URL".to_string());
+            }
+            Some(p)
+        } else {
+            return Err(
+                "Enter a valid URL, for example http://localhost:3000 or https://example.com"
+                    .to_string(),
+            );
+        };
+        return Ok((format!("[{norm_inner}]"), port));
+    }
+
+    if let Some((host_raw, port_str)) = authority.rsplit_once(':') {
+        if host_raw.contains(':') {
+            return Err("Invalid IPv6 host in preview URL".to_string());
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| "Invalid port in preview URL".to_string())?;
+        if port == 0 {
+            return Err("Invalid port in preview URL".to_string());
+        }
+        let host = normalize_hostname(host_raw);
+        if host.is_empty() {
+            return Err("Preview URL host is not allowed".to_string());
+        }
+        Ok((host, Some(port)))
+    } else {
+        let host = normalize_hostname(authority);
+        if host.is_empty() {
+            return Err("Preview URL host is not allowed".to_string());
+        }
+        Ok((host, None))
+    }
+}
+
+pub fn normalize_preview_url(raw: &str) -> Result<NormalizedPreviewUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a localhost or https:// URL".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("The URL contains control characters".to_string());
+    }
+    let candidate = if looks_like_bare_local_host(trimmed) {
+        format!("http://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+
+    let Some((scheme_raw, after_scheme)) = candidate.split_once("://") else {
+        return Err(
+            "Enter a valid URL, for example http://localhost:3000 or https://example.com"
+                .to_string(),
+        );
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("Only http and https preview URLs are allowed".to_string());
+    }
+
+    let (authority, suffix) = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+
+    let (mut host, port) = parse_authority(authority)?;
+    if host == "0.0.0.0" {
+        host = "localhost".to_string();
+    }
+
+    let localhost = is_localhost_preview_hostname(&host);
+    if !localhost {
+        if scheme != "https" {
+            return Err("External preview URLs must use https://".to_string());
+        }
+        if is_restricted_preview_hostname(&host) {
+            return Err("Preview URL host is not allowed".to_string());
+        }
+    }
+
+    let normalized_port = match (scheme.as_str(), port) {
+        ("http", Some(80)) | ("https", Some(443)) => None,
+        (_, other) => other,
+    };
+    let host_port = match normalized_port {
+        Some(p) => format!("{host}:{p}"),
+        None => host.clone(),
+    };
+    let origin = format!("{scheme}://{host_port}");
+
+    let normalized_suffix = if suffix.is_empty() {
+        "/".to_string()
+    } else if suffix.starts_with('?') || suffix.starts_with('#') {
+        format!("/{suffix}")
+    } else {
+        suffix.to_string()
+    };
+    let url = format!("{origin}{normalized_suffix}");
+    let display_url = if normalized_suffix == "/" {
+        origin
+    } else {
+        url.clone()
+    };
+
+    Ok(NormalizedPreviewUrl {
+        url,
+        display_url,
+        host,
+        is_localhost: localhost,
+        is_https: scheme == "https",
+    })
+}
+
+pub fn is_allowed_preview_url(raw: &str) -> bool {
+    normalize_preview_url(raw).is_ok()
+}
+
+pub fn is_localhost_preview_url(raw: &str) -> bool {
+    normalize_preview_url(raw).is_ok_and(|n| n.is_localhost)
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() {
+                    if (0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            if i < bytes.len() && (0x40..=0x5F).contains(&bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn sanitize_preview_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let stripped = strip_ansi(raw);
+    let mut normalized = String::with_capacity(stripped.len());
+    let mut prev_space = true;
+    for ch in stripped.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                normalized.push(' ');
+            }
+            prev_space = true;
+        } else {
+            normalized.push(mapped);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim();
+    trimmed.chars().take(max_chars).collect()
+}
+
+pub fn sanitize_preview_url_for_prompt(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_hash = trimmed.split('#').next().unwrap_or(trimmed);
+    let cleaned = if let Some((scheme, rest)) = without_hash.split_once("://") {
+        if let Some(at) = rest.find('@') {
+            if rest[..at].find('/').is_none() {
+                format!("{scheme}://{}", &rest[at + 1..])
+            } else {
+                without_hash.to_string()
+            }
+        } else {
+            without_hash.to_string()
+        }
+    } else {
+        without_hash.to_string()
+    };
+    sanitize_preview_text(&cleaned, MAX_PREVIEW_TEXT_CHARS)
+}
+
+pub fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || raw.is_empty() {
+        return String::new();
+    }
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
+}
+
+pub fn format_preview_error_line(
+    source: PreviewErrorSource,
+    message: &str,
+    url: Option<&str>,
+    status_code: Option<u16>,
+) -> String {
+    let clean_msg = sanitize_preview_text(message, MAX_PREVIEW_TEXT_CHARS * 4);
+    let clean_msg = if clean_msg.is_empty() {
+        "Preview error".to_string()
+    } else {
+        clean_msg
+    };
+    let status = status_code
+        .map(|code| format!(" (HTTP {code})"))
+        .unwrap_or_default();
+    let url_part = url
+        .map(sanitize_preview_url_for_prompt)
+        .filter(|u| !u.is_empty())
+        .map(|u| format!(" {u}"))
+        .unwrap_or_default();
+    truncate_utf8_bytes(
+        &format!("[{}] {clean_msg}{status}{url_part}", source.as_str()),
+        MAX_PREVIEW_ERROR_BYTES,
+    )
+}
+
+pub fn format_preview_console_log_line(level: &str, message: &str) -> String {
+    let clean_level = sanitize_preview_text(level, 16).to_ascii_lowercase();
+    let clean_level = if clean_level.is_empty() {
+        "log".to_string()
+    } else {
+        clean_level
+    };
+    let clean_msg = sanitize_preview_text(message, MAX_PREVIEW_TEXT_CHARS * 4);
+    truncate_utf8_bytes(
+        &format!("[console.{clean_level}] {clean_msg}"),
+        MAX_PREVIEW_ERROR_BYTES,
+    )
+}
+
+pub fn format_preview_network_log_line(
+    method: &str,
+    url: &str,
+    status_code: Option<u16>,
+    error: Option<&str>,
+) -> String {
+    let clean_method = sanitize_preview_text(method, 16).to_ascii_uppercase();
+    let clean_method = if clean_method.is_empty() {
+        "GET".to_string()
+    } else {
+        clean_method
+    };
+    let clean_url = sanitize_preview_url_for_prompt(url);
+    let outcome = match (status_code, error) {
+        (Some(code), _) => format!(" -> {code}"),
+        (None, Some(err)) => {
+            let clean_err = sanitize_preview_text(err, 120);
+            if clean_err.is_empty() {
+                " -> failed".to_string()
+            } else {
+                format!(" -> {clean_err}")
+            }
+        }
+        (None, None) => String::new(),
+    };
+    truncate_utf8_bytes(
+        &format!("[network] {clean_method} {clean_url}{outcome}"),
+        MAX_PREVIEW_ERROR_BYTES,
+    )
+}
+
+pub fn format_preview_selection_draft(
+    picked: &WebPreviewPickedElement,
+    note: Option<&str>,
+    image_path: Option<&str>,
+    errors: &[String],
+) -> String {
+    let selector = sanitize_preview_text(&picked.selector, MAX_PREVIEW_SELECTOR_CHARS);
+    let selector = if selector.is_empty() {
+        "unknown".to_string()
+    } else {
+        selector
+    };
+    let tag = sanitize_preview_text(&picked.tag, 40);
+    let tag = if tag.is_empty() {
+        "element".to_string()
+    } else {
+        tag
+    };
+
+    let mut lines = vec![
+        PREVIEW_SELECTION_HEADER.to_string(),
+        format!("url: {}", sanitize_preview_url_for_prompt(&picked.url)),
+    ];
+    match picked.kind {
+        PickKind::Region => {
+            lines.push(format!(
+                "region: {}x{} at {}, {}",
+                picked.rect.width, picked.rect.height, picked.rect.x, picked.rect.y
+            ));
+            lines.push(format!("context: {selector}"));
+        }
+        PickKind::Element => {
+            lines.push(format!("element: <{tag}>"));
+            lines.push(format!("selector: {selector}"));
+            lines.push(format!(
+                "bounds: {}x{} at {}, {}",
+                picked.rect.width, picked.rect.height, picked.rect.x, picked.rect.y
+            ));
+        }
+    }
+    let clean_text = sanitize_preview_text(&picked.text, MAX_PREVIEW_TEXT_CHARS);
+    if !clean_text.is_empty() {
+        lines.push(format!("text: {clean_text}"));
+    }
+    if let Some(note_raw) = note {
+        let clean_note = sanitize_preview_text(note_raw, MAX_PREVIEW_TEXT_CHARS);
+        if !clean_note.is_empty() {
+            lines.push(format!("note: {clean_note}"));
+        }
+    }
+    if let Some(path_raw) = image_path {
+        let clean_path = sanitize_preview_text(path_raw, MAX_PREVIEW_TEXT_CHARS);
+        if !clean_path.is_empty() {
+            lines.push(format!("image: {clean_path}"));
+        }
+    }
+    let start = errors.len().saturating_sub(MAX_PREVIEW_ERRORS);
+    if start < errors.len() {
+        lines.push("recent errors:".to_string());
+        for err in &errors[start..] {
+            let line = truncate_utf8_bytes(
+                &sanitize_preview_text(err, MAX_PREVIEW_ERROR_BYTES),
+                MAX_PREVIEW_ERROR_BYTES,
+            );
+            if !line.is_empty() {
+                lines.push(format!("- {line}"));
+            }
+        }
+    }
+    lines.push(PREVIEW_SELECTION_FOOTER.to_string());
+    lines.join("\n")
+}
+
+pub fn format_preview_errors_draft(url: &str, errors: &[String], note: Option<&str>) -> String {
+    let mut lines = vec![
+        PREVIEW_ERRORS_HEADER.to_string(),
+        format!("url: {}", sanitize_preview_url_for_prompt(url)),
+    ];
+    if let Some(note_raw) = note {
+        let clean_note = sanitize_preview_text(note_raw, MAX_PREVIEW_TEXT_CHARS);
+        if !clean_note.is_empty() {
+            lines.push(format!("note: {clean_note}"));
+        }
+    }
+    lines.push("errors:".to_string());
+    let start = errors.len().saturating_sub(MAX_PREVIEW_ERRORS);
+    for err in &errors[start..] {
+        let line = truncate_utf8_bytes(
+            &sanitize_preview_text(err, MAX_PREVIEW_ERROR_BYTES),
+            MAX_PREVIEW_ERROR_BYTES,
+        );
+        if !line.is_empty() {
+            lines.push(format!("- {line}"));
+        }
+    }
+    lines.push(PREVIEW_ERRORS_FOOTER.to_string());
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_localhost_and_blocks_ssrf_or_credentials() {
+        let bare = normalize_preview_url("localhost:3000/app?x=1").unwrap();
+        assert_eq!(bare.url, "http://localhost:3000/app?x=1");
+        assert!(bare.is_localhost);
+
+        let zero = normalize_preview_url("0.0.0.0:5173").unwrap();
+        assert_eq!(zero.url, "http://localhost:5173/");
+        assert_eq!(zero.display_url, "http://localhost:5173");
+
+        let sub = normalize_preview_url("web.localhost:4000").unwrap();
+        assert!(sub.is_localhost);
+
+        let public_https = normalize_preview_url("https://example.com").unwrap();
+        assert!(!public_https.is_localhost);
+        assert!(public_https.is_https);
+
+        assert!(normalize_preview_url("http://example.com").is_err());
+        assert!(normalize_preview_url("https://user:pass@example.com").is_err());
+        assert!(normalize_preview_url("file:///etc/passwd").is_err());
+        assert!(normalize_preview_url("https://169.254.169.254/latest").is_err());
+        assert!(normalize_preview_url("https://10.0.0.1/admin").is_err());
+        assert!(normalize_preview_url("https://[::ffff:127.0.0.1]/").is_err());
+        assert!(normalize_preview_url("https://[64:ff9b::192.168.1.1]/").is_err());
+        assert!(normalize_preview_url("https://app.internal/").is_err());
+        assert!(normalize_preview_url("https://0x7f000001/").is_err());
+        assert!(normalize_preview_url("https://127.1/").is_err());
+        assert!(normalize_preview_url("https://0177.0.0.1/").is_err());
+        assert!(normalize_preview_url("https://017700000001/").is_err());
+    }
+
+    #[test]
+    fn sanitizes_untrusted_ansi_controls_and_truncates_utf8_cleanly() {
+        let dirty = "\x1b[31mHello\x1b[0m\n\t\x07World\x1b]0;title\x07!";
+        assert_eq!(sanitize_preview_text(dirty, 100), "Hello World!");
+
+        let multi = "áéíóú";
+        assert_eq!(truncate_utf8_bytes(multi, 3), "á");
+    }
+
+    #[test]
+    fn detects_paste_chords() {
+        assert!(is_preview_paste_chord("Cmd+V"));
+        assert!(is_preview_paste_chord("Ctrl+v"));
+        assert!(is_preview_paste_chord("Shift+Insert"));
+        assert!(!is_preview_paste_chord("Enter"));
+        assert!(!is_preview_paste_chord("Cmd+K"));
+    }
+
+    #[test]
+    fn frames_selection_and_error_drafts_with_untrusted_headers() {
+        let picked = WebPreviewPickedElement {
+            kind: PickKind::Element,
+            selector: "#save-btn".into(),
+            tag: "button".into(),
+            text: "\x1b[32mSave\x1b[0m".into(),
+            rect: WebPreviewRect {
+                x: 10,
+                y: 20,
+                width: 80,
+                height: 32,
+            },
+            url: "http://localhost:3000/home#frag".into(),
+        };
+        let draft = format_preview_selection_draft(
+            &picked,
+            Some("/not-a-slash-cmd"),
+            None,
+            &["[console.error] boom".into()],
+        );
+        assert!(draft.starts_with(PREVIEW_SELECTION_HEADER));
+        assert!(draft.ends_with(PREVIEW_SELECTION_FOOTER));
+        assert!(draft.contains("url: http://localhost:3000/home\n"));
+        assert!(draft.contains("text: Save\n"));
+        assert!(draft.contains("- [console.error] boom"));
+
+        let err_draft = format_preview_errors_draft(
+            "http://localhost:3000/",
+            &["[network] GET /api -> 500".into()],
+            Some("check api"),
+        );
+        assert!(err_draft.starts_with(PREVIEW_ERRORS_HEADER));
+        assert!(err_draft.ends_with(PREVIEW_ERRORS_FOOTER));
+        assert!(err_draft.contains("note: check api"));
+    }
+}

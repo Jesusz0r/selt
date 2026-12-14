@@ -5,6 +5,7 @@
 mod app;
 mod explorer;
 mod palette;
+mod preview;
 mod theme;
 mod topbar;
 
@@ -17,12 +18,14 @@ use rune::{
 };
 use selt_editor::view::{EditorHooks, editor_pane};
 use selt_shared::preferences::ThemeId;
+use selt_shared::web_preview::HandoffDecision;
 use selt_terminal::state::TerminalLayout;
 use selt_terminal::view::{TerminalHooks, terminal_pane};
 
 use app::AppState;
 use explorer::{ExplorerHooks, ExplorerProps, files_panel, project_rail};
 use palette::{PaletteHooks, PaletteMode, palette_overlay};
+use preview::{PreviewHooks, PreviewProps, web_preview_pane};
 use theme::{SeltPalette, palette};
 use topbar::{TOPBAR_HEIGHT, TopbarHooks, TopbarProps, topbar, topbar_popovers};
 
@@ -149,7 +152,15 @@ fn topbar_hooks() -> TopbarHooks<AppState> {
             s.settings_open = false;
             s.attention_open = !s.attention_open;
         }),
-        on_toggle_editor: Rc::new(|s, _| s.show_editor = !s.show_editor),
+        on_toggle_preview: Rc::new(|s, _| s.show_preview = !s.show_preview),
+        on_toggle_editor: Rc::new(|s, _| {
+            if s.show_preview {
+                s.show_preview = false;
+                s.show_editor = true;
+            } else {
+                s.show_editor = !s.show_editor;
+            }
+        }),
         on_toggle_settings: Rc::new(|s, _| {
             s.attention_open = false;
             s.settings_open = !s.settings_open;
@@ -249,6 +260,159 @@ fn terminal_hooks() -> TerminalHooks<AppState> {
     }
 }
 
+fn preview_hooks() -> PreviewHooks<AppState> {
+    PreviewHooks {
+        on_activate_tab: Rc::new(|s, idx, _| {
+            s.previews.activate_tab(idx);
+            let _ = s.sync_preview_pixels();
+        }),
+        on_close_tab: Rc::new(|s, idx, _| {
+            s.previews.close_preview(idx);
+            let _ = s.sync_preview_pixels();
+        }),
+        on_new_tab: Rc::new(|s, url, _| s.open_new_preview_tab(url)),
+        on_switch_to_editor: Rc::new(|s, _| {
+            s.show_preview = false;
+            s.show_editor = true;
+        }),
+        get_url_mut: Rc::new(|s| &mut s.preview_url_input),
+        on_navigate: Rc::new(|s, _| {
+            let url = s.preview_url_input.text.clone();
+            s.open_preview_url(&url);
+        }),
+        on_back: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+                && let Err(err) = s.previews.back(&id)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_forward: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+                && let Err(err) = s.previews.forward(&id)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_reload: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+                && let Err(err) = s.previews.reload(&id)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_cycle_viewport: Rc::new(|s, _| {
+            if let Some((id, next)) = s
+                .previews
+                .active_session()
+                .map(|p| (p.state.preview_id.clone(), p.state.viewport.next()))
+                && let Err(err) = s.previews.set_viewport(&id, next)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_toggle_inspect: Rc::new(|s, _| {
+            if let Some((id, enabled)) = s
+                .previews
+                .active_session()
+                .map(|p| (p.state.preview_id.clone(), !p.state.inspect))
+                && let Err(err) = s.previews.set_inspect(&id, enabled)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_toggle_errors: Rc::new(|s, _| s.preview_errors_open = !s.preview_errors_open),
+        on_clear_session: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+            {
+                let _ = s.previews.clear_session(&id);
+            }
+        }),
+        on_toggle_persistent: Rc::new(|s, _| {
+            if let Some((id, next)) = s
+                .previews
+                .active_session()
+                .map(|p| (p.state.preview_id.clone(), !p.state.persistent))
+            {
+                let _ = s.previews.set_persistent(&id, next);
+            }
+        }),
+        on_resolve_handoff: Rc::new(|s, decision: HandoffDecision, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+                && let Err(err) = s.previews.resolve_handoff(&id, decision)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_canvas_click: Rc::new(|s, x, y, _| {
+            if let Some((id, inspect)) = s
+                .previews
+                .active_session()
+                .map(|p| (p.state.preview_id.clone(), p.state.inspect))
+            {
+                let res = if inspect {
+                    s.previews.pick_at(&id, x, y)
+                } else {
+                    s.previews.pointer_click(&id, x, y)
+                };
+                if let Err(err) = res {
+                    s.status_message = Some(err);
+                }
+            }
+        }),
+        on_canvas_wheel: Rc::new(|s, dy, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+            {
+                let step = (dy * 40.0).round() as i32;
+                let _ = s.previews.scroll(&id, 0, step);
+            }
+        }),
+        get_note_mut: Rc::new(|s| &mut s.preview_note_input),
+        on_toggle_include_errors: Rc::new(|s, _| {
+            s.preview_include_errors = !s.preview_include_errors;
+        }),
+        on_send_selection: Rc::new(|s, _| s.send_preview_selection_to_terminal()),
+        on_dismiss_selection: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+            {
+                s.previews.clear_selection(&id);
+            }
+        }),
+        get_errors_note_mut: Rc::new(|s| &mut s.preview_errors_note_input),
+        on_send_errors: Rc::new(|s, _| s.send_preview_errors_to_terminal()),
+        on_clear_errors: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+            {
+                s.previews.clear_errors(&id);
+            }
+        }),
+    }
+}
+
 fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = palette(state.prefs.theme);
     cx.caption_color(p.text);
@@ -267,6 +431,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         project_name,
         branch: state.active_branch.as_deref(),
         show_explorer: state.show_explorer,
+        show_preview: state.show_preview,
         show_editor: state.show_editor,
         attention_count: attention_items.len(),
         attention_items: &attention_items,
@@ -302,7 +467,21 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     } else {
         None
     };
-    let ed_el = if state.show_editor {
+    let ed_el = if state.show_preview {
+        Some(web_preview_pane(
+            PreviewProps {
+                previews: &state.previews,
+                pixels: &state.preview_pixels,
+                url_edit: &state.preview_url_input,
+                note_edit: &state.preview_note_input,
+                errors_note_edit: &state.preview_errors_note_input,
+                errors_open: state.preview_errors_open,
+                include_errors: state.preview_include_errors,
+            },
+            p,
+            &preview_hooks(),
+        ))
+    } else if state.show_editor {
         Some(editor_pane(state, state.prefs.theme, &editor_hooks()))
     } else {
         None
@@ -360,6 +539,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 project_name: tb_props.project_name,
                 branch: tb_props.branch,
                 show_explorer: tb_props.show_explorer,
+                show_preview: tb_props.show_preview,
                 show_editor: tb_props.show_editor,
                 attention_count: tb_props.attention_count,
                 attention_items: tb_props.attention_items,
@@ -429,6 +609,10 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bo
         state.save_active_file();
         return true;
     }
+    if event.is_command('b') && event.mods.shift {
+        state.show_preview = !state.show_preview;
+        return true;
+    }
     if event.is_command('b') {
         state.show_explorer = !state.show_explorer;
         return true;
@@ -480,6 +664,7 @@ fn main() {
                 s.seed_workspace_scene();
                 s.palette.open_with(PaletteMode::Commands, None);
             }),
+            ("preview", |s| s.seed_preview_scene()),
         ],
         ..AppSpec::new("Selt", (1440.0, 900.0), AppState::from_cli_args, view)
     };
@@ -703,6 +888,98 @@ mod tests {
         assert!(state.leases.release(&lease));
         state.create_new_entry();
         assert!(proj.join("blocked.rs").exists());
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn web_preview_scene_controls_viewport_inspect_errors_handoff_and_send() {
+        let mut state = AppState::with_data_dir(temp_dir("preview-scene"));
+        state.seed_preview_scene();
+        let mut rt = test_runtime_with(state);
+
+        assert!(rt.presented("web-preview-pane").is_some());
+        assert!(rt.presented("preview-handoff-bar").is_some());
+        assert!(rt.presented("preview-picked-bar").is_some());
+        assert!(rt.presented("preview-canvas").is_some());
+
+        rt.click("preview-viewport");
+        assert_eq!(
+            rt.state.previews.active_session().unwrap().state.viewport,
+            selt_shared::web_preview::WebPreviewViewport::Tablet
+        );
+
+        rt.click("preview-inspect");
+        assert!(!rt.state.previews.active_session().unwrap().state.inspect);
+
+        rt.click("preview-errors-toggle");
+        assert!(rt.state.preview_errors_open);
+        assert!(rt.presented("preview-errors-drawer").is_some());
+
+        rt.click("preview-send-errors");
+        let err_draft = rt.state.last_preview_draft.as_deref().unwrap();
+        assert!(err_draft.starts_with(selt_shared::web_preview::PREVIEW_ERRORS_HEADER));
+
+        rt.click("preview-handoff-cancel");
+        assert!(
+            rt.state
+                .previews
+                .active_session()
+                .unwrap()
+                .state
+                .handoff
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn command_palette_opens_web_preview() {
+        let mut state = AppState::with_data_dir(temp_dir("preview-cmd"));
+        state.palette.open_with(PaletteMode::Commands, None);
+        let mut rt = test_runtime_with(state);
+
+        rt.update(|s, _| {
+            s.palette.query.text = "open web preview".into();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("palette-cmd-open-web-preview");
+        assert!(rt.state.show_preview);
+        assert!(rt.presented("web-preview-pane").is_some());
+    }
+
+    #[test]
+    fn preview_url_input_is_not_overwritten_by_polling() {
+        let mut state = AppState::with_data_dir(temp_dir("preview-url-edit"));
+        state.seed_preview_scene();
+        let mut rt = test_runtime_with(state);
+
+        rt.update(|s, _| {
+            s.preview_url_input.text = "http://localhost:5173".into();
+            s.poll_background();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.preview_url_input.text, "http://localhost:5173");
+    }
+
+    #[test]
+    fn opening_file_while_preview_active_switches_back_to_editor() {
+        let data_dir = temp_dir("preview-open-file-data");
+        let proj = temp_dir("preview-open-file-proj");
+        fs::write(proj.join("app.rs"), "fn main() {}\n").unwrap();
+
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.open_project_dir(&proj).unwrap();
+        state.show_preview = true;
+
+        let mut rt = test_runtime_with(state);
+        assert!(rt.presented("web-preview-pane").is_some());
+
+        rt.click("tree-file-app.rs");
+        assert!(!rt.state.show_preview);
+        assert!(rt.state.show_editor);
+        assert!(rt.presented("editor-pane").is_some());
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&proj);

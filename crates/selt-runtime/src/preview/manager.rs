@@ -1,0 +1,1152 @@
+//! Canonical Web Preview session manager, bounded log buffers, and agent RPC dispatch.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use selt_shared::web_preview::{
+    BrowserEngineCommand, BrowserEngineEvent, HandoffDecision, MAX_OPEN_PREVIEWS,
+    MAX_PREVIEW_CONSOLE_LOGS, MAX_PREVIEW_ERRORS, MAX_PREVIEW_NETWORK_LOGS, PickKind,
+    PreviewAgentRequest, PreviewAgentResponse, PreviewDomAction, PreviewErrorSource,
+    PreviewLogKind, ScreenshotFormat, WebPreviewHandoff, WebPreviewPickedElement, WebPreviewRect,
+    WebPreviewState, WebPreviewViewport, format_preview_error_line, format_preview_errors_draft,
+    format_preview_selection_draft, normalize_preview_url, sanitize_preview_text,
+};
+
+use crate::preview::codec::{crop_rgba, encode_jpeg, encode_png};
+use crate::preview::sidecar::BrowserEngineProcess;
+use crate::terminal::WakeCallback;
+
+const MAX_TEMP_IMAGES: usize = 64;
+const DEFAULT_SIDECAR_WAIT: Duration = Duration::from_secs(5);
+static NEXT_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreviewSession {
+    pub state: WebPreviewState,
+    pub errors: Vec<String>,
+    pub console_logs: Vec<String>,
+    pub network_logs: Vec<String>,
+    pub picked: Option<WebPreviewPickedElement>,
+    pub frame: Option<PreviewFrame>,
+    pub frame_generation: u64,
+    awaiting_nav_frame: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScreenshotOutput {
+    pub preview_id: String,
+    pub url: String,
+    pub title: String,
+    pub viewport: WebPreviewViewport,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+    pub format: ScreenshotFormat,
+    pub image_path: PathBuf,
+    pub errors: Vec<String>,
+}
+
+pub struct WebPreviewManager {
+    sessions: Vec<PreviewSession>,
+    active: Option<usize>,
+    process: Option<BrowserEngineProcess>,
+    waker: Option<WakeCallback>,
+    pending_dom: HashMap<String, (bool, Option<serde_json::Value>, Option<String>)>,
+    temp_dir: PathBuf,
+    temp_images: VecDeque<PathBuf>,
+}
+
+impl Default for WebPreviewManager {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl WebPreviewManager {
+    pub fn new(temp_dir: Option<PathBuf>) -> Self {
+        let dir = temp_dir.unwrap_or_else(|| std::env::temp_dir().join("selt-preview"));
+        Self {
+            sessions: Vec::new(),
+            active: None,
+            process: None,
+            waker: None,
+            pending_dom: HashMap::new(),
+            temp_dir: dir,
+            temp_images: VecDeque::new(),
+        }
+    }
+
+    pub fn set_waker(&mut self, waker: WakeCallback) {
+        self.waker = Some(waker);
+    }
+
+    pub fn sessions(&self) -> &[PreviewSession] {
+        &self.sessions
+    }
+
+    pub fn active_index(&self) -> Option<usize> {
+        self.active
+    }
+
+    pub fn active_session(&self) -> Option<&PreviewSession> {
+        self.active.and_then(|i| self.sessions.get(i))
+    }
+
+    pub fn session_by_id(&self, preview_id: &str) -> Option<&PreviewSession> {
+        self.sessions
+            .iter()
+            .find(|s| s.state.preview_id == preview_id)
+    }
+
+    pub fn latest_frame(&self, preview_id: &str) -> Option<&PreviewFrame> {
+        self.session_by_id(preview_id)?.frame.as_ref()
+    }
+
+    pub fn is_sidecar_running(&mut self) -> bool {
+        self.process
+            .as_mut()
+            .is_some_and(BrowserEngineProcess::is_alive)
+    }
+
+    pub fn sidecar_backend_name(&self) -> Option<&str> {
+        self.process
+            .as_ref()
+            .map(BrowserEngineProcess::backend_name)
+    }
+
+    pub fn activate_tab(&mut self, idx: usize) {
+        if idx < self.sessions.len() {
+            self.active = Some(idx);
+        }
+    }
+
+    pub fn open_preview(&mut self, project_id: &str, raw_url: &str) -> Result<String, String> {
+        if self.sessions.len() >= MAX_OPEN_PREVIEWS {
+            return Err(format!(
+                "Maximum of {MAX_OPEN_PREVIEWS} open previews reached"
+            ));
+        }
+        let validated = normalize_preview_url(raw_url)?;
+        let id_num = NEXT_PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+        let preview_id = format!("preview-{id_num}");
+        self.ensure_sidecar()?;
+
+        let viewport = WebPreviewViewport::Desktop;
+        self.send_cmd(&BrowserEngineCommand::CreateSession {
+            preview_id: preview_id.clone(),
+            project_id: project_id.to_string(),
+            viewport,
+            persistent: false,
+        })?;
+        if let Err(err) = self.send_cmd(&BrowserEngineCommand::Navigate {
+            preview_id: preview_id.clone(),
+            url: validated.url.clone(),
+        }) {
+            let _ = self.send_cmd(&BrowserEngineCommand::CloseSession { preview_id });
+            return Err(err);
+        }
+
+        self.sessions.push(PreviewSession {
+            state: WebPreviewState {
+                preview_id: preview_id.clone(),
+                project_id: project_id.to_string(),
+                url: validated.url,
+                title: String::new(),
+                loading: true,
+                can_go_back: false,
+                can_go_forward: false,
+                viewport,
+                inspect: false,
+                persistent: false,
+                error_count: 0,
+                handoff: None,
+            },
+            errors: Vec::new(),
+            console_logs: Vec::new(),
+            network_logs: Vec::new(),
+            picked: None,
+            frame: None,
+            frame_generation: 0,
+            awaiting_nav_frame: true,
+        });
+        self.active = Some(self.sessions.len() - 1);
+        Ok(preview_id)
+    }
+
+    pub fn navigate(&mut self, preview_id: &str, raw_url: &str) -> Result<(), String> {
+        let validated = normalize_preview_url(raw_url)?;
+        self.ensure_session_exists(preview_id)?;
+        if let Some(session) = self.session_mut(preview_id) {
+            session.state.loading = true;
+            session.awaiting_nav_frame = true;
+            session.picked = None;
+        }
+        self.send_cmd(&BrowserEngineCommand::Navigate {
+            preview_id: preview_id.to_string(),
+            url: validated.url,
+        })
+    }
+
+    pub fn reload(&mut self, preview_id: &str) -> Result<(), String> {
+        self.ensure_session_exists(preview_id)?;
+        if let Some(session) = self.session_mut(preview_id) {
+            session.state.loading = true;
+            session.awaiting_nav_frame = true;
+        }
+        self.send_cmd(&BrowserEngineCommand::Reload {
+            preview_id: preview_id.to_string(),
+        })
+    }
+
+    pub fn back(&mut self, preview_id: &str) -> Result<(), String> {
+        let can_back = self
+            .session_by_id(preview_id)
+            .ok_or_else(|| format!("Preview not found: {preview_id}"))?
+            .state
+            .can_go_back;
+        if !can_back {
+            return Ok(());
+        }
+        if let Some(session) = self.session_mut(preview_id) {
+            session.state.loading = true;
+            session.awaiting_nav_frame = true;
+        }
+        self.send_cmd(&BrowserEngineCommand::Back {
+            preview_id: preview_id.to_string(),
+        })
+    }
+
+    pub fn forward(&mut self, preview_id: &str) -> Result<(), String> {
+        let can_fwd = self
+            .session_by_id(preview_id)
+            .ok_or_else(|| format!("Preview not found: {preview_id}"))?
+            .state
+            .can_go_forward;
+        if !can_fwd {
+            return Ok(());
+        }
+        if let Some(session) = self.session_mut(preview_id) {
+            session.state.loading = true;
+            session.awaiting_nav_frame = true;
+        }
+        self.send_cmd(&BrowserEngineCommand::Forward {
+            preview_id: preview_id.to_string(),
+        })
+    }
+
+    pub fn set_viewport(
+        &mut self,
+        preview_id: &str,
+        viewport: WebPreviewViewport,
+    ) -> Result<(), String> {
+        let session = self
+            .session_mut(preview_id)
+            .ok_or_else(|| format!("Preview not found: {preview_id}"))?;
+        session.state.viewport = viewport;
+        if self.process.is_some() {
+            self.send_cmd(&BrowserEngineCommand::SetViewport {
+                preview_id: preview_id.to_string(),
+                viewport,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn set_inspect(&mut self, preview_id: &str, enabled: bool) -> Result<(), String> {
+        let session = self
+            .session_mut(preview_id)
+            .ok_or_else(|| format!("Preview not found: {preview_id}"))?;
+        session.state.inspect = enabled;
+        if !enabled {
+            session.picked = None;
+        }
+        if self.process.is_some() {
+            self.send_cmd(&BrowserEngineCommand::SetInspect {
+                preview_id: preview_id.to_string(),
+                enabled,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn pick_at(&mut self, preview_id: &str, x: i32, y: i32) -> Result<(), String> {
+        self.ensure_session_exists(preview_id)?;
+        self.send_cmd(&BrowserEngineCommand::PickAt {
+            preview_id: preview_id.to_string(),
+            x,
+            y,
+        })
+    }
+
+    pub fn pointer_click(&mut self, preview_id: &str, x: i32, y: i32) -> Result<(), String> {
+        self.ensure_session_exists(preview_id)?;
+        self.send_cmd(&BrowserEngineCommand::PointerClick {
+            preview_id: preview_id.to_string(),
+            x,
+            y,
+        })
+    }
+
+    pub fn scroll(&mut self, preview_id: &str, dx: i32, dy: i32) -> Result<(), String> {
+        self.ensure_session_exists(preview_id)?;
+        self.send_cmd(&BrowserEngineCommand::Scroll {
+            preview_id: preview_id.to_string(),
+            dx,
+            dy,
+        })
+    }
+
+    pub fn clear_selection(&mut self, preview_id: &str) {
+        if let Some(session) = self.session_mut(preview_id) {
+            session.picked = None;
+        }
+    }
+
+    pub fn clear_errors(&mut self, preview_id: &str) {
+        if let Some(session) = self.session_mut(preview_id) {
+            session.errors.clear();
+            session.state.error_count = 0;
+        }
+    }
+
+    pub fn clear_logs(&mut self, preview_id: &str, kind: PreviewLogKind) {
+        if let Some(session) = self.session_mut(preview_id) {
+            match kind {
+                PreviewLogKind::All => {
+                    session.console_logs.clear();
+                    session.network_logs.clear();
+                    session.errors.clear();
+                    session.state.error_count = 0;
+                }
+                PreviewLogKind::Console => session.console_logs.clear(),
+                PreviewLogKind::Network => session.network_logs.clear(),
+                PreviewLogKind::Errors => {
+                    session.errors.clear();
+                    session.state.error_count = 0;
+                }
+            }
+        }
+    }
+
+    pub fn clear_session(&mut self, preview_id: &str) -> Result<(), String> {
+        self.ensure_session_exists(preview_id)?;
+        self.clear_logs(preview_id, PreviewLogKind::All);
+        if let Some(session) = self.session_mut(preview_id) {
+            session.picked = None;
+        }
+        if self.process.is_some() {
+            self.send_cmd(&BrowserEngineCommand::ClearSession {
+                preview_id: preview_id.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn set_persistent(&mut self, preview_id: &str, persistent: bool) -> Result<(), String> {
+        let session = self
+            .session_mut(preview_id)
+            .ok_or_else(|| format!("Preview not found: {preview_id}"))?;
+        session.state.persistent = persistent;
+        if self.process.is_some() {
+            self.send_cmd(&BrowserEngineCommand::SetPersistent {
+                preview_id: preview_id.to_string(),
+                persistent,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn request_handoff(&mut self, preview_id: &str, reason: &str) -> Result<(), String> {
+        let clean = sanitize_preview_text(reason, 400);
+        let session = self
+            .session_mut(preview_id)
+            .ok_or_else(|| format!("Preview not found: {preview_id}"))?;
+        session.state.handoff = Some(WebPreviewHandoff {
+            reason: if clean.is_empty() {
+                "Waiting for manual step in Web Preview".to_string()
+            } else {
+                clean
+            },
+        });
+        Ok(())
+    }
+
+    pub fn resolve_handoff(
+        &mut self,
+        preview_id: &str,
+        decision: HandoffDecision,
+    ) -> Result<(), String> {
+        let session = self
+            .session_mut(preview_id)
+            .ok_or_else(|| format!("Preview not found: {preview_id}"))?;
+        session.state.handoff = None;
+        if decision == HandoffDecision::Continue && self.process.is_some() {
+            self.reload(preview_id)?;
+        }
+        Ok(())
+    }
+
+    pub fn close_preview(&mut self, idx: usize) {
+        if idx >= self.sessions.len() {
+            return;
+        }
+        let removed = self.sessions.remove(idx);
+        if let Some(proc) = self.process.as_mut() {
+            let _ = proc.send(&BrowserEngineCommand::CloseSession {
+                preview_id: removed.state.preview_id,
+            });
+        }
+        if self.sessions.is_empty() {
+            self.active = None;
+            // Tear down sidecar cleanly when no preview remains open.
+            self.process.take();
+        } else if let Some(active) = self.active {
+            if active >= self.sessions.len() {
+                self.active = Some(self.sessions.len() - 1);
+            } else if active > idx {
+                self.active = Some(active - 1);
+            }
+        }
+    }
+
+    pub fn draft_for_selection(
+        &self,
+        preview_id: &str,
+        note: Option<&str>,
+        include_errors: bool,
+    ) -> Option<String> {
+        let session = self.session_by_id(preview_id)?;
+        let picked = session.picked.as_ref()?;
+        let errs = if include_errors {
+            session.errors.as_slice()
+        } else {
+            &[]
+        };
+        Some(format_preview_selection_draft(picked, note, None, errs))
+    }
+
+    pub fn draft_for_errors(&self, preview_id: &str, note: Option<&str>) -> Option<String> {
+        let session = self.session_by_id(preview_id)?;
+        if session.errors.is_empty() {
+            return None;
+        }
+        Some(format_preview_errors_draft(
+            &session.state.url,
+            &session.errors,
+            note,
+        ))
+    }
+
+    pub fn screenshot(
+        &mut self,
+        preview_id: &str,
+        rect_override: Option<WebPreviewRect>,
+        format: ScreenshotFormat,
+    ) -> Result<ScreenshotOutput, String> {
+        let (url, title, viewport, errors, frame) = {
+            let session = self
+                .session_by_id(preview_id)
+                .ok_or_else(|| format!("Preview not found: {preview_id}"))?;
+            let frame = session
+                .frame
+                .clone()
+                .ok_or_else(|| "Preview frame is not ready yet".to_string())?;
+            (
+                session.state.url.clone(),
+                session.state.title.clone(),
+                session.state.viewport,
+                session.errors.clone(),
+                frame,
+            )
+        };
+
+        let (out_w, out_h, rgba) = if let Some(rect) = rect_override {
+            crop_rgba(frame.width, frame.height, &frame.rgba, rect)?
+        } else {
+            (frame.width, frame.height, frame.rgba)
+        };
+
+        let encoded = match format {
+            ScreenshotFormat::Png => encode_png(out_w, out_h, &rgba)?,
+            ScreenshotFormat::Jpeg => encode_jpeg(out_w, out_h, &rgba, 88)?,
+        };
+
+        std::fs::create_dir_all(&self.temp_dir)
+            .map_err(|e| format!("Failed to create preview screenshot dir: {e}"))?;
+        let ext = match format {
+            ScreenshotFormat::Png => "png",
+            ScreenshotFormat::Jpeg => "jpg",
+        };
+        let path = self
+            .temp_dir
+            .join(format!("preview-{}.{ext}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &encoded)
+            .map_err(|e| format!("Failed to write preview screenshot: {e}"))?;
+
+        self.temp_images.push_back(path.clone());
+        while self.temp_images.len() > MAX_TEMP_IMAGES {
+            if let Some(old) = self.temp_images.pop_front() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+
+        Ok(ScreenshotOutput {
+            preview_id: preview_id.to_string(),
+            url,
+            title,
+            viewport,
+            width: out_w,
+            height: out_h,
+            bytes: encoded.len(),
+            format,
+            image_path: path,
+            errors,
+        })
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let events = match self.process.as_mut() {
+            Some(proc) => proc.drain_events(),
+            None => return false,
+        };
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            self.apply_event(ev);
+        }
+        true
+    }
+
+    pub fn run_dom_action(
+        &mut self,
+        preview_id: &str,
+        action: PreviewDomAction,
+    ) -> Result<serde_json::Value, String> {
+        self.ensure_session_exists(preview_id)?;
+        let req_id = format!("req-{}", NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed));
+        self.send_cmd(&BrowserEngineCommand::DomAction {
+            request_id: req_id.clone(),
+            preview_id: preview_id.to_string(),
+            action,
+        })?;
+
+        let deadline = Instant::now() + DEFAULT_SIDECAR_WAIT;
+        while Instant::now() < deadline {
+            self.pump_once(Duration::from_millis(25));
+            if let Some((ok, data, error)) = self.pending_dom.remove(&req_id) {
+                return if ok {
+                    Ok(data.unwrap_or(serde_json::Value::Null))
+                } else {
+                    Err(error.unwrap_or_else(|| "DOM action failed".to_string()))
+                };
+            }
+        }
+        Err("Timed out waiting for preview DOM action".to_string())
+    }
+
+    pub fn handle_agent_request(&mut self, req: PreviewAgentRequest) -> PreviewAgentResponse {
+        match req {
+            PreviewAgentRequest::Open {
+                url,
+                preview_id,
+                project_id,
+                clear_errors,
+            } => {
+                let target_id = if let Some(id) = preview_id
+                    && self.session_by_id(&id).is_some()
+                {
+                    if let Err(err) = self.navigate(&id, &url) {
+                        return PreviewAgentResponse::err(err);
+                    }
+                    id
+                } else {
+                    match self.open_preview(project_id.as_deref().unwrap_or("default"), &url) {
+                        Ok(id) => id,
+                        Err(err) => return PreviewAgentResponse::err(err),
+                    }
+                };
+                if clear_errors {
+                    self.clear_errors(&target_id);
+                }
+                self.wait_until_settled(&target_id, DEFAULT_SIDECAR_WAIT);
+                self.status_response(&target_id)
+            }
+            PreviewAgentRequest::Reload {
+                preview_id,
+                clear_errors,
+            } => {
+                let id = match self.resolve_id(preview_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                if clear_errors {
+                    self.clear_errors(&id);
+                }
+                if let Err(err) = self.reload(&id) {
+                    return PreviewAgentResponse::err(err);
+                }
+                self.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                self.status_response(&id)
+            }
+            PreviewAgentRequest::Status {
+                preview_id,
+                clear_errors,
+            } => {
+                let id = match self.resolve_id(preview_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                self.poll();
+                let resp = self.status_response(&id);
+                if clear_errors {
+                    self.clear_errors(&id);
+                }
+                resp
+            }
+            PreviewAgentRequest::Viewport {
+                viewport,
+                preview_id,
+            } => {
+                let id = match self.resolve_id(preview_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                if let Err(err) = self.set_viewport(&id, viewport) {
+                    return PreviewAgentResponse::err(err);
+                }
+                let (w, h) = viewport.dimensions();
+                self.wait_for_frame_size(&id, w, h, DEFAULT_SIDECAR_WAIT);
+                self.status_response(&id)
+            }
+            PreviewAgentRequest::Close { preview_id } => {
+                let id = match self.resolve_id(preview_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                if let Some(idx) = self.sessions.iter().position(|s| s.state.preview_id == id) {
+                    self.close_preview(idx);
+                }
+                PreviewAgentResponse::ok(id, serde_json::json!({ "closed": true }))
+            }
+            PreviewAgentRequest::Screenshot {
+                selector,
+                rect,
+                format,
+                preview_id,
+            } => {
+                let id = match self.resolve_id(preview_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                self.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                let crop_rect = if let Some(sel) = selector {
+                    match self.run_dom_action(&id, PreviewDomAction::Rect { selector: sel }) {
+                        Ok(data) => {
+                            serde_json::from_value::<WebPreviewRect>(data["rect"].clone()).ok()
+                        }
+                        Err(err) => return PreviewAgentResponse::err(err),
+                    }
+                } else {
+                    rect
+                };
+                match self.screenshot(&id, crop_rect, format.unwrap_or(ScreenshotFormat::Png)) {
+                    Ok(out) => PreviewAgentResponse::ok(
+                        id,
+                        serde_json::json!({
+                            "url": out.url,
+                            "title": out.title,
+                            "viewport": out.viewport,
+                            "width": out.width,
+                            "height": out.height,
+                            "bytes": out.bytes,
+                            "mediaType": match out.format {
+                                ScreenshotFormat::Png => "image/png",
+                                ScreenshotFormat::Jpeg => "image/jpeg",
+                            },
+                            "imagePath": out.image_path,
+                            "errors": out.errors,
+                        }),
+                    ),
+                    Err(err) => PreviewAgentResponse::err(err),
+                }
+            }
+            PreviewAgentRequest::Snapshot {
+                interactive,
+                compact,
+                urls,
+                selector,
+                preview_id,
+            } => self.agent_dom_action(
+                preview_id.as_deref(),
+                PreviewDomAction::Snapshot {
+                    interactive,
+                    compact,
+                    urls,
+                    selector,
+                },
+            ),
+            PreviewAgentRequest::Click {
+                selector,
+                preview_id,
+            } => self.agent_dom_action(preview_id.as_deref(), PreviewDomAction::Click { selector }),
+            PreviewAgentRequest::Fill {
+                selector,
+                text,
+                preview_id,
+            } => self.agent_dom_action(
+                preview_id.as_deref(),
+                PreviewDomAction::Fill { selector, text },
+            ),
+            PreviewAgentRequest::Type {
+                selector,
+                text,
+                preview_id,
+            } => self.agent_dom_action(
+                preview_id.as_deref(),
+                PreviewDomAction::Type { selector, text },
+            ),
+            PreviewAgentRequest::Press {
+                key,
+                selector,
+                preview_id,
+            } => self.agent_dom_action(
+                preview_id.as_deref(),
+                PreviewDomAction::Press { key, selector },
+            ),
+            PreviewAgentRequest::Wait {
+                ms,
+                selector,
+                text,
+                preview_id,
+            } => self.agent_dom_action(
+                preview_id.as_deref(),
+                PreviewDomAction::Wait { ms, selector, text },
+            ),
+            PreviewAgentRequest::Get {
+                property,
+                selector,
+                preview_id,
+            } => self.agent_dom_action(
+                preview_id.as_deref(),
+                PreviewDomAction::Get { property, selector },
+            ),
+            PreviewAgentRequest::Scroll {
+                direction,
+                amount,
+                selector,
+                preview_id,
+            } => self.agent_dom_action(
+                preview_id.as_deref(),
+                PreviewDomAction::Scroll {
+                    direction,
+                    amount,
+                    selector,
+                },
+            ),
+            PreviewAgentRequest::Hover {
+                selector,
+                preview_id,
+            } => self.agent_dom_action(preview_id.as_deref(), PreviewDomAction::Hover { selector }),
+            PreviewAgentRequest::Back { preview_id } => {
+                let id = match self.resolve_id(preview_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                if let Err(err) = self.back(&id) {
+                    return PreviewAgentResponse::err(err);
+                }
+                self.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                self.status_response(&id)
+            }
+            PreviewAgentRequest::Forward { preview_id } => {
+                let id = match self.resolve_id(preview_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                if let Err(err) = self.forward(&id) {
+                    return PreviewAgentResponse::err(err);
+                }
+                self.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                self.status_response(&id)
+            }
+            PreviewAgentRequest::Logs {
+                kind,
+                clear,
+                preview_id,
+            } => {
+                let id = match self.resolve_id(preview_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                self.poll();
+                let resp = {
+                    let Some(s) = self.session_by_id(&id) else {
+                        return PreviewAgentResponse::err("Preview not found");
+                    };
+                    PreviewAgentResponse::ok(
+                        id.clone(),
+                        serde_json::json!({
+                            "url": s.state.url,
+                            "title": s.state.title,
+                            "viewport": s.state.viewport,
+                            "kind": kind,
+                            "console": if matches!(kind, PreviewLogKind::All | PreviewLogKind::Console) { s.console_logs.clone() } else { Vec::new() },
+                            "network": if matches!(kind, PreviewLogKind::All | PreviewLogKind::Network) { s.network_logs.clone() } else { Vec::new() },
+                            "errors": if matches!(kind, PreviewLogKind::All | PreviewLogKind::Errors) { s.errors.clone() } else { Vec::new() },
+                        }),
+                    )
+                };
+                if clear {
+                    self.clear_logs(&id, kind);
+                }
+                resp
+            }
+            PreviewAgentRequest::Handoff { reason, preview_id } => {
+                let id = match self.resolve_id(preview_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                match self.request_handoff(&id, &reason) {
+                    Ok(()) => self.status_response(&id),
+                    Err(err) => PreviewAgentResponse::err(err),
+                }
+            }
+        }
+    }
+
+    /// Seeds an in-memory Web Preview session for headless UI tests and `--scene preview`
+    /// without spawning `selt-browser-engine` or touching disk.
+    pub fn seed_demo_preview(&mut self, project_id: &str, url: &str, title: &str) -> String {
+        let preview_id = "preview-demo".to_string();
+        let (w, h) = (960u32, 600u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let (r, g, b) = if y < 44 {
+                    (22, 26, 36)
+                } else if (28..280).contains(&x) && (72..140).contains(&y) {
+                    (44, 96, 206)
+                } else if (28..420).contains(&x) && (160..240).contains(&y) {
+                    (22, 27, 38)
+                } else {
+                    (15, 18, 26)
+                };
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let session = PreviewSession {
+            state: WebPreviewState {
+                preview_id: preview_id.clone(),
+                project_id: project_id.to_string(),
+                url: url.to_string(),
+                title: title.to_string(),
+                loading: false,
+                can_go_back: true,
+                can_go_forward: false,
+                viewport: WebPreviewViewport::Desktop,
+                inspect: true,
+                persistent: false,
+                error_count: 1,
+                handoff: Some(WebPreviewHandoff {
+                    reason: "Complete SSO login in the preview and press Continue".to_string(),
+                }),
+            },
+            errors: vec!["[console] ReferenceError: sessionToken is not defined".to_string()],
+            console_logs: vec!["[console.log] Preview initialized".to_string()],
+            network_logs: vec!["[network] GET http://localhost:3000/ -> 200".to_string()],
+            picked: Some(WebPreviewPickedElement {
+                kind: PickKind::Element,
+                selector: "#deploy-btn".to_string(),
+                tag: "button".to_string(),
+                text: "Deploy workspace".to_string(),
+                rect: WebPreviewRect {
+                    x: 28,
+                    y: 72,
+                    width: 252,
+                    height: 68,
+                },
+                url: url.to_string(),
+            }),
+            frame: Some(PreviewFrame {
+                width: w,
+                height: h,
+                rgba,
+                generation: 1,
+            }),
+            frame_generation: 1,
+            awaiting_nav_frame: false,
+        };
+        self.sessions.retain(|s| s.state.preview_id != preview_id);
+        self.sessions.push(session);
+        self.active = Some(self.sessions.len() - 1);
+        preview_id
+    }
+
+    fn ensure_sidecar(&mut self) -> Result<(), String> {
+        if !self.is_sidecar_running() {
+            let proc = BrowserEngineProcess::spawn(self.waker.clone())?;
+            self.process = Some(proc);
+        }
+        Ok(())
+    }
+
+    fn send_cmd(&mut self, cmd: &BrowserEngineCommand) -> Result<(), String> {
+        let proc = self
+            .process
+            .as_mut()
+            .ok_or_else(|| "Browser engine is not running".to_string())?;
+        proc.send(cmd)
+    }
+
+    fn pump_once(&mut self, timeout: Duration) {
+        let mut drained = Vec::new();
+        if let Some(proc) = self.process.as_mut() {
+            drained.extend(proc.drain_events());
+            if drained.is_empty()
+                && let Some(ev) = proc.recv_timeout(timeout)
+            {
+                drained.push(ev);
+                drained.extend(proc.drain_events());
+            }
+        }
+        for ev in drained {
+            self.apply_event(ev);
+        }
+    }
+
+    fn wait_until_settled(&mut self, preview_id: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            self.pump_once(Duration::from_millis(20));
+            if let Some(s) = self.session_by_id(preview_id)
+                && !s.state.loading
+                && !s.awaiting_nav_frame
+                && s.frame.is_some()
+            {
+                return;
+            }
+        }
+    }
+
+    fn wait_for_frame_size(&mut self, preview_id: &str, w: u32, h: u32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            self.pump_once(Duration::from_millis(20));
+            if let Some(s) = self.session_by_id(preview_id)
+                && s.frame
+                    .as_ref()
+                    .is_some_and(|f| f.width == w && f.height == h)
+            {
+                return;
+            }
+        }
+    }
+
+    fn agent_dom_action(
+        &mut self,
+        preview_id: Option<&str>,
+        action: PreviewDomAction,
+    ) -> PreviewAgentResponse {
+        let id = match self.resolve_id(preview_id) {
+            Ok(id) => id,
+            Err(err) => return PreviewAgentResponse::err(err),
+        };
+        match self.run_dom_action(&id, action) {
+            Ok(data) => PreviewAgentResponse::ok(id, data),
+            Err(err) => PreviewAgentResponse::err(err),
+        }
+    }
+
+    fn status_response(&self, preview_id: &str) -> PreviewAgentResponse {
+        let Some(s) = self.session_by_id(preview_id) else {
+            return PreviewAgentResponse::err("Preview not found");
+        };
+        let (w, h) = s
+            .frame
+            .as_ref()
+            .map_or_else(|| s.state.viewport.dimensions(), |f| (f.width, f.height));
+        PreviewAgentResponse::ok(
+            preview_id,
+            serde_json::json!({
+                "previewId": s.state.preview_id,
+                "projectId": s.state.project_id,
+                "url": s.state.url,
+                "title": s.state.title,
+                "loading": s.state.loading,
+                "canGoBack": s.state.can_go_back,
+                "canGoForward": s.state.can_go_forward,
+                "viewport": s.state.viewport,
+                "bounds": { "width": w, "height": h },
+                "errors": s.errors,
+            }),
+        )
+    }
+
+    fn apply_event(&mut self, ev: BrowserEngineEvent) {
+        match ev {
+            BrowserEngineEvent::Ready { .. } | BrowserEngineEvent::SessionCreated { .. } => {}
+            BrowserEngineEvent::Navigated {
+                preview_id,
+                url,
+                title,
+                loading,
+                can_go_back,
+                can_go_forward,
+            } => {
+                if let Some(s) = self.session_mut(&preview_id) {
+                    s.state.url = url;
+                    s.state.title = title;
+                    s.state.loading = loading;
+                    s.state.can_go_back = can_go_back;
+                    s.state.can_go_forward = can_go_forward;
+                }
+            }
+            BrowserEngineEvent::Frame {
+                preview_id,
+                width,
+                height,
+                rgba_b64,
+            } => {
+                if let Ok(rgba) = STANDARD.decode(rgba_b64)
+                    && let Some(s) = self.session_mut(&preview_id)
+                {
+                    let next_gen = s.frame_generation + 1;
+                    s.frame_generation = next_gen;
+                    if !s.state.loading {
+                        s.awaiting_nav_frame = false;
+                    }
+                    s.frame = Some(PreviewFrame {
+                        width,
+                        height,
+                        rgba,
+                        generation: next_gen,
+                    });
+                }
+            }
+            BrowserEngineEvent::ConsoleLog {
+                preview_id, line, ..
+            } => {
+                if let Some(s) = self.session_mut(&preview_id) {
+                    push_bounded(&mut s.console_logs, line, MAX_PREVIEW_CONSOLE_LOGS);
+                }
+            }
+            BrowserEngineEvent::NetworkLog {
+                preview_id, line, ..
+            } => {
+                if let Some(s) = self.session_mut(&preview_id) {
+                    push_bounded(&mut s.network_logs, line, MAX_PREVIEW_NETWORK_LOGS);
+                }
+            }
+            BrowserEngineEvent::Error { preview_id, line } => {
+                if let Some(s) = self.session_mut(&preview_id) {
+                    push_bounded(&mut s.errors, line, MAX_PREVIEW_ERRORS);
+                    s.state.error_count = s.errors.len();
+                }
+            }
+            BrowserEngineEvent::Picked {
+                preview_id,
+                element,
+            } => {
+                if let Some(s) = self.session_mut(&preview_id) {
+                    s.picked = Some(element);
+                }
+            }
+            BrowserEngineEvent::DomActionResult {
+                request_id,
+                ok,
+                data,
+                error,
+                ..
+            } => {
+                self.pending_dom.insert(request_id, (ok, data, error));
+            }
+            BrowserEngineEvent::SessionClosed { preview_id } => {
+                self.sessions.retain(|s| s.state.preview_id != preview_id);
+                if self.sessions.is_empty() {
+                    self.active = None;
+                }
+            }
+            BrowserEngineEvent::Fault {
+                preview_id,
+                message,
+            } => {
+                if let Some(id) = preview_id
+                    && let Some(s) = self.session_mut(&id)
+                {
+                    let line =
+                        format_preview_error_line(PreviewErrorSource::Load, &message, None, None);
+                    push_bounded(&mut s.errors, line, MAX_PREVIEW_ERRORS);
+                    s.state.error_count = s.errors.len();
+                    s.state.loading = false;
+                    s.awaiting_nav_frame = false;
+                }
+            }
+        }
+    }
+
+    fn resolve_id(&self, preview_id: Option<&str>) -> Result<String, String> {
+        if let Some(id) = preview_id
+            && !id.trim().is_empty()
+        {
+            if self.session_by_id(id).is_some() {
+                return Ok(id.to_string());
+            }
+            return Err(format!("Preview not found: {id}"));
+        }
+        self.active_session()
+            .map(|s| s.state.preview_id.clone())
+            .ok_or_else(|| "No active Web Preview session".to_string())
+    }
+
+    fn ensure_session_exists(&self, preview_id: &str) -> Result<(), String> {
+        if self.session_by_id(preview_id).is_some() {
+            Ok(())
+        } else {
+            Err(format!("Preview not found: {preview_id}"))
+        }
+    }
+
+    fn session_mut(&mut self, preview_id: &str) -> Option<&mut PreviewSession> {
+        self.sessions
+            .iter_mut()
+            .find(|s| s.state.preview_id == preview_id)
+    }
+}
+
+impl Drop for WebPreviewManager {
+    fn drop(&mut self) {
+        self.process.take();
+        while let Some(path) = self.temp_images.pop_front() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn push_bounded(buf: &mut Vec<String>, line: String, cap: usize) {
+    if line.is_empty() {
+        return;
+    }
+    buf.push(line);
+    if buf.len() > cap {
+        let excess = buf.len() - cap;
+        buf.drain(0..excess);
+    }
+}
