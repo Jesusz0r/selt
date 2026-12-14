@@ -1,0 +1,414 @@
+//! Local tool argument decoding, built-in schema validation, admission checks,
+//! and bounded concurrent batch planning (`READ_TOOLS` cap = 4).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use crate::hash::stable_json;
+
+pub const TOOL_CONCURRENCY: usize = 4;
+pub const READ_TOOLS: [&str; 5] = ["read_file", "read_files", "grep", "glob", "fetch"];
+pub const FILE_WRITE_TOOLS: [&str; 3] = ["write_file", "edit", "edit_file"];
+pub const TOOL_CALL_ARGUMENT_ERROR: &str =
+    "provider protocol error: tool call arguments must be a JSON object";
+
+/// Strip trailing commas outside string literals without touching keys or values.
+pub fn strip_trailing_commas(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut start = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b',' {
+            let mut next = idx + 1;
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            if next < bytes.len() && (bytes[next] == b'}' || bytes[next] == b']') {
+                out.push_str(&raw[start..idx]);
+                start = idx + 1;
+            }
+        }
+    }
+    if start == 0 {
+        raw.to_string()
+    } else {
+        out.push_str(&raw[start..]);
+        out
+    }
+}
+
+/// Decode JSON object arguments with optional single syntax-only trailing-comma repair.
+pub fn decode_tool_call_arguments(
+    raw: &Value,
+    json_encoded: bool,
+    allow_repair: bool,
+) -> Result<serde_json::Map<String, Value>, &'static str> {
+    let parsed: Value = if json_encoded {
+        let Some(text) = raw.as_str() else {
+            return Err(TOOL_CALL_ARGUMENT_ERROR);
+        };
+        match serde_json::from_str::<Value>(text) {
+            Ok(v) => v,
+            Err(_) => {
+                if !allow_repair {
+                    return Err(TOOL_CALL_ARGUMENT_ERROR);
+                }
+                let repaired = strip_trailing_commas(text);
+                if repaired == text {
+                    return Err(TOOL_CALL_ARGUMENT_ERROR);
+                }
+                serde_json::from_str::<Value>(&repaired).map_err(|_| TOOL_CALL_ARGUMENT_ERROR)?
+            }
+        }
+    } else {
+        raw.clone()
+    };
+
+    parsed.as_object().cloned().ok_or(TOOL_CALL_ARGUMENT_ERROR)
+}
+
+/// Provider-to-kernel admission invariant on raw `tool_use` blocks.
+pub fn provider_tool_admission_error(blocks: &[Value]) -> Option<&'static str> {
+    let mut ids = BTreeSet::new();
+    for block in blocks {
+        let Some(obj) = block.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("tool_use") {
+            continue;
+        }
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if id.is_empty() || name.is_empty() {
+            return Some("provider protocol error: tool call identity is missing");
+        }
+        if !ids.insert(id.to_string()) {
+            return Some("provider protocol error: duplicate tool call identity");
+        }
+        if !obj.get("input").is_some_and(Value::is_object) {
+            return Some("provider protocol error: tool call arguments must be an object");
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolSchema {
+    pub kind: SchemaType,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+    pub min_length: Option<usize>,
+    pub max_length: Option<usize>,
+    pub min_items: Option<usize>,
+    pub max_items: Option<usize>,
+    pub unique_items: bool,
+    pub additional_properties: Option<bool>,
+    pub required: Vec<String>,
+    pub properties: BTreeMap<String, ToolSchema>,
+    pub items: Option<Box<ToolSchema>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SchemaType {
+    #[default]
+    Object,
+    Array,
+    String,
+    Integer,
+    Number,
+    Boolean,
+}
+
+impl SchemaType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Object => "object",
+            Self::Array => "array",
+            Self::String => "string",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+        }
+    }
+}
+
+fn check_schema_value(value: &Value, schema: &ToolSchema, path: &str) -> Option<String> {
+    let valid_type = match schema.kind {
+        SchemaType::Object => value.is_object(),
+        SchemaType::Array => value.is_array(),
+        SchemaType::String => value.is_string(),
+        SchemaType::Integer => value.as_i64().is_some() || value.as_u64().is_some(),
+        SchemaType::Number => value.as_f64().is_some_and(f64::is_finite),
+        SchemaType::Boolean => value.is_boolean(),
+    };
+    if !valid_type {
+        return Some(format!("{path} must be {}", schema.kind.as_str()));
+    }
+
+    if let Some(num) = value.as_f64() {
+        if let Some(min) = schema.minimum
+            && num < min
+        {
+            return Some(format!("{path} must be at least {min}"));
+        }
+        if let Some(max) = schema.maximum
+            && num > max
+        {
+            return Some(format!("{path} must be at most {max}"));
+        }
+    }
+
+    if let Some(s) = value.as_str() {
+        let len = s.chars().count();
+        if let Some(min) = schema.min_length
+            && len < min
+        {
+            return Some(format!("{path} must contain at least {min} characters"));
+        }
+        if let Some(max) = schema.max_length
+            && len > max
+        {
+            return Some(format!("{path} must contain at most {max} characters"));
+        }
+    }
+
+    if let Some(arr) = value.as_array() {
+        if let Some(min) = schema.min_items
+            && arr.len() < min
+        {
+            return Some(format!("{path} must contain at least {min} items"));
+        }
+        if let Some(max) = schema.max_items
+            && arr.len() > max
+        {
+            return Some(format!("{path} must contain at most {max} items"));
+        }
+        if schema.unique_items
+            && schema
+                .items
+                .as_ref()
+                .is_some_and(|it| it.kind == SchemaType::String)
+        {
+            let mut seen = BTreeSet::new();
+            for item in arr {
+                if let Some(s) = item.as_str()
+                    && !seen.insert(s)
+                {
+                    return Some(format!("{path} must contain distinct items"));
+                }
+            }
+        }
+        if let Some(item_schema) = &schema.items {
+            for (i, item) in arr.iter().enumerate() {
+                if let Some(err) = check_schema_value(item, item_schema, &format!("{path}[{i}]")) {
+                    return Some(err);
+                }
+            }
+        }
+    }
+
+    if let Some(obj) = value.as_object() {
+        for req in &schema.required {
+            if !obj.contains_key(req) {
+                return Some(format!("{path}.{req} is required"));
+            }
+        }
+        for (k, v) in obj {
+            if let Some(prop_schema) = schema.properties.get(k) {
+                if let Some(err) = check_schema_value(v, prop_schema, &format!("{path}.{k}")) {
+                    return Some(err);
+                }
+            } else if schema.additional_properties == Some(false) {
+                return Some(format!("{path}.{k} is not a supported argument"));
+            }
+        }
+    }
+    None
+}
+
+/// Validate built-in tool arguments against their declared schema before sidecar or execution.
+pub fn validate_builtin_input(name: &str, input: &Value, schema: &ToolSchema) -> Option<String> {
+    let mut err = check_schema_value(input, schema, name);
+    if err.is_none()
+        && matches!(name, "edit" | "edit_file")
+        && let Some(obj) = input.as_object()
+    {
+        if obj.get("edits").is_some_and(|v| !v.is_null()) {
+            if obj.get("old_text").is_some_and(|v| !v.is_null())
+                || obj.get("new_text").is_some_and(|v| !v.is_null())
+            {
+                err = Some("edit cannot combine edits with old_text or new_text".to_string());
+            }
+        } else if !obj.get("old_text").is_some_and(|v| !v.is_null()) {
+            err = Some("edit.old_text is required unless edits is provided".to_string());
+        } else if !obj.get("new_text").is_some_and(|v| !v.is_null()) {
+            err = Some("edit.new_text is required unless edits is provided".to_string());
+        }
+    }
+    err.map(|e| format!("error: invalid tool arguments: {e}. Use the declared tool schema; nothing was executed."))
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolDispatchCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExecutionEntry {
+    pub index: usize,
+    pub duplicate_of: Option<usize>,
+    pub reuse_result: bool,
+}
+
+/// Partition tool calls into bounded concurrent waves (`READ_TOOLS` <= 4 with
+/// within-segment dedup, disjoint `FILE_WRITE_TOOLS` <= 4, adjacent duplicates refused).
+pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecutionEntry>>, String> {
+    let mut seen_ids = BTreeSet::new();
+    for call in calls {
+        if call.id.trim().is_empty() {
+            return Err("provider protocol error: tool call identity is missing".to_string());
+        }
+        if !seen_ids.insert(call.id.as_str()) {
+            return Err(format!(
+                "provider protocol error: duplicate tool call identity {}",
+                call.id
+            ));
+        }
+    }
+
+    let mut waves: Vec<Vec<ToolExecutionEntry>> = Vec::new();
+    let mut reads: Vec<ToolExecutionEntry> = Vec::new();
+    let mut read_keys: BTreeMap<String, usize> = BTreeMap::new();
+    let mut writes: Vec<ToolExecutionEntry> = Vec::new();
+    let mut write_targets: BTreeSet<String> = BTreeSet::new();
+    let mut previous_action_key: Option<String> = None;
+    let mut previous_action_index: usize = 0;
+
+    let flush_reads = |reads: &mut Vec<ToolExecutionEntry>,
+                       waves: &mut Vec<Vec<ToolExecutionEntry>>| {
+        if !reads.is_empty() {
+            waves.push(std::mem::take(reads));
+        }
+    };
+    let flush_writes = |writes: &mut Vec<ToolExecutionEntry>,
+                        write_targets: &mut BTreeSet<String>,
+                        waves: &mut Vec<Vec<ToolExecutionEntry>>| {
+        if !writes.is_empty() {
+            waves.push(std::mem::take(writes));
+            write_targets.clear();
+        }
+    };
+
+    for (index, call) in calls.iter().enumerate() {
+        let key = format!("{}:{}", call.name, stable_json(&call.input));
+        if READ_TOOLS.contains(&call.name.as_str()) {
+            flush_writes(&mut writes, &mut write_targets, &mut waves);
+            previous_action_key = None;
+            if let Some(&first_idx) = read_keys.get(&key) {
+                flush_reads(&mut reads, &mut waves);
+                waves.push(vec![ToolExecutionEntry {
+                    index,
+                    duplicate_of: Some(first_idx),
+                    reuse_result: true,
+                }]);
+            } else {
+                if reads.len() == TOOL_CONCURRENCY {
+                    flush_reads(&mut reads, &mut waves);
+                }
+                reads.push(ToolExecutionEntry {
+                    index,
+                    duplicate_of: None,
+                    reuse_result: false,
+                });
+                read_keys.insert(key, index);
+            }
+        } else if FILE_WRITE_TOOLS.contains(&call.name.as_str()) {
+            flush_reads(&mut reads, &mut waves);
+            read_keys.clear();
+            if previous_action_key.as_ref() == Some(&key) {
+                flush_writes(&mut writes, &mut write_targets, &mut waves);
+                waves.push(vec![ToolExecutionEntry {
+                    index,
+                    duplicate_of: Some(previous_action_index),
+                    reuse_result: false,
+                }]);
+            } else {
+                let target = call
+                    .input
+                    .as_object()
+                    .and_then(|o| o.get("path"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                match target {
+                    None => {
+                        flush_writes(&mut writes, &mut write_targets, &mut waves);
+                        waves.push(vec![ToolExecutionEntry {
+                            index,
+                            duplicate_of: None,
+                            reuse_result: false,
+                        }]);
+                    }
+                    Some(path) => {
+                        if write_targets.contains(&path) || writes.len() == TOOL_CONCURRENCY {
+                            flush_writes(&mut writes, &mut write_targets, &mut waves);
+                        }
+                        writes.push(ToolExecutionEntry {
+                            index,
+                            duplicate_of: None,
+                            reuse_result: false,
+                        });
+                        write_targets.insert(path);
+                    }
+                }
+                previous_action_key = Some(key);
+                previous_action_index = index;
+            }
+        } else {
+            flush_reads(&mut reads, &mut waves);
+            flush_writes(&mut writes, &mut write_targets, &mut waves);
+            read_keys.clear();
+            let dup = if previous_action_key.as_ref() == Some(&key) {
+                Some(previous_action_index)
+            } else {
+                None
+            };
+            waves.push(vec![ToolExecutionEntry {
+                index,
+                duplicate_of: dup,
+                reuse_result: false,
+            }]);
+            previous_action_key = Some(key);
+            if dup.is_none() {
+                previous_action_index = index;
+            }
+        }
+    }
+
+    flush_reads(&mut reads, &mut waves);
+    flush_writes(&mut writes, &mut write_targets, &mut waves);
+    Ok(waves)
+}

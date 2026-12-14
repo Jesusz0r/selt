@@ -8,6 +8,7 @@ members = [
     "crates/selt-terminal",
     "apps/selt",
     "apps/selt-browser-engine",
+    "crates/selt-agent",
 ]
 
 [workspace.package]
@@ -23,6 +24,7 @@ serde_json = "1.0.151"
 libc = "0.2.189"
 uuid = { version = "1", features = ["v4"] }
 ignore = "0.4"
+globset = "0.4.22"
 notify = "8"
 regex = "1"
 sha2 = "0.11.0"
