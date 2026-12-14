@@ -2,13 +2,15 @@
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use selt_editor::model::EditorContent;
+use selt_runtime::github::{resolve_repo_for_root, spawn_github_intake};
 use selt_runtime::workspace::WorkspaceManager;
+use selt_shared::github_ref::parse_github_ref_or_url;
 use selt_shared::web_preview::PreviewEditAction;
 use selt_terminal::state::TerminalLayout;
 
 use crate::app::{ActivePane, AppState};
 use crate::explorer::NewEntryKind;
-use crate::palette::PaletteMode;
+use crate::palette::{PaletteItem, PaletteMode};
 
 impl AppState {
     pub(crate) fn save_all_files(&mut self) {
@@ -160,20 +162,13 @@ impl AppState {
             "new-folder" => self.start_new_entry_in(NewEntryKind::Folder, None, tx),
             "next-project" => self.cycle_project(1),
             "previous-project" => self.cycle_project(-1),
-            "quick-open" => {
-                let root = self.active_root();
-                self.palette
-                    .open_with(PaletteMode::QuickOpen, root.as_deref());
-            }
-            "content-search" => {
-                let root = self.active_root();
-                self.palette
-                    .open_with(PaletteMode::ContentSearch, root.as_deref());
-            }
-            "command-palette" => {
-                let root = self.active_root();
-                self.palette
-                    .open_with(PaletteMode::Commands, root.as_deref());
+            "quick-open" => self.open_palette(PaletteMode::QuickOpen, tx),
+            "content-search" => self.open_palette(PaletteMode::ContentSearch, tx),
+            "command-palette" => self.open_palette(PaletteMode::All, tx),
+            "import-github" => {
+                self.open_palette(PaletteMode::All, tx);
+                self.status_message =
+                    Some("Paste a GitHub issue/PR URL or owner/repo#123".to_string());
             }
             "open-folder" => {
                 tx.open_folder(
@@ -259,6 +254,65 @@ impl AppState {
         self.previews
             .active_session()
             .map(|p| p.state.preview_id.clone())
+    }
+
+    pub(crate) fn open_palette(&mut self, mode: PaletteMode, tx: &mut Tx) {
+        self.attention_open = false;
+        self.settings_open = false;
+        let root = self.active_root();
+        let projects = self
+            .workspace
+            .projects()
+            .iter()
+            .map(|p| (p.name.clone(), p.root.to_string_lossy().to_string()))
+            .collect();
+        self.palette.open_with(mode, root.as_deref(), projects);
+        tx.focus("palette-query", false);
+    }
+
+    pub(crate) fn open_github_ref(&mut self, raw_ref: &str) {
+        let default_repo = self
+            .active_root()
+            .as_deref()
+            .and_then(resolve_repo_for_root);
+        match parse_github_ref_or_url(raw_ref, default_repo.as_ref()) {
+            Ok(parsed) => {
+                let label = parsed.short_label();
+                self.last_github_ref = Some(label.clone());
+                self.status_message = Some(format!("Fetching GitHub {label}…"));
+                self.github_intake_rx = Some(spawn_github_intake(parsed, self.bg_wake.clone()));
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+    }
+
+    pub(crate) fn activate_palette_item(&mut self, item: PaletteItem, tx: &mut Tx) {
+        match item {
+            PaletteItem::Github(gh) => {
+                self.palette.close();
+                self.open_github_ref(&gh.raw_ref);
+            }
+            PaletteItem::File(m) => {
+                self.active_pane = ActivePane::Editor;
+                self.palette.close();
+                self.open_file(&m.rel_path, false);
+            }
+            PaletteItem::Command(def) => {
+                self.run_command(def.command, tx);
+            }
+            PaletteItem::Project { index, .. } => {
+                self.palette.close();
+                self.select_project_index(index);
+            }
+            PaletteItem::Content(hit) => {
+                self.active_pane = ActivePane::Editor;
+                self.palette.close();
+                self.open_file(&hit.rel_path, false);
+                self.editor.goto_line_col(hit.line, hit.col);
+            }
+        }
     }
 
     pub(crate) fn close_editor_tab(&mut self, idx: usize) {

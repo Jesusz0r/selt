@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod drafts;
+pub mod github;
 pub mod leases;
 pub mod lsp;
 pub mod preview;

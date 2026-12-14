@@ -63,8 +63,7 @@ fn fuzzy_score(rel_path: &str, query: &str) -> Option<i32> {
     Some(score)
 }
 
-pub fn quick_open_search(root: &Path, query: &str, max_results: usize) -> Vec<QuickOpenMatch> {
-    let trimmed = query.trim();
+pub fn list_project_files(root: &Path, max_files: usize) -> Vec<String> {
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
@@ -73,7 +72,7 @@ pub fn quick_open_search(root: &Path, query: &str, max_results: usize) -> Vec<Qu
         .filter_entry(|e| e.file_name() != ".git")
         .build();
 
-    let mut matches = Vec::new();
+    let mut files = Vec::new();
     for dent in walker.flatten() {
         if !dent.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
@@ -81,11 +80,30 @@ pub fn quick_open_search(root: &Path, query: &str, max_results: usize) -> Vec<Qu
         let Ok(rel) = dent.path().strip_prefix(root) else {
             continue;
         };
-        let rel_path = rel.to_string_lossy().replace('\\', "/");
-        if let Some(score) = fuzzy_score(&rel_path, trimmed) {
-            matches.push(QuickOpenMatch { rel_path, score });
+        files.push(rel.to_string_lossy().replace('\\', "/"));
+        if files.len() >= max_files {
+            break;
         }
     }
+    files.sort();
+    files
+}
+
+pub fn score_project_files(
+    files: &[String],
+    query: &str,
+    max_results: usize,
+) -> Vec<QuickOpenMatch> {
+    let trimmed = query.trim();
+    let mut matches: Vec<QuickOpenMatch> = files
+        .iter()
+        .filter_map(|rel_path| {
+            fuzzy_score(rel_path, trimmed).map(|score| QuickOpenMatch {
+                rel_path: rel_path.clone(),
+                score,
+            })
+        })
+        .collect();
 
     matches.sort_by(|a, b| {
         b.score
@@ -94,6 +112,11 @@ pub fn quick_open_search(root: &Path, query: &str, max_results: usize) -> Vec<Qu
     });
     matches.truncate(max_results);
     matches
+}
+
+pub fn quick_open_search(root: &Path, query: &str, max_results: usize) -> Vec<QuickOpenMatch> {
+    let files = list_project_files(root, 20_000);
+    score_project_files(&files, query, max_results)
 }
 
 fn is_probably_binary(path: &Path) -> bool {

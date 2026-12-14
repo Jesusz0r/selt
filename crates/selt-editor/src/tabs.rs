@@ -531,6 +531,42 @@ impl EditorState {
             edit.set_selection(start, end);
         }
     }
+
+    /// Place the active code editor caret at a 1-based line and column (clamped safely).
+    pub fn goto_line_col(&mut self, line: usize, col: usize) {
+        let Some(edit) = self.active_text_edit_mut() else {
+            return;
+        };
+        let target_line = line.max(1);
+        let target_col = col.max(1);
+        let mut current_line = 1usize;
+        let mut line_start = 0usize;
+        for (idx, ch) in edit.text.char_indices() {
+            if current_line == target_line {
+                break;
+            }
+            if ch == '\n' {
+                current_line += 1;
+                line_start = idx + 1;
+            }
+        }
+        if current_line < target_line {
+            let end = edit.text.len();
+            edit.set_selection(end, end);
+            return;
+        }
+        let line_slice = &edit.text[line_start..];
+        let line_end_rel = line_slice.find('\n').unwrap_or(line_slice.len());
+        let line_text = &line_slice[..line_end_rel];
+        let mut offset = line_start + line_end_rel;
+        for (col_idx, (rel_idx, _)) in line_text.char_indices().enumerate() {
+            if col_idx + 1 >= target_col {
+                offset = line_start + rel_idx;
+                break;
+            }
+        }
+        edit.set_selection(offset, offset);
+    }
 }
 
 fn find_case_insensitive(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
@@ -709,5 +745,29 @@ mod tests {
         assert_eq!(st.tabs.len(), 1);
         assert_eq!(st.tabs[0].rel_path, "README.md");
         assert_eq!(st.active, Some(0));
+    }
+
+    #[test]
+    fn goto_line_col_places_caret_safely() {
+        let mut st = EditorState::default();
+        st.open_text("a.rs", "first line\nsecond line\nthird", false);
+
+        st.goto_line_col(1, 1);
+        let ed = st.active_text_edit_mut().unwrap();
+        assert_eq!((ed.anchor, ed.focus), (0, 0));
+
+        st.goto_line_col(2, 4);
+        // "first line\n" = 11 bytes, 4th col is 'o' at index 11 + 3 = 14
+        let ed = st.active_text_edit_mut().unwrap();
+        assert_eq!((ed.anchor, ed.focus), (14, 14));
+
+        // Out-of-bounds line/col clamps to end of line/file cleanly
+        st.goto_line_col(2, 999);
+        let ed = st.active_text_edit_mut().unwrap();
+        assert_eq!((ed.anchor, ed.focus), (22, 22));
+
+        st.goto_line_col(99, 5);
+        let ed = st.active_text_edit_mut().unwrap();
+        assert_eq!((ed.anchor, ed.focus), (28, 28));
     }
 }

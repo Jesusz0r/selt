@@ -1,0 +1,467 @@
+//! Hook wiring connecting child pane views to `AppState`.
+
+use std::rc::Rc;
+
+use rune::{Phase, TextEdit};
+use selt_editor::model::EditorContent;
+use selt_editor::view::EditorHooks;
+use selt_shared::web_preview::{HandoffDecision, PreviewPointerPhase};
+use selt_terminal::view::TerminalHooks;
+
+use crate::app::{ActivePane, AppState};
+use crate::context_menu::{
+    editor_code_context_menu, editor_tab_context_menu, explorer_entry_context_menu,
+    explorer_root_context_menu, preview_context_menu, terminal_context_menu,
+};
+use crate::explorer::ExplorerHooks;
+use crate::palette::PaletteHooks;
+use crate::preview::PreviewHooks;
+use crate::topbar::TopbarHooks;
+
+pub(crate) fn explorer_hooks() -> ExplorerHooks<AppState> {
+    ExplorerHooks {
+        on_open_folder_picked: Rc::new(|s, path, _| {
+            if let Err(err) = s.open_project_dir(&path) {
+                s.status_message = Some(err);
+            }
+        }),
+        on_hide_explorer: Rc::new(|s, _| s.show_explorer = false),
+        on_select_project: Rc::new(|s, idx, _| s.select_project_index(idx)),
+        on_close_project: Rc::new(|s, idx, _| {
+            s.workspace.close_project(idx);
+            s.sync_watcher_roots();
+            s.refresh_active_branch();
+            s.refresh_tree();
+        }),
+        get_filter_mut: Rc::new(|s| &mut s.explorer_filter),
+        on_filter_change: Rc::new(|s, _| s.refresh_tree()),
+        on_refresh_tree: Rc::new(|s, _| s.refresh_tree()),
+        on_start_new_entry: Rc::new(|s, kind, tx| s.start_new_entry_in(kind, None, tx)),
+        get_new_entry_mut: Rc::new(|s| &mut s.new_entry_input),
+        on_confirm_new_entry: Rc::new(|s, _| s.create_new_entry()),
+        on_cancel_new_entry: Rc::new(|s, _| {
+            s.new_entry_kind = None;
+            s.new_entry_input = TextEdit::new("");
+        }),
+        get_rename_mut: Rc::new(|s| &mut s.rename_input),
+        on_confirm_rename: Rc::new(|s, _| s.confirm_rename_entry()),
+        on_cancel_rename: Rc::new(|s, _| s.cancel_rename_entry()),
+        on_confirm_delete: Rc::new(|s, _| s.confirm_delete_entry()),
+        on_cancel_delete: Rc::new(|s, _| s.cancel_delete_entry()),
+        on_entry_context_menu: Rc::new(|s, rel_path, is_dir, is_mine, x, y, _| {
+            let can_paste = s.explorer_can_paste();
+            s.context_menu = Some(explorer_entry_context_menu(
+                &rel_path, is_dir, is_mine, can_paste, x, y,
+            ));
+        }),
+        on_tree_context_menu: Rc::new(|s, x, y, _| {
+            let can_paste = s.explorer_can_paste();
+            s.context_menu = Some(explorer_root_context_menu(can_paste, x, y));
+        }),
+        on_toggle_dir: Rc::new(|s, rel, _| {
+            if !s.expanded_dirs.remove(&rel) {
+                s.expanded_dirs.insert(rel);
+            }
+            s.refresh_tree();
+        }),
+        on_open_file: Rc::new(|s, rel, _| {
+            s.active_pane = ActivePane::Editor;
+            s.open_file(&rel, true);
+        }),
+    }
+}
+
+pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
+    TopbarHooks {
+        on_toggle_explorer: Rc::new(|s, tx| s.run_command("toggle-explorer", tx)),
+        on_open_palette: Rc::new(|s, tx| {
+            s.attention_open = false;
+            s.settings_open = false;
+            s.run_command("command-palette", tx);
+        }),
+        on_toggle_attention: Rc::new(|s, tx| s.run_command("attention", tx)),
+        on_focus_attention_terminal: Rc::new(|s, tid, _| s.focus_attention_terminal(&tid)),
+        on_toggle_preview: Rc::new(|s, _| {
+            s.terminal_fullscreen = false;
+            s.show_preview = !s.show_preview;
+            if !s.show_preview && !s.show_editor && !s.show_terminal {
+                s.show_terminal = true;
+            }
+        }),
+        on_toggle_editor: Rc::new(|s, tx| s.run_command("toggle-editor", tx)),
+        on_toggle_settings: Rc::new(|s, _| {
+            s.attention_open = false;
+            s.settings_open = !s.settings_open;
+        }),
+        on_close_popovers: Rc::new(|s, _| {
+            s.attention_open = false;
+            s.settings_open = false;
+        }),
+    }
+}
+
+pub(crate) fn editor_hooks() -> EditorHooks<AppState> {
+    EditorHooks {
+        get: Rc::new(|s| &s.editor),
+        get_mut: Rc::new(|s| &mut s.editor),
+        on_activate_tab: Rc::new(|s, idx, _| {
+            s.active_pane = ActivePane::Editor;
+            if idx < s.editor.tabs.len() {
+                s.editor.active = Some(idx);
+            }
+        }),
+        on_close_tab: Rc::new(|s, idx, _| s.close_editor_tab(idx)),
+        on_move_tab: Rc::new(|s, from, to, _| {
+            s.active_pane = ActivePane::Editor;
+            s.editor.move_tab(from, to);
+        }),
+        on_pin_tab: Rc::new(|s, idx, _| s.editor.pin_tab(idx)),
+        on_tab_context_menu: Rc::new(|s, idx, x, y, _| {
+            s.active_pane = ActivePane::Editor;
+            if let Some(tab) = s.editor.tabs.get(idx) {
+                s.context_menu = Some(editor_tab_context_menu(
+                    idx,
+                    tab.is_preview,
+                    s.editor.tabs.len(),
+                    x,
+                    y,
+                ));
+            }
+        }),
+        on_save_active: Rc::new(|s, _| s.save_active_file()),
+        on_after_edit: Rc::new(|s, _| {
+            s.active_pane = ActivePane::Editor;
+            s.on_after_editor_edit();
+        }),
+        on_code_context_menu: Rc::new(|s, x, y, _| {
+            s.active_pane = ActivePane::Editor;
+            let has_selection = s
+                .editor
+                .active_tab()
+                .and_then(|t| match &t.content {
+                    EditorContent::Code { edit, .. } => Some(!edit.selected().is_empty()),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            let diff_on = s.editor.active_tab().is_some_and(|t| {
+                matches!(
+                    t.content,
+                    EditorContent::Code {
+                        show_diff: true,
+                        ..
+                    }
+                )
+            });
+            s.context_menu = Some(editor_code_context_menu(
+                has_selection,
+                s.editor.word_wrap,
+                diff_on,
+                x,
+                y,
+            ));
+        }),
+        on_toggle_wrap: Rc::new(|s, _| s.update_prefs(|p| p.word_wrap = !p.word_wrap)),
+        on_minimize: Rc::new(|s, _| s.minimize_editor()),
+    }
+}
+
+pub(crate) fn palette_hooks() -> PaletteHooks<AppState> {
+    PaletteHooks {
+        get_query_mut: Rc::new(|s| &mut s.palette.query),
+        on_query_change: Rc::new(|s, _| {
+            let root = s.active_root();
+            s.palette.refresh_results(root.as_deref());
+        }),
+        on_switch_mode: Rc::new(|s, mode, tx| {
+            let root = s.active_root();
+            s.palette.switch_mode(mode, root.as_deref());
+            tx.focus("palette-query", false);
+        }),
+        on_navigate: Rc::new(|s, nav, tx| {
+            s.palette.navigate(nav);
+            if let Some(key) = s.palette.selected_row_key() {
+                tx.scroll_into_view_in("palette-results", key);
+            }
+        }),
+        on_submit: Rc::new(|s, tx| {
+            if let Some(item) = s.palette.selected_item() {
+                s.activate_palette_item(item, tx);
+            }
+        }),
+        on_close: Rc::new(|s, _| s.palette.close()),
+        on_run_command: Rc::new(|s, cmd, tx| s.run_command(cmd, tx)),
+        on_open_file: Rc::new(|s, rel, _| {
+            s.active_pane = ActivePane::Editor;
+            s.palette.close();
+            s.open_file(&rel, false);
+        }),
+        on_open_content_hit: Rc::new(|s, rel, line, col, _| {
+            s.active_pane = ActivePane::Editor;
+            s.palette.close();
+            s.open_file(&rel, false);
+            s.editor.goto_line_col(line, col);
+        }),
+        on_select_project: Rc::new(|s, idx, _| {
+            s.palette.close();
+            s.select_project_index(idx);
+        }),
+        on_open_github: Rc::new(|s, raw_ref, _| {
+            s.palette.close();
+            s.open_github_ref(&raw_ref);
+        }),
+    }
+}
+
+pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
+    TerminalHooks {
+        get: Rc::new(|s| &s.terminals),
+        get_find_mut: Rc::new(|s| &mut s.terminals.find_query),
+        on_new_tab: Rc::new(|s, _| {
+            let cwd = s.default_terminal_cwd();
+            if let Err(err) = s.terminals.spawn_shell(cwd) {
+                s.status_message = Some(format!("Terminal failed: {err}"));
+            }
+        }),
+        on_activate_tab: Rc::new(|s, idx, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.activate_tab(idx);
+        }),
+        on_close_tab: Rc::new(|s, idx, _| s.terminals.close_tab(idx)),
+        on_move_tab: Rc::new(|s, from, to, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.move_tab(from, to);
+        }),
+        on_toggle_find: Rc::new(|s, _| {
+            s.terminals.find_open = !s.terminals.find_open;
+        }),
+        on_jump_bottom: Rc::new(|s, _| s.terminals.scroll_active_to_bottom()),
+        on_viewport_layout: Rc::new(|s, rect, _| {
+            s.terminals.resize_active_to_pixels(rect[2], rect[3]);
+        }),
+        on_wheel: Rc::new(|s, ev, _| {
+            let delta = if ev.dy > 0.0 {
+                3
+            } else if ev.dy < 0.0 {
+                -3
+            } else {
+                0
+            };
+            s.terminals.scroll_active(delta);
+            true
+        }),
+        on_key: Rc::new(|s, ev, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.send_key(ev)
+        }),
+        on_paste: Rc::new(|s, txt, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.send_paste(&txt)
+        }),
+        on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.context_menu = None;
+            match phase {
+                Phase::Down => s.terminals.start_selection(x, y, clicks),
+                Phase::Move => s.terminals.update_selection(x, y),
+                Phase::Up => {
+                    let dist = (x - start_x).hypot(y - start_y);
+                    if clicks <= 1 && dist < 3.0 {
+                        s.terminals.clear_selection();
+                    } else {
+                        s.terminals.update_selection(x, y);
+                    }
+                }
+            }
+        }),
+        on_copy: Rc::new(|s, tx| {
+            if let Some(sel) = s.terminals.selected_text() {
+                tx.copy(sel);
+            }
+        }),
+        on_select_all: Rc::new(|s, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.select_all();
+        }),
+        on_context_menu: Rc::new(|s, press, _| {
+            s.active_pane = ActivePane::Terminal;
+            let has_sel = s.terminals.selected_text().is_some();
+            s.context_menu = Some(terminal_context_menu(has_sel, press.x, press.y));
+        }),
+        on_toggle_fullscreen: Rc::new(|s, _| s.toggle_terminal_fullscreen()),
+        on_minimize: Rc::new(|s, _| s.minimize_terminal()),
+    }
+}
+
+pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
+    PreviewHooks {
+        on_activate_tab: Rc::new(|s, idx, _| {
+            s.previews.activate_tab(idx);
+            let _ = s.sync_preview_pixels();
+        }),
+        on_close_tab: Rc::new(|s, idx, _| {
+            s.previews.close_preview(idx);
+            let _ = s.sync_preview_pixels();
+        }),
+        on_new_tab: Rc::new(|s, url, _| s.open_new_preview_tab(url)),
+        on_switch_to_editor: Rc::new(|s, _| {
+            s.show_preview = false;
+            s.show_editor = true;
+        }),
+        on_minimize: Rc::new(|s, _| s.minimize_editor()),
+        get_url_mut: Rc::new(|s| &mut s.preview_url_input),
+        on_navigate: Rc::new(|s, _| {
+            let url = s.preview_url_input.text.clone();
+            s.open_preview_url(&url);
+        }),
+        on_back: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+                && let Err(err) = s.previews.back(&id)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_forward: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+                && let Err(err) = s.previews.forward(&id)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_reload: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+                && let Err(err) = s.previews.reload(&id)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_cycle_viewport: Rc::new(|s, _| {
+            if let Some((id, next)) = s
+                .previews
+                .active_session()
+                .map(|p| (p.state.preview_id.clone(), p.state.viewport.next()))
+                && let Err(err) = s.previews.set_viewport(&id, next)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_toggle_inspect: Rc::new(|s, _| {
+            if let Some((id, enabled)) = s
+                .previews
+                .active_session()
+                .map(|p| (p.state.preview_id.clone(), !p.state.inspect))
+                && let Err(err) = s.previews.set_inspect(&id, enabled)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_toggle_errors: Rc::new(|s, _| s.preview_errors_open = !s.preview_errors_open),
+        on_clear_session: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+            {
+                let _ = s.previews.clear_session(&id);
+            }
+        }),
+        on_toggle_persistent: Rc::new(|s, _| {
+            if let Some((id, next)) = s
+                .previews
+                .active_session()
+                .map(|p| (p.state.preview_id.clone(), !p.state.persistent))
+            {
+                let _ = s.previews.set_persistent(&id, next);
+            }
+        }),
+        on_resolve_handoff: Rc::new(|s, decision: HandoffDecision, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+                && let Err(err) = s.previews.resolve_handoff(&id, decision)
+            {
+                s.status_message = Some(err);
+            }
+        }),
+        on_canvas_pointer: Rc::new(|s, phase, x, y, clicks, _| {
+            s.active_pane = ActivePane::Preview;
+            s.context_menu = None;
+            if let Some((id, inspect)) = s
+                .previews
+                .active_session()
+                .map(|p| (p.state.preview_id.clone(), p.state.inspect))
+            {
+                let res = if inspect && phase == PreviewPointerPhase::Up {
+                    s.previews.pick_at(&id, x, y)
+                } else if !inspect {
+                    s.previews.pointer_event(&id, phase, x, y, clicks)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = res {
+                    s.status_message = Some(err);
+                }
+            }
+        }),
+        on_canvas_key: Rc::new(|s, ev, tx| {
+            s.active_pane = ActivePane::Preview;
+            s.handle_preview_canvas_key(ev, tx)
+        }),
+        on_canvas_context_menu: Rc::new(|s, x, y, _| {
+            s.active_pane = ActivePane::Preview;
+            if let Some(sess) = s.previews.active_session() {
+                s.context_menu = Some(preview_context_menu(
+                    sess.state.can_go_back,
+                    sess.state.can_go_forward,
+                    sess.state.inspect,
+                    x,
+                    y,
+                ));
+            }
+        }),
+        on_canvas_wheel: Rc::new(|s, dy, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+            {
+                let step = (dy * 40.0).round() as i32;
+                let _ = s.previews.scroll(&id, 0, step);
+            }
+        }),
+        get_note_mut: Rc::new(|s| &mut s.preview_note_input),
+        on_toggle_include_errors: Rc::new(|s, _| {
+            s.preview_include_errors = !s.preview_include_errors;
+        }),
+        on_send_selection: Rc::new(|s, _| s.send_preview_selection_to_terminal()),
+        on_dismiss_selection: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+            {
+                s.previews.clear_selection(&id);
+            }
+        }),
+        get_errors_note_mut: Rc::new(|s| &mut s.preview_errors_note_input),
+        on_send_errors: Rc::new(|s, _| s.send_preview_errors_to_terminal()),
+        on_clear_errors: Rc::new(|s, _| {
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+            {
+                s.previews.clear_errors(&id);
+            }
+        }),
+    }
+}

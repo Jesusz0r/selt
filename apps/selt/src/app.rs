@@ -2,13 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use rune::{ColorScheme, Pixels, TextEdit, Tx, Waker};
 use selt_editor::kit::{MediaKind, classify_media};
 use selt_editor::model::{EditorContent, EditorDiagnostic};
 use selt_editor::tabs::EditorState;
 use selt_runtime::drafts::DraftStore;
+use selt_runtime::github::GithubIntakeResult;
 use selt_runtime::leases::LeaseManager;
 use selt_runtime::lsp::{LspDiagnosticSeverity, LspManager};
 use selt_runtime::preview::WebPreviewManager;
@@ -92,6 +93,9 @@ pub(crate) struct AppState {
     pub(crate) settings_tab: SettingsTab,
     pub(crate) toast_notice: Option<ToastNotice>,
     seen_attention_keys: HashSet<String>,
+    pub(crate) bg_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) github_intake_rx: Option<mpsc::Receiver<GithubIntakeResult>>,
+    pub(crate) last_github_ref: Option<String>,
     pub(crate) active_pane: ActivePane,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) window_span: [f32; 2],
@@ -157,6 +161,9 @@ impl AppState {
             settings_tab: SettingsTab::General,
             toast_notice: None,
             seen_attention_keys: HashSet::new(),
+            bg_wake: None,
+            github_intake_rx: None,
+            last_github_ref: None,
             active_pane: ActivePane::Terminal,
             context_menu: None,
             window_span: [1440.0, 900.0],
@@ -202,6 +209,7 @@ impl AppState {
 
     pub(crate) fn attach_waker(&mut self, waker: Waker) {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker());
+        self.bg_wake = Some(wake.clone());
         self.watcher = ProjectWatcher::new(Some(wake.clone())).ok();
         self.lsp = LspManager::new(Some(wake.clone()));
         self.editor.set_waker(wake.clone());
@@ -499,6 +507,26 @@ impl AppState {
         }
         if self.terminals.poll() {
             self.sync_attention_notifications();
+            changed = true;
+        }
+        if let Some(rx) = &self.github_intake_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.github_intake_rx = None;
+            if self.bg_wake.is_some() && self.terminals.tabs.is_empty() {
+                let cwd = self.default_terminal_cwd();
+                let _ = self.terminals.spawn_shell(cwd);
+            }
+            self.last_preview_draft = Some(res.draft.clone());
+            self.terminals.send_paste(&res.draft);
+            self.terminal_fullscreen = false;
+            self.show_terminal = true;
+            self.active_pane = ActivePane::Terminal;
+            self.status_message = Some(if res.fetched_metadata {
+                format!("Sent GitHub {} to terminal", res.reference_label)
+            } else {
+                format!("Sent GitHub {} link to terminal", res.reference_label)
+            });
             changed = true;
         }
         changed

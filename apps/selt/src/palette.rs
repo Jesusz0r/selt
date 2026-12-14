@@ -1,30 +1,84 @@
-//! Unified Command Palette, Quick Open, and Content Search modal overlay.
+//! Unified Omnibar, Quick Open, Command Palette, and Content Search state.
 
 use std::path::Path;
-use std::rc::Rc;
 
-use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Align, Color, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
-use selt_runtime::search::{ContentMatch, QuickOpenMatch, content_search, quick_open_search};
-use selt_shared::commands::COMMAND_DEFINITIONS;
+use rune::TextEdit;
+use selt_runtime::search::{
+    ContentMatch, QuickOpenMatch, content_search, list_project_files, score_project_files,
+};
+use selt_shared::commands::{COMMAND_DEFINITIONS, CommandCategory, CommandDefinition};
+use selt_shared::github_ref::{GithubOmnibarRef, detect_github_omnibar_ref};
 
-use crate::theme::SeltPalette;
+pub(crate) use crate::palette_view::{PaletteHooks, palette_overlay};
 
-const MAX_PALETTE_RESULTS: usize = 40;
+pub(crate) const MAX_PALETTE_RESULTS: usize = 40;
+const MAX_INDEXED_FILES: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteMode {
+    All,
     Commands,
     QuickOpen,
     ContentSearch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteNav {
+    Next,
+    Prev,
+    First,
+    Last,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteItem {
+    Github(GithubOmnibarRef),
+    File(QuickOpenMatch),
+    Command(&'static CommandDefinition),
+    Project {
+        index: usize,
+        name: String,
+        root: String,
+    },
+    Content(ContentMatch),
+}
+
+impl PaletteItem {
+    pub fn row_key(&self, idx: usize) -> String {
+        match self {
+            Self::Github(_) => "palette-github-0".to_string(),
+            Self::File(_) => format!("palette-file-{idx}"),
+            Self::Command(def) => format!("palette-cmd-{}", def.command),
+            Self::Project { index, .. } => format!("palette-project-{index}"),
+            Self::Content(_) => format!("palette-grep-{idx}"),
+        }
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Github(a), Self::Github(b)) => a.raw_ref == b.raw_ref,
+            (Self::File(a), Self::File(b)) => a.rel_path == b.rel_path,
+            (Self::Command(a), Self::Command(b)) => a.command == b.command,
+            (Self::Project { index: a, .. }, Self::Project { index: b, .. }) => a == b,
+            (Self::Content(a), Self::Content(b)) => {
+                a.rel_path == b.rel_path && a.line == b.line && a.col == b.col
+            }
+            _ => false,
+        }
+    }
 }
 
 pub struct PaletteState {
     pub open: bool,
     pub mode: PaletteMode,
     pub query: TextEdit,
+    pub selected: usize,
+    pub projects: Vec<(String, String)>,
+    pub cached_files: Vec<String>,
     pub file_matches: Vec<QuickOpenMatch>,
     pub content_matches: Vec<ContentMatch>,
+    pub file_truncated: bool,
+    pub content_truncated: bool,
     pub search_error: Option<String>,
 }
 
@@ -32,20 +86,62 @@ impl Default for PaletteState {
     fn default() -> Self {
         Self {
             open: false,
-            mode: PaletteMode::Commands,
+            mode: PaletteMode::All,
             query: TextEdit::new(""),
+            selected: 0,
+            projects: Vec::new(),
+            cached_files: Vec::new(),
             file_matches: Vec::new(),
             content_matches: Vec::new(),
+            file_truncated: false,
+            content_truncated: false,
             search_error: None,
         }
     }
 }
 
+pub(crate) fn category_label(cat: CommandCategory) -> &'static str {
+    match cat {
+        CommandCategory::File => "File",
+        CommandCategory::Edit => "Edit",
+        CommandCategory::Terminal => "Terminal",
+        CommandCategory::View => "View",
+        CommandCategory::Settings => "Settings",
+    }
+}
+
+fn matches_all_terms(haystack: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let lower = haystack.to_ascii_lowercase();
+    terms.iter().all(|t| lower.contains(t.as_str()))
+}
+
 impl PaletteState {
-    pub fn open_with(&mut self, mode: PaletteMode, project_root: Option<&Path>) {
+    pub fn open_with(
+        &mut self,
+        mode: PaletteMode,
+        project_root: Option<&Path>,
+        projects: Vec<(String, String)>,
+    ) {
         self.open = true;
         self.mode = mode;
         self.query = TextEdit::new("");
+        self.selected = 0;
+        self.projects = projects;
+        self.cached_files = project_root
+            .map(|root| list_project_files(root, MAX_INDEXED_FILES))
+            .unwrap_or_default();
+        self.refresh_results(project_root);
+    }
+
+    pub fn switch_mode(&mut self, mode: PaletteMode, project_root: Option<&Path>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.selected = 0;
         self.refresh_results(project_root);
     }
 
@@ -54,19 +150,43 @@ impl PaletteState {
     }
 
     pub fn refresh_results(&mut self, project_root: Option<&Path>) {
+        let prev_selected = self.selected_item();
         self.search_error = None;
+        self.file_truncated = false;
+        self.content_truncated = false;
         let query = self.query.text.clone();
         match self.mode {
             PaletteMode::Commands => {}
-            PaletteMode::QuickOpen => {
-                self.file_matches = project_root
-                    .map(|root| quick_open_search(root, &query, MAX_PALETTE_RESULTS))
-                    .unwrap_or_default();
+            PaletteMode::All | PaletteMode::QuickOpen => {
+                if detect_github_omnibar_ref(&query).is_some_and(|g| g.is_url) {
+                    self.file_matches.clear();
+                } else {
+                    if self.cached_files.is_empty()
+                        && let Some(root) = project_root
+                    {
+                        self.cached_files = list_project_files(root, MAX_INDEXED_FILES);
+                    }
+                    let mut hits =
+                        score_project_files(&self.cached_files, &query, MAX_PALETTE_RESULTS + 1);
+                    if hits.len() > MAX_PALETTE_RESULTS {
+                        hits.truncate(MAX_PALETTE_RESULTS);
+                        self.file_truncated = true;
+                    }
+                    self.file_matches = hits;
+                }
             }
             PaletteMode::ContentSearch => {
-                if let Some(root) = project_root {
-                    match content_search(root, &query, false, MAX_PALETTE_RESULTS) {
-                        Ok(hits) => self.content_matches = hits,
+                if query.trim().is_empty() {
+                    self.content_matches.clear();
+                } else if let Some(root) = project_root {
+                    match content_search(root, &query, true, MAX_PALETTE_RESULTS + 1) {
+                        Ok(mut hits) => {
+                            if hits.len() > MAX_PALETTE_RESULTS {
+                                hits.truncate(MAX_PALETTE_RESULTS);
+                                self.content_truncated = true;
+                            }
+                            self.content_matches = hits;
+                        }
                         Err(err) => {
                             self.content_matches.clear();
                             self.search_error = Some(err);
@@ -77,301 +197,182 @@ impl PaletteState {
                 }
             }
         }
-    }
-}
-
-pub type PaletteTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
-pub type PaletteArgHook<S, A> = Rc<dyn Fn(&mut S, A, &mut Tx)>;
-
-#[derive(Clone)]
-pub struct PaletteHooks<S: 'static> {
-    pub get_query_mut: Rc<dyn Fn(&mut S) -> &mut TextEdit>,
-    pub on_query_change: PaletteTxHook<S>,
-    pub on_switch_mode: PaletteArgHook<S, PaletteMode>,
-    pub on_close: PaletteTxHook<S>,
-    pub on_run_command: PaletteArgHook<S, &'static str>,
-    pub on_open_file: PaletteArgHook<S, String>,
-}
-
-fn mode_tab<S: 'static>(
-    key: &'static str,
-    label: &'static str,
-    mode: PaletteMode,
-    active: PaletteMode,
-    p: SeltPalette,
-    on_switch: PaletteArgHook<S, PaletteMode>,
-) -> El {
-    let selected = mode == active;
-    el().key(key)
-        .role("button")
-        .label(label)
-        .checked(selected)
-        .focusable(true)
-        .h(24.0)
-        .px(space::S2)
-        .center()
-        .radius(radius::SM)
-        .fill(if selected { p.accent } else { p.bg_raised })
-        .hover(if selected { p.accent } else { p.bg_hover })
-        .border(1.0, if selected { p.accent } else { p.border })
-        .on_press(move |s: &mut S, tx: &mut Tx| on_switch(s, mode, tx))
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(if selected { p.on_accent } else { p.text_dim })
-                .a11y_hidden(),
-        )
-}
-
-pub fn palette_overlay<S: 'static>(
-    state: &PaletteState,
-    p: SeltPalette,
-    hooks: &PaletteHooks<S>,
-) -> Option<El> {
-    if !state.open {
-        return None;
+        let items = self.items();
+        self.selected = prev_selected
+            .as_ref()
+            .and_then(|prev| items.iter().position(|cur| cur.same_target(prev)))
+            .unwrap_or(0);
     }
 
-    let mono = TextStyle::new(12.0, 400.0).mono();
-    let on_close_bg = hooks.on_close.clone();
-    let on_close_btn = hooks.on_close.clone();
-    let get_query_mut = hooks.get_query_mut.clone();
-    let on_query_change = hooks.on_query_change.clone();
-
-    let placeholder = match state.mode {
-        PaletteMode::Commands => "Type a command…",
-        PaletteMode::QuickOpen => "Search files by name…",
-        PaletteMode::ContentSearch => "Search text across project…",
-    };
-
-    let mut list = col()
-        .key("palette-results")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(2.0)
-        .scroll(ScrollSpec::default());
-
-    let query_lower = state.query.text.trim().to_ascii_lowercase();
-    match state.mode {
-        PaletteMode::Commands => {
-            let mut count = 0usize;
-            for def in COMMAND_DEFINITIONS {
-                if !query_lower.is_empty()
-                    && !def.label.to_ascii_lowercase().contains(&query_lower)
-                    && !def.command.to_ascii_lowercase().contains(&query_lower)
-                {
-                    continue;
-                }
-                let cmd = def.command;
-                let on_run = hooks.on_run_command.clone();
-                list = list.child(
-                    row()
-                        .key(format!("palette-cmd-{}", def.command))
-                        .role("button")
-                        .label(def.label)
-                        .focusable(true)
-                        .w_full()
-                        .h(28.0)
-                        .px(space::S2)
-                        .center_y()
-                        .justify_between()
-                        .radius(radius::SM)
-                        .hover(p.bg_hover)
-                        .on_press(move |s: &mut S, tx: &mut Tx| on_run(s, cmd, tx))
-                        .child(
-                            text(def.label)
-                                .font(type_::BODY)
-                                .color(p.text)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            text(def.default_shortcut)
-                                .font(mono)
-                                .color(p.text_dim)
-                                .a11y_hidden(),
-                        ),
+    fn matching_commands(&self, terms: &[String]) -> Vec<&'static CommandDefinition> {
+        COMMAND_DEFINITIONS
+            .iter()
+            .filter(|def| {
+                let hay = format!(
+                    "{} {} {} {}",
+                    def.label,
+                    def.command,
+                    category_label(def.category),
+                    def.description
                 );
-                count += 1;
-                if count >= MAX_PALETTE_RESULTS {
-                    break;
-                }
-            }
-        }
-        PaletteMode::QuickOpen => {
-            if state.file_matches.is_empty() {
-                list = list.child(
-                    text("No matching files")
-                        .font(type_::BODY)
-                        .color(p.text_dim),
-                );
-            } else {
-                for (idx, m) in state.file_matches.iter().enumerate() {
-                    let rel = m.rel_path.clone();
-                    let on_open = hooks.on_open_file.clone();
-                    list = list.child(
-                        row()
-                            .key(format!("palette-file-{idx}"))
-                            .role("button")
-                            .label(m.rel_path.clone())
-                            .focusable(true)
-                            .w_full()
-                            .h(26.0)
-                            .px(space::S2)
-                            .center_y()
-                            .radius(radius::SM)
-                            .hover(p.bg_hover)
-                            .on_press(move |s: &mut S, tx: &mut Tx| on_open(s, rel.clone(), tx))
-                            .child(
-                                text(m.rel_path.clone())
-                                    .font(mono)
-                                    .color(p.text)
-                                    .truncate()
-                                    .a11y_hidden(),
-                            ),
+                matches_all_terms(&hay, terms)
+            })
+            .collect()
+    }
+
+    fn matching_projects(&self, terms: &[String]) -> Vec<(usize, String, String)> {
+        self.projects
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, root))| {
+                let hay = format!("{name}\n{root}");
+                matches_all_terms(&hay, terms)
+            })
+            .map(|(index, (name, root))| (index, name.clone(), root.clone()))
+            .collect()
+    }
+
+    pub fn items(&self) -> Vec<PaletteItem> {
+        let q = self.query.text.trim();
+        let terms: Vec<String> = q
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let gh = detect_github_omnibar_ref(q).map(PaletteItem::Github);
+
+        match self.mode {
+            PaletteMode::All => {
+                let cmds = self.matching_commands(&terms);
+                let projs = self.matching_projects(&terms);
+                let mut out = Vec::new();
+                if !q.is_empty() {
+                    if let Some(g) = gh {
+                        out.push(g);
+                    }
+                    out.extend(
+                        self.file_matches
+                            .iter()
+                            .take(6)
+                            .cloned()
+                            .map(PaletteItem::File),
+                    );
+                    out.extend(cmds.into_iter().take(10).map(PaletteItem::Command));
+                    out.extend(
+                        projs
+                            .into_iter()
+                            .take(10)
+                            .map(|(index, name, root)| PaletteItem::Project { index, name, root }),
+                    );
+                    out.extend(
+                        self.file_matches
+                            .iter()
+                            .skip(6)
+                            .take(14)
+                            .cloned()
+                            .map(PaletteItem::File),
+                    );
+                } else {
+                    out.extend(
+                        self.file_matches
+                            .iter()
+                            .take(8)
+                            .cloned()
+                            .map(PaletteItem::File),
+                    );
+                    out.extend(
+                        cmds.into_iter()
+                            .take(MAX_PALETTE_RESULTS)
+                            .map(PaletteItem::Command),
+                    );
+                    out.extend(
+                        projs
+                            .into_iter()
+                            .map(|(index, name, root)| PaletteItem::Project { index, name, root }),
                     );
                 }
+                out
             }
-        }
-        PaletteMode::ContentSearch => {
-            if let Some(err) = &state.search_error {
-                list = list.child(text(err.clone()).font(type_::BODY).color(p.red));
-            } else if state.content_matches.is_empty() {
-                list = list.child(
-                    text("No content matches")
-                        .font(type_::BODY)
-                        .color(p.text_dim),
-                );
-            } else {
-                for (idx, m) in state.content_matches.iter().enumerate() {
-                    let rel = m.rel_path.clone();
-                    let on_open = hooks.on_open_file.clone();
-                    list = list.child(
-                        col()
-                            .key(format!("palette-grep-{idx}"))
-                            .role("button")
-                            .label(format!("{}:{}", m.rel_path, m.line))
-                            .focusable(true)
-                            .w_full()
-                            .padding(6.0)
-                            .gap(2.0)
-                            .radius(radius::SM)
-                            .hover(p.bg_hover)
-                            .on_press(move |s: &mut S, tx: &mut Tx| on_open(s, rel.clone(), tx))
-                            .child(
-                                text(format!("{}:{}:{}", m.rel_path, m.line, m.col))
-                                    .font(mono)
-                                    .color(p.accent)
-                                    .truncate()
-                                    .a11y_hidden(),
-                            )
-                            .child(
-                                text(m.preview.clone())
-                                    .font(mono)
-                                    .color(p.text_dim)
-                                    .truncate()
-                                    .a11y_hidden(),
-                            ),
+            PaletteMode::QuickOpen => {
+                let mut out = Vec::new();
+                if let Some(g) = gh {
+                    out.push(g);
+                }
+                if !detect_github_omnibar_ref(q).is_some_and(|g| g.is_url) {
+                    out.extend(self.file_matches.iter().cloned().map(PaletteItem::File));
+                }
+                out
+            }
+            PaletteMode::Commands => {
+                let cmds = self.matching_commands(&terms);
+                let projs = self.matching_projects(&terms);
+                let mut out = Vec::new();
+                if !q.is_empty() {
+                    if let Some(g) = gh {
+                        out.push(g);
+                    }
+                    out.extend(
+                        projs
+                            .into_iter()
+                            .map(|(index, name, root)| PaletteItem::Project { index, name, root }),
+                    );
+                    out.extend(
+                        cmds.into_iter()
+                            .take(MAX_PALETTE_RESULTS)
+                            .map(PaletteItem::Command),
+                    );
+                } else {
+                    out.extend(
+                        cmds.into_iter()
+                            .take(MAX_PALETTE_RESULTS)
+                            .map(PaletteItem::Command),
+                    );
+                    out.extend(
+                        projs
+                            .into_iter()
+                            .map(|(index, name, root)| PaletteItem::Project { index, name, root }),
                     );
                 }
+                out
             }
+            PaletteMode::ContentSearch => self
+                .content_matches
+                .iter()
+                .cloned()
+                .map(PaletteItem::Content)
+                .collect(),
         }
     }
 
-    let modal = col()
-        .key("command-palette")
-        .role("dialog")
-        .label("Command Palette")
-        .modal_tx(true, move |s: &mut S, tx: &mut Tx| on_close_bg(s, tx))
-        .w(560.0)
-        .h(380.0)
-        .padding(space::S3)
-        .gap(space::S2)
-        .radius(radius::LG)
-        .fill(p.bg_panel)
-        .border(1.0, p.border)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .gap(4.0)
-                        .child(mode_tab(
-                            "palette-mode-commands",
-                            "Commands",
-                            PaletteMode::Commands,
-                            state.mode,
-                            p,
-                            hooks.on_switch_mode.clone(),
-                        ))
-                        .child(mode_tab(
-                            "palette-mode-files",
-                            "Files",
-                            PaletteMode::QuickOpen,
-                            state.mode,
-                            p,
-                            hooks.on_switch_mode.clone(),
-                        ))
-                        .child(mode_tab(
-                            "palette-mode-grep",
-                            "Grep",
-                            PaletteMode::ContentSearch,
-                            state.mode,
-                            p,
-                            hooks.on_switch_mode.clone(),
-                        )),
-                )
-                .child(
-                    el().key("palette-close")
-                        .role("button")
-                        .label("Close palette")
-                        .focusable(true)
-                        .h(22.0)
-                        .px(space::S2)
-                        .center()
-                        .radius(radius::SM)
-                        .fill(p.bg_raised)
-                        .hover(p.bg_hover)
-                        .border(1.0, p.border)
-                        .on_press(move |s: &mut S, tx: &mut Tx| on_close_btn(s, tx))
-                        .child(
-                            text("Esc")
-                                .font(type_::LABEL)
-                                .color(p.text_dim)
-                                .a11y_hidden(),
-                        ),
-                ),
-        )
-        .child(
-            text_input(&state.query, TextStyle::new(13.0, 400.0))
-                .key("palette-query")
-                .label("Command palette query")
-                .single_line()
-                .align_y(Align::Center)
-                .w_full()
-                .h(30.0)
-                .px(space::S2)
-                .radius(radius::SM)
-                .fill(p.bg_raised)
-                .border(1.0, p.accent)
-                .color(p.text)
-                .placeholder(placeholder, p.text_dim)
-                .on_edit(move |s: &mut S| get_query_mut(s))
-                .on_input_change(move |s: &mut S, tx: &mut Tx| on_query_change(s, tx)),
-        )
-        .child(list);
+    pub fn navigate(&mut self, nav: PaletteNav) {
+        let len = self.items().len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        let cur = self.selected.min(len - 1);
+        self.selected = match nav {
+            PaletteNav::Next => (cur + 1) % len,
+            PaletteNav::Prev => (cur + len - 1) % len,
+            PaletteNav::First => 0,
+            PaletteNav::Last => len - 1,
+        };
+    }
 
-    Some(
-        col()
-            .key("palette-backdrop")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .pt(64.0)
-            .items_center()
-            .fill(Color::BLACK.alpha(0.45))
-            .child(modal),
-    )
+    pub fn selected_item(&self) -> Option<PaletteItem> {
+        let items = self.items();
+        if items.is_empty() {
+            return None;
+        }
+        items.get(self.selected.min(items.len() - 1)).cloned()
+    }
+
+    pub fn selected_row_key(&self) -> Option<String> {
+        let items = self.items();
+        if items.is_empty() {
+            return None;
+        }
+        let idx = self.selected.min(items.len() - 1);
+        Some(items[idx].row_key(idx))
+    }
 }

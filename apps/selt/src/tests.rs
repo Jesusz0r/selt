@@ -303,7 +303,9 @@ fn explorer_filter_narrows_tree() {
 fn command_palette_opens_and_executes_command() {
     let data_dir = temp_dir("pal-data");
     let mut state = AppState::with_data_dir(data_dir.clone());
-    state.palette.open_with(PaletteMode::Commands, None);
+    state
+        .palette
+        .open_with(PaletteMode::Commands, None, Vec::new());
 
     let mut rt = test_runtime_with(state);
     rt.update(|s, _| {
@@ -327,7 +329,9 @@ fn terminal_layout_switch_and_find_bar_via_command_palette() {
     let data_dir = temp_dir("term-layout-data");
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.seed_workspace_scene();
-    state.palette.open_with(PaletteMode::Commands, None);
+    state
+        .palette
+        .open_with(PaletteMode::Commands, None, Vec::new());
 
     let mut rt = test_runtime_with(state);
     assert_eq!(rt.state.terminals.layout, TerminalLayout::Left);
@@ -340,7 +344,7 @@ fn terminal_layout_switch_and_find_bar_via_command_palette() {
     assert_eq!(rt.state.terminals.layout, TerminalLayout::Right);
 
     rt.update(|s, _| {
-        s.palette.open_with(PaletteMode::Commands, None);
+        s.palette.open_with(PaletteMode::Commands, None, Vec::new());
         s.palette.query.text = "find in terminal".into();
     });
     rt.frame(1.0 / 60.0);
@@ -423,7 +427,9 @@ fn web_preview_scene_controls_viewport_inspect_errors_handoff_and_send() {
 #[test]
 fn command_palette_opens_web_preview() {
     let mut state = AppState::with_data_dir(temp_dir("preview-cmd"));
-    state.palette.open_with(PaletteMode::Commands, None);
+    state
+        .palette
+        .open_with(PaletteMode::Commands, None, Vec::new());
     let mut rt = test_runtime_with(state);
 
     rt.update(|s, _| {
