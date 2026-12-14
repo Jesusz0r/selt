@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, space, type_};
 use rune::{
-    Color, El, Key, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text,
+    Align, Color, El, Key, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text,
     text_input,
 };
 use rune_kit_core::diff::{DiffState, DiffView};
@@ -437,6 +437,7 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
                 .key("editor-find-input")
                 .label("Find in file")
                 .single_line()
+                .align_y(Align::Center)
                 .grow(1.0)
                 .min_w(120.0)
                 .h(24.0)

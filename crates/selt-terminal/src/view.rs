@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{
-    Color, Cursor, El, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent, col, el, row,
-    spacer, text, text_input,
+    Align, Color, Cursor, El, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent, col, el,
+    row, spacer, text, text_input,
 };
 use selt_editor::kit::{SeltPalette, code_font_family, palette};
 use selt_runtime::activity::ActivityStatus;
@@ -288,8 +288,9 @@ fn find_bar<S: 'static>(
                     .key("terminal-find-input")
                     .label("Find in terminal")
                     .single_line()
+                    .align_y(Align::Center)
                     .w(220.0)
-                    .h(22.0)
+                    .h(24.0)
                     .px(space::S2)
                     .radius(radius::SM)
                     .fill(p.bg_raised)

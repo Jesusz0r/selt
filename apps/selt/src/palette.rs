@@ -4,7 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 use selt_runtime::search::{ContentMatch, QuickOpenMatch, content_search, quick_open_search};
 use selt_shared::commands::COMMAND_DEFINITIONS;
 
@@ -349,6 +349,7 @@ pub fn palette_overlay<S: 'static>(
                 .key("palette-query")
                 .label("Command palette query")
                 .single_line()
+                .align_y(Align::Center)
                 .w_full()
                 .h(30.0)
                 .px(space::S2)

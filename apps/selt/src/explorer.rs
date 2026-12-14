@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, type_};
 use rune::{
-    Color, El, FileDialogOptions, Key, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text,
+    Align, Color, El, FileDialogOptions, Key, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text,
     text_input,
 };
 use selt_runtime::workspace::{ProjectEntry, TreeNode};
@@ -161,6 +161,7 @@ fn inline_entry_card<S: 'static>(
             .key(input_key)
             .label(input_label)
             .single_line()
+            .align_y(Align::Center)
             .w_full()
             .h(24.0)
             .px(6.0)
@@ -549,6 +550,7 @@ pub fn files_panel<S: 'static>(
                 .key("explorer-filter")
                 .label("Filter files")
                 .single_line()
+                .align_y(Align::Center)
                 .w_full()
                 .h(28.0)
                 .px(8.0)

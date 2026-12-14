@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, type_};
 use rune::{
-    Color, Cursor, El, KeyEvent, Phase, Pixels, ScrollSpec, SurfaceFit, SurfacePlace, TextEdit, Tx,
-    col, el, row, text, text_input,
+    Align, Color, Cursor, El, KeyEvent, Phase, Pixels, ScrollSpec, SurfaceFit, SurfacePlace,
+    TextEdit, Tx, col, el, row, text, text_input,
 };
 use selt_runtime::preview::WebPreviewManager;
 use selt_shared::web_preview::{HandoffDecision, PreviewPointerPhase};
@@ -267,6 +267,7 @@ pub fn web_preview_pane<S: 'static>(
                 .key("preview-url-input")
                 .label("Preview URL")
                 .single_line()
+                .align_y(Align::Center)
                 .grow(1.0)
                 .min_w(0.0)
                 .color(p.text)
@@ -478,11 +479,11 @@ pub fn web_preview_pane<S: 'static>(
                                     .key("preview-errors-note")
                                     .label("Error note for terminal")
                                     .single_line()
+                                    .align_y(Align::Center)
                                     .grow(1.0)
                                     .min_w(0.0)
                                     .h(28.0)
                                     .px(8.0)
-                                    .py(5.0)
                                     .radius(6.0)
                                     .fill(p.bg)
                                     .border(1.0, p.border)
@@ -584,11 +585,11 @@ pub fn web_preview_pane<S: 'static>(
                                     .key("preview-selection-note")
                                     .label("Selection note")
                                     .single_line()
+                                    .align_y(Align::Center)
                                     .grow(1.0)
                                     .min_w(0.0)
                                     .h(28.0)
                                     .px(8.0)
-                                    .py(5.0)
                                     .radius(6.0)
                                     .fill(p.bg)
                                     .border(1.0, p.border)
