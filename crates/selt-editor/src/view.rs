@@ -23,6 +23,7 @@ pub struct EditorHooks<S: 'static> {
     pub on_close_tab: TabActionHook<S>,
     pub on_save_active: EditorTxHook<S>,
     pub on_after_edit: EditorTxHook<S>,
+    pub on_minimize: EditorTxHook<S>,
 }
 
 fn toolbar_button<S: 'static>(
@@ -171,6 +172,14 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
                 },
             ));
     }
+    let on_min = hooks.on_minimize.clone();
+    actions = actions.child(toolbar_button(
+        "editor-minimize",
+        "–",
+        false,
+        p,
+        move |s: &mut S, tx: &mut Tx| on_min(s, tx),
+    ));
 
     row()
         .key("editor-tabs")
@@ -569,6 +578,7 @@ mod tests {
             on_after_edit: Rc::new(|s, _| {
                 s.editor.sync_dirty_after_edit();
             }),
+            on_minimize: Rc::new(|_, _| {}),
         }
     }
 

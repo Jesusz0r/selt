@@ -37,6 +37,7 @@ pub struct PreviewHooks<S: 'static> {
     pub on_close_tab: PreviewIdxHook<S>,
     pub on_new_tab: PreviewStrHook<S>,
     pub on_switch_to_editor: PreviewTxHook<S>,
+    pub on_minimize: PreviewTxHook<S>,
     pub get_url_mut: PreviewEditMutHook<S>,
     pub on_navigate: PreviewTxHook<S>,
     pub on_back: PreviewTxHook<S>,
@@ -188,6 +189,7 @@ pub fn web_preview_pane<S: 'static>(
 
     let on_new = hooks.on_new_tab.clone();
     let on_switch_ed = hooks.on_switch_to_editor.clone();
+    let on_min = hooks.on_minimize.clone();
     let header = row()
         .key("preview-tabs")
         .w_full()
@@ -214,6 +216,15 @@ pub fn web_preview_pane<S: 'static>(
             false,
             p,
             on_switch_ed,
+        ))
+        .child(toolbar_btn(
+            "preview-minimize",
+            "–",
+            "Minimize preview",
+            false,
+            false,
+            p,
+            on_min,
         ));
 
     // 2. Navigation & inspector toolbar (36px)

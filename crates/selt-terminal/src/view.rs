@@ -31,6 +31,7 @@ pub struct TerminalHooks<S: 'static> {
     pub on_wheel: TerminalWheelHook<S>,
     pub on_key: TerminalKeyHook<S>,
     pub on_paste: TerminalArgHook<S, String>,
+    pub on_minimize: TerminalTxHook<S>,
 }
 
 fn activity_color(status: ActivityStatus, p: SeltPalette) -> Color {
@@ -110,6 +111,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
 
     let on_new = hooks.on_new_tab.clone();
     let on_find = hooks.on_toggle_find.clone();
+    let on_min = hooks.on_minimize.clone();
 
     row()
         .key("terminal-tabs")
@@ -140,6 +142,14 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                     false,
                     p,
                     on_new,
+                ))
+                .child(icon_btn(
+                    "terminal-minimize",
+                    "–",
+                    "Minimize terminal",
+                    false,
+                    p,
+                    on_min,
                 )),
         )
 }
@@ -424,6 +434,7 @@ mod tests {
             }),
             on_key: Rc::new(|s, ev, _| s.mgr.send_key(ev)),
             on_paste: Rc::new(|s, txt, _| s.mgr.send_paste(&txt)),
+            on_minimize: Rc::new(|_, _| {}),
         }
     }
 

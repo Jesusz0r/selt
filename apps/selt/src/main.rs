@@ -3,18 +3,22 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod commands;
 mod explorer;
+mod layout;
+mod menu;
 mod palette;
 mod preview;
 mod theme;
 mod topbar;
 
+#[cfg(test)]
+mod tests;
+
 use std::rc::Rc;
 
-use rune::tok::{TextStyle, space, type_};
 use rune::{
-    App, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Titlebar, Tx, Waker, col, el, row,
-    spacer, text,
+    App, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Titlebar, Tx, Waker, col, row,
 };
 use selt_editor::view::{EditorHooks, editor_pane};
 use selt_shared::preferences::ThemeId;
@@ -24,76 +28,12 @@ use selt_terminal::view::{TerminalHooks, terminal_pane};
 
 use app::AppState;
 use explorer::{ExplorerHooks, ExplorerProps, files_panel, project_rail};
+use layout::{explorer_divider, main_split_divider, status_bar, wrap_split_pane};
+use menu::{attach_native_menus, matches_chord};
 use palette::{PaletteHooks, PaletteMode, palette_overlay};
 use preview::{PreviewHooks, PreviewProps, web_preview_pane};
-use theme::{SeltPalette, palette};
+use theme::palette;
 use topbar::{TOPBAR_HEIGHT, TopbarHooks, TopbarProps, topbar, topbar_popovers};
-
-fn status_bar(state: &AppState, p: SeltPalette) -> El {
-    let mono = TextStyle::new(11.0, 400.0).mono();
-    let mut left = row().grow(1.0).min_w(0.0).center_y().gap(10.0);
-
-    if !state.show_explorer {
-        left = left.child(
-            el().key("restore-explorer")
-                .role("button")
-                .label("Show explorer")
-                .focusable(true)
-                .h(18.0)
-                .px(space::S2)
-                .center()
-                .radius(5.0)
-                .fill(p.bg_panel)
-                .hover(p.bg_raised)
-                .border(1.0, p.border)
-                .on_press(|s: &mut AppState| s.show_explorer = true)
-                .child(
-                    text("Explorer")
-                        .font(type_::LABEL)
-                        .color(p.text)
-                        .a11y_hidden(),
-                ),
-        );
-    }
-
-    let cwd_or_status = state.status_message.clone().unwrap_or_else(|| {
-        state
-            .workspace
-            .active_project()
-            .map(|proj| proj.root.to_string_lossy().to_string())
-            .unwrap_or_else(|| "No folder open".to_string())
-    });
-
-    left = left.child(text(cwd_or_status).font(mono).color(p.text_dim).truncate());
-
-    let working = state.terminals.activity.working_count();
-    let attention = state.terminals.activity.attention_items().len();
-    let activity_label = if attention > 0 {
-        format!("{attention} blocked")
-    } else if working > 0 {
-        format!("{working} working")
-    } else {
-        "idle".to_string()
-    };
-    let activity_color = if attention > 0 {
-        p.yellow
-    } else if working > 0 {
-        p.accent
-    } else {
-        p.text_dim
-    };
-
-    row()
-        .key("status-bar")
-        .w_full()
-        .h(24.0)
-        .px(6.0)
-        .center_y()
-        .gap(10.0)
-        .child(left)
-        .child(spacer())
-        .child(text(activity_label).font(mono).color(activity_color))
-}
 
 fn explorer_hooks() -> ExplorerHooks<AppState> {
     ExplorerHooks {
@@ -103,13 +43,7 @@ fn explorer_hooks() -> ExplorerHooks<AppState> {
             }
         }),
         on_hide_explorer: Rc::new(|s, _| s.show_explorer = false),
-        on_select_project: Rc::new(|s, idx, _| {
-            if s.workspace.set_active(idx) {
-                s.expanded_dirs.clear();
-                s.refresh_active_branch();
-                s.refresh_tree();
-            }
-        }),
+        on_select_project: Rc::new(|s, idx, _| s.select_project_index(idx)),
         on_close_project: Rc::new(|s, idx, _| {
             s.workspace.close_project(idx);
             s.sync_watcher_roots();
@@ -119,10 +53,7 @@ fn explorer_hooks() -> ExplorerHooks<AppState> {
         get_filter_mut: Rc::new(|s| &mut s.explorer_filter),
         on_filter_change: Rc::new(|s, _| s.refresh_tree()),
         on_refresh_tree: Rc::new(|s, _| s.refresh_tree()),
-        on_start_new_entry: Rc::new(|s, kind, _| {
-            s.new_entry_kind = Some(kind);
-            s.new_entry_input = TextEdit::new("");
-        }),
+        on_start_new_entry: Rc::new(|s, kind, _| s.start_new_entry(kind)),
         get_new_entry_mut: Rc::new(|s| &mut s.new_entry_input),
         on_confirm_new_entry: Rc::new(|s, _| s.create_new_entry()),
         on_cancel_new_entry: Rc::new(|s, _| {
@@ -141,26 +72,21 @@ fn explorer_hooks() -> ExplorerHooks<AppState> {
 
 fn topbar_hooks() -> TopbarHooks<AppState> {
     TopbarHooks {
-        on_toggle_explorer: Rc::new(|s, _| s.show_explorer = !s.show_explorer),
-        on_open_palette: Rc::new(|s, _| {
+        on_toggle_explorer: Rc::new(|s, tx| s.run_command("toggle-explorer", tx)),
+        on_open_palette: Rc::new(|s, tx| {
             s.attention_open = false;
             s.settings_open = false;
-            let root = s.active_root();
-            s.palette.open_with(PaletteMode::Commands, root.as_deref());
+            s.run_command("command-palette", tx);
         }),
-        on_toggle_attention: Rc::new(|s, _| {
-            s.settings_open = false;
-            s.attention_open = !s.attention_open;
-        }),
-        on_toggle_preview: Rc::new(|s, _| s.show_preview = !s.show_preview),
-        on_toggle_editor: Rc::new(|s, _| {
-            if s.show_preview {
-                s.show_preview = false;
-                s.show_editor = true;
-            } else {
-                s.show_editor = !s.show_editor;
+        on_toggle_attention: Rc::new(|s, tx| s.run_command("attention", tx)),
+        on_toggle_preview: Rc::new(|s, _| {
+            s.terminal_fullscreen = false;
+            s.show_preview = !s.show_preview;
+            if !s.show_preview && !s.show_editor && !s.show_terminal {
+                s.show_terminal = true;
             }
         }),
+        on_toggle_editor: Rc::new(|s, tx| s.run_command("toggle-editor", tx)),
         on_toggle_settings: Rc::new(|s, _| {
             s.attention_open = false;
             s.settings_open = !s.settings_open;
@@ -174,9 +100,7 @@ fn topbar_hooks() -> TopbarHooks<AppState> {
                 ColorScheme::Dark
             });
         }),
-        on_select_layout: Rc::new(|s, layout, _| {
-            s.terminals.layout = layout;
-        }),
+        on_select_layout: Rc::new(|s, layout, _| s.set_terminal_layout(layout)),
         on_close_popovers: Rc::new(|s, _| {
             s.attention_open = false;
             s.settings_open = false;
@@ -202,6 +126,7 @@ fn editor_hooks() -> EditorHooks<AppState> {
         }),
         on_save_active: Rc::new(|s, _| s.save_active_file()),
         on_after_edit: Rc::new(|s, _| s.on_after_editor_edit()),
+        on_minimize: Rc::new(|s, _| s.minimize_editor()),
     }
 }
 
@@ -257,6 +182,7 @@ fn terminal_hooks() -> TerminalHooks<AppState> {
         }),
         on_key: Rc::new(|s, ev, _| s.terminals.send_key(ev)),
         on_paste: Rc::new(|s, txt, _| s.terminals.send_paste(&txt)),
+        on_minimize: Rc::new(|s, _| s.minimize_terminal()),
     }
 }
 
@@ -275,6 +201,7 @@ fn preview_hooks() -> PreviewHooks<AppState> {
             s.show_preview = false;
             s.show_editor = true;
         }),
+        on_minimize: Rc::new(|s, _| s.minimize_editor()),
         get_url_mut: Rc::new(|s| &mut s.preview_url_input),
         on_navigate: Rc::new(|s, _| {
             let url = s.preview_url_input.text.clone();
@@ -443,7 +370,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let mut workspace = row().w_full().grow(1.0).min_h(0.0).gap(6.0);
 
-    if state.show_explorer {
+    if !state.terminal_fullscreen {
         let ex_props = ExplorerProps {
             projects: state.workspace.projects(),
             active_project: state.workspace.active_index(),
@@ -457,17 +384,22 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             working_count,
         };
         let ex_hooks = explorer_hooks();
-        workspace = workspace
-            .child(project_rail(&ex_props, p, &ex_hooks))
-            .child(files_panel(&ex_props, p, &ex_hooks));
+        workspace = workspace.child(project_rail(&ex_props, p, &ex_hooks));
+        if state.show_explorer {
+            workspace = workspace
+                .child(files_panel(&ex_props, state.explorer_width, p, &ex_hooks))
+                .child(explorer_divider(p));
+        }
     }
 
-    let term_el = if state.show_terminal {
+    let term_el = if state.show_terminal || state.terminal_fullscreen {
         Some(terminal_pane(state, state.prefs.theme, &terminal_hooks()))
     } else {
         None
     };
-    let ed_el = if state.show_preview {
+    let ed_el = if state.terminal_fullscreen {
+        None
+    } else if state.show_preview {
         Some(web_preview_pane(
             PreviewProps {
                 previews: &state.previews,
@@ -487,33 +419,49 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         None
     };
 
-    let mut panes = match state.terminals.layout {
-        TerminalLayout::Left | TerminalLayout::Right => row(),
-        TerminalLayout::Top | TerminalLayout::Bottom => col(),
-    }
-    .key("main-panes")
-    .grow(1.0)
-    .min_w(0.0)
-    .min_h(0.0)
-    .h_full()
-    .gap(6.0);
+    let is_horizontal = matches!(
+        state.terminals.layout,
+        TerminalLayout::Left | TerminalLayout::Right
+    );
+    let mut panes = if is_horizontal { row() } else { col() }
+        .key("main-panes")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .gap(2.0)
+        .on_layout_tx(|s: &mut AppState, rect: [f32; 4], _| {
+            s.main_panes_span = [rect[2], rect[3]];
+        });
 
-    match state.terminals.layout {
-        TerminalLayout::Left | TerminalLayout::Top => {
-            if let Some(t) = term_el {
-                panes = panes.child(t);
-            }
-            if let Some(e) = ed_el {
-                panes = panes.child(e);
-            }
+    if state.terminal_fullscreen {
+        if let Some(t) = term_el {
+            panes = panes.child(wrap_split_pane(is_horizontal, 100.0, t));
         }
-        TerminalLayout::Right | TerminalLayout::Bottom => {
-            if let Some(e) = ed_el {
-                panes = panes.child(e);
+    } else {
+        let ratio = state.split_ratio.clamp(0.20, 0.80);
+        match (term_el, ed_el) {
+            (Some(t), Some(e)) => {
+                let (first_el, second_el) = match state.terminals.layout {
+                    TerminalLayout::Left | TerminalLayout::Top => (t, e),
+                    TerminalLayout::Right | TerminalLayout::Bottom => (e, t),
+                };
+                panes = panes
+                    .child(wrap_split_pane(is_horizontal, ratio * 100.0, first_el))
+                    .child(main_split_divider(is_horizontal, p))
+                    .child(wrap_split_pane(
+                        is_horizontal,
+                        (1.0 - ratio) * 100.0,
+                        second_el,
+                    ));
             }
-            if let Some(t) = term_el {
-                panes = panes.child(t);
+            (Some(t), None) => {
+                panes = panes.child(wrap_split_pane(is_horizontal, 100.0, t));
             }
+            (None, Some(e)) => {
+                panes = panes.child(wrap_split_pane(is_horizontal, 100.0, e));
+            }
+            (None, None) => {}
         }
     }
     workspace = workspace.child(panes);
@@ -561,7 +509,33 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
-fn handle_global_key(state: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bool {
+pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
+    ("mod+comma", "open-settings"),
+    ("mod+o", "open-folder"),
+    ("mod+alt+shift+n", "new-folder"),
+    ("mod+alt+n", "new-file"),
+    ("mod+alt+s", "save-all"),
+    ("mod+s", "save"),
+    ("mod+k", "command-palette"),
+    ("mod+p", "quick-open"),
+    ("mod+alt+f", "content-search"),
+    ("mod+alt+a", "attention"),
+    ("mod+shift+f", "fullscreen"),
+    ("mod+shift+l", "open-web-preview"),
+    ("mod+shift+e", "toggle-terminal"),
+    ("mod+e", "toggle-editor"),
+    ("mod+b", "toggle-explorer"),
+    ("mod+t", "new-terminal"),
+    ("mod+shift+w", "close-terminal"),
+    ("mod+period", "abort-terminal"),
+    ("mod+f", "terminal-find"),
+    ("mod+shift+bracketright", "next-project"),
+    ("mod+shift+bracketleft", "previous-project"),
+    ("ctrl+shift+tab", "previous-terminal"),
+    ("ctrl+tab", "next-terminal"),
+];
+
+fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, Key::Escape) {
         if state.palette.open {
             state.palette.close();
@@ -576,53 +550,25 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bo
             state.new_entry_kind = None;
             return true;
         }
+        if state.terminal_fullscreen {
+            state.terminal_fullscreen = false;
+            return true;
+        }
         return false;
     }
-    if event.is_command('k') {
-        state.attention_open = false;
-        state.settings_open = false;
-        let root = state.active_root();
-        state
-            .palette
-            .open_with(PaletteMode::Commands, root.as_deref());
-        return true;
-    }
-    if event.is_command('p') {
-        state.attention_open = false;
-        state.settings_open = false;
-        let root = state.active_root();
-        state
-            .palette
-            .open_with(PaletteMode::QuickOpen, root.as_deref());
-        return true;
-    }
-    if event.is_command('f') && event.mods.alt {
-        state.attention_open = false;
-        state.settings_open = false;
-        let root = state.active_root();
-        state
-            .palette
-            .open_with(PaletteMode::ContentSearch, root.as_deref());
-        return true;
-    }
-    if event.is_command('s') {
-        state.save_active_file();
-        return true;
-    }
-    if event.is_command('b') && event.mods.shift {
-        state.show_preview = !state.show_preview;
-        return true;
-    }
-    if event.is_command('b') {
-        state.show_explorer = !state.show_explorer;
-        return true;
-    }
-    if event.is_command('t') {
-        let cwd = state.default_terminal_cwd();
-        if state.terminals.spawn_shell(cwd).is_ok() {
-            state.show_terminal = true;
+
+    for &(chord, cmd) in GLOBAL_KEY_COMMANDS {
+        if matches_chord(chord, event, tx) {
+            state.run_command(cmd, tx);
+            return true;
         }
-        return true;
+    }
+    for n in 1..=9 {
+        let chord = format!("ctrl+{n}");
+        if matches_chord(&chord, event, tx) {
+            state.select_project_index(n - 1);
+            return true;
+        }
     }
     false
 }
@@ -668,320 +614,7 @@ fn main() {
         ],
         ..AppSpec::new("Selt", (1440.0, 900.0), AppState::from_cli_args, view)
     };
-    App::new(spec).titlebar(Titlebar::new(TOPBAR_HEIGHT)).run();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::explorer::NewEntryKind;
-    use rune::{Env, Runtime};
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "selt-ui-{prefix}-{}-{}",
-            std::process::id(),
-            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        fs::canonicalize(&dir).unwrap()
-    }
-
-    fn test_runtime_with(state: AppState) -> Runtime<AppState> {
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(state, view, (1280.0, 800.0), env);
-        rt.frame(0.0);
-        rt
-    }
-
-    fn test_runtime() -> Runtime<AppState> {
-        let data_dir = temp_dir("state");
-        test_runtime_with(AppState::with_data_dir(data_dir))
-    }
-
-    #[test]
-    fn default_layout_renders_all_primary_panes() {
-        let rt = test_runtime();
-        assert!(rt.presented("topbar").is_some());
-        assert!(rt.presented("project-rail").is_some());
-        assert!(rt.presented("files-panel").is_some());
-        assert!(rt.presented("terminal-pane").is_some());
-        assert!(rt.presented("editor-pane").is_some());
-        assert!(rt.presented("status-bar").is_some());
-    }
-
-    #[test]
-    fn clicking_theme_pill_switches_active_theme() {
-        let mut rt = test_runtime();
-        rt.click("topbar-settings");
-        assert!(rt.find("settings-popover").is_some());
-        rt.click("theme-light");
-        assert_eq!(rt.state.prefs.theme, ThemeId::Light);
-    }
-
-    #[test]
-    fn omnibar_opens_command_palette() {
-        let mut rt = test_runtime();
-        rt.click("topbar-omnibar");
-        assert!(rt.state.palette.open);
-        assert!(rt.find("command-palette").is_some());
-    }
-
-    #[test]
-    fn toggle_and_restore_explorer_updates_project_rail() {
-        let mut rt = test_runtime();
-        rt.click("toggle-explorer");
-        assert!(!rt.state.show_explorer);
-        assert!(rt.find("project-rail").is_none());
-        assert!(rt.find("files-panel").is_none());
-
-        rt.click("restore-explorer");
-        assert!(rt.state.show_explorer);
-        assert!(rt.find("project-rail").is_some());
-        assert!(rt.find("files-panel").is_some());
-    }
-
-    #[test]
-    fn open_project_explorer_edit_and_save_round_trip() {
-        let data_dir = temp_dir("edit-data");
-        let proj = temp_dir("edit-proj");
-        fs::write(proj.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
-
-        let mut state = AppState::with_data_dir(data_dir.clone());
-        state.open_project_dir(&proj).unwrap();
-
-        let mut rt = test_runtime_with(state);
-        rt.click("tree-file-lib.rs");
-
-        assert_eq!(
-            rt.state.editor.active_tab().map(|t| t.rel_path.as_str()),
-            Some("lib.rs")
-        );
-
-        rt.update(|s, _| {
-            s.editor.active_text_edit_mut().unwrap().text = "pub fn v() -> i32 { 2 }\n".into();
-            s.on_after_editor_edit();
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(rt.state.editor.active_tab().unwrap().dirty);
-
-        rt.click("editor-save");
-
-        assert!(!rt.state.editor.active_tab().unwrap().dirty);
-        assert_eq!(
-            fs::read_to_string(proj.join("lib.rs")).unwrap(),
-            "pub fn v() -> i32 { 2 }\n"
-        );
-
-        let _ = fs::remove_dir_all(&data_dir);
-        let _ = fs::remove_dir_all(&proj);
-    }
-
-    #[test]
-    fn explorer_filter_narrows_tree() {
-        let data_dir = temp_dir("filter-data");
-        let proj = temp_dir("filter-proj");
-        fs::write(proj.join("alpha.rs"), "").unwrap();
-        fs::write(proj.join("beta.txt"), "").unwrap();
-
-        let mut state = AppState::with_data_dir(data_dir.clone());
-        state.open_project_dir(&proj).unwrap();
-
-        let mut rt = test_runtime_with(state);
-        assert!(rt.find("tree-file-alpha.rs").is_some());
-        assert!(rt.find("tree-file-beta.txt").is_some());
-
-        rt.update(|s, _| {
-            s.explorer_filter.text = "alpha".into();
-            s.refresh_tree();
-        });
-        rt.frame(1.0 / 60.0);
-
-        assert!(rt.find("tree-file-alpha.rs").is_some());
-        assert!(rt.find("tree-file-beta.txt").is_none());
-
-        let _ = fs::remove_dir_all(&data_dir);
-        let _ = fs::remove_dir_all(&proj);
-    }
-
-    #[test]
-    fn command_palette_opens_and_executes_command() {
-        let data_dir = temp_dir("pal-data");
-        let mut state = AppState::with_data_dir(data_dir.clone());
-        state.palette.open_with(PaletteMode::Commands, None);
-
-        let mut rt = test_runtime_with(state);
-        rt.update(|s, _| {
-            s.palette.query.text = "toggle terminal".into();
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find("command-palette").is_some());
-        assert!(rt.find("palette-cmd-toggle-terminal").is_some());
-
-        rt.click("palette-cmd-toggle-terminal");
-
-        assert!(!rt.state.palette.open);
-        assert!(!rt.state.show_terminal);
-        assert!(rt.find("command-palette").is_none());
-
-        let _ = fs::remove_dir_all(&data_dir);
-    }
-
-    #[test]
-    fn terminal_layout_switch_and_find_bar_via_command_palette() {
-        let data_dir = temp_dir("term-layout-data");
-        let mut state = AppState::with_data_dir(data_dir.clone());
-        state.seed_workspace_scene();
-        state.palette.open_with(PaletteMode::Commands, None);
-
-        let mut rt = test_runtime_with(state);
-        assert_eq!(rt.state.terminals.layout, TerminalLayout::Left);
-
-        rt.update(|s, _| {
-            s.palette.query.text = "terminal right".into();
-        });
-        rt.frame(1.0 / 60.0);
-        rt.click("palette-cmd-layout-terminal-right");
-        assert_eq!(rt.state.terminals.layout, TerminalLayout::Right);
-
-        rt.update(|s, _| {
-            s.palette.open_with(PaletteMode::Commands, None);
-            s.palette.query.text = "find in terminal".into();
-        });
-        rt.frame(1.0 / 60.0);
-        rt.click("palette-cmd-terminal-find");
-        assert!(rt.state.terminals.find_open);
-        assert!(rt.find("terminal-find-bar").is_some());
-
-        let _ = fs::remove_dir_all(&data_dir);
-    }
-
-    #[test]
-    fn create_new_entry_respects_active_write_lease() {
-        let data_dir = temp_dir("lease-data");
-        let proj = temp_dir("lease-proj");
-
-        let mut state = AppState::with_data_dir(data_dir.clone());
-        state.open_project_dir(&proj).unwrap();
-
-        let lease = state.leases.acquire(&proj, "agent-term-1").unwrap();
-        state.new_entry_kind = Some(NewEntryKind::File);
-        state.new_entry_input.text = "blocked.rs".into();
-        state.create_new_entry();
-
-        assert!(!proj.join("blocked.rs").exists());
-        assert!(
-            state
-                .status_message
-                .as_deref()
-                .is_some_and(|m| m.contains("write lease already held"))
-        );
-
-        assert!(state.leases.release(&lease));
-        state.create_new_entry();
-        assert!(proj.join("blocked.rs").exists());
-
-        let _ = fs::remove_dir_all(&data_dir);
-        let _ = fs::remove_dir_all(&proj);
-    }
-
-    #[test]
-    fn web_preview_scene_controls_viewport_inspect_errors_handoff_and_send() {
-        let mut state = AppState::with_data_dir(temp_dir("preview-scene"));
-        state.seed_preview_scene();
-        let mut rt = test_runtime_with(state);
-
-        assert!(rt.presented("web-preview-pane").is_some());
-        assert!(rt.presented("preview-handoff-bar").is_some());
-        assert!(rt.presented("preview-picked-bar").is_some());
-        assert!(rt.presented("preview-canvas").is_some());
-
-        rt.click("preview-viewport");
-        assert_eq!(
-            rt.state.previews.active_session().unwrap().state.viewport,
-            selt_shared::web_preview::WebPreviewViewport::Tablet
-        );
-
-        rt.click("preview-inspect");
-        assert!(!rt.state.previews.active_session().unwrap().state.inspect);
-
-        rt.click("preview-errors-toggle");
-        assert!(rt.state.preview_errors_open);
-        assert!(rt.presented("preview-errors-drawer").is_some());
-
-        rt.click("preview-send-errors");
-        let err_draft = rt.state.last_preview_draft.as_deref().unwrap();
-        assert!(err_draft.starts_with(selt_shared::web_preview::PREVIEW_ERRORS_HEADER));
-
-        rt.click("preview-handoff-cancel");
-        assert!(
-            rt.state
-                .previews
-                .active_session()
-                .unwrap()
-                .state
-                .handoff
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn command_palette_opens_web_preview() {
-        let mut state = AppState::with_data_dir(temp_dir("preview-cmd"));
-        state.palette.open_with(PaletteMode::Commands, None);
-        let mut rt = test_runtime_with(state);
-
-        rt.update(|s, _| {
-            s.palette.query.text = "open web preview".into();
-        });
-        rt.frame(1.0 / 60.0);
-        rt.click("palette-cmd-open-web-preview");
-        assert!(rt.state.show_preview);
-        assert!(rt.presented("web-preview-pane").is_some());
-    }
-
-    #[test]
-    fn preview_url_input_is_not_overwritten_by_polling() {
-        let mut state = AppState::with_data_dir(temp_dir("preview-url-edit"));
-        state.seed_preview_scene();
-        let mut rt = test_runtime_with(state);
-
-        rt.update(|s, _| {
-            s.preview_url_input.text = "http://localhost:5173".into();
-            s.poll_background();
-        });
-        rt.frame(1.0 / 60.0);
-
-        assert_eq!(rt.state.preview_url_input.text, "http://localhost:5173");
-    }
-
-    #[test]
-    fn opening_file_while_preview_active_switches_back_to_editor() {
-        let data_dir = temp_dir("preview-open-file-data");
-        let proj = temp_dir("preview-open-file-proj");
-        fs::write(proj.join("app.rs"), "fn main() {}\n").unwrap();
-
-        let mut state = AppState::with_data_dir(data_dir.clone());
-        state.open_project_dir(&proj).unwrap();
-        state.show_preview = true;
-
-        let mut rt = test_runtime_with(state);
-        assert!(rt.presented("web-preview-pane").is_some());
-
-        rt.click("tree-file-app.rs");
-        assert!(!rt.state.show_preview);
-        assert!(rt.state.show_editor);
-        assert!(rt.presented("editor-pane").is_some());
-
-        let _ = fs::remove_dir_all(&data_dir);
-        let _ = fs::remove_dir_all(&proj);
-    }
+    attach_native_menus(App::new(spec))
+        .titlebar(Titlebar::new(TOPBAR_HEIGHT))
+        .run();
 }

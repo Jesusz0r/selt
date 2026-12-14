@@ -1,0 +1,178 @@
+//! Resizable workbench dividers, split wrappers, and statusbar restore pills.
+
+use rune::tok::{TextStyle, space, type_};
+use rune::{Cursor, El, Phase, el, row, spacer, text};
+
+use crate::app::AppState;
+use crate::theme::SeltPalette;
+
+pub(crate) fn explorer_divider(p: SeltPalette) -> El {
+    el().key("explorer-divider")
+        .role("separator")
+        .label("Resize files drawer")
+        .w(6.0)
+        .h_full()
+        .center()
+        .cursor(Cursor::ResizeColumn)
+        .hover(p.bg_raised)
+        .on_drag(|s: &mut AppState, drag, _| match drag.phase {
+            Phase::Down => s.drag_start_explorer_w = s.explorer_width,
+            Phase::Move => {
+                s.explorer_width = (s.drag_start_explorer_w + drag.dx).clamp(160.0, 480.0);
+            }
+            Phase::Up if drag.clicks >= 2 => {
+                s.explorer_width = 224.0;
+            }
+            Phase::Up => {}
+        })
+        .child(el().w(2.0).h(28.0).radius(1.0).fill(p.border))
+}
+
+pub(crate) fn main_split_divider(is_horizontal: bool, p: SeltPalette) -> El {
+    let base = el()
+        .key("main-split-divider")
+        .role("separator")
+        .label("Resize panes")
+        .center()
+        .hover(p.bg_raised)
+        .on_drag(move |s: &mut AppState, drag, _| match drag.phase {
+            Phase::Down => s.drag_start_split_ratio = s.split_ratio,
+            Phase::Move => {
+                let (delta, span) = if is_horizontal {
+                    (drag.dx, s.main_panes_span[0])
+                } else {
+                    (drag.dy, s.main_panes_span[1])
+                };
+                let usable = span.max(100.0);
+                s.split_ratio = (s.drag_start_split_ratio + delta / usable).clamp(0.20, 0.80);
+            }
+            Phase::Up if drag.clicks >= 2 => {
+                s.split_ratio = 0.50;
+            }
+            Phase::Up => {}
+        });
+
+    if is_horizontal {
+        base.w(6.0)
+            .h_full()
+            .cursor(Cursor::ResizeColumn)
+            .child(el().w(2.0).h(28.0).radius(1.0).fill(p.border))
+    } else {
+        base.h(6.0)
+            .w_full()
+            .cursor(Cursor::ResizeRow)
+            .child(el().h(2.0).w(28.0).radius(1.0).fill(p.border))
+    }
+}
+
+pub(crate) fn wrap_split_pane(is_horizontal: bool, weight: f32, pane: El) -> El {
+    let base = row().grow(weight).min_w(0.0).min_h(0.0).child(pane);
+    if is_horizontal {
+        base.h_full()
+    } else {
+        base.w_full()
+    }
+}
+
+fn restore_btn(
+    key: &'static str,
+    label: &'static str,
+    a11y_label: &'static str,
+    p: SeltPalette,
+    on_press: fn(&mut AppState),
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(a11y_label)
+        .focusable(true)
+        .h(18.0)
+        .px(space::S2)
+        .center()
+        .radius(5.0)
+        .fill(p.bg_panel)
+        .hover(p.bg_raised)
+        .border(1.0, p.border)
+        .on_press(on_press)
+        .child(text(label).font(type_::LABEL).color(p.text).a11y_hidden())
+}
+
+pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
+    let mono = TextStyle::new(11.0, 400.0).mono();
+    let mut left = row().grow(1.0).min_w(0.0).center_y().gap(6.0);
+
+    if state.terminal_fullscreen {
+        left = left.child(restore_btn(
+            "restore-fullscreen",
+            "Exit Fullscreen",
+            "Exit terminal fullscreen",
+            p,
+            |s| s.terminal_fullscreen = false,
+        ));
+    } else {
+        if !state.show_explorer {
+            left = left.child(restore_btn(
+                "restore-explorer",
+                "Files",
+                "Show files drawer",
+                p,
+                |s| s.show_explorer = true,
+            ));
+        }
+        if !state.show_terminal {
+            left = left.child(restore_btn(
+                "restore-terminal",
+                "Terminal",
+                "Show terminal pane",
+                p,
+                |s| s.show_terminal = true,
+            ));
+        }
+        if !state.show_editor && !state.show_preview {
+            left = left.child(restore_btn(
+                "restore-editor",
+                "Editor",
+                "Show editor pane",
+                p,
+                |s| s.show_editor = true,
+            ));
+        }
+    }
+
+    let cwd_or_status = state.status_message.clone().unwrap_or_else(|| {
+        state
+            .workspace
+            .active_project()
+            .map(|proj| proj.root.to_string_lossy().to_string())
+            .unwrap_or_else(|| "No folder open".to_string())
+    });
+
+    left = left.child(text(cwd_or_status).font(mono).color(p.text_dim).truncate());
+
+    let working = state.terminals.activity.working_count();
+    let attention = state.terminals.activity.attention_items().len();
+    let activity_label = if attention > 0 {
+        format!("{attention} blocked")
+    } else if working > 0 {
+        format!("{working} working")
+    } else {
+        "idle".to_string()
+    };
+    let activity_color = if attention > 0 {
+        p.yellow
+    } else if working > 0 {
+        p.accent
+    } else {
+        p.text_dim
+    };
+
+    row()
+        .key("status-bar")
+        .w_full()
+        .h(24.0)
+        .px(6.0)
+        .center_y()
+        .gap(10.0)
+        .child(left)
+        .child(spacer())
+        .child(text(activity_label).font(mono).color(activity_color))
+}

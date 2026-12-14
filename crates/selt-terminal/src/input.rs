@@ -49,6 +49,15 @@ pub fn encode_key_event(event: &KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
     if event.mods.logo || matches!(event.key, Key::Command(_)) {
         return None;
     }
+    if event.mods.ctrl && matches!(event.key, Key::Tab) {
+        return None;
+    }
+    if event.mods.ctrl
+        && !event.mods.alt
+        && matches!(&event.key, Key::Text(s) if s.len() == 1 && matches!(s.as_bytes()[0], b'1'..=b'9'))
+    {
+        return None;
+    }
 
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let mods = xterm_mod_code(event);
@@ -172,6 +181,15 @@ mod tests {
         cmd.logo = true;
         assert_eq!(
             encode_key_event(&ev(Key::Command('k'), cmd), TermMode::empty()),
+            None
+        );
+
+        assert_eq!(
+            encode_key_event(&ev(Key::Tab, ctrl), TermMode::empty()),
+            None
+        );
+        assert_eq!(
+            encode_key_event(&ev(Key::Text("1".into()), ctrl), TermMode::empty()),
             None
         );
 

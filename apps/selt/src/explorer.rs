@@ -335,6 +335,7 @@ pub fn project_rail<S: 'static>(
 
 pub fn files_panel<S: 'static>(
     props: &ExplorerProps<'_>,
+    width: f32,
     p: SeltPalette,
     hooks: &ExplorerHooks<S>,
 ) -> El {
@@ -394,7 +395,7 @@ pub fn files_panel<S: 'static>(
 
     let mut panel = col()
         .key("files-panel")
-        .w(224.0)
+        .w(width)
         .h_full()
         .min_h(0.0)
         .radius(10.0)

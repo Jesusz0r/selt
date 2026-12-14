@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rune::{Pixels, TextEdit, Tx, Waker};
+use rune::{Pixels, TextEdit, Waker};
 use selt_editor::kit::{MediaKind, classify_media};
 use selt_editor::model::{EditorContent, EditorDiagnostic};
 use selt_editor::tabs::EditorState;
@@ -16,10 +16,10 @@ use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 use selt_runtime::watcher::ProjectWatcher;
 use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_rel_path};
 use selt_shared::preferences::{AppPreferences, default_app_preferences};
-use selt_terminal::state::{TerminalLayout, TerminalManager};
+use selt_terminal::state::TerminalManager;
 
 use crate::explorer::NewEntryKind;
-use crate::palette::{PaletteMode, PaletteState};
+use crate::palette::PaletteState;
 
 const MAX_TREE_ENTRIES: usize = 2_000;
 
@@ -60,6 +60,12 @@ pub(crate) struct AppState {
     pub(crate) show_terminal: bool,
     pub(crate) show_editor: bool,
     pub(crate) show_preview: bool,
+    pub(crate) terminal_fullscreen: bool,
+    pub(crate) explorer_width: f32,
+    pub(crate) split_ratio: f32,
+    pub(crate) main_panes_span: [f32; 2],
+    pub(crate) drag_start_explorer_w: f32,
+    pub(crate) drag_start_split_ratio: f32,
     pub(crate) attention_open: bool,
     pub(crate) settings_open: bool,
     pub(crate) status_message: Option<String>,
@@ -109,6 +115,12 @@ impl AppState {
             show_terminal: true,
             show_editor: true,
             show_preview: false,
+            terminal_fullscreen: false,
+            explorer_width: 224.0,
+            split_ratio: 0.50,
+            main_panes_span: [1000.0, 700.0],
+            drag_start_explorer_w: 224.0,
+            drag_start_split_ratio: 0.50,
             attention_open: false,
             settings_open: false,
             status_message: None,
@@ -372,84 +384,6 @@ impl AppState {
             }
             Err(err) => {
                 self.status_message = Some(format!("Create failed: {err}"));
-            }
-        }
-    }
-
-    pub(crate) fn run_command(&mut self, cmd: &str, tx: &mut Tx) {
-        self.palette.close();
-        match cmd {
-            "toggle-explorer" => self.show_explorer = !self.show_explorer,
-            "toggle-terminal" => self.show_terminal = !self.show_terminal,
-            "toggle-editor" => self.show_editor = !self.show_editor,
-            "save" => self.save_active_file(),
-            "quick-open" => {
-                let root = self.active_root();
-                self.palette
-                    .open_with(PaletteMode::QuickOpen, root.as_deref());
-            }
-            "content-search" => {
-                let root = self.active_root();
-                self.palette
-                    .open_with(PaletteMode::ContentSearch, root.as_deref());
-            }
-            "command-palette" => {
-                let root = self.active_root();
-                self.palette
-                    .open_with(PaletteMode::Commands, root.as_deref());
-            }
-            "open-folder" => {
-                tx.open_folder(
-                    rune::FileDialogOptions {
-                        title: "Open project folder".into(),
-                        ..Default::default()
-                    },
-                    |state: &mut AppState, result, _tx| {
-                        if let Ok(Some(path)) = result {
-                            let _ = state.open_project_dir(&path);
-                        }
-                    },
-                );
-            }
-            "refresh" => self.refresh_tree(),
-            "new-terminal" => {
-                let cwd = self.default_terminal_cwd();
-                match self.terminals.spawn_shell(cwd) {
-                    Ok(id) => {
-                        self.show_terminal = true;
-                        self.status_message = Some(format!("Opened {id}"));
-                    }
-                    Err(err) => {
-                        self.status_message = Some(format!("Terminal failed: {err}"));
-                    }
-                }
-            }
-            "close-terminal" => {
-                if let Some(idx) = self.terminals.active {
-                    self.terminals.close_tab(idx);
-                }
-            }
-            "next-terminal" => self.terminals.next_tab(),
-            "previous-terminal" => self.terminals.prev_tab(),
-            "abort-terminal" => self.terminals.send_interrupt(),
-            "terminal-find" => {
-                self.show_terminal = true;
-                self.terminals.find_open = !self.terminals.find_open;
-            }
-            "layout-terminal-left" => self.terminals.layout = TerminalLayout::Left,
-            "layout-terminal-right" => self.terminals.layout = TerminalLayout::Right,
-            "layout-terminal-top" => self.terminals.layout = TerminalLayout::Top,
-            "layout-terminal-bottom" => self.terminals.layout = TerminalLayout::Bottom,
-            "open-web-preview" => {
-                self.show_preview = true;
-                if self.previews.active_session().is_none()
-                    && self.preview_url_input.text.trim().is_empty()
-                {
-                    self.preview_url_input.text = "http://localhost:3000".into();
-                }
-            }
-            _ => {
-                self.status_message = Some(format!("Command: {cmd}"));
             }
         }
     }
