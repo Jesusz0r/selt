@@ -10,7 +10,7 @@ use rune_kit_core::diff::{DiffState, DiffView};
 use rune_kit_core::{CodeEditor, Kit};
 use selt_shared::preferences::ThemeId;
 
-use crate::kit::{SeltPalette, palette, selt_kit};
+use crate::kit::{SeltPalette, code_font_family, palette, selt_kit};
 use crate::model::{EditorContent, EditorTab};
 use crate::tabs::EditorState;
 
@@ -29,6 +29,7 @@ pub struct EditorHooks<S: 'static> {
     pub on_save_active: EditorTxHook<S>,
     pub on_after_edit: EditorTxHook<S>,
     pub on_code_context_menu: EditorMenuHook<S>,
+    pub on_toggle_wrap: EditorTxHook<S>,
     pub on_minimize: EditorTxHook<S>,
 }
 
@@ -154,7 +155,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
         let save_label = if active.dirty { "Save*" } else { "Save" };
         let on_save = hooks.on_save_active.clone();
         let get_mut_diff = hooks.get_mut.clone();
-        let get_mut_wrap = hooks.get_mut.clone();
+        let on_toggle_wrap = hooks.on_toggle_wrap.clone();
         let get_mut_find = hooks.get_mut.clone();
 
         actions = actions
@@ -192,10 +193,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
                 "Wrap",
                 state.word_wrap,
                 p,
-                move |s: &mut S, _tx: &mut Tx| {
-                    let st = get_mut_wrap(s);
-                    st.word_wrap = !st.word_wrap;
-                },
+                move |s: &mut S, tx: &mut Tx| on_toggle_wrap(s, tx),
             ));
     }
     let on_min = hooks.on_minimize.clone();
@@ -350,7 +348,8 @@ fn code_body<S: 'static>(
 
     let get_mut_edit = hooks.get_mut.clone();
     let on_after_edit = hooks.on_after_edit.clone();
-    let style = TextStyle::new(f32::from(font_size), 400.0).mono();
+    let style =
+        TextStyle::new(f32::from(font_size), 400.0).family(code_font_family(&state.font_family));
 
     let editor = CodeEditor::new(edit)
         .language(language)
@@ -694,6 +693,9 @@ mod tests {
                 s.editor.sync_dirty_after_edit();
             }),
             on_code_context_menu: Rc::new(|_, _, _, _| {}),
+            on_toggle_wrap: Rc::new(|s, _| {
+                s.editor.word_wrap = !s.editor.word_wrap;
+            }),
             on_minimize: Rc::new(|_, _| {}),
         }
     }

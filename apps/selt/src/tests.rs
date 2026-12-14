@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
 
@@ -15,7 +16,7 @@ use crate::palette::PaletteMode;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn temp_dir(prefix: &str) -> PathBuf {
+pub(crate) fn temp_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "selt-ui-{prefix}-{}-{}",
         std::process::id(),
@@ -25,7 +26,7 @@ fn temp_dir(prefix: &str) -> PathBuf {
     fs::canonicalize(&dir).unwrap()
 }
 
-fn test_runtime_with(state: AppState) -> Runtime<AppState> {
+pub(crate) fn test_runtime_with(state: AppState) -> Runtime<AppState> {
     let env = Env {
         system_dark: true,
         scale: 2.0,
@@ -55,11 +56,15 @@ fn default_layout_renders_all_primary_panes() {
 
 #[test]
 fn clicking_theme_pill_switches_active_theme() {
-    let mut rt = test_runtime();
+    let data_dir = temp_dir("theme-pref");
+    let mut rt = test_runtime_with(AppState::with_data_dir(data_dir.clone()));
     rt.click("topbar-settings");
-    assert!(rt.find("settings-popover").is_some());
+    assert!(rt.find("settings-modal").is_some());
     rt.click("theme-light");
     assert_eq!(rt.state.prefs.theme, ThemeId::Light);
+    let saved = WorkspaceManager::new(data_dir.clone()).load_preferences();
+    assert_eq!(saved.theme, ThemeId::Light);
+    let _ = fs::remove_dir_all(&data_dir);
 }
 
 #[test]

@@ -11,18 +11,18 @@ mod layout;
 mod menu;
 mod palette;
 mod preview;
+mod settings;
 mod theme;
 mod topbar;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_parity;
 
 use std::rc::Rc;
 
-use rune::{
-    App, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, Phase, TextEdit, Titlebar, Tx, Waker, col,
-    row,
-};
+use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Phase, TextEdit, Titlebar, Tx, Waker, col, row};
 use selt_editor::model::EditorContent;
 use selt_editor::view::{EditorHooks, editor_pane};
 use selt_shared::preferences::ThemeId;
@@ -118,16 +118,6 @@ fn topbar_hooks() -> TopbarHooks<AppState> {
             s.attention_open = false;
             s.settings_open = !s.settings_open;
         }),
-        on_select_theme: Rc::new(|s, theme, tx| {
-            s.prefs.theme = theme;
-            let _ = s.workspace.save_preferences(&s.prefs);
-            tx.set_color_scheme(if theme == ThemeId::Light {
-                ColorScheme::Light
-            } else {
-                ColorScheme::Dark
-            });
-        }),
-        on_select_layout: Rc::new(|s, layout, _| s.set_terminal_layout(layout)),
         on_close_popovers: Rc::new(|s, _| {
             s.attention_open = false;
             s.settings_open = false;
@@ -190,6 +180,7 @@ fn editor_hooks() -> EditorHooks<AppState> {
                 y,
             ));
         }),
+        on_toggle_wrap: Rc::new(|s, _| s.update_prefs(|p| p.word_wrap = !p.word_wrap)),
         on_minimize: Rc::new(|s, _| s.minimize_editor()),
     }
 }
@@ -474,7 +465,6 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let active_file = state.editor.active_tab().map(|tab| tab.rel_path.as_str());
 
     let tb_props = TopbarProps {
-        theme: state.prefs.theme,
         chrome_insets,
         project_name,
         branch: state.active_branch.as_deref(),
@@ -485,7 +475,6 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         attention_items: &attention_items,
         attention_open: state.attention_open,
         settings_open: state.settings_open,
-        layout: state.terminals.layout,
     };
     let tb_hooks = topbar_hooks();
 
@@ -615,7 +604,6 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         })
         .child(topbar(
             TopbarProps {
-                theme: tb_props.theme,
                 chrome_insets: tb_props.chrome_insets,
                 project_name: tb_props.project_name,
                 branch: tb_props.branch,
@@ -626,7 +614,6 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 attention_items: tb_props.attention_items,
                 attention_open: tb_props.attention_open,
                 settings_open: tb_props.settings_open,
-                layout: tb_props.layout,
             },
             p,
             &tb_hooks,
@@ -635,6 +622,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
     if let Some(popover) = topbar_popovers(tb_props, p, &tb_hooks) {
         root = root.child(popover);
+    }
+    if let Some(modal) = settings::settings_overlay(state, p) {
+        root = root.child(modal);
     }
     if let Some(overlay) = palette_overlay(&state.palette, p, &palette_hooks()) {
         root = root.child(overlay);

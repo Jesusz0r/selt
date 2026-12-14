@@ -7,11 +7,11 @@ use rune::{
     Color, Cursor, El, KeyEvent, Phase, PointerPress, ScrollSpec, TextEdit, Tx, WheelEvent, col,
     el, row, spacer, text, text_input,
 };
-use selt_editor::kit::{SeltPalette, palette};
+use selt_editor::kit::{SeltPalette, code_font_family, palette};
 use selt_runtime::activity::ActivityStatus;
 use selt_shared::preferences::ThemeId;
 
-use crate::state::{DEFAULT_CELL_WIDTH, DEFAULT_LINE_HEIGHT, TerminalManager};
+use crate::state::TerminalManager;
 
 pub type TerminalDragHook<S> = Rc<dyn Fn(&mut S, Phase, f32, f32, f32, f32, u32, &mut Tx)>;
 pub type TerminalMenuHook<S> = Rc<dyn Fn(&mut S, PointerPress, &mut Tx)>;
@@ -320,7 +320,9 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
     };
 
     let snap = tab.emulator.snapshot(p);
-    let mono = TextStyle::new(13.0, 400.0).mono();
+    let (cell_w, line_h) = mgr.cell_metrics();
+    let mono = TextStyle::new(f32::from(mgr.font_size.clamp(10, 20)), 400.0)
+        .family(code_font_family(&mgr.font_family));
     let on_layout = hooks.on_viewport_layout.clone();
     let on_wheel = hooks.on_wheel.clone();
     let on_key = hooks.on_key.clone();
@@ -337,7 +339,7 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         if !line.spans.is_empty() {
             t = t.spans(line.spans);
         }
-        rows_col = rows_col.child(el().w_full().h(DEFAULT_LINE_HEIGHT).center_y().child(t));
+        rows_col = rows_col.child(el().w_full().h(line_h).center_y().child(t));
     }
 
     let mut viewport = col()
@@ -386,12 +388,12 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         .child(rows_col);
 
     if let Some(cursor) = snap.cursor {
-        let cx = 12.0 + (cursor.col as f32) * DEFAULT_CELL_WIDTH;
-        let cy = 12.0 + (cursor.row as f32) * DEFAULT_LINE_HEIGHT;
+        let cx = 12.0 + (cursor.col as f32) * cell_w;
+        let cy = 12.0 + (cursor.row as f32) * line_h;
         viewport = viewport.child(
             el().key("terminal-cursor")
                 .absolute(cx, cy + 1.0)
-                .size(2.0, DEFAULT_LINE_HEIGHT - 2.0)
+                .size(2.0, line_h - 2.0)
                 .fill(p.accent),
         );
     }

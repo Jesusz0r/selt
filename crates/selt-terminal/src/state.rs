@@ -51,10 +51,13 @@ pub struct TerminalManager {
     pub tabs: Vec<TerminalTab>,
     pub active: Option<usize>,
     pub layout: TerminalLayout,
+    pub font_size: u8,
+    pub font_family: String,
     pub find_open: bool,
     pub find_query: TextEdit,
     pub sidecar: SidecarTailer,
     pub activity: ActivityReducer,
+    last_viewport_px: Option<(f32, f32)>,
     next_seq: u64,
     events_dir: Option<PathBuf>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -72,10 +75,13 @@ impl TerminalManager {
             tabs: Vec::new(),
             active: None,
             layout: TerminalLayout::Left,
+            font_size: 13,
+            font_family: String::new(),
             find_open: false,
             find_query: TextEdit::new(""),
             sidecar: SidecarTailer::new(events_dir.clone()),
             activity: ActivityReducer::new(),
+            last_viewport_px: None,
             next_seq: 1,
             events_dir,
             waker: None,
@@ -187,6 +193,16 @@ impl TerminalManager {
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = Some(index);
+            if let Some((w, h)) = self.last_viewport_px {
+                self.resize_active_to_pixels(w, h);
+            }
+        }
+    }
+
+    pub fn set_font_size(&mut self, size: u8) {
+        self.font_size = size.clamp(10, 20);
+        if let Some((w, h)) = self.last_viewport_px {
+            self.resize_active_to_pixels(w, h);
         }
     }
 
@@ -246,25 +262,35 @@ impl TerminalManager {
         false
     }
 
-    pub fn pixel_to_cell(x: f32, y: f32) -> (usize, usize, bool) {
+    pub fn cell_metrics(&self) -> (f32, f32) {
+        if self.font_size == 13 {
+            (DEFAULT_CELL_WIDTH, DEFAULT_LINE_HEIGHT)
+        } else {
+            let f = f32::from(self.font_size.clamp(10, 20));
+            (f * 0.60, (f * 1.38).round().max(12.0))
+        }
+    }
+
+    pub fn pixel_to_cell(&self, x: f32, y: f32) -> (usize, usize, bool) {
+        let (cell_w, line_h) = self.cell_metrics();
         let px = (x - 12.0).max(0.0);
         let py = (y - 12.0).max(0.0);
-        let col_f = px / DEFAULT_CELL_WIDTH;
+        let col_f = px / cell_w;
         let col = col_f.floor() as usize;
-        let row = (py / DEFAULT_LINE_HEIGHT).floor() as usize;
+        let row = (py / line_h).floor() as usize;
         let right_half = col_f.fract() >= 0.5;
         (row, col, right_half)
     }
 
     pub fn start_selection(&mut self, x: f32, y: f32, clicks: u32) {
-        let (row, col, right_half) = Self::pixel_to_cell(x, y);
+        let (row, col, right_half) = self.pixel_to_cell(x, y);
         if let Some(tab) = self.active_tab_mut() {
             tab.emulator.start_selection(row, col, right_half, clicks);
         }
     }
 
     pub fn update_selection(&mut self, x: f32, y: f32) {
-        let (row, col, right_half) = Self::pixel_to_cell(x, y);
+        let (row, col, right_half) = self.pixel_to_cell(x, y);
         if let Some(tab) = self.active_tab_mut() {
             tab.emulator.update_selection(row, col, right_half);
         }
@@ -331,8 +357,10 @@ impl TerminalManager {
         if width_px < 40.0 || height_px < 24.0 {
             return false;
         }
-        let cols = ((width_px - 24.0).max(16.0) / DEFAULT_CELL_WIDTH).floor() as u16;
-        let rows = ((height_px - 24.0).max(18.0) / DEFAULT_LINE_HEIGHT).floor() as u16;
+        self.last_viewport_px = Some((width_px, height_px));
+        let (cell_w, line_h) = self.cell_metrics();
+        let cols = ((width_px - 24.0).max(16.0) / cell_w).floor() as u16;
+        let rows = ((height_px - 24.0).max(18.0) / line_h).floor() as u16;
         let cols = cols.max(10);
         let rows = rows.max(4);
 
@@ -435,5 +463,21 @@ mod tests {
         assert_eq!(tab.exited_code, Some(0));
         let snap = tab.emulator.snapshot(palette(ThemeId::Dark));
         assert!(snap.lines.iter().any(|l| l.text.contains("phase2-mgr-ok")));
+    }
+
+    #[test]
+    fn set_font_size_resizes_active_tab_from_last_viewport() {
+        let mut mgr = TerminalManager::new(None);
+        mgr.seed_demo_tab("term", b"hello\r\n");
+        assert!(mgr.resize_active_to_pixels(648.0, 384.0));
+        let (cols_13, rows_13) = {
+            let tab = mgr.active_tab().unwrap();
+            (tab.cols, tab.rows)
+        };
+        mgr.set_font_size(18);
+        let tab = mgr.active_tab().unwrap();
+        assert_eq!(mgr.font_size, 18);
+        assert!(tab.cols < cols_13);
+        assert!(tab.rows < rows_13);
     }
 }

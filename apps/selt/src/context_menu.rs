@@ -586,7 +586,7 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
             tx.focus("editor-find-input", false);
         }
         ContextAction::EditorToggleDiff => state.editor.toggle_diff(),
-        ContextAction::EditorToggleWrap => state.editor.word_wrap = !state.editor.word_wrap,
+        ContextAction::EditorToggleWrap => state.update_prefs(|p| p.word_wrap = !p.word_wrap),
         ContextAction::TabPin(idx) => state.editor.pin_tab(idx),
         ContextAction::TabClose(idx) => state.close_editor_tab(idx),
         ContextAction::TabCloseOthers(idx) => state.close_other_editor_tabs(idx),

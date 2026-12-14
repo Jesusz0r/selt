@@ -2,8 +2,19 @@
 //! media classification.
 
 use rune::Color;
+use rune::tok::Family;
 use rune_kit_core::{Kit, PaletteFocus, PaletteSeed};
-use selt_shared::preferences::ThemeId;
+use selt_shared::preferences::{CODE_FONT_FAMILIES, ThemeId};
+
+pub fn code_font_family(name: &str) -> Family {
+    if !name.is_empty()
+        && let Some(matched) = CODE_FONT_FAMILIES.iter().copied().find(|f| *f == name)
+    {
+        Family::Named(matched)
+    } else {
+        Family::Mono
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SeltPalette {

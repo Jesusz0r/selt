@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rune::{Pixels, TextEdit, Waker};
+use rune::{ColorScheme, Pixels, TextEdit, Tx, Waker};
 use selt_editor::kit::{MediaKind, classify_media};
 use selt_editor::model::{EditorContent, EditorDiagnostic};
 use selt_editor::tabs::EditorState;
@@ -22,6 +22,7 @@ use crate::context_menu::ContextMenuState;
 use crate::explorer::NewEntryKind;
 use crate::explorer_ops::{DeleteTarget, ExplorerClipboard, RenameTarget};
 use crate::palette::PaletteState;
+use crate::settings::SettingsTab;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ActivePane {
@@ -82,6 +83,7 @@ pub(crate) struct AppState {
     pub(crate) drag_start_split_ratio: f32,
     pub(crate) attention_open: bool,
     pub(crate) settings_open: bool,
+    pub(crate) settings_tab: SettingsTab,
     pub(crate) active_pane: ActivePane,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) window_span: [f32; 2],
@@ -144,6 +146,7 @@ impl AppState {
             drag_start_split_ratio: 0.50,
             attention_open: false,
             settings_open: false,
+            settings_tab: SettingsTab::General,
             active_pane: ActivePane::Terminal,
             context_menu: None,
             window_span: [1440.0, 900.0],
@@ -156,9 +159,7 @@ impl AppState {
         state.prefs = state.workspace.load_preferences();
         let saved_open = state.prefs.open_projects.clone();
         let saved_active = state.prefs.active_project.clone();
-        state.editor.word_wrap = state.prefs.word_wrap;
-        state.editor.show_minimap = state.prefs.minimap;
-        state.editor.font_size = state.prefs.editor_font_size;
+        state.apply_prefs_to_components();
 
         for root in saved_open {
             let p = PathBuf::from(&root);
@@ -196,9 +197,7 @@ impl AppState {
         self.editor.set_waker(wake.clone());
         self.previews.set_waker(wake.clone());
         self.terminals.set_waker(wake);
-        self.editor.word_wrap = self.prefs.word_wrap;
-        self.editor.show_minimap = self.prefs.minimap;
-        self.editor.font_size = self.prefs.editor_font_size;
+        self.apply_prefs_to_components();
         self.sync_watcher_roots();
 
         let is_headless_scene = std::env::args().any(|a| a == "--snap" || a == "--scene");
@@ -206,6 +205,33 @@ impl AppState {
             let cwd = self.default_terminal_cwd();
             let _ = self.terminals.spawn_shell(cwd);
         }
+    }
+
+    pub(crate) fn apply_prefs_to_components(&mut self) {
+        self.editor.word_wrap = self.prefs.word_wrap;
+        self.editor.show_minimap = self.prefs.minimap;
+        self.editor.font_size = self.prefs.editor_font_size;
+        self.editor.font_family = self.prefs.font_family.clone();
+        self.terminals.set_font_size(self.prefs.terminal_font_size);
+        self.terminals.font_family = self.prefs.font_family.clone();
+    }
+
+    pub(crate) fn update_prefs(&mut self, mutate: impl FnOnce(&mut AppPreferences)) {
+        mutate(&mut self.prefs);
+        self.apply_prefs_to_components();
+        let _ = self.workspace.save_preferences(&self.prefs);
+    }
+
+    pub(crate) fn reset_preferences(&mut self, tx: &mut Tx) {
+        let open_projects = self.prefs.open_projects.clone();
+        let active_project = self.prefs.active_project.clone();
+        self.prefs = default_app_preferences();
+        self.prefs.open_projects = open_projects;
+        self.prefs.active_project = active_project;
+        self.apply_prefs_to_components();
+        let _ = self.workspace.save_preferences(&self.prefs);
+        tx.set_color_scheme(ColorScheme::Dark);
+        self.status_message = Some("Settings reset to defaults".to_string());
     }
 
     pub(crate) fn default_terminal_cwd(&self) -> PathBuf {
