@@ -1,0 +1,12 @@
+[package]
+name = "selt-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+rune = { workspace = true }
+selt-editor = { path = "../selt-editor" }
+selt-runtime = { path = "../selt-runtime" }
+selt-shared = { path = "../selt-shared" }

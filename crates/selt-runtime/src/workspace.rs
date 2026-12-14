@@ -91,22 +91,58 @@ pub fn validate_rel_path(rel_path: &str) -> Result<PathBuf, WorkspaceError> {
     Ok(clean)
 }
 
+fn verify_nearest_existing_ancestor(
+    canonical_root: &Path,
+    target: &Path,
+    rel_path: &str,
+) -> Result<(), WorkspaceError> {
+    let mut probe = target.parent();
+    while let Some(dir) = probe {
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if !meta.is_dir() && !meta.file_type().is_symlink() {
+                return Err(WorkspaceError::InvalidRelativePath(rel_path.to_string()));
+            }
+            let canon = fs::canonicalize(dir)
+                .map_err(|_| WorkspaceError::InvalidRelativePath(rel_path.to_string()))?;
+            if !canon.starts_with(canonical_root) {
+                return Err(WorkspaceError::InvalidRelativePath(rel_path.to_string()));
+            }
+            return Ok(());
+        }
+        if dir == canonical_root {
+            break;
+        }
+        probe = dir.parent();
+    }
+    Err(WorkspaceError::InvalidRelativePath(rel_path.to_string()))
+}
+
 fn resolve_under_root(root: &Path, rel_path: &str) -> Result<PathBuf, WorkspaceError> {
     let clean = validate_rel_path(rel_path)?;
     let canonical_root = fs::canonicalize(root)?;
     let target = canonical_root.join(&clean);
-    if let Ok(canon_target) = fs::canonicalize(&target) {
-        if !canon_target.starts_with(&canonical_root) {
-            return Err(WorkspaceError::InvalidRelativePath(rel_path.to_string()));
-        }
-    } else if let Some(parent) = target.parent()
-        && parent.exists()
-    {
-        let canon_parent = fs::canonicalize(parent)?;
-        if !canon_parent.starts_with(&canonical_root) {
-            return Err(WorkspaceError::InvalidRelativePath(rel_path.to_string()));
+    verify_nearest_existing_ancestor(&canonical_root, &target, rel_path)?;
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        match fs::canonicalize(&target) {
+            Ok(canon_target) => {
+                if !canon_target.starts_with(&canonical_root) {
+                    return Err(WorkspaceError::InvalidRelativePath(rel_path.to_string()));
+                }
+            }
+            Err(_) if meta.file_type().is_symlink() => {
+                return Err(WorkspaceError::InvalidRelativePath(rel_path.to_string()));
+            }
+            Err(_) => {}
         }
     }
+    Ok(target)
+}
+
+fn resolve_for_delete(root: &Path, rel_path: &str) -> Result<PathBuf, WorkspaceError> {
+    let clean = validate_rel_path(rel_path)?;
+    let canonical_root = fs::canonicalize(root)?;
+    let target = canonical_root.join(&clean);
+    verify_nearest_existing_ancestor(&canonical_root, &target, rel_path)?;
     Ok(target)
 }
 
@@ -315,7 +351,7 @@ impl WorkspaceManager {
     }
 
     pub fn delete_entry(root: &Path, rel_path: &str) -> Result<(), WorkspaceError> {
-        let target = resolve_under_root(root, rel_path)?;
+        let target = resolve_for_delete(root, rel_path)?;
         let meta = fs::symlink_metadata(&target)?;
         if meta.is_dir() {
             fs::remove_dir_all(target)?;
@@ -564,5 +600,48 @@ mod tests {
         assert!(!root.join("src").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_through_nested_missing_dirs_and_dangling_links_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let root = make_temp_dir("ws-sym-root");
+        let outside = make_temp_dir("ws-sym-outside");
+
+        symlink(&outside, root.join("escape")).unwrap();
+        symlink(outside.join("ghost.txt"), root.join("dangling")).unwrap();
+
+        assert!(matches!(
+            WorkspaceManager::create_file(&root, "escape/nested/sub/evil.txt"),
+            Err(WorkspaceError::InvalidRelativePath(_))
+        ));
+        assert!(matches!(
+            WorkspaceManager::create_folder(&root, "escape/nested/sub"),
+            Err(WorkspaceError::InvalidRelativePath(_))
+        ));
+        assert!(matches!(
+            WorkspaceManager::write_text_file(&root, "escape/nested/sub/evil.txt", "pwn"),
+            Err(WorkspaceError::InvalidRelativePath(_))
+        ));
+        assert!(matches!(
+            WorkspaceManager::read_text_file(&root, "escape/nested/sub/evil.txt"),
+            Err(WorkspaceError::InvalidRelativePath(_))
+        ));
+        assert!(matches!(
+            WorkspaceManager::write_text_file(&root, "dangling", "pwn"),
+            Err(WorkspaceError::InvalidRelativePath(_))
+        ));
+        assert!(!outside.join("nested").exists());
+        assert!(!outside.join("ghost.txt").exists());
+
+        // Deleting the symlink itself unlinks only the link inside the workspace.
+        WorkspaceManager::delete_entry(&root, "escape").unwrap();
+        assert!(!root.join("escape").exists());
+        assert!(outside.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

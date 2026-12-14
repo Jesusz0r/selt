@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use selt_shared::durable_write::durable_atomic_write;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,8 +31,9 @@ impl DraftStore {
     }
 
     fn draft_file_name(rel_path: &str) -> String {
-        let mut out = String::with_capacity(rel_path.len() * 2 + 5);
-        for b in rel_path.as_bytes() {
+        let digest = Sha256::digest(rel_path.as_bytes());
+        let mut out = String::with_capacity(69);
+        for b in digest {
             use std::fmt::Write;
             let _ = write!(&mut out, "{b:02x}");
         }
@@ -98,6 +100,11 @@ mod tests {
             .save_draft("--proj--", "src/main.rs", "fn main() {}\n")
             .unwrap();
         store.save_draft("--proj--", "README.md", "# Hi\n").unwrap();
+        let deep_path = format!("{}/file.rs", "very_long_segment_".repeat(12));
+        assert!(deep_path.len() > 200);
+        store
+            .save_draft("--proj--", &deep_path, "pub fn deep() {}\n")
+            .unwrap();
 
         let loaded = DraftStore::new(base.clone()).load_drafts("--proj--");
         assert_eq!(
@@ -105,10 +112,16 @@ mod tests {
             Some("fn main() {}\n")
         );
         assert_eq!(loaded.get("README.md").map(String::as_str), Some("# Hi\n"));
+        assert_eq!(
+            loaded.get(&deep_path).map(String::as_str),
+            Some("pub fn deep() {}\n")
+        );
 
         store.clear_draft("--proj--", "src/main.rs").unwrap();
+        store.clear_draft("--proj--", &deep_path).unwrap();
         let after = store.load_drafts("--proj--");
         assert!(!after.contains_key("src/main.rs"));
+        assert!(!after.contains_key(&deep_path));
         assert!(after.contains_key("README.md"));
 
         let _ = fs::remove_dir_all(&base);

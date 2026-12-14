@@ -7,9 +7,11 @@ license.workspace = true
 [dependencies]
 ignore = { workspace = true }
 notify = { workspace = true }
+portable-pty = { workspace = true }
 regex = { workspace = true }
 selt-core = { path = "../selt-core" }
 selt-shared = { path = "../selt-shared" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 uuid = { workspace = true }

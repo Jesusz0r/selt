@@ -5,6 +5,7 @@ members = [
     "crates/selt-shared",
     "crates/selt-runtime",
     "crates/selt-editor",
+    "crates/selt-terminal",
     "apps/selt",
 ]
 
@@ -23,6 +24,9 @@ uuid = { version = "1", features = ["v4"] }
 ignore = "0.4"
 notify = "8"
 regex = "1"
+sha2 = "0.11.0"
+portable-pty = "0.9"
+alacritty_terminal = "0.25"
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "21a2a1912723fee14252cef8a1bf168faed0d14a" }

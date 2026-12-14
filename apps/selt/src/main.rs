@@ -2,497 +2,24 @@
 
 #![forbid(unsafe_code)]
 
+mod app;
 mod explorer;
 mod palette;
 mod theme;
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 
-use rune::tok::{TextStyle, radius, space, type_};
+use rune::tok::{TextStyle, space, type_};
 use rune::{AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el, row, text};
-use selt_editor::kit::{MediaKind, classify_media};
-use selt_editor::model::{EditorContent, EditorDiagnostic};
-use selt_editor::tabs::EditorState;
 use selt_editor::view::{EditorHooks, editor_pane};
-use selt_runtime::drafts::DraftStore;
-use selt_runtime::leases::LeaseManager;
-use selt_runtime::lsp::{LspDiagnosticSeverity, LspManager};
-use selt_runtime::watcher::ProjectWatcher;
-use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree};
-use selt_shared::preferences::{AppPreferences, ThemeId, default_app_preferences};
+use selt_shared::preferences::ThemeId;
+use selt_terminal::state::TerminalLayout;
+use selt_terminal::view::{TerminalHooks, terminal_pane};
 
-use explorer::{ExplorerHooks, ExplorerProps, NewEntryKind, project_rail};
-use palette::{PaletteHooks, PaletteMode, PaletteState, palette_overlay};
+use app::AppState;
+use explorer::{ExplorerHooks, ExplorerProps, project_rail};
+use palette::{PaletteHooks, PaletteMode, palette_overlay};
 use theme::{SeltPalette, palette};
-
-const MAX_TREE_ENTRIES: usize = 2_000;
-
-fn default_data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    home.join(".selt").join("app")
-}
-
-struct AppState {
-    prefs: AppPreferences,
-    workspace: WorkspaceManager,
-    leases: LeaseManager,
-    watcher: Option<ProjectWatcher>,
-    drafts: DraftStore,
-    lsp: LspManager,
-    editor: EditorState,
-    cached_tree: Vec<TreeNode>,
-    explorer_filter: TextEdit,
-    expanded_dirs: HashSet<String>,
-    new_entry_kind: Option<NewEntryKind>,
-    new_entry_input: TextEdit,
-    palette: PaletteState,
-    show_explorer: bool,
-    show_terminal: bool,
-    show_editor: bool,
-    status_message: Option<String>,
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self::with_data_dir(default_data_dir())
-    }
-}
-
-impl AppState {
-    fn with_data_dir(data_dir: PathBuf) -> Self {
-        let workspace = WorkspaceManager::new(data_dir.clone());
-        let prefs = default_app_preferences();
-        Self {
-            prefs,
-            workspace,
-            leases: LeaseManager::new(),
-            watcher: None,
-            drafts: DraftStore::new(data_dir),
-            lsp: LspManager::new(None),
-            editor: EditorState::default(),
-            cached_tree: Vec::new(),
-            explorer_filter: TextEdit::new(""),
-            expanded_dirs: HashSet::new(),
-            new_entry_kind: None,
-            new_entry_input: TextEdit::new(""),
-            palette: PaletteState::default(),
-            show_explorer: true,
-            show_terminal: true,
-            show_editor: true,
-            status_message: None,
-        }
-    }
-
-    fn from_cli_args() -> Self {
-        let mut state = Self::default();
-        state.prefs = state.workspace.load_preferences();
-        let saved_open = state.prefs.open_projects.clone();
-        let saved_active = state.prefs.active_project.clone();
-        state.editor.word_wrap = state.prefs.word_wrap;
-        state.editor.show_minimap = state.prefs.minimap;
-        state.editor.font_size = state.prefs.editor_font_size;
-
-        for root in saved_open {
-            let p = PathBuf::from(&root);
-            if p.is_dir() {
-                let _ = state.open_project_dir(&p);
-            }
-        }
-        if let Some(active) = saved_active
-            && let Some(idx) = state
-                .workspace
-                .projects()
-                .iter()
-                .position(|p| p.root.to_string_lossy() == active)
-        {
-            state.workspace.set_active(idx);
-            state.refresh_tree();
-        }
-
-        let mut args = std::env::args().skip(1);
-        while let Some(arg) = args.next() {
-            if arg == "--project"
-                && let Some(dir) = args.next()
-            {
-                let _ = state.open_project_dir(Path::new(&dir));
-            }
-        }
-        state
-    }
-
-    fn attach_waker(&mut self, waker: Waker) {
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker());
-        self.watcher = ProjectWatcher::new(Some(wake.clone())).ok();
-        self.lsp = LspManager::new(Some(wake.clone()));
-        self.editor.set_waker(wake);
-        self.editor.word_wrap = self.prefs.word_wrap;
-        self.editor.show_minimap = self.prefs.minimap;
-        self.editor.font_size = self.prefs.editor_font_size;
-        self.sync_watcher_roots();
-    }
-
-    fn sync_watcher_roots(&mut self) {
-        if let Some(watcher) = &mut self.watcher {
-            let roots: Vec<PathBuf> = self
-                .workspace
-                .projects()
-                .iter()
-                .map(|p| p.root.clone())
-                .collect();
-            let _ = watcher.sync_roots(&roots);
-        }
-    }
-
-    fn active_root(&self) -> Option<PathBuf> {
-        self.workspace.active_project().map(|p| p.root.clone())
-    }
-
-    fn refresh_tree(&mut self) {
-        let Some(project) = self.workspace.active_project() else {
-            self.cached_tree.clear();
-            return;
-        };
-        self.cached_tree = scan_tree(
-            &project.root,
-            &self.explorer_filter.text,
-            &self.expanded_dirs,
-            &project.mine_paths,
-            MAX_TREE_ENTRIES,
-        );
-    }
-
-    fn open_project_dir(&mut self, dir: &Path) -> Result<(), String> {
-        let idx = self
-            .workspace
-            .open_project(dir)
-            .map_err(|e| e.to_string())?;
-        self.workspace.set_active(idx);
-        self.expanded_dirs.clear();
-        self.sync_watcher_roots();
-        self.refresh_tree();
-        if let Some(project) = self.workspace.active_project() {
-            let drafts = self.drafts.load_drafts(&project.storage_key);
-            for (rel_path, content) in drafts {
-                self.editor.open_text(&rel_path, &content, false);
-                if let Some(tab) = self.editor.tabs.last_mut() {
-                    tab.dirty = true;
-                }
-            }
-        }
-        let _ = self.workspace.save_preferences(&self.prefs);
-        self.status_message = self
-            .workspace
-            .active_project()
-            .map(|p| format!("Opened {}", p.name));
-        Ok(())
-    }
-
-    fn open_file(&mut self, rel_path: &str, preview: bool) {
-        let Some(root) = self.active_root() else {
-            return;
-        };
-        match classify_media(rel_path) {
-            MediaKind::Image => match WorkspaceManager::read_bytes(&root, rel_path) {
-                Ok(bytes) => {
-                    self.editor.open_image(rel_path, bytes);
-                    self.show_editor = true;
-                }
-                Err(err) => self.status_message = Some(format!("Open image failed: {err}")),
-            },
-            MediaKind::Pdf => match WorkspaceManager::read_bytes(&root, rel_path) {
-                Ok(bytes) => {
-                    self.editor.open_pdf(rel_path, bytes);
-                    self.show_editor = true;
-                }
-                Err(err) => self.status_message = Some(format!("Open PDF failed: {err}")),
-            },
-            MediaKind::Text => match WorkspaceManager::read_text_file(&root, rel_path) {
-                Ok(text) => {
-                    let idx = self.editor.open_text(rel_path, &text, preview);
-                    self.show_editor = true;
-                    if let Some(tab) = self.editor.tabs.get(idx)
-                        && let EditorContent::Code {
-                            language, version, ..
-                        } = &tab.content
-                    {
-                        self.lsp
-                            .did_open(&root, rel_path, language, *version, &text);
-                    }
-                }
-                Err(err) => self.status_message = Some(format!("Open failed: {err}")),
-            },
-        }
-    }
-
-    fn on_after_editor_edit(&mut self) {
-        let Some((rel_path, language, version, text)) = self.editor.sync_dirty_after_edit() else {
-            return;
-        };
-        if let Some(project) = self.workspace.active_project() {
-            let root = project.root.clone();
-            let storage_key = project.storage_key.clone();
-            let _ = self.drafts.save_draft(&storage_key, &rel_path, &text);
-            self.lsp
-                .did_change(&root, &rel_path, &language, version, &text);
-        }
-    }
-
-    fn save_active_file(&mut self) {
-        let Some(project) = self.workspace.active_project() else {
-            return;
-        };
-        let root = project.root.clone();
-        let storage_key = project.storage_key.clone();
-        let Some(tab) = self.editor.active_tab() else {
-            return;
-        };
-        let rel_path = tab.rel_path.clone();
-        let EditorContent::Code { edit, language, .. } = &tab.content else {
-            return;
-        };
-        let content = edit.text.clone();
-        let language = language.clone();
-
-        let lease = match self.leases.acquire(&root, "editor") {
-            Ok(lease) => lease,
-            Err(err) => {
-                self.status_message = Some(err.to_string());
-                return;
-            }
-        };
-        let write_res = WorkspaceManager::write_text_file(&root, &rel_path, &content);
-        self.leases.release(&lease);
-
-        match write_res {
-            Ok(()) => {
-                self.editor.mark_saved(&rel_path, &content);
-                let _ = self.drafts.clear_draft(&storage_key, &rel_path);
-                self.lsp.did_save(&root, &rel_path, &language);
-                self.status_message = Some(format!("Saved {rel_path}"));
-            }
-            Err(err) => {
-                self.status_message = Some(format!("Save failed: {err}"));
-            }
-        }
-    }
-
-    fn create_new_entry(&mut self) {
-        let Some(kind) = self.new_entry_kind else {
-            return;
-        };
-        let Some(root) = self.active_root() else {
-            return;
-        };
-        let rel_path = self.new_entry_input.text.trim().to_string();
-        if rel_path.is_empty() {
-            self.new_entry_kind = None;
-            return;
-        }
-        let res = match kind {
-            NewEntryKind::File => WorkspaceManager::create_file(&root, &rel_path),
-            NewEntryKind::Folder => WorkspaceManager::create_folder(&root, &rel_path),
-        };
-        match res {
-            Ok(()) => {
-                self.new_entry_kind = None;
-                self.new_entry_input = TextEdit::new("");
-                self.refresh_tree();
-                if kind == NewEntryKind::File {
-                    self.open_file(&rel_path, false);
-                }
-            }
-            Err(err) => {
-                self.status_message = Some(format!("Create failed: {err}"));
-            }
-        }
-    }
-
-    fn run_command(&mut self, cmd: &str, tx: &mut Tx) {
-        self.palette.close();
-        match cmd {
-            "toggle-explorer" => self.show_explorer = !self.show_explorer,
-            "toggle-terminal" => self.show_terminal = !self.show_terminal,
-            "toggle-editor" => self.show_editor = !self.show_editor,
-            "save" => self.save_active_file(),
-            "quick-open" => {
-                let root = self.active_root();
-                self.palette
-                    .open_with(PaletteMode::QuickOpen, root.as_deref());
-            }
-            "content-search" => {
-                let root = self.active_root();
-                self.palette
-                    .open_with(PaletteMode::ContentSearch, root.as_deref());
-            }
-            "command-palette" => {
-                let root = self.active_root();
-                self.palette
-                    .open_with(PaletteMode::Commands, root.as_deref());
-            }
-            "open-folder" => {
-                tx.open_folder(
-                    rune::FileDialogOptions {
-                        title: "Open project folder".into(),
-                        ..Default::default()
-                    },
-                    |state: &mut AppState, result, _tx| {
-                        if let Ok(Some(path)) = result {
-                            let _ = state.open_project_dir(&path);
-                        }
-                    },
-                );
-            }
-            "refresh" => self.refresh_tree(),
-            _ => {
-                self.status_message = Some(format!("Command: {cmd}"));
-            }
-        }
-    }
-
-    fn poll_background(&mut self) -> bool {
-        let mut changed = false;
-        let fs_events = self
-            .watcher
-            .as_mut()
-            .map(ProjectWatcher::drain_events)
-            .unwrap_or_default();
-        if !fs_events.is_empty() {
-            let active = self.active_root();
-            for ev in fs_events {
-                if active.as_ref() == Some(&ev.project_root)
-                    && let Ok(text) =
-                        WorkspaceManager::read_text_file(&ev.project_root, &ev.rel_path)
-                {
-                    self.editor.apply_disk_change(&ev.rel_path, &text);
-                }
-            }
-            self.refresh_tree();
-            changed = true;
-        }
-
-        let lsp_updates = self.lsp.poll();
-        if !lsp_updates.is_empty() {
-            let active = self.active_root();
-            for (root, rel_path) in lsp_updates {
-                if active.as_ref() == Some(&root) {
-                    let mapped: Vec<EditorDiagnostic> = self
-                        .lsp
-                        .diagnostics_for(&root, &rel_path)
-                        .iter()
-                        .map(|d| EditorDiagnostic {
-                            line: d.line,
-                            col: d.col,
-                            is_error: d.severity == LspDiagnosticSeverity::Error,
-                            message: d.message.clone(),
-                            source: d.source.clone(),
-                        })
-                        .collect();
-                    self.editor.set_diagnostics(&rel_path, mapped);
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-
-    fn seed_workspace_scene(&mut self) {
-        self.cached_tree = vec![
-            TreeNode {
-                rel_path: "src".into(),
-                name: "src".into(),
-                is_dir: true,
-                depth: 0,
-                is_mine: false,
-            },
-            TreeNode {
-                rel_path: "src/main.rs".into(),
-                name: "main.rs".into(),
-                is_dir: false,
-                depth: 1,
-                is_mine: true,
-            },
-            TreeNode {
-                rel_path: "Cargo.toml".into(),
-                name: "Cargo.toml".into(),
-                is_dir: false,
-                depth: 0,
-                is_mine: false,
-            },
-        ];
-        self.editor.open_text(
-            "src/main.rs",
-            "fn main() {\n    let greeting = \"Selt + Rune\";\n    println!(\"{greeting}\");\n}\n",
-            false,
-        );
-        self.editor.set_diagnostics(
-            "src/main.rs",
-            vec![EditorDiagnostic {
-                line: 1,
-                col: 8,
-                is_error: false,
-                message: "example diagnostic from rust-analyzer".into(),
-                source: Some("rust-analyzer".into()),
-            }],
-        );
-    }
-}
-
-fn pane_header(title: &'static str, badge: &'static str, p: SeltPalette) -> El {
-    let mono = TextStyle::new(11.5, 500.0).mono();
-    row()
-        .w_full()
-        .h(34.0)
-        .px(space::S3)
-        .center_y()
-        .gap(space::S2)
-        .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(
-            el().px(space::S2)
-                .h(22.0)
-                .center_y()
-                .radius(radius::SM)
-                .fill(p.bg_raised)
-                .border(1.0, p.border)
-                .child(text(title).font(mono).color(p.text)),
-        )
-        .child(text(badge).font(type_::LABEL).color(p.text_dim))
-}
-
-fn terminal_pane(p: SeltPalette) -> El {
-    let mono = TextStyle::new(13.0, 400.0).mono();
-    col()
-        .key("terminal-pane")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .fill(p.bg)
-        .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
-        .child(pane_header("Agent (core)", "term-1", p))
-        .child(
-            col()
-                .grow(1.0)
-                .w_full()
-                .center()
-                .gap(space::S2)
-                .padding(space::S6)
-                .child(
-                    text("Run /login and /models to start")
-                        .font(mono)
-                        .color(p.text),
-                )
-                .child(
-                    text("Native Rune GPU shell — terminal arrives in Phase 2")
-                        .font(type_::BODY)
-                        .color(p.text_dim),
-                ),
-        )
-}
 
 fn status_bar(state: &AppState, p: SeltPalette) -> El {
     let mono = TextStyle::new(11.0, 500.0).mono();
@@ -628,6 +155,41 @@ fn palette_hooks() -> PaletteHooks<AppState> {
     }
 }
 
+fn terminal_hooks() -> TerminalHooks<AppState> {
+    TerminalHooks {
+        get: Rc::new(|s| &s.terminals),
+        get_find_mut: Rc::new(|s| &mut s.terminals.find_query),
+        on_new_tab: Rc::new(|s, _| {
+            let cwd = s.default_terminal_cwd();
+            if let Err(err) = s.terminals.spawn_shell(cwd) {
+                s.status_message = Some(format!("Terminal failed: {err}"));
+            }
+        }),
+        on_activate_tab: Rc::new(|s, idx, _| s.terminals.activate_tab(idx)),
+        on_close_tab: Rc::new(|s, idx, _| s.terminals.close_tab(idx)),
+        on_toggle_find: Rc::new(|s, _| {
+            s.terminals.find_open = !s.terminals.find_open;
+        }),
+        on_jump_bottom: Rc::new(|s, _| s.terminals.scroll_active_to_bottom()),
+        on_viewport_layout: Rc::new(|s, rect, _| {
+            s.terminals.resize_active_to_pixels(rect[2], rect[3]);
+        }),
+        on_wheel: Rc::new(|s, ev, _| {
+            let delta = if ev.dy > 0.0 {
+                3
+            } else if ev.dy < 0.0 {
+                -3
+            } else {
+                0
+            };
+            s.terminals.scroll_active(delta);
+            true
+        }),
+        on_key: Rc::new(|s, ev, _| s.terminals.send_key(ev)),
+        on_paste: Rc::new(|s, txt, _| s.terminals.send_paste(&txt)),
+    }
+}
+
 fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
     let p = palette(state.prefs.theme);
     let mut workspace = row().w_full().grow(1.0).min_h(0.0);
@@ -641,15 +203,52 @@ fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
             new_entry_kind: state.new_entry_kind,
             new_entry_edit: &state.new_entry_input,
             tree: &state.cached_tree,
+            attention_count: state.terminals.activity.attention_items().len(),
+            working_count: state.terminals.activity.working_count(),
         };
         workspace = workspace.child(project_rail(props, p, &explorer_hooks()));
     }
-    if state.show_terminal {
-        workspace = workspace.child(terminal_pane(p));
+
+    let term_el = if state.show_terminal {
+        Some(terminal_pane(state, state.prefs.theme, &terminal_hooks()))
+    } else {
+        None
+    };
+    let ed_el = if state.show_editor {
+        Some(editor_pane(state, state.prefs.theme, &editor_hooks()))
+    } else {
+        None
+    };
+
+    let mut panes = match state.terminals.layout {
+        TerminalLayout::Left | TerminalLayout::Right => row(),
+        TerminalLayout::Top | TerminalLayout::Bottom => col(),
     }
-    if state.show_editor {
-        workspace = workspace.child(editor_pane(state, state.prefs.theme, &editor_hooks()));
+    .key("main-panes")
+    .grow(1.0)
+    .min_w(0.0)
+    .min_h(0.0)
+    .h_full();
+
+    match state.terminals.layout {
+        TerminalLayout::Left | TerminalLayout::Top => {
+            if let Some(t) = term_el {
+                panes = panes.child(t);
+            }
+            if let Some(e) = ed_el {
+                panes = panes.child(e);
+            }
+        }
+        TerminalLayout::Right | TerminalLayout::Bottom => {
+            if let Some(e) = ed_el {
+                panes = panes.child(e);
+            }
+            if let Some(t) = term_el {
+                panes = panes.child(t);
+            }
+        }
     }
+    workspace = workspace.child(panes);
 
     let mut root = col()
         .w_full()
@@ -705,6 +304,13 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bo
         state.show_explorer = !state.show_explorer;
         return true;
     }
+    if event.is_command('t') {
+        let cwd = state.default_terminal_cwd();
+        if state.terminals.spawn_shell(cwd).is_ok() {
+            state.show_terminal = true;
+        }
+        return true;
+    }
     false
 }
 
@@ -726,6 +332,11 @@ fn main() {
             ("high-contrast", |s| s.prefs.theme = ThemeId::HighContrast),
             ("atom", |s| s.prefs.theme = ThemeId::Atom),
             ("workspace", |s| s.seed_workspace_scene()),
+            ("terminal", |s| {
+                s.seed_workspace_scene();
+                s.terminals.find_open = true;
+                s.terminals.find_query.text = "ok".into();
+            }),
             ("palette", |s| {
                 s.seed_workspace_scene();
                 s.palette.open_with(PaletteMode::Commands, None);
@@ -738,8 +349,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::explorer::NewEntryKind;
     use rune::{Env, Runtime};
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -896,5 +509,63 @@ mod tests {
         assert!(rt.find("command-palette").is_none());
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn terminal_layout_switch_and_find_bar_via_command_palette() {
+        let data_dir = temp_dir("term-layout-data");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.seed_workspace_scene();
+        state.palette.open_with(PaletteMode::Commands, None);
+
+        let mut rt = test_runtime_with(state);
+        assert_eq!(rt.state.terminals.layout, TerminalLayout::Left);
+
+        rt.update(|s, _| {
+            s.palette.query.text = "terminal right".into();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("palette-cmd-layout-terminal-right");
+        assert_eq!(rt.state.terminals.layout, TerminalLayout::Right);
+
+        rt.update(|s, _| {
+            s.palette.open_with(PaletteMode::Commands, None);
+            s.palette.query.text = "find in terminal".into();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("palette-cmd-terminal-find");
+        assert!(rt.state.terminals.find_open);
+        assert!(rt.find("terminal-find-bar").is_some());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn create_new_entry_respects_active_write_lease() {
+        let data_dir = temp_dir("lease-data");
+        let proj = temp_dir("lease-proj");
+
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.open_project_dir(&proj).unwrap();
+
+        let lease = state.leases.acquire(&proj, "agent-term-1").unwrap();
+        state.new_entry_kind = Some(NewEntryKind::File);
+        state.new_entry_input.text = "blocked.rs".into();
+        state.create_new_entry();
+
+        assert!(!proj.join("blocked.rs").exists());
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("write lease already held"))
+        );
+
+        assert!(state.leases.release(&lease));
+        state.create_new_entry();
+        assert!(proj.join("blocked.rs").exists());
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&proj);
     }
 }

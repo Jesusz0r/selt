@@ -46,6 +46,8 @@ pub struct ExplorerProps<'a> {
     pub new_entry_kind: Option<NewEntryKind>,
     pub new_entry_edit: &'a TextEdit,
     pub tree: &'a [TreeNode],
+    pub attention_count: usize,
+    pub working_count: usize,
 }
 
 fn small_button<S: 'static>(
@@ -165,15 +167,42 @@ pub fn project_rail<S: 'static>(
                 )),
         );
 
-    let attention = col()
+    let attention_label = if props.attention_count == 1 {
+        "1 item".to_string()
+    } else {
+        format!("{} items", props.attention_count)
+    };
+    let mut attention = col()
         .w_full()
         .padding(space::S2)
         .gap(4.0)
         .radius(radius::SM)
         .fill(p.bg_raised)
-        .border(1.0, p.border)
+        .border(
+            1.0,
+            if props.attention_count > 0 {
+                p.red
+            } else {
+                p.border
+            },
+        )
         .child(text("ATTENTION").font(type_::SECTION).color(p.text_dim))
-        .child(text("0 items").font(type_::BODY).color(p.text));
+        .child(
+            text(attention_label)
+                .font(type_::BODY)
+                .color(if props.attention_count > 0 {
+                    p.red
+                } else {
+                    p.text
+                }),
+        );
+    if props.working_count > 0 {
+        attention = attention.child(
+            text(format!("{} working", props.working_count))
+                .font(type_::LABEL)
+                .color(p.accent),
+        );
+    }
 
     let mut projects_box = col()
         .w_full()

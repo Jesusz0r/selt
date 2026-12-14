@@ -1,10 +1,14 @@
 //! Domain runtime for Selt: workspace management, single-writer leases,
 //! filesystem watching, quick-open/content search, durable editor drafts,
-//! and LSP client orchestration. Zero UI framework dependencies.
+//! LSP client orchestration, PTY terminal sessions, sidecar tailing, and
+//! agent activity reduction. Zero UI framework dependencies.
 
+pub mod activity;
 pub mod drafts;
 pub mod leases;
 pub mod lsp;
 pub mod search;
+pub mod sidecar;
+pub mod terminal;
 pub mod watcher;
 pub mod workspace;

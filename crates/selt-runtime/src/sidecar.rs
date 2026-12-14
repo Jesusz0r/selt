@@ -1,0 +1,267 @@
+//! Canonical JSONL sidecar tailer for `SELT_EVENTS_DIR/<terminal_id>.jsonl`.
+//!
+//! Reads appended event lines incrementally without blocking the UI thread,
+//! preserves partial line remainders across reads, and enforces per-terminal
+//! generation fences so stale events from previous processes never leak.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+use serde_json::Value;
+
+const MAX_READ_BYTES_PER_POLL: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidecarEventKind {
+    AgentStart {
+        run_id: Option<String>,
+    },
+    AgentSettled {
+        outcome: Option<String>,
+    },
+    ToolStart {
+        name: String,
+        path: Option<String>,
+    },
+    ToolEnd {
+        name: String,
+        ok: bool,
+        path: Option<String>,
+    },
+    AdmissionWait {
+        reason: String,
+    },
+    PermissionRequest {
+        reason: String,
+    },
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarEvent {
+    pub terminal_id: String,
+    pub generation: u64,
+    pub kind: SidecarEventKind,
+}
+
+#[derive(Default)]
+struct TailCursor {
+    generation: u64,
+    offset: u64,
+    partial: String,
+}
+
+pub struct SidecarTailer {
+    events_dir: Option<PathBuf>,
+    cursors: BTreeMap<String, TailCursor>,
+}
+
+impl SidecarTailer {
+    pub fn new(events_dir: Option<PathBuf>) -> Self {
+        Self {
+            events_dir,
+            cursors: BTreeMap::new(),
+        }
+    }
+
+    pub fn events_dir(&self) -> Option<&PathBuf> {
+        self.events_dir.as_ref()
+    }
+
+    pub fn register_terminal(&mut self, terminal_id: &str, generation: u64) {
+        self.cursors.insert(
+            terminal_id.to_string(),
+            TailCursor {
+                generation,
+                offset: 0,
+                partial: String::new(),
+            },
+        );
+    }
+
+    pub fn unregister_terminal(&mut self, terminal_id: &str) {
+        self.cursors.remove(terminal_id);
+    }
+
+    pub fn poll(&mut self) -> Vec<SidecarEvent> {
+        let Some(dir) = &self.events_dir else {
+            return Vec::new();
+        };
+
+        let mut events = Vec::new();
+        for (terminal_id, cursor) in &mut self.cursors {
+            let path = dir.join(format!("{terminal_id}.jsonl"));
+            let Ok(mut file) = File::open(&path) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            let file_len = meta.len();
+            if file_len < cursor.offset {
+                // File rotated/truncated: reset cleanly to start.
+                cursor.offset = 0;
+                cursor.partial.clear();
+            }
+            if file_len == cursor.offset {
+                continue;
+            }
+            if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
+                continue;
+            }
+
+            let to_read = usize::try_from(file_len - cursor.offset)
+                .unwrap_or(MAX_READ_BYTES_PER_POLL)
+                .min(MAX_READ_BYTES_PER_POLL);
+            let mut buf = vec![0u8; to_read];
+            let Ok(n) = file.read(&mut buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            cursor.offset += n as u64;
+            let chunk = String::from_utf8_lossy(&buf[..n]);
+            cursor.partial.push_str(&chunk);
+
+            while let Some(nl_idx) = cursor.partial.find('\n') {
+                let line = cursor.partial[..nl_idx].trim().to_string();
+                cursor.partial.drain(..=nl_idx);
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(ev) = parse_line(terminal_id, cursor.generation, &line) {
+                    events.push(ev);
+                }
+            }
+        }
+        events
+    }
+}
+
+fn parse_line(terminal_id: &str, expected_generation: u64, line: &str) -> Option<SidecarEvent> {
+    let val: Value = serde_json::from_str(line).ok()?;
+    let obj = val.as_object()?;
+
+    let event_gen = obj
+        .get("generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(expected_generation);
+    if event_gen < expected_generation {
+        return None;
+    }
+
+    let ty = obj
+        .get("type")
+        .or_else(|| obj.get("event"))
+        .and_then(Value::as_str)?;
+
+    let str_field = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    };
+    let kind = match ty {
+        "agent_start" => SidecarEventKind::AgentStart {
+            run_id: str_field("runId").or_else(|| str_field("run_id")),
+        },
+        "agent_settled" => SidecarEventKind::AgentSettled {
+            outcome: str_field("outcome"),
+        },
+        "tool" | "tool_start" => SidecarEventKind::ToolStart {
+            name: str_field("name")
+                .or_else(|| str_field("tool"))
+                .unwrap_or_else(|| "tool".to_string()),
+            path: str_field("path"),
+        },
+        "tool_end" => SidecarEventKind::ToolEnd {
+            name: str_field("name")
+                .or_else(|| str_field("tool"))
+                .unwrap_or_else(|| "tool".to_string()),
+            ok: obj.get("ok").and_then(Value::as_bool).unwrap_or(true),
+            path: str_field("path"),
+        },
+        "admission_wait" | "blocked" => SidecarEventKind::AdmissionWait {
+            reason: str_field("reason").unwrap_or_else(|| "Waiting for admission".to_string()),
+        },
+        "permission_request" => SidecarEventKind::PermissionRequest {
+            reason: str_field("reason")
+                .unwrap_or_else(|| "Permission approval requested".to_string()),
+        },
+        other => SidecarEventKind::Unknown(other.to_string()),
+    };
+
+    Some(SidecarEvent {
+        terminal_id: terminal_id.to_string(),
+        generation: event_gen,
+        kind,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn sidecar_tailer_handles_partial_lines_appends_and_generation_fence() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-sidecar-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("term-1.jsonl");
+
+        let mut tailer = SidecarTailer::new(Some(dir.clone()));
+        tailer.register_terminal("term-1", 2);
+
+        // Write stale generation event + partial valid line + invalid JSON line.
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file_path)
+                .unwrap();
+            writeln!(f, "{{\"type\":\"agent_start\",\"generation\":1}}").unwrap();
+            writeln!(f, "not-valid-json").unwrap();
+            write!(f, "{{\"type\":\"tool_start\",\"name\":\"edit\",\"gen").unwrap();
+        }
+        assert!(tailer.poll().is_empty());
+
+        // Finish partial line + append agent_settled.
+        {
+            let mut f = OpenOptions::new().append(true).open(&file_path).unwrap();
+            writeln!(f, "eration\":2}}").unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"agent_settled\",\"outcome\":\"ok\",\"generation\":2}}"
+            )
+            .unwrap();
+        }
+
+        let got = tailer.poll();
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got[0].kind,
+            SidecarEventKind::ToolStart {
+                name: "edit".to_string(),
+                path: None,
+            }
+        );
+        assert_eq!(
+            got[1].kind,
+            SidecarEventKind::AgentSettled {
+                outcome: Some("ok".to_string()),
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

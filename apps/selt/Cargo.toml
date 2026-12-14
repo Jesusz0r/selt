@@ -10,3 +10,4 @@ rune-kit-core = { workspace = true }
 selt-editor = { path = "../../crates/selt-editor" }
 selt-runtime = { path = "../../crates/selt-runtime" }
 selt-shared = { path = "../../crates/selt-shared" }
+selt-terminal = { path = "../../crates/selt-terminal" }

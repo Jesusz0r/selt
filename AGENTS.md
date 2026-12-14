@@ -1,6 +1,6 @@
 # AGENTS.md — Selt
 
-Hybrid coding tool: left = real agent TUI in a PTY, right = native GPU code editor + file explorer. Desktop app: Rust 2024 + `anomalyco/rune` (GPU UI), `crates/selt-core` (snapshots/Git), `crates/selt-shared`, `crates/selt-runtime` (workspace/watcher/leases/drafts/search/LSP), `crates/selt-editor` (code editor/diff/media previews), and planned target crates (`selt-terminal` via `alacritty_terminal`, `selt-agent`, and `apps/selt-browser-engine` via `cef-rs`).
+Hybrid coding tool: left = real agent TUI in a PTY, right = native GPU code editor + file explorer. Desktop app: Rust 2024 + `anomalyco/rune` (GPU UI), `crates/selt-core` (snapshots/Git), `crates/selt-shared`, `crates/selt-runtime` (workspace/watcher/leases/drafts/search/LSP/PTY/sidecar/activity), `crates/selt-editor` (code editor/diff/media previews), `crates/selt-terminal` (VT/PTY GPU terminal via `alacritty_terminal`), and planned target crates (`selt-agent` and `apps/selt-browser-engine` via `cef-rs`).
 
 ## Decision priority (when rules conflict)
 
@@ -26,12 +26,12 @@ One responsibility → one owner. Reuse, extend, or replace — never add a para
 - `crates/selt-shared/src/project_keys.rs` — only per-project storage key registry (`ProjectKeyRegistry`, `sanitize_session_dir`). Never derive project storage keys ad hoc.
 - `crates/selt-shared/src/permissions.rs` — canonical permission modes and allow-rule normalizers.
 - `crates/selt-shared/src/commands.rs` — canonical command registry (`COMMAND_DEFINITIONS`) and shortcut defaults.
-- `crates/selt-runtime` — workspace file I/O & tree, `notify` watcher, write leases, draft store, quick-open/content search, and JSON-RPC stdio LSP client (zero `rune*` deps).
+- `crates/selt-runtime` — workspace file I/O & tree, `notify` watcher, write leases, draft store, quick-open/content search, JSON-RPC stdio LSP client, PTY terminal lifecycle (`portable-pty`), JSONL sidecar tailer, and `agent-activity` reducer (zero `rune*` deps).
 - `crates/selt-editor` — GPU code editor, diff view, media previews (image/PDF), and canonical Selt palettes (`crates/selt-editor/src/kit.rs`, re-exported by `apps/selt/src/theme.rs`) on `rune-kit-core` (`#![forbid(unsafe_code)]`).
-- `apps/selt` owns the Rune desktop shell (`#![forbid(unsafe_code)]`), layout composition, explorer rail, and command palette. Only UI crates (`apps/selt`, `crates/selt-editor`, and future `selt-terminal`) may depend on `rune*`.
-- Planned target owners (Phases 2–7):
-  - `crates/selt-runtime` (Phases 2–7 additions) — PTY terminal lifecycle (`portable-pty`), sidecar tailer, `agent-activity` reducer, Verify/sandbox, Worldlines, Plan Board, subagent supervisor, and preview host bridge.
-  - `crates/selt-terminal` — GPU terminal widget on `alacritty_terminal` + `rune`.
+- `crates/selt-terminal` — GPU terminal widget on `alacritty_terminal` + `rune` (`#![forbid(unsafe_code)]`).
+- `apps/selt` owns the Rune desktop shell (`#![forbid(unsafe_code)]`), layout composition, explorer rail, and command palette. Only UI crates (`apps/selt`, `crates/selt-editor`, and `crates/selt-terminal`) may depend on `rune*`.
+- Planned target owners (Phases 3–7):
+  - `crates/selt-runtime` (Phases 3–7 additions) — Verify/sandbox, Worldlines, Plan Board, subagent supervisor, and preview host bridge.
   - `crates/selt-agent` — Rust agent kernel, providers, MCP, skills, sessions, TUI, and `--subagent-task`.
   - `apps/selt-browser-engine` — lazy out-of-process CEF (`cef-rs`) sidecar for isolated Web Preview.
 
@@ -106,6 +106,7 @@ Run = one agent session (`agent_start` → `agent_settled`). Sidecar = JSONL per
   - `cargo test --offline -p selt-shared`
   - `cargo test --offline -p selt-runtime`
   - `cargo test --offline -p selt-editor`
+  - `cargo test --offline -p selt-terminal`
   - `cargo test --offline -p selt` (Rune `Runtime` UI tests)
 - Headless UI verification (always available via Rune):
   - `cargo run --offline -p selt -- --snap /tmp/selt-check.png --tree /tmp/selt-check.json`
