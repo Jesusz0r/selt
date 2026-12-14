@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb};
@@ -173,6 +174,58 @@ impl TerminalEmulator {
 
     pub fn drain_events(&self) -> Vec<EmulatorEvent> {
         self.proxy.drain()
+    }
+
+    fn viewport_point(&self, row: usize, col: usize) -> Point {
+        let clamped_row = row.min(self.rows.saturating_sub(1)) as i32;
+        let clamped_col = col.min(self.cols.saturating_sub(1));
+        let offset = self.display_offset() as i32;
+        Point::new(Line(clamped_row - offset), Column(clamped_col))
+    }
+
+    pub fn start_selection(&mut self, row: usize, col: usize, right_half: bool, clicks: u32) {
+        let point = self.viewport_point(row, col);
+        let side = if right_half { Side::Right } else { Side::Left };
+        let ty = match clicks {
+            2 => SelectionType::Semantic,
+            3.. => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        self.term.selection = Some(Selection::new(ty, point, side));
+    }
+
+    pub fn update_selection(&mut self, row: usize, col: usize, right_half: bool) {
+        let point = self.viewport_point(row, col);
+        let side = if right_half { Side::Right } else { Side::Left };
+        if let Some(sel) = &mut self.term.selection {
+            sel.update(point, side);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    pub fn select_all(&mut self) {
+        let top = self.term.grid().topmost_line();
+        let bottom = self.term.grid().bottommost_line();
+        let last_col = self.term.grid().last_column();
+        let mut sel = Selection::new(SelectionType::Lines, Point::new(top, Column(0)), Side::Left);
+        sel.update(Point::new(bottom, last_col), Side::Right);
+        sel.include_all();
+        self.term.selection = Some(sel);
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.term
+            .selection_to_string()
+            .map(|s| s.trim_end_matches('\n').to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn clear_screen(&mut self) {
+        self.clear_selection();
+        self.feed_bytes(b"\x1b[2J\x1b[3J\x1b[H");
     }
 
     pub fn snapshot(&self, p: SeltPalette) -> TerminalSnapshot {
@@ -574,5 +627,23 @@ mod tests {
         assert!(emu.display_offset() > 0);
         emu.scroll_to_bottom();
         assert_eq!(emu.display_offset(), 0);
+    }
+
+    #[test]
+    fn emulator_selection_select_all_and_clear() {
+        let mut emu = TerminalEmulator::new(40, 4);
+        emu.feed_bytes(b"hello world\r\nsecond line");
+
+        emu.start_selection(0, 0, false, 1);
+        emu.update_selection(0, 4, true);
+        assert_eq!(emu.selected_text().as_deref(), Some("hello"));
+
+        emu.clear_selection();
+        assert!(emu.selected_text().is_none());
+
+        emu.select_all();
+        let all = emu.selected_text().unwrap();
+        assert!(all.contains("hello world"));
+        assert!(all.contains("second line"));
     }
 }

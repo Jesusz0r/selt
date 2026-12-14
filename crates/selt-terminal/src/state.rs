@@ -239,10 +239,57 @@ impl TerminalManager {
         if let Some(pty) = tab.pty.as_mut()
             && pty.write_bytes(&bytes).is_ok()
         {
+            tab.emulator.clear_selection();
             tab.emulator.scroll_to_bottom();
             return true;
         }
         false
+    }
+
+    pub fn pixel_to_cell(x: f32, y: f32) -> (usize, usize, bool) {
+        let px = (x - 12.0).max(0.0);
+        let py = (y - 12.0).max(0.0);
+        let col_f = px / DEFAULT_CELL_WIDTH;
+        let col = col_f.floor() as usize;
+        let row = (py / DEFAULT_LINE_HEIGHT).floor() as usize;
+        let right_half = col_f.fract() >= 0.5;
+        (row, col, right_half)
+    }
+
+    pub fn start_selection(&mut self, x: f32, y: f32, clicks: u32) {
+        let (row, col, right_half) = Self::pixel_to_cell(x, y);
+        if let Some(tab) = self.active_tab_mut() {
+            tab.emulator.start_selection(row, col, right_half, clicks);
+        }
+    }
+
+    pub fn update_selection(&mut self, x: f32, y: f32) {
+        let (row, col, right_half) = Self::pixel_to_cell(x, y);
+        if let Some(tab) = self.active_tab_mut() {
+            tab.emulator.update_selection(row, col, right_half);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.emulator.clear_selection();
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.emulator.select_all();
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.active_tab()?.emulator.selected_text()
+    }
+
+    pub fn clear_active_screen(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.emulator.clear_screen();
+        }
     }
 
     pub fn send_paste(&mut self, text: &str) {

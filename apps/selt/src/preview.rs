@@ -5,18 +5,20 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, type_};
 use rune::{
-    Color, El, Phase, Pixels, ScrollSpec, SurfaceFit, SurfacePlace, TextEdit, Tx, col, el, row,
-    text, text_input,
+    Color, Cursor, El, KeyEvent, Phase, Pixels, ScrollSpec, SurfaceFit, SurfacePlace, TextEdit, Tx,
+    col, el, row, text, text_input,
 };
 use selt_runtime::preview::WebPreviewManager;
-use selt_shared::web_preview::HandoffDecision;
+use selt_shared::web_preview::{HandoffDecision, PreviewPointerPhase};
 
 use crate::theme::SeltPalette;
 
 pub type PreviewTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 pub type PreviewIdxHook<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
 pub type PreviewStrHook<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
-pub type PreviewPointHook<S> = Rc<dyn Fn(&mut S, i32, i32, &mut Tx)>;
+pub type PreviewPointerHook<S> = Rc<dyn Fn(&mut S, PreviewPointerPhase, i32, i32, u32, &mut Tx)>;
+pub type PreviewKeyHook<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
+pub type PreviewMenuHook<S> = Rc<dyn Fn(&mut S, f32, f32, &mut Tx)>;
 pub type PreviewWheelHook<S> = Rc<dyn Fn(&mut S, f32, &mut Tx)>;
 pub type PreviewDecisionHook<S> = Rc<dyn Fn(&mut S, HandoffDecision, &mut Tx)>;
 pub type PreviewEditMutHook<S> = Rc<dyn Fn(&mut S) -> &mut TextEdit>;
@@ -49,7 +51,9 @@ pub struct PreviewHooks<S: 'static> {
     pub on_clear_session: PreviewTxHook<S>,
     pub on_toggle_persistent: PreviewTxHook<S>,
     pub on_resolve_handoff: PreviewDecisionHook<S>,
-    pub on_canvas_click: PreviewPointHook<S>,
+    pub on_canvas_pointer: PreviewPointerHook<S>,
+    pub on_canvas_key: PreviewKeyHook<S>,
+    pub on_canvas_context_menu: PreviewMenuHook<S>,
     pub on_canvas_wheel: PreviewWheelHook<S>,
     pub get_note_mut: PreviewEditMutHook<S>,
     pub on_toggle_include_errors: PreviewTxHook<S>,
@@ -614,7 +618,9 @@ pub fn web_preview_pane<S: 'static>(
             .as_ref()
             .map_or((vw, vh), |f| (f.width, f.height));
         if let Some(pixels) = props.pixels.get(&session.state.preview_id) {
-            let on_click = hooks.on_canvas_click.clone();
+            let on_pointer = hooks.on_canvas_pointer.clone();
+            let on_key = hooks.on_canvas_key.clone();
+            let on_menu = hooks.on_canvas_context_menu.clone();
             let on_wheel = hooks.on_canvas_wheel.clone();
             el().key("preview-stage")
                 .w_full()
@@ -625,6 +631,9 @@ pub fn web_preview_pane<S: 'static>(
                 .fill(p.bg)
                 .child(
                     el().key("preview-canvas")
+                        .focusable(true)
+                        .focus_on_press()
+                        .cursor(Cursor::Default)
                         .w_full()
                         .h_full()
                         .radius(6.0)
@@ -639,21 +648,28 @@ pub fn web_preview_pane<S: 'static>(
                         )
                         .pixels_fit(pixels, SurfaceFit::Fit)
                         .on_drag(move |s: &mut S, drag, tx| {
-                            if drag.phase == Phase::Up
-                                && !drag.cancelled()
-                                && fw > 0
-                                && fh > 0
-                                && let Some([sx, sy]) = SurfaceFit::Fit.source_point(
-                                    SurfacePlace::default(),
-                                    [drag.w, drag.h],
-                                    (fw, fh),
-                                    [drag.x, drag.y],
-                                )
-                            {
+                            if drag.cancelled() || fw == 0 || fh == 0 {
+                                return;
+                            }
+                            let phase = match drag.phase {
+                                Phase::Down => PreviewPointerPhase::Down,
+                                Phase::Move => PreviewPointerPhase::Move,
+                                Phase::Up => PreviewPointerPhase::Up,
+                            };
+                            if let Some([sx, sy]) = SurfaceFit::Fit.source_point(
+                                SurfacePlace::default(),
+                                [drag.w, drag.h],
+                                (fw, fh),
+                                [drag.x, drag.y],
+                            ) {
                                 let vx = (sx * vw as f32 / fw as f32).round() as i32;
                                 let vy = (sy * vh as f32 / fh as f32).round() as i32;
-                                on_click(s, vx, vy, tx);
+                                on_pointer(s, phase, vx, vy, drag.clicks, tx);
                             }
+                        })
+                        .on_key(move |s: &mut S, ev, tx| on_key(s, ev, tx))
+                        .on_secondary_press(move |s: &mut S, press, tx| {
+                            on_menu(s, press.x, press.y, tx);
                         })
                         .on_wheel(move |s: &mut S, ev, tx| {
                             on_wheel(s, ev.dy, tx);

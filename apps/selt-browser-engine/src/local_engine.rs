@@ -13,6 +13,8 @@ use selt_shared::web_preview::{
     format_preview_error_line, format_preview_network_log_line, normalize_preview_url,
 };
 
+use selt_shared::web_preview::PreviewPointerPhase;
+
 use crate::backend::BrowserBackend;
 use crate::dom::{DomDocument, resolve_href};
 use crate::raster::render_viewport;
@@ -248,6 +250,27 @@ impl BrowserBackend for LocalHttpBackend {
                     events.extend(self.navigate_into(&preview_id, &next_url, true));
                 }
                 events
+            }
+            BrowserEngineCommand::Pointer {
+                preview_id,
+                phase,
+                x,
+                y,
+                ..
+            } => {
+                if !self.pages.contains_key(&preview_id) {
+                    return missing_session(&preview_id);
+                }
+                if phase == PreviewPointerPhase::Up {
+                    return self.handle(BrowserEngineCommand::PointerClick { preview_id, x, y });
+                }
+                Vec::new()
+            }
+            BrowserEngineCommand::EditAction { preview_id, .. } => {
+                if !self.pages.contains_key(&preview_id) {
+                    return missing_session(&preview_id);
+                }
+                Vec::new()
             }
             BrowserEngineCommand::KeyPress { preview_id, .. } => {
                 if !self.pages.contains_key(&preview_id) {

@@ -314,6 +314,44 @@ impl WebPreviewManager {
         })
     }
 
+    pub fn pointer_event(
+        &mut self,
+        preview_id: &str,
+        phase: selt_shared::web_preview::PreviewPointerPhase,
+        x: i32,
+        y: i32,
+        clicks: u32,
+    ) -> Result<(), String> {
+        self.ensure_session_exists(preview_id)?;
+        self.send_cmd(&BrowserEngineCommand::Pointer {
+            preview_id: preview_id.to_string(),
+            phase,
+            x,
+            y,
+            clicks,
+        })
+    }
+
+    pub fn key_press(&mut self, preview_id: &str, key: &str) -> Result<(), String> {
+        self.ensure_session_exists(preview_id)?;
+        self.send_cmd(&BrowserEngineCommand::KeyPress {
+            preview_id: preview_id.to_string(),
+            key: key.to_string(),
+        })
+    }
+
+    pub fn edit_action(
+        &mut self,
+        preview_id: &str,
+        action: selt_shared::web_preview::PreviewEditAction,
+    ) -> Result<(), String> {
+        self.ensure_session_exists(preview_id)?;
+        self.send_cmd(&BrowserEngineCommand::EditAction {
+            preview_id: preview_id.to_string(),
+            action,
+        })
+    }
+
     pub fn scroll(&mut self, preview_id: &str, dx: i32, dy: i32) -> Result<(), String> {
         self.ensure_session_exists(preview_id)?;
         self.send_cmd(&BrowserEngineCommand::Scroll {

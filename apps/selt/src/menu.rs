@@ -80,6 +80,58 @@ pub(crate) fn attach_native_menus(app: App<AppState>) -> App<AppState> {
             Some("mod+alt+s"),
             |s, tx| s.run_command("save-all", tx),
         ))
+        // Edit menu
+        .menu_item(cmd_item(
+            "menu-undo",
+            "Undo",
+            Some("Edit"),
+            Some("mod+z"),
+            |s, tx| s.run_command("undo", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-redo",
+            "Redo",
+            Some("Edit"),
+            Some("mod+shift+z"),
+            |s, tx| s.run_command("redo", tx),
+        ))
+        .menu_item(MenuItem::separator().menu("Edit"))
+        .menu_item(cmd_item(
+            "menu-cut",
+            "Cut",
+            Some("Edit"),
+            Some("mod+x"),
+            |s, tx| s.run_command("cut", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-copy",
+            "Copy",
+            Some("Edit"),
+            Some("mod+c"),
+            |s, tx| s.run_command("copy", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-paste",
+            "Paste",
+            Some("Edit"),
+            Some("mod+v"),
+            |s, tx| s.run_command("paste", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-select-all",
+            "Select All",
+            Some("Edit"),
+            Some("mod+a"),
+            |s, tx| s.run_command("select-all", tx),
+        ))
+        .menu_item(MenuItem::separator().menu("Edit"))
+        .menu_item(cmd_item(
+            "menu-find",
+            "Find",
+            Some("Edit"),
+            Some("mod+f"),
+            |s, tx| s.run_command("find", tx),
+        ))
         // Terminal menu
         .menu_item(cmd_item(
             "menu-new-terminal",
@@ -107,7 +159,7 @@ pub(crate) fn attach_native_menus(app: App<AppState>) -> App<AppState> {
             "menu-find-terminal",
             "Find in Terminal",
             Some("Terminal"),
-            Some("mod+f"),
+            None,
             |s, tx| s.run_command("terminal-find", tx),
         ))
         .menu_item(cmd_item(
@@ -245,6 +297,12 @@ mod tests {
             "mod+alt+shift+n",
             "mod+s",
             "mod+alt+s",
+            "mod+z",
+            "mod+shift+z",
+            "mod+x",
+            "mod+c",
+            "mod+v",
+            "mod+a",
             "mod+t",
             "mod+shift+w",
             "mod+period",

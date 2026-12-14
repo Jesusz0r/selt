@@ -21,8 +21,8 @@ use cef::{
     PaintElementType, RequestContext, Settings, WindowInfo,
 };
 use selt_shared::web_preview::{
-    BrowserEngineCommand, BrowserEngineEvent, PreviewDomAction, PreviewErrorSource,
-    is_preview_paste_chord,
+    BrowserEngineCommand, BrowserEngineEvent, PreviewDomAction, PreviewEditAction,
+    PreviewErrorSource, PreviewPointerPhase, is_preview_paste_chord,
 };
 
 use crate::cef_app::SeltCefApp;
@@ -62,6 +62,64 @@ fn spawn_browser_for_session(
         None,
         Some(&mut req_ctx),
     );
+}
+
+fn dispatch_pointer_event(
+    shared: &Arc<Mutex<SharedState>>,
+    preview_id: &str,
+    phase: PreviewPointerPhase,
+    x: i32,
+    y: i32,
+    clicks: u32,
+) {
+    let (inspect, browser) = shared
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.sessions
+                .get(preview_id)
+                .map(|sess| (sess.inspect, sess.browser.clone()))
+        })
+        .unwrap_or((false, None));
+    let Some(browser) = browser else {
+        return;
+    };
+    if inspect {
+        if phase == PreviewPointerPhase::Up {
+            let js = build_pick_at_js(x, y);
+            let _ = send_frame_message(&browser, PICK_MSG_NAME, "pick", &js);
+        }
+        return;
+    }
+    if let Some(host) = browser.host() {
+        let click_count = clicks.max(1) as i32;
+        const LEFT_BTN_FLAG: u32 = 1 << 4;
+        match phase {
+            PreviewPointerPhase::Down => {
+                host.set_focus(1);
+                let move_ev = MouseEvent { x, y, modifiers: 0 };
+                let down_ev = MouseEvent {
+                    x,
+                    y,
+                    modifiers: LEFT_BTN_FLAG,
+                };
+                host.send_mouse_move_event(Some(&move_ev), 0);
+                host.send_mouse_click_event(Some(&down_ev), MouseButtonType::LEFT, 0, click_count);
+            }
+            PreviewPointerPhase::Move => {
+                let move_ev = MouseEvent {
+                    x,
+                    y,
+                    modifiers: LEFT_BTN_FLAG,
+                };
+                host.send_mouse_move_event(Some(&move_ev), 0);
+            }
+            PreviewPointerPhase::Up => {
+                let up_ev = MouseEvent { x, y, modifiers: 0 };
+                host.send_mouse_click_event(Some(&up_ev), MouseButtonType::LEFT, 1, click_count);
+            }
+        }
+    }
 }
 
 fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -> bool {
@@ -266,29 +324,30 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
             false
         }
         BrowserEngineCommand::PointerClick { preview_id, x, y } => {
-            let (inspect, browser) = shared
-                .lock()
-                .ok()
-                .and_then(|s| {
-                    s.sessions
-                        .get(&preview_id)
-                        .map(|sess| (sess.inspect, sess.browser.clone()))
-                })
-                .unwrap_or((false, None));
-            let Some(browser) = browser else {
-                return false;
-            };
-            if inspect {
-                let js = build_pick_at_js(x, y);
-                let _ = send_frame_message(&browser, PICK_MSG_NAME, "pick", &js);
-                return false;
-            }
-            if let Some(host) = browser.host() {
-                host.set_focus(1);
-                let mouse = MouseEvent { x, y, modifiers: 0 };
-                host.send_mouse_move_event(Some(&mouse), 0);
-                host.send_mouse_click_event(Some(&mouse), MouseButtonType::LEFT, 0, 1);
-                host.send_mouse_click_event(Some(&mouse), MouseButtonType::LEFT, 1, 1);
+            dispatch_pointer_event(shared, &preview_id, PreviewPointerPhase::Down, x, y, 1);
+            dispatch_pointer_event(shared, &preview_id, PreviewPointerPhase::Up, x, y, 1);
+            false
+        }
+        BrowserEngineCommand::Pointer {
+            preview_id,
+            phase,
+            x,
+            y,
+            clicks,
+        } => {
+            dispatch_pointer_event(shared, &preview_id, phase, x, y, clicks);
+            false
+        }
+        BrowserEngineCommand::EditAction { preview_id, action } => {
+            if let Some(browser) = browser_for(shared, &preview_id)
+                && let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame())
+            {
+                match action {
+                    PreviewEditAction::Copy => frame.copy(),
+                    PreviewEditAction::Cut => frame.cut(),
+                    PreviewEditAction::Paste => frame.paste(),
+                    PreviewEditAction::SelectAll => frame.select_all(),
+                }
             }
             false
         }

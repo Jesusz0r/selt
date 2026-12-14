@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{
-    Color, El, KeyEvent, ScrollSpec, TextEdit, Tx, WheelEvent, col, el, row, spacer, text,
-    text_input,
+    Color, Cursor, El, KeyEvent, Phase, PointerPress, ScrollSpec, TextEdit, Tx, WheelEvent, col,
+    el, row, spacer, text, text_input,
 };
 use selt_editor::kit::{SeltPalette, palette};
 use selt_runtime::activity::ActivityStatus;
@@ -13,6 +13,8 @@ use selt_shared::preferences::ThemeId;
 
 use crate::state::{DEFAULT_CELL_WIDTH, DEFAULT_LINE_HEIGHT, TerminalManager};
 
+pub type TerminalDragHook<S> = Rc<dyn Fn(&mut S, Phase, f32, f32, f32, f32, u32, &mut Tx)>;
+pub type TerminalMenuHook<S> = Rc<dyn Fn(&mut S, PointerPress, &mut Tx)>;
 pub type TerminalTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 pub type TerminalArgHook<S, A> = Rc<dyn Fn(&mut S, A, &mut Tx)>;
 pub type TerminalWheelHook<S> = Rc<dyn Fn(&mut S, WheelEvent, &mut Tx) -> bool>;
@@ -31,6 +33,10 @@ pub struct TerminalHooks<S: 'static> {
     pub on_wheel: TerminalWheelHook<S>,
     pub on_key: TerminalKeyHook<S>,
     pub on_paste: TerminalArgHook<S, String>,
+    pub on_selection_drag: TerminalDragHook<S>,
+    pub on_copy: TerminalTxHook<S>,
+    pub on_select_all: TerminalTxHook<S>,
+    pub on_context_menu: TerminalMenuHook<S>,
     pub on_minimize: TerminalTxHook<S>,
 }
 
@@ -319,6 +325,11 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
     let on_wheel = hooks.on_wheel.clone();
     let on_key = hooks.on_key.clone();
     let on_paste = hooks.on_paste.clone();
+    let on_sel_drag = hooks.on_selection_drag.clone();
+    let on_copy = hooks.on_copy.clone();
+    let on_select_all = hooks.on_select_all.clone();
+    let on_context = hooks.on_context_menu.clone();
+    let has_selection = mgr.selected_text().is_some();
 
     let mut rows_col = col().w_full().padding(12.0).gap(0.0);
     for line in snap.lines {
@@ -335,6 +346,7 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         .label(format!("Terminal {}", tab.id))
         .focusable(true)
         .focus_on_press()
+        .cursor(Cursor::Text)
         .grow(1.0)
         .w_full()
         .min_h(0.0)
@@ -342,8 +354,34 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx: &mut Tx| {
             on_layout(s, rect, tx);
         })
+        .on_drag(move |s: &mut S, drag, tx| {
+            if drag.cancelled() {
+                return;
+            }
+            on_sel_drag(
+                s,
+                drag.phase,
+                drag.x,
+                drag.y,
+                drag.start_x,
+                drag.start_y,
+                drag.clicks,
+                tx,
+            );
+        })
+        .on_secondary_press(move |s: &mut S, press, tx| on_context(s, press, tx))
         .on_wheel(move |s: &mut S, ev: WheelEvent, tx: &mut Tx| on_wheel(s, ev, tx))
-        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| on_key(s, ev, tx))
+        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if has_selection && ev.is_command('c') && !ev.mods.shift && !ev.mods.alt {
+                on_copy(s, tx);
+                return true;
+            }
+            if ev.is_command('a') && !ev.mods.shift && !ev.mods.alt {
+                on_select_all(s, tx);
+                return true;
+            }
+            on_key(s, ev, tx)
+        })
         .on_paste(move |s: &mut S, txt: &str, tx: &mut Tx| on_paste(s, txt.to_string(), tx))
         .child(rows_col);
 
@@ -434,6 +472,17 @@ mod tests {
             }),
             on_key: Rc::new(|s, ev, _| s.mgr.send_key(ev)),
             on_paste: Rc::new(|s, txt, _| s.mgr.send_paste(&txt)),
+            on_selection_drag: Rc::new(|s, phase, x, y, dx, dy, clicks, _| match phase {
+                Phase::Down => s.mgr.start_selection(x, y, clicks),
+                Phase::Move => s.mgr.update_selection(x, y),
+                Phase::Up if clicks == 1 && dx.abs() < 3.0 && dy.abs() < 3.0 => {
+                    s.mgr.clear_selection();
+                }
+                Phase::Up => {}
+            }),
+            on_copy: Rc::new(|_, _| {}),
+            on_select_all: Rc::new(|s, _| s.mgr.select_all()),
+            on_context_menu: Rc::new(|_, _, _| {}),
             on_minimize: Rc::new(|_, _| {}),
         }
     }

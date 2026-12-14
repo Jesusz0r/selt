@@ -4,12 +4,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
 
-use super::view;
-use crate::app::AppState;
+use super::{handle_global_key, view};
+use crate::app::{ActivePane, AppState};
 use crate::explorer::NewEntryKind;
 use crate::palette::PaletteMode;
 
@@ -465,4 +465,153 @@ fn opening_file_while_preview_active_switches_back_to_editor() {
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
+fn terminal_context_menu_select_all_clear_and_escape_dismiss() {
+    let mut state = AppState::with_data_dir(temp_dir("term-ctx"));
+    state.seed_workspace_scene();
+    let mut rt = test_runtime_with(state);
+
+    let (rect, _) = rt.presented("terminal-viewport").unwrap();
+    let (tx, ty) = (rect[0] + 16.0, rect[1] + 20.0);
+    // Drag across top text row selects text; a plain click clears selection.
+    rt.pointer_down(tx, ty);
+    rt.pointer_move(tx + 120.0, ty);
+    rt.pointer_up(tx + 120.0, ty);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.terminals.selected_text().is_some());
+
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.terminals.selected_text().is_none());
+
+    rt.secondary_down(tx, ty);
+    rt.secondary_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("context-menu").is_some());
+
+    // Item 2 = "Select All"
+    rt.click("context-menu-item-2");
+    assert!(rt.state.context_menu.is_none());
+    let sel = rt.state.terminals.selected_text().unwrap();
+    assert!(sel.contains("selt-terminal"));
+
+    // Escape dismisses open context menu without clearing panes
+    rt.secondary_down(tx, ty);
+    rt.secondary_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("context-menu").is_some());
+    rt.update(|s, tx| {
+        assert!(handle_global_key(s, &KeyEvent::from(Key::Escape), tx));
+    });
+    rt.frame(0.1);
+    assert!(rt.state.context_menu.is_none());
+    assert!(rt.find("context-menu").is_none());
+}
+
+#[test]
+fn editor_find_tab_context_menu_and_edit_commands() {
+    let data_dir = temp_dir("editor-ctx-data");
+    let proj = temp_dir("editor-ctx-proj");
+    fs::write(proj.join("a.rs"), "fn alpha() {}\nfn alpha_two() {}\n").unwrap();
+    fs::write(proj.join("b.rs"), "fn beta() {}\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    state.open_file("b.rs", false);
+    state.open_file("a.rs", true);
+    let mut rt = test_runtime_with(state);
+
+    assert_eq!(rt.state.editor.tabs.len(), 2);
+    assert!(rt.state.editor.tabs[1].is_preview);
+
+    // Pin preview tab via tab context menu (item 0 = "Pin Tab")
+    let (tbx, tby) = rt.find("editor-tab-1").unwrap();
+    rt.secondary_down(tbx, tby);
+    rt.secondary_up(tbx, tby);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("context-menu").is_some());
+    rt.click("context-menu-item-0");
+    assert!(!rt.state.editor.tabs[1].is_preview);
+
+    // Close Others via tab context menu on pinned a.rs (item 1 = "Close Others")
+    let (tbx, tby) = rt.find("editor-tab-1").unwrap();
+    rt.secondary_down(tbx, tby);
+    rt.secondary_up(tbx, tby);
+    rt.frame(1.0 / 60.0);
+    rt.click("context-menu-item-1");
+    assert_eq!(rt.state.editor.tabs.len(), 1);
+    assert_eq!(rt.state.editor.tabs[0].rel_path, "a.rs");
+
+    // Cmd+F on Editor opens editor find bar and selects matches
+    rt.update(|s, tx| {
+        s.active_pane = ActivePane::Editor;
+        let mut cmd_f = KeyEvent::from(Key::Command('f'));
+        cmd_f.mods = Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        assert!(handle_global_key(s, &cmd_f, tx));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.editor.find_open);
+    assert!(rt.presented("editor-find-bar").is_some());
+
+    rt.update(|s, _| {
+        s.editor.find_input.text = "alpha".into();
+        s.editor.refresh_find_matches();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.editor.find_matches.len(), 2);
+    rt.click("editor-find-next");
+    assert_eq!(rt.state.editor.find_index, Some(1));
+
+    // Edit commands select-all / cut / undo mutate active editor text safely
+    rt.update(|s, tx| {
+        s.editor.close_find();
+        s.run_command("select-all", tx);
+        s.run_command("cut", tx);
+    });
+    assert!(
+        rt.state
+            .editor
+            .active_text_edit_mut()
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    rt.update(|s, tx| s.run_command("undo", tx));
+    assert!(
+        rt.state
+            .editor
+            .active_text_edit_mut()
+            .unwrap()
+            .text
+            .contains("alpha_two")
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
+fn preview_canvas_context_menu_and_focus_routing() {
+    let mut state = AppState::with_data_dir(temp_dir("preview-ctx"));
+    state.seed_preview_scene();
+    let mut rt = test_runtime_with(state);
+
+    let (cx, cy) = rt.find("preview-canvas").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_pane, ActivePane::Preview);
+
+    rt.secondary_down(cx, cy);
+    rt.secondary_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("context-menu").is_some());
+    assert!(rt.presented("context-menu-item-0").is_some());
+    assert!(rt.presented("context-menu-item-8").is_some());
 }

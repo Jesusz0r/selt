@@ -4,6 +4,7 @@
 
 mod app;
 mod commands;
+mod context_menu;
 mod explorer;
 mod layout;
 mod menu;
@@ -18,15 +19,21 @@ mod tests;
 use std::rc::Rc;
 
 use rune::{
-    App, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Titlebar, Tx, Waker, col, row,
+    App, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, Phase, TextEdit, Titlebar, Tx, Waker, col,
+    row,
 };
+use selt_editor::model::EditorContent;
 use selt_editor::view::{EditorHooks, editor_pane};
 use selt_shared::preferences::ThemeId;
-use selt_shared::web_preview::HandoffDecision;
+use selt_shared::web_preview::{HandoffDecision, PreviewPointerPhase};
 use selt_terminal::state::TerminalLayout;
 use selt_terminal::view::{TerminalHooks, terminal_pane};
 
-use app::AppState;
+use app::{ActivePane, AppState};
+use context_menu::{
+    context_menu_overlay, editor_code_context_menu, editor_tab_context_menu, preview_context_menu,
+    terminal_context_menu,
+};
 use explorer::{ExplorerHooks, ExplorerProps, files_panel, project_rail};
 use layout::{explorer_divider, main_split_divider, status_bar, wrap_split_pane};
 use menu::{attach_native_menus, matches_chord};
@@ -66,7 +73,10 @@ fn explorer_hooks() -> ExplorerHooks<AppState> {
             }
             s.refresh_tree();
         }),
-        on_open_file: Rc::new(|s, rel, _| s.open_file(&rel, true)),
+        on_open_file: Rc::new(|s, rel, _| {
+            s.active_pane = ActivePane::Editor;
+            s.open_file(&rel, true);
+        }),
     }
 }
 
@@ -113,19 +123,56 @@ fn editor_hooks() -> EditorHooks<AppState> {
         get: Rc::new(|s| &s.editor),
         get_mut: Rc::new(|s| &mut s.editor),
         on_activate_tab: Rc::new(|s, idx, _| {
+            s.active_pane = ActivePane::Editor;
             if idx < s.editor.tabs.len() {
                 s.editor.active = Some(idx);
             }
         }),
-        on_close_tab: Rc::new(|s, idx, _| {
-            if let Some((rel_path, language)) = s.editor.close_tab(idx)
-                && let Some(root) = s.active_root()
-            {
-                s.lsp.did_close(&root, &rel_path, &language);
+        on_close_tab: Rc::new(|s, idx, _| s.close_editor_tab(idx)),
+        on_tab_context_menu: Rc::new(|s, idx, x, y, _| {
+            s.active_pane = ActivePane::Editor;
+            if let Some(tab) = s.editor.tabs.get(idx) {
+                s.context_menu = Some(editor_tab_context_menu(
+                    idx,
+                    tab.is_preview,
+                    s.editor.tabs.len(),
+                    x,
+                    y,
+                ));
             }
         }),
         on_save_active: Rc::new(|s, _| s.save_active_file()),
-        on_after_edit: Rc::new(|s, _| s.on_after_editor_edit()),
+        on_after_edit: Rc::new(|s, _| {
+            s.active_pane = ActivePane::Editor;
+            s.on_after_editor_edit();
+        }),
+        on_code_context_menu: Rc::new(|s, x, y, _| {
+            s.active_pane = ActivePane::Editor;
+            let has_selection = s
+                .editor
+                .active_tab()
+                .and_then(|t| match &t.content {
+                    EditorContent::Code { edit, .. } => Some(!edit.selected().is_empty()),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            let diff_on = s.editor.active_tab().is_some_and(|t| {
+                matches!(
+                    t.content,
+                    EditorContent::Code {
+                        show_diff: true,
+                        ..
+                    }
+                )
+            });
+            s.context_menu = Some(editor_code_context_menu(
+                has_selection,
+                s.editor.word_wrap,
+                diff_on,
+                x,
+                y,
+            ));
+        }),
         on_minimize: Rc::new(|s, _| s.minimize_editor()),
     }
 }
@@ -144,6 +191,7 @@ fn palette_hooks() -> PaletteHooks<AppState> {
         on_close: Rc::new(|s, _| s.palette.close()),
         on_run_command: Rc::new(|s, cmd, tx| s.run_command(cmd, tx)),
         on_open_file: Rc::new(|s, rel, _| {
+            s.active_pane = ActivePane::Editor;
             s.palette.close();
             s.open_file(&rel, false);
         }),
@@ -180,8 +228,44 @@ fn terminal_hooks() -> TerminalHooks<AppState> {
             s.terminals.scroll_active(delta);
             true
         }),
-        on_key: Rc::new(|s, ev, _| s.terminals.send_key(ev)),
-        on_paste: Rc::new(|s, txt, _| s.terminals.send_paste(&txt)),
+        on_key: Rc::new(|s, ev, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.send_key(ev)
+        }),
+        on_paste: Rc::new(|s, txt, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.send_paste(&txt)
+        }),
+        on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.context_menu = None;
+            match phase {
+                Phase::Down => s.terminals.start_selection(x, y, clicks),
+                Phase::Move => s.terminals.update_selection(x, y),
+                Phase::Up => {
+                    let dist = (x - start_x).hypot(y - start_y);
+                    if clicks <= 1 && dist < 3.0 {
+                        s.terminals.clear_selection();
+                    } else {
+                        s.terminals.update_selection(x, y);
+                    }
+                }
+            }
+        }),
+        on_copy: Rc::new(|s, tx| {
+            if let Some(sel) = s.terminals.selected_text() {
+                tx.copy(sel);
+            }
+        }),
+        on_select_all: Rc::new(|s, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.select_all();
+        }),
+        on_context_menu: Rc::new(|s, press, _| {
+            s.active_pane = ActivePane::Terminal;
+            let has_sel = s.terminals.selected_text().is_some();
+            s.context_menu = Some(terminal_context_menu(has_sel, press.x, press.y));
+        }),
         on_minimize: Rc::new(|s, _| s.minimize_terminal()),
     }
 }
@@ -286,20 +370,40 @@ fn preview_hooks() -> PreviewHooks<AppState> {
                 s.status_message = Some(err);
             }
         }),
-        on_canvas_click: Rc::new(|s, x, y, _| {
+        on_canvas_pointer: Rc::new(|s, phase, x, y, clicks, _| {
+            s.active_pane = ActivePane::Preview;
+            s.context_menu = None;
             if let Some((id, inspect)) = s
                 .previews
                 .active_session()
                 .map(|p| (p.state.preview_id.clone(), p.state.inspect))
             {
-                let res = if inspect {
+                let res = if inspect && phase == PreviewPointerPhase::Up {
                     s.previews.pick_at(&id, x, y)
+                } else if !inspect {
+                    s.previews.pointer_event(&id, phase, x, y, clicks)
                 } else {
-                    s.previews.pointer_click(&id, x, y)
+                    Ok(())
                 };
                 if let Err(err) = res {
                     s.status_message = Some(err);
                 }
+            }
+        }),
+        on_canvas_key: Rc::new(|s, ev, tx| {
+            s.active_pane = ActivePane::Preview;
+            s.handle_preview_canvas_key(ev, tx)
+        }),
+        on_canvas_context_menu: Rc::new(|s, x, y, _| {
+            s.active_pane = ActivePane::Preview;
+            if let Some(sess) = s.previews.active_session() {
+                s.context_menu = Some(preview_context_menu(
+                    sess.state.can_go_back,
+                    sess.state.can_go_forward,
+                    sess.state.inspect,
+                    x,
+                    y,
+                ));
             }
         }),
         on_canvas_wheel: Rc::new(|s, dy, _| {
@@ -480,6 +584,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .fill(p.chassis)
+        .on_layout_tx(|s: &mut AppState, rect: [f32; 4], _| {
+            s.window_span = [rect[2], rect[3]];
+        })
         .child(topbar(
             TopbarProps {
                 theme: tb_props.theme,
@@ -506,6 +613,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(overlay) = palette_overlay(&state.palette, p, &palette_hooks()) {
         root = root.child(overlay);
     }
+    if let Some(menu) = &state.context_menu {
+        root = root.child(context_menu_overlay(menu, state.window_span, p));
+    }
     root
 }
 
@@ -528,7 +638,7 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
     ("mod+t", "new-terminal"),
     ("mod+shift+w", "close-terminal"),
     ("mod+period", "abort-terminal"),
-    ("mod+f", "terminal-find"),
+    ("mod+f", "find"),
     ("mod+shift+bracketright", "next-project"),
     ("mod+shift+bracketleft", "previous-project"),
     ("ctrl+shift+tab", "previous-terminal"),
@@ -537,6 +647,10 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
 
 fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, Key::Escape) {
+        if state.context_menu.is_some() {
+            state.context_menu = None;
+            return true;
+        }
         if state.palette.open {
             state.palette.close();
             return true;
@@ -544,6 +658,10 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         if state.attention_open || state.settings_open {
             state.attention_open = false;
             state.settings_open = false;
+            return true;
+        }
+        if state.editor.find_open {
+            state.editor.close_find();
             return true;
         }
         if state.new_entry_kind.is_some() {

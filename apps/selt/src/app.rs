@@ -18,8 +18,17 @@ use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_re
 use selt_shared::preferences::{AppPreferences, default_app_preferences};
 use selt_terminal::state::TerminalManager;
 
+use crate::context_menu::ContextMenuState;
 use crate::explorer::NewEntryKind;
 use crate::palette::PaletteState;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ActivePane {
+    #[default]
+    Terminal,
+    Editor,
+    Preview,
+}
 
 const MAX_TREE_ENTRIES: usize = 2_000;
 
@@ -68,6 +77,9 @@ pub(crate) struct AppState {
     pub(crate) drag_start_split_ratio: f32,
     pub(crate) attention_open: bool,
     pub(crate) settings_open: bool,
+    pub(crate) active_pane: ActivePane,
+    pub(crate) context_menu: Option<ContextMenuState>,
+    pub(crate) window_span: [f32; 2],
     pub(crate) status_message: Option<String>,
 }
 
@@ -123,6 +135,9 @@ impl AppState {
             drag_start_split_ratio: 0.50,
             attention_open: false,
             settings_open: false,
+            active_pane: ActivePane::Terminal,
+            context_menu: None,
+            window_span: [1440.0, 900.0],
             status_message: None,
         }
     }

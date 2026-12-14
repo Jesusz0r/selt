@@ -1,11 +1,12 @@
 //! Application command execution, project cycling, and multi-file save helpers.
 
-use rune::{TextEdit, Tx};
+use rune::{Key, KeyEvent, TextEdit, Tx};
 use selt_editor::model::EditorContent;
 use selt_runtime::workspace::WorkspaceManager;
+use selt_shared::web_preview::PreviewEditAction;
 use selt_terminal::state::TerminalLayout;
 
-use crate::app::AppState;
+use crate::app::{ActivePane, AppState};
 use crate::explorer::NewEntryKind;
 use crate::palette::PaletteMode;
 
@@ -226,15 +227,309 @@ impl AppState {
             "open-web-preview" => {
                 self.terminal_fullscreen = false;
                 self.show_preview = true;
+                self.active_pane = ActivePane::Preview;
                 if self.previews.active_session().is_none()
                     && self.preview_url_input.text.trim().is_empty()
                 {
                     self.preview_url_input.text = "http://localhost:3000".into();
                 }
             }
+            "copy" | "cut" | "paste" | "select-all" | "undo" | "redo" | "find" => {
+                self.dispatch_edit_command(cmd, tx);
+            }
             _ => {
                 self.status_message = Some(format!("Command: {cmd}"));
             }
         }
+    }
+
+    pub(crate) fn active_preview_id(&self) -> Option<String> {
+        self.previews
+            .active_session()
+            .map(|p| p.state.preview_id.clone())
+    }
+
+    pub(crate) fn close_editor_tab(&mut self, idx: usize) {
+        if let Some((rel_path, language)) = self.editor.close_tab(idx)
+            && let Some(root) = self.active_root()
+        {
+            self.lsp.did_close(&root, &rel_path, &language);
+        }
+    }
+
+    pub(crate) fn close_other_editor_tabs(&mut self, keep_idx: usize) {
+        let closed = self.editor.close_other_tabs(keep_idx);
+        if let Some(root) = self.active_root() {
+            for (rel_path, language) in closed {
+                self.lsp.did_close(&root, &rel_path, &language);
+            }
+        }
+    }
+
+    pub(crate) fn send_preview_edit_action(&mut self, action: PreviewEditAction) {
+        if let Some(id) = self.active_preview_id()
+            && let Err(err) = self.previews.edit_action(&id, action)
+        {
+            self.status_message = Some(err);
+        }
+    }
+
+    fn focused_text_edit_mut(&mut self) -> Option<(&mut TextEdit, bool)> {
+        if self.palette.query.focused {
+            return Some((&mut self.palette.query, false));
+        }
+        if self.explorer_filter.focused {
+            return Some((&mut self.explorer_filter, false));
+        }
+        if self.new_entry_input.focused {
+            return Some((&mut self.new_entry_input, false));
+        }
+        if self.preview_url_input.focused {
+            return Some((&mut self.preview_url_input, false));
+        }
+        if self.preview_note_input.focused {
+            return Some((&mut self.preview_note_input, false));
+        }
+        if self.preview_errors_note_input.focused {
+            return Some((&mut self.preview_errors_note_input, false));
+        }
+        if self.terminals.find_query.focused {
+            return Some((&mut self.terminals.find_query, false));
+        }
+        if self.editor.find_input.focused {
+            return Some((&mut self.editor.find_input, false));
+        }
+        if let Some(edit) = self.editor.active_text_edit_mut()
+            && edit.focused
+        {
+            return Some((edit, true));
+        }
+        None
+    }
+
+    fn apply_text_edit_action(edit: &mut TextEdit, cmd: &str, tx: &mut Tx) -> bool {
+        match cmd {
+            "copy" => {
+                let sel = edit.selected().to_string();
+                if !sel.is_empty() {
+                    tx.copy(sel);
+                }
+                false
+            }
+            "cut" => {
+                let sel = edit.selected().to_string();
+                if sel.is_empty() {
+                    return false;
+                }
+                tx.copy(sel);
+                edit.insert("");
+                true
+            }
+            "select-all" => {
+                let len = edit.text.len();
+                edit.set_selection(0, len);
+                false
+            }
+            "undo" => {
+                edit.undo();
+                true
+            }
+            "redo" => {
+                edit.redo();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn apply_code_editor_action(&mut self, cmd: &str, tx: &mut Tx) {
+        if cmd == "paste" {
+            tx.read_clipboard(|s: &mut AppState, content, _| {
+                let txt = content.text();
+                if !txt.is_empty()
+                    && let Some(edit) = s.editor.active_text_edit_mut()
+                {
+                    edit.insert(txt);
+                    s.on_after_editor_edit();
+                }
+            });
+            return;
+        }
+        let Some(edit) = self.editor.active_text_edit_mut() else {
+            return;
+        };
+        if Self::apply_text_edit_action(edit, cmd, tx) {
+            self.on_after_editor_edit();
+        }
+    }
+
+    pub(crate) fn dispatch_edit_command(&mut self, cmd: &str, tx: &mut Tx) {
+        if cmd == "find" {
+            let editor_focused = self
+                .editor
+                .active_text_edit_mut()
+                .is_some_and(|e| e.focused)
+                || self.editor.find_input.focused;
+            if (editor_focused || self.active_pane == ActivePane::Editor)
+                && self.show_editor
+                && !self.terminal_fullscreen
+            {
+                self.editor.open_find();
+                tx.focus("editor-find-input", false);
+            } else if self.show_terminal || self.terminal_fullscreen {
+                self.show_terminal = true;
+                self.terminals.find_open = true;
+            } else if self.show_editor {
+                self.editor.open_find();
+                tx.focus("editor-find-input", false);
+            }
+            return;
+        }
+
+        if let Some((edit, is_code)) = self.focused_text_edit_mut() {
+            if cmd == "paste" {
+                tx.read_clipboard(move |s: &mut AppState, content, _| {
+                    let txt = content.text();
+                    if !txt.is_empty()
+                        && let Some((ed, code)) = s.focused_text_edit_mut()
+                    {
+                        ed.insert(txt);
+                        if code {
+                            s.on_after_editor_edit();
+                        } else if s.editor.find_input.focused {
+                            s.editor.refresh_find_matches();
+                        }
+                    }
+                });
+                return;
+            }
+            let mutated = Self::apply_text_edit_action(edit, cmd, tx);
+            if mutated && is_code {
+                self.on_after_editor_edit();
+            } else if mutated && self.editor.find_input.focused {
+                self.editor.refresh_find_matches();
+            }
+            return;
+        }
+
+        match self.active_pane {
+            ActivePane::Preview if self.show_preview && !self.terminal_fullscreen => {
+                let action = match cmd {
+                    "copy" => Some(PreviewEditAction::Copy),
+                    "cut" => Some(PreviewEditAction::Cut),
+                    "paste" => Some(PreviewEditAction::Paste),
+                    "select-all" => Some(PreviewEditAction::SelectAll),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    self.send_preview_edit_action(action);
+                }
+            }
+            ActivePane::Editor if self.show_editor && !self.terminal_fullscreen => {
+                self.apply_code_editor_action(cmd, tx);
+            }
+            _ => match cmd {
+                "copy" => {
+                    if let Some(sel) = self.terminals.selected_text() {
+                        tx.copy(sel);
+                    }
+                }
+                "paste" => {
+                    tx.read_clipboard(|s: &mut AppState, content, _| {
+                        let txt = content.text();
+                        if !txt.is_empty() {
+                            s.terminals.send_paste(txt);
+                        }
+                    });
+                }
+                "select-all" => self.terminals.select_all(),
+                _ => {}
+            },
+        }
+    }
+
+    pub(crate) fn handle_preview_canvas_key(&mut self, event: &KeyEvent, _tx: &mut Tx) -> bool {
+        if self.context_menu.is_some()
+            || self.palette.open
+            || self.attention_open
+            || self.settings_open
+        {
+            return false;
+        }
+        let Some(id) = self.active_preview_id() else {
+            return false;
+        };
+        if event.mods.cmd {
+            let action = if event.is_command('c') {
+                Some(PreviewEditAction::Copy)
+            } else if event.is_command('x') {
+                Some(PreviewEditAction::Cut)
+            } else if event.is_command('v') {
+                Some(PreviewEditAction::Paste)
+            } else if event.is_command('a') {
+                Some(PreviewEditAction::SelectAll)
+            } else {
+                None
+            };
+            if let Some(action) = action {
+                self.send_preview_edit_action(action);
+                return true;
+            }
+            return false;
+        }
+
+        let Some(spec) = key_event_to_preview_spec(event) else {
+            return false;
+        };
+        if let Err(err) = self.previews.key_press(&id, &spec) {
+            self.status_message = Some(err);
+        }
+        true
+    }
+}
+
+fn key_event_to_preview_spec(event: &KeyEvent) -> Option<String> {
+    let base = match &event.key {
+        Key::Enter => "Enter".to_string(),
+        Key::Tab => "Tab".to_string(),
+        Key::Backspace => "Backspace".to_string(),
+        Key::Escape => "Escape".to_string(),
+        Key::Delete => "Delete".to_string(),
+        Key::Home => "Home".to_string(),
+        Key::End => "End".to_string(),
+        Key::PageUp => "PageUp".to_string(),
+        Key::PageDown => "PageDown".to_string(),
+        Key::Left => "ArrowLeft".to_string(),
+        Key::Up => "ArrowUp".to_string(),
+        Key::Right => "ArrowRight".to_string(),
+        Key::Down => "ArrowDown".to_string(),
+        Key::Text(s) => {
+            if s == " " {
+                "Space".to_string()
+            } else if s == "+" {
+                "Plus".to_string()
+            } else if s.chars().count() == 1 {
+                s.clone()
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let mut parts = Vec::new();
+    if event.mods.shift && !matches!(&event.key, Key::Text(_)) {
+        parts.push("Shift");
+    }
+    if event.mods.ctrl {
+        parts.push("Ctrl");
+    }
+    if event.mods.alt {
+        parts.push("Alt");
+    }
+    if parts.is_empty() {
+        Some(base)
+    } else {
+        parts.push(&base);
+        Some(parts.join("+"))
     }
 }

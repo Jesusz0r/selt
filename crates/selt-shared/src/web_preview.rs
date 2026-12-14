@@ -73,6 +73,23 @@ impl WebPreviewViewport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum PreviewPointerPhase {
+    Down,
+    Move,
+    Up,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewEditAction {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PreviewGetProperty {
     Text,
     Html,
@@ -296,6 +313,17 @@ pub enum BrowserEngineCommand {
         preview_id: String,
         x: i32,
         y: i32,
+    },
+    Pointer {
+        preview_id: String,
+        phase: PreviewPointerPhase,
+        x: i32,
+        y: i32,
+        clicks: u32,
+    },
+    EditAction {
+        preview_id: String,
+        action: PreviewEditAction,
     },
     KeyPress {
         preview_id: String,

@@ -17,6 +17,10 @@ pub struct EditorState {
     pub word_wrap: bool,
     pub show_minimap: bool,
     pub font_size: u8,
+    pub find_open: bool,
+    pub find_input: TextEdit,
+    pub find_matches: Vec<(usize, usize)>,
+    pub find_index: Option<usize>,
     image_cache: ImageCache,
     diagnostics_by_path: BTreeMap<String, Vec<EditorDiagnostic>>,
     next_id: u64,
@@ -36,6 +40,10 @@ impl EditorState {
             word_wrap: false,
             show_minimap: true,
             font_size: 13,
+            find_open: false,
+            find_input: TextEdit::new(""),
+            find_matches: Vec::new(),
+            find_index: None,
             image_cache: ImageCache::new(waker),
             diagnostics_by_path: BTreeMap::new(),
             next_id: 1,
@@ -378,6 +386,142 @@ impl EditorState {
             .map(|t| t.rel_path.clone())
             .collect()
     }
+
+    pub fn pin_tab(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.is_preview = false;
+        }
+    }
+
+    pub fn close_other_tabs(&mut self, keep_index: usize) -> Vec<(String, String)> {
+        if keep_index >= self.tabs.len() {
+            return Vec::new();
+        }
+        let mut closed = Vec::new();
+        let mut kept = None;
+        for (idx, tab) in self.tabs.drain(..).enumerate() {
+            if idx == keep_index {
+                kept = Some(tab);
+            } else if let EditorContent::Code { language, .. } = tab.content {
+                closed.push((tab.rel_path, language));
+            }
+        }
+        if let Some(tab) = kept {
+            self.tabs.push(tab);
+            self.active = Some(0);
+        } else {
+            self.active = None;
+        }
+        closed
+    }
+
+    pub fn open_find(&mut self) {
+        self.find_open = true;
+        if let Some(edit) = self.active_text_edit_mut() {
+            let sel = edit.selected();
+            if !sel.is_empty() && !sel.contains('\n') {
+                self.find_input = TextEdit::new(sel);
+            }
+        }
+        let len = self.find_input.text.len();
+        self.find_input.set_selection(0, len);
+        self.refresh_find_matches();
+    }
+
+    pub fn close_find(&mut self) {
+        self.find_open = false;
+    }
+
+    pub fn refresh_find_matches(&mut self) {
+        let query = self.find_input.text.clone();
+        let matches = self
+            .active_tab()
+            .and_then(|t| match &t.content {
+                EditorContent::Code { edit, .. } => Some(find_case_insensitive(&edit.text, &query)),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.find_matches = matches;
+        if self.find_matches.is_empty() {
+            self.find_index = None;
+        } else {
+            self.find_index = Some(0);
+            self.select_current_find_match();
+        }
+    }
+
+    pub fn step_find(&mut self, forward: bool) {
+        if self.find_matches.is_empty() {
+            self.find_index = None;
+            return;
+        }
+        let len = self.find_matches.len();
+        let next = match (self.find_index, forward) {
+            (Some(i), true) => (i + 1) % len,
+            (Some(i), false) => (i + len - 1) % len,
+            (None, true) => 0,
+            (None, false) => len - 1,
+        };
+        self.find_index = Some(next);
+        self.select_current_find_match();
+    }
+
+    fn select_current_find_match(&mut self) {
+        let Some(idx) = self.find_index else {
+            return;
+        };
+        let Some(&(start, end)) = self.find_matches.get(idx) else {
+            return;
+        };
+        if let Some(edit) = self.active_text_edit_mut() {
+            edit.set_selection(start, end);
+        }
+    }
+}
+
+fn find_case_insensitive(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let starts: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut i = 0;
+    while i < starts.len() {
+        let mut h_idx = i;
+        let mut matched = true;
+        let mut hay_lower = std::iter::empty::<char>();
+        let mut pending: Vec<char> = Vec::new();
+        let _ = &mut hay_lower;
+        for &nc in &needle_chars {
+            if pending.is_empty() {
+                let Some((_, hc)) = starts.get(h_idx) else {
+                    matched = false;
+                    break;
+                };
+                pending.extend(hc.to_lowercase());
+                h_idx += 1;
+            }
+            if pending.first().copied() == Some(nc) {
+                pending.remove(0);
+            } else {
+                matched = false;
+                break;
+            }
+        }
+        if matched && pending.is_empty() {
+            let start_byte = starts[i].0;
+            let end_byte = starts.get(h_idx).map(|(b, _)| *b).unwrap_or(haystack.len());
+            matches.push((start_byte, end_byte));
+            i = h_idx;
+        } else {
+            i += 1;
+        }
+    }
+    matches
 }
 
 #[cfg(test)]
@@ -455,5 +599,42 @@ mod tests {
         st.close_tab(0);
         assert_eq!(st.tabs.len(), 2);
         assert_eq!(st.active, Some(0));
+    }
+
+    #[test]
+    fn pin_and_close_other_tabs_work() {
+        let mut st = EditorState::default();
+        st.open_text("a.rs", "a", true);
+        st.pin_tab(0);
+        assert!(!st.tabs[0].is_preview);
+
+        st.open_text("b.rs", "b", false);
+        st.open_text("c.rs", "c", false);
+        let closed = st.close_other_tabs(1);
+        assert_eq!(closed.len(), 2);
+        assert_eq!(st.tabs.len(), 1);
+        assert_eq!(st.tabs[0].rel_path, "b.rs");
+        assert_eq!(st.active, Some(0));
+    }
+
+    #[test]
+    fn find_matches_and_step_select_in_active_editor() {
+        let mut st = EditorState::default();
+        st.open_text("a.rs", "Foo bar foo baz FOO", false);
+        st.find_input = TextEdit::new("foo");
+        st.open_find();
+        assert_eq!(st.find_matches, vec![(0, 3), (8, 11), (16, 19)]);
+        assert_eq!(st.find_index, Some(0));
+        assert_eq!(st.active_text_edit_mut().unwrap().selected(), "Foo");
+
+        st.step_find(true);
+        assert_eq!(st.find_index, Some(1));
+        assert_eq!(st.active_text_edit_mut().unwrap().selected(), "foo");
+
+        st.step_find(false);
+        assert_eq!(st.find_index, Some(0));
+        st.step_find(false);
+        assert_eq!(st.find_index, Some(2));
+        assert_eq!(st.active_text_edit_mut().unwrap().selected(), "FOO");
     }
 }

@@ -3,7 +3,9 @@
 use std::rc::Rc;
 
 use rune::tok::{TextStyle, space, type_};
-use rune::{Color, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text};
+use rune::{
+    Color, El, Key, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text, text_input,
+};
 use rune_kit_core::diff::{DiffState, DiffView};
 use rune_kit_core::{CodeEditor, Kit};
 use selt_shared::preferences::ThemeId;
@@ -13,7 +15,9 @@ use crate::model::{EditorContent, EditorTab};
 use crate::tabs::EditorState;
 
 pub type TabActionHook<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
+pub type TabMenuHook<S> = Rc<dyn Fn(&mut S, usize, f32, f32, &mut Tx)>;
 pub type EditorTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
+pub type EditorMenuHook<S> = Rc<dyn Fn(&mut S, f32, f32, &mut Tx)>;
 
 #[derive(Clone)]
 pub struct EditorHooks<S: 'static> {
@@ -21,8 +25,10 @@ pub struct EditorHooks<S: 'static> {
     pub get_mut: Rc<dyn Fn(&mut S) -> &mut EditorState>,
     pub on_activate_tab: TabActionHook<S>,
     pub on_close_tab: TabActionHook<S>,
+    pub on_tab_context_menu: TabMenuHook<S>,
     pub on_save_active: EditorTxHook<S>,
     pub on_after_edit: EditorTxHook<S>,
+    pub on_code_context_menu: EditorMenuHook<S>,
     pub on_minimize: EditorTxHook<S>,
 }
 
@@ -71,6 +77,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
         let is_active = state.active == Some(idx);
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();
+        let on_tab_menu = hooks.on_tab_context_menu.clone();
         let label_text = tab.title.clone();
         let close_key = format!("editor-tab-close-{idx}");
         let tab_key = format!("editor-tab-{idx}");
@@ -101,6 +108,9 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
                 },
             )
             .on_press(move |s: &mut S, tx: &mut Tx| on_activate(s, idx, tx))
+            .on_secondary_press(move |s: &mut S, press, tx| {
+                on_tab_menu(s, idx, press.x, press.y, tx);
+            })
             .child(
                 text(label_text)
                     .font(if tab.is_preview { mono.italic() } else { mono })
@@ -145,6 +155,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
         let on_save = hooks.on_save_active.clone();
         let get_mut_diff = hooks.get_mut.clone();
         let get_mut_wrap = hooks.get_mut.clone();
+        let get_mut_find = hooks.get_mut.clone();
 
         actions = actions
             .child(toolbar_button(
@@ -153,6 +164,21 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
                 active.dirty,
                 p,
                 move |s: &mut S, tx: &mut Tx| on_save(s, tx),
+            ))
+            .child(toolbar_button(
+                "editor-find-toggle",
+                "Find",
+                state.find_open,
+                p,
+                move |s: &mut S, tx: &mut Tx| {
+                    let st = get_mut_find(s);
+                    if st.find_open {
+                        st.close_find();
+                    } else {
+                        st.open_find();
+                        tx.focus("editor-find-input", false);
+                    }
+                },
             ))
             .child(toolbar_button(
                 "editor-diff-toggle",
@@ -345,12 +371,96 @@ fn code_body<S: 'static>(
         .grow(1.0)
         .min_h(0.0)
         .w_full();
+    let on_code_menu = hooks.on_code_context_menu.clone();
     let scroll_box = if word_wrap {
         scroll_box.scroll(ScrollSpec::default())
     } else {
         scroll_box.scroll_xy()
     };
-    scroll_box.fill(p.bg).child(editor)
+    scroll_box
+        .fill(p.bg)
+        .on_secondary_press(move |s: &mut S, press, tx| {
+            on_code_menu(s, press.x, press.y, tx);
+        })
+        .child(editor)
+}
+
+fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<S>) -> El {
+    let mono = TextStyle::new(11.5, 400.0).mono();
+    let get_mut_edit = hooks.get_mut.clone();
+    let get_mut_change = hooks.get_mut.clone();
+    let get_mut_submit = hooks.get_mut.clone();
+    let get_mut_esc = hooks.get_mut.clone();
+    let get_mut_prev = hooks.get_mut.clone();
+    let get_mut_next = hooks.get_mut.clone();
+    let get_mut_close = hooks.get_mut.clone();
+
+    let count_text = match (state.find_index, state.find_matches.len()) {
+        (_, 0) => "0/0".to_string(),
+        (Some(i), total) => format!("{}/{}", i + 1, total),
+        (None, total) => format!("0/{total}"),
+    };
+
+    row()
+        .key("editor-find-bar")
+        .w_full()
+        .h(34.0)
+        .px(space::S2)
+        .center_y()
+        .gap(6.0)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .child(
+            text_input(&state.find_input, mono)
+                .key("editor-find-input")
+                .label("Find in file")
+                .single_line()
+                .grow(1.0)
+                .min_w(120.0)
+                .h(24.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(p.bg)
+                .border(1.0, p.border)
+                .color(p.text)
+                .placeholder("Find in file…", p.text_dim)
+                .on_edit(move |s: &mut S| &mut get_mut_edit(s).find_input)
+                .on_input_change(move |s: &mut S, _| get_mut_change(s).refresh_find_matches())
+                .on_submit(move |s: &mut S, _| get_mut_submit(s).step_find(true))
+                .on_key(move |s: &mut S, ev, _| {
+                    if matches!(ev.key, Key::Escape) {
+                        get_mut_esc(s).close_find();
+                        return true;
+                    }
+                    false
+                }),
+        )
+        .child(
+            text(count_text)
+                .font(TextStyle::new(11.0, 500.0).mono())
+                .color(p.text_dim),
+        )
+        .child(toolbar_button(
+            "editor-find-prev",
+            "↑",
+            false,
+            p,
+            move |s: &mut S, _| get_mut_prev(s).step_find(false),
+        ))
+        .child(toolbar_button(
+            "editor-find-next",
+            "↓",
+            false,
+            p,
+            move |s: &mut S, _| get_mut_next(s).step_find(true),
+        ))
+        .child(toolbar_button(
+            "editor-find-close",
+            "×",
+            false,
+            p,
+            move |s: &mut S, _| get_mut_close(s).close_find(),
+        ))
 }
 
 fn image_body<S: 'static>(
@@ -517,6 +627,10 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
         .border(1.0, p.border)
         .child(tab_bar(state, p, hooks));
 
+    if state.find_open && state.active_tab().is_some_and(|t| t.is_code()) {
+        root = root.child(find_bar(state, p, hooks));
+    }
+
     if let Some(tab) = state.active_tab() {
         let body = match &tab.content {
             EditorContent::Code { .. } => code_body(s, state, tab, p, &kit, hooks),
@@ -566,6 +680,7 @@ mod tests {
             on_close_tab: Rc::new(|s, idx, _| {
                 s.editor.close_tab(idx);
             }),
+            on_tab_context_menu: Rc::new(|_, _, _, _, _| {}),
             on_save_active: Rc::new(|s, _| {
                 if let Some(tab) = s.editor.active_tab() {
                     let path = tab.rel_path.clone();
@@ -578,6 +693,7 @@ mod tests {
             on_after_edit: Rc::new(|s, _| {
                 s.editor.sync_dirty_after_edit();
             }),
+            on_code_context_menu: Rc::new(|_, _, _, _| {}),
             on_minimize: Rc::new(|_, _| {}),
         }
     }
@@ -628,5 +744,12 @@ mod tests {
         rt.pointer_up(dx, dy);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("editor-diff").is_some());
+
+        let (fx, fy) = rt.find("editor-find-toggle").unwrap();
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("editor-find-bar").is_some());
+        assert!(rt.find("editor-find-input").is_some());
     }
 }

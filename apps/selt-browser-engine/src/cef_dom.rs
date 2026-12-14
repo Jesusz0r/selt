@@ -533,6 +533,7 @@ pub(crate) fn parse_key_spec(key: &str) -> Option<CefKeySpec> {
         "backspace" => (0x08, 0, false),
         "escape" | "esc" => (0x1B, 0, false),
         "space" | " " => (0x20, b' ' as u16, true),
+        "plus" => (0xBB, b'+' as u16, true),
         "delete" | "del" => (0x2E, 0, false),
         "home" => (0x24, 0, false),
         "end" => (0x23, 0, false),
@@ -598,6 +599,9 @@ mod tests {
         let enter = parse_key_spec("Enter").unwrap();
         assert_eq!(enter.windows_key_code, 0x0D);
         assert!(enter.is_char_input);
+        let plus = parse_key_spec("Plus").unwrap();
+        assert_eq!(plus.character, b'+' as u16);
+        assert!(plus.is_char_input);
     }
 
     #[test]
