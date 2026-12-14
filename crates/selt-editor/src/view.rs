@@ -4,7 +4,8 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, space, type_};
 use rune::{
-    Color, El, Key, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text, text_input,
+    Color, El, Key, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text,
+    text_input,
 };
 use rune_kit_core::diff::{DiffState, DiffView};
 use rune_kit_core::{CodeEditor, Kit};
@@ -15,6 +16,7 @@ use crate::model::{EditorContent, EditorTab};
 use crate::tabs::EditorState;
 
 pub type TabActionHook<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
+pub type TabMoveHook<S> = Rc<dyn Fn(&mut S, usize, usize, &mut Tx)>;
 pub type TabMenuHook<S> = Rc<dyn Fn(&mut S, usize, f32, f32, &mut Tx)>;
 pub type EditorTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 pub type EditorMenuHook<S> = Rc<dyn Fn(&mut S, f32, f32, &mut Tx)>;
@@ -25,6 +27,8 @@ pub struct EditorHooks<S: 'static> {
     pub get_mut: Rc<dyn Fn(&mut S) -> &mut EditorState>,
     pub on_activate_tab: TabActionHook<S>,
     pub on_close_tab: TabActionHook<S>,
+    pub on_move_tab: TabMoveHook<S>,
+    pub on_pin_tab: TabActionHook<S>,
     pub on_tab_context_menu: TabMenuHook<S>,
     pub on_save_active: EditorTxHook<S>,
     pub on_after_edit: EditorTxHook<S>,
@@ -67,17 +71,15 @@ fn toolbar_button<S: 'static>(
 
 fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<S>) -> El {
     let mono = TextStyle::new(11.5, 500.0).mono();
-    let mut tabs_row = row()
-        .center_y()
-        .gap(4.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .scroll(ScrollSpec::default());
+    let mut tabs_row = row().center_y().gap(4.0).grow(1.0).min_w(0.0).scroll_x();
 
+    let tab_count = state.tabs.len();
     for (idx, tab) in state.tabs.iter().enumerate() {
         let is_active = state.active == Some(idx);
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();
+        let on_move = hooks.on_move_tab.clone();
+        let on_pin = hooks.on_pin_tab.clone();
         let on_tab_menu = hooks.on_tab_context_menu.clone();
         let label_text = tab.title.clone();
         let close_key = format!("editor-tab-close-{idx}");
@@ -108,7 +110,28 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
                     Color::TRANSPARENT
                 },
             )
-            .on_press(move |s: &mut S, tx: &mut Tx| on_activate(s, idx, tx))
+            .on_drag(move |s: &mut S, drag, tx| {
+                if drag.phase != Phase::Up || drag.cancelled() {
+                    return;
+                }
+                if drag.dx.abs() >= 28.0 && tab_count > 1 {
+                    let steps = (drag.dx / 96.0).round() as isize;
+                    let steps = if steps == 0 {
+                        if drag.dx > 0.0 { 1 } else { -1 }
+                    } else {
+                        steps
+                    };
+                    let target = (idx as isize + steps).clamp(0, (tab_count - 1) as isize) as usize;
+                    if target != idx {
+                        on_move(s, idx, target, tx);
+                    }
+                } else {
+                    on_activate(s, idx, tx);
+                    if drag.clicks >= 2 {
+                        on_pin(s, idx, tx);
+                    }
+                }
+            })
             .on_secondary_press(move |s: &mut S, press, tx| {
                 on_tab_menu(s, idx, press.x, press.y, tx);
             })
@@ -679,6 +702,8 @@ mod tests {
             on_close_tab: Rc::new(|s, idx, _| {
                 s.editor.close_tab(idx);
             }),
+            on_move_tab: Rc::new(|s, from, to, _| s.editor.move_tab(from, to)),
+            on_pin_tab: Rc::new(|s, idx, _| s.editor.pin_tab(idx)),
             on_tab_context_menu: Rc::new(|_, _, _, _, _| {}),
             on_save_active: Rc::new(|s, _| {
                 if let Some(tab) = s.editor.active_tab() {

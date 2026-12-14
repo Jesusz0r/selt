@@ -12,12 +12,14 @@ use crate::theme::SeltPalette;
 pub const TOPBAR_HEIGHT: f32 = 42.0;
 
 pub type TopbarTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
+pub type TopbarArgHook<S, A> = Rc<dyn Fn(&mut S, A, &mut Tx)>;
 
 #[derive(Clone)]
 pub struct TopbarHooks<S: 'static> {
     pub on_toggle_explorer: TopbarTxHook<S>,
     pub on_open_palette: TopbarTxHook<S>,
     pub on_toggle_attention: TopbarTxHook<S>,
+    pub on_focus_attention_terminal: TopbarArgHook<S, String>,
     pub on_toggle_preview: TopbarTxHook<S>,
     pub on_toggle_editor: TopbarTxHook<S>,
     pub on_toggle_settings: TopbarTxHook<S>,
@@ -304,21 +306,35 @@ pub fn topbar_popovers<S: 'static>(
                 .color(p.text_dim),
         );
     } else {
-        for item in props.attention_items {
+        for (idx, item) in props.attention_items.iter().enumerate() {
+            let tid = item.terminal_id.clone();
+            let on_focus = hooks.on_focus_attention_terminal.clone();
             list = list.child(
                 col()
+                    .key(format!("attention-item-{idx}"))
+                    .role("button")
+                    .label(format!("Focus {}: {}", item.terminal_id, item.summary))
+                    .focusable(true)
                     .w_full()
                     .padding(8.0)
                     .gap(4.0)
                     .radius(8.0)
                     .fill(p.bg_raised)
+                    .hover(p.bg_hover)
                     .border(1.0, p.border)
+                    .on_press(move |s: &mut S, tx: &mut Tx| on_focus(s, tid.clone(), tx))
                     .child(
                         text(item.terminal_id.clone())
                             .font(TextStyle::new(11.0, 600.0).mono())
-                            .color(p.yellow),
+                            .color(p.yellow)
+                            .a11y_hidden(),
                     )
-                    .child(text(item.summary.clone()).font(type_::BODY).color(p.text)),
+                    .child(
+                        text(item.summary.clone())
+                            .font(type_::BODY)
+                            .color(p.text)
+                            .a11y_hidden(),
+                    ),
             );
         }
     }

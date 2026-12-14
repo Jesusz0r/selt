@@ -199,6 +199,24 @@ impl TerminalManager {
         }
     }
 
+    pub fn activate_by_id(&mut self, terminal_id: &str) -> bool {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == terminal_id) {
+            self.activate_tab(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let item = self.tabs.remove(from);
+        self.tabs.insert(to, item);
+        self.activate_tab(to);
+    }
+
     pub fn set_font_size(&mut self, size: u8) {
         self.font_size = size.clamp(10, 20);
         if let Some((w, h)) = self.last_viewport_px {

@@ -265,6 +265,28 @@ pub(crate) fn attach_native_menus(app: App<AppState>) -> App<AppState> {
         ))
         .menu_item(MenuItem::separator().menu("View"))
         .menu_item(cmd_item(
+            "menu-zoom-in",
+            "Zoom In",
+            Some("View"),
+            Some("mod+equal"),
+            |s, tx| s.run_command("zoom-in", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-zoom-out",
+            "Zoom Out",
+            Some("View"),
+            Some("mod+minus"),
+            |s, tx| s.run_command("zoom-out", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-zoom-reset",
+            "Reset Zoom",
+            Some("View"),
+            Some("mod+0"),
+            |s, tx| s.run_command("zoom-reset", tx),
+        ))
+        .menu_item(MenuItem::separator().menu("View"))
+        .menu_item(cmd_item(
             "menu-next-project",
             "Next Project",
             Some("View"),
@@ -318,6 +340,9 @@ mod tests {
             "mod+alt+a",
             "mod+shift+bracketright",
             "mod+shift+bracketleft",
+            "mod+equal",
+            "mod+minus",
+            "mod+0",
         ];
         for s in menu_shortcuts {
             assert!(Shortcut::from_str(s).is_ok(), "invalid Shortcut: {s}");

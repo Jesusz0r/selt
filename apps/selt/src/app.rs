@@ -24,6 +24,12 @@ use crate::explorer_ops::{DeleteTarget, ExplorerClipboard, RenameTarget};
 use crate::palette::PaletteState;
 use crate::settings::SettingsTab;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ToastNotice {
+    pub(crate) terminal_id: String,
+    pub(crate) summary: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ActivePane {
     #[default]
@@ -84,6 +90,8 @@ pub(crate) struct AppState {
     pub(crate) attention_open: bool,
     pub(crate) settings_open: bool,
     pub(crate) settings_tab: SettingsTab,
+    pub(crate) toast_notice: Option<ToastNotice>,
+    seen_attention_keys: HashSet<String>,
     pub(crate) active_pane: ActivePane,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) window_span: [f32; 2],
@@ -147,6 +155,8 @@ impl AppState {
             attention_open: false,
             settings_open: false,
             settings_tab: SettingsTab::General,
+            toast_notice: None,
+            seen_attention_keys: HashSet::new(),
             active_pane: ActivePane::Terminal,
             context_menu: None,
             window_span: [1440.0, 900.0],
@@ -488,9 +498,46 @@ impl AppState {
             changed = true;
         }
         if self.terminals.poll() {
+            self.sync_attention_notifications();
             changed = true;
         }
         changed
+    }
+
+    pub(crate) fn sync_attention_notifications(&mut self) {
+        let items = self.terminals.activity.attention_items();
+        let mut live_keys = HashSet::new();
+        let mut newest: Option<ToastNotice> = None;
+        for item in &items {
+            let key = format!("{}::{}", item.terminal_id, item.summary);
+            if self.seen_attention_keys.insert(key.clone()) {
+                newest = Some(ToastNotice {
+                    terminal_id: item.terminal_id.clone(),
+                    summary: item.summary.clone(),
+                });
+            }
+            live_keys.insert(key);
+        }
+        self.seen_attention_keys.retain(|k| live_keys.contains(k));
+        if self.prefs.notify_on_blocked
+            && let Some(notice) = newest
+        {
+            self.toast_notice = Some(notice);
+        } else if let Some(cur) = &self.toast_notice {
+            let cur_key = format!("{}::{}", cur.terminal_id, cur.summary);
+            if !live_keys.contains(&cur_key) {
+                self.toast_notice = None;
+            }
+        }
+    }
+
+    pub(crate) fn focus_attention_terminal(&mut self, terminal_id: &str) {
+        self.terminals.activate_by_id(terminal_id);
+        self.terminal_fullscreen = false;
+        self.show_terminal = true;
+        self.active_pane = ActivePane::Terminal;
+        self.attention_open = false;
+        self.toast_notice = None;
     }
 
     pub(crate) fn active_project_key(&self) -> String {

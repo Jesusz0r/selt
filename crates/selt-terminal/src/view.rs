@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{
-    Color, Cursor, El, KeyEvent, Phase, PointerPress, ScrollSpec, TextEdit, Tx, WheelEvent, col,
-    el, row, spacer, text, text_input,
+    Color, Cursor, El, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent, col, el, row,
+    spacer, text, text_input,
 };
 use selt_editor::kit::{SeltPalette, code_font_family, palette};
 use selt_runtime::activity::ActivityStatus;
@@ -17,6 +17,7 @@ pub type TerminalDragHook<S> = Rc<dyn Fn(&mut S, Phase, f32, f32, f32, f32, u32,
 pub type TerminalMenuHook<S> = Rc<dyn Fn(&mut S, PointerPress, &mut Tx)>;
 pub type TerminalTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 pub type TerminalArgHook<S, A> = Rc<dyn Fn(&mut S, A, &mut Tx)>;
+pub type TerminalMoveTabHook<S> = Rc<dyn Fn(&mut S, usize, usize, &mut Tx)>;
 pub type TerminalWheelHook<S> = Rc<dyn Fn(&mut S, WheelEvent, &mut Tx) -> bool>;
 pub type TerminalKeyHook<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
 
@@ -27,6 +28,7 @@ pub struct TerminalHooks<S: 'static> {
     pub on_new_tab: TerminalTxHook<S>,
     pub on_activate_tab: TerminalArgHook<S, usize>,
     pub on_close_tab: TerminalArgHook<S, usize>,
+    pub on_move_tab: TerminalMoveTabHook<S>,
     pub on_toggle_find: TerminalTxHook<S>,
     pub on_jump_bottom: TerminalTxHook<S>,
     pub on_viewport_layout: TerminalArgHook<S, [f32; 4]>,
@@ -37,6 +39,7 @@ pub struct TerminalHooks<S: 'static> {
     pub on_copy: TerminalTxHook<S>,
     pub on_select_all: TerminalTxHook<S>,
     pub on_context_menu: TerminalMenuHook<S>,
+    pub on_toggle_fullscreen: TerminalTxHook<S>,
     pub on_minimize: TerminalTxHook<S>,
 }
 
@@ -51,19 +54,16 @@ fn activity_color(status: ActivityStatus, p: SeltPalette) -> Color {
 
 fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHooks<S>) -> El {
     let mono = TextStyle::new(11.5, 500.0).mono();
-    let mut list = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .center_y()
-        .gap(4.0)
-        .scroll(ScrollSpec::default());
+    let mut list = row().grow(1.0).min_w(0.0).center_y().gap(4.0).scroll_x();
 
+    let tab_count = mgr.tabs.len();
     for (idx, tab) in mgr.tabs.iter().enumerate() {
         let is_active = mgr.active == Some(idx);
         let status = mgr.activity.status_for(&tab.id);
         let dot_color = activity_color(status, p);
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();
+        let on_move = hooks.on_move_tab.clone();
 
         list = list.child(
             row()
@@ -92,7 +92,26 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                         Color::TRANSPARENT
                     },
                 )
-                .on_press(move |s: &mut S, tx: &mut Tx| on_activate(s, idx, tx))
+                .on_drag(move |s: &mut S, drag, tx| {
+                    if drag.phase != Phase::Up || drag.cancelled() {
+                        return;
+                    }
+                    if drag.dx.abs() >= 28.0 && tab_count > 1 {
+                        let steps = (drag.dx / 96.0).round() as isize;
+                        let steps = if steps == 0 {
+                            if drag.dx > 0.0 { 1 } else { -1 }
+                        } else {
+                            steps
+                        };
+                        let target =
+                            (idx as isize + steps).clamp(0, (tab_count - 1) as isize) as usize;
+                        if target != idx {
+                            on_move(s, idx, target, tx);
+                        }
+                    } else {
+                        on_activate(s, idx, tx);
+                    }
+                })
                 .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
                 .child(
                     text(tab.title.clone())
@@ -117,6 +136,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
 
     let on_new = hooks.on_new_tab.clone();
     let on_find = hooks.on_toggle_find.clone();
+    let on_full = hooks.on_toggle_fullscreen.clone();
     let on_min = hooks.on_minimize.clone();
 
     row()
@@ -148,6 +168,14 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                     false,
                     p,
                     on_new,
+                ))
+                .child(icon_btn(
+                    "terminal-fullscreen-btn",
+                    "⤢",
+                    "Toggle terminal fullscreen",
+                    false,
+                    p,
+                    on_full,
                 ))
                 .child(icon_btn(
                     "terminal-minimize",
@@ -462,6 +490,7 @@ mod tests {
             on_new_tab: Rc::new(|_, _| {}),
             on_activate_tab: Rc::new(|s, idx, _| s.mgr.activate_tab(idx)),
             on_close_tab: Rc::new(|s, idx, _| s.mgr.close_tab(idx)),
+            on_move_tab: Rc::new(|s, from, to, _| s.mgr.move_tab(from, to)),
             on_toggle_find: Rc::new(|s, _| s.mgr.find_open = !s.mgr.find_open),
             on_jump_bottom: Rc::new(|s, _| s.mgr.scroll_active_to_bottom()),
             on_viewport_layout: Rc::new(|s, rect, _| {
@@ -485,6 +514,7 @@ mod tests {
             on_copy: Rc::new(|_, _| {}),
             on_select_all: Rc::new(|s, _| s.mgr.select_all()),
             on_context_menu: Rc::new(|_, _, _| {}),
+            on_toggle_fullscreen: Rc::new(|_, _| {}),
             on_minimize: Rc::new(|_, _| {}),
         }
     }

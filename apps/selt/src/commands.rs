@@ -230,6 +230,25 @@ impl AppState {
             "copy" | "cut" | "paste" | "select-all" | "undo" | "redo" | "find" => {
                 self.dispatch_edit_command(cmd, tx);
             }
+            "zoom-in" | "zoom-out" | "zoom-reset" => {
+                let term_focused = self.active_pane == ActivePane::Terminal
+                    && self
+                        .editor
+                        .active_text_edit_mut()
+                        .is_none_or(|e| !e.focused);
+                self.update_prefs(|p| {
+                    let target = if term_focused {
+                        &mut p.terminal_font_size
+                    } else {
+                        &mut p.editor_font_size
+                    };
+                    *target = match cmd {
+                        "zoom-in" => (*target + 1).min(20),
+                        "zoom-out" => target.saturating_sub(1).max(10),
+                        _ => 13,
+                    };
+                });
+            }
             _ => {
                 self.status_message = Some(format!("Command: {cmd}"));
             }

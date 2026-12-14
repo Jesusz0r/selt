@@ -37,7 +37,9 @@ use context_menu::{
     terminal_context_menu,
 };
 use explorer::{ExplorerHooks, ExplorerProps, files_panel, project_rail};
-use layout::{explorer_divider, main_split_divider, status_bar, wrap_split_pane};
+use layout::{
+    explorer_divider, main_split_divider, notification_toast, status_bar, wrap_split_pane,
+};
 use menu::{attach_native_menus, matches_chord};
 use palette::{PaletteHooks, PaletteMode, palette_overlay};
 use preview::{PreviewHooks, PreviewProps, web_preview_pane};
@@ -106,6 +108,7 @@ fn topbar_hooks() -> TopbarHooks<AppState> {
             s.run_command("command-palette", tx);
         }),
         on_toggle_attention: Rc::new(|s, tx| s.run_command("attention", tx)),
+        on_focus_attention_terminal: Rc::new(|s, tid, _| s.focus_attention_terminal(&tid)),
         on_toggle_preview: Rc::new(|s, _| {
             s.terminal_fullscreen = false;
             s.show_preview = !s.show_preview;
@@ -136,6 +139,11 @@ fn editor_hooks() -> EditorHooks<AppState> {
             }
         }),
         on_close_tab: Rc::new(|s, idx, _| s.close_editor_tab(idx)),
+        on_move_tab: Rc::new(|s, from, to, _| {
+            s.active_pane = ActivePane::Editor;
+            s.editor.move_tab(from, to);
+        }),
+        on_pin_tab: Rc::new(|s, idx, _| s.editor.pin_tab(idx)),
         on_tab_context_menu: Rc::new(|s, idx, x, y, _| {
             s.active_pane = ActivePane::Editor;
             if let Some(tab) = s.editor.tabs.get(idx) {
@@ -216,8 +224,15 @@ fn terminal_hooks() -> TerminalHooks<AppState> {
                 s.status_message = Some(format!("Terminal failed: {err}"));
             }
         }),
-        on_activate_tab: Rc::new(|s, idx, _| s.terminals.activate_tab(idx)),
+        on_activate_tab: Rc::new(|s, idx, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.activate_tab(idx);
+        }),
         on_close_tab: Rc::new(|s, idx, _| s.terminals.close_tab(idx)),
+        on_move_tab: Rc::new(|s, from, to, _| {
+            s.active_pane = ActivePane::Terminal;
+            s.terminals.move_tab(from, to);
+        }),
         on_toggle_find: Rc::new(|s, _| {
             s.terminals.find_open = !s.terminals.find_open;
         }),
@@ -274,6 +289,7 @@ fn terminal_hooks() -> TerminalHooks<AppState> {
             let has_sel = s.terminals.selected_text().is_some();
             s.context_menu = Some(terminal_context_menu(has_sel, press.x, press.y));
         }),
+        on_toggle_fullscreen: Rc::new(|s, _| s.toggle_terminal_fullscreen()),
         on_minimize: Rc::new(|s, _| s.minimize_terminal()),
     }
 }
@@ -623,6 +639,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(popover) = topbar_popovers(tb_props, p, &tb_hooks) {
         root = root.child(popover);
     }
+    if let Some(notice) = &state.toast_notice {
+        root = root.child(notification_toast(notice, state.window_span, p));
+    }
     if let Some(modal) = settings::settings_overlay(state, p) {
         root = root.child(modal);
     }
@@ -657,6 +676,9 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
     ("mod+f", "find"),
     ("mod+shift+bracketright", "next-project"),
     ("mod+shift+bracketleft", "previous-project"),
+    ("mod+equal", "zoom-in"),
+    ("mod+minus", "zoom-out"),
+    ("mod+0", "zoom-reset"),
     ("ctrl+shift+tab", "previous-terminal"),
     ("ctrl+tab", "next-terminal"),
 ];

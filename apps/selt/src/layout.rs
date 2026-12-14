@@ -1,9 +1,9 @@
 //! Resizable workbench dividers, split wrappers, and statusbar restore pills.
 
-use rune::tok::{TextStyle, space, type_};
-use rune::{Cursor, El, Phase, el, row, spacer, text};
+use rune::tok::{TextStyle, radius, space, type_};
+use rune::{Cursor, El, Phase, col, el, row, spacer, text};
 
-use crate::app::AppState;
+use crate::app::{ActivePane, AppState, ToastNotice};
 use crate::theme::SeltPalette;
 
 pub(crate) fn explorer_divider(p: SeltPalette) -> El {
@@ -135,6 +135,18 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
                 p,
                 |s| s.show_editor = true,
             ));
+            if state.previews.active_session().is_some() {
+                left = left.child(restore_btn(
+                    "restore-preview",
+                    "Preview",
+                    "Show web preview pane",
+                    p,
+                    |s| {
+                        s.show_preview = true;
+                        s.active_pane = ActivePane::Preview;
+                    },
+                ));
+            }
         }
     }
 
@@ -175,4 +187,69 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
         .child(left)
         .child(spacer())
         .child(text(activity_label).font(mono).color(activity_color))
+}
+
+pub(crate) fn notification_toast(
+    notice: &ToastNotice,
+    window_span: [f32; 2],
+    p: SeltPalette,
+) -> El {
+    let tid = notice.terminal_id.clone();
+    let width = 320.0;
+    let left = (window_span[0] - width - 12.0).max(12.0);
+    col()
+        .key("notification-toast")
+        .role("status")
+        .label(format!("Alert from {}", notice.terminal_id))
+        .absolute(left, 50.0)
+        .w(width)
+        .padding(10.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.yellow)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text(format!("Attention · {}", notice.terminal_id))
+                        .font(TextStyle::new(11.0, 600.0).mono())
+                        .color(p.yellow),
+                )
+                .child(
+                    el().key("toast-dismiss")
+                        .role("button")
+                        .label("Dismiss notification")
+                        .focusable(true)
+                        .size(20.0, 20.0)
+                        .center()
+                        .radius(radius::SM)
+                        .hover(p.bg_hover)
+                        .on_press(|s: &mut AppState| s.toast_notice = None)
+                        .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
+                ),
+        )
+        .child(text(notice.summary.clone()).font(type_::BODY).color(p.text))
+        .child(
+            row().w_full().justify_end().child(
+                el().key("toast-jump")
+                    .role("button")
+                    .label("Jump to terminal")
+                    .focusable(true)
+                    .h(24.0)
+                    .px(space::S2)
+                    .center()
+                    .radius(radius::SM)
+                    .fill(p.accent)
+                    .on_press(move |s: &mut AppState| s.focus_attention_terminal(&tid))
+                    .child(
+                        text("Jump to terminal")
+                            .font(type_::LABEL)
+                            .color(p.on_accent)
+                            .a11y_hidden(),
+                    ),
+            ),
+        )
 }
