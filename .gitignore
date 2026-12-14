@@ -8,7 +8,7 @@ dist-renderer/
 website/app.js
 *.log
 .DS_Store
-core/target/
+/target/
 resources/
 release/
 *.p12

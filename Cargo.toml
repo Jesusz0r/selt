@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/selt-core",
+    "crates/selt-shared",
+    "apps/selt",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.2.0"
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "21a2a1912723fee14252cef8a1bf168faed0d14a" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+libc = "0.2.189"
+uuid = { version = "1", features = ["v4"] }
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "21a2a1912723fee14252cef8a1bf168faed0d14a" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "21a2a1912723fee14252cef8a1bf168faed0d14a" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "21a2a1912723fee14252cef8a1bf168faed0d14a" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "21a2a1912723fee14252cef8a1bf168faed0d14a" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "21a2a1912723fee14252cef8a1bf168faed0d14a" }
+
+# Keep dev debuginfo lightweight (Rune warns full debuginfo uses 18-23 GB RAM).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+opt-level = 2
+debug = 0
+strip = "debuginfo"
+codegen-units = 16
+
+[profile.test.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

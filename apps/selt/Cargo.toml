@@ -1,0 +1,9 @@
+[package]
+name = "selt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune = { workspace = true, default-features = true }
+selt-shared = { path = "../../crates/selt-shared" }
