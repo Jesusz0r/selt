@@ -5,6 +5,8 @@ pub mod bash;
 pub mod fs_tools;
 pub mod net;
 
+pub use fs_tools::{FILE_TAG_ATTACH_CAP, expand_file_tags, parse_file_tags};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;

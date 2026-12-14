@@ -16,6 +16,7 @@ use crate::tools::{ToolContext, ToolExecResult};
 pub const READ_CAP_BYTES: usize = 32 * 1024;
 pub const GREP_CAP_BYTES: usize = 24 * 1024;
 pub const MAX_GREP_VISITS: usize = 10_000;
+pub const FILE_TAG_ATTACH_CAP: usize = 8;
 const MAX_GLOB_RESULTS: usize = 250;
 
 fn lexical_normalize(base: &Path, raw: &str) -> Result<PathBuf, String> {
@@ -512,4 +513,143 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let mut res = ToolExecResult::ok(matched.join("\n"));
     res.repro = Some(format!("glob {pattern}"));
     res
+}
+
+/// Parses `@path` attachments in a user prompt (`v0.1.80:parseFileTags`).
+pub fn parse_file_tags(prompt: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut chars = prompt.char_indices().peekable();
+    let mut prev_ws = true;
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '@' && prev_ws {
+            let start = idx + ch.len_utf8();
+            let mut end = start;
+            while let Some(&(nidx, nch)) = chars.peek() {
+                if nch.is_whitespace() || nch == '@' {
+                    break;
+                }
+                end = nidx + nch.len_utf8();
+                chars.next();
+            }
+            let tag = &prompt[start..end];
+            if !tag.is_empty()
+                && tag != "."
+                && tag != ".."
+                && !tag.contains("://")
+                && seen.insert(tag.to_string())
+            {
+                found.push(tag.to_string());
+            }
+            prev_ws = false;
+        } else {
+            prev_ws = ch.is_whitespace();
+        }
+    }
+    found
+}
+
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Expands `@path` tags in `prompt` into `<tagged-files>` (`v0.1.80:expandFileTags`).
+pub fn expand_file_tags(cwd: &Path, prompt: &str) -> String {
+    let tags = parse_file_tags(prompt);
+    if tags.is_empty() {
+        return prompt.to_string();
+    }
+    let root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut chunks = Vec::new();
+    let mut omitted = 0usize;
+
+    for (idx, tag) in tags.iter().enumerate() {
+        if chunks.len() >= FILE_TAG_ATTACH_CAP {
+            omitted = tags.len() - idx;
+            break;
+        }
+        let joined = if Path::new(tag).is_absolute() {
+            PathBuf::from(tag)
+        } else {
+            root.join(tag)
+        };
+        let Ok(canon) = fs::canonicalize(&joined) else {
+            continue;
+        };
+        if !is_under_root(&canon, &root) {
+            continue;
+        }
+        if let Ok(rel) = canon.strip_prefix(&root)
+            && is_sensitive_path(&rel.to_string_lossy())
+        {
+            continue;
+        }
+        let Ok(body) = read_bounded_text(&canon, None, None, Some(0)) else {
+            continue;
+        };
+        chunks.push(format!(
+            "<file path=\"{}\">\n{}\n</file>",
+            xml_escape(tag),
+            xml_escape(&body)
+        ));
+    }
+
+    if chunks.is_empty() {
+        return prompt.to_string();
+    }
+    let omission = if omitted > 0 {
+        format!(
+            "\n<!-- {omitted} file attachments omitted after the {FILE_TAG_ATTACH_CAP}-file cap; read_file the omitted paths explicitly -->"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{prompt}\n\n<tagged-files>\n{}{omission}\n</tagged-files>",
+        chunks.join("\n")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn expand_file_tags_attaches_files_skips_urls_escapes_and_enforces_cap() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("selt-ftags-{}-{ns}", std::process::id()));
+        let proj = base.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(base.join("secret.txt"), "top-secret").unwrap();
+        for i in 1..=10 {
+            fs::write(proj.join(format!("f{i}.txt")), format!("body-{i}")).unwrap();
+        }
+
+        let prompt = "Inspect @https://example.com @../secret.txt @f1.txt @f2.txt @f3.txt @f4.txt @f5.txt @f6.txt @f7.txt @f8.txt @f9.txt @f10.txt";
+        let out = expand_file_tags(&proj, prompt);
+        assert!(out.contains("<tagged-files>"));
+        assert!(out.contains("<file path=\"f1.txt\">\nbody-1\n</file>"));
+        assert!(out.contains("<file path=\"f8.txt\">\nbody-8\n</file>"));
+        assert!(!out.contains("body-9"));
+        assert!(!out.contains("top-secret"));
+        assert!(!out.contains("example.com\">\n"));
+        assert!(out.contains("2 file attachments omitted after the 8-file cap"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

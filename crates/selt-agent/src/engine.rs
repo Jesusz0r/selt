@@ -18,7 +18,7 @@ use crate::projection::{
 };
 use crate::protocol::client::ProviderTransport;
 use crate::protocol::wire::{StopReason, StreamDelta, TurnRequestParams};
-use crate::providers::{ProviderId, provider_protocol};
+use crate::providers::{ProviderId, ProviderProtocol, provider_protocol};
 use crate::quiet_wins::{PauseTurnTracker, ToolOutcomeRecord, apply_no_quiet_wins};
 use crate::reclaim::{ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
 use crate::session::{
@@ -223,9 +223,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
     ) -> Result<RunSummary, String> {
         let run_id = format!("run-{}", self.next_seq);
         self.config.sidecar.emit_agent_start(&run_id);
-        self.append_user_prompt(prompt, host_context)?;
+        let expanded = crate::tools::expand_file_tags(&self.config.cwd, prompt);
+        self.append_user_prompt(&expanded, host_context)?;
 
         let protocol = provider_protocol(self.config.provider, &self.config.model, None);
+        let include_anthropic_web_search = self.config.provider == ProviderId::Anthropic
+            && protocol == ProviderProtocol::AnthropicMessages;
         let supported_efforts =
             supported_effort_levels(self.config.provider, &self.config.model, protocol, None);
         let (effort, effort_control) = clamp_effort(self.config.effort, &supported_efforts);
@@ -301,6 +304,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 effort,
                 effort_control,
                 session_id: &self.config.session_id,
+                include_anthropic_web_search,
             };
 
             let response = self.transport.stream_turn(

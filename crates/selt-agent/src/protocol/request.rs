@@ -21,6 +21,7 @@ pub struct TurnRequestParams<'a> {
     pub effort: EffortLevel,
     pub effort_control: EffortControl,
     pub session_id: &'a str,
+    pub include_anthropic_web_search: bool,
 }
 
 /// Build the JSON request body tailored to `params.protocol`.
@@ -46,7 +47,14 @@ fn build_anthropic_body(params: &TurnRequestParams<'_>) -> Value {
             })
         })
         .collect();
-    let prefix = build_cached_prefix(params.system, params.tools);
+    let mut prefix = build_cached_prefix(params.system, params.tools);
+    if params.include_anthropic_web_search {
+        prefix.tools.push(json!({
+            "type": "web_search_20260209",
+            "name": "web_search",
+            "max_uses": 5,
+        }));
+    }
     let stamped_msgs = stamp_history_cache(&raw_messages);
 
     let mut obj = serde_json::Map::new();
@@ -351,5 +359,59 @@ fn tool_result_string(block: &Value) -> String {
             .join("\n"),
         Some(other) => other.to_string(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_request_appends_server_web_search_after_cached_client_tools() {
+        let client_tool = json!({
+            "name": "read_file",
+            "description": "Read a file",
+            "input_schema": { "type": "object" },
+        });
+        let tools = vec![client_tool];
+        let msgs = vec![WireMessage {
+            role: MessageRole::User,
+            content: json!("hi"),
+        }];
+
+        let with_search = build_request_body(&TurnRequestParams {
+            protocol: ProviderProtocol::AnthropicMessages,
+            model: "claude-sonnet-5",
+            system: "sys",
+            messages: &msgs,
+            tools: &tools,
+            max_tokens: 4096,
+            effort: EffortLevel::High,
+            effort_control: EffortControl::Explicit,
+            session_id: "s1",
+            include_anthropic_web_search: true,
+        });
+        let arr = with_search["tools"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], "read_file");
+        assert_eq!(arr[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(arr[1]["type"], "web_search_20260209");
+        assert_eq!(arr[1]["name"], "web_search");
+        assert_eq!(arr[1]["max_uses"], 5);
+        assert!(arr[1].get("cache_control").is_none());
+
+        let without_search = build_request_body(&TurnRequestParams {
+            protocol: ProviderProtocol::AnthropicMessages,
+            model: "claude-sonnet-5",
+            system: "sys",
+            messages: &msgs,
+            tools: &tools,
+            max_tokens: 4096,
+            effort: EffortLevel::High,
+            effort_control: EffortControl::Explicit,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+        });
+        assert_eq!(without_search["tools"].as_array().unwrap().len(), 1);
     }
 }
