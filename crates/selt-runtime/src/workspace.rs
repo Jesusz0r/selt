@@ -359,6 +359,13 @@ impl WorkspaceManager {
     pub fn rename_entry(root: &Path, from_rel: &str, to_rel: &str) -> Result<(), WorkspaceError> {
         let from = resolve_under_root(root, from_rel)?;
         let to = resolve_under_root(root, to_rel)?;
+        let meta = fs::symlink_metadata(&from)?;
+        if meta.is_dir() && (to == from || to.starts_with(&from)) {
+            return Err(WorkspaceError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot move a folder into itself",
+            )));
+        }
         if to.exists() {
             return Err(WorkspaceError::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -380,6 +387,94 @@ impl WorkspaceManager {
         } else {
             fs::remove_file(target)?;
         }
+        Ok(())
+    }
+
+    pub fn copy_entry(root: &Path, from_rel: &str, to_rel: &str) -> Result<(), WorkspaceError> {
+        let from = resolve_under_root(root, from_rel)?;
+        let to = resolve_under_root(root, to_rel)?;
+        let meta = fs::symlink_metadata(&from)?;
+        if meta.file_type().is_symlink() {
+            return Err(WorkspaceError::InvalidRelativePath(from_rel.to_string()));
+        }
+        if to.exists() || fs::symlink_metadata(&to).is_ok() {
+            return Err(WorkspaceError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            )));
+        }
+        if meta.is_dir() && (to == from || to.starts_with(&from)) {
+            return Err(WorkspaceError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot copy a folder into itself",
+            )));
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        copy_recursive(&from, &to)?;
+        Ok(())
+    }
+
+    pub fn next_available_copy_name(
+        root: &Path,
+        dest_dir_rel: &str,
+        base_name: &str,
+    ) -> Result<String, WorkspaceError> {
+        let (stem, ext) = split_copy_stem_ext(base_name);
+        for attempt in 0usize..10_000 {
+            let name = match attempt {
+                0 => base_name.to_string(),
+                1 => format!("{stem} copy{ext}"),
+                n => format!("{stem} copy {n}{ext}"),
+            };
+            let candidate = if dest_dir_rel.is_empty() {
+                name
+            } else {
+                format!("{dest_dir_rel}/{name}")
+            };
+            let target = resolve_under_root(root, &candidate)?;
+            if !target.exists() && fs::symlink_metadata(&target).is_err() {
+                return Ok(candidate);
+            }
+        }
+        Err(WorkspaceError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "too many duplicate copies",
+        )))
+    }
+}
+
+fn split_copy_stem_ext(name: &str) -> (&str, &str) {
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        (&name[..dot], &name[dot..])
+    } else {
+        (name, "")
+    }
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot copy symlink",
+        ));
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_recursive(&child_src, &child_dst)?;
+        }
+        Ok(())
+    } else {
+        fs::copy(src, dst)?;
         Ok(())
     }
 }
@@ -665,5 +760,37 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn copy_entry_and_next_available_copy_name_work_safely() {
+        let root = make_temp_dir("ws-copy");
+        WorkspaceManager::create_folder(&root, "src").unwrap();
+        WorkspaceManager::write_text_file(&root, "src/lib.rs", "pub fn x() {}\n").unwrap();
+        WorkspaceManager::write_text_file(&root, "README.md", "# Doc\n").unwrap();
+
+        let next_readme =
+            WorkspaceManager::next_available_copy_name(&root, "", "README.md").unwrap();
+        assert_eq!(next_readme, "README copy.md");
+        WorkspaceManager::copy_entry(&root, "README.md", &next_readme).unwrap();
+        assert_eq!(
+            WorkspaceManager::read_text_file(&root, "README copy.md").unwrap(),
+            "# Doc\n"
+        );
+
+        let next_readme_2 =
+            WorkspaceManager::next_available_copy_name(&root, "", "README.md").unwrap();
+        assert_eq!(next_readme_2, "README copy 2.md");
+
+        WorkspaceManager::copy_entry(&root, "src", "src-bak").unwrap();
+        assert_eq!(
+            WorkspaceManager::read_text_file(&root, "src-bak/lib.rs").unwrap(),
+            "pub fn x() {}\n"
+        );
+        assert!(WorkspaceManager::copy_entry(&root, "src", "src/sub").is_err());
+        assert!(WorkspaceManager::rename_entry(&root, "src", "src/sub").is_err());
+        assert!(WorkspaceManager::copy_entry(&root, "../evil", "out").is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

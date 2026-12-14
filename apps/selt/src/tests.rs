@@ -615,3 +615,167 @@ fn preview_canvas_context_menu_and_focus_routing() {
     assert!(rt.presented("context-menu-item-0").is_some());
     assert!(rt.presented("context-menu-item-8").is_some());
 }
+
+#[test]
+fn explorer_context_menu_new_copy_paste_duplicate_rename_and_delete() {
+    let data_dir = temp_dir("ex-ctx-data");
+    let proj = temp_dir("ex-ctx-proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(proj.join("src/lib.rs"), "pub fn lib() {}\n").unwrap();
+    fs::write(proj.join("README.md"), "# Hello\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    let mut rt = test_runtime_with(state);
+
+    // Right-click folder `src` -> New File… -> creates `src/util.rs`
+    let (dx, dy) = rt.find("tree-dir-src").unwrap();
+    rt.secondary_down(dx, dy);
+    rt.secondary_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("context-menu").is_some());
+    rt.click("context-menu-item-0");
+    assert_eq!(rt.state.new_entry_input.text, "src/");
+    rt.update(|s, _| s.new_entry_input.text = "src/util.rs".into());
+    rt.click("explorer-new-create");
+    assert!(proj.join("src/util.rs").is_file());
+    assert_eq!(
+        rt.state.editor.active_tab().map(|t| t.rel_path.as_str()),
+        Some("src/util.rs")
+    );
+
+    // Right-click `README.md` -> Duplicate (item 5) -> creates `README copy.md`
+    let (rx, ry) = rt.find("tree-file-README.md").unwrap();
+    rt.secondary_down(rx, ry);
+    rt.secondary_up(rx, ry);
+    rt.frame(1.0 / 60.0);
+    rt.click("context-menu-item-5");
+    assert!(proj.join("README copy.md").is_file());
+
+    // Right-click `src/util.rs` -> Copy (item 3), then `src` -> Paste (item 4)
+    let (ux, uy) = rt.find("tree-file-src/util.rs").unwrap();
+    rt.secondary_down(ux, uy);
+    rt.secondary_up(ux, uy);
+    rt.frame(1.0 / 60.0);
+    rt.click("context-menu-item-3");
+
+    let (dx, dy) = rt.find("tree-dir-src").unwrap();
+    rt.secondary_down(dx, dy);
+    rt.secondary_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    rt.click("context-menu-item-4");
+    assert!(proj.join("src/util copy.rs").is_file());
+
+    // Open `src/util copy.rs` in editor, Mark as Mine (item 10), then Rename (item 6)
+    rt.click("tree-file-src/util copy.rs");
+    let (cx, cy) = rt.find("tree-file-src/util copy.rs").unwrap();
+    rt.pointer_move(cx, cy);
+    rt.secondary_down(cx, cy);
+    rt.secondary_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    rt.click("context-menu-item-10");
+    assert!(
+        rt.state
+            .cached_tree
+            .iter()
+            .any(|n| n.rel_path == "src/util copy.rs" && n.is_mine)
+    );
+
+    let (cx, cy) = rt.find("tree-file-src/util copy.rs").unwrap();
+    rt.pointer_move(cx, cy);
+    rt.secondary_down(cx, cy);
+    rt.secondary_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    rt.click("context-menu-item-6");
+    assert!(rt.presented("explorer-rename-box").is_some());
+    rt.update(|s, _| s.rename_input.text = "helper.rs".into());
+    rt.click("explorer-rename-confirm");
+    assert!(!proj.join("src/util copy.rs").exists());
+    assert!(proj.join("src/helper.rs").is_file());
+    assert_eq!(
+        rt.state.editor.active_tab().map(|t| t.rel_path.as_str()),
+        Some("src/helper.rs")
+    );
+    assert!(
+        rt.state
+            .cached_tree
+            .iter()
+            .any(|n| n.rel_path == "src/helper.rs" && n.is_mine)
+    );
+
+    // Cut `README copy.md` (item 2) and Paste (item 4) into `src` -> moves file and clears clipboard.
+    let (rcx, rcy) = rt.find("tree-file-README copy.md").unwrap();
+    rt.pointer_move(rcx, rcy);
+    rt.secondary_down(rcx, rcy);
+    rt.secondary_up(rcx, rcy);
+    rt.frame(1.0 / 60.0);
+    rt.click("context-menu-item-2");
+    assert!(rt.state.explorer_clipboard.as_ref().is_some_and(|c| c.cut));
+
+    let (dx, dy) = rt.find("tree-dir-src").unwrap();
+    rt.pointer_move(dx, dy);
+    rt.secondary_down(dx, dy);
+    rt.secondary_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    rt.click("context-menu-item-4");
+    assert!(!proj.join("README copy.md").exists());
+    assert!(proj.join("src/README copy.md").is_file());
+    assert!(rt.state.explorer_clipboard.is_none());
+
+    // Hold a write lease by another writer -> delete must be blocked cleanly.
+    rt.frame(0.1);
+    let blocker = rt.state.leases.acquire(&proj, "term-1").unwrap();
+    let (hx, hy) = rt.find("tree-file-src/helper.rs").unwrap();
+    let (lx, ly) = rt.find("tree-file-src/lib.rs").unwrap();
+    assert!(
+        (hy - ly).abs() > 10.0,
+        "expected distinct rows: helper=({hx},{hy}) lib=({lx},{ly})"
+    );
+    rt.pointer_move(hx, hy);
+    rt.secondary_down(hx, hy);
+    rt.secondary_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .context_menu
+            .as_ref()
+            .map(|m| m.items[7].action.clone()),
+        Some(crate::context_menu::ContextAction::ExplorerDelete {
+            rel_path: "src/helper.rs".into(),
+            is_dir: false
+        }),
+        "menu items at ({hx},{hy}) vs lib ({lx},{ly}): {:?}",
+        rt.state.context_menu
+    );
+    rt.click("context-menu-item-7");
+    assert!(rt.presented("explorer-delete-box").is_some());
+    rt.click("explorer-delete-confirm");
+    assert!(proj.join("src/helper.rs").is_file());
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("write lease")
+    );
+    assert!(rt.state.leases.release(&blocker));
+
+    // Release lease and confirm delete removes file & closes its tab.
+    rt.click("explorer-delete-confirm");
+    assert!(
+        !proj.join("src/helper.rs").exists(),
+        "status={:?}, pending={:?}",
+        rt.state.status_message,
+        rt.state.pending_delete
+    );
+    assert!(
+        rt.state
+            .editor
+            .tabs
+            .iter()
+            .all(|t| t.rel_path != "src/helper.rs")
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}

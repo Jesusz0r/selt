@@ -6,6 +6,8 @@ use selt_editor::kit::SeltPalette;
 use selt_shared::web_preview::PreviewEditAction;
 
 use crate::app::{ActivePane, AppState};
+use crate::explorer::NewEntryKind;
+use crate::explorer_ops::parent_dir_of;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ContextAction {
@@ -36,6 +38,19 @@ pub(crate) enum ContextAction {
     PreviewReload,
     PreviewToggleInspect,
     PreviewCopyUrl,
+    ExplorerNewFile(String),
+    ExplorerNewFolder(String),
+    ExplorerCut { rel_path: String, is_dir: bool },
+    ExplorerCopy { rel_path: String, is_dir: bool },
+    ExplorerPaste(String),
+    ExplorerDuplicate(String),
+    ExplorerRename { rel_path: String, is_dir: bool },
+    ExplorerDelete { rel_path: String, is_dir: bool },
+    ExplorerCopyRelPath(String),
+    ExplorerCopyAbsPath(String),
+    ExplorerToggleMine(String),
+    ExplorerReveal(String),
+    ExplorerRefresh,
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +316,159 @@ pub(crate) fn preview_context_menu(
     }
 }
 
+pub(crate) fn explorer_entry_context_menu(
+    rel_path: &str,
+    is_dir: bool,
+    is_mine: bool,
+    can_paste: bool,
+    x: f32,
+    y: f32,
+) -> ContextMenuState {
+    let dest_dir = if is_dir {
+        rel_path.to_string()
+    } else {
+        parent_dir_of(rel_path).to_string()
+    };
+    let rel = rel_path.to_string();
+    ContextMenuState {
+        x,
+        y,
+        items: vec![
+            item(
+                "New File…",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerNewFile(dest_dir.clone()),
+            ),
+            item(
+                "New Folder…",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerNewFolder(dest_dir.clone()),
+            ),
+            item(
+                "Cut",
+                None,
+                false,
+                true,
+                ContextAction::ExplorerCut {
+                    rel_path: rel.clone(),
+                    is_dir,
+                },
+            ),
+            item(
+                "Copy",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerCopy {
+                    rel_path: rel.clone(),
+                    is_dir,
+                },
+            ),
+            item(
+                "Paste",
+                None,
+                !can_paste,
+                false,
+                ContextAction::ExplorerPaste(dest_dir),
+            ),
+            item(
+                "Duplicate",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerDuplicate(rel.clone()),
+            ),
+            item(
+                "Rename",
+                None,
+                false,
+                true,
+                ContextAction::ExplorerRename {
+                    rel_path: rel.clone(),
+                    is_dir,
+                },
+            ),
+            item(
+                "Delete…",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerDelete {
+                    rel_path: rel.clone(),
+                    is_dir,
+                },
+            ),
+            item(
+                "Copy Relative Path",
+                None,
+                false,
+                true,
+                ContextAction::ExplorerCopyRelPath(rel.clone()),
+            ),
+            item(
+                "Copy Path",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerCopyAbsPath(rel.clone()),
+            ),
+            item(
+                if is_mine {
+                    "Unmark Mine"
+                } else {
+                    "Mark as Mine"
+                },
+                None,
+                false,
+                false,
+                ContextAction::ExplorerToggleMine(rel.clone()),
+            ),
+            item(
+                "Reveal in Finder",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerReveal(rel),
+            ),
+        ],
+    }
+}
+
+pub(crate) fn explorer_root_context_menu(can_paste: bool, x: f32, y: f32) -> ContextMenuState {
+    ContextMenuState {
+        x,
+        y,
+        items: vec![
+            item(
+                "New File…",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerNewFile(String::new()),
+            ),
+            item(
+                "New Folder…",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerNewFolder(String::new()),
+            ),
+            item(
+                "Paste",
+                None,
+                !can_paste,
+                false,
+                ContextAction::ExplorerPaste(String::new()),
+            ),
+            item("Refresh", None, false, true, ContextAction::ExplorerRefresh),
+        ],
+    }
+}
+
 pub(crate) fn context_menu_overlay(
     menu: &ContextMenuState,
     window_span: [f32; 2],
@@ -469,5 +637,34 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
                 tx.copy(url);
             }
         }
+        ContextAction::ExplorerNewFile(dir) => {
+            state.start_new_entry_in(NewEntryKind::File, Some(&dir), tx);
+        }
+        ContextAction::ExplorerNewFolder(dir) => {
+            state.start_new_entry_in(NewEntryKind::Folder, Some(&dir), tx);
+        }
+        ContextAction::ExplorerCut { rel_path, is_dir } => {
+            state.explorer_copy_entry(&rel_path, is_dir, true);
+        }
+        ContextAction::ExplorerCopy { rel_path, is_dir } => {
+            state.explorer_copy_entry(&rel_path, is_dir, false);
+        }
+        ContextAction::ExplorerPaste(dir) => state.explorer_paste_into(&dir),
+        ContextAction::ExplorerDuplicate(rel_path) => state.explorer_duplicate_entry(&rel_path),
+        ContextAction::ExplorerRename { rel_path, is_dir } => {
+            state.start_rename_entry(&rel_path, is_dir, tx);
+        }
+        ContextAction::ExplorerDelete { rel_path, is_dir } => {
+            state.request_delete_entry(&rel_path, is_dir);
+        }
+        ContextAction::ExplorerCopyRelPath(rel_path) => tx.copy(rel_path),
+        ContextAction::ExplorerCopyAbsPath(rel_path) => {
+            if let Some(root) = state.active_root() {
+                tx.copy(root.join(rel_path).to_string_lossy().into_owned());
+            }
+        }
+        ContextAction::ExplorerToggleMine(rel_path) => state.explorer_toggle_mine(&rel_path),
+        ContextAction::ExplorerReveal(rel_path) => state.explorer_reveal_in_os(&rel_path),
+        ContextAction::ExplorerRefresh => state.refresh_tree(),
     }
 }

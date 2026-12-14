@@ -87,13 +87,6 @@ impl AppState {
         self.select_project_index(next);
     }
 
-    pub(crate) fn start_new_entry(&mut self, kind: NewEntryKind) {
-        self.terminal_fullscreen = false;
-        self.show_explorer = true;
-        self.new_entry_kind = Some(kind);
-        self.new_entry_input = TextEdit::new("");
-    }
-
     pub(crate) fn minimize_terminal(&mut self) {
         if self.terminal_fullscreen {
             self.terminal_fullscreen = false;
@@ -163,8 +156,8 @@ impl AppState {
             }
             "save" => self.save_active_file(),
             "save-all" => self.save_all_files(),
-            "new-file" => self.start_new_entry(NewEntryKind::File),
-            "new-folder" => self.start_new_entry(NewEntryKind::Folder),
+            "new-file" => self.start_new_entry_in(NewEntryKind::File, None, tx),
+            "new-folder" => self.start_new_entry_in(NewEntryKind::Folder, None, tx),
             "next-project" => self.cycle_project(1),
             "previous-project" => self.cycle_project(-1),
             "quick-open" => {
@@ -283,6 +276,9 @@ impl AppState {
         }
         if self.new_entry_input.focused {
             return Some((&mut self.new_entry_input, false));
+        }
+        if self.rename_input.focused {
+            return Some((&mut self.rename_input, false));
         }
         if self.preview_url_input.focused {
             return Some((&mut self.preview_url_input, false));

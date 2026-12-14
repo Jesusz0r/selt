@@ -6,10 +6,12 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, type_};
 use rune::{
-    Color, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text, text_input,
+    Color, El, FileDialogOptions, Key, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text,
+    text_input,
 };
 use selt_runtime::workspace::{ProjectEntry, TreeNode};
 
+use crate::explorer_ops::{DeleteTarget, RenameTarget};
 use crate::theme::SeltPalette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub enum NewEntryKind {
 
 pub type ExplorerTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 pub type ExplorerArgHook<S, A> = Rc<dyn Fn(&mut S, A, &mut Tx)>;
+pub type ExplorerEntryMenuHook<S> = Rc<dyn Fn(&mut S, String, bool, bool, f32, f32, &mut Tx)>;
+pub type ExplorerTreeMenuHook<S> = Rc<dyn Fn(&mut S, f32, f32, &mut Tx)>;
 
 #[derive(Clone)]
 pub struct ExplorerHooks<S: 'static> {
@@ -34,6 +38,13 @@ pub struct ExplorerHooks<S: 'static> {
     pub get_new_entry_mut: Rc<dyn Fn(&mut S) -> &mut TextEdit>,
     pub on_confirm_new_entry: ExplorerTxHook<S>,
     pub on_cancel_new_entry: ExplorerTxHook<S>,
+    pub get_rename_mut: Rc<dyn Fn(&mut S) -> &mut TextEdit>,
+    pub on_confirm_rename: ExplorerTxHook<S>,
+    pub on_cancel_rename: ExplorerTxHook<S>,
+    pub on_confirm_delete: ExplorerTxHook<S>,
+    pub on_cancel_delete: ExplorerTxHook<S>,
+    pub on_entry_context_menu: ExplorerEntryMenuHook<S>,
+    pub on_tree_context_menu: ExplorerTreeMenuHook<S>,
     pub on_toggle_dir: ExplorerArgHook<S, String>,
     pub on_open_file: ExplorerArgHook<S, String>,
 }
@@ -46,6 +57,10 @@ pub struct ExplorerProps<'a> {
     pub filter_edit: &'a TextEdit,
     pub new_entry_kind: Option<NewEntryKind>,
     pub new_entry_edit: &'a TextEdit,
+    pub rename_target: Option<&'a RenameTarget>,
+    pub rename_edit: &'a TextEdit,
+    pub pending_delete: Option<&'a DeleteTarget>,
+    pub cut_rel_path: Option<&'a str>,
     pub tree: &'a [TreeNode],
     pub attention_count: usize,
     pub working_count: usize,
@@ -106,6 +121,82 @@ fn split_name_and_ext(name: &str) -> (&str, Option<&str>) {
         return (&name[..dot], Some(&name[dot..]));
     }
     (name, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_entry_card<S: 'static>(
+    box_key: Option<&'static str>,
+    header: Option<String>,
+    edit: &TextEdit,
+    keys: [&'static str; 3],   // [input_key, cancel_key, confirm_key]
+    labels: [&'static str; 4], // [input_label, placeholder, cancel_label, confirm_label]
+    get_mut: Rc<dyn Fn(&mut S) -> &mut TextEdit>,
+    on_confirm: ExplorerTxHook<S>,
+    on_cancel: ExplorerTxHook<S>,
+    p: SeltPalette,
+) -> El {
+    let [input_key, cancel_key, confirm_key] = keys;
+    let [input_label, placeholder, cancel_label, confirm_label] = labels;
+    let (on_confirm_submit, on_cancel_key) = (on_confirm.clone(), on_cancel.clone());
+    let mut card = col()
+        .w_full()
+        .gap(4.0)
+        .padding(6.0)
+        .radius(7.0)
+        .fill(p.bg_raised)
+        .border(1.0, p.accent);
+    if let Some(key) = box_key {
+        card = card.key(key);
+    }
+    if let Some(title) = header {
+        card = card.child(
+            text(title)
+                .font(TextStyle::new(10.5, 500.0))
+                .color(p.text_dim)
+                .truncate(),
+        );
+    }
+    card.child(
+        text_input(edit, TextStyle::new(12.0, 400.0))
+            .key(input_key)
+            .label(input_label)
+            .single_line()
+            .w_full()
+            .h(24.0)
+            .px(6.0)
+            .fill(p.bg)
+            .color(p.text)
+            .placeholder(placeholder, p.text_dim)
+            .on_edit(move |s: &mut S| get_mut(s))
+            .on_submit(move |s: &mut S, tx: &mut Tx| on_confirm_submit(s, tx))
+            .on_key(move |s: &mut S, ev, tx| {
+                if matches!(ev.key, Key::Escape) {
+                    on_cancel_key(s, tx);
+                    return true;
+                }
+                false
+            }),
+    )
+    .child(
+        row()
+            .w_full()
+            .justify_end()
+            .gap(4.0)
+            .child(header_icon_btn(
+                cancel_key,
+                "✕",
+                cancel_label,
+                p,
+                move |s: &mut S, tx: &mut Tx| on_cancel(s, tx),
+            ))
+            .child(header_icon_btn(
+                confirm_key,
+                "✓",
+                confirm_label,
+                p,
+                move |s: &mut S, tx: &mut Tx| on_confirm(s, tx),
+            )),
+    )
 }
 
 fn file_kind_color(name: &str, p: SeltPalette) -> Color {
@@ -471,35 +562,68 @@ pub fn files_panel<S: 'static>(
         );
 
     if let Some(kind) = props.new_entry_kind {
-        let get_new_mut = hooks.get_new_entry_mut.clone();
-        let on_confirm = hooks.on_confirm_new_entry.clone();
-        let on_confirm_submit = hooks.on_confirm_new_entry.clone();
-        let on_cancel = hooks.on_cancel_new_entry.clone();
         let placeholder = match kind {
             NewEntryKind::File => "path/to/file.rs",
             NewEntryKind::Folder => "path/to/folder",
         };
+        body = body.child(inline_entry_card(
+            None,
+            None,
+            props.new_entry_edit,
+            [
+                "explorer-new-input",
+                "explorer-new-cancel",
+                "explorer-new-create",
+            ],
+            [
+                "New entry path",
+                placeholder,
+                "Cancel create",
+                "Confirm create",
+            ],
+            hooks.get_new_entry_mut.clone(),
+            hooks.on_confirm_new_entry.clone(),
+            hooks.on_cancel_new_entry.clone(),
+            p,
+        ));
+    }
+
+    if let Some(target) = props.rename_target {
+        body = body.child(inline_entry_card(
+            Some("explorer-rename-box"),
+            Some(format!("Rename {}", target.rel_path)),
+            props.rename_edit,
+            [
+                "explorer-rename-input",
+                "explorer-rename-cancel",
+                "explorer-rename-confirm",
+            ],
+            ["New name", "New name", "Cancel rename", "Confirm rename"],
+            hooks.get_rename_mut.clone(),
+            hooks.on_confirm_rename.clone(),
+            hooks.on_cancel_rename.clone(),
+            p,
+        ));
+    }
+
+    if let Some(target) = props.pending_delete {
+        let on_confirm = hooks.on_confirm_delete.clone();
+        let on_cancel = hooks.on_cancel_delete.clone();
+        let kind_label = if target.is_dir { "folder" } else { "file" };
         body = body.child(
             col()
+                .key("explorer-delete-box")
                 .w_full()
-                .gap(4.0)
+                .gap(6.0)
                 .padding(6.0)
                 .radius(7.0)
                 .fill(p.bg_raised)
-                .border(1.0, p.accent)
+                .border(1.0, p.red)
                 .child(
-                    text_input(props.new_entry_edit, TextStyle::new(12.0, 400.0))
-                        .key("explorer-new-input")
-                        .label("New entry path")
-                        .single_line()
-                        .w_full()
-                        .h(24.0)
-                        .px(6.0)
-                        .fill(p.bg)
+                    text(format!("Delete {kind_label} {}?", target.rel_path))
+                        .font(TextStyle::new(11.0, 500.0))
                         .color(p.text)
-                        .placeholder(placeholder, p.text_dim)
-                        .on_edit(move |s: &mut S| get_new_mut(s))
-                        .on_submit(move |s: &mut S, tx: &mut Tx| on_confirm_submit(s, tx)),
+                        .truncate(),
                 )
                 .child(
                     row()
@@ -507,38 +631,59 @@ pub fn files_panel<S: 'static>(
                         .justify_end()
                         .gap(4.0)
                         .child(header_icon_btn(
-                            "explorer-new-cancel",
+                            "explorer-delete-cancel",
                             "✕",
-                            "Cancel create",
+                            "Cancel delete",
                             p,
                             move |s: &mut S, tx: &mut Tx| on_cancel(s, tx),
                         ))
-                        .child(header_icon_btn(
-                            "explorer-new-create",
-                            "✓",
-                            "Confirm create",
-                            p,
-                            move |s: &mut S, tx: &mut Tx| on_confirm(s, tx),
-                        )),
+                        .child(
+                            el().key("explorer-delete-confirm")
+                                .role("button")
+                                .label("Confirm delete")
+                                .focusable(true)
+                                .h(24.0)
+                                .px(8.0)
+                                .center()
+                                .radius(6.0)
+                                .fill(p.red.alpha(0.18))
+                                .hover(p.red.alpha(0.30))
+                                .border(1.0, p.red)
+                                .on_press(move |s: &mut S, tx: &mut Tx| on_confirm(s, tx))
+                                .child(
+                                    text("Delete")
+                                        .font(TextStyle::new(11.0, 600.0))
+                                        .color(p.red)
+                                        .a11y_hidden(),
+                                ),
+                        ),
                 ),
         );
     }
 
+    let on_tree_menu = hooks.on_tree_context_menu.clone();
     let mut tree_list = col()
         .key("explorer-tree")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(1.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .on_secondary_press(move |s: &mut S, press, tx| {
+            on_tree_menu(s, press.x, press.y, tx);
+        });
 
     let mono_ext = TextStyle::new(10.5, 400.0).mono();
 
     for node in props.tree {
         let indent = (node.depth as f32) * 14.0 + 8.0;
+        let is_cut = props.cut_rel_path == Some(node.rel_path.as_str());
         if node.is_dir {
             let rel = node.rel_path.clone();
+            let menu_rel = node.rel_path.clone();
+            let menu_mine = node.is_mine;
             let on_toggle = hooks.on_toggle_dir.clone();
+            let on_menu = hooks.on_entry_context_menu.clone();
             let expanded = props.expanded_dirs.contains(&node.rel_path);
             let mut dir_row = row()
                 .key(format!("tree-dir-{}", node.rel_path))
@@ -554,6 +699,9 @@ pub fn files_panel<S: 'static>(
                 .radius(6.0)
                 .hover(p.bg_hover)
                 .on_press(move |s: &mut S, tx: &mut Tx| on_toggle(s, rel.clone(), tx))
+                .on_secondary_press(move |s: &mut S, press, tx| {
+                    on_menu(s, menu_rel.clone(), true, menu_mine, press.x, press.y, tx);
+                })
                 .child(
                     text(if expanded { "▾" } else { "▸" })
                         .font(TextStyle::new(10.0, 600.0))
@@ -569,7 +717,11 @@ pub fn files_panel<S: 'static>(
                 .child(
                     text(node.name.clone())
                         .font(TextStyle::new(11.5, 400.0))
-                        .color(p.text_dim)
+                        .color(if is_cut {
+                            p.text_dim.alpha(0.5)
+                        } else {
+                            p.text_dim
+                        })
                         .truncate()
                         .a11y_hidden(),
                 )
@@ -580,7 +732,10 @@ pub fn files_panel<S: 'static>(
             tree_list = tree_list.child(dir_row);
         } else {
             let rel = node.rel_path.clone();
+            let menu_rel = node.rel_path.clone();
+            let menu_mine = node.is_mine;
             let on_open = hooks.on_open_file.clone();
+            let on_menu = hooks.on_entry_context_menu.clone();
             let selected = props.active_file == Some(node.rel_path.as_str());
             let (stem, ext) = split_name_and_ext(&node.name);
             let kind_color = file_kind_color(&node.name, p);
@@ -605,11 +760,14 @@ pub fn files_panel<S: 'static>(
                 })
                 .hover(p.bg_hover)
                 .on_press(move |s: &mut S, tx: &mut Tx| on_open(s, rel.clone(), tx))
+                .on_secondary_press(move |s: &mut S, press, tx| {
+                    on_menu(s, menu_rel.clone(), false, menu_mine, press.x, press.y, tx);
+                })
                 .child(el().size(8.0, 10.0).radius(2.0).border(1.2, kind_color))
                 .child(
                     text(stem.to_string())
                         .font(TextStyle::new(12.5, if selected { 500.0 } else { 400.0 }))
-                        .color(p.text)
+                        .color(if is_cut { p.text_dim } else { p.text })
                         .truncate()
                         .a11y_hidden(),
                 )

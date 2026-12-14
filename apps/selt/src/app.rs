@@ -20,6 +20,7 @@ use selt_terminal::state::TerminalManager;
 
 use crate::context_menu::ContextMenuState;
 use crate::explorer::NewEntryKind;
+use crate::explorer_ops::{DeleteTarget, ExplorerClipboard, RenameTarget};
 use crate::palette::PaletteState;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +55,10 @@ pub(crate) struct AppState {
     pub(crate) expanded_dirs: HashSet<String>,
     pub(crate) new_entry_kind: Option<NewEntryKind>,
     pub(crate) new_entry_input: TextEdit,
+    pub(crate) explorer_clipboard: Option<ExplorerClipboard>,
+    pub(crate) rename_target: Option<RenameTarget>,
+    pub(crate) rename_input: TextEdit,
+    pub(crate) pending_delete: Option<DeleteTarget>,
     pub(crate) palette: PaletteState,
     pub(crate) previews: WebPreviewManager,
     pub(crate) preview_pixels: HashMap<String, Pixels>,
@@ -112,6 +117,10 @@ impl AppState {
             expanded_dirs: HashSet::new(),
             new_entry_kind: None,
             new_entry_input: TextEdit::new(""),
+            explorer_clipboard: None,
+            rename_target: None,
+            rename_input: TextEdit::new(""),
+            pending_delete: None,
             palette: PaletteState::default(),
             previews: WebPreviewManager::new(Some(data_dir.join("preview-shots"))),
             preview_pixels: HashMap::new(),

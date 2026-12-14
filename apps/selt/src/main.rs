@@ -6,6 +6,7 @@ mod app;
 mod commands;
 mod context_menu;
 mod explorer;
+mod explorer_ops;
 mod layout;
 mod menu;
 mod palette;
@@ -31,7 +32,8 @@ use selt_terminal::view::{TerminalHooks, terminal_pane};
 
 use app::{ActivePane, AppState};
 use context_menu::{
-    context_menu_overlay, editor_code_context_menu, editor_tab_context_menu, preview_context_menu,
+    context_menu_overlay, editor_code_context_menu, editor_tab_context_menu,
+    explorer_entry_context_menu, explorer_root_context_menu, preview_context_menu,
     terminal_context_menu,
 };
 use explorer::{ExplorerHooks, ExplorerProps, files_panel, project_rail};
@@ -60,12 +62,27 @@ fn explorer_hooks() -> ExplorerHooks<AppState> {
         get_filter_mut: Rc::new(|s| &mut s.explorer_filter),
         on_filter_change: Rc::new(|s, _| s.refresh_tree()),
         on_refresh_tree: Rc::new(|s, _| s.refresh_tree()),
-        on_start_new_entry: Rc::new(|s, kind, _| s.start_new_entry(kind)),
+        on_start_new_entry: Rc::new(|s, kind, tx| s.start_new_entry_in(kind, None, tx)),
         get_new_entry_mut: Rc::new(|s| &mut s.new_entry_input),
         on_confirm_new_entry: Rc::new(|s, _| s.create_new_entry()),
         on_cancel_new_entry: Rc::new(|s, _| {
             s.new_entry_kind = None;
             s.new_entry_input = TextEdit::new("");
+        }),
+        get_rename_mut: Rc::new(|s| &mut s.rename_input),
+        on_confirm_rename: Rc::new(|s, _| s.confirm_rename_entry()),
+        on_cancel_rename: Rc::new(|s, _| s.cancel_rename_entry()),
+        on_confirm_delete: Rc::new(|s, _| s.confirm_delete_entry()),
+        on_cancel_delete: Rc::new(|s, _| s.cancel_delete_entry()),
+        on_entry_context_menu: Rc::new(|s, rel_path, is_dir, is_mine, x, y, _| {
+            let can_paste = s.explorer_can_paste();
+            s.context_menu = Some(explorer_entry_context_menu(
+                &rel_path, is_dir, is_mine, can_paste, x, y,
+            ));
+        }),
+        on_tree_context_menu: Rc::new(|s, x, y, _| {
+            let can_paste = s.explorer_can_paste();
+            s.context_menu = Some(explorer_root_context_menu(can_paste, x, y));
         }),
         on_toggle_dir: Rc::new(|s, rel, _| {
             if !s.expanded_dirs.remove(&rel) {
@@ -475,6 +492,11 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut workspace = row().w_full().grow(1.0).min_h(0.0).gap(6.0);
 
     if !state.terminal_fullscreen {
+        let cut_rel_path = state
+            .explorer_clipboard
+            .as_ref()
+            .filter(|clip| clip.cut && state.active_root().as_ref() == Some(&clip.project_root))
+            .map(|clip| clip.rel_path.as_str());
         let ex_props = ExplorerProps {
             projects: state.workspace.projects(),
             active_project: state.workspace.active_index(),
@@ -483,6 +505,10 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             filter_edit: &state.explorer_filter,
             new_entry_kind: state.new_entry_kind,
             new_entry_edit: &state.new_entry_input,
+            rename_target: state.rename_target.as_ref(),
+            rename_edit: &state.rename_input,
+            pending_delete: state.pending_delete.as_ref(),
+            cut_rel_path,
             tree: &state.cached_tree,
             attention_count: attention_items.len(),
             working_count,
@@ -662,6 +688,14 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         }
         if state.editor.find_open {
             state.editor.close_find();
+            return true;
+        }
+        if state.pending_delete.is_some() {
+            state.cancel_delete_entry();
+            return true;
+        }
+        if state.rename_target.is_some() {
+            state.cancel_rename_entry();
             return true;
         }
         if state.new_entry_kind.is_some() {

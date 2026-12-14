@@ -415,6 +415,58 @@ impl EditorState {
         closed
     }
 
+    pub fn remap_renamed_path(&mut self, from_rel: &str, to_rel: &str) {
+        let prefix = format!("{from_rel}/");
+        for tab in &mut self.tabs {
+            if tab.rel_path == from_rel {
+                tab.rel_path = to_rel.to_string();
+                tab.title = Self::title_of(to_rel);
+            } else if let Some(rest) = tab.rel_path.strip_prefix(&prefix) {
+                let updated = format!("{to_rel}/{rest}");
+                tab.rel_path = updated;
+                tab.title = Self::title_of(&tab.rel_path);
+            }
+        }
+        let mut remapped = BTreeMap::new();
+        for (path, diags) in std::mem::take(&mut self.diagnostics_by_path) {
+            if path == from_rel {
+                remapped.insert(to_rel.to_string(), diags);
+            } else if let Some(rest) = path.strip_prefix(&prefix) {
+                remapped.insert(format!("{to_rel}/{rest}"), diags);
+            } else {
+                remapped.insert(path, diags);
+            }
+        }
+        self.diagnostics_by_path = remapped;
+    }
+
+    pub fn close_paths_under(&mut self, rel_path: &str) -> Vec<(String, String)> {
+        let prefix = format!("{rel_path}/");
+        let active_rel = self.active_tab().map(|t| t.rel_path.clone());
+        let mut closed = Vec::new();
+        let mut kept = Vec::with_capacity(self.tabs.len());
+        for tab in self.tabs.drain(..) {
+            if tab.rel_path == rel_path || tab.rel_path.starts_with(&prefix) {
+                if let EditorContent::Code { language, .. } = tab.content {
+                    closed.push((tab.rel_path, language));
+                }
+            } else {
+                kept.push(tab);
+            }
+        }
+        self.tabs = kept;
+        self.active = if self.tabs.is_empty() {
+            None
+        } else if let Some(prev) = active_rel
+            && let Some(pos) = self.tabs.iter().position(|t| t.rel_path == prev)
+        {
+            Some(pos)
+        } else {
+            Some(self.active.unwrap_or(0).min(self.tabs.len() - 1))
+        };
+        closed
+    }
+
     pub fn open_find(&mut self) {
         self.find_open = true;
         if let Some(edit) = self.active_text_edit_mut() {
@@ -636,5 +688,24 @@ mod tests {
         st.step_find(false);
         assert_eq!(st.find_index, Some(2));
         assert_eq!(st.active_text_edit_mut().unwrap().selected(), "FOO");
+    }
+
+    #[test]
+    fn remap_and_close_paths_under_update_open_tabs() {
+        let mut st = EditorState::default();
+        st.open_text("src/a.rs", "fn a() {}", false);
+        st.open_text("src/sub/b.rs", "fn b() {}", false);
+        st.open_text("README.md", "# Hi", false);
+
+        st.remap_renamed_path("src", "pkg");
+        assert_eq!(st.tabs[0].rel_path, "pkg/a.rs");
+        assert_eq!(st.tabs[1].rel_path, "pkg/sub/b.rs");
+        assert_eq!(st.tabs[2].rel_path, "README.md");
+
+        let closed = st.close_paths_under("pkg");
+        assert_eq!(closed.len(), 2);
+        assert_eq!(st.tabs.len(), 1);
+        assert_eq!(st.tabs[0].rel_path, "README.md");
+        assert_eq!(st.active, Some(0));
     }
 }
