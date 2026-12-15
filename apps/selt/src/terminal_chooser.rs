@@ -11,7 +11,9 @@ use selt_runtime::roster::RosterTerminalType;
 use selt_runtime::terminal::{
     available_shells, default_shell, external_cli_options, resolve_external_cli,
 };
+use selt_terminal::drop::format_terminal_drop;
 use selt_terminal::links::TerminalLinkTarget;
+use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActivePane, AppState};
 use crate::theme::SeltPalette;
@@ -290,6 +292,35 @@ pub(crate) fn open_terminal_link(state: &mut AppState, target: TerminalLinkTarge
             if let Some(l) = line {
                 state.editor.goto_line_col(l, column.unwrap_or(1));
             }
+        }
+    }
+}
+
+pub(crate) fn drop_files_into_terminal(state: &mut AppState, paths: Vec<PathBuf>) {
+    state.terminal_drop_hover = false;
+    let Some(tab) = state.terminals.active_tab() else {
+        state.status_message = Some("No active terminal to drop files into".to_string());
+        return;
+    };
+    let cwd = tab.cwd.clone();
+    let is_agent = matches!(tab.kind, TerminalTabKind::Agent { .. });
+    let has_open_pty = tab.exited_code.is_none() && tab.pty.is_some();
+    if !has_open_pty {
+        state.status_message = Some("Active terminal cannot accept input".to_string());
+        return;
+    }
+    match format_terminal_drop(&paths, &cwd, is_agent) {
+        Ok(text) => {
+            state.active_pane = ActivePane::Terminal;
+            let count = paths.len();
+            state.terminals.send_paste(&text);
+            state.status_message = Some(format!(
+                "Inserted {count} dropped path{}",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        Err(err) => {
+            state.status_message = Some(format!("Drop failed: {err}"));
         }
     }
 }

@@ -44,6 +44,9 @@ pub struct TerminalHooks<S: 'static> {
     pub on_copy: TerminalTxHook<S>,
     pub on_select_all: TerminalTxHook<S>,
     pub on_open_link: TerminalArgHook<S, TerminalLinkTarget>,
+    pub is_drop_hover: Rc<dyn Fn(&S) -> bool>,
+    pub on_drop_hover: TerminalArgHook<S, bool>,
+    pub on_drop_files: TerminalArgHook<S, Vec<std::path::PathBuf>>,
     pub on_context_menu: TerminalMenuHook<S>,
     pub on_toggle_fullscreen: TerminalTxHook<S>,
     pub on_minimize: TerminalTxHook<S>,
@@ -499,6 +502,9 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
     let on_copy = hooks.on_copy.clone();
     let on_select_all = hooks.on_select_all.clone();
     let on_open_link = hooks.on_open_link.clone();
+    let drop_hover = (hooks.is_drop_hover)(s);
+    let on_drop_hover = hooks.on_drop_hover.clone();
+    let on_drop_files = hooks.on_drop_files.clone();
     let on_context = hooks.on_context_menu.clone();
     let get_mgr = hooks.get.clone();
     let has_selection = mgr.selected_text().is_some();
@@ -569,7 +575,25 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
             on_key(s, ev, tx)
         })
         .on_paste(move |s: &mut S, txt: &str, tx: &mut Tx| on_paste(s, txt.to_string(), tx))
+        .on_drop_hover(move |s: &mut S, over: bool, tx: &mut Tx| on_drop_hover(s, over, tx))
+        .on_drop_files(
+            move |s: &mut S, files: &[std::path::PathBuf], tx: &mut Tx| {
+                on_drop_files(s, files.to_vec(), tx);
+            },
+        )
         .child(rows_col);
+
+    if drop_hover {
+        viewport = viewport.child(
+            el().key("terminal-drop-highlight")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .border(2.0, p.accent)
+                .radius(radius::SM)
+                .a11y_hidden(),
+        );
+    }
 
     if let Some(cursor) = snap.cursor {
         let cx = 12.0 + (cursor.col as f32) * cell_w;
@@ -674,6 +698,9 @@ mod tests {
             on_copy: Rc::new(|_, _| {}),
             on_select_all: Rc::new(|s, _| s.mgr.select_all()),
             on_open_link: Rc::new(|_, _, _| {}),
+            is_drop_hover: Rc::new(|_| false),
+            on_drop_hover: Rc::new(|_, _, _| {}),
+            on_drop_files: Rc::new(|_, _, _| {}),
             on_context_menu: Rc::new(|_, _, _| {}),
             on_toggle_fullscreen: Rc::new(|_, _| {}),
             on_minimize: Rc::new(|_, _| {}),

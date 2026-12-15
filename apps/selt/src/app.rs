@@ -22,6 +22,7 @@ use selt_terminal::state::TerminalManager;
 
 use crate::context_menu::ContextMenuState;
 use crate::explorer::NewEntryKind;
+use crate::explorer_kbd::ExplorerKbdState;
 use crate::explorer_ops::{DeleteTarget, ExplorerClipboard, RenameTarget};
 use crate::palette::PaletteState;
 use crate::settings::SettingsTab;
@@ -64,6 +65,8 @@ pub(crate) struct AppState {
     pub(crate) cached_tree: Vec<TreeNode>,
     pub(crate) explorer_filter: TextEdit,
     pub(crate) expanded_dirs: HashSet<String>,
+    pub(crate) explorer_kbd: ExplorerKbdState,
+    pub(crate) terminal_drop_hover: bool,
     pub(crate) new_entry_kind: Option<NewEntryKind>,
     pub(crate) new_entry_input: TextEdit,
     pub(crate) explorer_clipboard: Option<ExplorerClipboard>,
@@ -134,6 +137,8 @@ impl AppState {
             cached_tree: Vec::new(),
             explorer_filter: TextEdit::new(""),
             expanded_dirs: HashSet::new(),
+            explorer_kbd: ExplorerKbdState::default(),
+            terminal_drop_hover: false,
             new_entry_kind: None,
             new_entry_input: TextEdit::new(""),
             explorer_clipboard: None,
@@ -306,6 +311,7 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         self.workspace.set_active(idx);
         self.expanded_dirs.clear();
+        self.explorer_kbd.reset();
         self.sync_watcher_roots();
         self.refresh_active_branch();
         self.refresh_tree();

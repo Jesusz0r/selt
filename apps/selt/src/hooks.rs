@@ -64,16 +64,21 @@ pub(crate) fn explorer_hooks() -> ExplorerHooks<AppState> {
             let can_paste = s.explorer_can_paste();
             s.context_menu = Some(explorer_root_context_menu(can_paste, x, y));
         }),
-        on_toggle_dir: Rc::new(|s, rel, _| {
+        on_toggle_dir: Rc::new(|s, rel, tx| {
+            s.explorer_kbd.select(rel.clone());
+            tx.focus(format!("tree-dir-{rel}"), false);
             if !s.expanded_dirs.remove(&rel) {
                 s.expanded_dirs.insert(rel);
             }
             s.refresh_tree();
         }),
-        on_open_file: Rc::new(|s, rel, _| {
+        on_open_file: Rc::new(|s, rel, tx| {
+            s.explorer_kbd.select(rel.clone());
+            tx.focus(format!("tree-file-{rel}"), false);
             s.active_pane = ActivePane::Editor;
             s.open_file(&rel, true);
         }),
+        on_tree_key: Rc::new(crate::explorer_kbd::handle_tree_key),
     }
 }
 
@@ -316,6 +321,13 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         }),
         on_open_link: Rc::new(|s, target, tx| {
             crate::terminal_chooser::open_terminal_link(s, target, tx);
+        }),
+        is_drop_hover: Rc::new(|s| s.terminal_drop_hover),
+        on_drop_hover: Rc::new(|s, over, _| {
+            s.terminal_drop_hover = over;
+        }),
+        on_drop_files: Rc::new(|s, files, _| {
+            crate::terminal_chooser::drop_files_into_terminal(s, files);
         }),
         on_context_menu: Rc::new(|s, press, _| {
             s.active_pane = ActivePane::Terminal;

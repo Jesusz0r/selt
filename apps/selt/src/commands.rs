@@ -76,6 +76,7 @@ impl AppState {
     pub(crate) fn select_project_index(&mut self, idx: usize) {
         if self.workspace.set_active(idx) {
             self.expanded_dirs.clear();
+            self.explorer_kbd.reset();
             self.refresh_active_branch();
             self.refresh_tree();
             crate::terminal_chooser::sync_terminals_for_active_project(self);

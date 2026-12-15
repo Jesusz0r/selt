@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod drop;
 pub mod emulator;
 pub mod input;
 pub mod links;

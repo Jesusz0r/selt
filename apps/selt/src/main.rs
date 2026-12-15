@@ -6,6 +6,7 @@ mod app;
 mod commands;
 mod context_menu;
 mod explorer;
+mod explorer_kbd;
 mod explorer_ops;
 mod hooks;
 mod layout;
@@ -83,6 +84,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             projects: state.workspace.projects(),
             active_project: state.workspace.active_index(),
             active_file,
+            selected_rel: state.explorer_kbd.selected_rel.as_deref(),
             expanded_dirs: &state.expanded_dirs,
             filter_edit: &state.explorer_filter,
             new_entry_kind: state.new_entry_kind,

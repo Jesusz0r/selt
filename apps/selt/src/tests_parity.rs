@@ -663,3 +663,133 @@ fn project_switch_isolates_terminals_and_terminal_links_open_files_and_urls() {
     let _ = fs::remove_dir_all(&proj_a);
     let _ = fs::remove_dir_all(&proj_b);
 }
+
+#[test]
+fn explorer_keyboard_navigates_expands_opens_renames_deletes_and_type_aheads() {
+    let data_dir = temp_dir("kbd-nav-data");
+    let proj = temp_dir("kbd-nav-proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(proj.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(proj.join("Cargo.toml"), "[package]\nname = \"k\"\n").unwrap();
+    fs::write(proj.join("README.md"), "# readme\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    state.show_explorer = true;
+    let mut rt = test_runtime_with(state);
+
+    // Tree order (dirs first): src (0), Cargo.toml (1), README.md (2).
+    assert!(rt.presented("explorer-tree").is_some());
+    rt.update(|_, tx| tx.focus("explorer-tree", true));
+    rt.frame(1.0 / 60.0);
+
+    // ArrowRight on collapsed `src` expands it without leaving `src`.
+    rt.key(rune::Key::Right.into());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.expanded_dirs.contains("src"));
+    assert_eq!(rt.state.explorer_kbd.selected_rel.as_deref(), Some("src"));
+    assert!(rt.presented("tree-file-src/main.rs").is_some());
+
+    // ArrowRight on already-expanded `src` steps into `src/main.rs`.
+    rt.key(rune::Key::Right.into());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.explorer_kbd.selected_rel.as_deref(),
+        Some("src/main.rs")
+    );
+
+    // Enter opens the selected file pinned in Editor.
+    rt.key(rune::Key::Enter.into());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.show_editor);
+    assert_eq!(
+        rt.state.editor.active_tab().map(|t| t.rel_path.as_str()),
+        Some("src/main.rs")
+    );
+
+    // ArrowLeft on `src/main.rs` jumps back to parent `src`; second ArrowLeft collapses `src`.
+    rt.update(|_, tx| tx.focus("tree-file-src/main.rs", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::Key::Left.into());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.explorer_kbd.selected_rel.as_deref(), Some("src"));
+    rt.key(rune::Key::Left.into());
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.expanded_dirs.contains("src"));
+
+    // Type-ahead 'r' jumps to README.md; Backspace edits type-ahead without deleting!
+    rt.key(rune::Key::Text("r".into()).into());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.explorer_kbd.selected_rel.as_deref(),
+        Some("README.md")
+    );
+    rt.key(rune::Key::Backspace.into());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.pending_delete.is_none());
+
+    // F2 starts inline rename, Escape cancels, then Delete arms delete confirm.
+    rt.update(|_, tx| tx.focus("tree-file-README.md", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::Key::Function(2).into());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.rename_target.as_ref().map(|t| t.rel_path.as_str()),
+        Some("README.md")
+    );
+    rt.key(rune::Key::Escape.into());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.rename_target.is_none());
+
+    rt.update(|_, tx| tx.focus("tree-file-README.md", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::Key::Delete.into());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .pending_delete
+            .as_ref()
+            .map(|d| d.rel_path.as_str()),
+        Some("README.md")
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
+fn terminal_drop_hover_and_path_insertion_respect_tab_kind() {
+    let data_dir = temp_dir("drop-data");
+    let proj = temp_dir("drop-proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    let sample = proj.join("src/lib.rs");
+    fs::write(&sample, "pub fn ok() {}\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    state
+        .terminals
+        .spawn_shell_path(proj.clone(), "/bin/sh".to_string())
+        .unwrap();
+    let mut rt = test_runtime_with(state);
+
+    // Drop hover renders highlight overlay inside terminal viewport.
+    rt.update(|s, _| s.terminal_drop_hover = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("terminal-drop-highlight").is_some());
+
+    // Dropping files clears hover and formats POSIX shell paths for shell tabs.
+    rt.update(|s, _| {
+        crate::terminal_chooser::drop_files_into_terminal(s, vec![sample.clone()]);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.terminal_drop_hover);
+    assert!(rt.find("terminal-drop-highlight").is_none());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("Inserted 1 dropped path")
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}

@@ -27,6 +27,7 @@ pub type ExplorerTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 pub type ExplorerArgHook<S, A> = Rc<dyn Fn(&mut S, A, &mut Tx)>;
 pub type ExplorerEntryMenuHook<S> = Rc<dyn Fn(&mut S, String, bool, bool, f32, f32, &mut Tx)>;
 pub type ExplorerTreeMenuHook<S> = Rc<dyn Fn(&mut S, f32, f32, &mut Tx)>;
+pub type ExplorerKeyHook<S> = Rc<dyn Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool>;
 
 #[derive(Clone)]
 pub struct ExplorerHooks<S: 'static> {
@@ -50,12 +51,14 @@ pub struct ExplorerHooks<S: 'static> {
     pub on_tree_context_menu: ExplorerTreeMenuHook<S>,
     pub on_toggle_dir: ExplorerArgHook<S, String>,
     pub on_open_file: ExplorerArgHook<S, String>,
+    pub on_tree_key: ExplorerKeyHook<S>,
 }
 
 pub struct ExplorerProps<'a> {
     pub projects: &'a [ProjectEntry],
     pub active_project: Option<usize>,
     pub active_file: Option<&'a str>,
+    pub selected_rel: Option<&'a str>,
     pub expanded_dirs: &'a HashSet<String>,
     pub filter_edit: &'a TextEdit,
     pub new_entry_kind: Option<NewEntryKind>,
@@ -115,7 +118,14 @@ fn inline_entry_card<S: 'static>(
         .padding(6.0)
         .radius(7.0)
         .fill(p.bg_raised)
-        .border(1.0, p.accent);
+        .border(1.0, p.accent)
+        .on_key_preview(move |s: &mut S, ev, tx| {
+            if matches!(ev.key, Key::Escape) {
+                on_cancel_key(s, tx);
+                return true;
+            }
+            false
+        });
     if let Some(key) = box_key {
         card = card.key(key);
     }
@@ -140,14 +150,7 @@ fn inline_entry_card<S: 'static>(
             .color(p.text)
             .placeholder(placeholder, p.text_dim)
             .on_edit(move |s: &mut S| get_mut(s))
-            .on_submit(move |s: &mut S, tx: &mut Tx| on_confirm_submit(s, tx))
-            .on_key(move |s: &mut S, ev, tx| {
-                if matches!(ev.key, Key::Escape) {
-                    on_cancel_key(s, tx);
-                    return true;
-                }
-                false
-            }),
+            .on_submit(move |s: &mut S, tx: &mut Tx| on_confirm_submit(s, tx)),
     )
     .child(
         row()
@@ -625,13 +628,17 @@ pub fn files_panel<S: 'static>(
     }
 
     let on_tree_menu = hooks.on_tree_context_menu.clone();
+    let on_tree_key = hooks.on_tree_key.clone();
     let mut tree_list = col()
         .key("explorer-tree")
+        .focusable(true)
+        .focus_on_press()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(1.0)
         .scroll(ScrollSpec::default())
+        .on_key(move |s: &mut S, ev, tx| on_tree_key(s, ev, tx))
         .on_secondary_press(move |s: &mut S, press, tx| {
             on_tree_menu(s, press.x, press.y, tx);
         });
@@ -648,10 +655,12 @@ pub fn files_panel<S: 'static>(
             let on_toggle = hooks.on_toggle_dir.clone();
             let on_menu = hooks.on_entry_context_menu.clone();
             let expanded = props.expanded_dirs.contains(&node.rel_path);
+            let kbd_sel = props.selected_rel == Some(node.rel_path.as_str());
             let mut dir_row = row()
                 .key(format!("tree-dir-{}", node.rel_path))
                 .role("button")
                 .label(format!("Folder {}", node.rel_path))
+                .checked(kbd_sel)
                 .focusable(true)
                 .w_full()
                 .h(26.0)
@@ -660,6 +669,11 @@ pub fn files_panel<S: 'static>(
                 .center_y()
                 .gap(6.0)
                 .radius(6.0)
+                .fill(if kbd_sel {
+                    p.accent.alpha(0.14)
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover(p.bg_hover)
                 .on_press(move |s: &mut S, tx: &mut Tx| on_toggle(s, rel.clone(), tx))
                 .on_secondary_press(move |s: &mut S, press, tx| {
@@ -712,7 +726,8 @@ pub fn files_panel<S: 'static>(
             let menu_mine = node.is_mine;
             let on_open = hooks.on_open_file.clone();
             let on_menu = hooks.on_entry_context_menu.clone();
-            let selected = props.active_file == Some(node.rel_path.as_str());
+            let selected = props.active_file == Some(node.rel_path.as_str())
+                || props.selected_rel == Some(node.rel_path.as_str());
             let (stem, ext) = split_name_and_ext(&node.name);
             let kind_color = file_kind_color(&node.name, p);
 
