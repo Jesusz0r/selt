@@ -241,6 +241,7 @@ impl AppState {
                 self.terminal_fullscreen = false;
                 self.review_ui.open = false;
                 self.checks_ui.open = false;
+                self.worldlines_ui.open = false;
                 self.show_preview = true;
                 self.active_pane = ActivePane::Preview;
                 if self.previews.active_session().is_none()
@@ -251,11 +252,14 @@ impl AppState {
             }
             "open-review" => {
                 self.checks_ui.open = false;
+                self.worldlines_ui.open = false;
                 self.open_review_for_active_terminal();
             }
             "timeline-replay" => self.toggle_timeline_replay(),
             "open-checks" => self.open_checks_panel(),
             "run-verify" => self.run_verify_for_active_terminal(),
+            "open-worldlines" => self.open_worldlines_panel(),
+            "fork-worldline" => self.fork_worldline_for_active_project(),
             "copy" | "cut" | "paste" | "select-all" | "undo" | "redo" | "find" => {
                 self.dispatch_edit_command(cmd, tx);
             }

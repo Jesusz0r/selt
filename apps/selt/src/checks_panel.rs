@@ -43,6 +43,7 @@ impl AppState {
         self.refresh_detected_verify_command();
         self.checks_ui.open = true;
         self.review_ui.open = false;
+        self.worldlines_ui.open = false;
         self.show_preview = false;
         self.show_editor = true;
         self.terminal_fullscreen = false;

@@ -25,6 +25,7 @@ mod terminal_images;
 mod theme;
 mod timeline_bar;
 mod topbar;
+mod worldlines_panel;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,8 @@ mod tests_p2c;
 mod tests_parity;
 #[cfg(test)]
 mod tests_review;
+#[cfg(test)]
+mod tests_worldlines;
 
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, row};
 use selt_editor::view::editor_pane;
@@ -62,6 +65,7 @@ use review_panel::review_pane;
 use theme::palette;
 use timeline_bar::timeline_strip;
 use topbar::{TOPBAR_HEIGHT, TopbarProps, topbar, topbar_popovers};
+use worldlines_panel::worldlines_pane;
 
 fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = palette(state.prefs.theme);
@@ -167,6 +171,8 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             p,
             &preview_hooks(),
         ))
+    } else if state.worldlines_ui.open {
+        Some(worldlines_pane(state, p))
     } else if state.checks_ui.open {
         Some(checks_pane(state, p))
     } else if state.review_ui.open {
@@ -305,6 +311,7 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
     ("mod+shift+l", "open-web-preview"),
     ("mod+shift+r", "open-review"),
     ("mod+shift+v", "open-checks"),
+    ("mod+shift+b", "open-worldlines"),
     ("mod+shift+e", "toggle-terminal"),
     ("mod+e", "toggle-editor"),
     ("mod+b", "toggle-explorer"),
@@ -365,6 +372,10 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         if state.timeline_ui.replaying {
             state.timeline_ui.replaying = false;
             state.timeline_ui.last_replay_step = None;
+            return true;
+        }
+        if state.worldlines_ui.open && state.active_pane != ActivePane::Terminal {
+            state.close_worldlines_panel();
             return true;
         }
         if state.checks_ui.open && state.active_pane != ActivePane::Terminal {

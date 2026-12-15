@@ -226,6 +226,50 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
                 .a11y_hidden(),
         );
 
+    let wl_count = state
+        .active_root()
+        .map(|r| state.worldlines.comparisons_for_project(&r).len())
+        .unwrap_or(0);
+    let wl_label = if wl_count > 0 {
+        format!("Worldlines ({wl_count})")
+    } else {
+        "Worldlines".to_string()
+    };
+    let wl_btn = el()
+        .key("status-worldlines-btn")
+        .role("button")
+        .label("Open Worldlines")
+        .focusable(true)
+        .h(18.0)
+        .px(space::S2)
+        .center()
+        .radius(5.0)
+        .fill(if state.worldlines_ui.open {
+            p.bg_raised
+        } else {
+            p.bg_panel
+        })
+        .hover(p.bg_raised)
+        .border(
+            1.0,
+            if state.worldlines_ui.open || wl_count > 0 {
+                p.accent
+            } else {
+                p.border
+            },
+        )
+        .on_press(|s: &mut AppState| s.open_worldlines_panel())
+        .child(
+            text(wl_label)
+                .font(type_::LABEL)
+                .color(if wl_count > 0 || state.worldlines_ui.open {
+                    p.accent
+                } else {
+                    p.text_dim
+                })
+                .a11y_hidden(),
+        );
+
     row()
         .key("status-bar")
         .w_full()
@@ -235,6 +279,7 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
         .gap(10.0)
         .child(left)
         .child(spacer())
+        .child(wl_btn)
         .child(checks_btn)
         .child(text(activity_label).font(mono).color(activity_color))
 }

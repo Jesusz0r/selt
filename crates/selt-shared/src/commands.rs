@@ -464,6 +464,22 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
+        command: "open-worldlines",
+        label: "Open Worldlines",
+        category: CommandCategory::View,
+        description: "Inspect, compare, promote, or discard isolated A/B worldline pairs",
+        default_shortcut: "CmdOrCtrl+Shift+B",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
+        command: "fork-worldline",
+        label: "Fork Worldline A/B",
+        category: CommandCategory::View,
+        description: "Fork the active Git project into an isolated A/B worldline pair",
+        default_shortcut: "",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
         command: "open-settings",
         label: "Open settings",
         category: CommandCategory::Settings,
@@ -494,7 +510,7 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 55);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 57);
         assert!(
             COMMAND_DEFINITIONS
                 .iter()

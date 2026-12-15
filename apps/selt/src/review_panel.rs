@@ -89,6 +89,7 @@ impl AppState {
             .map(ToString::to_string);
         self.review_ui.open = true;
         self.checks_ui.open = false;
+        self.worldlines_ui.open = false;
         self.review_ui.snapshot_view = None;
         self.review_ui.terminal_id = Some(tid);
         self.review_ui.active_path = keep_active.or(first_path);

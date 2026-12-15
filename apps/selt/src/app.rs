@@ -19,6 +19,7 @@ use selt_runtime::timeline::TimelineReviewStore;
 use selt_runtime::verify::VerifyManager;
 use selt_runtime::watcher::ProjectWatcher;
 use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_rel_path};
+use selt_runtime::worldlines::WorldlineManager;
 use selt_shared::preferences::{AppPreferences, default_app_preferences};
 use selt_terminal::state::TerminalManager;
 
@@ -33,6 +34,7 @@ use crate::review_panel::ReviewUiState;
 use crate::settings::SettingsTab;
 use crate::terminal_chooser::TerminalChooserState;
 use crate::timeline_bar::TimelineUiState;
+use crate::worldlines_panel::WorldlinesUiState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ToastNotice {
@@ -72,6 +74,8 @@ pub(crate) struct AppState {
     pub(crate) review_ui: ReviewUiState,
     pub(crate) verify: VerifyManager,
     pub(crate) checks_ui: ChecksUiState,
+    pub(crate) worldlines: WorldlineManager,
+    pub(crate) worldlines_ui: WorldlinesUiState,
     pub(crate) active_branch: Option<String>,
     pub(crate) cached_tree: Vec<TreeNode>,
     pub(crate) explorer_filter: TextEdit,
@@ -151,6 +155,8 @@ impl AppState {
             review_ui: ReviewUiState::default(),
             verify: VerifyManager::new(),
             checks_ui: ChecksUiState::default(),
+            worldlines: WorldlineManager::new(data_dir.clone()),
+            worldlines_ui: WorldlinesUiState::default(),
             active_branch: None,
             cached_tree: Vec::new(),
             explorer_filter: TextEdit::new(""),
