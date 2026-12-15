@@ -14,128 +14,64 @@ concurrency:
 
 jobs:
   no-git-cli:
-    runs-on: ubuntu-latest
-    outputs:
-      scope: ${{ steps.scope.outputs.scope }}
-      needs_typecheck: ${{ steps.scope.outputs.needs_typecheck }}
-      needs_core_binary: ${{ steps.scope.outputs.needs_core_binary }}
-      needs_bundles: ${{ steps.scope.outputs.needs_bundles }}
-      run_rust_tests: ${{ steps.scope.outputs.run_rust_tests }}
-      test_targets: ${{ steps.scope.outputs.test_targets }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          # Includes merge parents without downloading the full history.
-          # An unavailable event base selects full coverage.
-          fetch-depth: 2
-      - name: Forbid git CLI in app code
-        run: sh scripts/no-git-cli.sh
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22.23.2
-      - name: Select coverage from the actual checkout
-        id: scope
-        run: node --experimental-strip-types scripts/ci-scope.ts
+      - name: Forbid git CLI in production Rust code
+        run: bash scripts/no-git-cli.sh
 
-  checks:
+  rust-linux:
     needs: no-git-cli
-    # A failed prerequisite must fail this required check, not skip it.
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    env:
-      # Matches release.yml's test job: the unit suite carries oversized
-      # harness files, so give V8 a fixed ceiling instead of the runner default.
-      NODE_OPTIONS: --max-old-space-size=4096
+    runs-on: ubuntu-24.04
     steps:
-      - name: Require the quick prerequisite
-        env:
-          PREREQUISITE: ${{ needs.no-git-cli.result }}
-        run: test "$PREREQUISITE" = success
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22.23.2
-      # packageManager pins pnpm; corepack activates that exact version.
-      - run: corepack enable
-      - name: Locate the pnpm store
-        id: pnpm-store
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: ${{ runner.os }}-${{ runner.arch }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-pnpm-
-      - run: pnpm install --frozen-lockfile
-      # Fail fast on types before paying for the Rust build; cache tsbuildinfo across runs.
-      - name: Cache TypeScript incremental build info
-        if: needs.no-git-cli.outputs.needs_typecheck == 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: .ci-cache/tsbuildinfo
-          key: ${{ runner.os }}-tsc-${{ hashFiles('tsconfig.json', 'tests/tsconfig.json', 'pnpm-lock.yaml') }}-${{ github.sha }}
-          restore-keys: ${{ runner.os }}-tsc-${{ hashFiles('tsconfig.json', 'tests/tsconfig.json', 'pnpm-lock.yaml') }}-
-      - name: Typecheck
-        if: needs.no-git-cli.outputs.needs_typecheck == 'true'
+      - name: Install Linux graphics/windowing build dependencies
         run: |
-          mkdir -p .ci-cache/tsbuildinfo
-          pnpm exec tsc --noEmit --incremental --tsBuildInfoFile .ci-cache/tsbuildinfo/app.tsbuildinfo
-      - name: Typecheck tests
-        if: needs.no-git-cli.outputs.needs_typecheck == 'true'
-        run: |
-          mkdir -p .ci-cache/tsbuildinfo
-          pnpm exec tsc --noEmit -p tests/tsconfig.json --incremental --tsBuildInfoFile .ci-cache/tsbuildinfo/tests.tsbuildinfo
-      - name: Cache compiled Rust core binary
-        id: core-bin-cache
-        if: needs.no-git-cli.outputs.needs_core_binary == 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            core/target/release/selt-core
-            dist-electron/selt-core
-          key: ${{ runner.os }}-${{ runner.arch }}-selt-core-bin-${{ hashFiles('core/**') }}
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libvulkan-dev
       - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # v1.2.0
-        if: needs.no-git-cli.outputs.run_rust_tests == 'true' || (needs.no-git-cli.outputs.needs_core_binary == 'true' && steps.core-bin-cache.outputs.cache-hit != 'true')
         with:
-          toolchain: 1.97.1
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2.9.2
-        if: needs.no-git-cli.outputs.run_rust_tests == 'true' || (needs.no-git-cli.outputs.needs_core_binary == 'true' && steps.core-bin-cache.outputs.cache-hit != 'true')
         with:
-          workspaces: core -> target
-          shared-key: ubuntu-latest-${{ runner.arch }}
-          cache-bin: false
-      # Canonical build entry (scripts/build-core.ts): compiles the core when
-      # uncached and stages dist-electron. The Vite renderer build is skipped:
-      # the unit suites import TypeScript directly and never read dist-renderer.
-      - name: Build bundles and the Rust core
-        if: needs.no-git-cli.outputs.needs_core_binary == 'true' || needs.no-git-cli.outputs.needs_bundles == 'true'
-        env:
-          NEEDS_CORE_BINARY: ${{ needs.no-git-cli.outputs.needs_core_binary }}
-          CORE_CACHE_HIT: ${{ steps.core-bin-cache.outputs.cache-hit }}
+          shared-key: ubuntu-24.04-${{ runner.arch }}
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run full workspace test suite
+        run: cargo test --workspace
+      - name: Headless Rune UI smoke check
         run: |
-          if [ "$NEEDS_CORE_BINARY" = "true" ] && [ "$CORE_CACHE_HIT" = "true" ]; then
-            SELT_SKIP_CORE_BUILD=1 node --experimental-strip-types scripts/build.ts
-          elif [ "$NEEDS_CORE_BINARY" = "true" ]; then
-            node --experimental-strip-types scripts/build.ts
-          else
-            node --experimental-strip-types scripts/build.ts --bundles-only
-          fi
-      - name: Rust tests
-        if: needs.no-git-cli.outputs.run_rust_tests == 'true'
-        run: pnpm run test:rust
-      - name: Unit tests
-        env:
-          SCOPE: ${{ needs.no-git-cli.outputs.scope }}
-          TEST_TARGETS: ${{ needs.no-git-cli.outputs.test_targets }}
-        run: |
-          if [ "$SCOPE" = "full" ]; then
-            pnpm run test:unit --reporter=default --reporter=json --outputFile=.ci-results/unit.json
-          else
-            pnpm exec vitest run $TEST_TARGETS --reporter=default --reporter=json --outputFile=.ci-results/unit.json
-          fi
-      - name: Preserve per-file test timings
-        if: ${{ !cancelled() && (success() || failure()) }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          cargo run -p selt -- --snap /tmp/selt-ci.png --tree /tmp/selt-ci.json
+          test -s /tmp/selt-ci.png
+          test -s /tmp/selt-ci.json
+          rm -f /tmp/selt-ci.png /tmp/selt-ci.json
+
+  rust-macos:
+    needs: no-git-cli
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # v1.2.0
         with:
-          name: unit-results
-          path: .ci-results/unit.json
-          retention-days: 14
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2.9.2
+        with:
+          shared-key: macos-15-${{ runner.arch }}
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run macOS crate and UI tests
+        # crates/selt-core/tests/path_utf8.rs requires a filesystem permitting
+        # non-UTF-8 filenames and is covered on ubuntu-24.04 above.
+        run: |
+          cargo test -p selt-shared -p selt-runtime -p selt-editor -p selt-terminal -p selt-agent -p selt
+          cargo test -p selt-core --lib
+      - name: Headless Rune UI smoke check
+        run: |
+          cargo run -p selt -- --snap /tmp/selt-ci.png --tree /tmp/selt-ci.json
+          test -s /tmp/selt-ci.png
+          test -s /tmp/selt-ci.json
+          rm -f /tmp/selt-ci.png /tmp/selt-ci.json

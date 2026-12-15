@@ -1,17 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROFILE="${1:-debug}"
+PROFILE="debug"
+COPY_FRAMEWORK=0
+for arg in "$@"; do
+    case "$arg" in
+        debug|release)
+            PROFILE="$arg"
+            ;;
+        --copy-framework)
+            COPY_FRAMEWORK=1
+            ;;
+        *)
+            echo "Usage: $0 [debug|release] [--copy-framework]" >&2
+            exit 2
+            ;;
+    esac
+done
+
 case "$PROFILE" in
     debug)
         CARGO_PROFILE_FLAG=""
         ;;
     release)
         CARGO_PROFILE_FLAG="--release"
-        ;;
-    *)
-        echo "Usage: $0 [debug|release]" >&2
-        exit 2
         ;;
 esac
 
@@ -49,8 +61,12 @@ mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR"
 cp "$BIN_SRC" "$MACOS_DIR/selt-browser-engine"
 chmod +x "$MACOS_DIR/selt-browser-engine"
 
-# Symlink the large CEF framework for fast local builds without duplicating ~200 MB.
-ln -sfn "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
+if [[ "$COPY_FRAMEWORK" -eq 1 ]]; then
+    cp -R "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
+else
+    # Symlink the large CEF framework for fast local builds without duplicating ~200 MB.
+    ln -sfn "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
+fi
 
 write_plist() {
     local plist_path="$1"

@@ -1,77 +1,96 @@
 # Contributing to Selt
 
-Thanks for helping out. This guide covers setup and workflow.
-The text below is convention and advisory. It does not add CI gates.
-See `docs/reference/GOVERNORS.md` for what actually fails a change.
+Thanks for helping out. This guide covers setup, architecture, and workflow.
+See `docs/reference/GOVERNORS.md` for advisory checks and `AGENTS.md` for
+the authoritative invariants and decision priorities.
 
 ## Development setup
 
-Requirements: node >= 22.19, pnpm, and cargo (the Rust snapshot core
-builds from `core/`). No git CLI is needed to run the app — every Git
-operation runs inside the Rust core.
+Requirements: Rust toolchain pinned in `rust-toolchain.toml` (installed
+automatically via `rustup`). No Node.js, pnpm, or `git` CLI runtime dependency
+is required to run Selt — all snapshot and Git operations execute inside
+`crates/selt-core`.
+
+On Linux, install the system windowing/font development packages before
+building:
 
 ```bash
-pnpm install
-pnpm run dev   # builds the Rust core + main + preload, starts Vite, launches Electron
+sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev \
+  libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libvulkan-dev
+```
+
+Build helper binaries and launch the desktop shell:
+
+```bash
+cargo build -p selt-agent -p selt-core -p selt-browser-engine
+cargo run -p selt
+```
+
+For full Chromium Web Preview on macOS, export CEF once (`export-cef-dir`) and
+bundle the sidecar app:
+
+```bash
+CEF_PATH="$HOME/.local/share/cef" ./scripts/bundle-browser-engine.sh debug
 ```
 
 ## First run
 
-Selt runs its in-house agent. Run `/login` in the app's terminal and set
-your default provider and model before testing anything model-driven.
-Selt uses the agent configuration in `~/.selt/agent`.
+Selt runs its native Rust agent (`selt-agent`). Run `/login` in the app's
+terminal and choose your provider/model via `/models`. Selt stores agent
+configuration under `~/.selt/agent`.
 
 ## Project layout
 
 | Path | What lives there |
 |---|---|
-| `electron/` | the main process: terminals, workspaces, watchers, IPC, worldlines, evidence |
-| `core/` | `selt-core`, the Rust snapshot core — all Git operations |
-| `src/` | the renderer: panes, Monaco editor, timeline, Change Review, explorer |
-| `shared/` | types shared between main, preload, and renderer |
-| `scripts/` | the launcher, build steps, and packaging helpers |
-| `tests/e2e/` | Playwright Electron matrix (`pnpm run test:e2e`) |
+| `apps/selt` | Rune GPU desktop shell (`#![forbid(unsafe_code)]`): layout, explorer, palette, settings, Review, Checks, Worldlines, Plan Board |
+| `apps/selt-browser-engine` | lazy out-of-process CEF (`cef-rs`) sidecar for isolated Web Preview |
+| `crates/selt-core` | Rust snapshot/Git core (`selt-core`) — sole owner of Git operations |
+| `crates/selt-agent` | native Rust agent kernel, providers, caching, auth, MCP, skills, sessions, TUI |
+| `crates/selt-runtime` | workspace I/O, watcher, leases, drafts, search, LSP, PTY, sidecar, Timeline, Verify, Worldlines, Plan Board, preview host (zero `rune*` deps) |
+| `crates/selt-editor` | GPU code editor, diff view, media previews, and canonical palettes (`#![forbid(unsafe_code)]`) |
+| `crates/selt-terminal` | GPU terminal widget on `alacritty_terminal` + `rune` (`#![forbid(unsafe_code)]`) |
+| `crates/selt-shared` | shared preferences, commands, permissions, project keys, durable writes, fsync, review hunks |
+| `scripts/` | CI guardrails (`no-git-cli.sh`), CEF bundler, source installer, and macOS/Linux packagers |
 
-The renderer never talks to the agent. It only renders what the main
-process pushes. The terminal stays the source of truth.
+Keep blocking filesystem, Git, PTY, and network I/O off the Rune UI thread.
+Only UI crates (`apps/selt`, `crates/selt-editor`, `crates/selt-terminal`) may
+depend on `rune*`.
 
 ## Running the tests
 
 ```bash
-pnpm exec tsc --noEmit        # typecheck
-pnpm run build                # production build
-pnpm run test:spikes          # plain-node spike suites (capture, merge, platform)
-pnpm run test:e2e              # the full Electron e2e matrix
-pnpm run test:e2e -- tests/e2e/worldlines.spec.ts  # one Playwright spec
-pnpm run test:electron-focused  # area suites (also test:agent-core-focused, test:build-focused)
-pnpm exec vitest run <path>     # any single file or directory; one-off specs need no alias
+bash scripts/no-git-cli.sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Per-crate suites (fast targeted verification)
+cargo test --offline -p selt-core
+cargo test --offline -p selt-shared
+cargo test --offline -p selt-runtime
+cargo test --offline -p selt-editor
+cargo test --offline -p selt-terminal
+cargo test --offline -p selt-agent
+cargo test --offline -p selt
+
+# Headless Rune UI smoke verification
+cargo run --offline -p selt -- --snap /tmp/selt-check.png --tree /tmp/selt-check.json
+rm -f /tmp/selt-check.png /tmp/selt-check.json
 ```
 
-E2e isolation convention (`tests/e2e/fixtures.ts`). The full Playwright
-matrix is not in pull-request CI:
-
-- Each runner invocation owns a fresh root containing its fixtures,
-  events, worlds, Electron user-data profiles, and a HOME with its own
-  `.selt/agent` tree. Concurrent runners do not share these paths, and the
-  host `~/.selt/agent` tree is not used or modified.
-- Electron requests an OS-assigned loopback DevTools port. The runner
-  reads `DevToolsActivePort` only from the profile it created, validates
-  that port, and passes it to the active suite.
-- The runner owns its build, Electron, and suite children. It stops and
-  waits for them before removing the run root. Keep process and profile
-  cleanup scoped to resources created by that invocation.
-- On macOS and Linux, cleanup covers the detached build, Electron, and
-  suite process groups. Windows cleanup is limited to the directly spawned
-  children.
-- Model-driven suites need a configured agent provider/model.
+Notes:
+- Tests must never modify the host `~/.selt/agent` tree; always use isolated
+  temporary directories.
+- On macOS APFS, `crates/selt-core/tests/path_utf8.rs` fails at fixture setup
+  because APFS rejects non-UTF-8 filenames (`EILSEQ`). Linux CI carries full
+  coverage for that invariant; do not silence it with `#[ignore]`.
 
 ## Clean-code methodology
 
 Use **KISS and YAGNI by default, selective SOLID at architectural boundaries,
-and one owner for each business rule**. These are design and review guidelines,
-not new CI gates. The [decision priorities in AGENTS.md](AGENTS.md#decision-priority-when-rules-conflict)
+and one owner for each business rule**. The [decision priorities in AGENTS.md](AGENTS.md#decision-priority-when-rules-conflict)
 remain authoritative: simplicity never overrides data integrity, process
-isolation, or main-process responsiveness.
+isolation, or UI-thread responsiveness.
 
 > Use the simplest complete solution, keep each invariant under one owner,
 > and introduce abstractions only when current requirements justify them.
@@ -82,103 +101,53 @@ isolation, or main-process responsiveness.
   Keep effects, failure paths, transaction ordering, and cleanup explicit.
 - **YAGNI (you aren't going to need it):** solve the current requirement.
   Prefer existing code, composition, or a small local change over speculative
-  plugin systems, configuration switches, or generic frameworks.
-- **DRY (don't repeat yourself):** centralize business rules and invariants.
-  Similar syntax alone does not justify an abstraction; unrelated code can
-  look alike without sharing a responsibility.
-
-Search for the existing owner before adding behavior. The
-[canonical ownership map](AGENTS.md#one-canonical-implementation) identifies
-those boundaries: Rust owns Git and snapshots, main owns authoritative state
-and orchestration, preload exposes the typed bridge, and the renderer owns
-presentation and transient UI state. Do not add parallel implementations.
+  abstractions.
+- **DRY (don't repeat yourself):** centralize business rules and invariants
+  under the canonical owner listed in `AGENTS.md`. Do not add parallel paths.
 
 ### Apply SOLID where it helps
 
-Apply these principles to modules and functions as well as classes. They do
-not require an object-oriented rewrite or extra architectural layers.
-
 - **Single responsibility:** group code by invariant, lifecycle, or reason to
-  change. One responsibility has one owner, which may include private helpers.
-- **Open/closed:** extend established extension points when needed. Editing an
-  existing function is often simpler than building hypothetical extensibility.
-- **Liskov substitution:** implementations sharing a contract must preserve its
-  semantics, including errors, lifecycle behavior, and cleanup guarantees.
-- **Interface segregation:** keep IPC contracts and host seams focused. Do not
-  expose a broad privileged API to a consumer that needs one operation.
-- **Dependency inversion:** use dependency injection at meaningful I/O and
-  testing seams, not an interface around every helper.
-
-An abstraction should reduce the effort needed to understand and change an
-operation, not merely spread it across more files.
+  change.
+- **Open/closed:** extend established extension points when needed.
+- **Liskov substitution:** preserve contract semantics across implementations.
+- **Interface segregation:** keep crate boundaries and host seams focused.
+- **Dependency inversion:** inject dependencies at meaningful I/O and test
+  seams (e.g., loopback HTTP providers, mock stdio LSP servers).
 
 ### Refactor from evidence
 
-Separate validation and decision logic from filesystem, PTY, Electron, and
-subprocess effects when that makes behavior easier to understand and test.
-Keep cohesive transaction sequencing visible; do not fragment snapshot,
-write-lease, or recovery logic just to make functions smaller or pure.
-
-Extract a module when it has a distinct lifecycle, invariant, test surface,
-or reason to change. Do not impose arbitrary function lengths or argument
-counts. The existing 800-line file threshold in `AGENTS.md` triggers an
-assessment, not a mandatory split or unrelated refactor. Keep comments that
-explain invariants, ordering constraints, and non-obvious reasons.
+Extract a module when a touched file exceeds 800 lines and has a distinct
+lifecycle, invariant, test surface, or reason to change. Keep cohesive
+transaction sequencing visible.
 
 ### Review checklist
 
-1. Does the change preserve data integrity, isolation, and responsiveness?
-2. Does each business rule or invariant have one owner?
+1. Does the change preserve data integrity, isolation, and 60–120 Hz UI responsiveness?
+2. Does each business rule or invariant have one canonical owner?
 3. Is this the smallest complete solution to a current requirement?
 4. Are effects, failure paths, and cleanup explicit?
-5. Does each new abstraction make the code easier to understand than a direct
-   implementation?
-6. Are changed contracts migrated fully, with obsolete paths removed and only
-   the on-disk compatibility exceptions permitted by `AGENTS.md` retained?
-7. Do the checks cover changed behavior and relevant failure cases, following
-   the [verification requirements](AGENTS.md#conventions--verification)?
+5. Are obsolete paths removed with no unnecessary backwards-compat shims?
+6. Do targeted tests, `clippy`, `fmt`, and headless Rune checks pass after the final edit?
 
 ## Code conventions
 
-- Convention: comments use Simplified Technical English (STE): short
-  active sentences, no abbreviations, no slang. `AGENTS.md` states the
-  same convention. No CI job checks comment wording.
-- IPC channels use the `area:action` pattern (`verify:run`,
-  `timeline:get`).
-- Terminal ids use the `term-N` pattern.
-- Convention: keep the main process off slow work. Captures, merges,
-  and hashing run in the Rust core. Unchecked in CI.
-- Convention: do not keep backwards-compat shims. Remove dead code
-  and update callers. See `AGENTS.md`. Unchecked in CI.
-
-## Changing the Rust core
-
-`core/` speaks a JSON-lines protocol over stdio; `electron/worldline-git.ts`
-is its sole public TypeScript client. Process and protocol plumbing is private
-under `electron/worldline-git/`. When you add an op:
-
-1. Implement it in `core/src/main.rs` and register it in `dispatch`.
-2. Add the typed operation or `SnapshotStore` method in
-   `electron/worldline-git.ts`.
-3. Run the spike suites (`pnpm run test:spikes`) — they exercise the
-   store byte-for-byte through the real binary.
-4. Convention (unchecked in CI): keep `cargo clippy` and
-   `cargo fmt --check` clean when you touch `core/`.
+- Keep `rune` pinned to an exact `rev` with matching `[patch.crates-io]`
+  entries in root `Cargo.toml`.
+- Keep `#![forbid(unsafe_code)]` in UI crates (`apps/selt`, `crates/selt-editor`,
+  `crates/selt-terminal`).
+- Terminal ids use `term-N`; app-created snapshot commits use
+  `selt <dev@selt.local>`.
 
 ## Submitting changes
 
-1. Branch off `main`, keep changes focused.
-2. Run `pnpm exec tsc --noEmit`, `pnpm run build`, the spike suites, and the
-   e2e suites that touch your change.
-3. Convention: app-created snapshot commits use
-   `selt <dev@selt.local>` (`AGENTS.md`). Contributor commit
-   identity is not gated.
-4. Open a pull request; describe what changed and what you verified.
+1. Branch off `main`, keep changes scoped to one task.
+2. Run `bash scripts/no-git-cli.sh`, `cargo fmt --all -- --check`,
+   `cargo clippy --workspace --all-targets -- -D warnings`, and relevant
+   `cargo test` suites.
+3. Open a pull request describing what changed and the exact checks observed.
 
 ## Releasing
 
-Releases are tag-driven: bump `package.json`, tag `v<version>`, push.
-The workflow signs, notarizes, and publishes the supported macOS arm64 and
-Linux x64 packages. The full
-runbook — certificates, CI secrets, and the failures to avoid — is in
-`RELEASING.md`.
+Releases are tag-driven: bump `[workspace.package].version` in `Cargo.toml`,
+tag `v<version>`, and push. See **`RELEASING.md`** for the full runbook.

@@ -186,11 +186,15 @@ pub fn resolve_browser_engine_bin() -> Result<PathBuf, String> {
         if let Some(found) = browser_engine_candidate_in(dir) {
             return Ok(found);
         }
-        // Unit test executables live in `target/debug/deps/`.
-        if let Some(parent) = dir.parent()
-            && let Some(found) = browser_engine_candidate_in(parent)
-        {
-            return Ok(found);
+        // Unit test executables live in `target/debug/deps/`; packaged macOS
+        // apps place nested helper `.app` bundles under `Contents/Frameworks/`.
+        if let Some(parent) = dir.parent() {
+            if let Some(found) = browser_engine_candidate_in(&parent.join("Frameworks")) {
+                return Ok(found);
+            }
+            if let Some(found) = browser_engine_candidate_in(parent) {
+                return Ok(found);
+            }
         }
     }
 

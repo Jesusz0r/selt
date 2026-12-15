@@ -1,54 +1,66 @@
 # Releasing Selt
 
-This runbook covers the whole release path: the signing certificates,
-the CI secrets, the release steps, and the failures we hit so the next
-release does not repeat them.
+This runbook covers the Rust-only release pipeline: signing certificates,
+CI secrets, local packaging, and the tag-driven GitHub release workflow.
 
 ## The release command
 
 ```bash
-# 1. Bump the version in package.json (electron-builder publishes under
-#    the package.json version, NOT the git tag — they must match).
-#    The site badge and download links are stamped from that version
-#    when pages deploys. Do not hand-edit a version into website HTML.
-# 2. Commit and push. 3. Tag and push:
-git tag v0.1.2
-git push origin v0.1.2
+# 1. Bump `[workspace.package].version` in root Cargo.toml (must match the tag).
+# 2. Update Cargo.lock (`cargo check --workspace`), commit, and push.
+# 3. Tag and push:
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-GitHub Actions builds macOS arm64 and Linux x64 bundles, signs and
-notarizes the macOS ones, and publishes everything to the release plus
-the raw `selt-core-<platform>-<arch>` binaries.
+GitHub Actions (`.github/workflows/release.yml`) runs the full Linux workspace
+test suite first, then builds and packages:
+- **macOS arm64:** `Selt-<version>-arm64.dmg`, `Selt-<version>-arm64.zip`,
+  `selt-core-darwin-arm64`, `selt-agent-darwin-arm64`
+- **Linux x64:** `Selt-<version>-linux-x64.tar.gz`,
+  `selt-core-linux-x64`, `selt-agent-linux-x64`
 
 Verify with:
 
 ```bash
 gh run list --limit 1
-gh release view v0.1.2
+gh release view v0.2.0
 ```
 
-The macOS job log must show `signing ... identityName=Developer ID
-Application` and `notarization successful`.
+## Local packaging
 
-## Prerequisites
+```bash
+# macOS (.app, .dmg, .zip + raw core/agent binaries under release/)
+./scripts/package-macos.sh --profile release
+
+# Fast local .app bundle check using existing debug binaries (skipping DMG)
+./scripts/package-macos.sh --profile debug --skip-build --no-dmg
+
+# Linux (.tar.gz + raw core/agent binaries under release/)
+./scripts/package-linux.sh --profile release
+```
+
+When `CEF_PATH` points to an exported CEF directory containing
+`Chromium Embedded Framework.framework`, `scripts/package-macos.sh` invokes
+`scripts/bundle-browser-engine.sh release --copy-framework` and embeds
+`SeltBrowserEngine.app` under `Selt.app/Contents/Frameworks/`.
+
+## Prerequisites (macOS signing & notarization)
 
 ### The signing certificate
 
-Apple's notary service rejects real binaries signed with an **Apple
-Distribution** certificate, even though codesign accepts it locally
-(verified empirically; the certificate profile is the difference). You
-must sign with a **Developer ID Application** certificate:
+Apple's notary service rejects binaries signed with an **Apple Distribution**
+certificate. You must sign with a **Developer ID Application** certificate:
 
 1. Generate a CSR (`openssl req -new -newkey rsa:2048 -nodes ...`).
 2. https://developer.apple.com/account/resources/certificates/list →
-   **+** → **Developer ID** → **Developer ID Application** → upload the
-   CSR.
-3. Download and install the certificate; pair it with the private key in
-   the login keychain (an openssl-generated key imports via a legacy
-   PKCS#12: `openssl pkcs12 -export -legacy ...` + `security import`).
+   **+** → **Developer ID** → **Developer ID Application** → upload the CSR.
+3. Download and install the certificate; pair it with its private key in the
+   login keychain.
 
-Locally, `CSC_NAME="Developer ID Application"` selects the identity
-from the keychain.
+Locally, export `CSC_NAME="Developer ID Application"` to sign with your
+keychain identity. Without `CSC_NAME`, `scripts/package-macos.sh` performs
+ad-hoc signing (`codesign --force --sign -`).
 
 ### The CI secrets
 
@@ -56,62 +68,49 @@ Repo secrets (https://github.com/Jesusz0r/selt/settings/secrets/actions):
 
 | Secret | Value |
 |---|---|
-| `CSC_LINK` | base64 of the exported `.p12` identity (see below) |
-| `CSC_KEY_PASSWORD` | the p12 export password |
-| `CSC_NAME` | `Developer ID Application` |
+| `CSC_LINK` | base64 of the exported `.p12` identity |
+| `CSC_KEY_PASSWORD` | the `.p12` export password |
+| `CSC_NAME` | `Developer ID Application: ...` |
 | `APPLE_ID` | the Apple account email |
-| `APPLE_APP_SPECIFIC_PASSWORD` | an app-specific password from https://appleid.apple.com |
-| `APPLE_TEAM_ID` | `UWK965RX2N` |
+| `APPLE_APP_SPECIFIC_PASSWORD` | app-specific password from https://appleid.apple.com |
+| `APPLE_TEAM_ID` | Apple Developer Team ID |
 
-Export the identity: in Keychain Access, right-click the certificate
-(with its private key) → Export → Personal Information Exchange (.p12).
-The `.p12` option is greyed out when the selected item has no paired
-private key. Add the secret without showing the value:
+Export the `.p12` from Keychain Access and upload without printing values:
 
 ```bash
 base64 -i ~/Desktop/selt-dev-id.p12 | gh secret set CSC_LINK
-gh secret set CSC_KEY_PASSWORD   # hidden prompt
+gh secret set CSC_KEY_PASSWORD
 ```
 
-Keep the `.p12` and its password safe. If either leaks, revoke the
-certificate at developer.apple.com and rotate the app-specific password.
-
-The workflow signs and notarizes only when the secrets exist; without
-them the builds stay unsigned.
+When all four notarization variables (`CSC_NAME`, `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`) are set, `scripts/package-macos.sh`
+signs with hardened runtime (`build/entitlements.mac.plist`), submits the `.dmg`
+via `xcrun notarytool submit --wait`, and staples it with `xcrun stapler staple`.
 
 ## The icon
 
-`build/icon.svg` is the source; regenerate the icns with
-`scripts/make-icon.sh` (macOS built-ins only). Commit the generated
-`build/icon.icns` and `build/icon.png`.
+`build/icon.svg`, `build/icon.icns`, and `build/icon.png` are committed under
+`build/` and embedded directly by `scripts/package-macos.sh` and
+`scripts/package-linux.sh`.
 
 ## Known failures (do not repeat)
 
-1. **Tag/version mismatch.** electron-builder publishes under the
-   package.json version, not the git tag. A tag `v0.1.1` with version
-   `0.1.0` in package.json publishes to the v0.1.0 release and the
-   `gh release upload` for the new tag fails with "release not found".
-   Keep them in lockstep.
-2. **Draft vs release publish conflict.** With multiple platform jobs
-   publishing to one release, the first job creates the release and the
-   others skip with "existing type not compatible" when their publishing
-   type is `draft`. `electron-builder.yml` pins `publish.releaseType:
-   release`; do not change it back.
-3. **The bundled node and core must be signed for notarization.** The
-   notary reports every unsigned nested binary ("not signed with a valid
-   Developer ID certificate"). electron-builder signs the app, but
-   `resources/` files are copied in as-is — if the error ever returns
-   for `resources/node` or `resources/selt-core`, ad-hoc sign them
-   (`codesign -s -`) in `scripts/prepare-resources.ts`.
-4. **The Apple Distribution cert trap.** The notary rejects it for real
-   binaries while a shell-script-only test app passes — do not trust a
-   minimal test that contains no compiled binary.
+1. **Tag/version mismatch.** The release workflow fails fast in `test` if
+   `Cargo.toml`'s `[workspace.package].version` does not equal the git tag
+   (without the leading `v`). Keep them in lockstep.
+2. **Nested binaries must be signed inside-out.** `scripts/package-macos.sh`
+   signs CEF helpers, `SeltBrowserEngine.app`, `Contents/MacOS/*` (`selt`,
+   `selt-agent`, `selt-core`), and finally `Selt.app` itself before zipping
+   and creating the `.dmg`.
+3. **Never symlink the CEF framework in a distributable `.dmg`.** Local dev
+   uses symlinks in `scripts/bundle-browser-engine.sh` for speed; release
+   packaging always passes `--copy-framework`.
+4. **Apple Distribution cert trap.** Only **Developer ID Application** passes
+   notarization for real compiled binaries.
 
 ## Distribution channels
 
-- **End users:** the `.dmg` (macOS) and `.AppImage` (Linux) on the
-  GitHub release. No other installation is needed; users run `/login`
-  in the terminal to configure their model provider.
-- **From source:** `scripts/install.sh` needs a git checkout, Node ≥ 22.19,
-  pnpm, and cargo. It installs locked dependencies and builds the core
-  from the checked-out source.
+- **End users:** `.dmg` (macOS arm64) and `.tar.gz` (Linux x64) on GitHub
+  Releases — zero Node/Electron runtime required.
+- **From source:** `./scripts/install.sh` requires only a git checkout and
+  Rust/cargo (`rust-toolchain.toml`).
