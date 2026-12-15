@@ -23,15 +23,21 @@ pub(crate) fn explorer_hooks() -> ExplorerHooks<AppState> {
         on_open_folder_picked: Rc::new(|s, path, _| {
             if let Err(err) = s.open_project_dir(&path) {
                 s.status_message = Some(err);
+            } else {
+                crate::terminal_chooser::sync_terminals_for_active_project(s);
             }
         }),
         on_hide_explorer: Rc::new(|s, _| s.show_explorer = false),
         on_select_project: Rc::new(|s, idx, _| s.select_project_index(idx)),
         on_close_project: Rc::new(|s, idx, _| {
+            if let Some(proj) = s.workspace.projects().get(idx).cloned() {
+                s.terminals.close_project_tabs(&proj.storage_key);
+            }
             s.workspace.close_project(idx);
             s.sync_watcher_roots();
             s.refresh_active_branch();
             s.refresh_tree();
+            crate::terminal_chooser::sync_terminals_for_active_project(s);
         }),
         get_filter_mut: Rc::new(|s| &mut s.explorer_filter),
         on_filter_change: Rc::new(|s, _| s.refresh_tree()),
@@ -307,6 +313,9 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_select_all: Rc::new(|s, _| {
             s.active_pane = ActivePane::Terminal;
             s.terminals.select_all();
+        }),
+        on_open_link: Rc::new(|s, target, tx| {
+            crate::terminal_chooser::open_terminal_link(s, target, tx);
         }),
         on_context_menu: Rc::new(|s, press, _| {
             s.active_pane = ActivePane::Terminal;

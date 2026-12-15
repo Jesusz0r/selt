@@ -228,6 +228,33 @@ impl TerminalEmulator {
         self.feed_bytes(b"\x1b[2J\x1b[3J\x1b[H");
     }
 
+    /// Returns the plain text on viewport row `row` (for link click hit-testing).
+    pub fn visible_line_text(&self, row: usize) -> String {
+        let content = self.term.renderable_content();
+        let display_offset = content.display_offset;
+        let mut line = String::with_capacity(self.cols);
+        for indexed in content.display_iter {
+            let row_i = indexed.point.line.0 + display_offset as i32;
+            if row_i < 0 || row_i as usize != row {
+                continue;
+            }
+            if indexed
+                .cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let ch = if indexed.cell.c == '\0' {
+                ' '
+            } else {
+                indexed.cell.c
+            };
+            line.push(ch);
+        }
+        line.trim_end().to_string()
+    }
+
     pub fn snapshot(&self, p: SeltPalette) -> TerminalSnapshot {
         let content = self.term.renderable_content();
         let rows = self.rows;

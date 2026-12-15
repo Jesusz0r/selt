@@ -11,6 +11,7 @@ use selt_editor::kit::{SeltPalette, code_font_family, palette};
 use selt_runtime::activity::ActivityStatus;
 use selt_shared::preferences::ThemeId;
 
+use crate::links::TerminalLinkTarget;
 use crate::state::TerminalManager;
 
 pub type TerminalDragHook<S> = Rc<dyn Fn(&mut S, Phase, f32, f32, f32, f32, u32, &mut Tx)>;
@@ -42,6 +43,7 @@ pub struct TerminalHooks<S: 'static> {
     pub on_selection_drag: TerminalDragHook<S>,
     pub on_copy: TerminalTxHook<S>,
     pub on_select_all: TerminalTxHook<S>,
+    pub on_open_link: TerminalArgHook<S, TerminalLinkTarget>,
     pub on_context_menu: TerminalMenuHook<S>,
     pub on_toggle_fullscreen: TerminalTxHook<S>,
     pub on_minimize: TerminalTxHook<S>,
@@ -193,18 +195,21 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
     let mono = TextStyle::new(11.5, 500.0).mono();
     let mut list = row().center_y().gap(4.0);
 
-    let tab_count = mgr.tabs.len();
-    for (idx, tab) in mgr.tabs.iter().enumerate() {
+    let visible = mgr.visible_tab_indices();
+    let tab_count = visible.len();
+    for (vis_idx, &idx) in visible.iter().enumerate() {
+        let tab = &mgr.tabs[idx];
         let is_active = mgr.active == Some(idx);
         let status = mgr.activity.status_for(&tab.id);
         let dot_color = activity_color(status, p);
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();
         let on_move = hooks.on_move_tab.clone();
+        let visible_map = visible.clone();
 
         list = list.child(
             row()
-                .key(format!("terminal-tab-{idx}"))
+                .key(format!("terminal-tab-{vis_idx}"))
                 .role("button")
                 .label(format!("Terminal {}", tab.title))
                 .checked(is_active)
@@ -240,10 +245,11 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                         } else {
                             steps
                         };
-                        let target =
-                            (idx as isize + steps).clamp(0, (tab_count - 1) as isize) as usize;
-                        if target != idx {
-                            on_move(s, idx, target, tx);
+                        let target_vis =
+                            (vis_idx as isize + steps).clamp(0, (tab_count - 1) as isize) as usize;
+                        let target_idx = visible_map[target_vis];
+                        if target_idx != idx {
+                            on_move(s, idx, target_idx, tx);
                         }
                     } else {
                         on_activate(s, idx, tx);
@@ -257,7 +263,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                         .a11y_hidden(),
                 )
                 .child(
-                    el().key(format!("terminal-tab-close-{idx}"))
+                    el().key(format!("terminal-tab-close-{vis_idx}"))
                         .role("button")
                         .label(format!("Close {}", tab.id))
                         .focusable(true)
@@ -492,7 +498,9 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
     let on_sel_drag = hooks.on_selection_drag.clone();
     let on_copy = hooks.on_copy.clone();
     let on_select_all = hooks.on_select_all.clone();
+    let on_open_link = hooks.on_open_link.clone();
     let on_context = hooks.on_context_menu.clone();
+    let get_mgr = hooks.get.clone();
     let has_selection = mgr.selected_text().is_some();
 
     let mut rows_col = col().w_full().padding(12.0).gap(0.0);
@@ -520,6 +528,20 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         })
         .on_drag(move |s: &mut S, drag, tx| {
             if drag.cancelled() {
+                return;
+            }
+            let link_mod = if cfg!(target_os = "macos") {
+                drag.press_mods().cmd
+            } else {
+                drag.press_mods().ctrl
+            };
+            if drag.phase == Phase::Up
+                && drag.clicks <= 1
+                && (drag.x - drag.start_x).hypot(drag.y - drag.start_y) < 3.0
+                && link_mod
+                && let Some(target) = get_mgr(s).link_at_pixel(drag.x, drag.y)
+            {
+                on_open_link(s, target, tx);
                 return;
             }
             on_sel_drag(
@@ -651,6 +673,7 @@ mod tests {
             }),
             on_copy: Rc::new(|_, _| {}),
             on_select_all: Rc::new(|s, _| s.mgr.select_all()),
+            on_open_link: Rc::new(|_, _, _| {}),
             on_context_menu: Rc::new(|_, _, _| {}),
             on_toggle_fullscreen: Rc::new(|_, _| {}),
             on_minimize: Rc::new(|_, _| {}),

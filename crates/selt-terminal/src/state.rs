@@ -1,6 +1,7 @@
 //! Multi-terminal tab manager owning PTY sessions, `TerminalEmulator` grids,
 //! sidecar tailing, and structured agent activity reduction.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use selt_runtime::terminal::{PtyEvent, PtySession, PtySpawnSpec, default_shell};
 
 use crate::emulator::{EmulatorEvent, TerminalEmulator};
 use crate::input::{encode_key_event, encode_paste};
+use crate::links::{TerminalLinkTarget, link_at_col};
 
 pub const DEFAULT_CELL_WIDTH: f32 = 7.8;
 pub const DEFAULT_LINE_HEIGHT: f32 = 18.0;
@@ -57,6 +59,7 @@ pub struct TerminalTab {
     pub title: String,
     pub cwd: PathBuf,
     pub generation: u64,
+    pub project_key: String,
     pub kind: TerminalTabKind,
     pub emulator: TerminalEmulator,
     pub pty: Option<PtySession>,
@@ -68,6 +71,7 @@ pub struct TerminalTab {
 pub struct TerminalManager {
     pub tabs: Vec<TerminalTab>,
     pub active: Option<usize>,
+    pub active_project_key: String,
     pub layout: TerminalLayout,
     pub font_size: u8,
     pub font_family: String,
@@ -75,6 +79,8 @@ pub struct TerminalManager {
     pub find_query: TextEdit,
     pub sidecar: SidecarTailer,
     pub activity: ActivityReducer,
+    last_active_by_project: HashMap<String, String>,
+    restored_projects: HashSet<String>,
     pending_edited_paths: Vec<PathBuf>,
     last_viewport_px: Option<(f32, f32)>,
     next_seq: u64,
@@ -93,6 +99,7 @@ impl TerminalManager {
         Self {
             tabs: Vec::new(),
             active: None,
+            active_project_key: "standalone".to_string(),
             layout: TerminalLayout::Left,
             font_size: 13,
             font_family: String::new(),
@@ -100,6 +107,8 @@ impl TerminalManager {
             find_query: TextEdit::new(""),
             sidecar: SidecarTailer::new(events_dir.clone()),
             activity: ActivityReducer::new(),
+            last_active_by_project: HashMap::new(),
+            restored_projects: HashSet::new(),
             pending_edited_paths: Vec::new(),
             last_viewport_px: None,
             next_seq: 1,
@@ -174,6 +183,7 @@ impl TerminalManager {
             title,
             cwd,
             generation,
+            project_key: self.active_project_key.clone(),
             kind: TerminalTabKind::Shell { program },
             emulator: TerminalEmulator::new(usize::from(cols), usize::from(rows)),
             pty: Some(pty),
@@ -253,49 +263,113 @@ impl TerminalManager {
         Ok(id)
     }
 
+    pub fn visible_tab_indices(&self) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.project_key == self.active_project_key).then_some(i))
+            .collect()
+    }
+
+    pub fn set_active_project(&mut self, project_key: impl Into<String>) {
+        let next_key = project_key.into();
+        if self.active_project_key == next_key {
+            return;
+        }
+        if let Some(tab) = self.active_tab()
+            && tab.project_key == self.active_project_key
+        {
+            self.last_active_by_project
+                .insert(self.active_project_key.clone(), tab.id.clone());
+        }
+        self.active_project_key = next_key.clone();
+        let remembered = self.last_active_by_project.get(&next_key).cloned();
+        let next_idx = remembered
+            .and_then(|id| {
+                self.tabs
+                    .iter()
+                    .position(|t| t.project_key == next_key && t.id == id)
+            })
+            .or_else(|| self.tabs.iter().position(|t| t.project_key == next_key));
+        self.active = next_idx;
+        if let Some((w, h)) = self.last_viewport_px {
+            self.resize_active_to_pixels(w, h);
+        }
+    }
+
+    pub fn mark_project_restored(&mut self, key: &str) -> bool {
+        self.restored_projects.insert(key.to_string())
+    }
+
+    fn unregister_tab(&mut self, id: &str) {
+        self.sidecar.unregister_terminal(id);
+        self.activity.remove_terminal(id);
+    }
+
+    pub fn close_project_tabs(&mut self, project_key: &str) {
+        self.last_active_by_project.remove(project_key);
+        self.restored_projects.remove(project_key);
+        let active_id = self.active_tab().map(|t| t.id.clone());
+        let mut i = 0;
+        while i < self.tabs.len() {
+            if self.tabs[i].project_key == project_key {
+                let removed = self.tabs.remove(i);
+                self.unregister_tab(&removed.id);
+            } else {
+                i += 1;
+            }
+        }
+        self.active = active_id
+            .and_then(|id| {
+                self.tabs
+                    .iter()
+                    .position(|t| t.id == id && t.project_key == self.active_project_key)
+            })
+            .or_else(|| self.visible_tab_indices().first().copied());
+    }
+
     pub fn to_roster_entries(&self) -> Vec<TerminalRosterEntry> {
         self.tabs
             .iter()
-            .filter(|tab| tab.pty.is_some())
-            .map(|tab| match &tab.kind {
-                TerminalTabKind::Agent {
+            .filter(|tab| tab.pty.is_some() && tab.project_key == self.active_project_key)
+            .map(|tab| {
+                let cwd = (!tab.cwd.as_os_str().is_empty())
+                    .then(|| tab.cwd.to_string_lossy().into_owned());
+                let is_agent = matches!(tab.kind, TerminalTabKind::Agent { .. });
+                let (shell, cli, session_id, session_file) = match &tab.kind {
+                    TerminalTabKind::Agent {
+                        session_id,
+                        session_file,
+                    } => (
+                        None,
+                        None,
+                        session_id.clone(),
+                        session_file
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned()),
+                    ),
+                    TerminalTabKind::ExternalCli { id, .. } => (None, Some(id.clone()), None, None),
+                    TerminalTabKind::Shell { program } => (
+                        (!program.is_empty()).then(|| program.clone()),
+                        None,
+                        None,
+                        None,
+                    ),
+                };
+                TerminalRosterEntry {
+                    id: tab.id.clone(),
+                    kind: if is_agent {
+                        RosterTerminalType::Agent
+                    } else {
+                        RosterTerminalType::Shell
+                    },
+                    engine: is_agent.then(|| "core".to_string()),
+                    shell,
+                    cli,
+                    cwd,
                     session_id,
                     session_file,
-                } => TerminalRosterEntry {
-                    id: tab.id.clone(),
-                    kind: RosterTerminalType::Agent,
-                    engine: Some("core".to_string()),
-                    shell: None,
-                    cli: None,
-                    cwd: (!tab.cwd.as_os_str().is_empty())
-                        .then(|| tab.cwd.to_string_lossy().into_owned()),
-                    session_id: session_id.clone(),
-                    session_file: session_file
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned()),
-                },
-                TerminalTabKind::ExternalCli { id, .. } => TerminalRosterEntry {
-                    id: tab.id.clone(),
-                    kind: RosterTerminalType::Shell,
-                    engine: None,
-                    shell: None,
-                    cli: Some(id.clone()),
-                    cwd: (!tab.cwd.as_os_str().is_empty())
-                        .then(|| tab.cwd.to_string_lossy().into_owned()),
-                    session_id: None,
-                    session_file: None,
-                },
-                TerminalTabKind::Shell { program } => TerminalRosterEntry {
-                    id: tab.id.clone(),
-                    kind: RosterTerminalType::Shell,
-                    engine: None,
-                    shell: (!program.is_empty()).then(|| program.clone()),
-                    cli: None,
-                    cwd: (!tab.cwd.as_os_str().is_empty())
-                        .then(|| tab.cwd.to_string_lossy().into_owned()),
-                    session_id: None,
-                    session_file: None,
-                },
+                }
             })
             .collect()
     }
@@ -313,6 +387,7 @@ impl TerminalManager {
             title: title.to_string(),
             cwd: PathBuf::new(),
             generation,
+            project_key: self.active_project_key.clone(),
             kind: TerminalTabKind::Shell {
                 program: String::new(),
             },
@@ -361,25 +436,29 @@ impl TerminalManager {
     }
 
     pub fn next_tab(&mut self) {
-        if self.tabs.is_empty() {
+        let vis = self.visible_tab_indices();
+        if vis.is_empty() {
             return;
         }
-        let next = match self.active {
-            Some(i) => (i + 1) % self.tabs.len(),
-            None => 0,
-        };
-        self.activate_tab(next);
+        let pos = self
+            .active
+            .and_then(|a| vis.iter().position(|&idx| idx == a))
+            .map(|p| (p + 1) % vis.len())
+            .unwrap_or(0);
+        self.activate_tab(vis[pos]);
     }
 
     pub fn prev_tab(&mut self) {
-        if self.tabs.is_empty() {
+        let vis = self.visible_tab_indices();
+        if vis.is_empty() {
             return;
         }
-        let prev = match self.active {
-            Some(0) | None => self.tabs.len() - 1,
-            Some(i) => i - 1,
-        };
-        self.activate_tab(prev);
+        let pos = self
+            .active
+            .and_then(|a| vis.iter().position(|&idx| idx == a))
+            .map(|p| if p == 0 { vis.len() - 1 } else { p - 1 })
+            .unwrap_or(vis.len() - 1);
+        self.activate_tab(vis[pos]);
     }
 
     pub fn close_tab(&mut self, index: usize) {
@@ -387,13 +466,17 @@ impl TerminalManager {
             return;
         }
         let removed = self.tabs.remove(index);
-        self.sidecar.unregister_terminal(&removed.id);
-        self.activity.remove_terminal(&removed.id);
-        self.active = if self.tabs.is_empty() {
+        self.unregister_tab(&removed.id);
+        let vis = self.visible_tab_indices();
+        self.active = if vis.is_empty() {
             None
         } else {
             match self.active {
-                Some(a) if a == index => Some(index.min(self.tabs.len() - 1)),
+                Some(a) if a == index => Some(
+                    *vis.iter()
+                        .find(|&&i| i >= index)
+                        .unwrap_or(&vis[vis.len() - 1]),
+                ),
                 Some(a) if a > index => Some(a - 1),
                 other => other,
             }
@@ -469,6 +552,12 @@ impl TerminalManager {
 
     pub fn selected_text(&self) -> Option<String> {
         self.active_tab()?.emulator.selected_text()
+    }
+
+    pub fn link_at_pixel(&self, x: f32, y: f32) -> Option<TerminalLinkTarget> {
+        let (row, col, _) = self.pixel_to_cell(x, y);
+        let line = self.active_tab()?.emulator.visible_line_text(row);
+        link_at_col(&line, col)
     }
 
     pub fn clear_active_screen(&mut self) {
@@ -680,5 +769,32 @@ mod tests {
         assert_eq!(mgr.active, Some(0));
         let switched = mgr.active_tab().unwrap();
         assert_eq!((switched.cols, switched.rows), expected);
+    }
+
+    #[test]
+    fn per_project_isolation_keeps_tabs_independent_and_scopes_roster() {
+        let mut mgr = TerminalManager::new(None);
+        mgr.set_active_project("proj-a");
+        let a1 = mgr.seed_demo_tab("a1", b"alpha");
+        let _a2 = mgr.seed_demo_tab("a2", b"alpha2");
+        assert_eq!(mgr.visible_tab_indices(), vec![0, 1]);
+
+        mgr.set_active_project("proj-b");
+        assert!(mgr.visible_tab_indices().is_empty());
+        assert!(mgr.active_tab().is_none());
+
+        mgr.spawn_shell_path(std::env::temp_dir(), "/bin/sh".to_string())
+            .expect("spawn in proj-b");
+        assert_eq!(mgr.visible_tab_indices(), vec![2]);
+        assert_eq!(mgr.to_roster_entries().len(), 1);
+
+        mgr.next_tab();
+        assert_eq!(mgr.active, Some(2));
+
+        mgr.set_active_project("proj-a");
+        assert_eq!(mgr.visible_tab_indices(), vec![0, 1]);
+        assert!(mgr.to_roster_entries().is_empty());
+        mgr.next_tab();
+        assert_eq!(mgr.active_tab().map(|t| t.id.as_str()), Some(a1.as_str()));
     }
 }

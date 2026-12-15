@@ -595,3 +595,71 @@ fn welcome_placeholder_and_roster_restore_replace_auto_shell() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
 }
+
+#[test]
+fn project_switch_isolates_terminals_and_terminal_links_open_files_and_urls() {
+    let data_dir = temp_dir("proj-iso-data");
+    let proj_a = temp_dir("proj-iso-a");
+    let proj_b = temp_dir("proj-iso-b");
+    fs::create_dir_all(proj_a.join("src")).unwrap();
+    fs::write(
+        proj_a.join("src/main.rs"),
+        "fn first() {}\nfn second_target() {}\n",
+    )
+    .unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_a).unwrap();
+    state
+        .terminals
+        .spawn_shell_path(proj_a.clone(), "/bin/sh".to_string())
+        .unwrap();
+    let mut rt = test_runtime_with(state);
+
+    // Project A has 1 visible terminal tab.
+    assert!(rt.presented("terminal-tab-0").is_some());
+
+    // Open Project B -> terminal switches context cleanly and shows welcome placeholder.
+    rt.update(|s, _| {
+        s.open_project_dir(&proj_b).unwrap();
+        crate::terminal_chooser::sync_terminals_for_active_project(s);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("terminal-tab-0").is_none());
+    assert!(rt.presented("terminal-empty").is_some());
+
+    // Switch back to Project A -> Project A's tab reappears intact.
+    rt.update(|s, _| s.select_project_index(0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("terminal-tab-0").is_some());
+
+    // File link opens in editor at the target line/column; web URL enqueues open_url.
+    rt.update(|s, tx| {
+        crate::terminal_chooser::open_terminal_link(
+            s,
+            selt_terminal::links::TerminalLinkTarget::File {
+                path: "src/main.rs".into(),
+                line: Some(2),
+                column: Some(5),
+            },
+            tx,
+        );
+        crate::terminal_chooser::open_terminal_link(
+            s,
+            selt_terminal::links::TerminalLinkTarget::WebUrl("https://example.com".into()),
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.editor.active_tab().map(|t| t.rel_path.as_str()),
+        Some("src/main.rs")
+    );
+    assert!(rt.state.show_editor);
+    let urls = rt.take_url_requests();
+    assert_eq!(urls, vec!["https://example.com".to_string()]);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_a);
+    let _ = fs::remove_dir_all(&proj_b);
+}

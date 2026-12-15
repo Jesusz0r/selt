@@ -78,6 +78,7 @@ impl AppState {
             self.expanded_dirs.clear();
             self.refresh_active_branch();
             self.refresh_tree();
+            crate::terminal_chooser::sync_terminals_for_active_project(self);
             let _ = self.workspace.save_preferences(&self.prefs);
         }
     }
@@ -180,8 +181,10 @@ impl AppState {
                         ..Default::default()
                     },
                     |state: &mut AppState, result, _tx| {
-                        if let Ok(Some(path)) = result {
-                            let _ = state.open_project_dir(&path);
+                        if let Ok(Some(path)) = result
+                            && state.open_project_dir(&path).is_ok()
+                        {
+                            crate::terminal_chooser::sync_terminals_for_active_project(state);
                         }
                     },
                 );

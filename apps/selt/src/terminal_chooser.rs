@@ -6,11 +6,12 @@
 use std::path::PathBuf;
 
 use rune::tok::{TextStyle, radius, space};
-use rune::{Color, El, Key, KeyEvent, ScrollSpec, col, el, row, text};
+use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use selt_runtime::roster::RosterTerminalType;
 use selt_runtime::terminal::{
     available_shells, default_shell, external_cli_options, resolve_external_cli,
 };
+use selt_terminal::links::TerminalLinkTarget;
 
 use crate::app::{ActivePane, AppState};
 use crate::theme::SeltPalette;
@@ -191,6 +192,8 @@ pub(crate) fn save_active_roster(state: &AppState) {
 
 pub(crate) fn restore_active_roster(state: &mut AppState) {
     let key = active_roster_key(state);
+    state.terminals.set_active_project(key.clone());
+    state.terminals.mark_project_restored(&key);
     let loaded = state.roster.load(&key);
     if loaded.entries.is_empty() {
         return;
@@ -239,6 +242,53 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
                 if state.terminals.spawn_shell_path(cwd, shell_path).is_ok() {
                     state.show_terminal = true;
                 }
+            }
+        }
+    }
+}
+
+pub(crate) fn sync_terminals_for_active_project(state: &mut AppState) {
+    let key = active_roster_key(state);
+    state.terminals.set_active_project(key.clone());
+    if state.terminals.mark_project_restored(&key)
+        && state.terminals.visible_tab_indices().is_empty()
+    {
+        restore_active_roster(state);
+    }
+}
+
+pub(crate) fn open_terminal_link(state: &mut AppState, target: TerminalLinkTarget, tx: &mut Tx) {
+    match target {
+        TerminalLinkTarget::WebUrl(url) => {
+            if tx.open_url(&url).is_err() {
+                state.status_message = Some(format!("Blocked external URL: {url}"));
+            }
+        }
+        TerminalLinkTarget::File { path, line, column } => {
+            let Some(root) = state.active_root() else {
+                state.status_message = Some("Open a project folder to open file links".to_string());
+                return;
+            };
+            let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let raw_path = PathBuf::from(&path);
+            let abs = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                canon_root.join(&raw_path)
+            };
+            let canon_file = std::fs::canonicalize(&abs).unwrap_or(abs);
+            let Ok(rel) = canon_file
+                .strip_prefix(&canon_root)
+                .or_else(|_| canon_file.strip_prefix(&root))
+            else {
+                state.status_message = Some(format!("Link outside active project: {path}"));
+                return;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            state.active_pane = ActivePane::Editor;
+            state.open_file(&rel_str, false);
+            if let Some(l) = line {
+                state.editor.goto_line_col(l, column.unwrap_or(1));
             }
         }
     }

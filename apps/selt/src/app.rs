@@ -226,7 +226,7 @@ impl AppState {
 
         let is_headless_scene = std::env::args().any(|a| a == "--snap" || a == "--scene");
         if !is_headless_scene && self.terminals.tabs.is_empty() {
-            crate::terminal_chooser::restore_active_roster(self);
+            crate::terminal_chooser::sync_terminals_for_active_project(self);
         }
     }
 
@@ -310,7 +310,9 @@ impl AppState {
         self.refresh_active_branch();
         self.refresh_tree();
         if let Some(project) = self.workspace.active_project() {
-            let drafts = self.drafts.load_drafts(&project.storage_key);
+            let key = project.storage_key.clone();
+            let drafts = self.drafts.load_drafts(&key);
+            self.terminals.set_active_project(key);
             for (rel_path, content) in drafts {
                 if validate_rel_path(&rel_path).is_err() {
                     continue;
@@ -566,6 +568,24 @@ impl AppState {
     }
 
     pub(crate) fn focus_attention_terminal(&mut self, terminal_id: &str) {
+        if let Some(proj_key) = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == terminal_id)
+            .map(|t| t.project_key.clone())
+            && let Some(idx) = self
+                .workspace
+                .projects()
+                .iter()
+                .position(|p| p.storage_key == proj_key)
+        {
+            self.workspace.set_active(idx);
+            self.expanded_dirs.clear();
+            self.refresh_active_branch();
+            self.refresh_tree();
+            self.terminals.set_active_project(proj_key);
+        }
         self.terminals.activate_by_id(terminal_id);
         self.terminal_fullscreen = false;
         self.show_terminal = true;
@@ -705,6 +725,8 @@ impl AppState {
         self.show_editor = true;
         self.workspace
             .seed_demo_project("selt-demo", PathBuf::from("~/projects/selt-demo"));
+        let key = crate::terminal_chooser::active_roster_key(self);
+        self.terminals.set_active_project(key);
         self.active_branch = Some("main".to_string());
         self.expanded_dirs.insert("src".to_string());
         if self.terminals.tabs.is_empty() {

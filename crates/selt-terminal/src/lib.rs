@@ -4,5 +4,6 @@
 
 pub mod emulator;
 pub mod input;
+pub mod links;
 pub mod state;
 pub mod view;
