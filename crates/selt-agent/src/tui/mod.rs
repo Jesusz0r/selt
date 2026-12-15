@@ -3,6 +3,7 @@
 pub mod auth_flow;
 pub mod commands;
 pub mod ops;
+mod pickers;
 pub mod render;
 pub mod state;
 pub mod term;
@@ -29,8 +30,8 @@ use crate::providers::{ProviderId, provider_definition};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
 use workers::{
-    BgWorkerMsg, spawn_bang_bg, spawn_oauth_login_bg, spawn_provider_catalog_fetch,
-    spawn_turn_worker, submit_or_queue_prompt,
+    BgWorkerMsg, spawn_bang_bg, spawn_mcp_connect_bg, spawn_oauth_login_bg,
+    spawn_provider_catalog_fetch, spawn_turn_worker, submit_or_queue_prompt,
 };
 
 pub use crate::tui::auth_flow::{
@@ -314,6 +315,21 @@ fn run_tui_loop(
                         expanded: true,
                     });
                 }
+                BgWorkerMsg::McpConnected { reports, notes } => {
+                    app.busy = false;
+                    app.mcp_reports = reports;
+                    for note in notes {
+                        app.push_system(format!("({note})"), true);
+                    }
+                    let user_file = ops::mcp_config_file_for(auth_store);
+                    if let Ok(entries) = ops::inspect_effective_mcp_entries(&user_file, &opts.cwd) {
+                        let status = crate::mcp::command::format_mcp_status(
+                            &entries,
+                            Some(&app.mcp_reports),
+                        );
+                        app.push_system(status, false);
+                    }
+                }
                 BgWorkerMsg::CatalogLoaded {
                     catalogs,
                     errors,
@@ -485,6 +501,9 @@ fn run_tui_loop(
                     match execute_slash_command(app, &line, auth_store, bundle, &opts.cwd) {
                         SlashOutcome::Handled | SlashOutcome::ClearSession => {}
                         SlashOutcome::Quit => return Ok(()),
+                        SlashOutcome::McpReconnect => {
+                            spawn_mcp_connect_bg(app, auth_store, &opts.cwd, &bg_tx);
+                        }
                         SlashOutcome::StartOauthLogin { provider, mode } => {
                             spawn_oauth_login_bg(
                                 app,

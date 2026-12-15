@@ -1,7 +1,7 @@
 //! TUI operational helpers: permissions persistence, route settings, `/resume`, `/compact`,
 //! `!<cmd>` shell execution + session persistence, and `/doctor`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,15 +17,21 @@ use crate::catalog::{
 };
 use crate::compaction::{estimate_message_tokens, estimate_tokens, plan_summarization_span};
 use crate::front_matter::FrontMatterDiagnostics;
-use crate::models::{ALL_EFFORT_LEVELS, EffortLevel, clamp_effort, supported_effort_levels};
+use crate::mcp::client::{McpServerReport, McpServerState};
+use crate::mcp::command::{McpSlash, format_mcp_presets, format_mcp_status, parse_mcp_slash};
+use crate::mcp::config::{
+    McpConfigEdit, McpInventoryEntry, allow_loopback_mcp, apply_mcp_config_edit, find_mcp_preset,
+    inspect_mcp_config, read_mcp_config_file, write_mcp_config_file,
+};
+use crate::models::{EffortLevel, clamp_effort, supported_effort_levels};
 use crate::providers::{ProviderId, provider_definition, provider_protocol};
 use crate::reclaim::{ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
 use crate::session::{
     MessageRole, ReplayContent, ReplayMessage, SessionBundle, SessionRevisionKind,
     StoredSessionRecord,
 };
-use crate::skills::SkillIndexSkill;
-use crate::tui::state::{SlashPickerItem, TranscriptEntry, TuiApp};
+use crate::tui::commands::SlashOutcome;
+use crate::tui::state::{TranscriptEntry, TuiApp};
 
 const BANG_OUTPUT_CAP_BYTES: usize = 16 * 1024;
 
@@ -381,39 +387,166 @@ pub fn persist_bang_to_session(
     })
 }
 
-pub fn configured_mcp_servers(project_root: &Path) -> Vec<String> {
-    let mut servers = Vec::new();
-    let mut paths = vec![project_root.join(".mcp.json")];
-    if let Some(home) = std::env::var_os("HOME") {
-        paths.push(Path::new(&home).join(".selt/agent/mcp.json"));
-    }
-    for path in paths {
-        let Ok(raw) = fs::read_to_string(path) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if let Some(obj) = val.get("mcpServers").and_then(Value::as_object) {
-            for k in obj.keys() {
-                if !servers.contains(k) {
-                    servers.push(k.clone());
-                }
+pub fn mcp_config_file_for(auth_store: &AuthStore) -> PathBuf {
+    auth_store
+        .path()
+        .parent()
+        .map(|p| p.join("mcp.json"))
+        .unwrap_or_else(|| PathBuf::from("mcp.json"))
+}
+
+pub fn inspect_effective_mcp_entries(
+    user_mcp_file: &Path,
+    project_root: &Path,
+) -> Result<Vec<McpInventoryEntry>, String> {
+    let allow_loopback = allow_loopback_mcp();
+    let oauth_urls = BTreeSet::new();
+    let (user_val, _) = read_mcp_config_file(user_mcp_file)?;
+    let mut entries = inspect_mcp_config(&user_val, &oauth_urls, allow_loopback);
+    let mut seen: BTreeSet<String> = entries.iter().map(|e| e.name.clone()).collect();
+    if let Ok((proj_val, false)) = read_mcp_config_file(&project_root.join(".mcp.json")) {
+        for entry in inspect_mcp_config(&proj_val, &oauth_urls, allow_loopback) {
+            if seen.insert(entry.name.clone()) {
+                entries.push(entry);
             }
         }
     }
-    servers
+    Ok(entries)
 }
 
-pub fn format_doctor(d: &FrontMatterDiagnostics, project_root: &Path) -> String {
-    let indexed = d.skills_discovered.saturating_sub(d.skills_omitted);
-    let mcp = configured_mcp_servers(project_root);
-    let mcp_line = if mcp.is_empty() {
-        "MCP configured: none".to_string()
-    } else {
-        format!("MCP configured: {} ({})", mcp.len(), mcp.join(", "))
+pub fn execute_mcp_command(
+    app: &mut TuiApp,
+    raw: &str,
+    auth_store: &AuthStore,
+    project_root: &Path,
+) -> SlashOutcome {
+    let parsed = match parse_mcp_slash(raw) {
+        Ok(p) => p,
+        Err(err) => {
+            app.push_system(err, true);
+            return SlashOutcome::Handled;
+        }
     };
-    [
+    let user_file = mcp_config_file_for(auth_store);
+    let allow_loopback = allow_loopback_mcp();
+
+    match parsed {
+        McpSlash::List => match inspect_effective_mcp_entries(&user_file, project_root) {
+            Ok(entries) => {
+                let live = (!app.mcp_reports.is_empty()).then_some(app.mcp_reports.as_slice());
+                app.push_system(format_mcp_status(&entries, live), false);
+            }
+            Err(e) => app.push_system(format!("({e})"), true),
+        },
+        McpSlash::Presets => match inspect_effective_mcp_entries(&user_file, project_root) {
+            Ok(entries) => app.push_system(format_mcp_presets(&entries), false),
+            Err(e) => app.push_system(format!("({e})"), true),
+        },
+        McpSlash::Reconnect => {
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            if app.plan_mode {
+                app.push_system(
+                    "(MCP actions are disabled in a read-only /plan session)",
+                    true,
+                );
+                return SlashOutcome::Handled;
+            }
+            return SlashOutcome::McpReconnect;
+        }
+        McpSlash::Auth { name } | McpSlash::Logout { name } => {
+            app.push_system(
+                format!(
+                    "(MCP OAuth browser flow for '{name}' is queued for Block 5B; use `--token <tok>` or headers in mcp.json meanwhile)"
+                ),
+                false,
+            );
+        }
+        McpSlash::AddPreset { preset_id, token } => {
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            if app.plan_mode {
+                app.push_system(
+                    "(MCP actions are disabled in a read-only /plan session)",
+                    true,
+                );
+                return SlashOutcome::Handled;
+            }
+            let Some(preset) = find_mcp_preset(&preset_id) else {
+                app.push_system(format!("(unknown MCP preset: {preset_id})"), true);
+                return SlashOutcome::Handled;
+            };
+            let mut headers = BTreeMap::new();
+            if let Some(t) = token {
+                headers.insert("Authorization".into(), format!("Bearer {t}"));
+            }
+            let edit = McpConfigEdit::AddHttp {
+                name: preset.id.to_string(),
+                url: preset.url.to_string(),
+                headers,
+            };
+            match apply_mcp_config_file_edit(&user_file, &edit, allow_loopback) {
+                Ok(()) => {
+                    app.push_system(format!("Added MCP preset '{}'.", preset.id), false);
+                    return SlashOutcome::McpReconnect;
+                }
+                Err(e) => app.push_system(format!("({e})"), true),
+            }
+        }
+        McpSlash::Edit(edit) => {
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            if app.plan_mode {
+                app.push_system(
+                    "(MCP actions are disabled in a read-only /plan session)",
+                    true,
+                );
+                return SlashOutcome::Handled;
+            }
+            match apply_mcp_config_file_edit(&user_file, &edit, allow_loopback) {
+                Ok(()) => {
+                    app.push_system("(updated MCP configuration)", false);
+                    return SlashOutcome::McpReconnect;
+                }
+                Err(e) => app.push_system(format!("({e})"), true),
+            }
+        }
+    }
+    SlashOutcome::Handled
+}
+
+fn apply_mcp_config_file_edit(
+    user_file: &Path,
+    edit: &McpConfigEdit,
+    allow_loopback: bool,
+) -> Result<(), String> {
+    let (current, _) = read_mcp_config_file(user_file)?;
+    let updated = apply_mcp_config_edit(&current, edit, allow_loopback)?;
+    write_mcp_config_file(user_file, &updated)
+}
+
+pub fn format_doctor(
+    d: &FrontMatterDiagnostics,
+    project_root: &Path,
+    mcp_reports: &[McpServerReport],
+) -> String {
+    let indexed = d.skills_discovered.saturating_sub(d.skills_omitted);
+    let failures: Vec<&McpServerReport> = mcp_reports
+        .iter()
+        .filter(|s| s.state != McpServerState::Connected)
+        .collect();
+    let fail_line = if mcp_reports.is_empty() {
+        "MCP connection failures: 0 (no connection results)".to_string()
+    } else {
+        format!("MCP connection failures: {}", failures.len())
+    };
+    let mut lines = vec![
         format!("Doctor ({})", project_root.display()),
         format!(
             "Skills: {indexed} indexed, {} omitted by index limit",
@@ -429,9 +562,17 @@ pub fn format_doctor(d: &FrontMatterDiagnostics, project_root: &Path) -> String 
         ),
         format!("User AGENTS.md: {}", d.user_instructions.as_str()),
         format!("Project AGENTS.md: {}", d.project_instructions.as_str()),
-        mcp_line,
-    ]
-    .join("\n")
+        fail_line,
+    ];
+    for s in failures {
+        lines.push(format!(
+            "  {}: {:?} ({})",
+            s.name,
+            s.state,
+            s.error_code.as_deref().unwrap_or("unknown")
+        ));
+    }
+    lines.join("\n")
 }
 
 pub fn apply_list_models(
@@ -569,109 +710,6 @@ pub fn apply_model_switch<F>(
             true,
         );
     }
-}
-
-pub fn effort_picker_rows(
-    provider: Option<ProviderId>,
-    model: &str,
-    catalogs: &BTreeMap<ProviderId, Vec<ModelInfo>>,
-) -> Vec<SlashPickerItem> {
-    let levels = match provider {
-        Some(p) => {
-            let endpoints: Vec<&str> = catalogs
-                .get(&p)
-                .and_then(|list| find_catalog_model(list, model))
-                .map(|m| m.supported_endpoints.iter().map(String::as_str).collect())
-                .unwrap_or_default();
-            let proto = provider_protocol(
-                p,
-                model,
-                (!endpoints.is_empty()).then_some(endpoints.as_slice()),
-            );
-            let cat = catalog_effort_levels(p, model, catalogs);
-            let supp = supported_effort_levels(p, model, proto, cat.as_deref());
-            if supp.is_empty() {
-                return Vec::new();
-            }
-            supp
-        }
-        None => ALL_EFFORT_LEVELS.to_vec(),
-    };
-    levels
-        .into_iter()
-        .map(|lvl| {
-            let s = lvl.as_str();
-            let hint = match lvl {
-                EffortLevel::Off => "disable reasoning",
-                EffortLevel::Minimal => "use minimal reasoning effort",
-                EffortLevel::Low => "use low reasoning effort",
-                EffortLevel::Medium => "use medium reasoning effort",
-                EffortLevel::High => "use high reasoning effort",
-                EffortLevel::XHigh => "use extra-high reasoning effort",
-                EffortLevel::Max => "use maximum reasoning effort",
-            };
-            SlashPickerItem {
-                name: s.to_string(),
-                description: hint.to_string(),
-                submit: format!("/effort {s}"),
-            }
-        })
-        .collect()
-}
-
-pub fn permission_picker_rows() -> Vec<SlashPickerItem> {
-    vec![
-        SlashPickerItem {
-            name: "Always ask".into(),
-            description: "ask before bash, MCP writes, and sensitive files".into(),
-            submit: "/permissions ask".into(),
-        },
-        SlashPickerItem {
-            name: "Ask on dangerous requests".into(),
-            description: "ask before recognized destructive commands".into(),
-            submit: "/permissions dangerous".into(),
-        },
-        SlashPickerItem {
-            name: "Always approve".into(),
-            description: "run commands without asking this terminal".into(),
-            submit: "/permissions always".into(),
-        },
-        SlashPickerItem {
-            name: "Reset saved project rules".into(),
-            description: "clear allowed bash prefixes, MCP tools, and preview origins".into(),
-            submit: "/permissions reset".into(),
-        },
-    ]
-}
-
-pub fn skill_picker_rows(skills: &[SkillIndexSkill]) -> Vec<SlashPickerItem> {
-    skills
-        .iter()
-        .filter(|s| !s.name.trim().is_empty())
-        .map(|s| SlashPickerItem {
-            name: s.name.clone(),
-            description: s.description.clone(),
-            submit: format!("/skills {}", s.name.trim()),
-        })
-        .collect()
-}
-
-pub fn filter_picker_items(rows: &[SlashPickerItem], query: &str) -> Vec<SlashPickerItem> {
-    if query.is_empty() {
-        return rows.to_vec();
-    }
-    let words: Vec<String> = query
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect();
-    rows.iter()
-        .filter(|row| {
-            let hay =
-                format!("{} {} {}", row.name, row.submit, row.description).to_ascii_lowercase();
-            words.iter().all(|w| hay.contains(w))
-        })
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]

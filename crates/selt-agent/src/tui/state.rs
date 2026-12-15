@@ -9,13 +9,15 @@ use selt_shared::permissions::AgentPermissionMode;
 use crate::catalog::{CatalogModel, ModelInfo, all_catalog_models, filter_catalog_models};
 use crate::engine::EngineEvent;
 use crate::front_matter::FrontMatterDiagnostics;
+use crate::mcp::client::McpServerReport;
 use crate::models::EffortLevel;
 use crate::providers::ProviderId;
 use crate::skills::SkillIndexSkill;
 use crate::tui::auth_flow::login_picker_items;
 use crate::tui::commands::filter_slash_commands;
-use crate::tui::ops::{
-    effort_picker_rows, filter_picker_items, permission_picker_rows, skill_picker_rows,
+use crate::tui::pickers::{
+    effort_picker_rows, filter_picker_items, mcp_picker_rows, permission_picker_rows,
+    skill_picker_rows,
 };
 use crate::tui::term::TuiKey;
 
@@ -145,6 +147,7 @@ pub struct TuiApp {
     pub secret_prompt_for: Option<ProviderId>,
     pub choice: Option<ChoiceOverlay>,
     pub catalogs: BTreeMap<ProviderId, Vec<ModelInfo>>,
+    pub mcp_reports: Vec<McpServerReport>,
     pub queued_prompts: VecDeque<String>,
     pub single_turn_plan: bool,
     pub busy: bool,
@@ -181,6 +184,7 @@ impl TuiApp {
             secret_prompt_for: None,
             choice: None,
             catalogs: BTreeMap::new(),
+            mcp_reports: Vec::new(),
             queued_prompts: VecDeque::new(),
             single_turn_plan: false,
             busy: false,
@@ -297,6 +301,9 @@ impl TuiApp {
         }
         if let Some(after) = trimmed.strip_prefix("/skills ") {
             return filter_picker_items(&skill_picker_rows(&self.skills), after.trim());
+        }
+        if let Some(after) = trimmed.strip_prefix("/mcp ") {
+            return filter_picker_items(&mcp_picker_rows(), after.trim());
         }
         filter_slash_commands(&self.composer)
             .into_iter()

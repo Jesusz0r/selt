@@ -800,6 +800,56 @@ fn tui_full_command_parity_oauth_effort_resume_compact_queue_and_permissions() {
     execute_slash_command(&mut fresh, "/doctor", &auth_store, &bundle, dir.path());
     assert!(matches!(
         fresh.entries.last(),
-        Some(TranscriptEntry::System { text, .. }) if text.contains("Doctor (") && text.contains("MCP configured:")
+        Some(TranscriptEntry::System { text, .. }) if text.contains("Doctor (") && text.contains("MCP connection failures:")
     ));
+
+    // Full `/mcp` subcommands + picker work isolated inside dir.path()/mcp.json.
+    fresh.composer = "/mcp ".into();
+    assert!(
+        fresh
+            .matching_slash()
+            .iter()
+            .any(|i| i.submit == "/mcp add railway")
+    );
+    fresh.composer.clear();
+    execute_slash_command(&mut fresh, "/mcp presets", &auth_store, &bundle, dir.path());
+    assert!(matches!(
+        fresh.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text.contains("Built-in MCP presets") && text.contains("vercel")
+    ));
+    assert_eq!(
+        execute_slash_command(
+            &mut fresh,
+            "/mcp add vercel",
+            &auth_store,
+            &bundle,
+            dir.path()
+        ),
+        SlashOutcome::McpReconnect
+    );
+    assert_eq!(
+        execute_slash_command(
+            &mut fresh,
+            "/mcp disable vercel",
+            &auth_store,
+            &bundle,
+            dir.path()
+        ),
+        SlashOutcome::McpReconnect
+    );
+    execute_slash_command(&mut fresh, "/mcp", &auth_store, &bundle, dir.path());
+    assert!(matches!(
+        fresh.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text.contains("vercel") && text.contains("disabled")
+    ));
+    assert_eq!(
+        execute_slash_command(
+            &mut fresh,
+            "/mcp remove vercel",
+            &auth_store,
+            &bundle,
+            dir.path()
+        ),
+        SlashOutcome::McpReconnect
+    );
 }

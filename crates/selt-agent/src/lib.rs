@@ -14,6 +14,7 @@ pub mod compaction;
 pub mod engine;
 pub mod front_matter;
 pub mod hash;
+pub mod mcp;
 pub mod models;
 pub mod oauth;
 pub mod permissions;

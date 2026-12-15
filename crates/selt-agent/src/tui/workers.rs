@@ -10,6 +10,8 @@ use std::sync::mpsc;
 use crate::auth::AuthStore;
 use crate::catalog::{ModelInfo, find_catalog_model, load_provider_models};
 use crate::engine::{AgentConfig, AgentEngine, EngineEvent};
+use crate::mcp::client::{McpServerReport, McpSession};
+use crate::mcp::config::{allow_loopback_mcp, load_mcp_configs};
 use crate::protocol::client::UreqProviderClient;
 use crate::providers::{HeaderOptions, LoginMode, ProviderId, provider_headers, provider_protocol};
 use crate::session::SessionBundle;
@@ -47,6 +49,10 @@ pub(super) enum BgWorkerMsg {
         cmd: String,
         ok: bool,
         output: String,
+    },
+    McpConnected {
+        reports: Vec<McpServerReport>,
+        notes: Vec<String>,
     },
 }
 
@@ -262,5 +268,27 @@ pub(super) fn spawn_bang_bg(
     std::thread::spawn(move || {
         let (ok, output) = ops::run_bang_command_blocking(&cmd, &dir);
         let _ = tx_bg.send(BgWorkerMsg::BangFinished { cmd, ok, output });
+    });
+}
+
+pub(super) fn spawn_mcp_connect_bg(
+    app: &mut TuiApp,
+    auth_store: &AuthStore,
+    project_root: &Path,
+    bg_tx: &mpsc::Sender<BgWorkerMsg>,
+) {
+    app.busy = true;
+    let user_file = ops::mcp_config_file_for(auth_store);
+    let root = project_root.to_path_buf();
+    let tx_mcp = bg_tx.clone();
+    std::thread::spawn(move || {
+        let allow_loopback = allow_loopback_mcp();
+        let configs = load_mcp_configs(&user_file, allow_loopback);
+        let mut session = McpSession::new();
+        session.connect(&configs, &root, allow_loopback);
+        let reports = session.servers.clone();
+        let notes = session.notes.clone();
+        session.shutdown();
+        let _ = tx_mcp.send(BgWorkerMsg::McpConnected { reports, notes });
     });
 }

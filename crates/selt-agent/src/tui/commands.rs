@@ -17,8 +17,8 @@ use crate::skills::SkillIndexSkill;
 use crate::tui::auth_flow::{ParsedAuthCmd, login_picker_items, parse_auth_command, run_logout};
 pub use crate::tui::ops::{apply_list_models, apply_model_switch};
 use crate::tui::ops::{
-    clear_project_permission_rules, configured_mcp_servers, format_doctor,
-    format_permissions_status, load_project_permission_rules, persist_route_settings,
+    clear_project_permission_rules, execute_mcp_command, format_doctor, format_permissions_status,
+    load_project_permission_rules, persist_route_settings,
 };
 use crate::tui::state::{ChoiceItem, ChoiceKind, ChoiceOverlay, TuiApp};
 
@@ -190,6 +190,7 @@ pub enum SlashOutcome {
         query: String,
     },
     SwitchModel(String),
+    McpReconnect,
     CompactNow,
     ClearSession,
     ResumeSession,
@@ -221,7 +222,10 @@ pub fn execute_slash_command(
         }
         "/quit" | "/exit" => SlashOutcome::Quit,
         "/doctor" => {
-            app.push_system(format_doctor(&app.diagnostics, project_root), false);
+            app.push_system(
+                format_doctor(&app.diagnostics, project_root, &app.mcp_reports),
+                false,
+            );
             SlashOutcome::Handled
         }
         "/effort" => {
@@ -623,18 +627,7 @@ pub fn execute_slash_command(
             }
             SlashOutcome::ResumeSession
         }
-        "/mcp" => {
-            let servers = configured_mcp_servers(project_root);
-            if servers.is_empty() {
-                app.push_system("No MCP servers configured.", false);
-            } else {
-                app.push_system(
-                    format!("Configured MCP servers: {}", servers.join(", ")),
-                    false,
-                );
-            }
-            SlashOutcome::Handled
-        }
+        "/mcp" => execute_mcp_command(app, raw, auth_store, project_root),
         other => {
             if let Some(rest) = raw.trim().strip_prefix('/')
                 && let Some((skill, req)) = find_matching_skill(&app.skills, rest)

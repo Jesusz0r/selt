@@ -1,0 +1,334 @@
+//! MCP tool naming, schema normalization, discovery budget, and bounded call results
+//! (`v0.1.80:agent-core/mcp/{tools,results}.ts`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Map, Value, json};
+
+use crate::mcp::config::{
+    MAX_MCP_TOOL_BYTES, MAX_MCP_TOOLS, MCP_RESULT_BYTES, SCHEMA_CAP, SCHEMA_MAX_DEPTH,
+};
+
+pub const KERNEL_TOOL_NAMES: [&str; 11] = [
+    "read_file",
+    "read_files",
+    "write_file",
+    "edit",
+    "grep",
+    "glob",
+    "bash",
+    "web_search",
+    "fetch",
+    "desktop",
+    "browser",
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpToolAnnotations {
+    pub read_only_hint: Option<bool>,
+    pub destructive_hint: Option<bool>,
+    pub idempotent_hint: Option<bool>,
+    pub open_world_hint: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpClientTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub server: String,
+    pub original: String,
+    pub annotations: Option<McpToolAnnotations>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCallResult {
+    pub content: String,
+    pub is_error: bool,
+    pub truncated: bool,
+}
+
+fn is_valid_tool_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
+pub fn sanitize_mcp_ident(raw: &str, max_len: usize) -> String {
+    let mut mapped = String::with_capacity(raw.len());
+    let mut last_us = false;
+    for ch in raw.chars() {
+        if is_valid_tool_char(ch) {
+            mapped.push(ch);
+            last_us = false;
+        } else if !last_us {
+            mapped.push('_');
+            last_us = true;
+        }
+    }
+    let trimmed = mapped.trim_matches('_');
+    let clipped: String = trimmed.chars().take(max_len).collect();
+    if clipped.is_empty() {
+        "s".to_string()
+    } else {
+        clipped
+    }
+}
+
+/// Prefix `mcp_<server>_<tool>` and enforce the 64-character identifier cap.
+pub fn mcp_tool_name(server: &str, tool: &str) -> String {
+    let mut s = sanitize_mcp_ident(server, 24);
+    let mut t = sanitize_mcp_ident(tool, 32);
+    let candidate = format!("mcp_{s}_{t}");
+    if candidate.len() <= 64 {
+        return candidate;
+    }
+    let budget = 64 - "mcp_".len() - 1;
+    if s.len() + t.len() > budget {
+        let keep_s = s.len().min((budget / 3).max(4));
+        s.truncate(keep_s);
+        let rem = budget.saturating_sub(s.len());
+        t.truncate(rem);
+    }
+    let mut out = format!("mcp_{s}_{t}");
+    if out.len() > 64 {
+        out.truncate(64);
+    }
+    out
+}
+
+fn canonicalize_value(val: &Value, depth: usize) -> Result<Value, String> {
+    if depth > SCHEMA_MAX_DEPTH {
+        return Err("mcp schema is too deep".to_string());
+    }
+    match val {
+        Value::Null | Value::Bool(_) | Value::String(_) => Ok(val.clone()),
+        Value::Number(n) => Ok(Value::Number(n.clone())),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(canonicalize_value(item, depth + 1)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(obj) => {
+            let sorted: BTreeMap<&String, &Value> = obj.iter().collect();
+            let mut out = Map::new();
+            for (k, v) in sorted {
+                out.insert(k.clone(), canonicalize_value(v, depth + 1)?);
+            }
+            Ok(Value::Object(out))
+        }
+    }
+}
+
+pub fn normalize_input_schema(raw: &Value) -> Result<Value, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err("inputSchema must be a JSON object".to_string());
+    };
+    let mut normalized = obj.clone();
+    if normalized.get("type").and_then(Value::as_str) != Some("object") {
+        normalized.insert("type".into(), Value::String("object".into()));
+    }
+    let canon = canonicalize_value(&Value::Object(normalized), 0)?;
+    let encoded = serde_json::to_string(&canon).map_err(|e| e.to_string())?;
+    if encoded.len() > SCHEMA_CAP {
+        return Err(format!("inputSchema exceeds {SCHEMA_CAP} bytes"));
+    }
+    Ok(canon)
+}
+
+pub fn normalize_mcp_discovery(server: &str, raw_tools: &[Value]) -> Vec<McpClientTool> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+
+    for raw in raw_tools {
+        if out.len() >= MAX_MCP_TOOLS {
+            break;
+        }
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let Some(orig_name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = mcp_tool_name(server, orig_name);
+        if KERNEL_TOOL_NAMES.contains(&name.as_str()) || !seen.insert(name.clone()) {
+            continue;
+        }
+        let schema_val = obj
+            .get("inputSchema")
+            .or_else(|| obj.get("input_schema"))
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        let Ok(input_schema) = normalize_input_schema(&schema_val) else {
+            continue;
+        };
+        let desc = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(4096)
+            .collect::<String>();
+        let annotations =
+            obj.get("annotations")
+                .and_then(Value::as_object)
+                .map(|a| McpToolAnnotations {
+                    read_only_hint: a.get("readOnlyHint").and_then(Value::as_bool),
+                    destructive_hint: a.get("destructiveHint").and_then(Value::as_bool),
+                    idempotent_hint: a.get("idempotentHint").and_then(Value::as_bool),
+                    open_world_hint: a.get("openWorldHint").and_then(Value::as_bool),
+                });
+        let row_bytes = name.len()
+            + desc.len()
+            + serde_json::to_string(&input_schema)
+                .map(|s| s.len())
+                .unwrap_or(0);
+        if total_bytes + row_bytes > MAX_MCP_TOOL_BYTES {
+            break;
+        }
+        total_bytes += row_bytes;
+        out.push(McpClientTool {
+            name,
+            description: desc,
+            input_schema,
+            server: server.to_string(),
+            original: orig_name.to_string(),
+            annotations,
+        });
+    }
+    out
+}
+
+fn stable_output_json(val: &Value) -> Result<String, &'static str> {
+    let canon = canonicalize_value(val, 0).map_err(|_| "invalid json")?;
+    let s = serde_json::to_string(&canon).map_err(|_| "invalid json")?;
+    if s.len() > MCP_RESULT_BYTES {
+        Err("too-large")
+    } else {
+        Ok(s)
+    }
+}
+
+pub fn normalize_mcp_call_result(raw: &Value) -> McpCallResult {
+    let Some(obj) = raw.as_object() else {
+        return McpCallResult {
+            content: "error: invalid mcp tool result".to_string(),
+            is_error: true,
+            truncated: false,
+        };
+    };
+    let is_error = obj.get("isError").and_then(Value::as_bool) == Some(true);
+    let mut parts: Vec<String> = Vec::new();
+    let mut structured_canon: Option<String> = None;
+
+    if let Some(sc) = obj.get("structuredContent")
+        && !sc.is_null()
+    {
+        match stable_output_json(sc) {
+            Ok(encoded) => {
+                parts.push(format!("[mcp structuredContent] {encoded}"));
+                structured_canon = Some(encoded);
+            }
+            Err(reason) => {
+                parts.push(format!("[mcp structuredContent omitted: {reason}]"));
+            }
+        }
+    }
+
+    let mut text_parts = Vec::new();
+    if let Some(blocks) = obj.get("content").and_then(Value::as_array) {
+        for b in blocks {
+            let Some(bobj) = b.as_object() else {
+                continue;
+            };
+            match bobj.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(t) = bobj.get("text").and_then(Value::as_str) {
+                        text_parts.push(t.to_string());
+                    }
+                }
+                Some("json") => {
+                    if let Some(j) = bobj.get("json") {
+                        match stable_output_json(j) {
+                            Ok(s) => parts.push(format!("[mcp json] {s}")),
+                            Err(r) => parts.push(format!("[mcp json omitted: {r}]")),
+                        }
+                    }
+                }
+                Some("resource") => {
+                    let res = bobj.get("resource").unwrap_or(b);
+                    let meta = json!({
+                        "uri": res.get("uri").and_then(Value::as_str).unwrap_or(""),
+                        "mimeType": res.get("mimeType").and_then(Value::as_str),
+                    });
+                    if let Ok(s) = stable_output_json(&meta) {
+                        parts.push(format!("[mcp resource] {s}"));
+                    }
+                    if res.get("blob").is_some() {
+                        parts.push("[mcp resource payload omitted: binary blob]".to_string());
+                    }
+                }
+                Some("resource_link") => {
+                    let meta = json!({
+                        "uri": bobj.get("uri").and_then(Value::as_str).unwrap_or(""),
+                        "name": bobj.get("name").and_then(Value::as_str),
+                    });
+                    if let Ok(s) = stable_output_json(&meta) {
+                        parts.push(format!("[mcp resource_link] {s}"));
+                    }
+                }
+                Some(kind @ ("image" | "audio")) => {
+                    parts.push(format!("[mcp {kind} omitted: binary payload]"));
+                }
+                _ => parts.push("[mcp content omitted: unsupported content]".to_string()),
+            }
+        }
+    } else if let Some(s) = obj.get("content").and_then(Value::as_str) {
+        text_parts.push(s.to_string());
+    }
+
+    for text in text_parts {
+        if let Some(ref sc_str) = structured_canon
+            && text.len() <= MCP_RESULT_BYTES
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && stable_output_json(&parsed).ok().as_ref() == Some(sc_str)
+        {
+            continue;
+        }
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+
+    if parts.is_empty() {
+        parts.push(if is_error {
+            "error: mcp tool failed".to_string()
+        } else {
+            "(no output)".to_string()
+        });
+    }
+
+    let mut joined = parts.join("\n");
+    let mut truncated = false;
+    if joined.len() > MCP_RESULT_BYTES {
+        let mut end = MCP_RESULT_BYTES;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined.truncate(end);
+        joined.push_str("\n[truncated]");
+        truncated = true;
+    }
+
+    McpCallResult {
+        content: joined,
+        is_error,
+        truncated,
+    }
+}

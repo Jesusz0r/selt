@@ -1,0 +1,6 @@
+//! MCP (Model Context Protocol) client, config, tool normalization, and `/mcp` slash parity.
+
+pub mod client;
+pub mod command;
+pub mod config;
+pub mod tools;
