@@ -213,10 +213,10 @@ pub(crate) fn op_promotion_bound_write_file(req: &Value) -> Result<Value, String
             "promotion write destination changed before writing; evidence retained".to_string(),
         );
     }
-    if let Some(expected) = &expected {
-        if opened.dev != expected.identity.dev || opened.ino != expected.identity.ino {
-            return Err("promotion write destination identity changed while opening".to_string());
-        }
+    if let Some(expected) = &expected
+        && (opened.dev != expected.identity.dev || opened.ino != expected.identity.ino)
+    {
+        return Err("promotion write destination identity changed while opening".to_string());
     }
     file.set_len(0)
         .map_err(|error| format!("truncate promotion file failed: {error}"))?;

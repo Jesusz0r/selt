@@ -11,10 +11,9 @@ use crate::promote_fs::{
     PromotionExpectedState, PromotionIdentity, PromotionObservedLeaf, PromotionObservedState,
     issue_promotion_root_capability, observe_promotion_leaf, open_promotion_bound_root,
     open_promotion_parent, parse_promotion_expected, promotion_components_for,
-    promotion_directory_identity_matches,
-    promotion_directory_is_empty, promotion_expected_matches, promotion_identity_from_value,
-    promotion_mkdir_at, promotion_path_with_components, promotion_set_mode,
-    promotion_sha256_hex, promotion_test_pause, promotion_write_all,
+    promotion_directory_identity_matches, promotion_directory_is_empty, promotion_expected_matches,
+    promotion_identity_from_value, promotion_mkdir_at, promotion_path_with_components,
+    promotion_set_mode, promotion_sha256_hex, promotion_test_pause, promotion_write_all,
 };
 use crate::util::{missing_path, open_at, open_at_mode, s, stat_at, stat_file};
 use crate::{
@@ -403,18 +402,14 @@ pub(crate) fn op_promotion_bound_clone_tree(req: &Value) -> Result<Value, String
                     .map_err(|error| format!("fstat cloned promotion directory failed: {error}"))?;
                 let dest_path_stat = stat_at(destination_parent.as_raw_fd(), destination_name)
                     .map_err(|error| format!("stat cloned promotion directory failed: {error}"))?;
-                if !dest_stat.is_dir()
-                    || dest_stat.is_symlink()
-                    || dest_stat != dest_path_stat
-                {
+                if !dest_stat.is_dir() || dest_stat.is_symlink() || dest_stat != dest_path_stat {
                     return Err("cloned promotion directory identity mismatch".to_string());
                 }
                 let identity = PromotionIdentity {
                     dev: dest_stat.dev,
                     ino: dest_stat.ino,
                 };
-                let capability =
-                    issue_promotion_root_capability(&destination_full_path, identity)?;
+                let capability = issue_promotion_root_capability(&destination_full_path, identity)?;
                 return Ok(json!({
                     "result": {
                         "mode": "clonefile",
@@ -539,11 +534,8 @@ mod tests {
         fs::create_dir_all(src_parent.join("node_modules/pkg")).expect("create source tree");
         fs::create_dir_all(&dst_parent).expect("create dst parent");
         fs::write(src_parent.join("node_modules/pkg/index.js"), b"v1").expect("write source file");
-        symlink(
-            src_parent.join("node_modules"),
-            src_parent.join("sym_nm"),
-        )
-        .expect("create source symlink");
+        symlink(src_parent.join("node_modules"), src_parent.join("sym_nm"))
+            .expect("create source symlink");
 
         let (src_root, src_id, src_cap) = bound_root_params(&src_parent);
         let (dst_root, dst_id, dst_cap) = bound_root_params(&dst_parent);
@@ -563,7 +555,12 @@ mod tests {
         assert_eq!(cloned["result"]["mode"], json!("clonefile"));
         assert!(cloned["result"]["identity"]["dev"].is_string());
         assert!(cloned["result"]["identity"]["ino"].is_string());
-        assert!(!cloned["result"]["capability"].as_str().unwrap_or("").is_empty());
+        assert!(
+            !cloned["result"]["capability"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
 
         let dst_file = dst_parent.join("node_modules/pkg/index.js");
         assert_eq!(fs::read(&dst_file).expect("read cloned file"), b"v1");
@@ -616,7 +613,12 @@ mod tests {
         assert_eq!(fallback["result"]["mode"], json!("copy"));
         assert!(fallback["result"]["identity"]["dev"].is_string());
         assert!(fallback["result"]["identity"]["ino"].is_string());
-        assert!(!fallback["result"]["capability"].as_str().unwrap_or("").is_empty());
+        assert!(
+            !fallback["result"]["capability"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
         assert_eq!(
             fs::read(dst_parent.join("fallback_nm/pkg/index.js")).expect("read fallback file"),
             b"v1"

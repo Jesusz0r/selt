@@ -37,21 +37,31 @@ pub(crate) fn promotion_symlink_at(target: &CStr, parent: RawFd, name: &CStr) ->
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 unsafe fn errno_ptr() -> *mut libc::c_int {
     #[cfg(target_os = "linux")]
-    unsafe { libc::__errno_location() }
+    unsafe {
+        libc::__errno_location()
+    }
     #[cfg(target_os = "macos")]
-    unsafe { libc::__error() }
+    unsafe {
+        libc::__error()
+    }
 }
 
 pub(crate) fn promotion_clear_errno() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    unsafe { *errno_ptr() = 0; }
+    unsafe {
+        *errno_ptr() = 0;
+    }
 }
 
 pub(crate) fn promotion_errno() -> i32 {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    unsafe { *errno_ptr() }
+    unsafe {
+        *errno_ptr()
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    { 0 }
+    {
+        0
+    }
 }
 
 /// One descriptor-relative directory stream. Keeping the `DIR *` open while
@@ -394,6 +404,7 @@ mod promotion_mode_tests {
     use serde_json::{Value, json};
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn distinguishes_absence_from_invalid_present() {
         let cases: &[(&str, Option<Value>, u32, Result<u32, &str>)] = &[
             ("absence", None, 0o600, Ok(0o600)),

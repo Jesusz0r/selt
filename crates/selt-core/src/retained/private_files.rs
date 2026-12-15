@@ -81,27 +81,27 @@ pub(super) fn promotion_publish_root_metadata(
         RETAINED_ROOT_PROVENANCE_MAX_BYTES,
         field,
     )?;
-    if existing_final.is_none() {
-        if let Some((_, bytes)) = legacy {
-            if bytes != content && equivalent_legacy_record(&bytes, content)? {
-                let identity = promotion_publish_private_exclusive(
-                    parent,
-                    name,
-                    &bytes,
-                    0o600,
-                    RETAINED_ROOT_PROVENANCE_MAX_BYTES,
-                    field,
-                    pause_stage,
-                )?;
-                return promotion_replace_root_metadata(
-                    parent,
-                    name,
-                    identity,
-                    content,
-                    &serde_json::json!({}),
-                );
-            }
-        }
+    if existing_final.is_none()
+        && let Some((_, bytes)) = legacy
+        && bytes != content
+        && equivalent_legacy_record(&bytes, content)?
+    {
+        let identity = promotion_publish_private_exclusive(
+            parent,
+            name,
+            &bytes,
+            0o600,
+            RETAINED_ROOT_PROVENANCE_MAX_BYTES,
+            field,
+            pause_stage,
+        )?;
+        return promotion_replace_root_metadata(
+            parent,
+            name,
+            identity,
+            content,
+            &serde_json::json!({}),
+        );
     }
     promotion_publish_private_exclusive(
         parent,

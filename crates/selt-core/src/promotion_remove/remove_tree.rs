@@ -306,7 +306,9 @@ pub(crate) fn op_promotion_bound_unlink_runtime(req: &Value) -> Result<Value, St
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         ) {
             Ok(next) => parent = next,
-            Err(error) if missing_path(&error) => return Ok(json!({ "result": { "removed": false } })),
+            Err(error) if missing_path(&error) => {
+                return Ok(json!({ "result": { "removed": false } }));
+            }
             Err(error) => {
                 return Err(format!(
                     "open runtime unlink component {index} failed: {error}"
@@ -332,8 +334,8 @@ pub(crate) fn op_promotion_bound_unlink_runtime(req: &Value) -> Result<Value, St
         Err(error) if missing_path(&error) => return Ok(json!({ "result": { "removed": false } })),
         Err(error) => return Err(format!("open runtime unlink leaf failed: {error}")),
     };
-    let child_identity = stat_file(&child)
-        .map_err(|error| format!("fstat runtime unlink leaf failed: {error}"))?;
+    let child_identity =
+        stat_file(&child).map_err(|error| format!("fstat runtime unlink leaf failed: {error}"))?;
     if child_identity != leaf_stat || !child_identity.is_dir() || child_identity.is_symlink() {
         return Err("runtime unlink target changed while opening".to_string());
     }

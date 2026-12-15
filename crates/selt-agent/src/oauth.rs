@@ -96,7 +96,7 @@ pub struct DeviceCodePrompt {
     pub expires_ms: u64,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -344,7 +344,7 @@ fn auth_agent() -> Agent {
         .new_agent()
 }
 
-fn post_form_json(url: &str, pairs: &[(&str, &str)]) -> Result<(u16, Value), String> {
+pub(crate) fn post_form_json(url: &str, pairs: &[(&str, &str)]) -> Result<(u16, Value), String> {
     let body: String = form_urlencoded::Serializer::new(String::new())
         .extend_pairs(pairs.iter().copied())
         .finish();
@@ -357,7 +357,7 @@ fn post_form_json(url: &str, pairs: &[(&str, &str)]) -> Result<(u16, Value), Str
     read_json_response(resp)
 }
 
-fn post_json_body(
+pub(crate) fn post_json_body(
     url: &str,
     payload: &Value,
     headers: &[(&str, &str)],

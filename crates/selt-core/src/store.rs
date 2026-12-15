@@ -256,7 +256,7 @@ pub(crate) fn read_store_generation(store_dir: &Path) -> Result<String, String> 
 /// root.  The pathname helper above is retained only for initial lifecycle
 /// discovery; destroy's final validation never reopens this leaf by path.
 pub(crate) fn read_store_generation_file(file: &mut fs::File) -> Result<String, String> {
-    let before = stat_file(&file)
+    let before = stat_file(file)
         .map_err(|error| format!("fstat snapshot store generation failed: {error}"))?;
     if !before.is_file() || before.len != STORE_GENERATION_HEX_BYTES as u64 {
         return Err("snapshot store generation marker is not a regular 64-byte file".to_string());
@@ -266,7 +266,7 @@ pub(crate) fn read_store_generation_file(file: &mut fs::File) -> Result<String, 
         .take(STORE_GENERATION_HEX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("read snapshot store generation failed: {error}"))?;
-    let after = stat_file(&file)
+    let after = stat_file(file)
         .map_err(|error| format!("fstat snapshot store generation failed: {error}"))?;
     if before != after || bytes.len() != STORE_GENERATION_HEX_BYTES {
         return Err("snapshot store generation marker changed while read".to_string());
@@ -607,6 +607,7 @@ pub(crate) struct FileIdentity {
 }
 
 impl FileIdentity {
+    #[allow(clippy::unnecessary_cast)]
     pub(crate) fn from_stat(st: &libc::stat) -> Self {
         Self {
             dev: st.st_dev as u64,

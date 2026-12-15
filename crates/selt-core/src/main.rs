@@ -54,10 +54,7 @@ fn main() {
                 continue;
             }
         };
-        let op = request
-            .get("op")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("");
         let request_id = request
             .get("requestId")
             .and_then(Value::as_str)

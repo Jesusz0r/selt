@@ -220,7 +220,7 @@ pub(crate) fn promotion_validate_retained_directory(
                 "retained root directory {name} changed while validating"
             ));
         }
-        if stack.len() >= RETAINED_ROOT_MAX_SCAN_DEPTH + 1 {
+        if stack.len() > RETAINED_ROOT_MAX_SCAN_DEPTH {
             return Err("retained root exceeds its depth bound".to_string());
         }
         stack.push(RetainedScanFrame {

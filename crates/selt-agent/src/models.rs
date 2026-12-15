@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::providers::{
     ProviderId, ProviderProtocol, model_leaf, model_looks_claude, model_looks_gemini,
-    model_looks_grok, model_looks_openai,
+    model_looks_gemma, model_looks_grok, model_looks_muse_spark, model_looks_openai,
 };
 
 pub const UNKNOWN_CONTEXT_FLOOR: u64 = 128_000;
@@ -12,6 +12,9 @@ pub const ANTHROPIC_HAIKU_CONTEXT_WINDOW: u64 = 200_000;
 pub const ANTHROPIC_DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
 pub const GOOGLE_DEFAULT_CONTEXT_WINDOW: u64 = 1_048_576;
 pub const XAI_DEFAULT_CONTEXT_WINDOW: u64 = 500_000;
+pub const OPENAI_MODERN_CONTEXT_WINDOW: u64 = 1_050_000;
+pub const OPENAI_GPT5_CONTEXT_WINDOW: u64 = 400_000;
+pub const OPENAI_O_SERIES_CONTEXT_WINDOW: u64 = 200_000;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -79,35 +82,74 @@ pub enum EffortControl {
     ProviderDefault,
 }
 
+fn is_legacy_haiku(leaf: &str) -> bool {
+    if !leaf.contains("haiku") {
+        return false;
+    }
+    leaf.contains("haiku-4")
+        || leaf.contains("haiku-3")
+        || leaf.contains("haiku-2")
+        || !leaf.contains("haiku-5")
+}
+
+fn openai_context_window(leaf: &str) -> Option<u64> {
+    if leaf.ends_with("-chat-latest") || leaf == "gpt-5.3-codex-spark" {
+        return Some(UNKNOWN_CONTEXT_FLOOR);
+    }
+    if leaf.starts_with("gpt-6") {
+        return Some(OPENAI_MODERN_CONTEXT_WINDOW);
+    }
+    if let Some(rest) = leaf.strip_prefix("gpt-5.")
+        && let Some(minor) = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u32>()
+            .ok()
+    {
+        if (4..=9).contains(&minor) && !leaf.ends_with("-mini") && !leaf.ends_with("-nano") {
+            return Some(OPENAI_MODERN_CONTEXT_WINDOW);
+        }
+        return Some(OPENAI_GPT5_CONTEXT_WINDOW);
+    }
+    if leaf == "gpt-5" || leaf.starts_with("gpt-5-") {
+        return Some(OPENAI_GPT5_CONTEXT_WINDOW);
+    }
+    if leaf.starts_with('o') && leaf.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        return Some(OPENAI_O_SERIES_CONTEXT_WINDOW);
+    }
+    if leaf.starts_with("gpt-4o") {
+        return Some(UNKNOWN_CONTEXT_FLOOR);
+    }
+    None
+}
+
 /// Fallback context window when live catalog metadata is unavailable.
 pub fn fallback_context_window(provider: ProviderId, model: &str) -> u64 {
     let leaf = model_leaf(model).to_ascii_lowercase();
-    match provider {
-        ProviderId::Anthropic => {
-            if leaf.contains("haiku") {
-                ANTHROPIC_HAIKU_CONTEXT_WINDOW
-            } else {
-                ANTHROPIC_DEFAULT_CONTEXT_WINDOW
-            }
-        }
-        ProviderId::Google => GOOGLE_DEFAULT_CONTEXT_WINDOW,
-        ProviderId::Xai => XAI_DEFAULT_CONTEXT_WINDOW,
-        _ => {
-            if model_looks_claude(&leaf) {
-                if leaf.contains("haiku") {
-                    ANTHROPIC_HAIKU_CONTEXT_WINDOW
-                } else {
-                    ANTHROPIC_DEFAULT_CONTEXT_WINDOW
-                }
-            } else if model_looks_gemini(&leaf) {
-                GOOGLE_DEFAULT_CONTEXT_WINDOW
-            } else if model_looks_grok(&leaf) {
-                XAI_DEFAULT_CONTEXT_WINDOW
-            } else {
-                UNKNOWN_CONTEXT_FLOOR
-            }
-        }
+    if is_legacy_haiku(&leaf) {
+        return ANTHROPIC_HAIKU_CONTEXT_WINDOW;
     }
+    if provider == ProviderId::Xai || model_looks_grok(&leaf) {
+        return XAI_DEFAULT_CONTEXT_WINDOW;
+    }
+    if model_looks_muse_spark(&leaf) {
+        return GOOGLE_DEFAULT_CONTEXT_WINDOW;
+    }
+    if provider == ProviderId::Google {
+        return if model_looks_gemini(&leaf) && !model_looks_gemma(&leaf) {
+            GOOGLE_DEFAULT_CONTEXT_WINDOW
+        } else {
+            UNKNOWN_CONTEXT_FLOOR
+        };
+    }
+    if provider == ProviderId::Anthropic || model_looks_claude(&leaf) {
+        return ANTHROPIC_DEFAULT_CONTEXT_WINDOW;
+    }
+    if model_looks_gemini(&leaf) && !model_looks_gemma(&leaf) {
+        return GOOGLE_DEFAULT_CONTEXT_WINDOW;
+    }
+    openai_context_window(&leaf).unwrap_or(UNKNOWN_CONTEXT_FLOOR)
 }
 
 /// Supported reasoning effort levels for a provider/model/protocol route.

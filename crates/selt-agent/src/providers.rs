@@ -2,11 +2,17 @@
 //!
 //! Live provider documentation verified:
 //! - Anthropic: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+//!   and https://platform.claude.com/docs/en/about-claude/models/overview
 //! - OpenAI: https://developers.openai.com/api/docs/guides/prompt-caching
+//!   and https://developers.openai.com/api/docs/models
 //! - Gemini: https://ai.google.dev/gemini-api/docs/caching
+//!   and https://ai.google.dev/gemini-api/docs/models
 //! - xAI: https://docs.x.ai/developers/advanced-api-usage/prompt-caching
+//!   and https://docs.x.ai
 //! - OpenRouter: https://openrouter.ai/docs/guides/best-practices/prompt-caching
-//! - OpenCode Zen: https://opencode.ai/docs/zen
+//!   and https://openrouter.ai/docs
+//! - OpenCode Zen / Go: https://opencode.ai/docs/zen and https://opencode.ai/docs/go
+//! - GitHub Copilot: https://docs.github.com/en/copilot
 
 use std::collections::BTreeMap;
 
@@ -146,6 +152,10 @@ pub fn model_looks_claude(model: &str) -> bool {
     lower.contains("claude") || lower.contains("haiku")
 }
 
+pub fn model_looks_gemma(model: &str) -> bool {
+    model_leaf(model).to_ascii_lowercase().contains("gemma")
+}
+
 pub fn model_looks_gemini(model: &str) -> bool {
     let lower = model_leaf(model).to_ascii_lowercase();
     lower.contains("gemini") || lower.contains("gemma")
@@ -184,8 +194,8 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: Some("ANTHROPIC_BASE_URL"),
             env_keys: &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
             default_models: DefaultModels {
-                main: "claude-sonnet-5",
-                summary: "claude-haiku-4-5",
+                main: "claude-sonnet-5-5",
+                summary: "claude-haiku-5-5",
             },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &[],
@@ -196,8 +206,8 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: Some("OPENAI_BASE_URL"),
             env_keys: &["OPENAI_API_KEY"],
             default_models: DefaultModels {
-                main: "gpt-5.6-sol",
-                summary: "gpt-5.6-luna",
+                main: "gpt-6.2-sol",
+                summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &[],
@@ -208,8 +218,8 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: None,
             env_keys: &[],
             default_models: DefaultModels {
-                main: "gpt-5.6-sol",
-                summary: "gpt-5.6-luna",
+                main: "gpt-6.2-sol",
+                summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Browser,
             unified_reasoning_levels: &[],
@@ -220,8 +230,8 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: None,
             env_keys: &[],
             default_models: DefaultModels {
-                main: "gpt-5.6-sol",
-                summary: "gpt-5.6-luna",
+                main: "gpt-6.1-terra",
+                summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Device,
             unified_reasoning_levels: &[],
@@ -232,8 +242,8 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: Some("XAI_BASE_URL"),
             env_keys: &["XAI_API_KEY"],
             default_models: DefaultModels {
-                main: "grok-4.6",
-                summary: "grok-4.6",
+                main: "grok-4.7",
+                summary: "grok-4.7",
             },
             login_mode: LoginMode::Device,
             unified_reasoning_levels: &[],
@@ -244,8 +254,8 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: None,
             env_keys: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             default_models: DefaultModels {
-                main: "gemini-3.7-flash",
-                summary: "gemini-3.5-flash-lite",
+                main: "gemini-4-neon",
+                summary: "gemini-4-hydrogen",
             },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &[],
@@ -256,8 +266,8 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: Some("OPENROUTER_BASE_URL"),
             env_keys: &["OPENROUTER_API_KEY"],
             default_models: DefaultModels {
-                main: "openai/gpt-5.6-terra",
-                summary: "openai/gpt-5.6-luna",
+                main: "openai/gpt-6-sol",
+                summary: "openai/gpt-6-luna",
             },
             login_mode: LoginMode::Browser,
             unified_reasoning_levels: &["low", "medium", "high"],
@@ -268,8 +278,8 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: None,
             env_keys: &["OPENCODE_GO_API_KEY"],
             default_models: DefaultModels {
-                main: "glm-5.1",
-                summary: "glm-5.1",
+                main: "glm-5.4",
+                summary: "glm-5.3-flash",
             },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &["low", "medium", "high"],
@@ -280,8 +290,8 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: None,
             env_keys: &["OPENCODE_API_KEY"],
             default_models: DefaultModels {
-                main: "gpt-5.6-sol",
-                summary: "gpt-5.6-luna",
+                main: "gpt-6.1-sol",
+                summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &["low", "medium", "high"],
@@ -400,7 +410,7 @@ pub fn protocol_endpoint(
         ProviderProtocol::GoogleGenerate => {
             let leaf = model_leaf(model);
             let model_name = if leaf.is_empty() {
-                "gemini-3.7-flash"
+                provider_definition(ProviderId::Google).default_models.main
             } else {
                 leaf
             };

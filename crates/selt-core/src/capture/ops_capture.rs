@@ -27,10 +27,10 @@ use super::parent_delta::{
 };
 use super::refs::{commit_tree, fail_before_state_ref, update_state_ref};
 use super::tree_cache::{cache_tree_map, collect_tree_map_cached};
-use super::walk::git_blob_size_bounded;
 use super::trees::{
     FlatEntry, apply_flat_delta, nested_from_flat, write_nested_tree, write_tree_delta,
 };
+use super::walk::git_blob_size_bounded;
 use super::walk::{collect_tree_map, resolve_tree};
 
 /// Enumerate the capture domain: tracked files plus untracked non-ignored
@@ -215,25 +215,26 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
     };
     let hooks = rewrite_hooks(req, "/hooks/beforeRead")?;
     let cache_hooks = rewrite_hooks(req, "/hooks/afterCache")?;
-    if hooks.is_empty() && cache_hooks.is_empty() {
-        if let Some((commit, parent_tree, parent_map)) = &parent_snapshot {
-            return try_parent_status_delta(ParentDelta {
-                req,
-                store_dir: &store_dir,
-                store: &store,
-                source: &source,
-                capture_fs: &capture_fs,
-                head: &head,
-                parent_commit_value: &parent_commit,
-                parent_commit: commit,
-                parent_tree: *parent_tree,
-                parent_map: parent_map.as_ref(),
-                parents: &parent_commits,
-                max_paths,
-                max_file_bytes,
-                max_new_blob_bytes,
-            });
-        }
+    if hooks.is_empty()
+        && cache_hooks.is_empty()
+        && let Some((commit, parent_tree, parent_map)) = &parent_snapshot
+    {
+        return try_parent_status_delta(ParentDelta {
+            req,
+            store_dir: &store_dir,
+            store: &store,
+            source: &source,
+            capture_fs: &capture_fs,
+            head: &head,
+            parent_commit_value: &parent_commit,
+            parent_commit: commit,
+            parent_tree: *parent_tree,
+            parent_map: parent_map.as_ref(),
+            parents: &parent_commits,
+            max_paths,
+            max_file_bytes,
+            max_new_blob_bytes,
+        });
     }
 
     source.verify(&capture_fs)?;
@@ -256,6 +257,7 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
     // loading any source object.  The resulting descriptors are consumed by
     // the working-tree pass below, so a later root/ancestor swap cannot make
     // a Git path set point at different file bytes.
+    #[allow(clippy::type_complexity)]
     let mut resolved_paths: Vec<(String, Option<AnchoredPath>, Option<(u32, Oid)>, bool)> =
         Vec::with_capacity(paths.len());
     let mut cached_oids = HashSet::new();
@@ -366,14 +368,17 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
         {
             let mut batch = vec![(rel_path, path)];
             while batch.len() < PARALLEL_HASH_BATCH_MAX_FILES {
-                let can_batch = iter.peek().is_some_and(|(_, next_path, next_cached, next_reuse)| {
-                    !*next_reuse
-                        && next_cached.is_none()
-                        && next_path.as_ref().is_some_and(|p| {
-                            p.identity.is_file()
-                                && p.identity.len <= PARALLEL_HASH_MAX_FILE_BYTES.min(max_file_bytes)
-                        })
-                });
+                let can_batch =
+                    iter.peek()
+                        .is_some_and(|(_, next_path, next_cached, next_reuse)| {
+                            !*next_reuse
+                                && next_cached.is_none()
+                                && next_path.as_ref().is_some_and(|p| {
+                                    p.identity.is_file()
+                                        && p.identity.len
+                                            <= PARALLEL_HASH_MAX_FILE_BYTES.min(max_file_bytes)
+                                })
+                        });
                 if !can_batch {
                     break;
                 }
@@ -381,6 +386,7 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
                 batch.push((next_rel, next_path.expect("peeked file")));
             }
             if batch.len() >= 4 {
+                #[allow(clippy::type_complexity)]
                 let mut results: Vec<Option<Result<(u32, Oid, Vec<u8>), String>>> =
                     (0..batch.len()).map(|_| None).collect();
                 let worker_count = parallel_workers.min(batch.len());
@@ -484,8 +490,9 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
                         let blob = cached_blobs
                             .get(&oid)
                             .ok_or_else(|| format!("cached source blob {oid} was not preloaded"))?;
-                        let cached_len = u64::try_from(blob.len())
-                            .map_err(|_| format!("cached source blob {oid} size does not fit u64"))?;
+                        let cached_len = u64::try_from(blob.len()).map_err(|_| {
+                            format!("cached source blob {oid} size does not fit u64")
+                        })?;
                         if cached_len != path.identity.len {
                             return Err(format!(
                                 "cached source blob {oid} size {cached_len} does not match live/index size {} for {rel_path}",

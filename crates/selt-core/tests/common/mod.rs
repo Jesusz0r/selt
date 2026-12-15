@@ -154,8 +154,7 @@ impl CoreProcess {
         let line = self
             .responses
             .recv_timeout(timeout)
-            .map_err(|_| "native request deadline exceeded".to_string())?
-            .map_err(|e| e)?;
+            .map_err(|_| "native request deadline exceeded".to_string())??;
         if line.len() > 1024 * 1024 {
             return Err("core response exceeds the bounded size".to_string());
         }

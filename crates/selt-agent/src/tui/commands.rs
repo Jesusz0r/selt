@@ -1,5 +1,6 @@
 //! Canonical slash commands (`/help`, `/login`, `/logout`, `/models`, `/model`,
-//! `/effort`, `/permissions`, `/skills`, `/plan`, `/compact`, `/clear`, `/doctor`, `/quit`).
+//! `/effort`, `/permissions`, `/skills`, `/plan`, `/compact`, `/clear`, `/new`,
+//! `/resume`, `/mcp`, `/doctor`, `/quit`) and `!<cmd>` bang parsing.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -7,11 +8,24 @@ use std::path::Path;
 use selt_shared::permissions::AgentPermissionMode;
 use serde_json::json;
 
-use crate::auth::{ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED, AuthStore, StoredCredential};
+use crate::auth::{AuthReadResult, AuthStore, StoredCredential};
+use crate::catalog::{catalog_effort_levels, find_catalog_model};
 use crate::models::{ALL_EFFORT_LEVELS, EffortLevel, clamp_effort, supported_effort_levels};
-use crate::providers::{ProviderId, SUPPORTED_PROVIDERS, provider_definition, provider_protocol};
+use crate::providers::{LoginMode, ProviderId, SUPPORTED_PROVIDERS, provider_protocol};
 use crate::session::SessionBundle;
+use crate::skills::SkillIndexSkill;
+use crate::tui::auth_flow::{ParsedAuthCmd, login_picker_items, parse_auth_command, run_logout};
+pub use crate::tui::ops::{apply_list_models, apply_model_switch};
+use crate::tui::ops::{
+    clear_project_permission_rules, configured_mcp_servers, format_doctor,
+    format_permissions_status, load_project_permission_rules, persist_route_settings,
+};
 use crate::tui::state::{ChoiceItem, ChoiceKind, ChoiceOverlay, TuiApp};
+
+pub const PLAN_BOARD_INSTRUCTION: &str = "Write a Plan Board list. Do not implement. \
+Use a heading `Plan:` or `## Plan`, then file-scoped task lines (`- [ ] …` with the files each task will touch) so Dispatch can send them to workers. \
+Optional `@model provider/id` on a task picks that worker's model; omit it to inherit this session's model. \
+If there is no work to plan, ask what to plan.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCommand {
@@ -34,11 +48,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/models",
-        description: "List default/available provider models",
+        description: "model · list live models ([refresh] [query])",
     },
     SlashCommand {
         name: "/model",
-        description: "Switch active model (<id> or <provider>/<id>)",
+        description: "model · show or switch (<provider>/<id>)",
     },
     SlashCommand {
         name: "/effort",
@@ -65,6 +79,18 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Archive current session bundle and reset history",
     },
     SlashCommand {
+        name: "/new",
+        description: "Start a fresh session (alias for /clear)",
+    },
+    SlashCommand {
+        name: "/resume",
+        description: "Replay stored session messages into an idle conversation",
+    },
+    SlashCommand {
+        name: "/mcp",
+        description: "Show configured MCP servers",
+    },
+    SlashCommand {
         name: "/doctor",
         description: "Show frozen front-matter & skill diagnostics",
     },
@@ -73,6 +99,69 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Exit selt-agent TUI",
     },
 ];
+
+pub fn parse_bang_command(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix('!')?.trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+pub fn plan_slash_submit(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed == "/plan" {
+        return Some(PLAN_BOARD_INSTRUCTION.to_string());
+    }
+    let rest = trimmed
+        .strip_prefix("/plan")
+        .filter(|r| r.starts_with(char::is_whitespace))?
+        .trim();
+    if rest.is_empty() {
+        Some(PLAN_BOARD_INSTRUCTION.to_string())
+    } else {
+        Some(format!("{PLAN_BOARD_INSTRUCTION}\n\nRequest:\n{rest}"))
+    }
+}
+
+pub fn skill_slash_submit(skill: &SkillIndexSkill, request: &str) -> String {
+    let name = skill.name.replace(['\r', '\n'], " ");
+    let abs = skill.abs_path.to_string_lossy().replace(['\r', '\n'], "");
+    let instruction = format!(
+        "Read the skill {} with read_file at the following path and follow it for this turn. Apply it within its scope.\n{abs}",
+        name.trim()
+    );
+    let extra = request.trim();
+    if extra.is_empty() {
+        instruction
+    } else {
+        format!("{instruction}\n\nRequest:\n{extra}")
+    }
+}
+
+fn find_matching_skill<'a>(
+    skills: &'a [SkillIndexSkill],
+    rest: &str,
+) -> Option<(&'a SkillIndexSkill, String)> {
+    let lower = rest.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let mut best: Option<&SkillIndexSkill> = None;
+    for skill in skills {
+        let name = skill.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if (lower == key || lower.starts_with(&format!("{key} ")))
+            && best.is_none_or(|cur| name.len() > cur.name.trim().len())
+        {
+            best = Some(skill);
+        }
+    }
+    let skill = best?;
+    let tail = rest.trim()[skill.name.trim().len()..].trim().to_string();
+    Some((skill, tail))
+}
 
 pub fn filter_slash_commands(input: &str) -> Vec<&'static SlashCommand> {
     let trimmed = input.trim_start();
@@ -91,8 +180,20 @@ pub enum SlashOutcome {
     Handled,
     Quit,
     StartSkillPrompt(String),
+    StartOauthLogin {
+        provider: ProviderId,
+        mode: LoginMode,
+    },
+    LogoutProvider(ProviderId),
+    ListModels {
+        refresh: bool,
+        query: String,
+    },
+    SwitchModel(String),
     CompactNow,
     ClearSession,
+    ResumeSession,
+    ResetPermissions,
 }
 
 /// Execute one submitted slash command against `app`, `auth_store`, and `bundle`.
@@ -113,76 +214,113 @@ pub fn execute_slash_command(
             for c in SLASH_COMMANDS {
                 lines.push(format!("  {:<14} {}", c.name, c.description));
             }
-            lines.push("Keys: Ctrl+H toggle thinking · Enter fold/submit · Tab complete · PgUp/PgDn scroll".to_string());
+            lines.push("  !<cmd>         Run a shell command and record output in session".into());
+            lines.push("Keys: Ctrl+P model picker · Ctrl+H thinking · Enter fold/submit · Tab complete · PgUp/PgDn scroll · Ctrl+C cancel/quit".to_string());
             app.push_system(lines.join("\n"), false);
             SlashOutcome::Handled
         }
         "/quit" | "/exit" => SlashOutcome::Quit,
         "/doctor" => {
-            let d = &app.diagnostics;
-            app.push_system(
-                format!(
-                    "doctor ({}):\n  user_instructions: {}\n  project_instructions: {}\n  skills_discovered: {} (omitted: {}, scan_capped: {})",
-                    project_root.display(),
-                    d.user_instructions.as_str(),
-                    d.project_instructions.as_str(),
-                    d.skills_discovered,
-                    d.skills_omitted,
-                    d.scan_capped
-                ),
-                false,
-            );
+            app.push_system(format_doctor(&app.diagnostics, project_root), false);
             SlashOutcome::Handled
         }
         "/effort" => {
-            let Some(raw_lvl) = args.first().copied() else {
-                let avail: Vec<&str> = match app.provider {
-                    Some(p) => {
-                        let proto = provider_protocol(p, &app.model, None);
-                        let supp = supported_effort_levels(p, &app.model, proto, None);
-                        if supp.is_empty() {
-                            vec!["provider-default"]
-                        } else {
-                            supp.iter().map(|e| e.as_str()).collect()
-                        }
-                    }
-                    None => ALL_EFFORT_LEVELS.iter().map(|e| e.as_str()).collect(),
-                };
-                app.push_system(
-                    format!(
-                        "Current effort: {} (supported: {})",
-                        app.effort.as_str(),
-                        avail.join(", ")
-                    ),
-                    false,
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            let route_levels = app.provider.map(|p| {
+                let endpoints: Vec<&str> = app
+                    .catalogs
+                    .get(&p)
+                    .and_then(|list| find_catalog_model(list, &app.model))
+                    .map(|m| m.supported_endpoints.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                let proto = provider_protocol(
+                    p,
+                    &app.model,
+                    (!endpoints.is_empty()).then_some(endpoints.as_slice()),
                 );
+                let cat = catalog_effort_levels(p, &app.model, &app.catalogs);
+                supported_effort_levels(p, &app.model, proto, cat.as_deref())
+            });
+            let Some(raw_lvl) = args.first().copied() else {
+                match route_levels {
+                    Some(supp) if supp.is_empty() => {
+                        app.push_system(
+                            "(effort provider-default; this route sends no effort control)",
+                            false,
+                        );
+                    }
+                    Some(supp) => {
+                        let (actual, _) = clamp_effort(app.effort, &supp);
+                        let avail: Vec<&str> = supp.iter().map(|e| e.as_str()).collect();
+                        app.push_system(
+                            format!(
+                                "(effort {}; available: {})",
+                                actual.as_str(),
+                                avail.join(", ")
+                            ),
+                            false,
+                        );
+                    }
+                    None => {
+                        let avail: Vec<&str> =
+                            ALL_EFFORT_LEVELS.iter().map(|e| e.as_str()).collect();
+                        app.push_system(
+                            format!(
+                                "(effort {}; available: {})",
+                                app.effort.as_str(),
+                                avail.join(", ")
+                            ),
+                            false,
+                        );
+                    }
+                }
                 return SlashOutcome::Handled;
             };
             let Some(req) = EffortLevel::parse(raw_lvl) else {
                 app.push_system(
-                    "Invalid effort. Valid levels: off, minimal, low, medium, high, xhigh, max.",
+                    "(invalid effort: use off, minimal, low, medium, high, xhigh, max)",
                     true,
                 );
                 return SlashOutcome::Handled;
             };
-            if let Some(p) = app.provider {
-                let proto = provider_protocol(p, &app.model, None);
-                let supp = supported_effort_levels(p, &app.model, proto, None);
-                let (clamped, ctrl) = clamp_effort(req, &supp);
+            let prev = app.effort;
+            if let Some(supp) = route_levels {
+                let (clamped, _) = clamp_effort(req, &supp);
                 app.effort = clamped;
-                app.push_system(
-                    format!("Effort set to {} ({:?}).", app.effort.as_str(), ctrl),
-                    false,
-                );
             } else {
                 app.effort = req;
-                app.push_system(format!("Effort set to {}.", app.effort.as_str()), false);
             }
+            if app.effort != prev {
+                let _ = persist_route_settings(bundle, app.provider, &app.model, app.effort);
+            }
+            let msg = if app.effort == req {
+                format!("(effort {})", app.effort.as_str())
+            } else {
+                format!(
+                    "(effort {}; {} is unavailable)",
+                    app.effort.as_str(),
+                    req.as_str()
+                )
+            };
+            app.push_system(msg, false);
             SlashOutcome::Handled
         }
         "/permissions" => {
             if let Some(arg) = args.first().copied() {
-                let next = match arg.to_ascii_lowercase().as_str() {
+                let lower = arg.to_ascii_lowercase();
+                if lower == "reset" {
+                    match clear_project_permission_rules(project_root) {
+                        Ok(()) => {
+                            app.push_system("(saved project permission rules cleared)", false)
+                        }
+                        Err(e) => app.push_system(format!("({e})"), true),
+                    }
+                    return SlashOutcome::ResetPermissions;
+                }
+                let next = match lower.as_str() {
                     "ask" | "always-ask" => Some(AgentPermissionMode::Ask),
                     "dangerous" => Some(AgentPermissionMode::Dangerous),
                     "always" | "all" => Some(AgentPermissionMode::Always),
@@ -191,12 +329,25 @@ pub fn execute_slash_command(
                 match next {
                     Some(mode) => {
                         app.permission_mode = mode;
-                        app.push_system(format!("Permission policy: {mode:?}."), false);
+                        let tag = match mode {
+                            AgentPermissionMode::Ask => "ask",
+                            AgentPermissionMode::Dangerous => "dangerous",
+                            AgentPermissionMode::Always => "always",
+                        };
+                        app.push_system(format!("(permissions {tag})"), false);
                     }
-                    None => app.push_system("Usage: /permissions [ask|dangerous|always]", true),
+                    None => app.push_system(
+                        "(permissions must be always, dangerous, ask, or reset)",
+                        true,
+                    ),
                 }
                 return SlashOutcome::Handled;
             }
+            let rules = load_project_permission_rules(project_root);
+            app.push_system(
+                format_permissions_status(app.permission_mode, &rules),
+                false,
+            );
             app.choice = Some(ChoiceOverlay {
                 kind: ChoiceKind::Permissions,
                 prompt: "Select bash approval policy:".to_string(),
@@ -228,34 +379,47 @@ pub fn execute_slash_command(
             SlashOutcome::Handled
         }
         "/login" => {
-            // Support `/login <provider> [key|oauth]` or `/login key <provider>`, else open picker.
-            let target = args.iter().find_map(|tok| ProviderId::from_id(tok));
-            if let Some(pid) = target {
-                if pid == ProviderId::Anthropic && args.contains(&"oauth") {
-                    app.push_system(ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED, true);
-                    return SlashOutcome::Handled;
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            if !args.is_empty() {
+                match parse_auth_command(raw) {
+                    Ok(ParsedAuthCmd::Login {
+                        provider: pid,
+                        mode: LoginMode::Key,
+                    }) => {
+                        app.secret_prompt_for = Some(pid);
+                        app.push_system(
+                            format!(
+                                "Enter API key for {} (hidden as ********, Esc to cancel):",
+                                pid.as_str()
+                            ),
+                            false,
+                        );
+                    }
+                    Ok(ParsedAuthCmd::Login {
+                        provider: pid,
+                        mode,
+                    }) => {
+                        return SlashOutcome::StartOauthLogin {
+                            provider: pid,
+                            mode,
+                        };
+                    }
+                    Ok(ParsedAuthCmd::Logout { .. }) => {}
+                    Err(err) => app.push_system(format!("({err})"), true),
                 }
-                app.secret_prompt_for = Some(pid);
-                app.push_system(
-                    format!(
-                        "Enter API key for {} (hidden as ********, Esc to cancel):",
-                        pid.as_str()
-                    ),
-                    false,
-                );
             } else {
                 app.choice = Some(ChoiceOverlay {
                     kind: ChoiceKind::LoginProvider,
-                    prompt: "Select provider to configure:".to_string(),
-                    items: SUPPORTED_PROVIDERS
-                        .iter()
-                        .map(|p| ChoiceItem {
-                            label: p.as_str().to_string(),
-                            value: p.as_str().to_string(),
-                            description: format!(
-                                "Default: {}",
-                                provider_definition(*p).default_models.main
-                            ),
+                    prompt: "Select provider login method:".to_string(),
+                    items: login_picker_items("/login")
+                        .into_iter()
+                        .map(|r| ChoiceItem {
+                            label: r.name,
+                            value: r.submit,
+                            description: r.description,
                         })
                         .collect(),
                     selected: 0,
@@ -264,86 +428,144 @@ pub fn execute_slash_command(
             SlashOutcome::Handled
         }
         "/logout" => {
-            let pid = args
-                .first()
-                .and_then(|s| ProviderId::from_id(s))
-                .or(app.provider);
-            let Some(target) = pid else {
-                app.push_system("Usage: /logout <provider>", true);
+            if app.busy {
+                app.push_system("(engine busy)", true);
                 return SlashOutcome::Handled;
-            };
-            match auth_store.modify_provider(target, false, |_| None) {
-                Ok(_) => {
-                    if app.provider == Some(target) {
-                        app.provider = None;
+            }
+            if !args.is_empty() {
+                match parse_auth_command(raw) {
+                    Ok(ParsedAuthCmd::Logout { provider: target }) => {
+                        match run_logout(auth_store, target) {
+                            Ok(summary) => {
+                                app.catalogs.remove(&target);
+                                if app.provider == Some(target) {
+                                    app.provider = None;
+                                }
+                                app.push_system(summary, false);
+                                return SlashOutcome::LogoutProvider(target);
+                            }
+                            Err(e) => app.push_system(format!("Logout failed: {e}"), true),
+                        }
                     }
-                    app.push_system(
-                        format!("Removed stored credentials for {}.", target.as_str()),
-                        false,
-                    );
+                    Ok(ParsedAuthCmd::Login { .. }) => {}
+                    Err(err) => app.push_system(format!("({err})"), true),
                 }
-                Err(e) => app.push_system(format!("Logout failed: {e}"), true),
+                return SlashOutcome::Handled;
+            }
+            let stored: Vec<ChoiceItem> = match auth_store.read() {
+                AuthReadResult::Ok(map) => SUPPORTED_PROVIDERS
+                    .into_iter()
+                    .filter(|p| map.contains_key(p.as_str()))
+                    .map(|p| ChoiceItem {
+                        label: p.as_str().to_string(),
+                        value: p.as_str().to_string(),
+                        description: "Remove stored credential".to_string(),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if stored.is_empty() {
+                app.push_system("No stored provider credentials to remove.", false);
+            } else {
+                app.choice = Some(ChoiceOverlay {
+                    kind: ChoiceKind::LogoutProvider,
+                    prompt: "Select stored credential to remove:".to_string(),
+                    items: stored,
+                    selected: 0,
+                });
             }
             SlashOutcome::Handled
         }
         "/models" => {
-            let mut lines = vec!["Configured provider defaults:".to_string()];
-            for p in SUPPORTED_PROVIDERS {
-                let def = provider_definition(p);
-                lines.push(format!(
-                    "  {:<15} main={} (summary={})",
-                    p.as_str(),
-                    def.default_models.main,
-                    def.default_models.summary
-                ));
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
             }
-            app.push_system(lines.join("\n"), false);
-            SlashOutcome::Handled
+            let rest = raw.trim().strip_prefix("/models").unwrap_or("").trim();
+            let mut refresh = false;
+            let mut query_words = Vec::new();
+            for word in rest.split_whitespace() {
+                if word.eq_ignore_ascii_case("refresh") || word.eq_ignore_ascii_case("reload") {
+                    refresh = true;
+                } else {
+                    query_words.push(word);
+                }
+            }
+            SlashOutcome::ListModels {
+                refresh,
+                query: query_words.join(" "),
+            }
         }
         "/model" => {
-            let Some(raw_model) = args.first().copied() else {
-                app.push_system(format!("Active model: {}", app.model), false);
+            let rest = raw.trim().strip_prefix("/model").unwrap_or("").trim();
+            if rest.is_empty() {
+                match app.provider {
+                    Some(p) => {
+                        app.push_system(format!("model {}/{}", p.as_str(), app.model), false)
+                    }
+                    None => app.push_system(
+                        format!("model {} (no provider — run /login)", app.model),
+                        false,
+                    ),
+                }
                 return SlashOutcome::Handled;
-            };
-            if let Some((prov_str, model_id)) = raw_model.split_once('/')
-                && let Some(pid) = ProviderId::from_id(prov_str)
-            {
-                app.provider = Some(pid);
-                app.model = model_id.to_string();
-            } else {
-                app.model = raw_model.to_string();
             }
-            app.push_system(format!("Switched model to {}.", app.model), false);
-            SlashOutcome::Handled
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            SlashOutcome::SwitchModel(rest.to_string())
         }
         "/skills" => {
-            if let Some(name) = args.first().copied() {
-                if let Some(skill) = app.skills.iter().find(|s| s.name == name) {
-                    return SlashOutcome::StartSkillPrompt(format!(
-                        "Read {} with read_file and apply it.",
-                        skill.abs_path.display()
-                    ));
+            let rest = raw.trim().strip_prefix("/skills").unwrap_or("").trim();
+            if !rest.is_empty() {
+                if let Some((skill, req)) = find_matching_skill(&app.skills, rest) {
+                    return SlashOutcome::StartSkillPrompt(skill_slash_submit(skill, &req));
                 }
-                app.push_system(format!("Unknown skill '{name}'."), true);
+                app.push_system(format!("Unknown skill '{rest}' — type /skills."), true);
                 return SlashOutcome::Handled;
             }
             if app.skills.is_empty() {
-                app.push_system(
-                    "No skills discovered in ~/.agents/skills or <cwd>/.agents/skills.",
-                    false,
-                );
+                app.push_system("(no skills found)", false);
             } else {
-                let lines: Vec<String> = app
-                    .skills
-                    .iter()
-                    .map(|s| format!("  {:<22} {}", s.name, s.abs_path.display()))
-                    .collect();
-                app.push_system(format!("Discovered skills:\n{}", lines.join("\n")), false);
+                let pw = app.skills.iter().map(|s| s.name.len()).max().unwrap_or(0);
+                let mut lines = vec!["pick a skill:".to_string()];
+                for s in &app.skills {
+                    let hint: String = s
+                        .description
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(56)
+                        .collect();
+                    if hint.is_empty() {
+                        lines.push(format!("  {}", s.name));
+                    } else {
+                        lines.push(format!("  {:<pw$}  {hint}", s.name));
+                    }
+                }
+                app.push_system(lines.join("\n"), false);
             }
             SlashOutcome::Handled
         }
         "/plan" => {
+            let rest = raw.trim().strip_prefix("/plan").unwrap_or("").trim();
+            if rest.eq_ignore_ascii_case("off") {
+                app.plan_mode = false;
+                app.single_turn_plan = false;
+                app.push_system("/plan mode disabled.", false);
+                return SlashOutcome::Handled;
+            }
+            if !rest.is_empty()
+                && let Some(prompt) = plan_slash_submit(raw)
+            {
+                app.plan_mode = true;
+                app.single_turn_plan = true;
+                return SlashOutcome::StartSkillPrompt(prompt);
+            }
             app.plan_mode = !app.plan_mode;
+            app.single_turn_plan = false;
             app.push_system(
                 if app.plan_mode {
                     "/plan mode enabled (read-only tool gate active)."
@@ -354,8 +576,24 @@ pub fn execute_slash_command(
             );
             SlashOutcome::Handled
         }
-        "/compact" => SlashOutcome::CompactNow,
-        "/clear" => {
+        "/compact" => {
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            SlashOutcome::CompactNow
+        }
+        "/clear" | "/new" => {
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            if matches!(
+                app.choice.as_ref().map(|c| &c.kind),
+                Some(ChoiceKind::BashApproval { .. } | ChoiceKind::BangApproval { .. })
+            ) {
+                app.choice = None;
+            }
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -366,16 +604,43 @@ pub fn execute_slash_command(
                     app.tokens_in = 0;
                     app.tokens_out = 0;
                     app.cache_share = None;
-                    app.push_system("Archived session bundle and cleared conversation.", false);
+                    app.estimated_context_tokens = 0;
+                    app.last_call_cost_usd = None;
+                    app.single_turn_plan = false;
+                    app.push_system("(session cleared)", false);
                     SlashOutcome::ClearSession
                 }
                 Err(e) => {
-                    app.push_system(format!("Failed to archive session: {e}"), true);
+                    app.push_system(format!("(could not keep the previous session: {e})"), true);
                     SlashOutcome::Handled
                 }
             }
         }
+        "/resume" => {
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            SlashOutcome::ResumeSession
+        }
+        "/mcp" => {
+            let servers = configured_mcp_servers(project_root);
+            if servers.is_empty() {
+                app.push_system("No MCP servers configured.", false);
+            } else {
+                app.push_system(
+                    format!("Configured MCP servers: {}", servers.join(", ")),
+                    false,
+                );
+            }
+            SlashOutcome::Handled
+        }
         other => {
+            if let Some(rest) = raw.trim().strip_prefix('/')
+                && let Some((skill, req)) = find_matching_skill(&app.skills, rest)
+            {
+                return SlashOutcome::StartSkillPrompt(skill_slash_submit(skill, &req));
+            }
             app.push_system(
                 format!("Unknown slash command '{other}'. Type /help for commands."),
                 true,
@@ -405,6 +670,20 @@ pub fn apply_choice_selection(
             None
         }
         ChoiceKind::LoginProvider => {
+            if let Ok(ParsedAuthCmd::Login { provider, mode }) = parse_auth_command(value) {
+                if mode == LoginMode::Key {
+                    app.secret_prompt_for = Some(provider);
+                    app.push_system(
+                        format!(
+                            "Enter API key for {} (hidden as ********, Esc to cancel):",
+                            provider.as_str()
+                        ),
+                        false,
+                    );
+                    return None;
+                }
+                return Some(json_marker::ChoiceEffect::StartOauthLogin { provider, mode });
+            }
             if let Some(pid) = ProviderId::from_id(value) {
                 app.secret_prompt_for = Some(pid);
                 app.push_system(
@@ -417,12 +696,19 @@ pub fn apply_choice_selection(
             }
             None
         }
+        ChoiceKind::LogoutProvider => {
+            ProviderId::from_id(value).map(json_marker::ChoiceEffect::LogoutProvider)
+        }
         ChoiceKind::BashApproval { request_id, .. } => {
             Some(json_marker::ChoiceEffect::BashApproval {
                 request_id,
                 approved: value == "approve",
             })
         }
+        ChoiceKind::BangApproval { command } => Some(json_marker::ChoiceEffect::BangApproval {
+            command,
+            approved: value == "approve",
+        }),
     }
 }
 
@@ -446,8 +732,22 @@ pub fn save_api_key_credential(
 }
 
 pub mod json_marker {
+    use crate::providers::{LoginMode, ProviderId};
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ChoiceEffect {
-        BashApproval { request_id: String, approved: bool },
+        BashApproval {
+            request_id: String,
+            approved: bool,
+        },
+        BangApproval {
+            command: String,
+            approved: bool,
+        },
+        StartOauthLogin {
+            provider: ProviderId,
+            mode: LoginMode,
+        },
+        LogoutProvider(ProviderId),
     }
 }

@@ -121,56 +121,6 @@ pub(crate) fn require_utf8_path_bytes(path: Vec<u8>, what: &str) -> Result<Strin
     String::from_utf8(path).map_err(|_| format!("a {what} path is not valid UTF-8"))
 }
 
-#[cfg(test)]
-mod utf8_path_tests {
-    use super::{require_utf8_git_path, require_utf8_path_bytes, require_utf8_rel_path};
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    #[test]
-    fn git_path_rejects_invalid_utf8() {
-        let err = String::from_utf8(vec![0xff]).unwrap_err().utf8_error();
-        assert_eq!(
-            require_utf8_git_path(Err(err), "status").unwrap_err(),
-            "a status path is not valid UTF-8"
-        );
-        assert_eq!(
-            require_utf8_git_path::<std::str::Utf8Error>(Ok("ok.txt"), "status").unwrap(),
-            "ok.txt"
-        );
-    }
-
-    #[test]
-    fn rel_path_rejects_missing_and_non_utf8() {
-        assert_eq!(
-            require_utf8_rel_path(None, "diff").unwrap_err(),
-            "a diff path is not valid UTF-8"
-        );
-        assert_eq!(
-            require_utf8_rel_path(Some(Path::new("ok.txt")), "diff").unwrap(),
-            "ok.txt"
-        );
-        let path = Path::new(OsStr::from_bytes(b"bad\xff.txt"));
-        assert_eq!(
-            require_utf8_rel_path(Some(path), "diff").unwrap_err(),
-            "a diff path is not valid UTF-8"
-        );
-    }
-
-    #[test]
-    fn path_bytes_reject_invalid_utf8() {
-        assert_eq!(
-            require_utf8_path_bytes(b"bad\xff.txt".to_vec(), "tracked").unwrap_err(),
-            "a tracked path is not valid UTF-8"
-        );
-        assert_eq!(
-            require_utf8_path_bytes(b"ok.txt".to_vec(), "tracked").unwrap(),
-            "ok.txt"
-        );
-    }
-}
-
 /// True when a path has no absolute or parent segments.
 pub(crate) fn is_safe_relative(path: &str) -> bool {
     !path.is_empty()
@@ -195,7 +145,6 @@ pub(crate) fn has_git_segment(path: &str) -> bool {
 /// Stable identity and capture-relevant metadata read from a descriptor or
 /// descriptor-relative path. ctime closes the restored-mtime rewrite gap;
 /// mode includes both the file type and executable bits used by state trees.
-
 pub(crate) fn stat_at(parent: RawFd, name: &CStr) -> io::Result<FileIdentity> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     let rc = unsafe {
@@ -262,7 +211,6 @@ pub(crate) fn stat_file_owned(file: &fs::File) -> io::Result<(FileIdentity, u64)
 /// `fstatat(2)` metadata for a private publication pathname. Keep the link
 /// count and owner alongside the ordinary identity so a hardlink or pathname
 /// replacement cannot pass a dev/ino-only check during metadata publication.
-
 pub(crate) fn open_at(parent: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<fs::File> {
     let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
     if fd == -1 {
@@ -452,4 +400,54 @@ pub(crate) fn open_relative_directory(
         return Err(format!("{field} is not a directory"));
     }
     Ok(current)
+}
+
+#[cfg(test)]
+mod utf8_path_tests {
+    use super::{require_utf8_git_path, require_utf8_path_bytes, require_utf8_rel_path};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[test]
+    fn git_path_rejects_invalid_utf8() {
+        let err = String::from_utf8(vec![0xff]).unwrap_err().utf8_error();
+        assert_eq!(
+            require_utf8_git_path(Err(err), "status").unwrap_err(),
+            "a status path is not valid UTF-8"
+        );
+        assert_eq!(
+            require_utf8_git_path::<std::str::Utf8Error>(Ok("ok.txt"), "status").unwrap(),
+            "ok.txt"
+        );
+    }
+
+    #[test]
+    fn rel_path_rejects_missing_and_non_utf8() {
+        assert_eq!(
+            require_utf8_rel_path(None, "diff").unwrap_err(),
+            "a diff path is not valid UTF-8"
+        );
+        assert_eq!(
+            require_utf8_rel_path(Some(Path::new("ok.txt")), "diff").unwrap(),
+            "ok.txt"
+        );
+        let path = Path::new(OsStr::from_bytes(b"bad\xff.txt"));
+        assert_eq!(
+            require_utf8_rel_path(Some(path), "diff").unwrap_err(),
+            "a diff path is not valid UTF-8"
+        );
+    }
+
+    #[test]
+    fn path_bytes_reject_invalid_utf8() {
+        assert_eq!(
+            require_utf8_path_bytes(b"bad\xff.txt".to_vec(), "tracked").unwrap_err(),
+            "a tracked path is not valid UTF-8"
+        );
+        assert_eq!(
+            require_utf8_path_bytes(b"ok.txt".to_vec(), "tracked").unwrap(),
+            "ok.txt"
+        );
+    }
 }

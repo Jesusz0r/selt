@@ -25,6 +25,11 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
         .map(|p| p.as_str())
         .unwrap_or("no-provider (/login)");
     let plan_badge = if app.plan_mode { " [PLAN]" } else { "" };
+    let queue_badge = if app.queued_prompts.is_empty() {
+        String::new()
+    } else {
+        format!(" [queued:{}]", app.queued_prompts.len())
+    };
     let busy_badge = if app.busy {
         format!(
             " {} working",
@@ -34,7 +39,7 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
         String::new()
     };
     let row1 = format!(
-        "{BOLD}{ACCENT}Selt agent-core{RESET}  {CYAN}{prov}/{}{RESET}  {SLATE}effort:{}{RESET}  {SLATE}perm:{:?}{RESET}{plan_badge}{busy_badge}",
+        "{BOLD}{ACCENT}Selt agent-core{RESET}  {CYAN}{prov}/{}{RESET}  {SLATE}effort:{}{RESET}  {SLATE}perm:{:?}{RESET}{plan_badge}{queue_badge}{busy_badge}",
         app.model,
         app.effort.as_str(),
         app.permission_mode
@@ -65,23 +70,48 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
     let mut overlay_lines: Vec<String> = Vec::new();
     if let Some(choice) = &app.choice {
         overlay_lines.push(format!("{ACCENT}{BOLD}{}{RESET}", choice.prompt));
-        for (i, item) in choice.items.iter().enumerate() {
-            let marker = if i == choice.selected { "▸" } else { " " };
-            let hl = if i == choice.selected { ACCENT } else { SLATE };
-            overlay_lines.push(format!(
-                " {hl}{marker} {:<24}{RESET} {DIM}{}{RESET}",
-                item.label, item.description
-            ));
+        let total = choice.items.len();
+        if total > 0 {
+            let max_rows = 10usize;
+            let sel = choice.selected.min(total - 1);
+            let start = sel
+                .saturating_sub(max_rows / 2)
+                .min(total.saturating_sub(max_rows));
+            let end = (start + max_rows).min(total);
+            for (offset, item) in choice.items[start..end].iter().enumerate() {
+                let i = start + offset;
+                let marker = if i == sel { "▸" } else { " " };
+                let hl = if i == sel { ACCENT } else { SLATE };
+                overlay_lines.push(format!(
+                    " {hl}{marker} {:<24}{RESET} {DIM}{}{RESET}",
+                    item.label, item.description
+                ));
+            }
         }
     } else {
         let matches = app.matching_slash();
-        for (i, cmd) in matches.iter().take(6).enumerate() {
-            let marker = if i == app.slash_index { "▸" } else { " " };
-            let hl = if i == app.slash_index { ACCENT } else { CYAN };
-            overlay_lines.push(format!(
-                " {hl}{marker} {:<14}{RESET} {DIM}{}{RESET}",
-                cmd.name, cmd.description
-            ));
+        if !matches.is_empty() {
+            let max_rows = 8usize;
+            let sel = app.slash_index.min(matches.len() - 1);
+            let start = sel
+                .saturating_sub(max_rows / 2)
+                .min(matches.len().saturating_sub(max_rows));
+            let end = (start + max_rows).min(matches.len());
+            let name_w = matches[start..end]
+                .iter()
+                .map(|m| m.name.len())
+                .max()
+                .unwrap_or(14)
+                .clamp(14, 34);
+            for (offset, cmd) in matches[start..end].iter().enumerate() {
+                let i = start + offset;
+                let marker = if i == sel { "▸" } else { " " };
+                let hl = if i == sel { ACCENT } else { CYAN };
+                overlay_lines.push(format!(
+                    " {hl}{marker} {:<name_w$}{RESET} {DIM}{}{RESET}",
+                    cmd.name, cmd.description
+                ));
+            }
         }
     }
 
@@ -96,7 +126,7 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
         truncate_chars(&composer_text, w.saturating_sub(prompt_prefix.len() + 1))
     );
     let footer = format!(
-        "{DIM}Enter submit/fold · / commands · Ctrl+H thinking ({}) · Ctrl+C cancel/quit{RESET}",
+        "{DIM}Enter submit/fold · / commands · Ctrl+P models · Ctrl+H thinking ({}) · Ctrl+C cancel/quit{RESET}",
         if app.thinking_visible { "on" } else { "off" }
     );
 

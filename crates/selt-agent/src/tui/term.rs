@@ -21,6 +21,7 @@ pub enum TuiKey {
     PageDown,
     CtrlC,
     CtrlD,
+    ModelPicker,
     ToggleThinking,
     Paste(String),
 }
@@ -193,6 +194,10 @@ impl KeyDecoder {
                 0x04 => {
                     self.buf.drain(..1);
                     keys.push(TuiKey::CtrlD);
+                }
+                0x10 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::ModelPicker);
                 }
                 0x20..=0x7e => {
                     self.buf.drain(..1);

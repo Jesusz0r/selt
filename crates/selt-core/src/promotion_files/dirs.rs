@@ -203,19 +203,19 @@ fn prepare_directory(
                         "promotion prepare component {index} is not a directory"
                     ));
                 }
-                if let Some(expected) = expected_missing_at {
-                    if index >= expected {
-                        return Err(format!(
-                            "promotion prepare component {index} was expected to be missing"
-                        ));
-                    }
+                if let Some(expected) = expected_missing_at
+                    && index >= expected
+                {
+                    return Err(format!(
+                        "promotion prepare component {index} was expected to be missing"
+                    ));
                 }
-                if let Some(expected) = expected_chain.get(index) {
-                    if next_identity.dev != expected.dev || next_identity.ino != expected.ino {
-                        return Err(format!(
-                            "promotion prepare component {index} identity mismatch"
-                        ));
-                    }
+                if let Some(expected) = expected_chain.get(index)
+                    && (next_identity.dev != expected.dev || next_identity.ino != expected.ino)
+                {
+                    return Err(format!(
+                        "promotion prepare component {index} identity mismatch"
+                    ));
                 }
                 chain.push(next_identity);
                 current = next;
@@ -242,12 +242,12 @@ fn prepare_directory(
                         "promotion prepare component {index} is missing: {error}"
                     ));
                 }
-                if let Some(expected) = expected_missing_at {
-                    if (first_missing && index != expected) || index < expected {
-                        return Err(format!(
-                            "promotion prepare component {index} changed before expected missing tail"
-                        ));
-                    }
+                if let Some(expected) = expected_missing_at
+                    && ((first_missing && index != expected) || index < expected)
+                {
+                    return Err(format!(
+                        "promotion prepare component {index} changed before expected missing tail"
+                    ));
                 }
                 promotion_mkdir_at(current.as_raw_fd(), component, 0o700).map_err(
                     |mkdir_error| {
@@ -288,10 +288,10 @@ fn prepare_directory(
             }
         }
     }
-    if let Some(expected) = expected_missing_at {
-        if missing_at != Some(expected) {
-            return Err("promotion prepare missing-tail identity changed".to_string());
-        }
+    if let Some(expected) = expected_missing_at
+        && missing_at != Some(expected)
+    {
+        return Err("promotion prepare missing-tail identity changed".to_string());
     }
     let identity = stat_file(&current)
         .map_err(|error| format!("fstat promotion prepared directory failed: {error}"))?;

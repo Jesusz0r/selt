@@ -127,9 +127,9 @@ pub(crate) fn open_promotion_bound_root_values(
     let expected = expected.ok_or_else(|| {
         format!("{path_field} requires a previously trusted identity or capability")
     })?;
-    let directory = open_promotion_absolute_directory(&requested_path, path_field)?;
+    let directory = open_promotion_absolute_directory(requested_path, path_field)?;
     promotion_directory_identity_matches(&directory, expected, path_field)?;
-    let token = issue_promotion_root_capability(&requested_path, expected)?;
+    let token = issue_promotion_root_capability(requested_path, expected)?;
     Ok((directory, expected, token))
 }
 

@@ -1,9 +1,12 @@
 //! Native interactive full-screen TUI for `selt-agent` (`v0.1.80:agent-core/tui`).
 
+pub mod auth_flow;
 pub mod commands;
+pub mod ops;
 pub mod render;
 pub mod state;
 pub mod term;
+mod workers;
 
 use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
@@ -13,26 +16,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+use selt_shared::permissions::AgentPermissionMode;
 
 use crate::auth::{AuthStore, default_auth_path};
-use crate::engine::{AgentConfig, AgentEngine, EngineEvent};
+use crate::catalog::{
+    format_model_banner, load_authenticated_catalogs, load_provider_models, parse_model_switch,
+};
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
 use crate::models::{EffortLevel, fallback_context_window};
-use crate::protocol::client::UreqProviderClient;
-use crate::providers::{
-    HeaderOptions, ProviderId, provider_definition, provider_headers, provider_protocol,
-};
+use crate::permissions::{PermissionDecision, evaluate_bash_permission};
+use crate::providers::{ProviderId, provider_definition};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
+use workers::{
+    BgWorkerMsg, spawn_bang_bg, spawn_oauth_login_bg, spawn_provider_catalog_fetch,
+    spawn_turn_worker, submit_or_queue_prompt,
+};
 
+pub use crate::tui::auth_flow::{
+    ParsedAuthCmd, login_picker_items, parse_auth_command, run_logout,
+};
 pub use crate::tui::commands::{
-    SLASH_COMMANDS, SlashCommand, SlashOutcome, apply_choice_selection, execute_slash_command,
-    filter_slash_commands, save_api_key_credential,
+    SLASH_COMMANDS, SlashCommand, SlashOutcome, apply_choice_selection, apply_list_models,
+    apply_model_switch, execute_slash_command, filter_slash_commands, parse_bang_command,
+    plan_slash_submit, save_api_key_credential, skill_slash_submit,
+};
+pub use crate::tui::ops::{
+    apply_resume_session, bang_command_context, format_doctor, format_permissions_status,
+    load_project_permission_rules, persist_bang_to_session, run_compact_session,
 };
 pub use crate::tui::render::render_frame;
 pub use crate::tui::state::{
-    ChoiceItem, ChoiceKind, ChoiceOverlay, TranscriptEntry, TuiAction, TuiApp, TuiSessionConfig,
+    ChoiceItem, ChoiceKind, ChoiceOverlay, SlashPickerItem, TranscriptEntry, TuiAction, TuiApp,
+    TuiSessionConfig,
 };
 pub use crate::tui::term::{KeyDecoder, RawTerminalGuard, TuiKey, parse_key_bytes, terminal_size};
 
@@ -60,17 +76,6 @@ pub fn emit_bash_intervention(sidecar: &SidecarWriter, request_id: &str, command
     sidecar.emit_intervention_requested(request_id, &summary, &["Approve once", "Deny"], false);
 }
 
-enum BgWorkerMsg {
-    EngineEvent(EngineEvent),
-    Finished(Result<(u64, u64, Option<f64>, String, String), String>),
-    PromptBashApproval {
-        request_id: String,
-        command: String,
-        reason: String,
-        reply: mpsc::Sender<bool>,
-    },
-}
-
 /// Run the full-screen ANSI TUI event loop on the current POSIX TTY (or return a clean message if non-TTY).
 pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
     let _guard = RawTerminalGuard::enter();
@@ -86,9 +91,10 @@ pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
         .provider_override
         .or_else(|| auth_store.first_authenticated_provider(env_lookup));
     let model = opts.model_override.clone().unwrap_or_else(|| {
-        provider
-            .map(|p| provider_definition(p).default_models.main.to_string())
-            .unwrap_or_else(|| "claude-sonnet-5".to_string())
+        provider_definition(provider.unwrap_or(ProviderId::Anthropic))
+            .default_models
+            .main
+            .to_string()
     });
     let context_window = provider
         .map(|p| fallback_context_window(p, &model))
@@ -116,25 +122,10 @@ pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
     });
 
     if opts.resume {
-        match bundle.replay(None) {
-            Ok(replayed) => {
-                app.push_system(
-                    format!(
-                        "Resumed session ({} stored messages).",
-                        replayed.messages.len()
-                    ),
-                    false,
-                );
-            }
-            Err(err) => {
-                let stamp = now_ms();
-                let _ = bundle.quarantine_bad(stamp);
-                app.push_system(
-                    format!("Replay failed ({err}); quarantined bad bundle."),
-                    true,
-                );
-            }
-        }
+        ops::apply_resume_session(&mut app, &bundle, now_ms());
+    } else if app.provider.is_none() {
+        app.composer = "/login".to_string();
+        app.cursor_chars = app.composer.chars().count();
     }
 
     let sidecar = SidecarWriter::new(
@@ -183,6 +174,24 @@ fn run_tui_loop(
     });
 
     let (bg_tx, bg_rx) = mpsc::channel::<BgWorkerMsg>();
+    {
+        let auth_bg = auth_store.clone();
+        let tx_boot = bg_tx.clone();
+        std::thread::spawn(move || {
+            let (catalogs, _errors) = load_authenticated_catalogs(
+                &auth_bg,
+                |k| std::env::var(k).ok(),
+                &BTreeMap::new(),
+                true,
+            );
+            let _ = tx_boot.send(BgWorkerMsg::CatalogLoaded {
+                catalogs,
+                errors: Vec::new(),
+                list_query: None,
+                banner_provider: None,
+            });
+        });
+    }
     let mut decoder = KeyDecoder::default();
     let mut active_cancel: Option<Arc<AtomicBool>> = None;
     let mut pending_bash_replies: BTreeMap<String, mpsc::Sender<bool>> = BTreeMap::new();
@@ -246,6 +255,10 @@ fn run_tui_loop(
                     if let Some(h) = worker_handle.take() {
                         let _ = h.join();
                     }
+                    if app.single_turn_plan {
+                        app.plan_mode = false;
+                        app.single_turn_plan = false;
+                    }
                     match res {
                         Ok((tin, tout, cache, status, crit)) => {
                             app.tokens_in = app.tokens_in.saturating_add(tin);
@@ -257,6 +270,90 @@ fn run_tui_loop(
                         }
                         Err(e) => app.push_system(format!("Error: {e}"), true),
                     }
+                    if let Some(next_prompt) = app.dequeue_prompt() {
+                        spawn_turn_worker(
+                            app,
+                            next_prompt,
+                            auth_store,
+                            opts,
+                            &bg_tx,
+                            &mut active_cancel,
+                            &mut worker_handle,
+                        );
+                    }
+                }
+                BgWorkerMsg::OauthStatus(line) => {
+                    app.push_system(line, false);
+                }
+                BgWorkerMsg::OauthFinished { provider, result } => {
+                    app.busy = false;
+                    active_cancel = None;
+                    match result {
+                        Ok(summary) => {
+                            app.provider = Some(provider);
+                            app.model = provider_definition(provider)
+                                .default_models
+                                .main
+                                .to_string();
+                            app.context_window = fallback_context_window(provider, &app.model);
+                            app.push_system(summary, false);
+                            spawn_provider_catalog_fetch(auth_store, provider, &bg_tx);
+                        }
+                        Err(e) => app.push_system(format!("Login failed: {e}"), true),
+                    }
+                }
+                BgWorkerMsg::BangFinished { cmd, ok, output } => {
+                    app.busy = false;
+                    active_cancel = None;
+                    let _ = ops::persist_bang_to_session(bundle, &cmd, &output);
+                    app.entries.push(TranscriptEntry::Tool {
+                        name: "!".to_string(),
+                        path: Some(cmd),
+                        output,
+                        ok,
+                        expanded: true,
+                    });
+                }
+                BgWorkerMsg::CatalogLoaded {
+                    catalogs,
+                    errors,
+                    list_query,
+                    banner_provider,
+                } => {
+                    if let Some(query) = list_query {
+                        apply_list_models(app, &query, catalogs, errors);
+                    } else {
+                        for (prov, list) in catalogs {
+                            app.catalogs.insert(prov, list);
+                        }
+                        if let Some(prov) = banner_provider
+                            && let Some(list) = app.catalogs.get(&prov)
+                            && !list.is_empty()
+                            && app.provider == Some(prov)
+                        {
+                            app.push_system(format_model_banner(list, &app.model), false);
+                        }
+                        if let Some(p) = app.provider {
+                            app.context_window = crate::catalog::catalog_context_or_fallback(
+                                p,
+                                &app.model,
+                                &app.catalogs,
+                            );
+                        }
+                    }
+                }
+                BgWorkerMsg::ModelSwitchPrepared { raw_arg, fetched } => {
+                    let mut fetched_opt = fetched;
+                    apply_model_switch(
+                        app,
+                        &raw_arg,
+                        auth_store,
+                        &|k| std::env::var(k).ok(),
+                        |prov| match fetched_opt.take() {
+                            Some((p, res)) if p == prov => res,
+                            _ => Err("catalog fetch unavailable".to_string()),
+                        },
+                    );
                 }
             }
         }
@@ -321,6 +418,8 @@ fn run_tui_loop(
                                 format!("Saved API key for {}.", provider.as_str()),
                                 false,
                             );
+                            app.catalogs.remove(&provider);
+                            spawn_provider_catalog_fetch(auth_store, provider, &bg_tx);
                         }
                         Err(e) => app.push_system(format!("Login failed: {e}"), true),
                     }
@@ -334,174 +433,209 @@ fn run_tui_loop(
                     }
                 }
                 TuiAction::SelectChoice { kind, value } => {
-                    if let Some(commands::json_marker::ChoiceEffect::BashApproval {
-                        request_id,
-                        approved,
-                    }) = apply_choice_selection(app, kind, &value)
-                    {
-                        sidecar.emit_intervention_resolved(&request_id);
-                        if let Some(tx) = pending_bash_replies.remove(&request_id) {
-                            let _ = tx.send(approved);
+                    match apply_choice_selection(app, kind, &value) {
+                        Some(commands::json_marker::ChoiceEffect::BashApproval {
+                            request_id,
+                            approved,
+                        }) => {
+                            sidecar.emit_intervention_resolved(&request_id);
+                            if let Some(tx) = pending_bash_replies.remove(&request_id) {
+                                let _ = tx.send(approved);
+                            }
                         }
+                        Some(commands::json_marker::ChoiceEffect::LogoutProvider(pid)) => {
+                            match auth_flow::run_logout(auth_store, pid) {
+                                Ok(summary) => {
+                                    app.catalogs.remove(&pid);
+                                    if app.provider == Some(pid) {
+                                        app.provider = None;
+                                    }
+                                    app.push_system(summary, false);
+                                }
+                                Err(e) => app.push_system(format!("Logout failed: {e}"), true),
+                            }
+                        }
+                        Some(commands::json_marker::ChoiceEffect::StartOauthLogin {
+                            provider,
+                            mode,
+                        }) => {
+                            spawn_oauth_login_bg(
+                                app,
+                                auth_store,
+                                provider,
+                                mode,
+                                &bg_tx,
+                                &mut active_cancel,
+                            );
+                        }
+                        Some(commands::json_marker::ChoiceEffect::BangApproval {
+                            command,
+                            approved,
+                        }) => {
+                            if approved {
+                                spawn_bang_bg(app, command, &opts.cwd, &bg_tx, &mut active_cancel);
+                            } else {
+                                app.push_system("(bash denied)", true);
+                            }
+                        }
+                        None => {}
                     }
                 }
                 TuiAction::RunSlash(line) => {
                     match execute_slash_command(app, &line, auth_store, bundle, &opts.cwd) {
-                        SlashOutcome::Handled => {}
+                        SlashOutcome::Handled | SlashOutcome::ClearSession => {}
                         SlashOutcome::Quit => return Ok(()),
-                        SlashOutcome::ClearSession => {}
-                        SlashOutcome::CompactNow => {
-                            app.push_system(
-                                "Context compaction applies at next turn boundary.",
-                                false,
+                        SlashOutcome::StartOauthLogin { provider, mode } => {
+                            spawn_oauth_login_bg(
+                                app,
+                                auth_store,
+                                provider,
+                                mode,
+                                &bg_tx,
+                                &mut active_cancel,
                             );
                         }
-                        SlashOutcome::StartSkillPrompt(p) => {
-                            if !app.busy {
-                                spawn_turn_worker(
-                                    app,
-                                    p,
-                                    auth_store,
-                                    opts,
-                                    &bg_tx,
-                                    &mut active_cancel,
-                                    &mut worker_handle,
+                        SlashOutcome::LogoutProvider(_) => {}
+                        SlashOutcome::ListModels { refresh, query } => {
+                            let auth_bg = auth_store.clone();
+                            let existing = app.catalogs.clone();
+                            let tx_cat = bg_tx.clone();
+                            std::thread::spawn(move || {
+                                let force = refresh || existing.is_empty();
+                                let (catalogs, errors) = load_authenticated_catalogs(
+                                    &auth_bg,
+                                    |k| std::env::var(k).ok(),
+                                    &existing,
+                                    force,
                                 );
+                                let _ = tx_cat.send(BgWorkerMsg::CatalogLoaded {
+                                    catalogs,
+                                    errors,
+                                    list_query: Some(query),
+                                    banner_provider: None,
+                                });
+                            });
+                        }
+                        SlashOutcome::SwitchModel(raw_arg) => {
+                            let env_fn = |k: &str| std::env::var(k).ok();
+                            let needs_bg = parse_model_switch(&raw_arg, app.provider).is_some_and(
+                                |(next_prov, _)| {
+                                    app.provider != Some(next_prov)
+                                        && !app.catalogs.contains_key(&next_prov)
+                                        && auth_store.resolve_credential(next_prov, env_fn).is_ok()
+                                },
+                            );
+                            if needs_bg {
+                                let (next_prov, _) =
+                                    parse_model_switch(&raw_arg, app.provider).unwrap();
+                                let auth_bg = auth_store.clone();
+                                let tx_sw = bg_tx.clone();
+                                std::thread::spawn(move || {
+                                    let res = load_provider_models(&auth_bg, next_prov, |k| {
+                                        std::env::var(k).ok()
+                                    });
+                                    let _ = tx_sw.send(BgWorkerMsg::ModelSwitchPrepared {
+                                        raw_arg,
+                                        fetched: Some((next_prov, res)),
+                                    });
+                                });
+                            } else {
+                                let existing = app.catalogs.clone();
+                                apply_model_switch(app, &raw_arg, auth_store, &env_fn, |prov| {
+                                    Ok(existing.get(&prov).cloned().unwrap_or_default())
+                                });
+                                let _ = ops::persist_route_settings(
+                                    bundle,
+                                    app.provider,
+                                    &app.model,
+                                    app.effort,
+                                );
+                            }
+                        }
+                        SlashOutcome::ResetPermissions => {
+                            let _ = ops::clear_project_permission_rules(&opts.cwd);
+                        }
+                        SlashOutcome::ResumeSession => {
+                            if app.entries.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    TranscriptEntry::User { .. }
+                                        | TranscriptEntry::Assistant { .. }
+                                )
+                            }) {
+                                app.push_system(
+                                    "(session already live — /resume only on a fresh engine)",
+                                    true,
+                                );
+                            } else {
+                                ops::apply_resume_session(app, bundle, now_ms());
+                            }
+                        }
+                        SlashOutcome::CompactNow => {
+                            ops::run_compact_session(app, bundle);
+                        }
+                        SlashOutcome::StartSkillPrompt(p) => {
+                            submit_or_queue_prompt(
+                                app,
+                                p,
+                                auth_store,
+                                opts,
+                                &bg_tx,
+                                &mut active_cancel,
+                                &mut worker_handle,
+                            );
+                        }
+                    }
+                }
+                TuiAction::RunBang(cmd) => {
+                    if app.busy {
+                        app.push_system("(engine busy)", true);
+                    } else if app.plan_mode {
+                        app.push_system("(bash is disabled in read-only /plan mode)", true);
+                    } else {
+                        let rules = ops::load_project_permission_rules(&opts.cwd);
+                        match evaluate_bash_permission(app.permission_mode, &rules, &cmd) {
+                            PermissionDecision::Allow => {
+                                spawn_bang_bg(app, cmd, &opts.cwd, &bg_tx, &mut active_cancel);
+                            }
+                            PermissionDecision::Prompt(reason) => {
+                                app.choice = Some(ChoiceOverlay {
+                                    kind: ChoiceKind::BangApproval {
+                                        command: cmd.clone(),
+                                    },
+                                    prompt: format!("Approve bash? ({reason}): {cmd}"),
+                                    items: vec![
+                                        ChoiceItem {
+                                            label: "Approve once".into(),
+                                            value: "approve".into(),
+                                            description: "Execute command and save output".into(),
+                                        },
+                                        ChoiceItem {
+                                            label: "Deny".into(),
+                                            value: "deny".into(),
+                                            description: "Refuse execution".into(),
+                                        },
+                                    ],
+                                    selected: 0,
+                                });
                             }
                         }
                     }
                 }
                 TuiAction::SubmitPrompt(prompt) => {
-                    if app.busy {
-                        app.push_system("Agent is working; press Ctrl+C to interrupt.", true);
-                    } else {
-                        spawn_turn_worker(
-                            app,
-                            prompt,
-                            auth_store,
-                            opts,
-                            &bg_tx,
-                            &mut active_cancel,
-                            &mut worker_handle,
-                        );
-                    }
+                    submit_or_queue_prompt(
+                        app,
+                        prompt,
+                        auth_store,
+                        opts,
+                        &bg_tx,
+                        &mut active_cancel,
+                        &mut worker_handle,
+                    );
                 }
             }
         }
     }
-}
-
-fn spawn_turn_worker(
-    app: &mut TuiApp,
-    prompt: String,
-    auth_store: &AuthStore,
-    opts: &InteractiveLaunchOpts,
-    bg_tx: &mpsc::Sender<BgWorkerMsg>,
-    active_cancel: &mut Option<Arc<AtomicBool>>,
-    worker_handle: &mut Option<std::thread::JoinHandle<()>>,
-) {
-    let Some(provider) = app.provider else {
-        app.push_system("No active provider. Run /login first.", true);
-        return;
-    };
-    let env_lookup = |k: &str| std::env::var(k).ok();
-    let auth = match auth_store.resolve_credential(provider, env_lookup) {
-        Ok(a) => a,
-        Err(e) => {
-            app.push_system(format!("Credential error: {e}"), true);
-            return;
-        }
-    };
-
-    app.push_user(&prompt);
-    app.busy = true;
-    let cancel = Arc::new(AtomicBool::new(false));
-    *active_cancel = Some(Arc::clone(&cancel));
-
-    let model = app.model.clone();
-    let effort = app.effort;
-    let perm_mode = app.permission_mode;
-    let plan_mode = app.plan_mode;
-    let cwd = app.cwd.clone();
-    let session_id = opts.session_id.clone();
-    let bundle_dir = opts.session_bundle_dir.clone();
-    let sidecar_dir = opts.sidecar_events_dir.clone();
-    let terminal_id = opts.terminal_id.clone();
-    let generation = opts.generation;
-    let user_agents_path = opts.user_agents_path.clone();
-    let user_skill_dir = opts.user_skill_dir.clone();
-    let tx = bg_tx.clone();
-
-    let req_seq = std::sync::atomic::AtomicU64::new(1);
-    let tx_hook = bg_tx.clone();
-    let approve_bash = Arc::new(move |command: &str, reason: &str| {
-        let req_id = format!("req-{}", req_seq.fetch_add(1, Ordering::Relaxed));
-        let (r_tx, r_rx) = mpsc::channel();
-        if tx_hook
-            .send(BgWorkerMsg::PromptBashApproval {
-                request_id: req_id,
-                command: command.to_string(),
-                reason: reason.to_string(),
-                reply: r_tx,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        r_rx.recv().unwrap_or(false)
-    });
-
-    *worker_handle = Some(std::thread::spawn(move || {
-        let proto = provider_protocol(provider, &model, None);
-        let headers = provider_headers(
-            provider,
-            &auth.token,
-            &HeaderOptions {
-                env_name: auth.env_name,
-                account_id: None,
-                session_id: Some(session_id.clone()),
-                protocol: Some(proto),
-            },
-        );
-        let mut engine = AgentEngine::new(
-            AgentConfig {
-                provider,
-                model,
-                cwd,
-                user_agents_path,
-                user_skill_dir,
-                session_id,
-                session_bundle: SessionBundle::new(bundle_dir),
-                sidecar: SidecarWriter::new(sidecar_dir, terminal_id, generation),
-                effort,
-                max_tokens: 8192,
-                context_window: None,
-                permission_mode: perm_mode,
-                permission_rules: ProjectPermissionRules::default(),
-                plan_mode,
-                read_only: false,
-                worldline_candidate: false,
-                approve_bash: Some(approve_bash),
-                cancel,
-            },
-            UreqProviderClient::new(provider, auth.base_url, headers),
-        );
-        let _ = engine.replay_existing();
-        let res = engine
-            .run_prompt(&prompt, None, &mut |ev| {
-                let _ = tx.send(BgWorkerMsg::EngineEvent(ev));
-            })
-            .map(|s| {
-                (
-                    s.total_input_tokens,
-                    s.total_output_tokens,
-                    s.cache_share,
-                    s.status,
-                    s.critical_class.unwrap_or_default(),
-                )
-            });
-        let _ = tx.send(BgWorkerMsg::Finished(res));
-    }));
 }
 
 fn now_ms() -> u64 {

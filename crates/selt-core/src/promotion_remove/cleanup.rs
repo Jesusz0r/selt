@@ -436,10 +436,7 @@ pub(crate) fn create_promotion_quarantine_container(
             io::Error::last_os_error()
         ));
     }
-    let usage = match promotion_quarantine_usage(&grandparent) {
-        Ok(usage) => usage,
-        Err(error) => return Err(error),
-    };
+    let usage = promotion_quarantine_usage(&grandparent)?;
     if expected_entries > PROMOTION_QUARANTINE_MAX_ENTRIES.saturating_sub(usage.entries)
         || expected_bytes > PROMOTION_QUARANTINE_MAX_BYTES.saturating_sub(usage.bytes)
         || expected_work_bytes > PROMOTION_DIRECTORY_MAX_NAME_BYTES.saturating_sub(usage.work_bytes)

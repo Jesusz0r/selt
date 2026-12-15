@@ -255,10 +255,10 @@ pub(crate) fn op_promotion_bound_root_transaction(req: &Value) -> Result<Value, 
         {
             return Err("promotion root state is bound to a different parent or path".to_string());
         }
-        if let Some(requested) = expected {
-            if requested != state.root {
-                return Err("promotion root state identity mismatch".to_string());
-            }
+        if let Some(requested) = expected
+            && requested != state.root
+        {
+            return Err("promotion root state identity mismatch".to_string());
         }
         expected = Some(state.root);
         if state.kind == PromotionRootStateKind::Bound {
@@ -327,10 +327,10 @@ pub(crate) fn op_promotion_bound_root_transaction(req: &Value) -> Result<Value, 
         Err(error) => return Err(format!("open promotion root {name} failed: {error}")),
     };
     let root_identity = promotion_owned_directory(&directory, "root", marker.is_some())?;
-    if let Some(expected) = expected {
-        if root_identity.dev != expected.dev || root_identity.ino != expected.ino {
-            return Err("promotion root identity changed while binding".to_string());
-        }
+    if let Some(expected) = expected
+        && (root_identity.dev != expected.dev || root_identity.ino != expected.ino)
+    {
+        return Err("promotion root identity changed while binding".to_string());
     }
     if created {
         // Make the newly allocated leaf durable before publishing any
@@ -416,10 +416,10 @@ pub(crate) fn op_promotion_bound_root_transaction(req: &Value) -> Result<Value, 
         }
         let validated_identity =
             promotion_validate_marker(&directory, marker_name, content, *mode)?;
-        if let Some(created_identity) = created_identity {
-            if created_identity != validated_identity {
-                return Err("retained root marker changed after creation".to_string());
-            }
+        if let Some(created_identity) = created_identity
+            && created_identity != validated_identity
+        {
+            return Err("retained root marker changed after creation".to_string());
         }
         promotion_test_pause(req, "retained-root-marker-validated")?;
         Some(validated_identity)

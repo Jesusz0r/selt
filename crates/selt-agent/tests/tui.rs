@@ -1,6 +1,7 @@
 //! Block 4C unit tests for native `selt-agent` TUI rendering, key decoding,
 //! folding, slash commands, masked `/login`, and bash intervention sidecar events.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,18 +9,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use selt_shared::permissions::AgentPermissionMode;
 
 use selt_agent::auth::{AuthStore, CredentialSource};
+use selt_agent::catalog::ModelInfo;
 use selt_agent::engine::EngineEvent;
 use selt_agent::front_matter::{FrontMatterDiagnostics, InstructionLoad};
 use selt_agent::models::EffortLevel;
-use selt_agent::providers::ProviderId;
+use selt_agent::providers::{LoginMode, ProviderId};
 use selt_agent::session::{
     MessageRole, ReplayContent, ReplayMessage, SessionBundle, StoredSessionRecord,
 };
 use selt_agent::sidecar::SidecarWriter;
+use selt_agent::skills::SkillIndexSkill;
 use selt_agent::tui::{
-    ChoiceItem, ChoiceKind, ChoiceOverlay, SlashOutcome, TranscriptEntry, TuiAction, TuiApp,
-    TuiKey, TuiSessionConfig, apply_choice_selection, emit_bash_intervention,
-    execute_slash_command, parse_key_bytes, render_frame, save_api_key_credential,
+    ChoiceItem, ChoiceKind, ChoiceOverlay, ParsedAuthCmd, SlashOutcome, TranscriptEntry, TuiAction,
+    TuiApp, TuiKey, TuiSessionConfig, apply_choice_selection, apply_list_models,
+    apply_model_switch, apply_resume_session, emit_bash_intervention, execute_slash_command,
+    parse_auth_command, parse_bang_command, parse_key_bytes, persist_bang_to_session, render_frame,
+    run_compact_session, run_logout, save_api_key_credential,
 };
 
 static TUI_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -189,10 +194,10 @@ fn tui_slash_commands_secret_login_and_permission_sidecar_picker() {
         execute_slash_command(&mut app, "/doctor", &auth_store, &bundle, dir.path()),
         SlashOutcome::Handled
     );
-    assert!(app.entries.iter().any(|e| matches!(
-        e,
-        TranscriptEntry::System { text, .. } if text.contains("user_instructions: loaded")
-    )));
+    assert!(matches!(
+        app.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text.contains("User AGENTS.md: loaded")
+    ));
 
     // `/permissions` opens arrow-key choice overlay and Down+Enter switches Ask -> Dangerous.
     execute_slash_command(&mut app, "/permissions", &auth_store, &bundle, dir.path());
@@ -282,4 +287,519 @@ fn tui_slash_commands_secret_login_and_permission_sidecar_picker() {
     // Narrow split pane (58 cols x 44 rows) fills full vertical height with zero wrapping.
     let narrow_frame = render_frame(&app, 58, 44);
     assert_eq!(narrow_frame.matches("\r\n").count(), 43);
+}
+
+#[test]
+fn tui_slash_command_parity_covers_new_resume_plan_skills_logout_mcp_and_bang() {
+    let dir = TempDir::new("slash-parity");
+    let auth_store = AuthStore::new(dir.path().join("auth.json"));
+    save_api_key_credential(&auth_store, ProviderId::OpenAi, "sk-openai").unwrap();
+    fs::write(
+        dir.path().join(".mcp.json"),
+        r#"{"mcpServers":{"filesystem":{},"github":{}}}"#,
+    )
+    .unwrap();
+    let skill_path = dir.path().join("SKILL.md");
+    fs::write(&skill_path, "# Demo\n").unwrap();
+
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut app = demo_app(dir.path().to_path_buf());
+    app.skills.push(SkillIndexSkill {
+        name: "review-diff".into(),
+        description: "Review git diff".into(),
+        abs_path: skill_path.clone(),
+        root_dir: dir.path().to_path_buf(),
+        rel_path: "SKILL.md".into(),
+        paths: Vec::new(),
+    });
+
+    // `/plan <request>` enables plan_mode and returns Plan Board prompt.
+    match execute_slash_command(
+        &mut app,
+        "/plan refactor auth",
+        &auth_store,
+        &bundle,
+        dir.path(),
+    ) {
+        SlashOutcome::StartSkillPrompt(p) => {
+            assert!(p.contains("Write a Plan Board list"));
+            assert!(p.contains("refactor auth"));
+        }
+        other => panic!("expected StartSkillPrompt, got {other:?}"),
+    }
+    assert!(app.plan_mode);
+
+    // `/skills <name> <req>` and direct `/<name> <req>` both resolve cleanly.
+    match execute_slash_command(
+        &mut app,
+        "/skills review-diff check errors",
+        &auth_store,
+        &bundle,
+        dir.path(),
+    ) {
+        SlashOutcome::StartSkillPrompt(p) => {
+            assert!(p.contains("review-diff"));
+            assert!(p.contains("check errors"));
+        }
+        other => panic!("expected StartSkillPrompt, got {other:?}"),
+    }
+    match execute_slash_command(
+        &mut app,
+        "/review-diff quick pass",
+        &auth_store,
+        &bundle,
+        dir.path(),
+    ) {
+        SlashOutcome::StartSkillPrompt(p) => {
+            assert!(p.contains("review-diff"));
+            assert!(p.contains("quick pass"));
+        }
+        other => panic!("expected StartSkillPrompt, got {other:?}"),
+    }
+
+    // `/resume` and `/permissions reset` and `/new`.
+    assert_eq!(
+        execute_slash_command(&mut app, "/resume", &auth_store, &bundle, dir.path()),
+        SlashOutcome::ResumeSession
+    );
+    assert_eq!(
+        execute_slash_command(
+            &mut app,
+            "/permissions reset",
+            &auth_store,
+            &bundle,
+            dir.path()
+        ),
+        SlashOutcome::ResetPermissions
+    );
+    assert_eq!(
+        execute_slash_command(&mut app, "/new", &auth_store, &bundle, dir.path()),
+        SlashOutcome::ClearSession
+    );
+
+    // `/models` returns ListModels and filters live catalogs; `/mcp` lists configured servers.
+    assert_eq!(
+        execute_slash_command(
+            &mut app,
+            "/models refresh anthropic",
+            &auth_store,
+            &bundle,
+            dir.path(),
+        ),
+        SlashOutcome::ListModels {
+            refresh: true,
+            query: "anthropic".into(),
+        }
+    );
+    apply_list_models(
+        &mut app,
+        "anthropic",
+        BTreeMap::from([(
+            ProviderId::Anthropic,
+            vec![ModelInfo {
+                id: "claude-sonnet-5-5".into(),
+                name: Some("Claude Sonnet 5.5".into()),
+                context: Some(1_000_000),
+                context_ceiling: None,
+                output_limit: None,
+                supported_endpoints: Vec::new(),
+                reasoning_levels: vec!["low".into(), "high".into()],
+                aliases: Vec::new(),
+                supported_parameters: vec!["tools".into()],
+                reasoning_supported: None,
+            }],
+        )]),
+        Vec::new(),
+    );
+    let last_sys = match app.entries.last() {
+        Some(TranscriptEntry::System { text, .. }) => text.as_str(),
+        _ => "",
+    };
+    assert!(last_sys.contains("anthropic") && last_sys.contains("claude-sonnet-5-5"));
+
+    execute_slash_command(&mut app, "/mcp", &auth_store, &bundle, dir.path());
+    assert!(matches!(
+        app.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text.contains("filesystem") && text.contains("github")
+    ));
+
+    // `/logout` without args opens ChoiceKind::LogoutProvider listing stored OpenAI credential.
+    execute_slash_command(&mut app, "/logout", &auth_store, &bundle, dir.path());
+    let choice = app.choice.as_ref().expect("logout picker");
+    assert_eq!(choice.kind, ChoiceKind::LogoutProvider);
+    assert_eq!(choice.items.len(), 1);
+    assert_eq!(choice.items[0].value, "openai");
+    app.choice = None;
+
+    // `!<cmd>` routes to `TuiAction::RunBang`.
+    assert_eq!(parse_bang_command("!echo hi"), Some("echo hi"));
+    for ch in "!ls -la".chars() {
+        app.handle_key(TuiKey::Char(ch));
+    }
+    assert_eq!(
+        app.handle_key(TuiKey::Enter),
+        TuiAction::RunBang("ls -la".into())
+    );
+}
+
+#[test]
+fn tui_model_and_models_live_catalog_parity() {
+    let dir = TempDir::new("model-parity");
+    let auth_store = AuthStore::new(dir.path().join("auth.json"));
+    save_api_key_credential(&auth_store, ProviderId::Anthropic, "sk-ant").unwrap();
+    save_api_key_credential(&auth_store, ProviderId::OpenAi, "sk-oai").unwrap();
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut app = demo_app(dir.path().to_path_buf());
+    app.model = "claude-sonnet-5-5".into();
+
+    // Empty catalog reports login hint; unmatched query reports no-match message.
+    apply_list_models(&mut app, "", BTreeMap::new(), Vec::new());
+    assert!(matches!(
+        app.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text == "(no model list — run /login)"
+    ));
+
+    // Bare `/model` prints `model <provider>/<model>`.
+    assert_eq!(
+        execute_slash_command(&mut app, "/model", &auth_store, &bundle, dir.path()),
+        SlashOutcome::Handled
+    );
+    assert!(matches!(
+        app.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text == "model anthropic/claude-sonnet-5-5"
+    ));
+
+    // `/models` formats loaded catalogs with `*` marker on active route, hiding toolless from picker.
+    let fetched = BTreeMap::from([
+        (
+            ProviderId::Anthropic,
+            vec![ModelInfo {
+                id: "claude-sonnet-5-5".into(),
+                name: Some("Claude Sonnet 5.5".into()),
+                context: Some(1_000_000),
+                context_ceiling: None,
+                output_limit: None,
+                supported_endpoints: Vec::new(),
+                reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
+                aliases: Vec::new(),
+                supported_parameters: Vec::new(),
+                reasoning_supported: None,
+            }],
+        ),
+        (
+            ProviderId::OpenAi,
+            vec![
+                ModelInfo {
+                    id: "gpt-6.2-sol".into(),
+                    name: Some("GPT-6.2 Sol".into()),
+                    context: Some(1_050_000),
+                    context_ceiling: None,
+                    output_limit: None,
+                    supported_endpoints: Vec::new(),
+                    reasoning_levels: vec!["low".into(), "medium".into(), "high".into()],
+                    aliases: Vec::new(),
+                    supported_parameters: vec!["tools".into()],
+                    reasoning_supported: None,
+                },
+                ModelInfo {
+                    id: "gpt-no-tools".into(),
+                    name: Some("Toolless".into()),
+                    context: Some(128_000),
+                    context_ceiling: None,
+                    output_limit: None,
+                    supported_endpoints: Vec::new(),
+                    reasoning_levels: Vec::new(),
+                    aliases: Vec::new(),
+                    supported_parameters: vec!["temperature".into()],
+                    reasoning_supported: None,
+                },
+            ],
+        ),
+    ]);
+    apply_list_models(&mut app, "", fetched, Vec::new());
+    let listed = match app.entries.last() {
+        Some(TranscriptEntry::System { text, .. }) => text.clone(),
+        other => panic!("expected system text, got {other:?}"),
+    };
+    assert!(listed.contains("* anthropic  claude-sonnet-5-5  Claude Sonnet 5.5"));
+    assert!(listed.contains("  openai     gpt-6.2-sol  GPT-6.2 Sol"));
+    assert!(!listed.contains("gpt-no-tools"));
+
+    // Unmatched query prints `(no models match "...")`.
+    apply_list_models(&mut app, "nonexistent-xyz", BTreeMap::new(), Vec::new());
+    assert!(matches!(
+        app.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text == "(no models match \"nonexistent-xyz\")"
+    ));
+
+    // Ctrl+P opens `/model ` picker; filtering `"sol"` ranks exact substring `openai/gpt-6.2-sol` first.
+    assert_eq!(app.handle_key(TuiKey::ModelPicker), TuiAction::None);
+    assert_eq!(app.composer, "/model ");
+    for ch in "sol".chars() {
+        app.handle_key(TuiKey::Char(ch));
+    }
+    assert_eq!(app.matching_slash()[0].name, "openai/gpt-6.2-sol");
+    assert_eq!(
+        app.handle_key(TuiKey::Enter),
+        TuiAction::RunSlash("/model openai/gpt-6.2-sol".into())
+    );
+
+    // Switching updates provider, model, context_window, and clamps `Max` -> `High` per catalog.
+    app.effort = EffortLevel::Max;
+    assert_eq!(
+        execute_slash_command(
+            &mut app,
+            "/model openai/gpt-6.2-sol",
+            &auth_store,
+            &bundle,
+            dir.path(),
+        ),
+        SlashOutcome::SwitchModel("openai/gpt-6.2-sol".into())
+    );
+    apply_model_switch(
+        &mut app,
+        "openai/gpt-6.2-sol",
+        &auth_store,
+        &|_| None,
+        |_| Ok(Vec::new()),
+    );
+    assert_eq!(app.provider, Some(ProviderId::OpenAi));
+    assert_eq!(app.model, "gpt-6.2-sol");
+    assert_eq!(app.context_window, 1_050_000);
+    assert_eq!(app.effort, EffortLevel::High);
+
+    // Switching to an unauthenticated provider fails without mutating active route.
+    apply_model_switch(&mut app, "xai/grok-4.7", &auth_store, &|_| None, |_| {
+        Ok(Vec::new())
+    });
+    assert_eq!(app.provider, Some(ProviderId::OpenAi));
+    assert_eq!(app.model, "gpt-6.2-sol");
+    assert!(matches!(
+        app.entries.last(),
+        Some(TranscriptEntry::System { text, is_error: true }) if text.contains("no credentials configured for xai")
+    ));
+
+    // Switching to a toolless model emits warning.
+    apply_model_switch(
+        &mut app,
+        "openai/gpt-no-tools",
+        &auth_store,
+        &|_| None,
+        |_| Ok(Vec::new()),
+    );
+    assert!(matches!(
+        app.entries.last(),
+        Some(TranscriptEntry::System { text, is_error: true }) if text.contains("does not advertise tool support")
+    ));
+
+    // `/logout openai` clears its cached catalog.
+    execute_slash_command(&mut app, "/logout openai", &auth_store, &bundle, dir.path());
+    assert!(!app.catalogs.contains_key(&ProviderId::OpenAi));
+}
+
+#[test]
+fn tui_full_command_parity_oauth_effort_resume_compact_queue_and_permissions() {
+    let dir = TempDir::new("full-cmd-parity");
+    let auth_path = dir.path().join("auth.json");
+    let auth_store = AuthStore::new(&auth_path);
+    save_api_key_credential(&auth_store, ProviderId::OpenAi, "sk-oai").unwrap();
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut app = demo_app(dir.path().to_path_buf());
+    app.skills.push(SkillIndexSkill {
+        name: "audit-repo".into(),
+        description: "Inspect architecture".into(),
+        abs_path: dir.path().join("SKILL.md"),
+        root_dir: dir.path().to_path_buf(),
+        rel_path: "SKILL.md".into(),
+        paths: Vec::new(),
+    });
+
+    // `/login openai oauth` resolves to OpenAiCodex Browser flow; `/login anthropic oauth` fails.
+    assert_eq!(
+        parse_auth_command("/login openai oauth"),
+        Ok(ParsedAuthCmd::Login {
+            provider: ProviderId::OpenAiCodex,
+            mode: LoginMode::Browser,
+        })
+    );
+    assert_eq!(
+        execute_slash_command(
+            &mut app,
+            "/login openai oauth",
+            &auth_store,
+            &bundle,
+            dir.path(),
+        ),
+        SlashOutcome::StartOauthLogin {
+            provider: ProviderId::OpenAiCodex,
+            mode: LoginMode::Browser,
+        }
+    );
+    execute_slash_command(
+        &mut app,
+        "/login anthropic oauth",
+        &auth_store,
+        &bundle,
+        dir.path(),
+    );
+    assert!(matches!(
+        app.entries.last(),
+        Some(TranscriptEntry::System { text, is_error: true }) if text.contains("anthropic subscription login")
+    ));
+
+    // Corrupt auth file can be recovered via run_logout.
+    let bad_store = AuthStore::new(dir.path().join("bad-auth.json"));
+    fs::write(bad_store.path(), "{corrupt").unwrap();
+    assert!(
+        run_logout(&bad_store, ProviderId::OpenAi)
+            .unwrap()
+            .contains("discarded unreadable")
+    );
+
+    // Interactive pickers for `/effort `, `/permissions `, `/skills `, `/login `.
+    app.composer = "/effort ".into();
+    assert!(
+        app.matching_slash()
+            .iter()
+            .any(|i| i.submit == "/effort high")
+    );
+    app.composer = "/permissions ".into();
+    assert_eq!(app.matching_slash().len(), 4);
+    app.composer = "/skills aud".into();
+    assert_eq!(app.matching_slash()[0].submit, "/skills audit-repo");
+    app.composer = "/login codex".into();
+    assert!(
+        app.matching_slash()
+            .iter()
+            .any(|i| i.submit == "/login openai oauth")
+    );
+    app.composer.clear();
+
+    // `/permissions` displays `.selt/permissions.json` rules; `/permissions reset` removes the file.
+    fs::create_dir_all(dir.path().join(".selt")).unwrap();
+    let perm_file = dir.path().join(".selt/permissions.json");
+    fs::write(
+        &perm_file,
+        r#"{"bashAllow":["cargo check"],"mcpAllow":[],"previewOrigins":[]}"#,
+    )
+    .unwrap();
+    execute_slash_command(&mut app, "/permissions", &auth_store, &bundle, dir.path());
+    app.choice = None;
+    assert!(app.entries.iter().any(|e| matches!(
+        e,
+        TranscriptEntry::System { text, .. } if text.contains("cargo check")
+    )));
+    execute_slash_command(
+        &mut app,
+        "/permissions reset",
+        &auth_store,
+        &bundle,
+        dir.path(),
+    );
+    assert!(!perm_file.exists());
+
+    // `/effort` reads live catalog reasoning_levels + clamps cleanly.
+    app.catalogs.insert(
+        ProviderId::Anthropic,
+        vec![ModelInfo {
+            id: "claude-sonnet-5-5".into(),
+            name: None,
+            context: Some(1_000_000),
+            context_ceiling: None,
+            output_limit: None,
+            supported_endpoints: Vec::new(),
+            reasoning_levels: vec!["low".into(), "medium".into()],
+            aliases: Vec::new(),
+            supported_parameters: Vec::new(),
+            reasoning_supported: None,
+        }],
+    );
+    app.model = "claude-sonnet-5-5".into();
+    execute_slash_command(&mut app, "/effort high", &auth_store, &bundle, dir.path());
+    assert_eq!(app.effort, EffortLevel::Medium);
+    assert!(matches!(
+        app.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text == "(effort medium; high is unavailable)"
+    ));
+
+    // Seed SessionBundle -> `/resume` restores messages, route, effort, and token estimate; `/compact` writes revisions.
+    let big_tool_out = "x".repeat(4000);
+    bundle
+        .append_record(&StoredSessionRecord::Settings {
+            storage_seq: 1,
+            effort: "low".into(),
+            model: Some("openai/gpt-6.2-sol".into()),
+        })
+        .unwrap();
+    for i in 0..4u64 {
+        let base = 2 + i * 2;
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: base,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Text(format!("turn {i}")),
+                    sseq: base,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: base + 1,
+                message: ReplayMessage {
+                    role: MessageRole::Assistant,
+                    content: ReplayContent::Blocks(vec![serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": format!("t{i}"),
+                        "content": big_tool_out,
+                    })]),
+                    sseq: base + 1,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+    }
+    let mut fresh = demo_app(dir.path().to_path_buf());
+    apply_resume_session(&mut fresh, &bundle, 10);
+    assert_eq!(fresh.provider, Some(ProviderId::OpenAi));
+    assert_eq!(fresh.model, "gpt-6.2-sol");
+    assert_eq!(fresh.effort, EffortLevel::Low);
+    assert!(fresh.estimated_context_tokens > 0);
+    assert!(
+        fresh
+            .entries
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::User { text } if text == "turn 0"))
+    );
+
+    run_compact_session(&mut fresh, &bundle);
+    assert!(matches!(
+        fresh.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text.starts_with("(compacted")
+    ));
+
+    // `persist_bang_to_session` appends `<local-shell-command>` context into the bundle.
+    persist_bang_to_session(&bundle, "pwd", "/tmp\n").unwrap();
+    let after_bang = bundle.replay(None).unwrap();
+    assert!(after_bang.messages.iter().any(|m| matches!(
+        &m.content,
+        ReplayContent::Text(t) if t.contains("<local-shell-command>\npwd\n</local-shell-command>")
+    )));
+
+    // Prompt queue + `/clear` metric reset + `/doctor` format.
+    assert_eq!(fresh.enqueue_prompt("follow up 1".into()), Ok(1));
+    assert_eq!(fresh.enqueue_prompt("follow up 2".into()), Ok(2));
+    assert!(render_frame(&fresh, 100, 24).contains("[queued:2]"));
+    assert_eq!(fresh.dequeue_prompt().as_deref(), Some("follow up 1"));
+    fresh.estimated_context_tokens = 12_345;
+    fresh.last_call_cost_usd = Some(0.42);
+    execute_slash_command(&mut fresh, "/clear", &auth_store, &bundle, dir.path());
+    assert_eq!(fresh.estimated_context_tokens, 0);
+    assert_eq!(fresh.last_call_cost_usd, None);
+    execute_slash_command(&mut fresh, "/doctor", &auth_store, &bundle, dir.path());
+    assert!(matches!(
+        fresh.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text.contains("Doctor (") && text.contains("MCP configured:")
+    ));
 }

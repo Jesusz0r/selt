@@ -156,6 +156,7 @@ pub(crate) fn sync_exact_transaction_ref(
 
 /// Publish the exact transaction ref. A libgit2 error can happen after the
 /// lockfile was renamed into place, so the visible ref is authoritative.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_transaction_ref(
     transaction: &mut StoreObjectTransaction,
     repo: &Repository,

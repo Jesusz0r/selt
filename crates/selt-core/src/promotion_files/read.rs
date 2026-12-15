@@ -171,10 +171,10 @@ fn read_bound_private_file(
     .map_err(|error| format!("open {field} failed: {error}"))?;
     let (identity, bytes) =
         promotion_read_private_bounded_opened(&parent, leaf, file, max_bytes as usize, field)?;
-    if let Some(expected) = expected {
-        if identity.dev != expected.dev || identity.ino != expected.ino {
-            return Err(format!("{field} identity mismatch"));
-        }
+    if let Some(expected) = expected
+        && (identity.dev != expected.dev || identity.ino != expected.ino)
+    {
+        return Err(format!("{field} identity mismatch"));
     }
     Ok((identity, bytes))
 }

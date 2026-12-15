@@ -306,8 +306,7 @@ mod tests {
         let dir = TestTempDir::new("preflight-config");
         let path = dir.join("probe.config");
         fs::write(&path, bytes).expect("write probe config");
-        let config =
-            git2::Config::open(&path).unwrap_or_else(|e| panic!("open probe config: {e}"));
+        let config = git2::Config::open(&path).unwrap_or_else(|e| panic!("open probe config: {e}"));
         (dir, config)
     }
 

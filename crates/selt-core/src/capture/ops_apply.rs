@@ -149,7 +149,9 @@ pub(crate) fn op_apply_state(req: &Value) -> Result<Value, String> {
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let rel = item.as_str().ok_or("preserveRelPaths entry must be a string")?;
+                let rel = item
+                    .as_str()
+                    .ok_or("preserveRelPaths entry must be a string")?;
                 if !is_safe_relative(rel) || has_git_segment(rel) {
                     return Err(format!("unsafe preserveRelPaths entry: {rel}"));
                 }
@@ -400,11 +402,14 @@ mod tests {
         Repository::init(target_dir.path()).expect("init target repo");
         fs::write(target_dir.path().join("stale.txt"), b"remove-me").expect("write stale");
         fs::create_dir_all(target_dir.path().join("target/debug")).expect("create target/debug");
-        fs::write(target_dir.path().join("target/debug/bin"), b"compiled").expect("write target bin");
+        fs::write(target_dir.path().join("target/debug/bin"), b"compiled")
+            .expect("write target bin");
         fs::create_dir_all(target_dir.path().join("packages/app/node_modules/pkg"))
             .expect("create nested node_modules");
         fs::write(
-            target_dir.path().join("packages/app/node_modules/pkg/index.js"),
+            target_dir
+                .path()
+                .join("packages/app/node_modules/pkg/index.js"),
             b"module.exports = 1;\n",
         )
         .expect("write nested package");
@@ -437,14 +442,21 @@ mod tests {
             fs::read(target_dir.path().join("a.txt")).expect("read applied a.txt"),
             b"hello\n"
         );
-        assert!(!target_dir.path().join("stale.txt").exists(), "stale file must be removed");
+        assert!(
+            !target_dir.path().join("stale.txt").exists(),
+            "stale file must be removed"
+        );
         assert_eq!(
             fs::read(target_dir.path().join("target/debug/bin")).expect("target preserved"),
             b"compiled"
         );
         assert_eq!(
-            fs::read(target_dir.path().join("packages/app/node_modules/pkg/index.js"))
-                .expect("nested node_modules preserved"),
+            fs::read(
+                target_dir
+                    .path()
+                    .join("packages/app/node_modules/pkg/index.js")
+            )
+            .expect("nested node_modules preserved"),
             b"module.exports = 1;\n"
         );
 
@@ -462,7 +474,10 @@ mod tests {
                 }),
             ))
             .expect_err("unsafe preserveRelPaths entry must fail closed");
-            assert!(err.contains("unsafe preserveRelPaths"), "unexpected error: {err}");
+            assert!(
+                err.contains("unsafe preserveRelPaths"),
+                "unexpected error: {err}"
+            );
         }
     }
 }

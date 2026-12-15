@@ -1,19 +1,33 @@
 //! TUI application state: transcript folding, two-row status metrics, composer,
 //! secret input masking, slash menu state, and inline arrow-key choice overlay.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 use selt_shared::permissions::AgentPermissionMode;
 
+use crate::catalog::{CatalogModel, ModelInfo, all_catalog_models, filter_catalog_models};
 use crate::engine::EngineEvent;
 use crate::front_matter::FrontMatterDiagnostics;
 use crate::models::EffortLevel;
 use crate::providers::ProviderId;
 use crate::skills::SkillIndexSkill;
-use crate::tui::commands::{SlashCommand, filter_slash_commands};
+use crate::tui::auth_flow::login_picker_items;
+use crate::tui::commands::filter_slash_commands;
+use crate::tui::ops::{
+    effort_picker_rows, filter_picker_items, permission_picker_rows, skill_picker_rows,
+};
 use crate::tui::term::TuiKey;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashPickerItem {
+    pub name: String,
+    pub description: String,
+    pub submit: String,
+}
+
 pub const SECRET_ECHO: &str = "********";
+pub const MAX_QUEUED_PROMPTS: usize = 16;
 const MAX_DRAFT_BYTES: usize = 256 * 1024;
 const MAX_HISTORY: usize = 100;
 
@@ -51,7 +65,9 @@ pub enum TranscriptEntry {
 pub enum ChoiceKind {
     Permissions,
     LoginProvider,
+    LogoutProvider,
     BashApproval { request_id: String, command: String },
+    BangApproval { command: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +90,7 @@ pub enum TuiAction {
     None,
     SubmitPrompt(String),
     RunSlash(String),
+    RunBang(String),
     SelectChoice {
         kind: ChoiceKind,
         value: String,
@@ -127,6 +144,9 @@ pub struct TuiApp {
 
     pub secret_prompt_for: Option<ProviderId>,
     pub choice: Option<ChoiceOverlay>,
+    pub catalogs: BTreeMap<ProviderId, Vec<ModelInfo>>,
+    pub queued_prompts: VecDeque<String>,
+    pub single_turn_plan: bool,
     pub busy: bool,
     pub tokens_in: u64,
     pub tokens_out: u64,
@@ -160,6 +180,9 @@ impl TuiApp {
             slash_index: 0,
             secret_prompt_for: None,
             choice: None,
+            catalogs: BTreeMap::new(),
+            queued_prompts: VecDeque::new(),
+            single_turn_plan: false,
             busy: false,
             tokens_in: 0,
             tokens_out: 0,
@@ -184,11 +207,105 @@ impl TuiApp {
         self.follow = true;
     }
 
-    pub fn matching_slash(&self) -> Vec<&'static SlashCommand> {
+    pub fn all_catalog_models(&self) -> Vec<CatalogModel> {
+        all_catalog_models(&self.catalogs)
+    }
+
+    pub fn model_picker_rows(&self) -> Vec<SlashPickerItem> {
+        self.all_catalog_models()
+            .into_iter()
+            .map(|m| {
+                let full = format!("{}/{}", m.provider.as_str(), m.id);
+                let hint = match m.name {
+                    Some(name) if name != m.id => name,
+                    _ => m.provider.as_str().to_string(),
+                };
+                SlashPickerItem {
+                    submit: format!("/model {full}"),
+                    name: full,
+                    description: hint,
+                }
+            })
+            .collect()
+    }
+
+    pub fn enqueue_prompt(&mut self, prompt: String) -> Result<usize, &'static str> {
+        if self.queued_prompts.len() >= MAX_QUEUED_PROMPTS {
+            return Err("prompt queue full");
+        }
+        self.queued_prompts.push_back(prompt);
+        Ok(self.queued_prompts.len())
+    }
+
+    pub fn dequeue_prompt(&mut self) -> Option<String> {
+        self.queued_prompts.pop_front()
+    }
+
+    pub fn effort_picker_rows(&self) -> Vec<SlashPickerItem> {
+        effort_picker_rows(self.provider, &self.model, &self.catalogs)
+    }
+
+    pub fn matching_slash(&self) -> Vec<SlashPickerItem> {
         if self.secret_prompt_for.is_some() || self.choice.is_some() {
             return Vec::new();
         }
+        let trimmed = self.composer.trim_start();
+        if !trimmed.starts_with('/') {
+            return Vec::new();
+        }
+        if let Some(after) = trimmed.strip_prefix("/model ") {
+            let model_rows = self.model_picker_rows();
+            if !model_rows.is_empty() {
+                let rest = after.trim();
+                if rest.is_empty() {
+                    return model_rows;
+                }
+                let catalog = self.all_catalog_models();
+                return filter_catalog_models(&catalog, rest)
+                    .into_iter()
+                    .map(|m| {
+                        let full = format!("{}/{}", m.provider.as_str(), m.id);
+                        let hint = match m.name {
+                            Some(name) if name != m.id => name,
+                            _ => m.provider.as_str().to_string(),
+                        };
+                        SlashPickerItem {
+                            submit: format!("/model {full}"),
+                            name: full,
+                            description: hint,
+                        }
+                    })
+                    .collect();
+            }
+        }
+        if let Some(after) = trimmed
+            .strip_prefix("/login ")
+            .or_else(|| trimmed.strip_prefix("/logout "))
+        {
+            let head = if trimmed.starts_with("/login ") {
+                "/login"
+            } else {
+                "/logout"
+            };
+            return filter_picker_items(&login_picker_items(head), after.trim());
+        }
+        if let Some(after) = trimmed.strip_prefix("/effort ") {
+            return filter_picker_items(&self.effort_picker_rows(), after.trim());
+        }
+        if let Some(after) = trimmed.strip_prefix("/permissions ") {
+            return filter_picker_items(&permission_picker_rows(), after.trim());
+        }
+        if let Some(after) = trimmed.strip_prefix("/skills ") {
+            return filter_picker_items(&skill_picker_rows(&self.skills), after.trim());
+        }
         filter_slash_commands(&self.composer)
+            .into_iter()
+            .map(|c| SlashPickerItem {
+                name: c.name.to_string(),
+                description: c.description.to_string(),
+                submit: c.name.to_string(),
+            })
+            .collect()
     }
 
     pub fn composer_display(&self) -> String {
@@ -364,6 +481,24 @@ impl TuiApp {
                 }
                 return TuiAction::None;
             }
+            TuiKey::ModelPicker => {
+                if self.secret_prompt_for.is_some() || self.choice.is_some() {
+                    return TuiAction::None;
+                }
+                let rows = self.model_picker_rows();
+                if rows.is_empty() {
+                    return TuiAction::RunSlash("/models".to_string());
+                }
+                self.composer = "/model ".to_string();
+                self.cursor_chars = self.composer.chars().count();
+                let current_name = self
+                    .provider
+                    .map(|p| format!("{}/{}", p.as_str(), self.model));
+                self.slash_index = current_name
+                    .and_then(|cur| rows.iter().position(|r| r.name == cur))
+                    .unwrap_or(0);
+                return TuiAction::None;
+            }
             _ => {}
         }
 
@@ -412,7 +547,11 @@ impl TuiApp {
             }
             TuiKey::Tab => {
                 if let Some(cmd) = slash_matches.get(self.slash_index) {
-                    self.composer = format!("{} ", cmd.name);
+                    if cmd.submit != cmd.name {
+                        self.composer = cmd.submit.clone();
+                    } else {
+                        self.composer = format!("{} ", cmd.name);
+                    }
                     self.cursor_chars = self.composer.chars().count();
                     self.slash_index = 0;
                 }
@@ -470,15 +609,18 @@ impl TuiApp {
                     self.toggle_latest_foldable();
                     return TuiAction::None;
                 }
-                if !slash_matches.is_empty()
-                    && !trimmed.contains(' ')
-                    && trimmed != slash_matches[self.slash_index].name
-                {
-                    let selected = slash_matches[self.slash_index].name.to_string();
-                    self.composer.clear();
-                    self.cursor_chars = 0;
-                    self.slash_index = 0;
-                    return TuiAction::RunSlash(selected);
+                if !slash_matches.is_empty() {
+                    let selected = slash_matches
+                        .get(self.slash_index)
+                        .unwrap_or(&slash_matches[0]);
+                    let picking_sub = selected.submit.contains(' ') && trimmed.contains(' ');
+                    if picking_sub || (!trimmed.contains(' ') && trimmed != selected.name) {
+                        let cmd = selected.submit.clone();
+                        self.composer.clear();
+                        self.cursor_chars = 0;
+                        self.slash_index = 0;
+                        return TuiAction::RunSlash(cmd);
+                    }
                 }
 
                 let line = std::mem::take(&mut self.composer);
@@ -493,6 +635,9 @@ impl TuiApp {
                 }
                 if trimmed.starts_with('/') {
                     return TuiAction::RunSlash(trimmed);
+                }
+                if let Some(cmd) = crate::tui::commands::parse_bang_command(&line) {
+                    return TuiAction::RunBang(cmd.to_string());
                 }
                 return TuiAction::SubmitPrompt(line);
             }

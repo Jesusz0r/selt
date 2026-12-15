@@ -9,6 +9,7 @@
 
 pub mod auth;
 pub mod cache;
+pub mod catalog;
 pub mod compaction;
 pub mod engine;
 pub mod front_matter;

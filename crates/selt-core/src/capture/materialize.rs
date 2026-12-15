@@ -247,9 +247,7 @@ fn promotion_remove_stale_paths(
         if bytes > PROMOTION_QUARANTINE_MAX_BYTES {
             return Err("promotion stale-path scan exceeds its byte bound".to_string());
         }
-        if identity.is_dir()
-            && !identity.is_symlink()
-            && keep_directories.contains(&child_relative)
+        if identity.is_dir() && !identity.is_symlink() && keep_directories.contains(&child_relative)
         {
             if stack.len() >= PROMOTION_DIRECTORY_MAX_DEPTH {
                 return Err("promotion stale-path scan exceeds its depth bound".to_string());
@@ -422,12 +420,12 @@ fn promotion_write_entry(
             if !opened.is_file() || opened.is_symlink() {
                 return Err(format!("materialized file changed type: {rel_path}"));
             }
-            if let Some(current) = existing {
-                if !promotion_cleanup_same_namespace_identity(opened, current) {
-                    return Err(format!(
-                        "materialized file identity changed while opening: {rel_path}"
-                    ));
-                }
+            if let Some(current) = existing
+                && !promotion_cleanup_same_namespace_identity(opened, current)
+            {
+                return Err(format!(
+                    "materialized file identity changed while opening: {rel_path}"
+                ));
             }
             file.set_len(0).map_err(|error| {
                 format!("truncate materialized file failed for {rel_path}: {error}")
@@ -470,6 +468,7 @@ fn promotion_write_entry(
 /// native promotion boundary.  Both empty staging directories (template and
 /// merged materialization) and existing candidate repositories use this one
 /// implementation; no caller can select a separate pathname-based writer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn materialize_state_bound(
     repo: &Repository,
     state_commit: &str,
@@ -503,7 +502,7 @@ pub(crate) fn materialize_state_bound(
         req,
     )?;
     let mut paths: Vec<(&String, &(u32, Oid))> = flat.iter().collect();
-    paths.sort_by(|(left, _), (right, _)| left.cmp(right));
+    paths.sort_by_key(|(left, _)| *left);
     for (rel_path, (mode, oid)) in paths {
         promotion_write_entry(repo, target, rel_path, *mode, *oid, req)?;
     }

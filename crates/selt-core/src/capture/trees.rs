@@ -157,7 +157,7 @@ pub(crate) fn write_tree_delta(
             Some((dir, name)) => (dir.to_string(), name.to_string()),
             None => (String::new(), path.clone()),
         };
-        per_dir.entry(dir).or_default().insert(name, entry.clone());
+        per_dir.entry(dir).or_default().insert(name, *entry);
     }
     // Index the changed directory paths once.  The recursive writer only
     // needs direct child directories for the current level; rescanning every
@@ -206,7 +206,7 @@ fn dir_entries(
         Some(parent_root)
     } else {
         match tree_lookup(repo, parent_root, dir_rel, TreeLookupKind::Tree)? {
-            Some((mode, oid)) if mode == 0o040000 => Some(oid),
+            Some((0o040000, oid)) => Some(oid),
             _ => None,
         }
     };

@@ -135,7 +135,7 @@ pub(crate) fn read_regular_file_hashed(
     apply_rewrite_hooks(path, before_read, original_mtime)?;
     let initial_cap = usize::try_from(before.len).unwrap_or(0).saturating_add(1);
     let mut bytes = Vec::with_capacity(initial_cap);
-    let read_limit = max_file_bytes.checked_add(1).unwrap_or(u64::MAX);
+    let read_limit = max_file_bytes.saturating_add(1);
     Read::by_ref(&mut file)
         .take(read_limit)
         .read_to_end(&mut bytes)
@@ -174,6 +174,7 @@ pub(crate) fn read_regular_file_hashed(
 
 /// Hash one descriptor-anchored working-tree path into the store. Returns
 /// None for a directory (a gitlink). Returns (mode, oid, new bytes).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hash_path(
     transaction: &mut StoreObjectTransaction,
     repo: &Repository,

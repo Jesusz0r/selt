@@ -19,8 +19,8 @@ use selt_agent::front_matter::{
 };
 use selt_agent::models::{
     ANTHROPIC_DEFAULT_CONTEXT_WINDOW, ANTHROPIC_HAIKU_CONTEXT_WINDOW, EffortControl, EffortLevel,
-    GOOGLE_DEFAULT_CONTEXT_WINDOW, UNKNOWN_CONTEXT_FLOOR, XAI_DEFAULT_CONTEXT_WINDOW, clamp_effort,
-    fallback_context_window, supported_effort_levels,
+    GOOGLE_DEFAULT_CONTEXT_WINDOW, OPENAI_MODERN_CONTEXT_WINDOW, UNKNOWN_CONTEXT_FLOOR,
+    XAI_DEFAULT_CONTEXT_WINDOW, clamp_effort, fallback_context_window, supported_effort_levels,
 };
 use selt_agent::providers::{
     ProviderId, ProviderProtocol, extract_codex_account_id, protocol_endpoint, provider_definition,
@@ -236,7 +236,11 @@ fn providers_endpoints_codex_jwt_and_model_efforts() {
     );
 
     assert_eq!(
-        fallback_context_window(ProviderId::Anthropic, "claude-sonnet-5"),
+        fallback_context_window(ProviderId::Anthropic, "claude-sonnet-5-5"),
+        ANTHROPIC_DEFAULT_CONTEXT_WINDOW
+    );
+    assert_eq!(
+        fallback_context_window(ProviderId::Anthropic, "claude-haiku-5-5"),
         ANTHROPIC_DEFAULT_CONTEXT_WINDOW
     );
     assert_eq!(
@@ -244,11 +248,19 @@ fn providers_endpoints_codex_jwt_and_model_efforts() {
         ANTHROPIC_HAIKU_CONTEXT_WINDOW
     );
     assert_eq!(
-        fallback_context_window(ProviderId::Google, "gemini-3.7-flash"),
+        fallback_context_window(ProviderId::Google, "gemini-4-neon"),
         GOOGLE_DEFAULT_CONTEXT_WINDOW
     );
     assert_eq!(
-        fallback_context_window(ProviderId::Xai, "grok-4.6"),
+        fallback_context_window(ProviderId::Google, "gemma-3-27b-it"),
+        UNKNOWN_CONTEXT_FLOOR
+    );
+    assert_eq!(
+        fallback_context_window(ProviderId::OpenAi, "gpt-6.2-sol"),
+        OPENAI_MODERN_CONTEXT_WINDOW
+    );
+    assert_eq!(
+        fallback_context_window(ProviderId::Xai, "grok-4.7"),
         XAI_DEFAULT_CONTEXT_WINDOW
     );
     assert_eq!(

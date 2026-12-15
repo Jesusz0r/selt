@@ -44,14 +44,11 @@ pub(crate) fn op_git_branch(req: &Value) -> Result<Value, String> {
     let branch = match repo.head() {
         Ok(head) => {
             if head.is_branch() {
-                head.shorthand()
-                    .ok()
-                    .map(str::to_string)
-                    .or_else(|| {
-                        head.name()
-                            .ok()
-                            .map(|n| n.strip_prefix("refs/heads/").unwrap_or(n).to_string())
-                    })
+                head.shorthand().ok().map(str::to_string).or_else(|| {
+                    head.name()
+                        .ok()
+                        .map(|n| n.strip_prefix("refs/heads/").unwrap_or(n).to_string())
+                })
             } else {
                 head.target()
                     .map(|oid| oid.to_string().chars().take(7).collect::<String>())
@@ -61,11 +58,12 @@ pub(crate) fn op_git_branch(req: &Value) -> Result<Value, String> {
             let head_ref = repo
                 .find_reference("HEAD")
                 .map_err(|err| format!("git branch failed: {err}"))?;
-            head_ref
-                .symbolic_target()
-                .ok()
-                .flatten()
-                .map(|target| target.strip_prefix("refs/heads/").unwrap_or(target).to_string())
+            head_ref.symbolic_target().ok().flatten().map(|target| {
+                target
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(target)
+                    .to_string()
+            })
         }
         Err(err) => return Err(format!("git branch failed: {err}")),
     };
@@ -149,13 +147,20 @@ pub(crate) fn op_git_remotes(req: &Value) -> Result<Value, String> {
         }
         Err(err) => return Err(format!("the Git repository could not be opened: {err}")),
     };
-    let names = repo.remotes().map_err(|e| format!("git remotes failed: {e}"))?;
+    let names = repo
+        .remotes()
+        .map_err(|e| format!("git remotes failed: {e}"))?;
     let mut remotes: Vec<(String, String)> = Vec::new();
     for name in names.iter().filter_map(|name| name.ok().flatten()) {
         let Ok(remote) = repo.find_remote(name) else {
             continue;
         };
-        let Some(url) = remote.url().ok().map(str::trim).filter(|url| !url.is_empty()) else {
+        let Some(url) = remote
+            .url()
+            .ok()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
             continue;
         };
         remotes.push((name.to_string(), url.to_string()));
@@ -281,7 +286,8 @@ pub(crate) fn op_repo_log(req: &Value) -> Result<Value, String> {
     let mut walk = repo
         .revwalk()
         .map_err(|e| format!("repo-log revwalk failed: {e}"))?;
-    walk.set_sorting(git2::Sort::TIME).map_err(|e| e.to_string())?;
+    walk.set_sorting(git2::Sort::TIME)
+        .map_err(|e| e.to_string())?;
     walk.push_head().map_err(|e| e.to_string())?;
     let mut subjects: Vec<String> = Vec::new();
     for oid in walk {
@@ -440,7 +446,9 @@ pub(crate) fn op_git_check_ignored(req: &Value) -> Result<Value, String> {
     }
     let mut candidates = Vec::with_capacity(raw_paths.len());
     for entry in raw_paths {
-        let rel = entry.as_str().ok_or("git-check-ignored path must be a string")?;
+        let rel = entry
+            .as_str()
+            .ok_or("git-check-ignored path must be a string")?;
         if !is_safe_relative(rel) || has_git_segment(rel) || rel.len() > PROMOTION_PATH_MAX_BYTES {
             return Err(format!("unsafe git-check-ignored path: {rel}"));
         }
@@ -518,7 +526,8 @@ mod tests {
         Repository::init(root).expect("init repo");
         fs::write(root.join(".gitignore"), "target/\n**/node_modules/\n").expect("write gitignore");
         fs::create_dir_all(root.join("target")).expect("create target");
-        fs::create_dir_all(root.join("packages/app/node_modules")).expect("create nested node_modules");
+        fs::create_dir_all(root.join("packages/app/node_modules"))
+            .expect("create nested node_modules");
         fs::create_dir_all(root.join("src")).expect("create src");
         fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write main");
 
@@ -537,7 +546,10 @@ mod tests {
             "paths": ["../escape"]
         }))
         .expect_err("path traversal must fail");
-        assert!(traversal.contains("unsafe"), "unexpected error: {traversal}");
+        assert!(
+            traversal.contains("unsafe"),
+            "unexpected error: {traversal}"
+        );
 
         let git_path = super::op_git_check_ignored(&json!({
             "root": root,
@@ -563,7 +575,10 @@ mod tests {
             .expect("empty tree");
         let tree = repo.find_tree(tree_id).expect("find tree");
         let mut parent: Option<git2::Commit> = None;
-        for (i, subject) in ["first commit", "second commit", "third commit"].iter().enumerate() {
+        for (i, subject) in ["first commit", "second commit", "third commit"]
+            .iter()
+            .enumerate()
+        {
             let sig = git2::Signature::new(
                 "selt",
                 "dev@selt.local",
@@ -577,8 +592,12 @@ mod tests {
             parent = Some(repo.find_commit(oid).expect("find commit"));
         }
 
-        let bounded = super::op_repo_log(&json!({ "root": root, "limit": 2 })).expect("bounded log");
-        assert_eq!(bounded["subjects"], json!(["third commit", "second commit"]));
+        let bounded =
+            super::op_repo_log(&json!({ "root": root, "limit": 2 })).expect("bounded log");
+        assert_eq!(
+            bounded["subjects"],
+            json!(["third commit", "second commit"])
+        );
         let all = super::op_repo_log(&json!({ "root": root })).expect("default log");
         assert_eq!(
             all["subjects"],
@@ -589,8 +608,8 @@ mod tests {
     #[test]
     fn git_remotes_non_repo_is_empty() {
         let fixture = TestTempDir::new("git-remotes-non-repo");
-        let response = super::op_git_remotes(&json!({ "root": fixture.path() }))
-            .expect("non-repo remotes");
+        let response =
+            super::op_git_remotes(&json!({ "root": fixture.path() })).expect("non-repo remotes");
         assert_eq!(response["remotes"], json!([]));
     }
 
@@ -638,9 +657,7 @@ mod tests {
 
         fs::write(root.join("README.md"), "hi\n").expect("write file");
         let mut index = repo.index().expect("index");
-        index
-            .add_path(Path::new("README.md"))
-            .expect("add readme");
+        index.add_path(Path::new("README.md")).expect("add readme");
         let tree_id = index.write_tree().expect("write tree");
         let tree = repo.find_tree(tree_id).expect("find tree");
         let sig = git2::Signature::now("Selt", "dev@selt.local").expect("sig");

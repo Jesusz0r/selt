@@ -468,10 +468,11 @@ fn load_cache(store_dir: &Path, store: &Repository, commit: &str) -> HashMap<Str
 /// store file is the durable copy.
 fn remember(oid: Oid, entries: HashMap<String, CacheEntry>) {
     let mut cache = caches().lock().unwrap_or_else(|poison| poison.into_inner());
-    if cache.len() >= TREE_MAP_CACHE_SIZE && !cache.contains_key(&oid) {
-        if let Some(oldest) = cache.keys().next().cloned() {
-            cache.remove(&oldest);
-        }
+    if cache.len() >= TREE_MAP_CACHE_SIZE
+        && !cache.contains_key(&oid)
+        && let Some(oldest) = cache.keys().next().cloned()
+    {
+        cache.remove(&oldest);
     }
     cache.insert(oid, entries);
 }
@@ -628,6 +629,7 @@ pub(crate) fn reused_parent_state(
 }
 
 /// Publish a parent capture that changed only part of the tree.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_parent_delta(
     req: &Value,
     transaction: &mut StoreObjectTransaction,
