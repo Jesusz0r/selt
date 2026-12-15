@@ -13,6 +13,7 @@ pub mod plan_board;
 pub mod preview;
 pub mod roster;
 pub mod search;
+pub mod session_search;
 pub mod sidecar;
 pub mod subagent_host;
 pub mod terminal;

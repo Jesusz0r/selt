@@ -38,6 +38,8 @@ mod tests_parity;
 #[cfg(test)]
 mod tests_review;
 #[cfg(test)]
+mod tests_sessions;
+#[cfg(test)]
 mod tests_worldlines;
 
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, row};
@@ -304,6 +306,7 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
     ("mod+alt+s", "save-all"),
     ("mod+s", "save"),
     ("mod+k", "command-palette"),
+    ("mod+shift+p", "session-search"),
     ("mod+p", "quick-open"),
     ("mod+alt+f", "content-search"),
     ("mod+alt+a", "attention"),

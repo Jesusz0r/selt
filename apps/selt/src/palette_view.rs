@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Align, Color, El, Key, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use selt_runtime::session_search::SessionHit;
 
 use crate::palette::{
     MAX_PALETTE_RESULTS, PaletteItem, PaletteMode, PaletteNav, PaletteState, category_label,
@@ -27,6 +28,7 @@ pub struct PaletteHooks<S: 'static> {
     pub on_open_content_hit: PaletteHitHook<S>,
     pub on_select_project: PaletteArgHook<S, usize>,
     pub on_open_github: PaletteArgHook<S, String>,
+    pub on_open_session: PaletteArgHook<S, SessionHit>,
 }
 
 fn mode_tab<S: 'static>(
@@ -169,6 +171,18 @@ fn status_line(state: &PaletteState, item_count: usize) -> Option<(String, bool)
             format!("{MAX_PALETTE_RESULTS}+ files (refine to narrow)"),
             false,
         )),
+        PaletteMode::Sessions if item_count == 0 => Some((
+            "No matching past sessions for this project.".to_string(),
+            false,
+        )),
+        PaletteMode::Sessions => Some((
+            if item_count == 1 {
+                "1 session · Enter to resume".to_string()
+            } else {
+                format!("{item_count} sessions · Enter to resume")
+            },
+            false,
+        )),
         _ if item_count == 0 => Some(("No matches.".to_string(), false)),
         _ => None,
     }
@@ -203,6 +217,10 @@ pub fn palette_overlay<S: 'static>(
             "Search commands, projects, or GitHub Issue / PR…",
         ),
         PaletteMode::ContentSearch => ("Search Contents", "Regular expression…"),
+        PaletteMode::Sessions => (
+            "Search Sessions",
+            "Filter past agent sessions by prompt or tool…",
+        ),
     };
 
     let items = state.items();
@@ -348,6 +366,49 @@ pub fn palette_overlay<S: 'static>(
                             .a11y_hidden(),
                     )
             }
+            PaletteItem::Session(hit) => {
+                let hit_clone = hit.clone();
+                let on_sess = hooks.on_open_session.clone();
+                col()
+                    .key(row_key)
+                    .role("button")
+                    .label(format!("Session {}", hit.session_id))
+                    .checked(is_selected)
+                    .focusable(true)
+                    .w_full()
+                    .padding(6.0)
+                    .gap(2.0)
+                    .radius(radius::SM)
+                    .fill(if is_selected {
+                        p.bg_raised
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(
+                        1.0,
+                        if is_selected {
+                            p.accent
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .hover(p.bg_hover)
+                    .on_press(move |s: &mut S, tx: &mut Tx| on_sess(s, hit_clone.clone(), tx))
+                    .child(
+                        text(format!("{} · {}", hit.session_id, hit.role))
+                            .font(mono)
+                            .color(p.accent)
+                            .truncate()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(hit.snippet.clone())
+                            .font(mono)
+                            .color(p.text_dim)
+                            .truncate()
+                            .a11y_hidden(),
+                    )
+            }
         };
         list = list.child(row_el);
     }
@@ -465,6 +526,14 @@ pub fn palette_overlay<S: 'static>(
                     "palette-mode-grep",
                     "Contents",
                     PaletteMode::ContentSearch,
+                    state.mode,
+                    p,
+                    hooks.on_switch_mode.clone(),
+                ))
+                .child(mode_tab(
+                    "palette-mode-sessions",
+                    "Sessions",
+                    PaletteMode::Sessions,
                     state.mode,
                     p,
                     hooks.on_switch_mode.clone(),

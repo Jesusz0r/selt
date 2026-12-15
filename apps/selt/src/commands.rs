@@ -3,6 +3,7 @@
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use selt_editor::model::EditorContent;
 use selt_runtime::github::{resolve_repo_for_root, spawn_github_intake};
+use selt_runtime::session_search::{SessionHit, resolve_session_resume_file};
 use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::github_ref::parse_github_ref_or_url;
 use selt_shared::web_preview::PreviewEditAction;
@@ -169,6 +170,7 @@ impl AppState {
             "previous-project" => self.cycle_project(-1),
             "quick-open" => self.open_palette(PaletteMode::QuickOpen, tx),
             "content-search" => self.open_palette(PaletteMode::ContentSearch, tx),
+            "session-search" => self.open_palette(PaletteMode::Sessions, tx),
             "command-palette" => self.open_palette(PaletteMode::All, tx),
             "import-github" => {
                 self.open_palette(PaletteMode::All, tx);
@@ -294,6 +296,27 @@ impl AppState {
             .map(|p| p.state.preview_id.clone())
     }
 
+    pub(crate) fn sessions_root_for_active_project(&self) -> std::path::PathBuf {
+        let proj_key = self.active_project_key();
+        let data_sessions = self
+            .workspace
+            .data_dir()
+            .join("agent-sessions")
+            .join(&proj_key);
+        if data_sessions.is_dir() {
+            return data_sessions;
+        }
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|home| {
+                std::path::PathBuf::from(home)
+                    .join(".selt")
+                    .join("agent-sessions")
+                    .join(&proj_key)
+            })
+            .unwrap_or(data_sessions)
+    }
+
     pub(crate) fn open_palette(&mut self, mode: PaletteMode, tx: &mut Tx) {
         self.attention_open = false;
         self.settings_open = false;
@@ -304,6 +327,8 @@ impl AppState {
             .iter()
             .map(|p| (p.name.clone(), p.root.to_string_lossy().to_string()))
             .collect();
+        self.palette
+            .set_sessions_root(Some(self.sessions_root_for_active_project()));
         self.palette.open_with(mode, root.as_deref(), projects);
         tx.focus("palette-query", false);
     }
@@ -347,7 +372,28 @@ impl AppState {
             PaletteItem::Content(hit) => {
                 self.open_content_search_hit(hit.rel_path, hit.line, hit.col);
             }
+            PaletteItem::Session(hit) => {
+                self.open_session_hit(hit);
+            }
         }
+    }
+
+    pub(crate) fn open_session_hit(&mut self, hit: SessionHit) {
+        self.palette.close();
+        let session_file = resolve_session_resume_file(&hit.session_dir);
+        let session_id = hit.session_id.clone();
+        if self.bg_wake.is_some() {
+            self.spawn_core_agent_with_resume(
+                None,
+                Some(session_id.clone()),
+                Some(session_file),
+                true,
+            );
+        } else {
+            self.show_terminal = true;
+            self.active_pane = ActivePane::Terminal;
+        }
+        self.status_message = Some(format!("Resuming session {session_id}"));
     }
 
     pub(crate) fn open_content_search_hit(&mut self, rel: String, line: usize, col: usize) {

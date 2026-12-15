@@ -1,11 +1,12 @@
 //! Unified Omnibar, Quick Open, Command Palette, and Content Search state.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rune::TextEdit;
 use selt_runtime::search::{
     ContentMatch, QuickOpenMatch, content_search, list_project_files, score_project_files,
 };
+use selt_runtime::session_search::{SessionHit, search_sessions};
 use selt_shared::commands::{COMMAND_DEFINITIONS, CommandCategory, CommandDefinition};
 use selt_shared::github_ref::{GithubOmnibarRef, detect_github_omnibar_ref};
 
@@ -20,6 +21,7 @@ pub enum PaletteMode {
     Commands,
     QuickOpen,
     ContentSearch,
+    Sessions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +43,7 @@ pub enum PaletteItem {
         root: String,
     },
     Content(ContentMatch),
+    Session(SessionHit),
 }
 
 impl PaletteItem {
@@ -51,6 +54,7 @@ impl PaletteItem {
             Self::Command(def) => format!("palette-cmd-{}", def.command),
             Self::Project { index, .. } => format!("palette-project-{index}"),
             Self::Content(_) => format!("palette-grep-{idx}"),
+            Self::Session(_) => format!("palette-session-{idx}"),
         }
     }
 
@@ -63,6 +67,7 @@ impl PaletteItem {
             (Self::Content(a), Self::Content(b)) => {
                 a.rel_path == b.rel_path && a.line == b.line && a.col == b.col
             }
+            (Self::Session(a), Self::Session(b)) => a.session_id == b.session_id,
             _ => false,
         }
     }
@@ -77,6 +82,8 @@ pub struct PaletteState {
     pub cached_files: Vec<String>,
     pub file_matches: Vec<QuickOpenMatch>,
     pub content_matches: Vec<ContentMatch>,
+    pub sessions_root: Option<PathBuf>,
+    pub session_matches: Vec<SessionHit>,
     pub file_truncated: bool,
     pub content_truncated: bool,
     pub search_error: Option<String>,
@@ -93,6 +100,8 @@ impl Default for PaletteState {
             cached_files: Vec::new(),
             file_matches: Vec::new(),
             content_matches: Vec::new(),
+            sessions_root: None,
+            session_matches: Vec::new(),
             file_truncated: false,
             content_truncated: false,
             search_error: None,
@@ -119,6 +128,10 @@ fn matches_all_terms(haystack: &str, terms: &[String]) -> bool {
 }
 
 impl PaletteState {
+    pub fn set_sessions_root(&mut self, root: Option<PathBuf>) {
+        self.sessions_root = root;
+    }
+
     pub fn open_with(
         &mut self,
         mode: PaletteMode,
@@ -195,6 +208,13 @@ impl PaletteState {
                 } else {
                     self.content_matches.clear();
                 }
+            }
+            PaletteMode::Sessions => {
+                self.session_matches = self
+                    .sessions_root
+                    .as_deref()
+                    .map(|root| search_sessions(root, &query))
+                    .unwrap_or_default();
             }
         }
         let items = self.items();
@@ -340,6 +360,12 @@ impl PaletteState {
                 .iter()
                 .cloned()
                 .map(PaletteItem::Content)
+                .collect(),
+            PaletteMode::Sessions => self
+                .session_matches
+                .iter()
+                .cloned()
+                .map(PaletteItem::Session)
                 .collect(),
         }
     }
