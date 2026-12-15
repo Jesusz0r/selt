@@ -1,0 +1,475 @@
+//! Desktop CLI control server bridge (`v0.1.80:electron/cli-server.ts` + `cli-client.ts`).
+//!
+//! 1. Thin CLI subcommand client mode (`selt open|verify|preview|attention`) before GUI launch.
+//! 2. Desktop `CliControlServer` lifecycle, `SELT_CLI_SOCK`/`SELT_CLI_TOKEN` env export,
+//!    and live command dispatch (including blocking Web Preview `handoff`).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use selt_runtime::cli_server::{
+    CliControlResponse, CliControlServer, PendingCliCommand, discover_cli_control,
+    parse_cli_subcommand, send_cli_command,
+};
+use selt_shared::web_preview::{
+    HandoffDecision, PreviewAgentRequest, PreviewGetProperty, PreviewLogKind,
+    PreviewScrollDirection, ScreenshotFormat, WebPreviewViewport,
+};
+use serde_json::{Value, json};
+
+use crate::app::{ActivePane, AppState};
+use crate::notifications::collect_attention_entries;
+
+/// If the process was invoked as a `selt` CLI subcommand (`open`, `verify`, `preview`,
+/// `attention`), dispatch it to the running Selt desktop instance and return the exit code.
+/// Returns `None` when the process should launch the Rune desktop GUI normally.
+pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = parse_cli_subcommand(&args)?;
+    let command = match parsed {
+        Ok(c) => c,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return Some(2);
+        }
+    };
+    let data_dir = crate::app::default_data_dir();
+    let Some((sock, token)) = discover_cli_control(Some(&data_dir)) else {
+        eprintln!("Selt desktop is not running (no CLI control socket found).");
+        return Some(1);
+    };
+    let is_handoff = command.get("type").and_then(Value::as_str) == Some("preview")
+        && command.get("action").and_then(Value::as_str) == Some("handoff");
+    let timeout = if is_handoff {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(25)
+    };
+    match send_cli_command(&sock, &token, &command, timeout) {
+        Ok(resp) => {
+            if let Some(msg) = &resp.message {
+                println!("{msg}");
+            } else if let Some(data) = &resp.data {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string())
+                );
+            }
+            if let Some(err) = &resp.error {
+                eprintln!("{err}");
+            }
+            Some(resp.exit_code)
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            Some(1)
+        }
+    }
+}
+
+fn parse_viewport(raw: Option<&str>) -> Option<WebPreviewViewport> {
+    match raw? {
+        "desktop" => Some(WebPreviewViewport::Desktop),
+        "tablet" => Some(WebPreviewViewport::Tablet),
+        "mobile" => Some(WebPreviewViewport::Mobile),
+        _ => None,
+    }
+}
+
+fn parse_get_property(raw: Option<&str>) -> Option<PreviewGetProperty> {
+    match raw? {
+        "text" => Some(PreviewGetProperty::Text),
+        "html" => Some(PreviewGetProperty::Html),
+        "value" => Some(PreviewGetProperty::Value),
+        "title" => Some(PreviewGetProperty::Title),
+        "url" => Some(PreviewGetProperty::Url),
+        _ => None,
+    }
+}
+
+fn parse_scroll_dir(raw: Option<&str>) -> Option<PreviewScrollDirection> {
+    match raw? {
+        "up" => Some(PreviewScrollDirection::Up),
+        "down" => Some(PreviewScrollDirection::Down),
+        "left" => Some(PreviewScrollDirection::Left),
+        "right" => Some(PreviewScrollDirection::Right),
+        "top" => Some(PreviewScrollDirection::Top),
+        "bottom" => Some(PreviewScrollDirection::Bottom),
+        _ => None,
+    }
+}
+
+fn parse_log_kind(raw: Option<&str>) -> PreviewLogKind {
+    match raw {
+        Some("console") => PreviewLogKind::Console,
+        Some("network") => PreviewLogKind::Network,
+        Some("errors") => PreviewLogKind::Errors,
+        _ => PreviewLogKind::All,
+    }
+}
+
+fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgentRequest, String> {
+    let action = cmd
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "preview command missing action".to_string())?;
+    let preview_id = cmd
+        .get("previewId")
+        .or_else(|| cmd.get("preview_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let selector = cmd
+        .get("selector")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let clear_errors = cmd
+        .get("clearErrors")
+        .or_else(|| cmd.get("clear_errors"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Ok(match action {
+        "open" => PreviewAgentRequest::Open {
+            url: cmd
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "url is required for open".to_string())?
+                .to_string(),
+            preview_id,
+            project_id: Some(project_id.to_string()),
+            clear_errors,
+        },
+        "reload" => PreviewAgentRequest::Reload {
+            preview_id,
+            clear_errors,
+        },
+        "status" => PreviewAgentRequest::Status {
+            preview_id,
+            clear_errors,
+        },
+        "screenshot" => PreviewAgentRequest::Screenshot {
+            selector,
+            rect: None,
+            format: Some(ScreenshotFormat::Png),
+            preview_id,
+        },
+        "viewport" => PreviewAgentRequest::Viewport {
+            viewport: parse_viewport(cmd.get("viewport").and_then(Value::as_str))
+                .ok_or_else(|| "invalid viewport".to_string())?,
+            preview_id,
+        },
+        "close" => PreviewAgentRequest::Close { preview_id },
+        "snapshot" => PreviewAgentRequest::Snapshot {
+            interactive: cmd
+                .get("interactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            compact: cmd.get("compact").and_then(Value::as_bool).unwrap_or(true),
+            urls: cmd.get("urls").and_then(Value::as_bool).unwrap_or(false),
+            selector,
+            preview_id,
+        },
+        "click" => PreviewAgentRequest::Click {
+            selector: selector.ok_or_else(|| "selector is required".to_string())?,
+            preview_id,
+        },
+        "fill" => PreviewAgentRequest::Fill {
+            selector: selector.ok_or_else(|| "selector is required".to_string())?,
+            text: cmd
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "text is required".to_string())?
+                .to_string(),
+            preview_id,
+        },
+        "type" => PreviewAgentRequest::Type {
+            selector: selector.ok_or_else(|| "selector is required".to_string())?,
+            text: cmd
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "text is required".to_string())?
+                .to_string(),
+            preview_id,
+        },
+        "press" => PreviewAgentRequest::Press {
+            key: cmd
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "key is required".to_string())?
+                .to_string(),
+            selector,
+            preview_id,
+        },
+        "wait" => PreviewAgentRequest::Wait {
+            ms: cmd.get("ms").and_then(Value::as_u64),
+            selector,
+            text: cmd
+                .get("text")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            preview_id,
+        },
+        "get" => PreviewAgentRequest::Get {
+            property: parse_get_property(cmd.get("property").and_then(Value::as_str))
+                .ok_or_else(|| "property is required".to_string())?,
+            selector,
+            preview_id,
+        },
+        "scroll" => PreviewAgentRequest::Scroll {
+            direction: parse_scroll_dir(cmd.get("direction").and_then(Value::as_str)),
+            amount: cmd
+                .get("amount")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok()),
+            selector,
+            preview_id,
+        },
+        "hover" => PreviewAgentRequest::Hover {
+            selector: selector.ok_or_else(|| "selector is required".to_string())?,
+            preview_id,
+        },
+        "back" => PreviewAgentRequest::Back { preview_id },
+        "forward" => PreviewAgentRequest::Forward { preview_id },
+        "logs" => PreviewAgentRequest::Logs {
+            kind: parse_log_kind(cmd.get("kind").and_then(Value::as_str)),
+            clear: cmd.get("clear").and_then(Value::as_bool).unwrap_or(false),
+            preview_id,
+        },
+        "handoff" => PreviewAgentRequest::Handoff {
+            reason: cmd
+                .get("reason")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "reason is required".to_string())?
+                .to_string(),
+            preview_id,
+        },
+        other => return Err(format!("Unsupported preview action: {other}")),
+    })
+}
+
+impl AppState {
+    pub(crate) fn ensure_cli_server(&mut self) {
+        if self.cli_server.is_some() {
+            return;
+        }
+        static CLI_SOCK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let data_dir = self.workspace.data_dir().to_path_buf();
+        let seq = CLI_SOCK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = data_dir.join(format!("selt-cli-{}-{seq}.sock", std::process::id()));
+        // macOS Unix socket paths are limited to 104 bytes (`sun_path`); fall back to `/tmp` when needed.
+        let sock = if candidate.to_string_lossy().len() <= 96 {
+            candidate
+        } else {
+            PathBuf::from(format!("/tmp/selt-cli-{}-{seq}.sock", std::process::id()))
+        };
+        let waker = self.bg_wake.clone();
+        if let Ok(srv) = CliControlServer::bind(sock, Some(&data_dir), waker) {
+            self.cli_server = Some(srv);
+        }
+    }
+
+    pub(crate) fn cli_env_vars(&mut self) -> Vec<(String, String)> {
+        self.ensure_cli_server();
+        let Some(ref srv) = self.cli_server else {
+            return Vec::new();
+        };
+        vec![
+            (
+                "SELT_CLI_SOCK".to_string(),
+                srv.socket_path().to_string_lossy().into_owned(),
+            ),
+            ("SELT_CLI_TOKEN".to_string(), srv.token().to_string()),
+        ]
+    }
+
+    pub(crate) fn shell_hook_and_cli_env(&mut self) -> Vec<(String, String)> {
+        let mut env = self.cli_env_vars();
+        let (next_id, next_gen) = self.terminals.next_tab_meta();
+        if let Some(srv) = &self.hook_server {
+            let token = srv.issue(&next_id, next_gen);
+            env.push((
+                "SELT_EXTERNAL_HOOK_SOCKET".to_string(),
+                srv.socket_path().to_string_lossy().into_owned(),
+            ));
+            env.push(("SELT_EXTERNAL_HOOK_TOKEN".to_string(), token));
+            env.push(("SELT_TERMINAL_GENERATION".to_string(), next_gen.to_string()));
+        }
+        env
+    }
+
+    pub(crate) fn resolve_preview_handoff_action(
+        &mut self,
+        preview_id: &str,
+        decision: HandoffDecision,
+    ) {
+        if let Err(err) = self.previews.resolve_handoff(preview_id, decision) {
+            self.status_message = Some(err);
+        }
+        if let Some(waiters) = self.pending_cli_handoffs.remove(preview_id) {
+            let label = match decision {
+                HandoffDecision::Continue => "continue",
+                HandoffDecision::Cancel => "cancel",
+            };
+            for tx in waiters {
+                let _ = tx.send(CliControlResponse::ok_msg(
+                    format!("Handoff resolved: {label}"),
+                    Some(json!({ "previewId": preview_id, "decision": label })),
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn poll_cli_commands(&mut self) -> bool {
+        let pending: Vec<PendingCliCommand> = self
+            .cli_server
+            .as_ref()
+            .map(CliControlServer::drain)
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return false;
+        }
+        for item in pending {
+            self.handle_cli_command(item);
+        }
+        true
+    }
+
+    fn handle_cli_command(&mut self, pending: PendingCliCommand) {
+        let kind = pending
+            .command
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match kind {
+            "open" => {
+                let Some(raw) = pending.command.get("path").and_then(Value::as_str) else {
+                    let _ = pending
+                        .reply_tx
+                        .send(CliControlResponse::err("open requires path"));
+                    return;
+                };
+                let target = PathBuf::from(raw);
+                if target.is_dir() {
+                    match self.open_project_dir(&target) {
+                        Ok(()) => {
+                            let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                                format!("Opened project {}", target.display()),
+                                None,
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(e));
+                        }
+                    }
+                } else if target.is_file() {
+                    if let Some(root) = self.active_root()
+                        && let Ok(rel) = target.strip_prefix(&root)
+                    {
+                        self.open_file(&rel.to_string_lossy(), false);
+                        self.active_pane = ActivePane::Editor;
+                        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                            format!("Opened {}", rel.display()),
+                            None,
+                        ));
+                    } else if let Some(parent) = target.parent() {
+                        let _ = self.open_project_dir(parent);
+                        if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+                            self.open_file(name, false);
+                            self.active_pane = ActivePane::Editor;
+                        }
+                        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                            format!("Opened {}", target.display()),
+                            None,
+                        ));
+                    } else {
+                        let _ = pending
+                            .reply_tx
+                            .send(CliControlResponse::err("Cannot open path"));
+                    }
+                } else {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "Path not found: {}",
+                        target.display()
+                    )));
+                }
+            }
+            "verify" => {
+                self.run_verify_for_active_terminal();
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::ok_msg("Started Verify check", None));
+            }
+            "attention" => {
+                let items: Vec<Value> = collect_attention_entries(self)
+                    .into_iter()
+                    .map(|e| {
+                        let kind = match e.kind {
+                            crate::notifications::AttentionKind::Blocked => "blocked",
+                            crate::notifications::AttentionKind::VerifyFailed => "verify_failed",
+                            crate::notifications::AttentionKind::PlanAttention => "plan",
+                        };
+                        json!({
+                            "project": e.project_name,
+                            "terminalId": e.terminal_id,
+                            "kind": kind,
+                            "summary": e.summary,
+                        })
+                    })
+                    .collect();
+                let count = items.len();
+                let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                    format!("{count} attention item(s)"),
+                    Some(Value::Array(items)),
+                ));
+            }
+            "preview" => {
+                let project_id = self.active_project_key();
+                let req = match json_to_preview_request(&pending.command, &project_id) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(e));
+                        return;
+                    }
+                };
+                let is_handoff = matches!(req, PreviewAgentRequest::Handoff { .. });
+                let resp = self.previews.handle_agent_request(req);
+                if resp.ok {
+                    self.show_preview = true;
+                    let _ = self.sync_preview_pixels();
+                    if is_handoff && let Some(pid) = resp.preview_id.clone() {
+                        self.pending_cli_handoffs
+                            .entry(pid)
+                            .or_default()
+                            .push(pending.reply_tx);
+                        self.push_toast(
+                            crate::notifications::ToastTone::Warning,
+                            "Web Preview awaits your handoff decision (Continue / Cancel)",
+                        );
+                        return;
+                    }
+                    let msg = resp
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("snapshot").and_then(Value::as_str))
+                        .map(ToString::to_string);
+                    let _ = pending.reply_tx.send(CliControlResponse {
+                        ok: true,
+                        exit_code: 0,
+                        message: msg,
+                        error: None,
+                        data: resp.data,
+                    });
+                } else {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        resp.error.unwrap_or_else(|| "Preview error".to_string()),
+                    ));
+                }
+            }
+            other => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                    "Unknown CLI command: {other}"
+                )));
+            }
+        }
+    }
+}

@@ -157,7 +157,8 @@ pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoic
         }
         TerminalChoiceKind::Shell { name, path } => {
             let cwd = state.default_terminal_cwd();
-            match state.terminals.spawn_shell_path(cwd, path) {
+            let env = state.shell_hook_and_cli_env();
+            match state.terminals.spawn_shell_path_with_env(cwd, path, env) {
                 Ok(term_id) => {
                     state.show_terminal = true;
                     state.active_pane = ActivePane::Terminal;
@@ -326,6 +327,7 @@ fn spawn_external_cli_tab(
     announce: bool,
 ) {
     let mut env = vec![("SELT_EXTERNAL_CLI".to_string(), cli_id.to_string())];
+    env.extend(state.cli_env_vars());
     let (next_id, next_gen) = state.terminals.next_tab_meta();
     let cli_kind = ExternalCli::from_id(cli_id);
     if let Some(cli) = cli_kind
@@ -740,6 +742,7 @@ impl AppState {
                 perms_file.to_string_lossy().into_owned(),
             ),
         ];
+        extra_env.extend(self.cli_env_vars());
         if let Some(ref file) = session_file {
             extra_env.push((
                 "SELT_CORE_SESSION_FILE".to_string(),

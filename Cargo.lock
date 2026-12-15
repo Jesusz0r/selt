@@ -3712,6 +3712,7 @@ dependencies = [
  "selt-runtime",
  "selt-shared",
  "selt-terminal",
+ "serde_json",
 ]
 
 [[package]]

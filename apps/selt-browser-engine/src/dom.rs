@@ -417,7 +417,7 @@ impl DomDocument {
             }
             PreviewDomAction::Wait { ms, selector, text } => {
                 if let Some(delay) = ms {
-                    std::thread::sleep(std::time::Duration::from_millis(delay.min(2_000)));
+                    std::thread::sleep(std::time::Duration::from_millis(delay.min(20_000)));
                     return DomActionOutcome::ok(serde_json::json!({ "waitedMs": delay }), false);
                 }
                 if let Some(sel) = selector {

@@ -18,11 +18,50 @@ use selt_shared::web_preview::{
 
 use crate::cef_state::SharedState;
 
+fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn check_dns_rebinding_guard(host: &str, is_localhost: bool) -> Result<(), String> {
+    if is_localhost {
+        return Ok(());
+    }
+    use std::net::ToSocketAddrs as _;
+    let Ok(addrs) = (host, 443u16).to_socket_addrs() else {
+        return Ok(());
+    };
+    for addr in addrs {
+        if is_private_or_loopback_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked DNS rebinding to private/loopback IP for {host}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_navigation_url(raw: &str) -> Result<String, String> {
     if raw == "about:blank" {
         return Ok("about:blank".to_string());
     }
-    normalize_preview_url(raw).map(|n| n.url)
+    let norm = normalize_preview_url(raw)?;
+    check_dns_rebinding_guard(&norm.host, norm.is_localhost)?;
+    Ok(norm.url)
 }
 
 pub(crate) fn validate_subresource_url(raw: &str, main_is_localhost: bool) -> Result<(), String> {
@@ -34,6 +73,7 @@ pub(crate) fn validate_subresource_url(raw: &str, main_is_localhost: bool) -> Re
     if parsed.is_localhost && !main_is_localhost {
         return Err("External page cannot access localhost subresources".to_string());
     }
+    check_dns_rebinding_guard(&parsed.host, parsed.is_localhost)?;
     Ok(())
 }
 

@@ -73,18 +73,34 @@ impl AppState {
     }
 
     pub(crate) fn send_preview_selection_to_terminal(&mut self) {
-        let Some(id) = self
-            .previews
-            .active_session()
-            .map(|s| s.state.preview_id.clone())
-        else {
+        let Some((id, picked_rect)) = self.previews.active_session().map(|s| {
+            (
+                s.state.preview_id.clone(),
+                s.picked.as_ref().map(|p| p.rect),
+            )
+        }) else {
             return;
         };
+        let mut image_path_str: Option<String> = None;
+        if let Some(rect) = picked_rect
+            && let Ok(shot) = self.previews.screenshot(
+                &id,
+                Some(rect),
+                selt_shared::web_preview::ScreenshotFormat::Png,
+            )
+        {
+            if let Ok(png_bytes) = std::fs::read(&shot.image_path) {
+                crate::terminal_images::stage_clipboard_image(self, &png_bytes);
+            }
+            image_path_str = Some(shot.image_path.to_string_lossy().into_owned());
+        }
         let note = self.preview_note_input.text.clone();
-        let Some(draft) =
-            self.previews
-                .draft_for_selection(&id, Some(&note), self.preview_include_errors)
-        else {
+        let Some(draft) = self.previews.draft_for_selection_with_image(
+            &id,
+            Some(&note),
+            image_path_str.as_deref(),
+            self.preview_include_errors,
+        ) else {
             return;
         };
         self.terminals.send_paste(&draft);

@@ -38,7 +38,7 @@ use crate::cef_state::{
     SharedState, browser_for, send_frame_message,
 };
 
-const WAIT_TIMEOUT: Duration = Duration::from_secs(4);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 static CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn spawn_browser_for_session(
@@ -569,7 +569,7 @@ fn handle_dom_action(
 
     if let PreviewDomAction::Wait { ms, selector, text } = &action {
         if let Some(delay) = ms {
-            let deadline = Instant::now() + Duration::from_millis((*delay).min(2_000));
+            let deadline = Instant::now() + Duration::from_millis((*delay).min(20_000));
             shared.lock().unwrap().pending_waits.push(PendingWait {
                 request_id,
                 preview_id,

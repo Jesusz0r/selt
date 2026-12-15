@@ -9,6 +9,7 @@ use rune::{ColorScheme, Pixels, TextEdit, Tx, Waker};
 use selt_editor::kit::{MediaKind, classify_media};
 use selt_editor::model::{EditorContent, EditorDiagnostic};
 use selt_editor::tabs::EditorState;
+use selt_runtime::cli_server::{CliControlResponse, CliControlServer};
 use selt_runtime::commit_message::CommitMessageDraft;
 use selt_runtime::drafts::DraftStore;
 use selt_runtime::external_cli::server::HookServer;
@@ -65,7 +66,7 @@ pub(crate) enum ActivePane {
 
 const MAX_TREE_ENTRIES: usize = 2_000;
 
-fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -117,6 +118,7 @@ pub(crate) struct AppState {
     pub(crate) preview_errors_note_input: TextEdit,
     pub(crate) preview_errors_open: bool,
     pub(crate) preview_include_errors: bool,
+    pub(crate) preview_inspect_drag: Option<(i32, i32, i32, i32)>,
     pub(crate) last_preview_draft: Option<String>,
     pub(crate) show_explorer: bool,
     pub(crate) show_terminal: bool,
@@ -149,6 +151,8 @@ pub(crate) struct AppState {
     pub(crate) os_notify_cooldowns: HashMap<String, Instant>,
     pub(crate) bg_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) hook_server: Option<HookServer>,
+    pub(crate) cli_server: Option<CliControlServer>,
+    pub(crate) pending_cli_handoffs: HashMap<String, Vec<mpsc::Sender<CliControlResponse>>>,
     pub(crate) github_intake_rx: Option<mpsc::Receiver<GithubIntakeResult>>,
     pub(crate) last_github_ref: Option<String>,
     pub(crate) active_pane: ActivePane,
@@ -217,6 +221,7 @@ impl AppState {
             preview_errors_note_input: TextEdit::new(""),
             preview_errors_open: false,
             preview_include_errors: true,
+            preview_inspect_drag: None,
             last_preview_draft: None,
             show_explorer: false,
             show_terminal: true,
@@ -249,6 +254,8 @@ impl AppState {
             os_notify_cooldowns: HashMap::new(),
             bg_wake: None,
             hook_server: None,
+            cli_server: None,
+            pending_cli_handoffs: HashMap::new(),
             github_intake_rx: None,
             last_github_ref: None,
             active_pane: ActivePane::Terminal,
@@ -333,6 +340,7 @@ impl AppState {
         let is_headless_scene = std::env::args().any(|a| a == "--snap" || a == "--scene");
         if !is_headless_scene {
             crate::terminal_chooser::init_external_hooks(self, self.bg_wake.clone());
+            self.ensure_cli_server();
             if self.terminals.tabs.is_empty() {
                 crate::terminal_chooser::sync_terminals_for_active_project(self);
             }
@@ -685,6 +693,9 @@ impl AppState {
             changed = true;
         }
         if self.sync_preview_pixels() {
+            changed = true;
+        }
+        if self.poll_cli_commands() {
             changed = true;
         }
         if crate::terminal_chooser::poll_external_hooks(self) {

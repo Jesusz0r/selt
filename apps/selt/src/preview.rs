@@ -31,6 +31,7 @@ pub struct PreviewProps<'a> {
     pub errors_note_edit: &'a TextEdit,
     pub errors_open: bool,
     pub include_errors: bool,
+    pub inspect_drag: Option<(i32, i32, i32, i32)>,
 }
 
 #[derive(Clone)]
@@ -634,11 +635,16 @@ pub fn web_preview_pane<S: 'static>(
                 .padding(8.0)
                 .center()
                 .fill(p.bg)
-                .child(
-                    el().key("preview-canvas")
+                .child({
+                    let mut canvas = el()
+                        .key("preview-canvas")
                         .focusable(true)
                         .focus_on_press()
-                        .cursor(Cursor::Default)
+                        .cursor(if session.state.inspect {
+                            Cursor::Crosshair
+                        } else {
+                            Cursor::Default
+                        })
                         .w_full()
                         .h_full()
                         .radius(6.0)
@@ -679,8 +685,24 @@ pub fn web_preview_pane<S: 'static>(
                         .on_wheel(move |s: &mut S, ev, tx| {
                             on_wheel(s, ev.dy, tx);
                             true
-                        }),
-                )
+                        });
+                    if session.state.inspect
+                        && let Some((x0, y0, x1, y1)) = props.inspect_drag
+                    {
+                        let rx = x0.min(x1).max(0) as f32;
+                        let ry = y0.min(y1).max(0) as f32;
+                        let rw = (x1 - x0).unsigned_abs().max(2) as f32;
+                        let rh = (y1 - y0).unsigned_abs().max(2) as f32;
+                        canvas = canvas.child(
+                            el().key("preview-inspect-highlight")
+                                .absolute(rx, ry)
+                                .size(rw, rh)
+                                .fill(p.accent.alpha(0.18))
+                                .border(1.5, p.accent),
+                        );
+                    }
+                    canvas
+                })
         } else {
             el().w_full().grow(1.0).center().child(
                 text("Loading Web Preview...")

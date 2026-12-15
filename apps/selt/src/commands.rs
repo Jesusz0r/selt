@@ -220,6 +220,9 @@ impl AppState {
                 if let Some(idx) = self.terminals.active {
                     if let Some(tab) = self.terminals.tabs.get(idx) {
                         let tid = tab.id.clone();
+                        if let Some(srv) = &self.hook_server {
+                            srv.revoke(&tid);
+                        }
                         self.timeline.remove_terminal(&tid);
                         self.verify.remove_terminal(&tid);
                         if self.review_ui.terminal_id.as_deref() == Some(tid.as_str()) {
@@ -703,7 +706,9 @@ fn key_event_to_preview_spec(event: &KeyEvent) -> Option<String> {
 impl AppState {
     pub(crate) fn spawn_default_shell(&mut self) {
         let cwd = self.default_terminal_cwd();
-        match self.terminals.spawn_shell(cwd) {
+        let shell = selt_runtime::terminal::default_shell();
+        let env = self.shell_hook_and_cli_env();
+        match self.terminals.spawn_shell_path_with_env(cwd, shell, env) {
             Ok(id) => {
                 self.show_terminal = true;
                 self.active_pane = ActivePane::Terminal;

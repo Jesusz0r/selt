@@ -496,13 +496,13 @@ fn run_supervised_child(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (k, v) in std::env::vars() {
-            if !k.starts_with("PI_") {
-                cmd.env(k, v);
-            }
-        }
-        for (k, v) in extra_env {
-            if !k.starts_with("PI_") {
+        let extra_pairs: Vec<(&str, &str)> = extra_env
+            .iter()
+            .filter(|(k, _)| !k.starts_with("PI_"))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        for (k, v) in crate::terminal::sanitize_child_env(&extra_pairs) {
+            if !k.starts_with("SELT_CORE_SESSION_") {
                 cmd.env(k, v);
             }
         }

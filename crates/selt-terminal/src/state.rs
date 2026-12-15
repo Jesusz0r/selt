@@ -240,12 +240,21 @@ impl TerminalManager {
     }
 
     pub fn spawn_shell_path(&mut self, cwd: PathBuf, shell_path: String) -> Result<String, String> {
+        self.spawn_shell_path_with_env(cwd, shell_path, Vec::new())
+    }
+
+    pub fn spawn_shell_path_with_env(
+        &mut self,
+        cwd: PathBuf,
+        shell_path: String,
+        extra_env: Vec<(String, String)>,
+    ) -> Result<String, String> {
         let name = PathBuf::from(&shell_path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "shell".to_string());
-        self.spawn_command(name, shell_path, Vec::new(), cwd)
+        self.spawn_command_with_env(name, shell_path, Vec::new(), cwd, extra_env)
     }
 
     #[allow(clippy::too_many_arguments)]

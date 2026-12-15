@@ -12,3 +12,4 @@ selt-editor = { path = "../../crates/selt-editor" }
 selt-runtime = { path = "../../crates/selt-runtime" }
 selt-shared = { path = "../../crates/selt-shared" }
 selt-terminal = { path = "../../crates/selt-terminal" }
+serde_json.workspace = true

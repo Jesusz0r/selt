@@ -4,8 +4,10 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use selt_shared::permissions::{AgentPermissionMode, normalize_preview_origin_rule};
 use selt_shared::web_preview::{
     PREVIEW_PASTE_CHORD_ERROR, is_preview_paste_chord, normalize_preview_url, sanitize_preview_text,
 };
@@ -426,16 +428,64 @@ fn bound_preview_output(raw: &str) -> String {
     format!("{}\n[truncated preview output]", &clean[..end])
 }
 
-pub fn run_preview(_ctx: &ToolContext, input: &Value) -> ToolExecResult {
-    let cmd = match parse_preview_request(input) {
+pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return ToolExecResult::err("error: preview cancelled");
+    }
+    let mut cmd = match parse_preview_request(input) {
         Ok(c) => c,
         Err(err) => return ToolExecResult::refused(format!("error: {err}")),
     };
+    if cmd.get("action").and_then(Value::as_str) == Some("open")
+        && let Some(raw_url) = cmd.get("url").and_then(Value::as_str)
+        && let Ok(norm) = normalize_preview_url(raw_url)
+        && !norm.is_localhost
+        && ctx.permission_mode != AgentPermissionMode::Always
+    {
+        let origin = normalize_preview_origin_rule(&norm.url);
+        let allowed = origin
+            .as_deref()
+            .is_some_and(|o| ctx.permission_rules.preview_origins.iter().any(|r| r == o));
+        if !allowed {
+            let label = origin.as_deref().unwrap_or(&norm.host);
+            let approved = match ctx.approve_bash.as_ref() {
+                Some(hook) => hook(
+                    &format!("preview open {label}"),
+                    "external preview origin not in project previewOrigins",
+                ),
+                None => false,
+            };
+            if !approved {
+                return ToolExecResult::refused(format!(
+                    "error: external preview origin {label} requires approval"
+                ));
+            }
+        }
+    }
+
+    if let Some(obj) = cmd.as_object_mut() {
+        obj.insert("cwd".into(), json!(ctx.cwd.to_string_lossy().to_string()));
+        if let Some(tid) = std::env::var("SELT_TERMINAL_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert("terminalId".into(), json!(tid));
+        }
+    }
+
     let Some(target) = discover_cli_target() else {
         return ToolExecResult::err("error: Web Preview is unavailable outside Selt desktop");
     };
-    match send_cli_request(&target, &cmd, PREVIEW_REQUEST_TIMEOUT) {
+    let timeout = if cmd.get("action").and_then(Value::as_str) == Some("handoff") {
+        Duration::from_secs(300)
+    } else {
+        PREVIEW_REQUEST_TIMEOUT
+    };
+    match send_cli_request(&target, &cmd, timeout) {
         Ok(resp) if resp.ok => {
+            if ctx.cancel.load(Ordering::Relaxed) {
+                return ToolExecResult::err("error: preview cancelled");
+            }
             let text = resp
                 .message
                 .or_else(|| {

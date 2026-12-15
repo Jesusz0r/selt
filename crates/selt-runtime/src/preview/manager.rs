@@ -296,6 +296,20 @@ impl WebPreviewManager {
         Ok(())
     }
 
+    pub fn exit_inspect_keep_selection(&mut self, preview_id: &str) -> Result<(), String> {
+        let session = self
+            .session_mut(preview_id)
+            .ok_or_else(|| format!("Preview not found: {preview_id}"))?;
+        session.state.inspect = false;
+        if self.process.is_some() {
+            self.send_cmd(&BrowserEngineCommand::SetInspect {
+                preview_id: preview_id.to_string(),
+                enabled: false,
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn pick_at(&mut self, preview_id: &str, x: i32, y: i32) -> Result<(), String> {
         self.ensure_session_exists(preview_id)?;
         self.send_cmd(&BrowserEngineCommand::PickAt {
@@ -474,10 +488,40 @@ impl WebPreviewManager {
         }
     }
 
+    pub fn set_region_selection(&mut self, preview_id: &str, rect: WebPreviewRect) {
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.state.preview_id == preview_id)
+        {
+            session.picked = Some(WebPreviewPickedElement {
+                kind: PickKind::Region,
+                selector: format!(
+                    "region({},{},{}x{})",
+                    rect.x, rect.y, rect.width, rect.height
+                ),
+                tag: "region".to_string(),
+                text: String::new(),
+                rect,
+                url: session.state.url.clone(),
+            });
+        }
+    }
+
     pub fn draft_for_selection(
         &self,
         preview_id: &str,
         note: Option<&str>,
+        include_errors: bool,
+    ) -> Option<String> {
+        self.draft_for_selection_with_image(preview_id, note, None, include_errors)
+    }
+
+    pub fn draft_for_selection_with_image(
+        &self,
+        preview_id: &str,
+        note: Option<&str>,
+        image_path: Option<&str>,
         include_errors: bool,
     ) -> Option<String> {
         let session = self.session_by_id(preview_id)?;
@@ -487,7 +531,9 @@ impl WebPreviewManager {
         } else {
             &[]
         };
-        Some(format_preview_selection_draft(picked, note, None, errs))
+        Some(format_preview_selection_draft(
+            picked, note, image_path, errs,
+        ))
     }
 
     pub fn draft_for_errors(&self, preview_id: &str, note: Option<&str>) -> Option<String> {

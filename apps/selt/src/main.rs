@@ -4,6 +4,7 @@
 
 mod app;
 mod checks_panel;
+mod cli_bridge;
 mod commands;
 mod commit_modal;
 mod context_menu;
@@ -41,6 +42,8 @@ mod tests;
 mod tests_block_a;
 #[cfg(test)]
 mod tests_block_b;
+#[cfg(test)]
+mod tests_block_d;
 #[cfg(test)]
 mod tests_checks;
 #[cfg(test)]
@@ -197,6 +200,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 errors_note_edit: &state.preview_errors_note_input,
                 errors_open: state.preview_errors_open,
                 include_errors: state.preview_include_errors,
+                inspect_drag: state.preview_inspect_drag,
             },
             p,
             &preview_hooks(),
@@ -380,6 +384,16 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.palette.close();
             return true;
         }
+        if state.show_preview
+            && let Some((pid, true)) = state
+                .previews
+                .active_session()
+                .map(|s| (s.state.preview_id.clone(), s.state.inspect))
+        {
+            let _ = state.previews.set_inspect(&pid, false);
+            state.preview_inspect_drag = None;
+            return true;
+        }
         if state.attention_open || state.settings_open {
             state.attention_open = false;
             state.settings_open = false;
@@ -456,6 +470,9 @@ fn poll_app(state: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    if let Some(code) = cli_bridge::maybe_run_cli_subcommand() {
+        std::process::exit(code);
+    }
     let spec = AppSpec::<AppState> {
         min_size: Some((960.0, 600.0)),
         setup: Some(setup_app),

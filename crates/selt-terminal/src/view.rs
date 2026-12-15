@@ -18,7 +18,7 @@ use crate::links::TerminalLinkTarget;
 use crate::state::{TerminalManager, TerminalTabKind};
 use crate::theme::terminal_theme;
 
-pub type TerminalDragHook<S> = Rc<dyn Fn(&mut S, Phase, f32, f32, f32, f32, u32, &mut Tx)>;
+pub type TerminalDragHook<S> = Rc<dyn Fn(&mut S, Phase, f32, f32, f32, f32, u32, bool, &mut Tx)>;
 pub type TerminalMenuHook<S> = Rc<dyn Fn(&mut S, PointerPress, &mut Tx)>;
 pub type TerminalTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 pub type TerminalArgHook<S, A> = Rc<dyn Fn(&mut S, A, &mut Tx)>;
@@ -571,6 +571,7 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
                 drag.start_x,
                 drag.start_y,
                 drag.clicks,
+                press_mods.shift,
                 tx,
             );
         })
@@ -742,7 +743,7 @@ mod tests {
             on_wheel: Rc::new(|s, ev, _| s.mgr.handle_wheel(ev.dy, ev.x, ev.y)),
             on_key: Rc::new(|s, ev, _| s.mgr.send_key(ev)),
             on_paste: Rc::new(|s, txt, _| s.mgr.send_paste(&txt)),
-            on_selection_drag: Rc::new(|s, phase, x, y, dx, dy, clicks, _| {
+            on_selection_drag: Rc::new(|s, phase, x, y, dx, dy, clicks, _shift, _| {
                 if s.mgr.handle_mouse_event(phase, x, y, false) {
                     return;
                 }

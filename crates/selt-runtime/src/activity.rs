@@ -74,11 +74,14 @@ impl ActivityReducer {
             .or_insert_with(|| TerminalActivity::new(&event.terminal_id));
 
         match &event.kind {
-            SidecarEventKind::AgentStart { .. } => {
+            SidecarEventKind::AgentStart { run_id } => {
+                let fresh_run = !entry.run_active || run_id.is_some();
                 entry.status = ActivityStatus::Working;
                 entry.run_active = true;
                 entry.blocked_reason = None;
-                entry.consecutive_tool_failures = 0;
+                if fresh_run {
+                    entry.consecutive_tool_failures = 0;
+                }
             }
             SidecarEventKind::ToolStart { name, .. } => {
                 entry.status = ActivityStatus::Working;

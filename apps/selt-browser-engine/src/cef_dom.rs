@@ -83,6 +83,70 @@ function elementLabel(el) {
   }
   return normText(el.innerText || el.textContent || el.title || '', 200);
 }
+function collectRoots(root, out) {
+  if (!root) return;
+  out.push(root);
+  const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+  for (const el of els) {
+    if (el.shadowRoot) collectRoots(el.shadowRoot, out);
+    if ((el.tagName || '').toLowerCase() === 'iframe') {
+      try {
+        if (el.contentDocument) collectRoots(el.contentDocument, out);
+      } catch (_) {}
+    }
+  }
+}
+function deepQueryAll(root, selector) {
+  const roots = [];
+  collectRoots(root || document, roots);
+  const found = [];
+  for (const r of roots) {
+    try {
+      for (const el of r.querySelectorAll(selector)) found.push(el);
+    } catch (_) {}
+  }
+  return found;
+}
+function deepElementFromPoint(x, y) {
+  let doc = document;
+  let px = x;
+  let py = y;
+  let el = doc.elementFromPoint(px, py);
+  for (let depth = 0; depth < 8 && el; depth++) {
+    if (el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(px, py);
+      if (inner && inner !== el) { el = inner; continue; }
+    }
+    if ((el.tagName || '').toLowerCase() === 'iframe') {
+      try {
+        if (el.contentDocument) {
+          const r = el.getBoundingClientRect();
+          px -= r.left;
+          py -= r.top;
+          const inner = el.contentDocument.elementFromPoint(px, py);
+          if (inner) { el = inner; continue; }
+        }
+      } catch (_) {}
+    }
+    break;
+  }
+  return el;
+}
+function redactedOuterHtml(el) {
+  if (!el || !el.cloneNode) return '';
+  const clone = el.cloneNode(true);
+  const scrub = (n) => {
+    if ((n.tagName || '').toLowerCase() === 'input' && (n.type || '').toLowerCase() === 'password') {
+      n.setAttribute('value', '[redacted]');
+      n.value = '[redacted]';
+    }
+  };
+  scrub(clone);
+  if (clone.querySelectorAll) {
+    for (const inp of clone.querySelectorAll('input[type="password"]')) scrub(inp);
+  }
+  return clone.outerHTML || '';
+}
 function resolveElement(sel) {
   const s = String(sel || '').trim();
   if (!s) return null;
@@ -91,12 +155,10 @@ function resolveElement(sel) {
     const el = map ? map.get(s) : null;
     return el && el.isConnected ? el : null;
   }
-  try {
-    const q = document.querySelector(s);
-    if (q) return q;
-  } catch (_) {}
+  const q = deepQueryAll(document, s);
+  if (q.length > 0) return q[0];
   const lower = s.toLowerCase();
-  const all = document.querySelectorAll('*');
+  const all = deepQueryAll(document, '*');
   for (const el of all) {
     const tag = (el.tagName || '').toLowerCase();
     const txt = normText(el.innerText || el.textContent || '', 200).toLowerCase();
@@ -191,7 +253,7 @@ const candidateSel = interactiveOnly
   : 'h1, h2, h3, h4, h5, h6, p, a, button, input:not([type="hidden"]), select, textarea, label, li, summary, [role], [tabindex]';
 const nodes = [];
 if (rootSel) nodes.push(root);
-for (const n of root.querySelectorAll(candidateSel)) nodes.push(n);
+for (const n of deepQueryAll(root, candidateSel)) nodes.push(n);
 for (const el of nodes) {{
   if (el.id === '__selt_inspect_overlay__') continue;
   if (!isVisible(el)) continue;
@@ -332,9 +394,9 @@ if (prop === 'html') {{
   if (sel) {{
     const el = resolveElement(sel);
     if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
-    return {{ ok: true, data: {{ value: el.outerHTML || '' }} }};
+    return {{ ok: true, data: {{ value: redactedOuterHtml(el) }} }};
   }}
-  return {{ ok: true, data: {{ value: document.documentElement ? document.documentElement.outerHTML : '' }} }};
+  return {{ ok: true, data: {{ value: document.documentElement ? redactedOuterHtml(document.documentElement) : '' }} }};
 }}
 if (prop === 'text') {{
   if (sel) {{
@@ -348,7 +410,7 @@ if (!sel) return {{ ok: false, error: 'selector is required for get value' }};
 const el = resolveElement(sel);
 if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
 if ((el.tagName || '').toLowerCase() === 'input' && (el.type || '').toLowerCase() === 'password') {{
-  return {{ ok: false, error: 'cannot read password field value' }};
+  return {{ ok: true, data: {{ value: '[redacted]', masked: true }} }};
 }}
 return {{ ok: true, data: {{ value: el.value !== undefined ? String(el.value) : '' }} }};
 "#
@@ -429,7 +491,7 @@ pub(crate) fn build_pick_at_js(x: i32, y: i32) -> String {
 {JS_HELPERS}
 let ov = document.getElementById('__selt_inspect_overlay__');
 if (ov) ov.style.display = 'none';
-const el = document.elementFromPoint({x}, {y}) || document.body || document.documentElement;
+const el = deepElementFromPoint({x}, {y}) || document.body || document.documentElement;
 if (ov) ov.style.display = 'block';
 if (!el) return {{ ok: false, error: 'No element at point' }};
 const rect = rectObj(el);

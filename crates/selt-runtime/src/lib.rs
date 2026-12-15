@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod cli_install;
+pub mod cli_server;
 pub mod commit_message;
 pub mod drafts;
 pub mod external_cli;

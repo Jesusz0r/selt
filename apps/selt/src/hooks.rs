@@ -254,6 +254,11 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.terminals.activate_tab(idx);
         }),
         on_close_tab: Rc::new(|s, idx, _| {
+            if let Some(tid) = s.terminals.tabs.get(idx).map(|t| t.id.clone())
+                && let Some(srv) = &s.hook_server
+            {
+                srv.revoke(&tid);
+            }
             s.terminals.close_tab(idx);
             crate::terminal_chooser::save_active_roster(s);
         }),
@@ -286,10 +291,10 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.active_pane = ActivePane::Terminal;
             s.terminals.send_paste(&txt)
         }),
-        on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, _| {
+        on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, shift_held, _| {
             s.active_pane = ActivePane::Terminal;
             s.context_menu = None;
-            if s.terminals.handle_mouse_event(phase, x, y, false) {
+            if s.terminals.handle_mouse_event(phase, x, y, shift_held) {
                 return;
             }
             match phase {
@@ -441,9 +446,8 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                 .previews
                 .active_session()
                 .map(|p| p.state.preview_id.clone())
-                && let Err(err) = s.previews.resolve_handoff(&id, decision)
             {
-                s.status_message = Some(err);
+                s.resolve_preview_handoff_action(&id, decision);
             }
         }),
         on_canvas_pointer: Rc::new(|s, phase, x, y, clicks, _| {
@@ -454,14 +458,42 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                 .active_session()
                 .map(|p| (p.state.preview_id.clone(), p.state.inspect))
             {
-                let res = if inspect && phase == PreviewPointerPhase::Up {
-                    s.previews.pick_at(&id, x, y)
-                } else if !inspect {
-                    s.previews.pointer_event(&id, phase, x, y, clicks)
-                } else {
-                    Ok(())
-                };
-                if let Err(err) = res {
+                if inspect {
+                    match phase {
+                        PreviewPointerPhase::Down => {
+                            s.preview_inspect_drag = Some((x, y, x, y));
+                        }
+                        PreviewPointerPhase::Move => {
+                            if let Some((sx, sy, _, _)) = s.preview_inspect_drag {
+                                s.preview_inspect_drag = Some((sx, sy, x, y));
+                            } else {
+                                s.preview_inspect_drag = Some((x, y, x, y));
+                            }
+                        }
+                        PreviewPointerPhase::Up => {
+                            let drag = s.preview_inspect_drag.take();
+                            let res = if let Some((sx, sy, _, _)) = drag
+                                && (x - sx).abs() >= 8
+                                && (y - sy).abs() >= 8
+                            {
+                                let rect = selt_shared::web_preview::WebPreviewRect {
+                                    x: sx.min(x).max(0),
+                                    y: sy.min(y).max(0),
+                                    width: (x - sx).unsigned_abs(),
+                                    height: (y - sy).unsigned_abs(),
+                                };
+                                s.previews.set_region_selection(&id, rect);
+                                Ok(())
+                            } else {
+                                s.previews.pick_at(&id, x, y)
+                            };
+                            let _ = s.previews.exit_inspect_keep_selection(&id);
+                            if let Err(err) = res {
+                                s.status_message = Some(err);
+                            }
+                        }
+                    }
+                } else if let Err(err) = s.previews.pointer_event(&id, phase, x, y, clicks) {
                     s.status_message = Some(err);
                 }
             }
