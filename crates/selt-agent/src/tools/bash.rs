@@ -15,6 +15,7 @@ pub const BASH_CAP_BYTES: usize = 20 * 1024;
 pub const BASH_MIN_TIMEOUT_S: u64 = 1;
 pub const BASH_MAX_TIMEOUT_S: u64 = 1_800;
 pub const BASH_DEFAULT_TIMEOUT_S: u64 = 600;
+const BASH_GROUP_REAP_MS: u64 = 2_000;
 
 pub fn resolve_bash_timeout(timeout_s: Option<u64>) -> Duration {
     let secs = timeout_s
@@ -23,31 +24,68 @@ pub fn resolve_bash_timeout(timeout_s: Option<u64>) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Build an enriched `PATH` including common developer toolchains (`v0.1.80:main/bash.ts`).
+pub fn trusted_path() -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push_unique = |p: String| {
+        if !p.is_empty() && !parts.iter().any(|existing| existing == &p) {
+            parts.push(p);
+        }
+    };
+    if let Ok(existing) = std::env::var("PATH") {
+        for seg in existing.split(':') {
+            push_unique(seg.to_string());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        push_unique(format!("{home}/.cargo/bin"));
+        push_unique(format!("{home}/.local/bin"));
+    }
+    for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        push_unique(sys.to_string());
+    }
+    parts.join(":")
+}
+
+/// UTF-8-safe tail-preserving ring capture (`v0.1.80:tool-output.ts` tail mode).
+/// Keeps the newest `BASH_CAP_BYTES` so build/test failure summaries at the end are preserved.
 #[derive(Default)]
-struct BoundedCapture {
+struct TailCapture {
     buf: Vec<u8>,
     truncated: bool,
     total_bytes: usize,
 }
 
-impl BoundedCapture {
+impl TailCapture {
     fn push(&mut self, chunk: &[u8]) {
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
-        if self.buf.len() >= BASH_CAP_BYTES {
+        if chunk.len() >= BASH_CAP_BYTES {
+            self.buf.clear();
+            self.buf
+                .extend_from_slice(&chunk[chunk.len() - BASH_CAP_BYTES..]);
             self.truncated = true;
             return;
         }
-        let room = BASH_CAP_BYTES - self.buf.len();
-        let take = chunk.len().min(room);
-        self.buf.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() {
+        let combined = self.buf.len().saturating_add(chunk.len());
+        if combined > BASH_CAP_BYTES {
+            let drop_n = combined - BASH_CAP_BYTES;
+            self.buf.drain(..drop_n);
             self.truncated = true;
         }
+        self.buf.extend_from_slice(chunk);
     }
 
     fn into_string(self) -> (String, bool, usize) {
+        let mut start = 0usize;
+        if self.truncated {
+            while start < self.buf.len() && (self.buf[start] & 0b1100_0000) == 0b1000_0000 {
+                start += 1;
+            }
+        }
         (
-            String::from_utf8_lossy(&self.buf).into_owned(),
+            String::from_utf8_lossy(&self.buf[start..]).into_owned(),
             self.truncated,
             self.total_bytes,
         )
@@ -56,7 +94,7 @@ impl BoundedCapture {
 
 fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     mut reader: R,
-    sink: Arc<Mutex<BoundedCapture>>,
+    sink: Arc<Mutex<TailCapture>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut tmp = [0u8; 4096];
@@ -71,6 +109,19 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
             }
         }
     })
+}
+
+fn join_with_budget(handle: Option<std::thread::JoinHandle<()>>, budget: Duration) {
+    let Some(h) = handle else {
+        return;
+    };
+    let deadline = Instant::now() + budget;
+    while !h.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if h.is_finished() {
+        let _ = h.join();
+    }
 }
 
 #[cfg(unix)]
@@ -133,6 +184,7 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     cmd.arg("-c")
         .arg(&script)
         .current_dir(&ctx.cwd)
+        .env("PATH", trusted_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -156,15 +208,16 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Err(e) => return ToolExecResult::err(format!("error: failed to spawn bash: {e}")),
     };
 
-    let capture = Arc::new(Mutex::new(BoundedCapture::default()));
+    let stdout_cap = Arc::new(Mutex::new(TailCapture::default()));
+    let stderr_cap = Arc::new(Mutex::new(TailCapture::default()));
     let h_out = child
         .stdout
         .take()
-        .map(|out| spawn_pipe_reader(out, Arc::clone(&capture)));
+        .map(|out| spawn_pipe_reader(out, Arc::clone(&stdout_cap)));
     let h_err = child
         .stderr
         .take()
-        .map(|err| spawn_pipe_reader(err, Arc::clone(&capture)));
+        .map(|err| spawn_pipe_reader(err, Arc::clone(&stderr_cap)));
 
     let start = Instant::now();
     let mut timed_out = false;
@@ -189,23 +242,44 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         }
     };
 
-    if let Some(h) = h_out {
-        let _ = h.join();
-    }
-    if let Some(h) = h_err {
-        let _ = h.join();
-    }
+    let reap_budget = Duration::from_millis(BASH_GROUP_REAP_MS);
+    join_with_budget(h_out, reap_budget);
+    join_with_budget(h_err, reap_budget);
 
-    let (mut text, truncated, total_bytes) = capture
+    let (out_text, out_trunc, out_total) = stdout_cap
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default()
         .into_string();
-    if truncated {
-        text.push_str(&format!(
-            "\n...[output capped at {BASH_CAP_BYTES} bytes of {total_bytes} total]"
-        ));
+    let (err_text, err_trunc, err_total) = stderr_cap
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+        .into_string();
+
+    let mut sections = Vec::new();
+    if !out_text.is_empty() {
+        if out_trunc {
+            sections.push(format!(
+                "...[stdout tail: kept last {BASH_CAP_BYTES} of {out_total} bytes]\n{out_text}"
+            ));
+        } else {
+            sections.push(out_text);
+        }
     }
+    if !err_text.is_empty() {
+        let prefix = if err_trunc {
+            format!("...[stderr tail: kept last {BASH_CAP_BYTES} of {err_total} bytes]\n")
+        } else {
+            String::new()
+        };
+        if sections.is_empty() {
+            sections.push(format!("{prefix}{err_text}"));
+        } else {
+            sections.push(format!("[stderr]\n{prefix}{err_text}"));
+        }
+    }
+    let text = sections.join("\n");
 
     let exit_code = exit_status.and_then(|s| s.code());
     if cancelled {

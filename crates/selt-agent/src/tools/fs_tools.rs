@@ -1,7 +1,9 @@
 //! Cwd-confined filesystem tools (`read_file`, `read_files`, `edit`, `write_file`, `grep`, `glob`).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use globset::GlobBuilder;
 use ignore::WalkBuilder;
@@ -14,11 +16,19 @@ use crate::stall::GREP_NO_MATCHES_PREFIX;
 use crate::subagents::claims::subagent_mutation_block;
 use crate::tools::{ToolContext, ToolExecResult};
 
-pub const READ_CAP_BYTES: usize = 32 * 1024;
-pub const GREP_CAP_BYTES: usize = 24 * 1024;
-pub const MAX_GREP_VISITS: usize = 10_000;
+pub use crate::tools::fs_edit::{apply_atomic_edits, run_edit, run_write_file};
+
+pub const READ_CAP_BYTES: usize = 40 * 1024;
+pub const GREP_CAP_BYTES: usize = 64 * 1024;
+pub const MAX_GREP_VISITS: usize = 2_000;
 pub const FILE_TAG_ATTACH_CAP: usize = 8;
-const MAX_GLOB_RESULTS: usize = 250;
+const MAX_GLOB_RESULTS: usize = 200;
+const DIR_LIST_CAP: usize = 200;
+const MAX_LINE_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const GREP_MAX_HITS_PER_FILE: usize = 8;
+const GREP_MAX_LINE_CHARS: usize = 240;
+const SEARCH_WALL_BUDGET: Duration = Duration::from_secs(2);
 
 fn lexical_normalize(base: &Path, raw: &str) -> Result<PathBuf, String> {
     let cand = if Path::new(raw).is_absolute() {
@@ -43,7 +53,7 @@ fn lexical_normalize(base: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(stack)
 }
 
-fn confine_existing_path(
+pub(super) fn confine_existing_path(
     ctx: &ToolContext,
     raw: &str,
     allow_read_allowlist: bool,
@@ -65,7 +75,10 @@ fn confine_existing_path(
     Err(format!("error: path '{raw}' is outside project root"))
 }
 
-fn confine_write_path(ctx: &ToolContext, raw: &str) -> Result<(PathBuf, PathBuf), String> {
+pub(super) fn confine_write_path(
+    ctx: &ToolContext,
+    raw: &str,
+) -> Result<(PathBuf, PathBuf), String> {
     let root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
     let norm = lexical_normalize(&root, raw)?;
     if !is_under_root(&norm, &root) {
@@ -104,7 +117,12 @@ fn confine_write_path(ctx: &ToolContext, raw: &str) -> Result<(PathBuf, PathBuf)
     Ok((root, norm))
 }
 
-fn attach_rule_bodies(ctx: &ToolContext, root: &Path, canon: &Path, output: &mut String) {
+pub(super) fn attach_rule_bodies(
+    ctx: &ToolContext,
+    root: &Path,
+    canon: &Path,
+    output: &mut String,
+) {
     let matched = match_path_rules(&ctx.skills, root, canon);
     for rule in matched.rules {
         output.push_str(&format!(
@@ -128,12 +146,18 @@ fn attach_rule_bodies(ctx: &ToolContext, root: &Path, canon: &Path, output: &mut
 }
 
 fn read_bounded_text(
+    display_path: &str,
     canon: &Path,
     start_line: Option<usize>,
     end_line: Option<usize>,
     offset: Option<usize>,
 ) -> Result<String, String> {
-    if canon.is_dir() {
+    if offset.is_some() && (start_line.is_some() || end_line.is_some()) {
+        return Err("error: cannot combine offset with start_line/end_line".to_string());
+    }
+    let meta = fs::metadata(canon)
+        .map_err(|e| format!("error: cannot stat '{}': {e}", canon.display()))?;
+    if meta.is_dir() {
         let mut names = Vec::new();
         let entries = fs::read_dir(canon)
             .map_err(|e| format!("error: cannot list '{}': {e}", canon.display()))?;
@@ -145,45 +169,79 @@ fn read_bounded_text(
             names.push(name);
         }
         names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        if names.len() > DIR_LIST_CAP {
+            let extra = names.len() - DIR_LIST_CAP;
+            names.truncate(DIR_LIST_CAP);
+            names.push(format!("...[{extra} more entries omitted]"));
+        }
         return Ok(names.join("\n"));
     }
-
-    let bytes =
-        fs::read(canon).map_err(|e| format!("error: cannot read '{}': {e}", canon.display()))?;
-    if bytes.contains(&0) {
-        return Err(format!("error: '{}' appears to be binary", canon.display()));
+    // Guard against FIFOs, sockets, and device nodes that would block indefinitely on read.
+    if !meta.is_file() {
+        return Err(format!(
+            "error: '{}' is not a regular file",
+            canon.display()
+        ));
     }
-    let text = String::from_utf8_lossy(&bytes);
 
     if start_line.is_some() || end_line.is_some() {
+        if meta.len() > MAX_LINE_READ_FILE_BYTES {
+            return Err(format!(
+                "error: '{}' exceeds 4 MiB line-range cap; use byte offset",
+                canon.display()
+            ));
+        }
+        let mut file = File::open(canon)
+            .map_err(|e| format!("error: cannot read '{}': {e}", canon.display()))?;
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(MAX_LINE_READ_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("error: cannot read '{}': {e}", canon.display()))?;
+        if bytes.contains(&0) {
+            return Err(format!("error: '{}' appears to be binary", canon.display()));
+        }
+        let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let start = start_line.unwrap_or(1).max(1);
         let end = end_line.unwrap_or(lines.len()).min(lines.len());
         if start > lines.len() || start > end {
             return Ok(String::new());
         }
-        let mut out = String::new();
-        for (i, line) in lines[start - 1..end].iter().enumerate() {
-            let chunk = format!("{}: {}\n", start + i, line);
-            if out.len() + chunk.len() > READ_CAP_BYTES {
+        let mut out = format!("{display_path} lines {start}-{end}\n");
+        for line in &lines[start - 1..end] {
+            if out.len() + line.len() + 1 > READ_CAP_BYTES {
                 out.push_str("...[truncated — refine start_line/end_line]");
                 break;
             }
-            out.push_str(&chunk);
+            out.push_str(line);
+            out.push('\n');
         }
         return Ok(out);
     }
 
-    let start_off = offset.unwrap_or(0).min(bytes.len());
-    let slice = &bytes[start_off..];
+    let start_off = (offset.unwrap_or(0) as u64).min(meta.len());
+    let mut file =
+        File::open(canon).map_err(|e| format!("error: cannot read '{}': {e}", canon.display()))?;
+    if start_off > 0 {
+        file.seek(SeekFrom::Start(start_off))
+            .map_err(|e| format!("error: cannot seek '{}': {e}", canon.display()))?;
+    }
+    let mut slice = Vec::new();
+    file.take((READ_CAP_BYTES + 1) as u64)
+        .read_to_end(&mut slice)
+        .map_err(|e| format!("error: cannot read '{}': {e}", canon.display()))?;
+    if slice.contains(&0) {
+        return Err(format!("error: '{}' appears to be binary", canon.display()));
+    }
     if slice.len() <= READ_CAP_BYTES {
-        return Ok(String::from_utf8_lossy(slice).into_owned());
+        return Ok(String::from_utf8_lossy(&slice).into_owned());
     }
     let mut cut = READ_CAP_BYTES;
     while cut > 0 && (slice[cut] & 0b1100_0000) == 0b1000_0000 {
         cut -= 1;
     }
-    let next_off = start_off + cut;
+    let next_off = start_off + cut as u64;
     let mut out = String::from_utf8_lossy(&slice[..cut]).into_owned();
     out.push_str(&format!(
         "\n...[truncated at {READ_CAP_BYTES} bytes — continue with offset={next_off}]"
@@ -210,7 +268,7 @@ pub fn run_read_file(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Ok(pair) => pair,
         Err(e) => return ToolExecResult::err(e),
     };
-    let mut text = match read_bounded_text(&canon, start_line, end_line, offset) {
+    let mut text = match read_bounded_text(path, &canon, start_line, end_line, offset) {
         Ok(t) => t,
         Err(e) => return ToolExecResult::err(e),
     };
@@ -230,7 +288,7 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     for item in paths {
         let Some(p) = item.as_str() else { continue };
         match confine_existing_path(ctx, p, true).and_then(|(root, canon)| {
-            let mut body = read_bounded_text(&canon, None, None, None)?;
+            let mut body = read_bounded_text(p, &canon, None, None, None)?;
             attach_rule_bodies(ctx, &root, &canon, &mut body);
             Ok(body)
         }) {
@@ -247,109 +305,6 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         }
     }
     ToolExecResult::ok(sections.join("\n\n"))
-}
-
-pub fn run_edit(ctx: &ToolContext, input: &Value) -> ToolExecResult {
-    let path = input.get("path").and_then(Value::as_str).unwrap_or("");
-    let replace_all = input
-        .get("replace_all")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let (root, canon) = match confine_existing_path(ctx, path, false) {
-        Ok(pair) => pair,
-        Err(e) => return ToolExecResult::err(e),
-    };
-    if let Ok(rel) = canon.strip_prefix(&root)
-        && is_sensitive_path(&rel.to_string_lossy())
-    {
-        return ToolExecResult::refused(format!(
-            "error: refusing edit to sensitive path '{}'",
-            rel.display()
-        ));
-    }
-
-    let mut content = match fs::read_to_string(&canon) {
-        Ok(c) => c,
-        Err(e) => return ToolExecResult::err(format!("error: cannot read '{path}': {e}")),
-    };
-
-    if let Some(edits) = input.get("edits").and_then(Value::as_array) {
-        for (i, entry) in edits.iter().enumerate() {
-            let old = entry.get("old_text").and_then(Value::as_str).unwrap_or("");
-            let new = entry.get("new_text").and_then(Value::as_str).unwrap_or("");
-            match apply_single_edit(&content, old, new, replace_all) {
-                Ok(updated) => content = updated,
-                Err(e) => return ToolExecResult::err(format!("error: edit[{i}]: {e}")),
-            }
-        }
-    } else {
-        let old = input.get("old_text").and_then(Value::as_str).unwrap_or("");
-        let new = input.get("new_text").and_then(Value::as_str).unwrap_or("");
-        match apply_single_edit(&content, old, new, replace_all) {
-            Ok(updated) => content = updated,
-            Err(e) => return ToolExecResult::err(format!("error: {e}")),
-        }
-    }
-
-    if let Err(e) = fs::write(&canon, content.as_bytes()) {
-        return ToolExecResult::err(format!("error: cannot write '{path}': {e}"));
-    }
-    let mut msg = format!("Updated {path}");
-    attach_rule_bodies(ctx, &root, &canon, &mut msg);
-    let mut res = ToolExecResult::ok(msg);
-    res.touched_path = Some(canon.display().to_string());
-    res
-}
-
-fn apply_single_edit(
-    content: &str,
-    old: &str,
-    new: &str,
-    replace_all: bool,
-) -> Result<String, String> {
-    if old.is_empty() {
-        return Err("old_text cannot be empty".to_string());
-    }
-    let count = content.matches(old).count();
-    if count == 0 {
-        return Err("old_text not found in file".to_string());
-    }
-    if count > 1 && !replace_all {
-        return Err(format!(
-            "old_text matched {count} times; provide more context or set replace_all=true"
-        ));
-    }
-    if replace_all {
-        Ok(content.replace(old, new))
-    } else {
-        Ok(content.replacen(old, new, 1))
-    }
-}
-
-pub fn run_write_file(ctx: &ToolContext, input: &Value) -> ToolExecResult {
-    let path = input.get("path").and_then(Value::as_str).unwrap_or("");
-    let content = input.get("content").and_then(Value::as_str).unwrap_or("");
-
-    let (root, target) = match confine_write_path(ctx, path) {
-        Ok(pair) => pair,
-        Err(e) => return ToolExecResult::refused(e),
-    };
-    if let Some(parent) = target.parent()
-        && let Err(e) = fs::create_dir_all(parent)
-    {
-        return ToolExecResult::err(format!("error: cannot create parent dir: {e}"));
-    }
-    if let Err(e) = fs::write(&target, content.as_bytes()) {
-        return ToolExecResult::err(format!("error: cannot write '{path}': {e}"));
-    }
-    let mut msg = format!("Wrote {} ({} bytes)", path, content.len());
-    if let Ok(canon) = fs::canonicalize(&target) {
-        attach_rule_bodies(ctx, &root, &canon, &mut msg);
-    }
-    let mut res = ToolExecResult::ok(msg);
-    res.touched_path = Some(target.display().to_string());
-    res
 }
 
 pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
@@ -378,15 +333,22 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Err(e) => return ToolExecResult::err(e),
     };
 
+    let started = Instant::now();
     let mut hits = Vec::new();
     let mut bytes_used = 0usize;
+    let mut files_with_hits = 0usize;
+    let mut truncated = false;
     let walker = WalkBuilder::new(&search_root).hidden(false).build();
-    for (visits, entry) in walker.flatten().enumerate() {
-        if visits >= MAX_GREP_VISITS {
+    'walk: for (visits, entry) in walker.flatten().enumerate() {
+        if visits >= MAX_GREP_VISITS || started.elapsed() >= SEARCH_WALL_BUDGET {
+            truncated = true;
             break;
         }
         let p = entry.path();
-        if !p.is_file() {
+        let Ok(meta) = fs::metadata(p) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
             continue;
         }
         let Ok(canon) = fs::canonicalize(p) else {
@@ -404,24 +366,46 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         {
             continue;
         }
-        let Ok(raw) = fs::read(&canon) else {
+        let Ok(mut file) = File::open(&canon) else {
             continue;
         };
-        if raw.contains(&0) {
+        let mut probe = [0u8; 512];
+        let probe_n = file.read(&mut probe).unwrap_or(0);
+        if probe[..probe_n].contains(&0) {
             continue;
         }
-        let text = String::from_utf8_lossy(&raw);
-        for (line_idx, line) in text.lines().enumerate() {
-            if re.is_match(line) {
-                let hit = format!("{rel}:{}: {}", line_idx + 1, line);
-                if bytes_used + hit.len() > GREP_CAP_BYTES {
-                    hits.push("...[truncated grep results]".to_string());
-                    let mut res = ToolExecResult::ok(hits.join("\n"));
-                    res.repro = Some(format!("grep {pattern}"));
-                    return res;
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            continue;
+        }
+        let mut reader = BufReader::new(file);
+        let mut line_buf = String::new();
+        let mut line_no = 0usize;
+        let mut file_hits = 0usize;
+        loop {
+            line_buf.clear();
+            match reader.read_line(&mut line_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    line_no += 1;
+                    let trimmed = line_buf.trim_end_matches(['\r', '\n']);
+                    if re.is_match(trimmed) {
+                        if file_hits == 0 {
+                            files_with_hits += 1;
+                        }
+                        file_hits += 1;
+                        if file_hits > GREP_MAX_HITS_PER_FILE {
+                            continue;
+                        }
+                        let clipped: String = trimmed.chars().take(GREP_MAX_LINE_CHARS).collect();
+                        let hit = format!("{rel}:{line_no}: {clipped}");
+                        if bytes_used + hit.len() > GREP_CAP_BYTES {
+                            truncated = true;
+                            break 'walk;
+                        }
+                        bytes_used += hit.len() + 1;
+                        hits.push(hit);
+                    }
                 }
-                bytes_used += hit.len() + 1;
-                hits.push(hit);
             }
         }
     }
@@ -431,7 +415,14 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         res.repro = Some(format!("grep {pattern}"));
         return res;
     }
-    let mut res = ToolExecResult::ok(hits.join("\n"));
+    let mut header = format!("{} hits in {} files", hits.len(), files_with_hits);
+    if truncated {
+        header.push_str(" (truncated — narrow path or glob)");
+    }
+    let mut out = Vec::with_capacity(hits.len() + 1);
+    out.push(header);
+    out.extend(hits);
+    let mut res = ToolExecResult::ok(out.join("\n"));
     res.repro = Some(format!("grep {pattern}"));
     res
 }
@@ -476,6 +467,7 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         }
     };
 
+    let started = Instant::now();
     let mut matched = Vec::new();
     for (visits, entry) in WalkBuilder::new(&walk_start)
         .hidden(false)
@@ -483,7 +475,7 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .flatten()
         .enumerate()
     {
-        if visits >= MAX_GREP_VISITS {
+        if visits >= MAX_GREP_VISITS || started.elapsed() >= SEARCH_WALL_BUDGET {
             break;
         }
         let p = entry.path();
@@ -601,7 +593,7 @@ pub fn expand_file_tags(cwd: &Path, prompt: &str) -> String {
         {
             continue;
         }
-        let Ok(body) = read_bounded_text(&canon, None, None, Some(0)) else {
+        let Ok(body) = read_bounded_text(tag, &canon, None, None, Some(0)) else {
             continue;
         };
         chunks.push(format!(

@@ -15,6 +15,8 @@ pub const PROTECT_TURNS: usize = 2;
 pub const CACHE_MISS_COMPACT_TOKENS: u64 = 100_000;
 pub const COMPACT_COST_REFERENCE_WINDOW: u64 = 2 * CACHE_MISS_COMPACT_TOKENS;
 const CACHE_MISS_COMPACT_SHARE: f64 = 0.5;
+pub const IMAGE_TOKEN_ESTIMATE: u64 = 2_000;
+const SUMMARY_SERIALIZE_MAX_CHARS: usize = 120_000;
 
 /// Conservative water-mark token estimate (`ceil(bytes / 3)`).
 pub fn estimate_tokens(text: &str) -> u64 {
@@ -28,8 +30,15 @@ pub fn estimate_message_tokens(msg: &ReplayMessage) -> u64 {
     match &msg.content {
         ReplayContent::Text(s) => estimate_tokens(s),
         ReplayContent::Blocks(blocks) => {
-            let serialized = Value::Array(blocks.clone());
-            (stable_json(&serialized).len() as u64).div_ceil(3)
+            let mut total = 0u64;
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("image") {
+                    total = total.saturating_add(IMAGE_TOKEN_ESTIMATE);
+                } else {
+                    total = total.saturating_add((stable_json(block).len() as u64).div_ceil(3));
+                }
+            }
+            total
         }
     }
 }
@@ -77,10 +86,11 @@ pub fn protected_boundary(messages: &[ReplayMessage], protect_turns: usize) -> u
 }
 
 pub fn compact_cost_token_threshold(context_window: Option<u64>) -> u64 {
-    match context_window {
-        Some(w) if w > 0 => CACHE_MISS_COMPACT_TOKENS.max(w / 2),
+    let window = match context_window {
+        Some(w) if w > 0 => w,
         _ => COMPACT_COST_REFERENCE_WINDOW,
-    }
+    };
+    CACHE_MISS_COMPACT_TOKENS.max(window / 2)
 }
 
 pub fn compaction_pressure(
@@ -99,6 +109,18 @@ pub fn should_compact_for_cache_cost(
     cache_read_share: Option<f64>,
     context_window: Option<u64>,
 ) -> bool {
+    should_compact_for_cache_cost_ext(billed_tokens, cache_read_share, context_window, false)
+}
+
+pub fn should_compact_for_cache_cost_ext(
+    billed_tokens: Option<u64>,
+    cache_read_share: Option<f64>,
+    context_window: Option<u64>,
+    followed_revision: bool,
+) -> bool {
+    if followed_revision {
+        return false;
+    }
     let Some(billed) = billed_tokens else {
         return false;
     };
@@ -109,6 +131,36 @@ pub fn should_compact_for_cache_cost(
         return false;
     }
     billed >= compact_cost_token_threshold(context_window) && share < CACHE_MISS_COMPACT_SHARE
+}
+
+/// Detect provider context-window / prompt-too-long HTTP errors (`v0.1.80:compaction.ts`).
+pub fn is_context_overflow_message(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context length",
+        "prompt is too long",
+        "too many tokens",
+        "exceeds the context window",
+        "exceeds the maximum",
+        "context window exceeded",
+        "request_too_large",
+        "input is too long",
+        "token limit",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Reduced protection window when recovering from mid-turn context overflow.
+pub fn overflow_protect_turns(messages: &[ReplayMessage]) -> usize {
+    if protected_boundary(messages, PROTECT_TURNS) > 0 {
+        PROTECT_TURNS
+    } else if protected_boundary(messages, 1) > 0 {
+        1
+    } else {
+        0
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,15 +225,124 @@ pub struct SummarizationPlan {
     pub estimated_evicted_tokens: u64,
 }
 
-fn is_handoff_message(msg: &ReplayMessage) -> bool {
+fn is_handoff_text(t: &str) -> bool {
+    t.starts_with("<context-handoff") || t.starts_with("<compaction_handoff")
+}
+
+pub fn is_handoff_message(msg: &ReplayMessage) -> bool {
     match &msg.content {
-        ReplayContent::Text(t) => t.starts_with("<compaction_handoff"),
+        ReplayContent::Text(t) => is_handoff_text(t),
         ReplayContent::Blocks(blocks) => blocks.iter().any(|b| {
             b.get("type").and_then(Value::as_str) == Some("text")
                 && b.get("text")
                     .and_then(Value::as_str)
-                    .is_some_and(|t| t.starts_with("<compaction_handoff"))
+                    .is_some_and(is_handoff_text)
         }),
+    }
+}
+
+/// Serialize evicted messages into a bounded plain-text transcript for summary compaction.
+pub fn serialize_for_summary(messages: &[ReplayMessage], max_chars: usize) -> String {
+    let cap = if max_chars == 0 {
+        SUMMARY_SERIALIZE_MAX_CHARS
+    } else {
+        max_chars
+    };
+    let mut out = String::new();
+    for msg in messages {
+        let role = match msg.role {
+            MessageRole::User => "USER",
+            MessageRole::Assistant => "ASSISTANT",
+        };
+        let chunk = match &msg.content {
+            ReplayContent::Text(t) => format!("[{role}]\n{t}\n\n"),
+            ReplayContent::Blocks(blocks) => {
+                let mut lines = Vec::new();
+                for b in blocks {
+                    match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                lines.push(t.to_string());
+                            }
+                        }
+                        "tool_use" => {
+                            let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            lines.push(format!(
+                                "tool_use {name}({})",
+                                b.get("input").unwrap_or(&Value::Null)
+                            ));
+                        }
+                        "tool_result" => {
+                            let c = b.get("content").and_then(Value::as_str).unwrap_or("");
+                            let snippet: String = c.chars().take(600).collect();
+                            lines.push(format!("tool_result: {snippet}"));
+                        }
+                        _ => {}
+                    }
+                }
+                format!("[{role}]\n{}\n\n", lines.join("\n"))
+            }
+        };
+        if out.chars().count() + chunk.chars().count() > cap {
+            let rem = cap.saturating_sub(out.chars().count());
+            out.extend(chunk.chars().take(rem));
+            break;
+        }
+        out.push_str(&chunk);
+    }
+    out
+}
+
+/// Build the cheap-lane summarization prompt for `v0.1.80` handoff compaction.
+pub fn summary_prompt(serialized: &str, inventory: &FileInventory) -> String {
+    let read_list = if inventory.files_read.is_empty() {
+        "(none)".to_string()
+    } else {
+        inventory.files_read.join(", ")
+    };
+    let mod_list = if inventory.files_modified.is_empty() {
+        "(none)".to_string()
+    } else {
+        inventory.files_modified.join(", ")
+    };
+    format!(
+        "Summarize the following earlier conversation turns concisely for continuing the coding task.\n\
+         Preserve decisions, constraints, file paths, command results, errors, and open TODOs.\n\
+         Do not invent facts. Files read: {read_list}. Files modified: {mod_list}.\n\n{serialized}"
+    )
+}
+
+/// Format a deterministic `<context-handoff>` message carrying the summary + file inventory.
+pub fn build_handoff_message(
+    summary_body: &str,
+    inventory: &FileInventory,
+    sseq: u64,
+) -> ReplayMessage {
+    let mut sections = Vec::new();
+    let trimmed = summary_body.trim();
+    if !trimmed.is_empty() {
+        sections.push(trimmed.to_string());
+    }
+    if !inventory.files_read.is_empty() || !inventory.files_modified.is_empty() {
+        let mut inv_lines = vec!["<file-inventory>".to_string()];
+        if !inventory.files_read.is_empty() {
+            inv_lines.push(format!("read: {}", inventory.files_read.join(", ")));
+        }
+        if !inventory.files_modified.is_empty() {
+            inv_lines.push(format!("modified: {}", inventory.files_modified.join(", ")));
+        }
+        inv_lines.push("</file-inventory>".to_string());
+        sections.push(inv_lines.join("\n"));
+    }
+    let body = format!(
+        "<context-handoff>\n{}\n</context-handoff>",
+        sections.join("\n\n")
+    );
+    ReplayMessage {
+        role: MessageRole::User,
+        content: ReplayContent::Text(body),
+        sseq,
+        tokens: None,
     }
 }
 

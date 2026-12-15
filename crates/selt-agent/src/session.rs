@@ -377,15 +377,20 @@ impl SessionBundle {
                                 );
                             }
                             messages.drain(..dropped);
-                            if let Some(handoff) = message {
+                            if let Some(mut handoff) = message {
+                                handoff.sseq = seq;
                                 messages.insert(0, handoff);
                             }
                         }
-                        SessionRevisionKind::Summarize { evicted, message } => {
+                        SessionRevisionKind::Summarize {
+                            evicted,
+                            mut message,
+                        } => {
                             if evicted == 0 || evicted > messages.len() {
                                 return Err("invalid summarize revision count".to_string());
                             }
                             messages.drain(..evicted);
+                            message.sseq = seq;
                             messages.insert(0, message);
                         }
                     },
@@ -413,11 +418,10 @@ impl SessionBundle {
                 }
             }
             if !synthetic_results.is_empty() {
-                last_seq += 1;
                 messages.push(ReplayMessage {
                     role: MessageRole::User,
                     content: ReplayContent::Blocks(synthetic_results),
-                    sseq: last_seq,
+                    sseq: last_seq.saturating_add(1),
                     tokens: None,
                 });
             }
@@ -430,6 +434,38 @@ impl SessionBundle {
             last_seq,
             recovered_orphan_tool_calls: recovered,
         })
+    }
+
+    /// Rehydrate an original durable block by `(storageSeq, block_index)` from append-only segments.
+    pub fn recover_session_block(&self, sseq: u64, block_index: usize) -> Result<Value, String> {
+        for seg_path in self.list_segments()? {
+            let text = fs::read_to_string(&seg_path)
+                .map_err(|e| format!("failed to read segment {}: {e}", seg_path.display()))?;
+            for raw_line in text.lines() {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let record: StoredSessionRecord = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("corrupt session record: {e}"))?;
+                if let StoredSessionRecord::Message {
+                    storage_seq,
+                    message,
+                } = record
+                    && storage_seq == sseq
+                {
+                    return match message.content {
+                        ReplayContent::Blocks(mut blocks) if block_index < blocks.len() => {
+                            Ok(blocks.swap_remove(block_index))
+                        }
+                        _ => Err(format!(
+                            "block {block_index} not found at storageSeq {sseq}"
+                        )),
+                    };
+                }
+            }
+        }
+        Err(format!("storageSeq {sseq} not found in session bundle"))
     }
 
     pub fn archive_current(&self, timestamp_ms: u64) -> Result<Option<PathBuf>, String> {

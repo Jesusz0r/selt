@@ -362,7 +362,7 @@ pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecuti
                     .as_object()
                     .and_then(|o| o.get("path"))
                     .and_then(Value::as_str)
-                    .map(ToString::to_string);
+                    .and_then(disjoint_write_target);
                 match target {
                     None => {
                         flush_writes(&mut writes, &mut write_targets, &mut waves);
@@ -411,4 +411,29 @@ pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecuti
     flush_reads(&mut reads, &mut waves);
     flush_writes(&mut writes, &mut write_targets, &mut waves);
     Ok(waves)
+}
+
+/// Normalize a relative write path for disjoint-target wave batching (`v0.1.80:tool-dispatch.ts`).
+/// Returns `None` for empty, absolute, or parent-escaping (`..`) paths so they act as barriers.
+fn disjoint_write_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return None;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg.to_ascii_lowercase());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
 }

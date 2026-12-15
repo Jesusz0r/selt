@@ -338,6 +338,7 @@ fn tools_permissions_retry_and_anchored_projection_work_cleanly() {
     let ctx = ToolContext {
         cwd: proj.clone(),
         allow_paths: BTreeSet::new(),
+        protected_paths: BTreeSet::new(),
         skills: Vec::new(),
         permission_mode: AgentPermissionMode::Dangerous,
         permission_rules: ProjectPermissionRules {

@@ -400,14 +400,18 @@ fn run_interactive(args: &[String]) -> ExitCode {
     }
 }
 
-fn emit_subagent_frame(frame: SubagentResultFrame) -> ExitCode {
+fn emit_subagent_frame_code(frame: SubagentResultFrame, err_code: u8) -> ExitCode {
     println!();
     println!("{}", format_subagent_frame_safe(frame.clone()));
     if frame.ok {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(1)
+        ExitCode::from(err_code)
     }
+}
+
+fn emit_subagent_frame(frame: SubagentResultFrame) -> ExitCode {
+    emit_subagent_frame_code(frame, 1)
 }
 
 fn format_subagent_frame_safe(frame: SubagentResultFrame) -> String {
@@ -419,11 +423,14 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
     let task = match read_subagent_task_file(&task_path) {
         Ok(t) => t,
         Err(err) => {
-            return emit_subagent_frame(SubagentResultFrame {
-                ok: false,
-                result: None,
-                error: Some(err),
-            });
+            return emit_subagent_frame_code(
+                SubagentResultFrame {
+                    ok: false,
+                    result: None,
+                    error: Some(err),
+                },
+                2,
+            );
         }
     };
     let Some(provider) = ProviderId::from_id(&task.provider) else {

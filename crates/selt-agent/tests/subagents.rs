@@ -241,6 +241,7 @@ fn sibling_claims_block_fs_writes_mcp_and_macos_bash_sandbox() {
     let ctx = ToolContext {
         cwd: proj.clone(),
         allow_paths: BTreeSet::new(),
+        protected_paths: BTreeSet::new(),
         skills: Vec::new(),
         permission_mode: AgentPermissionMode::Always,
         permission_rules: ProjectPermissionRules::default(),

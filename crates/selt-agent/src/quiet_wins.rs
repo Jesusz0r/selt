@@ -31,11 +31,11 @@ pub fn has_observed_check(outcomes: &[ToolOutcomeRecord]) -> bool {
         .any(|o| o.tool_name == "bash" && !o.is_error && matches!(o.exit_code, None | Some(0)))
 }
 
-/// True when any executed tool outcome on the run succeeded in editing or writing files.
+/// True when any executed tool outcome on the run attempted to edit or write files.
 pub fn has_file_edits(outcomes: &[ToolOutcomeRecord]) -> bool {
     outcomes
         .iter()
-        .any(|o| !o.is_error && matches!(o.tool_name.as_str(), "edit" | "edit_file" | "write_file"))
+        .any(|o| matches!(o.tool_name.as_str(), "edit" | "edit_file" | "write_file"))
 }
 
 /// Fail closed when a success claim follows file edits with no observed check, or

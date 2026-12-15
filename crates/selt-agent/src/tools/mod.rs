@@ -2,6 +2,7 @@
 //! `read_files`, `edit`, `write_file`, `grep`, `glob`, `bash`, `fetch`, `preview`).
 
 pub mod bash;
+pub mod fs_edit;
 pub mod fs_tools;
 pub mod net;
 pub mod preview;
@@ -25,6 +26,7 @@ pub type BashApprovalHook = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub allow_paths: BTreeSet<PathBuf>,
+    pub protected_paths: BTreeSet<PathBuf>,
     pub skills: Vec<SkillIndexSkill>,
     pub permission_mode: AgentPermissionMode,
     pub permission_rules: ProjectPermissionRules,
@@ -201,7 +203,8 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                                 "required": ["old_text", "new_text"],
                                 "properties": {
                                     "old_text": { "type": "string" },
-                                    "new_text": { "type": "string" }
+                                    "new_text": { "type": "string" },
+                                    "replace_all": { "type": "boolean" }
                                 }
                             }
                         }
@@ -228,7 +231,17 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                             min_items: Some(1),
                             items: Some(Box::new(obj_schema(
                                 vec!["old_text", "new_text"],
-                                vec![("old_text", str_prop(None)), ("new_text", str_prop(None))],
+                                vec![
+                                    ("old_text", str_prop(None)),
+                                    ("new_text", str_prop(None)),
+                                    (
+                                        "replace_all",
+                                        ToolSchema {
+                                            kind: SchemaType::Boolean,
+                                            ..Default::default()
+                                        },
+                                    ),
+                                ],
                             ))),
                             ..Default::default()
                         },

@@ -10,33 +10,32 @@ use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::{Value, json};
 
 use crate::cache::CacheUsageTracker;
-use crate::cache_policy::{
-    CacheRole, cache_identity_for, cache_session_seed, resolve_route_cache_flags,
+use crate::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
+use crate::engine_compaction::{
+    CompactionCtx, StreamTurnCtx, format_turn_meter, history_has_pending_server_tools,
+    pre_request_compact, run_builtin_batch, stream_turn_with_overflow_recovery,
 };
-use crate::compaction::PROTECT_TURNS;
 use crate::engine_subagents::{
     connect_prompt_mcp_servers, drain_child_inbox_turns, execute_message_subagent,
     execute_spawn_subagent, prepare_mcp_tool_call, record_child_outbox_turn,
 };
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
+use crate::host::{read_context_files, read_protected_paths, visible_assistant_text};
 use crate::mcp::client::McpSession;
 use crate::mcp::tools::McpClientTool;
 use crate::models::{EffortLevel, clamp_effort, fallback_context_window, supported_effort_levels};
-use crate::projection::{
-    AnchoredOverlay, DEFAULT_OVERLAY_BYTES, build_request_overlay, project_request_messages,
-};
+use crate::projection::{DEFAULT_OVERLAY_BYTES, RequestOverlays};
 use crate::protocol::client::ProviderTransport;
-use crate::protocol::wire::{StopReason, StreamDelta, TurnRequestParams};
+use crate::protocol::wire::StopReason;
 use crate::providers::{ProviderId, ProviderProtocol, provider_definition, provider_protocol};
 use crate::quiet_wins::{PauseTurnTracker, ToolOutcomeRecord, apply_no_quiet_wins};
-use crate::reclaim::{ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
+use crate::reclaim::PruneCooldown;
 use crate::session::{
-    MessageRole, ReplayContent, ReplayMessage, SessionBundle, SessionRevisionKind,
-    StoredSessionRecord,
+    MessageRole, ReplayContent, ReplayMessage, SessionBundle, StoredSessionRecord,
 };
 use crate::sidecar::SidecarWriter;
 use crate::stall::{StallMonitor, StallVerdict, ToolTurnCall};
-use crate::subagents::{SubagentRegistry, visible_subagent_tools};
+use crate::subagents::{MAX_SUBAGENT_DEPTH, SubagentRegistry, visible_subagent_tools};
 use crate::tool_dispatch::{
     ToolDispatchCall, ToolSchema, decode_tool_call_arguments, plan_tool_waves,
     provider_tool_admission_error, validate_builtin_input,
@@ -124,9 +123,10 @@ pub struct AgentEngine<T: ProviderTransport> {
     subagent_registry: SubagentRegistry,
     child_inbox_seq: u64,
     history: Vec<ReplayMessage>,
-    overlays: Vec<AnchoredOverlay>,
+    overlays: RequestOverlays,
     next_seq: u64,
     revision_seq: u64,
+    prune_cooldown: PruneCooldown,
     usage_tracker: CacheUsageTracker,
     pub steering: SteeringQueue,
 }
@@ -142,7 +142,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         });
         let scope = SessionToolScope {
             worldline_candidate: config.worldline_candidate,
-            subagent_tools_visible: !config.read_only,
+            subagent_tools_visible: config.subagent.depth < MAX_SUBAGENT_DEPTH && !config.read_only,
         };
         let builtin_defs: Vec<BuiltinToolDef> = builtin_tool_definitions()
             .into_iter()
@@ -160,9 +160,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
             subagent_registry: SubagentRegistry::new(),
             child_inbox_seq: 0,
             history: Vec::new(),
-            overlays: Vec::new(),
+            overlays: RequestOverlays::default(),
             next_seq: 1,
             revision_seq: 1,
+            prune_cooldown: PruneCooldown::default(),
             usage_tracker: CacheUsageTracker::default(),
             steering: SteeringQueue::default(),
         }
@@ -191,14 +192,22 @@ impl<T: ProviderTransport> AgentEngine<T> {
         host_context: Option<&str>,
     ) -> Result<u64, String> {
         let sseq = self.alloc_seq();
-        if let Some(ctx_text) = host_context
-            && let Some(ov) = build_request_overlay(ctx_text, DEFAULT_OVERLAY_BYTES)
-        {
-            self.overlays.push(AnchoredOverlay {
-                before_sseq: sseq,
-                overlay: ov,
-            });
-        }
+        let disk_host_ctx = self
+            .config
+            .subagent
+            .events_dir
+            .as_deref()
+            .zip(self.config.subagent.terminal_id.as_deref())
+            .map(|(dir, tid)| read_context_files(dir, tid).text)
+            .filter(|t| !t.is_empty());
+        let merged_ctx: Option<String> = match (host_context, disk_host_ctx) {
+            (Some(a), Some(b)) if !a.trim().is_empty() => Some(format!("{a}\n\n{b}")),
+            (Some(a), _) if !a.trim().is_empty() => Some(a.to_string()),
+            (_, Some(b)) => Some(b),
+            _ => None,
+        };
+        self.overlays
+            .capture(sseq, merged_ctx.as_deref(), DEFAULT_OVERLAY_BYTES);
         let msg = ReplayMessage {
             role: MessageRole::User,
             content: ReplayContent::Text(text.to_string()),
@@ -279,10 +288,23 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut outcomes: Vec<ToolOutcomeRecord> = Vec::new();
         let mut turns = 0usize;
         let mut last_billed: Option<u64> = None;
+        let mut followed_revision = false;
+        let mut empty_truncated_retries = 0usize;
+        let system_tokens = (self.system.len() as u64).div_ceil(3);
+        let tool_schema_tokens = (serde_json::to_string(&wire_tools)
+            .map(|s| s.len() as u64)
+            .unwrap_or(0))
+        .div_ceil(3);
 
         loop {
             if self.config.cancel.load(Ordering::Relaxed) {
                 return self.finish_settled("failure", None, String::new(), turns, on_event);
+            }
+            if !self.steering.is_empty() {
+                for steer in self.steering.drain_all() {
+                    self.append_user_prompt(&steer, None)?;
+                }
+                stall = StallMonitor::new();
             }
             let _ = drain_child_inbox_turns(
                 &self.config,
@@ -291,54 +313,29 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &mut self.history,
             )?;
 
-            // Reclaim stale outputs before projecting if pressure crosses 80% -> 60%.
-            let picks = plan_reclamation(
-                &self.history,
-                &ReclaimPlanOptions {
-                    system_tokens: (self.system.len() as u64).div_ceil(3),
-                    tool_schema_tokens: (serde_json::to_string(&wire_tools)
-                        .map(|s| s.len() as u64)
-                        .unwrap_or(0))
-                    .div_ceil(3),
-                    usable_window,
-                    protect_turns: PROTECT_TURNS,
-                    billed_tokens: last_billed,
-                },
-            );
-            if !picks.is_empty() {
-                let rev_id = format!("rev-{}", self.revision_seq);
-                self.revision_seq += 1;
-                let receipt = build_reclaim_receipt(rev_id, &picks);
-                let sseq = self.alloc_seq();
-                self.config
-                    .session_bundle
-                    .append_record(&StoredSessionRecord::Revision {
-                        storage_seq: sseq,
-                        revision: SessionRevisionKind::Prune {
-                            revision_id: receipt.revision_id,
-                            targets: receipt.targets,
-                        },
-                    })?;
-                self.history = self.config.session_bundle.replay(None)?.messages;
-                let keep_sseqs: BTreeSet<u64> = self.history.iter().map(|m| m.sseq).collect();
-                self.overlays
-                    .retain(|o| keep_sseqs.contains(&o.before_sseq));
-            }
-
-            let projected = project_request_messages(&self.history, &self.overlays);
-            let cache_flags = resolve_route_cache_flags(
-                self.transport.cache_gate(),
-                self.config.provider,
-                protocol,
-                &route_url,
-                &self.config.model,
-            );
-            let params = TurnRequestParams {
+            let mut compact_ctx = CompactionCtx {
+                bundle: &self.config.session_bundle,
+                history: &mut self.history,
+                overlays: &mut self.overlays,
+                next_seq: &mut self.next_seq,
+                revision_seq: &mut self.revision_seq,
+                cooldown: &mut self.prune_cooldown,
+                system_tokens,
+                tool_schema_tokens,
+                usable_window,
+                turn: turns,
+                last_billed,
+                cache_share: self.usage_tracker.last_share(),
+                followed_revision,
+            };
+            followed_revision = pre_request_compact(&mut compact_ctx)?;
+            let stream_ctx = StreamTurnCtx {
+                transport: &self.transport,
                 provider: self.config.provider,
                 protocol,
+                route_url: &route_url,
                 model: &self.config.model,
                 system: &self.system,
-                messages: &projected.messages,
                 tools: &wire_tools,
                 max_tokens: self.config.max_tokens,
                 effort,
@@ -347,20 +344,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 include_anthropic_web_search,
                 read_only: self.config.read_only,
                 cache_identity: cache_identity.as_ref(),
-                anthropic_cache_markers: cache_flags.anthropic_cache_markers,
-                prompt_cache_key: cache_flags.prompt_cache_key,
-                prompt_cache_options: cache_flags.prompt_cache_options,
-                prompt_cache_breakpoints: cache_flags.prompt_cache_breakpoints,
+                cancel: &self.config.cancel,
             };
-
-            let response = self.transport.stream_turn(
-                &params,
-                &self.config.cancel,
-                &mut |delta| match delta {
-                    StreamDelta::Thinking(t) => on_event(EngineEvent::ThinkingDelta(t)),
-                    StreamDelta::Text(t) => on_event(EngineEvent::TextDelta(t)),
-                    StreamDelta::ToolCallStart { .. } | StreamDelta::ToolCallDelta { .. } => {}
-                },
+            let response = stream_turn_with_overflow_recovery(
+                &stream_ctx,
+                &mut compact_ctx,
+                &mut followed_revision,
+                on_event,
             )?;
             turns += 1;
             let total_in = response.usage.total_input_tokens();
@@ -403,7 +393,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 .collect();
 
             if tool_uses.is_empty() {
-                if matches!(response.stop_reason, StopReason::PauseTurn) {
+                if matches!(response.stop_reason, StopReason::PauseTurn)
+                    || history_has_pending_server_tools(&self.history)
+                {
                     if !pause_tracker.record_pause_turn() {
                         return self.finish_settled(
                             "failure",
@@ -415,7 +407,25 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     }
                     continue;
                 }
-                let final_text = extract_assistant_text(&response.blocks);
+                let final_text = visible_assistant_text(&response.blocks);
+                if matches!(response.stop_reason, StopReason::MaxTokens)
+                    && final_text.trim().is_empty()
+                    && empty_truncated_retries == 0
+                {
+                    empty_truncated_retries += 1;
+                    self.append_user_prompt(
+                        "Your previous response hit max_tokens before producing visible output. Continue directly.",
+                        None,
+                    )?;
+                    continue;
+                }
+                if !self.steering.is_empty() {
+                    for steer in self.steering.drain_all() {
+                        self.append_user_prompt(&steer, None)?;
+                    }
+                    stall = StallMonitor::new();
+                    continue;
+                }
                 record_child_outbox_turn(&self.config, &final_text);
                 if drain_child_inbox_turns(
                     &self.config,
@@ -481,9 +491,18 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         self.config.subagent.active_run_id.clone(),
                     )
                 });
+            let protected_paths = self
+                .config
+                .subagent
+                .events_dir
+                .as_deref()
+                .zip(self.config.subagent.terminal_id.as_deref())
+                .map(|(dir, tid)| read_protected_paths(dir, tid))
+                .unwrap_or_default();
             let tool_ctx = ToolContext {
                 cwd: self.config.cwd.clone(),
                 allow_paths: self.allow_paths.clone(),
+                protected_paths,
                 skills: self.skills.clone(),
                 permission_mode: self.config.permission_mode,
                 permission_rules: self.config.permission_rules.clone(),
@@ -493,6 +512,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             };
 
             let mut steered_now: Vec<String> = Vec::new();
+            let mut ui_halted = false;
             for (wave_idx, wave) in waves.iter().enumerate() {
                 if wave_idx > 0 && !self.steering.is_empty() {
                     steered_now = self.steering.drain_all();
@@ -559,6 +579,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         )));
                         continue;
                     }
+                    if ui_halted && matches!(name.as_str(), "preview" | "browser" | "desktop") {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(
+                            "error: remaining UI actions halted after prior UI failure in this turn",
+                        ));
+                        continue;
+                    }
 
                     let decoded = decode_tool_call_arguments(raw_input, false, true);
                     let input_obj = match decoded {
@@ -596,35 +622,16 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 }
 
                 if runnable_builtins.len() > 1 {
-                    let batch: Vec<(usize, ToolExecResult)> = std::thread::scope(|scope| {
-                        let handles: Vec<(usize, _)> = runnable_builtins
-                            .iter()
-                            .map(|(idx, name, inp)| {
-                                let ctx_ref = &tool_ctx;
-                                let idx_copy = *idx;
-                                let name_ref = name.as_str();
-                                let inp_ref = inp;
-                                let h = scope.spawn(move || {
-                                    execute_builtin_tool(ctx_ref, name_ref, inp_ref)
-                                });
-                                (idx_copy, h)
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|(idx_copy, h)| {
-                                let res = h.join().unwrap_or_else(|_| {
-                                    ToolExecResult::err("error: worker panicked")
-                                });
-                                (idx_copy, res)
-                            })
-                            .collect()
-                    });
+                    let batch = run_builtin_batch(&tool_ctx, &runnable_builtins);
                     for (idx, res) in batch {
                         exec_results[idx] = Some(res);
                     }
                 } else if let Some((idx, name, inp)) = runnable_builtins.into_iter().next() {
-                    exec_results[idx] = Some(execute_builtin_tool(&tool_ctx, &name, &inp));
+                    let res = execute_builtin_tool(&tool_ctx, &name, &inp);
+                    if res.is_error && matches!(name.as_str(), "preview" | "browser" | "desktop") {
+                        ui_halted = true;
+                    }
+                    exec_results[idx] = Some(res);
                 }
 
                 for (idx, name, inp) in runnable_mcp {
@@ -663,15 +670,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 }
             }
 
-            let share_str = self
-                .usage_tracker
-                .last_share()
-                .map(|s| format!("{:.0}%", s * 100.0))
-                .unwrap_or_else(|| "--".to_string());
-            let meter = format!(
-                "[meter] turn {turns} · in={} out={} · cache {share_str}",
+            let meter = format_turn_meter(
+                turns,
                 response.usage.total_input_tokens().unwrap_or(0),
                 response.usage.output_tokens,
+                usable_window,
+                self.usage_tracker.last_share(),
             );
             on_event(EngineEvent::Meter(meter.clone()));
 
@@ -745,6 +749,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
             for steer in steered_now {
                 self.append_user_prompt(&steer, None)?;
+                stall = StallMonitor::new();
             }
 
             if let StallVerdict::Stop(reason) = stall_verdict {
@@ -780,13 +785,4 @@ impl<T: ProviderTransport> Drop for AgentEngine<T> {
     fn drop(&mut self) {
         self.mcp_session.shutdown();
     }
-}
-
-fn extract_assistant_text(blocks: &[Value]) -> String {
-    blocks
-        .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|b| b.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n")
 }

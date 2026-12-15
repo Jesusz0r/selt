@@ -17,6 +17,30 @@ use crate::session::{
 
 pub const PRUNE_MIN_CHARS: usize = 2_048;
 pub const MAX_RECEIPT_TARGETS: usize = 256;
+pub const PRUNE_COOLDOWN_TURNS: usize = 2;
+
+/// Cooldown tracker preventing back-to-back cache-busting prunes unless headroom is critical.
+#[derive(Debug, Clone, Default)]
+pub struct PruneCooldown {
+    last_prune_turn: Option<usize>,
+}
+
+impl PruneCooldown {
+    pub fn record_prune(&mut self, turn: usize) {
+        self.last_prune_turn = Some(turn);
+    }
+
+    pub fn holds(&self, turn: usize, fill_tokens: u64, usable_window: u64) -> bool {
+        let Some(last) = self.last_prune_turn else {
+            return false;
+        };
+        let critical = (usable_window as f64 * 0.92).floor() as u64;
+        if fill_tokens >= critical {
+            return false;
+        }
+        turn.saturating_sub(last) < PRUNE_COOLDOWN_TURNS
+    }
+}
 
 /// Prune estimator uses `ceil(chars / 4)` to estimate reclaimed space.
 pub fn estimate_reclaim_tokens(chars: usize) -> u64 {
@@ -100,8 +124,9 @@ fn repro_command_for_call(name: &str, input: Option<&Value>) -> Option<String> {
     }
 }
 
-/// Walk newest -> oldest strictly behind `protect_turns` and collect prune picks
-/// whenever total tokens cross `HIGH_WATER * usable_window`, stopping once `<= LOW_WATER`.
+/// Walk oldest -> newest strictly behind `protect_turns` (`v0.1.80:reclaim.ts:pickPruneTargets`)
+/// and collect prune picks whenever total tokens cross `HIGH_WATER * usable_window`,
+/// stopping once reclaimed tokens reduce fill to `<= LOW_WATER`.
 pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -> Vec<PrunePick> {
     let msg_tokens: u64 = messages.iter().map(estimate_message_tokens).sum();
     let est_fill = opts
@@ -121,10 +146,16 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
     }
 
     let tool_meta = tool_metadata_by_call_id(messages);
-    let mut need_reclaim = fill.saturating_sub(low_mark);
+    let local_excess = est_fill.saturating_sub(low_mark);
+    let billed_excess = fill.saturating_sub(low_mark);
+    let mut need_reclaim = if local_excess > 0 {
+        local_excess.min(billed_excess)
+    } else {
+        billed_excess
+    };
     let mut picks = Vec::new();
 
-    'outer: for msg in messages[..boundary].iter().rev() {
+    'outer: for msg in &messages[..boundary] {
         let ReplayContent::Blocks(blocks) = &msg.content else {
             continue;
         };
@@ -137,8 +168,9 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
                 )
             })
             .count();
+        let mut drop_selected_for_msg = false;
 
-        for (block_idx, block) in blocks.iter().enumerate().rev() {
+        for (block_idx, block) in blocks.iter().enumerate() {
             if picks.len() >= MAX_RECEIPT_TARGETS || need_reclaim == 0 {
                 break 'outer;
             }
@@ -149,9 +181,10 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
                 continue;
             };
             if ty == "thinking" || ty == "redacted_thinking" {
-                if visible_blocks == 0 || chars < PRUNE_MIN_CHARS {
+                if visible_blocks == 0 || chars < PRUNE_MIN_CHARS || drop_selected_for_msg {
                     continue;
                 }
+                drop_selected_for_msg = true;
                 let reclaimed = estimate_reclaim_tokens(chars);
                 picks.push(PrunePick {
                     target: ReclaimTarget {

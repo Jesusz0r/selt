@@ -1,0 +1,404 @@
+//! Pre-request compaction pipeline, mid-turn overflow recovery, pending server-tool
+//! detection, and turn meter formatting (`v0.1.80:agent-core/main.ts`).
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
+use crate::compaction::{
+    HIGH_WATER, PROTECT_TURNS, build_handoff_message, compaction_pressure, estimate_message_tokens,
+    overflow_protect_turns, plan_emergency_overflow_stub, plan_last_resort_truncation,
+    plan_summarization_span, serialize_for_summary, should_compact_for_cache_cost_ext,
+};
+use crate::projection::RequestOverlays;
+use crate::reclaim::{PruneCooldown, ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
+use crate::session::{
+    MessageRole, PruneAction, ReclaimOriginal, ReclaimRecovery, ReclaimTarget, ReplayContent,
+    ReplayMessage, SessionBundle, SessionRevisionKind, StoredSessionRecord, session_block_metrics,
+};
+
+pub struct CompactionCtx<'a> {
+    pub bundle: &'a SessionBundle,
+    pub history: &'a mut Vec<ReplayMessage>,
+    pub overlays: &'a mut RequestOverlays,
+    pub next_seq: &'a mut u64,
+    pub revision_seq: &'a mut u64,
+    pub cooldown: &'a mut PruneCooldown,
+    pub system_tokens: u64,
+    pub tool_schema_tokens: u64,
+    pub usable_window: u64,
+    pub turn: usize,
+    pub last_billed: Option<u64>,
+    pub cache_share: Option<f64>,
+    pub followed_revision: bool,
+}
+
+fn alloc(next_seq: &mut u64) -> u64 {
+    let s = *next_seq;
+    *next_seq += 1;
+    s
+}
+
+fn replay_and_retain(
+    bundle: &SessionBundle,
+    history: &mut Vec<ReplayMessage>,
+    overlays: &mut RequestOverlays,
+) -> Result<(), String> {
+    *history = bundle.replay(None)?.messages;
+    let keep: BTreeSet<u64> = history.iter().map(|m| m.sseq).collect();
+    overlays.retain_sseqs(&keep);
+    Ok(())
+}
+
+fn estimated_fill(history: &[ReplayMessage], system_tokens: u64, tool_schema_tokens: u64) -> u64 {
+    let msg_tok: u64 = history.iter().map(estimate_message_tokens).sum();
+    system_tokens
+        .saturating_add(tool_schema_tokens)
+        .saturating_add(msg_tok)
+}
+
+/// Run the 3-stage pre-request compaction pipeline:
+/// 1) Reclaim (hysteresis 80% -> 60%, gated by `PruneCooldown`),
+/// 2) Summarization handoff (high-water or cost-driven cache-miss compaction),
+/// 3) Last-resort truncation if still above `usable_window`.
+///
+/// Returns `true` if any durable revision was persisted.
+pub fn pre_request_compact(ctx: &mut CompactionCtx<'_>) -> Result<bool, String> {
+    let mut revised = false;
+    let est = estimated_fill(ctx.history, ctx.system_tokens, ctx.tool_schema_tokens);
+    let fill = compaction_pressure(est, ctx.last_billed, 0);
+
+    // Stage 1: Reclaim bulky tool results / thinking blocks behind PROTECT_TURNS.
+    if !ctx.cooldown.holds(ctx.turn, fill, ctx.usable_window) {
+        let picks = plan_reclamation(
+            ctx.history,
+            &ReclaimPlanOptions {
+                system_tokens: ctx.system_tokens,
+                tool_schema_tokens: ctx.tool_schema_tokens,
+                usable_window: ctx.usable_window,
+                protect_turns: PROTECT_TURNS,
+                billed_tokens: ctx.last_billed,
+            },
+        );
+        if !picks.is_empty() {
+            let rev_id = format!("rev-{}", *ctx.revision_seq);
+            *ctx.revision_seq += 1;
+            let receipt = build_reclaim_receipt(rev_id, &picks);
+            let sseq = alloc(ctx.next_seq);
+            ctx.bundle.append_record(&StoredSessionRecord::Revision {
+                storage_seq: sseq,
+                revision: SessionRevisionKind::Prune {
+                    revision_id: receipt.revision_id,
+                    targets: receipt.targets,
+                },
+            })?;
+            replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+            ctx.cooldown.record_prune(ctx.turn);
+            revised = true;
+        }
+    }
+
+    // Stage 2: High-water or cache-cost-driven summarization handoff.
+    let est_after = estimated_fill(ctx.history, ctx.system_tokens, ctx.tool_schema_tokens);
+    let fill_after = if revised {
+        est_after
+    } else {
+        compaction_pressure(est_after, ctx.last_billed, 0)
+    };
+    let high_mark = (ctx.usable_window as f64 * HIGH_WATER).floor() as u64;
+    let cost_trigger = should_compact_for_cache_cost_ext(
+        ctx.last_billed,
+        ctx.cache_share,
+        Some(ctx.usable_window),
+        ctx.followed_revision || revised,
+    );
+    if (fill_after > high_mark || cost_trigger)
+        && let Some(plan) = plan_summarization_span(
+            ctx.history,
+            ctx.usable_window,
+            fill_after,
+            cost_trigger && fill_after <= high_mark,
+        )
+    {
+        let evicted_slice = &ctx.history[plan.start_index..plan.start_index + plan.evict_count];
+        let digest = serialize_for_summary(evicted_slice, 4_000);
+        let sseq = alloc(ctx.next_seq);
+        let handoff = build_handoff_message(&digest, &plan.inventory, sseq);
+        ctx.bundle.append_record(&StoredSessionRecord::Revision {
+            storage_seq: sseq,
+            revision: SessionRevisionKind::Summarize {
+                evicted: plan.evict_count,
+                message: handoff,
+            },
+        })?;
+        replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+        revised = true;
+    }
+
+    // Stage 3: Ceiling last-resort truncation when still above usable_window.
+    let est_ceil = estimated_fill(ctx.history, ctx.system_tokens, ctx.tool_schema_tokens);
+    if est_ceil > ctx.usable_window {
+        let drop_n = plan_last_resort_truncation(ctx.history, ctx.usable_window, est_ceil);
+        if drop_n > 0 {
+            let sseq = alloc(ctx.next_seq);
+            ctx.bundle.append_record(&StoredSessionRecord::Revision {
+                storage_seq: sseq,
+                revision: SessionRevisionKind::Truncate {
+                    dropped: drop_n,
+                    message: None,
+                },
+            })?;
+            replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+            revised = true;
+        }
+    }
+
+    Ok(revised)
+}
+
+/// Sanctioned mid-turn overflow recovery (P3): stub largest tail tool_result or truncate
+/// with reduced `overflow_protect_turns`. Returns `true` if history shrunk for a single retry.
+pub fn recover_from_context_overflow(ctx: &mut CompactionCtx<'_>) -> Result<bool, String> {
+    let protect = overflow_protect_turns(ctx.history);
+    let picks = plan_reclamation(
+        ctx.history,
+        &ReclaimPlanOptions {
+            system_tokens: ctx.system_tokens,
+            tool_schema_tokens: ctx.tool_schema_tokens,
+            usable_window: (ctx.usable_window / 2).max(1_024),
+            protect_turns: protect,
+            billed_tokens: Some(ctx.usable_window.saturating_mul(2)),
+        },
+    );
+    if !picks.is_empty() {
+        let rev_id = format!("rev-overflow-{}", *ctx.revision_seq);
+        *ctx.revision_seq += 1;
+        let receipt = build_reclaim_receipt(rev_id, &picks);
+        let sseq = alloc(ctx.next_seq);
+        ctx.bundle.append_record(&StoredSessionRecord::Revision {
+            storage_seq: sseq,
+            revision: SessionRevisionKind::Prune {
+                revision_id: receipt.revision_id,
+                targets: receipt.targets,
+            },
+        })?;
+        replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+        return Ok(true);
+    }
+
+    // Emergency stub of largest unstubbed tail tool_result.
+    if let Some(target) = plan_emergency_overflow_stub(ctx.history)
+        && let Some(msg) = ctx.history.iter().find(|m| m.sseq == target.sseq)
+        && let ReplayContent::Blocks(blocks) = &msg.content
+        && let Some(block) = blocks.get(target.block_index)
+        && let Some((bytes, chars, sha256)) = session_block_metrics(block)
+    {
+        let rev_id = format!("rev-emerg-{}", *ctx.revision_seq);
+        *ctx.revision_seq += 1;
+        let sseq = alloc(ctx.next_seq);
+        ctx.bundle.append_record(&StoredSessionRecord::Revision {
+            storage_seq: sseq,
+            revision: SessionRevisionKind::Prune {
+                revision_id: rev_id,
+                targets: vec![ReclaimTarget {
+                    sseq: target.sseq,
+                    block_index: target.block_index,
+                    action: PruneAction::Stub,
+                    original: ReclaimOriginal {
+                        bytes,
+                        chars,
+                        sha256,
+                    },
+                    recovery: ReclaimRecovery {
+                        tool: "tool".to_string(),
+                        repro: None,
+                    },
+                }],
+            },
+        })?;
+        replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+        return Ok(true);
+    }
+
+    // Last resort: drop oldest turn(s) when at least 2 messages exist.
+    if ctx.history.len() > 2 {
+        let sseq = alloc(ctx.next_seq);
+        ctx.bundle.append_record(&StoredSessionRecord::Revision {
+            storage_seq: sseq,
+            revision: SessionRevisionKind::Truncate {
+                dropped: 1,
+                message: None,
+            },
+        })?;
+        replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+/// True when the latest assistant turn contains an Anthropic `server_tool_use`
+/// without a corresponding `web_search_tool_result`.
+pub fn history_has_pending_server_tools(history: &[ReplayMessage]) -> bool {
+    let Some(last) = history.last() else {
+        return false;
+    };
+    if last.role != MessageRole::Assistant {
+        return false;
+    }
+    let ReplayContent::Blocks(blocks) = &last.content else {
+        return false;
+    };
+    let mut started = BTreeSet::new();
+    let mut completed = BTreeSet::new();
+    for b in blocks {
+        match b.get("type").and_then(Value::as_str) {
+            Some("server_tool_use") => {
+                if let Some(id) = b.get("id").and_then(Value::as_str) {
+                    started.insert(id.to_string());
+                }
+            }
+            Some("web_search_tool_result") => {
+                if let Some(id) = b.get("tool_use_id").and_then(Value::as_str) {
+                    completed.insert(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    started.iter().any(|id| !completed.contains(id))
+}
+
+/// Format compact `[meter]` line with input/output tokens, context fill %, and cache share %.
+pub fn format_turn_meter(
+    turns: usize,
+    total_in: u64,
+    output_tokens: u64,
+    usable_window: u64,
+    cache_share: Option<f64>,
+) -> String {
+    let share_str = cache_share
+        .map(|s| format!("{:.0}%", s * 100.0))
+        .unwrap_or_else(|| "--".to_string());
+    let ctx_pct = if usable_window > 0 {
+        ((total_in as f64 / usable_window as f64) * 100.0).round() as u64
+    } else {
+        0
+    };
+    format!(
+        "[meter] turn {turns} · in={total_in} out={output_tokens} · ctx {ctx_pct}% · cache {share_str}"
+    )
+}
+
+pub struct StreamTurnCtx<'a, T: crate::protocol::client::ProviderTransport> {
+    pub transport: &'a T,
+    pub provider: crate::providers::ProviderId,
+    pub protocol: crate::providers::ProviderProtocol,
+    pub route_url: &'a str,
+    pub model: &'a str,
+    pub system: &'a str,
+    pub tools: &'a [Value],
+    pub max_tokens: u64,
+    pub effort: crate::models::EffortLevel,
+    pub effort_control: crate::models::EffortControl,
+    pub session_id: &'a str,
+    pub include_anthropic_web_search: bool,
+    pub read_only: bool,
+    pub cache_identity: Option<&'a crate::cache_policy::CacheIdentity>,
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+}
+
+/// Stream one model turn with automatic single-retry recovery on context overflow errors.
+pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTransport>(
+    stream_ctx: &StreamTurnCtx<'_, T>,
+    compact_ctx: &mut CompactionCtx<'_>,
+    followed_revision: &mut bool,
+    on_event: &mut dyn FnMut(crate::engine::EngineEvent),
+) -> Result<crate::protocol::wire::ModelResponse, String> {
+    let mut overflow_retried = false;
+    loop {
+        let projected = crate::projection::project_request_messages(
+            compact_ctx.history,
+            compact_ctx.overlays.entries(),
+        );
+        let cache_flags = crate::cache_policy::resolve_route_cache_flags(
+            stream_ctx.transport.cache_gate(),
+            stream_ctx.provider,
+            stream_ctx.protocol,
+            stream_ctx.route_url,
+            stream_ctx.model,
+        );
+        let params = crate::protocol::wire::TurnRequestParams {
+            provider: stream_ctx.provider,
+            protocol: stream_ctx.protocol,
+            model: stream_ctx.model,
+            system: stream_ctx.system,
+            messages: &projected.messages,
+            tools: stream_ctx.tools,
+            max_tokens: stream_ctx.max_tokens,
+            effort: stream_ctx.effort,
+            effort_control: stream_ctx.effort_control,
+            session_id: stream_ctx.session_id,
+            include_anthropic_web_search: stream_ctx.include_anthropic_web_search,
+            read_only: stream_ctx.read_only,
+            cache_identity: stream_ctx.cache_identity,
+            anthropic_cache_markers: cache_flags.anthropic_cache_markers,
+            prompt_cache_key: cache_flags.prompt_cache_key,
+            prompt_cache_options: cache_flags.prompt_cache_options,
+            prompt_cache_breakpoints: cache_flags.prompt_cache_breakpoints,
+        };
+        match stream_ctx
+            .transport
+            .stream_turn(&params, stream_ctx.cancel, &mut |delta| match delta {
+                crate::protocol::wire::StreamDelta::Thinking(t) => {
+                    on_event(crate::engine::EngineEvent::ThinkingDelta(t))
+                }
+                crate::protocol::wire::StreamDelta::Text(t) => {
+                    on_event(crate::engine::EngineEvent::TextDelta(t))
+                }
+                crate::protocol::wire::StreamDelta::ToolCallStart { .. }
+                | crate::protocol::wire::StreamDelta::ToolCallDelta { .. } => {}
+            }) {
+            Ok(resp) => return Ok(resp),
+            Err(err)
+                if !overflow_retried && crate::compaction::is_context_overflow_message(&err) =>
+            {
+                overflow_retried = true;
+                compact_ctx.followed_revision = true;
+                if recover_from_context_overflow(compact_ctx)? {
+                    *followed_revision = true;
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub fn run_builtin_batch(
+    tool_ctx: &crate::tools::ToolContext,
+    batch: &[(usize, String, Value)],
+) -> Vec<(usize, crate::tools::ToolExecResult)> {
+    std::thread::scope(|scope| {
+        let handles: Vec<(usize, _)> = batch
+            .iter()
+            .map(|(idx, name, inp)| {
+                let idx_copy = *idx;
+                let name_ref = name.as_str();
+                let h = scope
+                    .spawn(move || crate::tools::execute_builtin_tool(tool_ctx, name_ref, inp));
+                (idx_copy, h)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(idx_copy, h)| {
+                let res = h.join().unwrap_or_else(|_| {
+                    crate::tools::ToolExecResult::err("error: worker panicked")
+                });
+                (idx_copy, res)
+            })
+            .collect()
+    })
+}
