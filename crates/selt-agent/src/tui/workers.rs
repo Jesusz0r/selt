@@ -1,21 +1,33 @@
-//! Background worker spawns for interactive `selt-agent` TUI turns, OAuth/device login,
-//! live model catalog fetch, and non-blocking `!cmd` shell execution.
+//! Persistent `AgentEngine` actor + background workers for `selt-agent` TUI.
+//!
+//! Keeps one live `AgentEngine<UreqProviderClient>` across turns so prompt steering,
+//! `subagent_registry`, MCP connections, `RequestOverlays`, `PruneCooldown`,
+//! `CacheUsageTracker`, and `codex_turn_state` persist cleanly between prompts.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
+
+use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+use serde_json::Value;
 
 use crate::auth::AuthStore;
 use crate::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
 use crate::catalog::{CatalogRouteHints, ModelInfo, find_catalog_model, load_provider_models};
-use crate::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
+use crate::engine::{
+    AgentConfig, AgentEngine, EngineEvent, RunSummary, SteeringQueue, SubagentRuntimeConfig,
+};
+use crate::engine_runtime::{CompactOutcome, TurnConfigUpdate};
 use crate::mcp::client::{McpServerReport, McpSession};
 use crate::mcp::config::{allow_loopback_mcp, load_mcp_configs};
 use crate::mcp::oauth::authenticate_mcp_server;
+use crate::models::EffortLevel;
 use crate::protocol::client::UreqProviderClient;
-use crate::providers::{HeaderOptions, LoginMode, ProviderId, provider_headers};
+use crate::providers::{HeaderOptions, LoginMode, ProviderId, ProviderProtocol, provider_headers};
+use crate::rates::{RateCatalog, fetch_models_dev_catalog};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
 use crate::tui::InteractiveLaunchOpts;
@@ -26,7 +38,9 @@ use crate::tui::state::TuiApp;
 
 pub(super) enum BgWorkerMsg {
     EngineEvent(EngineEvent),
-    Finished(Result<(u64, u64, Option<f64>, String, String), String>),
+    Finished(Result<RunSummary, String>),
+    CompactFinished(Result<CompactOutcome, String>),
+    RatesLoaded(Arc<RateCatalog>),
     PromptBashApproval {
         request_id: String,
         command: String,
@@ -64,66 +78,174 @@ pub(super) enum BgWorkerMsg {
     },
 }
 
-pub(super) fn spawn_turn_worker(
-    app: &mut TuiApp,
+struct RunPromptJob {
     prompt: String,
+    images: Vec<Value>,
+    provider: ProviderId,
+    model: String,
+    effort: EffortLevel,
+    context_window: u64,
+    catalog_hints: CatalogRouteHints,
+    permission_mode: AgentPermissionMode,
+    permission_rules: ProjectPermissionRules,
+    plan_mode: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+struct CompactJob {
+    provider: ProviderId,
+    model: String,
+    context_window: u64,
+    catalog_hints: CatalogRouteHints,
+    cancel: Arc<AtomicBool>,
+}
+
+enum EngineCmd {
+    RunPrompt(Box<RunPromptJob>),
+    CompactNow(Box<CompactJob>),
+    SetRateCatalog(Arc<RateCatalog>),
+    ResetEngine,
+    Shutdown,
+}
+
+pub(super) struct EngineActorHandle {
+    cmd_tx: mpsc::Sender<EngineCmd>,
+    pub(super) steering: SteeringQueue,
+    pub(super) turn_active: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EngineActorHandle {
+    pub(super) fn spawn(
+        auth_store: AuthStore,
+        opts: InteractiveLaunchOpts,
+        bg_tx: mpsc::Sender<BgWorkerMsg>,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
+        let steering = SteeringQueue::default();
+        let steering_bg = steering.clone();
+        let turn_active = Arc::new(AtomicBool::new(false));
+        let turn_active_bg = Arc::clone(&turn_active);
+
+        let handle = std::thread::spawn(move || {
+            run_engine_actor(cmd_rx, auth_store, opts, bg_tx, steering_bg, turn_active_bg);
+        });
+        Self {
+            cmd_tx,
+            steering,
+            turn_active,
+            handle: Some(handle),
+        }
+    }
+
+    pub(super) fn set_rate_catalog(&self, catalog: Arc<RateCatalog>) {
+        let _ = self.cmd_tx.send(EngineCmd::SetRateCatalog(catalog));
+    }
+
+    pub(super) fn reset_engine(&self) {
+        let _ = self.cmd_tx.send(EngineCmd::ResetEngine);
+    }
+
+    pub(super) fn request_compact(
+        &self,
+        app: &mut TuiApp,
+        active_cancel: &mut Option<Arc<AtomicBool>>,
+    ) -> bool {
+        let Some(provider) = app.provider else {
+            return false;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        *active_cancel = Some(Arc::clone(&cancel));
+        app.busy = true;
+        let catalog_hints = app
+            .catalogs
+            .get(&provider)
+            .and_then(|list| find_catalog_model(list, &app.model))
+            .map(CatalogRouteHints::from_model)
+            .unwrap_or_default();
+        let _ = self.cmd_tx.send(EngineCmd::CompactNow(Box::new(CompactJob {
+            provider,
+            model: app.model.clone(),
+            context_window: app.context_window,
+            catalog_hints,
+            cancel,
+        })));
+        true
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(EngineCmd::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+type RouteKey = (ProviderId, String, ProviderProtocol);
+
+struct EngineBuildParams {
+    provider: ProviderId,
+    model: String,
+    effort: EffortLevel,
+    context_window: u64,
+    catalog_hints: CatalogRouteHints,
+    permission_mode: AgentPermissionMode,
+    permission_rules: ProjectPermissionRules,
+    plan_mode: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+fn build_engine_for_route(
     auth_store: &AuthStore,
     opts: &InteractiveLaunchOpts,
     bg_tx: &mpsc::Sender<BgWorkerMsg>,
-    active_cancel: &mut Option<Arc<AtomicBool>>,
-    worker_handle: &mut Option<std::thread::JoinHandle<()>>,
-) {
-    let Some(provider) = app.provider else {
-        app.push_system("No active provider. Run /login first.", true);
-        return;
-    };
-    let env_lookup = |k: &str| std::env::var(k).ok();
-    let auth = match auth_store.resolve_credential(provider, env_lookup) {
-        Ok(a) => a,
-        Err(e) => {
-            app.push_system(format!("Credential error: {e}"), true);
-            return;
-        }
-    };
+    steering: &SteeringQueue,
+    rate_catalog: Option<&Arc<RateCatalog>>,
+    p: EngineBuildParams,
+) -> Result<(AgentEngine<UreqProviderClient>, RouteKey), String> {
+    let EngineBuildParams {
+        provider,
+        model,
+        effort,
+        context_window,
+        catalog_hints,
+        permission_mode,
+        permission_rules,
+        plan_mode,
+        cancel,
+    } = p;
+    let auth = auth_store.resolve_credential(provider, |k| std::env::var(k).ok())?;
+    let proto = catalog_hints.resolve_protocol(provider, &model);
+    let cache_key = cache_identity_for(
+        &cache_session_seed(Some(&opts.session_id)),
+        CacheRole::Main,
+        provider,
+        proto,
+        &auth.base_url,
+    )
+    .map(|id| id.key);
+    let headers = provider_headers(
+        provider,
+        &auth.token,
+        &HeaderOptions {
+            env_name: auth.env_name.clone(),
+            account_id: auth.account_id.clone(),
+            session_id: cache_key.clone(),
+            protocol: Some(proto),
+            codex_turn_state: None,
+        },
+    );
+    let route_key = (provider, auth.base_url.clone(), proto);
+    let client = UreqProviderClient::new(provider, auth.base_url, headers).with_auth_refresh(
+        auth_store.clone(),
+        auth.env_name,
+        cache_key,
+        proto,
+        auth.account_id,
+        auth.expires_at,
+    );
 
-    app.push_user(&prompt);
-    app.busy = true;
-    let cancel = Arc::new(AtomicBool::new(false));
-    *active_cancel = Some(Arc::clone(&cancel));
-
-    let model = app.model.clone();
-    let effort = app.effort;
-    let context_window = app.context_window;
-    let catalog_hints = app
-        .catalogs
-        .get(&provider)
-        .and_then(|list| find_catalog_model(list, &model))
-        .map(CatalogRouteHints::from_model)
-        .unwrap_or_default();
-    let perm_mode = app.permission_mode;
-    let permission_rules = ops::load_project_permission_rules(&app.cwd);
-    let plan_mode = app.plan_mode;
-    let cwd = app.cwd.clone();
-    let session_id = opts.session_id.clone();
-    let bundle_dir = opts.session_bundle_dir.clone();
-    let sidecar_dir = opts.sidecar_events_dir.clone();
-    let terminal_id = opts.terminal_id.clone();
-    let generation = opts.generation;
-    let user_agents_path = opts.user_agents_path.clone();
-    let user_skill_dir = opts.user_skill_dir.clone();
-    let mcp_config_path = Some(mcp_ops::mcp_config_file_for(auth_store));
-    let mcp_auth_path = Some(mcp_ops::mcp_auth_file_for(auth_store));
-    let allow_loopback = allow_loopback_mcp();
-    let subagent = SubagentRuntimeConfig {
-        depth: 0,
-        events_dir: sidecar_dir.clone(),
-        terminal_id: terminal_id.clone(),
-        active_run_id: None,
-        admission_timeout_ms: None,
-    };
-    let tx = bg_tx.clone();
-
-    let req_seq = std::sync::atomic::AtomicU64::new(1);
+    let req_seq = AtomicU64::new(1);
     let tx_hook = bg_tx.clone();
     let approve_bash = Arc::new(move |command: &str, reason: &str| {
         let req_id = format!("req-{}", req_seq.fetch_add(1, Ordering::Relaxed));
@@ -142,107 +264,280 @@ pub(super) fn spawn_turn_worker(
         r_rx.recv().unwrap_or(false)
     });
 
-    let auth_store_bg = auth_store.clone();
-    *worker_handle = Some(std::thread::spawn(move || {
-        let proto = catalog_hints.resolve_protocol(provider, &model);
-        let cache_key = cache_identity_for(
-            &cache_session_seed(Some(&session_id)),
-            CacheRole::Main,
+    let mut engine = AgentEngine::new(
+        AgentConfig {
             provider,
-            proto,
-            &auth.base_url,
-        )
-        .map(|id| id.key);
-        let headers = provider_headers(
-            provider,
-            &auth.token,
-            &HeaderOptions {
-                env_name: auth.env_name.clone(),
-                account_id: auth.account_id.clone(),
-                session_id: cache_key.clone(),
-                protocol: Some(proto),
-                codex_turn_state: None,
+            model,
+            cwd: opts.cwd.clone(),
+            user_agents_path: opts.user_agents_path.clone(),
+            user_skill_dir: opts.user_skill_dir.clone(),
+            session_id: opts.session_id.clone(),
+            session_bundle: SessionBundle::new(&opts.session_bundle_dir),
+            sidecar: SidecarWriter::new(
+                opts.sidecar_events_dir.clone(),
+                opts.terminal_id.clone(),
+                opts.generation,
+            ),
+            effort,
+            max_tokens: 8192,
+            context_window: Some(context_window),
+            catalog_hints,
+            permission_mode,
+            permission_rules,
+            plan_mode,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: Some(mcp_ops::mcp_config_file_for(auth_store)),
+            mcp_auth_path: Some(mcp_ops::mcp_auth_file_for(auth_store)),
+            allow_loopback_mcp: allow_loopback_mcp(),
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: opts.sidecar_events_dir.clone(),
+                terminal_id: opts.terminal_id.clone(),
+                active_run_id: None,
+                admission_timeout_ms: None,
             },
-        );
-        let client = UreqProviderClient::new(provider, auth.base_url, headers).with_auth_refresh(
-            auth_store_bg,
-            auth.env_name,
-            cache_key,
-            proto,
-            auth.account_id,
-            auth.expires_at,
-        );
-        let mut engine = AgentEngine::new(
-            AgentConfig {
-                provider,
-                model,
-                cwd,
-                user_agents_path,
-                user_skill_dir,
-                session_id,
-                session_bundle: SessionBundle::new(bundle_dir),
-                sidecar: SidecarWriter::new(sidecar_dir, terminal_id, generation),
-                effort,
-                max_tokens: 8192,
-                context_window: Some(context_window),
-                catalog_hints,
-                permission_mode: perm_mode,
-                permission_rules,
-                plan_mode,
-                read_only: false,
-                worldline_candidate: false,
-                mcp_config_path,
-                mcp_auth_path,
-                allow_loopback_mcp: allow_loopback,
-                subagent,
-                approve_bash: Some(approve_bash),
-                cancel,
-            },
-            client,
-        );
-        let _ = engine.replay_existing();
-        let res = engine
-            .run_prompt(&prompt, None, &mut |ev| {
-                let _ = tx.send(BgWorkerMsg::EngineEvent(ev));
-            })
-            .map(|s| {
-                (
-                    s.total_input_tokens,
-                    s.total_output_tokens,
-                    s.cache_share,
-                    s.status,
-                    s.critical_class.unwrap_or_default(),
-                )
-            });
-        let _ = tx.send(BgWorkerMsg::Finished(res));
-    }));
+            approve_bash: Some(approve_bash),
+            cancel,
+        },
+        client,
+    );
+    engine.steering = steering.clone();
+    if let Some(cat) = rate_catalog {
+        engine.set_rate_catalog(Arc::clone(cat));
+    }
+    let _ = engine.replay_existing();
+    Ok((engine, route_key))
 }
 
-pub(super) fn submit_or_queue_prompt(
+fn run_engine_actor(
+    cmd_rx: mpsc::Receiver<EngineCmd>,
+    auth_store: AuthStore,
+    opts: InteractiveLaunchOpts,
+    bg_tx: mpsc::Sender<BgWorkerMsg>,
+    steering: SteeringQueue,
+    turn_active: Arc<AtomicBool>,
+) {
+    let mut engine: Option<AgentEngine<UreqProviderClient>> = None;
+    let mut active_route: Option<(ProviderId, String, ProviderProtocol)> = None;
+    let mut rate_catalog: Option<Arc<RateCatalog>> = None;
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            EngineCmd::Shutdown => break,
+            EngineCmd::ResetEngine => {
+                engine = None;
+                active_route = None;
+            }
+            EngineCmd::SetRateCatalog(cat) => {
+                if let Some(ref mut eng) = engine {
+                    eng.set_rate_catalog(Arc::clone(&cat));
+                }
+                rate_catalog = Some(cat);
+            }
+            EngineCmd::CompactNow(job) => {
+                let want_proto = job.catalog_hints.resolve_protocol(job.provider, &job.model);
+                let reuse = active_route
+                    .as_ref()
+                    .is_some_and(|(p, _, pr)| *p == job.provider && *pr == want_proto);
+                if !reuse || engine.is_none() {
+                    match build_engine_for_route(
+                        &auth_store,
+                        &opts,
+                        &bg_tx,
+                        &steering,
+                        rate_catalog.as_ref(),
+                        EngineBuildParams {
+                            provider: job.provider,
+                            model: job.model.clone(),
+                            effort: EffortLevel::Medium,
+                            context_window: job.context_window,
+                            catalog_hints: job.catalog_hints.clone(),
+                            permission_mode: AgentPermissionMode::Ask,
+                            permission_rules: ProjectPermissionRules::default(),
+                            plan_mode: false,
+                            cancel: Arc::clone(&job.cancel),
+                        },
+                    ) {
+                        Ok((eng, rk)) => {
+                            engine = Some(eng);
+                            active_route = Some(rk);
+                        }
+                        Err(e) => {
+                            let _ = bg_tx.send(BgWorkerMsg::CompactFinished(Err(e)));
+                            continue;
+                        }
+                    }
+                }
+                let res = engine
+                    .as_mut()
+                    .ok_or_else(|| "engine unavailable".to_string())
+                    .and_then(|eng| eng.compact_now());
+                let _ = bg_tx.send(BgWorkerMsg::CompactFinished(res));
+            }
+            EngineCmd::RunPrompt(job) => {
+                turn_active.store(true, Ordering::Relaxed);
+                let want_proto = job.catalog_hints.resolve_protocol(job.provider, &job.model);
+                let base_matches = auth_store
+                    .resolve_credential(job.provider, |k| std::env::var(k).ok())
+                    .ok()
+                    .is_some_and(|cred| {
+                        active_route.as_ref().is_some_and(|(p, b, pr)| {
+                            *p == job.provider && *b == cred.base_url && *pr == want_proto
+                        })
+                    });
+
+                if !base_matches || engine.is_none() {
+                    match build_engine_for_route(
+                        &auth_store,
+                        &opts,
+                        &bg_tx,
+                        &steering,
+                        rate_catalog.as_ref(),
+                        EngineBuildParams {
+                            provider: job.provider,
+                            model: job.model,
+                            effort: job.effort,
+                            context_window: job.context_window,
+                            catalog_hints: job.catalog_hints,
+                            permission_mode: job.permission_mode,
+                            permission_rules: job.permission_rules,
+                            plan_mode: job.plan_mode,
+                            cancel: job.cancel,
+                        },
+                    ) {
+                        Ok((eng, rk)) => {
+                            engine = Some(eng);
+                            active_route = Some(rk);
+                        }
+                        Err(e) => {
+                            turn_active.store(false, Ordering::Relaxed);
+                            let _ = bg_tx.send(BgWorkerMsg::Finished(Err(e)));
+                            continue;
+                        }
+                    }
+                } else if let Some(ref mut eng) = engine {
+                    eng.update_turn_config(TurnConfigUpdate {
+                        model: job.model,
+                        effort: job.effort,
+                        context_window: Some(job.context_window),
+                        catalog_hints: job.catalog_hints,
+                        permission_mode: job.permission_mode,
+                        permission_rules: job.permission_rules,
+                        plan_mode: job.plan_mode,
+                        cancel: job.cancel,
+                    });
+                }
+
+                let res = if let Some(ref mut eng) = engine {
+                    eng.run_prompt_with_images(&job.prompt, &job.images, None, &mut |ev| {
+                        let _ = bg_tx.send(BgWorkerMsg::EngineEvent(ev));
+                    })
+                } else {
+                    Err("engine unavailable".to_string())
+                };
+                turn_active.store(false, Ordering::Relaxed);
+                let _ = bg_tx.send(BgWorkerMsg::Finished(res));
+            }
+        }
+    }
+}
+
+pub(super) fn submit_turn_to_actor(
     app: &mut TuiApp,
     prompt: String,
-    auth_store: &AuthStore,
-    opts: &InteractiveLaunchOpts,
-    bg_tx: &mpsc::Sender<BgWorkerMsg>,
+    actor: &EngineActorHandle,
     active_cancel: &mut Option<Arc<AtomicBool>>,
-    worker_handle: &mut Option<std::thread::JoinHandle<()>>,
+) {
+    let Some(provider) = app.provider else {
+        app.push_system("No active provider. Run /login first.", true);
+        return;
+    };
+
+    let attached = app.take_attached_images();
+    let image_blocks: Vec<Value> = attached.iter().map(|i| i.to_wire_block()).collect();
+    let display_prompt = if attached.is_empty() {
+        prompt.clone()
+    } else {
+        let tags: Vec<String> = attached.iter().map(|i| i.chip_label()).collect();
+        if prompt.trim().is_empty() {
+            tags.join(" ")
+        } else {
+            format!("{}\n{prompt}", tags.join(" "))
+        }
+    };
+    let effective_prompt = if prompt.trim().is_empty() && !attached.is_empty() {
+        "Inspect the attached image(s).".to_string()
+    } else {
+        prompt
+    };
+
+    app.push_user(&display_prompt);
+    app.busy = true;
+    let cancel = Arc::new(AtomicBool::new(false));
+    *active_cancel = Some(Arc::clone(&cancel));
+
+    let catalog_hints = app
+        .catalogs
+        .get(&provider)
+        .and_then(|list| find_catalog_model(list, &app.model))
+        .map(CatalogRouteHints::from_model)
+        .unwrap_or_default();
+    let permission_rules = ops::load_project_permission_rules(&app.cwd);
+
+    let _ = actor
+        .cmd_tx
+        .send(EngineCmd::RunPrompt(Box::new(RunPromptJob {
+            prompt: effective_prompt,
+            images: image_blocks,
+            provider,
+            model: app.model.clone(),
+            effort: app.effort,
+            context_window: app.context_window,
+            catalog_hints,
+            permission_mode: app.permission_mode,
+            permission_rules,
+            plan_mode: app.plan_mode,
+            cancel,
+        })));
+}
+
+pub(super) fn submit_or_steer_prompt(
+    app: &mut TuiApp,
+    prompt: String,
+    actor: &EngineActorHandle,
+    active_cancel: &mut Option<Arc<AtomicBool>>,
 ) {
     if app.busy {
+        if actor.turn_active.load(Ordering::Relaxed) && app.attached_images.is_empty() {
+            match actor.steering.push_shared(prompt.clone()) {
+                Ok(()) => {
+                    app.push_user(&prompt);
+                    app.push_system("(steering active turn)", false);
+                    return;
+                }
+                Err(err) => {
+                    app.push_system(format!("({err})"), true);
+                    return;
+                }
+            }
+        }
         match app.enqueue_prompt(prompt) {
             Ok(n) => app.push_system(format!("(queued #{n})"), false),
             Err(err) => app.push_system(format!("({err})"), true),
         }
         return;
     }
-    spawn_turn_worker(
-        app,
-        prompt,
-        auth_store,
-        opts,
-        bg_tx,
-        active_cancel,
-        worker_handle,
-    );
+    submit_turn_to_actor(app, prompt, actor, active_cancel);
+}
+
+pub(super) fn spawn_rate_catalog_fetch(bg_tx: &mpsc::Sender<BgWorkerMsg>) {
+    let tx = bg_tx.clone();
+    std::thread::spawn(move || {
+        if let Ok(cat) = fetch_models_dev_catalog(Duration::from_secs(5), "runtime") {
+            let _ = tx.send(BgWorkerMsg::RatesLoaded(Arc::new(cat)));
+        }
+    });
 }
 
 pub(super) fn spawn_provider_catalog_fetch(
@@ -370,4 +665,41 @@ pub(super) fn spawn_mcp_auth_bg(
         );
         let _ = tx_auth.send(BgWorkerMsg::McpAuthFinished { name, result });
     });
+}
+
+pub(super) fn poll_pending_host_images(app: &mut TuiApp, opts: &InteractiveLaunchOpts) {
+    let (Some(dir), Some(tid)) = (&opts.sidecar_events_dir, &opts.terminal_id) else {
+        return;
+    };
+    let rem = crate::host_images::MAX_ATTACHED_IMAGES.saturating_sub(app.attached_images.len());
+    if rem == 0 {
+        return;
+    }
+    let imgs = crate::host_images::consume_pending_images(dir, tid, rem);
+    let added = app.attach_images(imgs);
+    if added > 0 {
+        app.push_system(
+            format!(
+                "Attached {added} image{} ({} ready; Backspace removes).",
+                if added == 1 { "" } else { "s" },
+                app.attached_images.len()
+            ),
+            false,
+        );
+    }
+}
+
+pub(super) fn cleanup_on_exit(
+    active_cancel: &mut Option<Arc<AtomicBool>>,
+    pending_bash_replies: &mut BTreeMap<String, mpsc::Sender<bool>>,
+    sidecar: &SidecarWriter,
+) {
+    if let Some(c) = active_cancel.take() {
+        c.store(true, Ordering::Relaxed);
+    }
+    let pending = std::mem::take(pending_bash_replies);
+    for (request_id, tx) in pending {
+        sidecar.emit_intervention_resolved(&request_id);
+        let _ = tx.send(false);
+    }
 }

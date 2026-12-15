@@ -9,6 +9,7 @@ use selt_shared::permissions::AgentPermissionMode;
 use crate::catalog::{CatalogModel, ModelInfo, all_catalog_models};
 use crate::engine::EngineEvent;
 use crate::front_matter::FrontMatterDiagnostics;
+use crate::host_images::AttachedImage;
 use crate::mcp::client::McpServerReport;
 use crate::models::EffortLevel;
 use crate::providers::ProviderId;
@@ -17,6 +18,7 @@ use crate::tui::composer::{
     char_to_byte, delete_word_left, delete_word_right, kill_to_line_end, kill_to_line_start,
     line_end, line_start, move_vertical, word_left, word_right,
 };
+use crate::tui::interactions::ReverseSearchState;
 use crate::tui::pickers::{
     catalog_model_rows, effort_picker_rows, handle_choice_key, matching_picker_items,
 };
@@ -42,12 +44,14 @@ pub enum TranscriptEntry {
         text: String,
     },
     Thinking {
+        entry_id: u64,
         text: String,
         expanded: bool,
         manual_override: bool,
         streaming: bool,
     },
     Tool {
+        entry_id: u64,
         call_id: Option<String>,
         name: String,
         path: Option<String>,
@@ -109,6 +113,7 @@ pub enum TuiAction {
         kind: ChoiceKind,
     },
     Interrupt,
+    PollPendingImages,
     Exit,
 }
 
@@ -163,6 +168,9 @@ pub struct TuiApp {
     pub estimated_context_tokens: u64,
     pub last_call_cost_usd: Option<f64>,
     pub spin_tick: usize,
+    pub attached_images: Vec<AttachedImage>,
+    pub reverse_search: Option<ReverseSearchState>,
+    pub(crate) next_entry_id: u64,
 }
 
 impl TuiApp {
@@ -202,6 +210,9 @@ impl TuiApp {
             estimated_context_tokens: 0,
             last_call_cost_usd: None,
             spin_tick: 0,
+            attached_images: Vec::new(),
+            reverse_search: None,
+            next_entry_id: 1,
         }
     }
 
@@ -278,47 +289,6 @@ impl TuiApp {
         }
     }
 
-    pub fn collapse_streaming_thinking(&mut self) {
-        for entry in &mut self.entries {
-            if let TranscriptEntry::Thinking {
-                expanded,
-                manual_override,
-                streaming,
-                ..
-            } = entry
-                && *streaming
-            {
-                *streaming = false;
-                if !*manual_override {
-                    *expanded = false;
-                }
-            }
-        }
-    }
-
-    /// Fold/unfold the most recent thinking or tool entry in the transcript.
-    pub fn toggle_latest_foldable(&mut self) -> bool {
-        for entry in self.entries.iter_mut().rev() {
-            match entry {
-                TranscriptEntry::Thinking {
-                    expanded,
-                    manual_override,
-                    ..
-                } => {
-                    *expanded = !*expanded;
-                    *manual_override = true;
-                    return true;
-                }
-                TranscriptEntry::Tool { expanded, .. } => {
-                    *expanded = !*expanded;
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
     /// Open a choice overlay while preserving any in-progress composer draft.
     pub fn open_choice(&mut self, overlay: ChoiceOverlay) {
         if self.choice.is_none() && !self.composer.is_empty() {
@@ -350,7 +320,9 @@ impl TuiApp {
                 if let Some(TranscriptEntry::Thinking { text, .. }) = self.entries.last_mut() {
                     text.push_str(delta);
                 } else {
+                    let entry_id = self.alloc_entry_id();
                     self.entries.push(TranscriptEntry::Thinking {
+                        entry_id,
                         text: delta.clone(),
                         expanded: true,
                         manual_override: false,
@@ -374,7 +346,9 @@ impl TuiApp {
                 path,
             } => {
                 self.collapse_streaming_thinking();
+                let entry_id = self.alloc_entry_id();
                 self.entries.push(TranscriptEntry::Tool {
+                    entry_id,
                     call_id: (!call_id.is_empty()).then(|| call_id.clone()),
                     name: name.clone(),
                     path: path.clone(),
@@ -436,6 +410,9 @@ impl TuiApp {
 
     /// Process one decoded `TuiKey` and return any host/engine command to perform.
     pub fn handle_key(&mut self, key: TuiKey) -> TuiAction {
+        if self.reverse_search.is_some() {
+            return self.handle_reverse_search_key(key);
+        }
         match key {
             TuiKey::CtrlC => {
                 if self.secret_prompt_for.is_some() {
@@ -477,9 +454,19 @@ impl TuiApp {
                 self.thinking_visible = visible;
                 return TuiAction::None;
             }
-            TuiKey::HostToggleFold(_) => {
-                self.toggle_latest_foldable();
+            TuiKey::HostToggleFold(id) => {
+                self.toggle_fold_by_id(&id);
                 return TuiAction::None;
+            }
+            TuiKey::HostRefresh => {
+                return TuiAction::PollPendingImages;
+            }
+            TuiKey::CtrlR => {
+                self.start_or_advance_reverse_search();
+                return TuiAction::None;
+            }
+            TuiKey::CycleModel => {
+                return self.cycle_next_model();
             }
             TuiKey::ScrollUp(n) => {
                 self.follow = false;
@@ -678,6 +665,10 @@ impl TuiApp {
                     self.cursor_chars -= 1;
                     self.slash_index = 0;
                     self.picker_suppressed = false;
+                } else if self.composer.is_empty()
+                    && let Some(removed) = self.pop_last_attached_image()
+                {
+                    self.push_system(format!("Removed image {}", removed.label), false);
                 }
             }
             TuiKey::Delete => {
@@ -704,7 +695,7 @@ impl TuiApp {
                 }
 
                 let trimmed = self.composer.trim().to_string();
-                if trimmed.is_empty() {
+                if trimmed.is_empty() && self.attached_images.is_empty() {
                     self.toggle_latest_foldable();
                     return TuiAction::None;
                 }

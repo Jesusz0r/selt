@@ -123,6 +123,14 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
                 .map(|l| format!("{BLUE_BOLD}{l}{RESET}"))
                 .collect();
             (styled, 0usize, 0usize, false)
+        } else if let Some(rs) = &app.reverse_search {
+            let matched = app.current_reverse_match().unwrap_or("(no match)");
+            let line = format!(
+                "{CYAN}(reverse-i-search) `{}`:{RESET} {}",
+                sanitize_terminal_text(&rs.query),
+                sanitize_terminal_text(matched)
+            );
+            (vec![line], 0usize, 0usize, false)
         } else {
             let prefix = if app.secret_prompt_for.is_some() {
                 "key> "
@@ -171,7 +179,18 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
     let horiz = "─".repeat(w.saturating_sub(2));
     let box_top = format!("{border_style}╭{horiz}╮{RESET}");
     let box_bot = format!("{border_style}╰{horiz}╯{RESET}");
-    let mut box_lines = Vec::with_capacity(composer_rows.len() + 2);
+    let mut box_lines = Vec::with_capacity(composer_rows.len() + 3);
+    if !app.attached_images.is_empty() {
+        let chips: Vec<String> = app
+            .attached_images
+            .iter()
+            .map(|img| sanitize_terminal_text(&img.chip_label()))
+            .collect();
+        box_lines.push(format!(
+            " {CYAN}📎 {}{RESET} {DIM}(Backspace removes){RESET}",
+            chips.join(" ")
+        ));
+    }
     box_lines.push(box_top);
     for row in &composer_rows {
         let clipped = truncate_ansi_line(row, inner_w);
@@ -261,7 +280,8 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
     push_bounded(&mut screen, &status_bar, &mut rendered_rows, true);
 
     if show_cursor {
-        let cur_row = (composer_top_row_1based + 1 + cursor_rel_row).min(h);
+        let img_offset = usize::from(!app.attached_images.is_empty());
+        let cur_row = (composer_top_row_1based + 1 + img_offset + cursor_rel_row).min(h);
         let cur_col = (3 + cursor_rel_col).min(w.saturating_sub(1).max(1));
         screen.push_str(&format!("\x1b[{cur_row};{cur_col}H\x1b[?25h"));
     }
@@ -301,13 +321,23 @@ fn build_status_bar(app: &TuiApp, w: usize) -> String {
     } else {
         " · thinking (off)".to_string()
     };
+    let cost_part = app
+        .last_call_cost_usd
+        .map(|usd| {
+            if usd >= 0.01 {
+                format!(" · ${usd:.3}")
+            } else {
+                format!(" · ${usd:.4}")
+            }
+        })
+        .unwrap_or_default();
     let perm_part = match app.permission_mode {
         selt_shared::permissions::AgentPermissionMode::Ask => "",
         selt_shared::permissions::AgentPermissionMode::Dangerous => " · perm:dangerous",
         selt_shared::permissions::AgentPermissionMode::Always => " · perm:always",
     };
     format!(
-        " {BLUE_BOLD}▸{RESET} {DIM}Selt agent-core · {spin}{model_ref} · {}{plan}{queue}{cache}{ctx_pct}{think_part}{perm_part}{RESET}",
+        " {BLUE_BOLD}▸{RESET} {DIM}Selt agent-core · {spin}{model_ref} · {}{plan}{queue}{cache}{ctx_pct}{cost_part}{think_part}{perm_part}{RESET}",
         app.effort.as_str(),
     )
 }
@@ -327,14 +357,20 @@ fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
                     }
                 }
             }
-            TranscriptEntry::Thinking { text, expanded, .. } => {
+            TranscriptEntry::Thinking {
+                entry_id,
+                text,
+                expanded,
+                ..
+            } => {
                 if !app.thinking_visible {
                     continue;
                 }
                 let glyph = if *expanded { "▾" } else { "▸" };
                 let chars = text.chars().count();
+                let header = format!("{glyph} thinking ({chars} chars)");
                 lines.push(format!(
-                    "{THINK_STYLE}{glyph} thinking ({chars} chars){RESET}"
+                    "{THINK_STYLE}\x1b]8;;selt-transcript://{entry_id}\x07{header}\x1b]8;;\x07{RESET}"
                 ));
                 if *expanded {
                     let clean = sanitize_terminal_text(text);
@@ -344,6 +380,7 @@ fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
                 }
             }
             TranscriptEntry::Tool {
+                entry_id,
                 name,
                 path,
                 output,
@@ -360,8 +397,9 @@ fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
                     .unwrap_or_default();
                 let preview =
                     truncate_middle(&sanitize_terminal_text(output).replace('\n', " "), 44);
+                let title = format!("{glyph} ◆ {name}{path_part}");
                 lines.push(format!(
-                    "{bg}{color}{glyph} ◆ {name}{path_part}{RESET}{bg} {DIM}({preview}){RESET}"
+                    "{bg}{color}\x1b]8;;selt-transcript://{entry_id}\x07{title}\x1b]8;;\x07{RESET}{bg} {DIM}({preview}){RESET}"
                 ));
                 if *expanded {
                     let clean = sanitize_terminal_text(output);

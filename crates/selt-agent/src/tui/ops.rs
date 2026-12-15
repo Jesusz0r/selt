@@ -189,7 +189,9 @@ fn push_replay_message_entries(
                             *ok = !is_err;
                             continue;
                         }
+                        let entry_id = app.alloc_entry_id();
                         app.entries.push(TranscriptEntry::Tool {
+                            entry_id,
                             call_id: call_id.map(ToString::to_string),
                             name: "tool_result".into(),
                             path: None,
@@ -218,7 +220,9 @@ fn push_replay_message_entries(
                     }
                     Some("thinking") => {
                         if let Some(t) = b.get("thinking").and_then(Value::as_str) {
+                            let entry_id = app.alloc_entry_id();
                             app.entries.push(TranscriptEntry::Thinking {
+                                entry_id,
                                 text: t.to_string(),
                                 expanded: false,
                                 manual_override: false,
@@ -237,7 +241,9 @@ fn push_replay_message_entries(
                         if let Some(cid) = call_id.clone() {
                             tool_indices.insert(cid, idx);
                         }
+                        let entry_id = app.alloc_entry_id();
                         app.entries.push(TranscriptEntry::Tool {
+                            entry_id,
                             call_id,
                             name,
                             path: b

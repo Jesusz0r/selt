@@ -229,13 +229,77 @@ impl ProviderTransport for UreqProviderClient {
                         let reader = BufReader::new(resp.into_body().into_reader());
                         let mut sse = SseReader::new(reader);
                         let mut acc = StreamAccumulator::new(params.protocol);
-                        while let Some(frame) = sse.next_frame()? {
-                            if cancel.load(Ordering::Relaxed) {
-                                return Err("request aborted".to_string());
+                        let mut stream_err: Option<String> = None;
+                        loop {
+                            match sse.next_frame() {
+                                Ok(Some(frame)) => {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return Err("request aborted".to_string());
+                                    }
+                                    if let Err(err) = acc.feed(&frame, on_delta) {
+                                        stream_err = Some(err);
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    stream_err = Some(err);
+                                    break;
+                                }
                             }
-                            acc.feed(&frame, on_delta)?;
                         }
-                        return acc.finish_checked(sse.saw_done());
+                        let salvaged = acc.salvage_blocks();
+                        if let Some(err) = stream_err {
+                            if salvaged.is_empty()
+                                && is_retryable_network_error(&err)
+                                && let Some(delay_ms) =
+                                    retry_after_ms(503, &BTreeMap::new(), attempt)
+                            {
+                                attempt += 1;
+                                sleep_cancellable(
+                                    jitter_retry_delay_ms(delay_ms, random_unit_f64()),
+                                    cancel,
+                                )?;
+                                continue;
+                            }
+                            if !salvaged.is_empty() && !cancel.load(Ordering::Relaxed) {
+                                let partial = acc.finish();
+                                return Ok(ModelResponse {
+                                    blocks: salvaged,
+                                    stop_reason: crate::protocol::wire::StopReason::Other(
+                                        "stream_interrupted".to_string(),
+                                    ),
+                                    usage: partial.usage,
+                                });
+                            }
+                            return Err(err);
+                        }
+                        match acc.finish_checked(sse.saw_done()) {
+                            Ok(done) => return Ok(done),
+                            Err(err) => {
+                                if salvaged.is_empty()
+                                    && let Some(delay_ms) =
+                                        retry_after_ms(503, &BTreeMap::new(), attempt)
+                                {
+                                    attempt += 1;
+                                    sleep_cancellable(
+                                        jitter_retry_delay_ms(delay_ms, random_unit_f64()),
+                                        cancel,
+                                    )?;
+                                    continue;
+                                }
+                                if !salvaged.is_empty() && !cancel.load(Ordering::Relaxed) {
+                                    return Ok(ModelResponse {
+                                        blocks: salvaged,
+                                        stop_reason: crate::protocol::wire::StopReason::Other(
+                                            "stream_interrupted".to_string(),
+                                        ),
+                                        usage: Default::default(),
+                                    });
+                                }
+                                return Err(err);
+                            }
+                        }
                     }
 
                     let mut err_text = String::new();

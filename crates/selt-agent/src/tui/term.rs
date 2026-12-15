@@ -38,6 +38,7 @@ pub enum TuiKey {
     CtrlC,
     CtrlD,
     ModelPicker,
+    CycleModel,
     ToggleThinking,
     HostSetThinking(bool),
     HostToggleFold(String),
@@ -247,9 +248,13 @@ impl KeyDecoder {
                     self.buf.drain(..1);
                     keys.push(TuiKey::CtrlK);
                 }
-                0x0c | 0x10 => {
+                0x0c => {
                     self.buf.drain(..1);
                     keys.push(TuiKey::ModelPicker);
+                }
+                0x10 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::CycleModel);
                 }
                 0x12 => {
                     self.buf.drain(..1);

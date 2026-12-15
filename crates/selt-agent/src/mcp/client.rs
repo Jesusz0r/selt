@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,7 +42,7 @@ pub struct McpServerReport {
 struct McpStdioConn {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    lines_rx: mpsc::Receiver<Option<String>>,
     next_id: u64,
 }
 
@@ -78,21 +79,38 @@ impl McpStdioConn {
             .stdin
             .take()
             .ok_or_else(|| "MCP_CONNECT_FAILED".to_string())?;
-        let stdout = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| "MCP_CONNECT_FAILED".to_string())?,
-        );
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "MCP_CONNECT_FAILED".to_string())?;
+        let (lines_tx, lines_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        let _ = lines_tx.send(None);
+                        break;
+                    }
+                    Ok(_) => {
+                        if lines_tx.send(Some(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         Ok(Self {
             child,
             stdin,
-            stdout,
+            lines_rx,
             next_id: 1,
         })
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    fn request(&mut self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({
@@ -108,16 +126,19 @@ impl McpStdioConn {
             .and_then(|_| self.stdin.flush())
             .map_err(|_| "EPIPE".to_string())?;
 
-        let mut raw = String::new();
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
         for _ in 0..256 {
-            raw.clear();
-            let n = self
-                .stdout
-                .read_line(&mut raw)
-                .map_err(|_| "MCP_CONNECT_FAILED".to_string())?;
-            if n == 0 {
-                return Err("MCP_CONNECT_FAILED".to_string());
-            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("MCP_TIMEOUT".to_string());
+            };
+            let raw = match self.lines_rx.recv_timeout(rem) {
+                Ok(Some(s)) => s,
+                Ok(None) => return Err("MCP_CONNECT_FAILED".to_string()),
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err("MCP_TIMEOUT".to_string()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("MCP_CONNECT_FAILED".to_string());
+                }
+            };
             let trimmed = raw.trim();
             if !trimmed.starts_with('{') {
                 continue;
@@ -393,7 +414,7 @@ enum McpConn {
 impl McpConn {
     fn request(&mut self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
         match self {
-            Self::Stdio(s) => s.request(method, params),
+            Self::Stdio(s) => s.request(method, params, timeout_ms),
             Self::Http(h) => h.request(method, params, timeout_ms),
         }
     }
@@ -487,13 +508,36 @@ impl McpSession {
             }
             conn.notify("notifications/initialized", json!({}));
 
-            match conn.request("tools/list", json!({}), MCP_HANDSHAKE_MS) {
-                Ok(list_res) => {
-                    let raw_tools = list_res
-                        .get("tools")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
+            let mut raw_tools: Vec<Value> = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut list_err: Option<String> = None;
+            for _ in 0..16 {
+                let params = match &cursor {
+                    Some(c) => json!({ "cursor": c }),
+                    None => json!({}),
+                };
+                match conn.request("tools/list", params, MCP_HANDSHAKE_MS) {
+                    Ok(list_res) => {
+                        if let Some(arr) = list_res.get("tools").and_then(Value::as_array) {
+                            raw_tools.extend(arr.iter().cloned());
+                        }
+                        cursor = list_res
+                            .get("nextCursor")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        if cursor.is_none() || raw_tools.len() >= MAX_MCP_TOOLS {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        list_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            match list_err {
+                None => {
                     let remaining = MAX_MCP_TOOLS.saturating_sub(self.tools.len());
                     let discovered: Vec<McpClientTool> =
                         normalize_mcp_discovery(&cfg.name, &raw_tools)
@@ -511,7 +555,7 @@ impl McpSession {
                         error_code: None,
                     });
                 }
-                Err(err) => {
+                Some(err) => {
                     self.servers.retain(|s| s.name != cfg.name);
                     self.servers.push(McpServerReport {
                         name: cfg.name.clone(),

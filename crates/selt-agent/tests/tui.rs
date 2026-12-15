@@ -187,11 +187,12 @@ fn tui_slash_commands_secret_login_and_permission_sidecar_picker() {
     // Anthropic claude-sonnet-5 supports `max` explicitly.
     assert_eq!(app.effort, EffortLevel::Max);
 
-    assert_eq!(
+    assert!(matches!(
         execute_slash_command(&mut app, "/plan", &auth_store, &bundle, dir.path()),
-        SlashOutcome::Handled
-    );
+        SlashOutcome::StartSkillPrompt(ref p) if p.contains("Plan Board")
+    ));
     assert!(app.plan_mode);
+    assert!(app.single_turn_plan);
 
     assert_eq!(
         execute_slash_command(&mut app, "/doctor", &auth_store, &bundle, dir.path()),

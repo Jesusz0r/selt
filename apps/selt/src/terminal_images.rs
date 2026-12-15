@@ -1,7 +1,9 @@
 //! Image clipboard paste and drag-and-drop staging into core agent terminals
 //! (`v0.1.80:electron/terminal-drop.ts` + `electron/main.ts`).
 
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +14,7 @@ use selt_terminal::state::TerminalTabKind;
 use crate::app::{ActivePane, AppState};
 
 const MAX_DROP_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_DROP_IMAGES_PER_BATCH: usize = 8;
 static IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn detect_image_ext_by_magic(bytes: &[u8]) -> Option<&'static str> {
@@ -114,23 +117,58 @@ pub(crate) fn handle_terminal_drop(state: &mut AppState, paths: Vec<PathBuf>) {
     }
 
     let mut staged_images = 0usize;
+    let mut skipped_cap = 0usize;
     let mut text_paths = Vec::new();
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let events_dir = state.terminals.events_dir().cloned();
 
     for path in existing {
         if is_agent
             && has_image_extension(&path)
             && let Some(ref dir) = events_dir
-            && let Ok(meta) = fs::metadata(&path)
-            && meta.is_file()
-            && meta.len() > 0
-            && meta.len() <= MAX_DROP_IMAGE_BYTES
-            && let Ok(bytes) = fs::read(&path)
-            && let Some(ext) = detect_image_ext_by_magic(&bytes)
-            && write_pending_agent_image(dir, &tab_id, &bytes, ext).is_ok()
+            && let Ok(lmeta) = fs::symlink_metadata(&path)
+            && !lmeta.file_type().is_symlink()
+            && lmeta.is_file()
+            && lmeta.len() > 0
+            && lmeta.len() <= MAX_DROP_IMAGE_BYTES
         {
-            staged_images += 1;
-            continue;
+            if staged_images >= MAX_DROP_IMAGES_PER_BATCH {
+                skipped_cap += 1;
+                continue;
+            }
+            if let Ok(file) = File::open(&path) {
+                #[cfg(unix)]
+                let inode_ok = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    match file.metadata() {
+                        Ok(fmeta) if fmeta.dev() == lmeta.dev() && fmeta.ino() == lmeta.ino() => {
+                            seen_inodes.insert((fmeta.dev(), fmeta.ino()))
+                        }
+                        _ => false,
+                    }
+                };
+                #[cfg(not(unix))]
+                let inode_ok = {
+                    let _ = &mut seen_inodes;
+                    true
+                };
+                if inode_ok {
+                    let mut bytes = Vec::with_capacity(lmeta.len() as usize);
+                    if file
+                        .take(MAX_DROP_IMAGE_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .is_ok()
+                        && bytes.len() as u64 <= MAX_DROP_IMAGE_BYTES
+                        && let Some(ext) = detect_image_ext_by_magic(&bytes)
+                        && write_pending_agent_image(dir, &tab_id, &bytes, ext).is_ok()
+                    {
+                        staged_images += 1;
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
         }
         text_paths.push(path);
     }
@@ -166,6 +204,9 @@ pub(crate) fn handle_terminal_drop(state: &mut AppState, paths: Vec<PathBuf>) {
     };
     if missing > 0 {
         msg.push_str(&format!(" ({missing} missing skipped)"));
+    }
+    if skipped_cap > 0 {
+        msg.push_str(&format!(" ({skipped_cap} over 8-image cap skipped)"));
     }
     state.status_message = Some(msg);
 }

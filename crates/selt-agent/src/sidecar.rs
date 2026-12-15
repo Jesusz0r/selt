@@ -149,4 +149,23 @@ impl SidecarWriter {
         obj.insert("runId".into(), json!(run_id));
         self.emit(obj);
     }
+
+    pub fn emit_session_ready(&self, session_id: &str, model: &str) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("session_ready"));
+        obj.insert("sessionId".into(), json!(session_id));
+        obj.insert("model".into(), json!(model));
+        self.emit(obj);
+    }
+
+    pub fn emit_plan(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("plan"));
+        obj.insert("text".into(), json!(trimmed));
+        self.emit(obj);
+    }
 }

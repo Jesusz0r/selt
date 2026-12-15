@@ -214,6 +214,10 @@ impl SessionBundle {
         self
     }
 
+    pub fn bundle_dir(&self) -> &std::path::Path {
+        &self.bundle_dir
+    }
+
     pub fn current_dir(&self) -> PathBuf {
         self.bundle_dir.join(CURRENT_DIR)
     }

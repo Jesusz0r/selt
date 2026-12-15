@@ -221,7 +221,7 @@ pub fn execute_slash_command(
                 lines.push(format!("  {:<14} {}", c.name, c.description));
             }
             lines.push("  !<cmd>         Run a shell command and record output in session".into());
-            lines.push("Keys: Ctrl+P model picker · Ctrl+H thinking · Enter fold/submit · Tab complete · PgUp/PgDn scroll · Ctrl+C cancel/quit".to_string());
+            lines.push("Keys: Ctrl+L model picker · Ctrl+P cycle model · Ctrl+R history search · Ctrl+H thinking · Enter fold/submit · Tab complete · PgUp/PgDn scroll · Ctrl+C cancel/quit".to_string());
             app.push_system(lines.join("\n"), false);
             SlashOutcome::Handled
         }
@@ -566,23 +566,11 @@ pub fn execute_slash_command(
                 app.push_system("/plan mode disabled.", false);
                 return SlashOutcome::Handled;
             }
-            if !rest.is_empty()
-                && let Some(prompt) = plan_slash_submit(raw)
-            {
+            if let Some(prompt) = plan_slash_submit(raw) {
                 app.plan_mode = true;
                 app.single_turn_plan = true;
                 return SlashOutcome::StartSkillPrompt(prompt);
             }
-            app.plan_mode = !app.plan_mode;
-            app.single_turn_plan = false;
-            app.push_system(
-                if app.plan_mode {
-                    "/plan mode enabled (read-only tool gate active)."
-                } else {
-                    "/plan mode disabled."
-                },
-                false,
-            );
             SlashOutcome::Handled
         }
         "/compact" => {

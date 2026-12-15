@@ -14,6 +14,7 @@ pub const TRACE_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_TRACE_RETENTION_CAP: usize = 64;
 pub const DEFAULT_TRACE_MAX_RECORD_BYTES: usize = 256 * 1024;
 pub const MANIFEST_FILE: &str = "trace-manifest.json";
+pub const INDEX_FILE: &str = "trace-index.json";
 pub const MAX_STRING_CHARS: usize = 16_384;
 pub const MAX_TOOL_OUTCOMES: usize = 256;
 
@@ -157,6 +158,17 @@ impl TraceWriter {
             .map_err(|e| format!("serialize trace manifest: {e}"))?;
         durable_atomic_write(&self.dir.join(MANIFEST_FILE), &manifest_bytes)
             .map_err(|e| format!("write trace manifest: {e}"))?;
+        let index_json = serde_json::json!({
+            "schemaVersion": TRACE_SCHEMA_VERSION,
+            "sessionId": normalized.session_id,
+            "turnCount": manifest.entries.len(),
+            "lastTurn": normalized.turn,
+            "lastDisposition": normalized.disposition,
+            "entries": manifest.entries,
+        });
+        if let Ok(index_bytes) = serde_json::to_vec_pretty(&index_json) {
+            let _ = durable_atomic_write(&self.dir.join(INDEX_FILE), &index_bytes);
+        }
         Ok(turn_path)
     }
 }

@@ -57,13 +57,18 @@ fn estimated_fill(history: &[ReplayMessage], system_tokens: u64, tool_schema_tok
         .saturating_add(msg_tok)
 }
 
+pub type SummaryFn<'a> = &'a mut dyn FnMut(&[ReplayMessage]) -> Option<String>;
+
 /// Run the 3-stage pre-request compaction pipeline:
 /// 1) Reclaim (hysteresis 80% -> 60%, gated by `PruneCooldown`),
-/// 2) Summarization handoff (high-water or cost-driven cache-miss compaction),
+/// 2) Summarization handoff (optional summary-model `summarizer` with deterministic fallback),
 /// 3) Last-resort truncation if still above `usable_window`.
 ///
 /// Returns `true` if any durable revision was persisted.
-pub fn pre_request_compact(ctx: &mut CompactionCtx<'_>) -> Result<bool, String> {
+pub fn pre_request_compact_with_summarizer(
+    ctx: &mut CompactionCtx<'_>,
+    summarizer: Option<SummaryFn<'_>>,
+) -> Result<bool, String> {
     let mut revised = false;
     let est = estimated_fill(ctx.history, ctx.system_tokens, ctx.tool_schema_tokens);
     let fill = compaction_pressure(est, ctx.last_billed, 0);
@@ -121,7 +126,10 @@ pub fn pre_request_compact(ctx: &mut CompactionCtx<'_>) -> Result<bool, String> 
         )
     {
         let evicted_slice = &ctx.history[plan.start_index..plan.start_index + plan.evict_count];
-        let digest = serialize_for_summary(evicted_slice, 4_000);
+        let digest = summarizer
+            .and_then(|f| f(evicted_slice))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| serialize_for_summary(evicted_slice, 4_000));
         let sseq = alloc(ctx.next_seq);
         let handoff = build_handoff_message(&digest, &plan.inventory, sseq);
         ctx.bundle.append_record(&StoredSessionRecord::Revision {
@@ -269,13 +277,19 @@ pub fn history_has_pending_server_tools(history: &[ReplayMessage]) -> bool {
     started.iter().any(|id| !completed.contains(id))
 }
 
-/// Format compact `[meter]` line with input/output tokens, context fill %, and cache share %.
-pub fn format_turn_meter(
+/// Format compact `[meter]` line with input/output tokens, context fill %, cache share %,
+/// optional USD cost, elapsed duration, rolling recent-10 cache share, and cache flips.
+#[allow(clippy::too_many_arguments)]
+pub fn format_turn_meter_full(
     turns: usize,
     total_in: u64,
     output_tokens: u64,
     usable_window: u64,
     cache_share: Option<f64>,
+    cost_usd: Option<f64>,
+    elapsed_ms: Option<u64>,
+    recent10_share: Option<f64>,
+    unexpected_flips: u64,
 ) -> String {
     let share_str = cache_share
         .map(|s| format!("{:.0}%", s * 100.0))
@@ -285,9 +299,30 @@ pub fn format_turn_meter(
     } else {
         0
     };
-    format!(
+    let mut line = format!(
         "[meter] turn {turns} · in={total_in} out={output_tokens} · ctx {ctx_pct}% · cache {share_str}"
-    )
+    );
+    if let Some(r10) = recent10_share {
+        line.push_str(&format!(" (r10 {:.0}%)", r10 * 100.0));
+    }
+    if unexpected_flips > 0 {
+        line.push_str(&format!(" · flips {unexpected_flips}"));
+    }
+    if let Some(usd) = cost_usd {
+        if usd >= 0.01 {
+            line.push_str(&format!(" · ${usd:.3}"));
+        } else {
+            line.push_str(&format!(" · ${usd:.4}"));
+        }
+    }
+    if let Some(ms) = elapsed_ms {
+        if ms >= 1_000 {
+            line.push_str(&format!(" · {:.1}s", ms as f64 / 1_000.0));
+        } else {
+            line.push_str(&format!(" · {ms}ms"));
+        }
+    }
+    line
 }
 
 pub struct StreamTurnCtx<'a, T: crate::protocol::client::ProviderTransport> {

@@ -407,30 +407,42 @@ pub(crate) fn prepare_mcp_tool_call(
 
 pub const MAX_STEERING_QUEUE: usize = 16;
 
-/// FIFO steering queue capped at 16 queued prompts (`v0.1.80` contract).
+/// Thread-safe FIFO steering queue capped at 16 queued prompts (`v0.1.80` contract).
+/// Cloning shares the underlying queue so a TUI thread can steer a running `AgentEngine`.
 #[derive(Debug, Default, Clone)]
 pub struct SteeringQueue {
-    items: std::collections::VecDeque<String>,
+    items: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
 }
 
 impl SteeringQueue {
     pub fn push(&mut self, msg: String) -> Result<(), String> {
-        if self.items.len() >= MAX_STEERING_QUEUE {
+        self.push_shared(msg)
+    }
+
+    pub fn push_shared(&self, msg: String) -> Result<(), String> {
+        let mut guard = self
+            .items
+            .lock()
+            .map_err(|_| "steering queue poisoned".to_string())?;
+        if guard.len() >= MAX_STEERING_QUEUE {
             return Err("steering queue is full (max 16)".to_string());
         }
-        self.items.push_back(msg);
+        guard.push_back(msg);
         Ok(())
     }
 
     pub fn drain_all(&mut self) -> Vec<String> {
-        self.items.drain(..).collect()
+        self.items
+            .lock()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.items.lock().map(|g| g.is_empty()).unwrap_or(true)
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.items.lock().map(|g| g.len()).unwrap_or(0)
     }
 }

@@ -3,6 +3,7 @@
 pub mod auth_flow;
 pub mod commands;
 pub mod composer;
+pub mod interactions;
 pub mod mcp_ops;
 pub mod ops;
 mod pickers;
@@ -33,8 +34,9 @@ use crate::providers::{ProviderId, provider_definition};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
 use workers::{
-    BgWorkerMsg, spawn_bang_bg, spawn_mcp_auth_bg, spawn_mcp_connect_bg, spawn_oauth_login_bg,
-    spawn_provider_catalog_fetch, spawn_turn_worker, submit_or_queue_prompt,
+    BgWorkerMsg, EngineActorHandle, cleanup_on_exit, poll_pending_host_images, spawn_bang_bg,
+    spawn_mcp_auth_bg, spawn_mcp_connect_bg, spawn_oauth_login_bg, spawn_provider_catalog_fetch,
+    spawn_rate_catalog_fetch, submit_or_steer_prompt, submit_turn_to_actor,
 };
 
 pub use crate::tui::auth_flow::{
@@ -184,6 +186,10 @@ fn run_tui_loop(
     });
 
     let (bg_tx, bg_rx) = mpsc::channel::<BgWorkerMsg>();
+    let mut engine_actor =
+        EngineActorHandle::spawn(auth_store.clone(), opts.clone(), bg_tx.clone());
+    sidecar.emit_session_ready(&opts.session_id, &app.model);
+    spawn_rate_catalog_fetch(&bg_tx);
     {
         let auth_bg = auth_store.clone();
         let tx_boot = bg_tx.clone();
@@ -206,11 +212,21 @@ fn run_tui_loop(
     let mut active_cancel: Option<Arc<AtomicBool>> = None;
     let mut pending_bash_replies: BTreeMap<String, mpsc::Sender<bool>> = BTreeMap::new();
     let mut needs_redraw = true;
-    let mut worker_handle: Option<std::thread::JoinHandle<()>> = None;
     let mut last_size = terminal_size();
     let mut resize_ticks: u8 = 0;
     let mut first_size_check = true;
     let mut clear_screen = false;
+
+    poll_pending_host_images(app, opts);
+    if let (Some(events_dir), Some(tid)) = (&opts.sidecar_events_dir, &opts.terminal_id) {
+        let bridge_id = format!("tui-{}", std::process::id());
+        if let Some(ctrl) = crate::host::consume_startup_control(events_dir, tid, &bridge_id) {
+            let text = crate::host::structured_startup_text(&ctrl);
+            if ctrl.action == "prompt" && !text.trim().is_empty() {
+                submit_or_steer_prompt(app, text, &engine_actor, &mut active_cancel);
+            }
+        }
+    }
 
     loop {
         if needs_redraw {
@@ -274,41 +290,63 @@ fn run_tui_loop(
                         selected: 0,
                     });
                 }
+                BgWorkerMsg::RatesLoaded(cat) => {
+                    engine_actor.set_rate_catalog(cat);
+                }
+                BgWorkerMsg::CompactFinished(res) => {
+                    app.busy = false;
+                    active_cancel = None;
+                    match res {
+                        Ok(out) => {
+                            app.estimated_context_tokens = out.estimated_tokens;
+                            let mut note = "(compacted".to_string();
+                            if out.reclaimed > 0 {
+                                note.push_str(&format!("; reclaimed {}", out.reclaimed));
+                            }
+                            if out.summarized {
+                                note.push_str(if out.used_summary_model {
+                                    "; summarized via summary model"
+                                } else {
+                                    "; summarized"
+                                });
+                            }
+                            note.push(')');
+                            app.push_system(note, false);
+                        }
+                        Err(e) => app.push_system(format!("(compact failed: {e})"), true),
+                    }
+                }
                 BgWorkerMsg::Finished(res) => {
                     app.busy = false;
                     active_cancel = None;
                     app.collapse_streaming_thinking();
-                    if let Some(h) = worker_handle.take() {
-                        let _ = h.join();
-                    }
                     if app.single_turn_plan {
                         app.plan_mode = false;
                         app.single_turn_plan = false;
                     }
                     match res {
-                        Ok((tin, tout, cache, status, crit)) => {
-                            app.tokens_in = app.tokens_in.saturating_add(tin);
-                            app.tokens_out = app.tokens_out.saturating_add(tout);
-                            if tin > 0 {
-                                app.estimated_context_tokens = tin;
+                        Ok(summary) => {
+                            app.tokens_in = summary.total_input_tokens;
+                            app.tokens_out = summary.total_output_tokens;
+                            if summary.total_input_tokens > 0 {
+                                app.estimated_context_tokens = summary.total_input_tokens;
                             }
-                            app.cache_share = cache;
-                            if status != "success" {
-                                app.push_system(format!("Run settled as {status} ({crit})"), true);
+                            app.cache_share = summary.cache_share;
+                            if summary.last_call_cost_usd.is_some() {
+                                app.last_call_cost_usd = summary.last_call_cost_usd;
+                            }
+                            if summary.status != "success" {
+                                let crit = summary.critical_class.unwrap_or_default();
+                                app.push_system(
+                                    format!("Run settled as {} ({crit})", summary.status),
+                                    true,
+                                );
                             }
                         }
                         Err(e) => app.push_system(format!("Error: {e}"), true),
                     }
                     if let Some(next_prompt) = app.dequeue_prompt() {
-                        spawn_turn_worker(
-                            app,
-                            next_prompt,
-                            auth_store,
-                            opts,
-                            &bg_tx,
-                            &mut active_cancel,
-                            &mut worker_handle,
-                        );
+                        submit_turn_to_actor(app, next_prompt, &engine_actor, &mut active_cancel);
                     }
                 }
                 BgWorkerMsg::OauthStatus(line) => {
@@ -335,7 +373,9 @@ fn run_tui_loop(
                     app.busy = false;
                     active_cancel = None;
                     let _ = ops::persist_bang_to_session(bundle, &cmd, &output);
+                    let entry_id = app.alloc_entry_id();
                     app.entries.push(TranscriptEntry::Tool {
+                        entry_id,
                         call_id: None,
                         name: "!".to_string(),
                         path: Some(cmd),
@@ -463,8 +503,12 @@ fn run_tui_loop(
             needs_redraw = true;
             match app.handle_key(k) {
                 TuiAction::None => {}
+                TuiAction::PollPendingImages => {
+                    poll_pending_host_images(app, opts);
+                }
                 TuiAction::Exit => {
                     cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
+                    engine_actor.shutdown();
                     return Ok(());
                 }
                 TuiAction::Interrupt => {
@@ -559,9 +603,13 @@ fn run_tui_loop(
                 }
                 TuiAction::RunSlash(line) => {
                     match execute_slash_command(app, &line, auth_store, bundle, &opts.cwd) {
-                        SlashOutcome::Handled | SlashOutcome::ClearSession => {}
+                        SlashOutcome::Handled => {}
+                        SlashOutcome::ClearSession => {
+                            engine_actor.reset_engine();
+                        }
                         SlashOutcome::Quit => {
                             cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
+                            engine_actor.shutdown();
                             return Ok(());
                         }
                         SlashOutcome::McpReconnect => {
@@ -664,18 +712,12 @@ fn run_tui_loop(
                             }
                         }
                         SlashOutcome::CompactNow => {
-                            ops::run_compact_session(app, bundle);
+                            if !engine_actor.request_compact(app, &mut active_cancel) {
+                                ops::run_compact_session(app, bundle);
+                            }
                         }
                         SlashOutcome::StartSkillPrompt(p) => {
-                            submit_or_queue_prompt(
-                                app,
-                                p,
-                                auth_store,
-                                opts,
-                                &bg_tx,
-                                &mut active_cancel,
-                                &mut worker_handle,
-                            );
+                            submit_or_steer_prompt(app, p, &engine_actor, &mut active_cancel);
                         }
                     }
                 }
@@ -715,33 +757,10 @@ fn run_tui_loop(
                     }
                 }
                 TuiAction::SubmitPrompt(prompt) => {
-                    submit_or_queue_prompt(
-                        app,
-                        prompt,
-                        auth_store,
-                        opts,
-                        &bg_tx,
-                        &mut active_cancel,
-                        &mut worker_handle,
-                    );
+                    submit_or_steer_prompt(app, prompt, &engine_actor, &mut active_cancel);
                 }
             }
         }
-    }
-}
-
-fn cleanup_on_exit(
-    active_cancel: &mut Option<Arc<AtomicBool>>,
-    pending_bash_replies: &mut BTreeMap<String, mpsc::Sender<bool>>,
-    sidecar: &SidecarWriter,
-) {
-    if let Some(c) = active_cancel.take() {
-        c.store(true, Ordering::Relaxed);
-    }
-    let pending = std::mem::take(pending_bash_replies);
-    for (request_id, tx) in pending {
-        sidecar.emit_intervention_resolved(&request_id);
-        let _ = tx.send(false);
     }
 }
 

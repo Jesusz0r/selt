@@ -128,6 +128,22 @@ fn build_anthropic_body(params: &TurnRequestParams<'_>) -> Value {
     Value::Object(obj)
 }
 
+fn extract_base64_image(block: &Value) -> Option<(&str, &str)> {
+    let source = block.get("source")?;
+    if source.get("type").and_then(Value::as_str) != Some("base64") {
+        return None;
+    }
+    let media_type = source
+        .get("media_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let data = source
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some((media_type, data))
+}
+
 fn flush_responses_texts(input: &mut Vec<Value>, role: &str, pending: &mut Vec<Value>) {
     if !pending.is_empty() {
         let content = std::mem::take(pending);
@@ -195,6 +211,16 @@ fn build_responses_body(params: &TurnRequestParams<'_>) -> Value {
                         "text" => {
                             if let Some(t) = block.get("text").and_then(Value::as_str) {
                                 pending_texts.push(json!({ "type": text_type, "text": t }));
+                            }
+                        }
+                        "image" => {
+                            if role == "user"
+                                && let Some((media_type, data)) = extract_base64_image(block)
+                            {
+                                pending_texts.push(json!({
+                                    "type": "input_image",
+                                    "image_url": format!("data:{media_type};base64,{data}"),
+                                }));
                             }
                         }
                         "tool_use" => {
@@ -309,6 +335,7 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
             Value::String(s) => messages.push(json!({ "role": role, "content": s })),
             Value::Array(blocks) => {
                 let mut text_parts = Vec::new();
+                let mut image_parts = Vec::new();
                 let mut reasoning_parts = Vec::new();
                 let mut tool_calls = Vec::new();
                 let mut tool_results = Vec::new();
@@ -325,6 +352,18 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
                         "text" => {
                             if let Some(t) = block.get("text").and_then(Value::as_str) {
                                 text_parts.push(t.to_string());
+                            }
+                        }
+                        "image" => {
+                            if role == "user"
+                                && let Some((media_type, data)) = extract_base64_image(block)
+                            {
+                                image_parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": format!("data:{media_type};base64,{data}"),
+                                    },
+                                }));
                             }
                         }
                         "tool_use" => {
@@ -366,12 +405,26 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
                 }
                 if !tool_results.is_empty() {
                     messages.extend(tool_results);
-                    if !text_parts.is_empty() {
+                    if !image_parts.is_empty() {
+                        let mut parts = Vec::with_capacity(image_parts.len() + 1);
+                        if !text_parts.is_empty() {
+                            parts.push(json!({ "type": "text", "text": text_parts.join("\n") }));
+                        }
+                        parts.extend(image_parts);
+                        messages.push(json!({ "role": role, "content": parts }));
+                    } else if !text_parts.is_empty() {
                         messages.push(json!({
                             "role": role,
                             "content": text_parts.join("\n"),
                         }));
                     }
+                } else if !image_parts.is_empty() {
+                    let mut parts = Vec::with_capacity(image_parts.len() + 1);
+                    if !text_parts.is_empty() {
+                        parts.push(json!({ "type": "text", "text": text_parts.join("\n") }));
+                    }
+                    parts.extend(image_parts);
+                    messages.push(json!({ "role": role, "content": parts }));
                 } else {
                     let mut msg = json!({
                         "role": role,
@@ -480,6 +533,16 @@ fn build_google_body(params: &TurnRequestParams<'_>) -> Value {
                         "text" => {
                             if let Some(t) = b.get("text").and_then(Value::as_str) {
                                 parts.push(json!({ "text": t }));
+                            }
+                        }
+                        "image" => {
+                            if let Some((media_type, data)) = extract_base64_image(b) {
+                                parts.push(json!({
+                                    "inlineData": {
+                                        "mimeType": media_type,
+                                        "data": data,
+                                    }
+                                }));
                             }
                         }
                         "tool_use" => {
