@@ -4,19 +4,19 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
-use rune::{KeyEvent, TextEdit};
 use selt_runtime::activity::ActivityReducer;
 use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
 use selt_runtime::sidecar::{SidecarEventKind, SidecarTailer};
 use selt_runtime::terminal::{PtyEvent, PtySession, PtySpawnSpec, default_shell};
 
 use crate::emulator::{EmulatorEvent, TerminalEmulator};
-use crate::input::{encode_key_event, encode_paste};
-use crate::links::{TerminalLinkTarget, link_at_col};
+use crate::find::TerminalFindState;
 
 pub const DEFAULT_CELL_WIDTH: f32 = 7.8;
 pub const DEFAULT_LINE_HEIGHT: f32 = 18.0;
+const RESIZE_DEBOUNCE_MS: u128 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TerminalLayout {
@@ -76,14 +76,17 @@ pub struct TerminalManager {
     pub layout: TerminalLayout,
     pub font_size: u8,
     pub font_family: String,
-    pub find_open: bool,
-    pub find_query: TextEdit,
+    pub find: TerminalFindState,
     pub sidecar: SidecarTailer,
     pub activity: ActivityReducer,
     last_active_by_project: HashMap<String, String>,
     restored_projects: HashSet<String>,
     pending_edited_paths: Vec<PathBuf>,
-    last_viewport_px: Option<(f32, f32)>,
+    pub(crate) last_viewport_px: Option<(f32, f32)>,
+    pending_resize_px: Option<(f32, f32)>,
+    last_pty_resize_at: Option<Instant>,
+    pub(crate) wheel_accum_px: f32,
+    pub(crate) wheel_last_at: Option<Instant>,
     next_seq: u64,
     events_dir: Option<PathBuf>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -104,14 +107,17 @@ impl TerminalManager {
             layout: TerminalLayout::Left,
             font_size: 13,
             font_family: String::new(),
-            find_open: false,
-            find_query: TextEdit::new(""),
+            find: TerminalFindState::default(),
             sidecar: SidecarTailer::new(events_dir.clone()),
             activity: ActivityReducer::new(),
             last_active_by_project: HashMap::new(),
             restored_projects: HashSet::new(),
             pending_edited_paths: Vec::new(),
             last_viewport_px: None,
+            pending_resize_px: None,
+            last_pty_resize_at: None,
+            wheel_accum_px: 0.0,
+            wheel_last_at: None,
             next_seq: 1,
             events_dir,
             waker: None,
@@ -209,10 +215,8 @@ impl TerminalManager {
         session_id: Option<String>,
         session_file: Option<PathBuf>,
     ) -> Result<String, String> {
-        let id =
-            self.spawn_command_with_env("Agent (core)".to_string(), program, args, cwd, extra_env)?;
+        let id = self.spawn_command_with_env("Agent".to_string(), program, args, cwd, extra_env)?;
         if let Some(tab) = self.tabs.last_mut() {
-            tab.title = format!("Agent (core) · {}", tab.id);
             tab.kind = TerminalTabKind::Agent {
                 session_id,
                 session_file,
@@ -235,11 +239,7 @@ impl TerminalManager {
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "shell".to_string());
-        let id = self.spawn_command(name, shell_path, Vec::new(), cwd)?;
-        if let Some(tab) = self.tabs.last_mut() {
-            tab.title = format!("{} · {}", tab.title, tab.id);
-        }
-        Ok(id)
+        self.spawn_command(name, shell_path, Vec::new(), cwd)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -256,7 +256,6 @@ impl TerminalManager {
         let id =
             self.spawn_command_with_env(label.to_string(), program.clone(), args, cwd, extra_env)?;
         if let Some(tab) = self.tabs.last_mut() {
-            tab.title = format!("{label} · {}", tab.id);
             tab.kind = TerminalTabKind::ExternalCli {
                 id: cli_id.to_string(),
                 label: label.to_string(),
@@ -297,7 +296,7 @@ impl TerminalManager {
             .or_else(|| self.tabs.iter().position(|t| t.project_key == next_key));
         self.active = next_idx;
         if let Some((w, h)) = self.last_viewport_px {
-            self.resize_active_to_pixels(w, h);
+            self.apply_resize_now(w, h);
         }
     }
 
@@ -340,7 +339,7 @@ impl TerminalManager {
                 let cwd = (!tab.cwd.as_os_str().is_empty())
                     .then(|| tab.cwd.to_string_lossy().into_owned());
                 let is_agent = matches!(tab.kind, TerminalTabKind::Agent { .. });
-                let (shell, cli, session_id, session_file) = match &tab.kind {
+                let (shell, cli, session_id, cli_session, session_file) = match &tab.kind {
                     TerminalTabKind::Agent {
                         session_id,
                         session_file,
@@ -348,15 +347,21 @@ impl TerminalManager {
                         None,
                         None,
                         session_id.clone(),
+                        None,
                         session_file
                             .as_ref()
                             .map(|p| p.to_string_lossy().into_owned()),
                     ),
-                    TerminalTabKind::ExternalCli { id, session_id, .. } => {
-                        (None, Some(id.clone()), session_id.clone(), None)
-                    }
+                    TerminalTabKind::ExternalCli { id, session_id, .. } => (
+                        None,
+                        Some(id.clone()),
+                        session_id.clone(),
+                        session_id.clone(),
+                        None,
+                    ),
                     TerminalTabKind::Shell { program } => (
                         (!program.is_empty()).then(|| program.clone()),
+                        None,
                         None,
                         None,
                         None,
@@ -374,6 +379,8 @@ impl TerminalManager {
                     cli,
                     cwd,
                     session_id,
+                    cli_session,
+                    model: None,
                     session_file,
                 }
             })
@@ -411,8 +418,9 @@ impl TerminalManager {
         if index < self.tabs.len() {
             self.active = Some(index);
             if let Some((w, h)) = self.last_viewport_px {
-                self.resize_active_to_pixels(w, h);
+                self.apply_resize_now(w, h);
             }
+            self.refresh_find();
         }
     }
 
@@ -437,7 +445,7 @@ impl TerminalManager {
     pub fn set_font_size(&mut self, size: u8) {
         self.font_size = size.clamp(10, 20);
         if let Some((w, h)) = self.last_viewport_px {
-            self.resize_active_to_pixels(w, h);
+            self.apply_resize_now(w, h);
         }
     }
 
@@ -492,126 +500,11 @@ impl TerminalManager {
         }
     }
 
-    pub fn send_key(&mut self, event: &KeyEvent) -> bool {
-        let Some(tab) = self.active_tab_mut() else {
-            return false;
-        };
-        let mode = tab.emulator.mode_flags();
-        let Some(bytes) = encode_key_event(event, mode) else {
-            return false;
-        };
-        if let Some(pty) = tab.pty.as_mut()
-            && pty.write_bytes(&bytes).is_ok()
-        {
-            tab.emulator.clear_selection();
-            tab.emulator.scroll_to_bottom();
-            return true;
-        }
-        false
-    }
-
-    pub fn cell_metrics(&self) -> (f32, f32) {
-        if self.font_size == 13 {
-            (DEFAULT_CELL_WIDTH, DEFAULT_LINE_HEIGHT)
-        } else {
-            let f = f32::from(self.font_size.clamp(10, 20));
-            (f * 0.60, (f * 1.38).round().max(12.0))
-        }
-    }
-
-    pub fn pixel_to_cell(&self, x: f32, y: f32) -> (usize, usize, bool) {
-        let (cell_w, line_h) = self.cell_metrics();
-        let px = (x - 12.0).max(0.0);
-        let py = (y - 12.0).max(0.0);
-        let col_f = px / cell_w;
-        let col = col_f.floor() as usize;
-        let row = (py / line_h).floor() as usize;
-        let right_half = col_f.fract() >= 0.5;
-        (row, col, right_half)
-    }
-
-    pub fn start_selection(&mut self, x: f32, y: f32, clicks: u32) {
-        let (row, col, right_half) = self.pixel_to_cell(x, y);
-        if let Some(tab) = self.active_tab_mut() {
-            tab.emulator.start_selection(row, col, right_half, clicks);
-        }
-    }
-
-    pub fn update_selection(&mut self, x: f32, y: f32) {
-        let (row, col, right_half) = self.pixel_to_cell(x, y);
-        if let Some(tab) = self.active_tab_mut() {
-            tab.emulator.update_selection(row, col, right_half);
-        }
-    }
-
-    pub fn clear_selection(&mut self) {
-        if let Some(tab) = self.active_tab_mut() {
-            tab.emulator.clear_selection();
-        }
-    }
-
-    pub fn select_all(&mut self) {
-        if let Some(tab) = self.active_tab_mut() {
-            tab.emulator.select_all();
-        }
-    }
-
-    pub fn selected_text(&self) -> Option<String> {
-        self.active_tab()?.emulator.selected_text()
-    }
-
-    pub fn link_at_pixel(&self, x: f32, y: f32) -> Option<TerminalLinkTarget> {
-        let (row, col, _) = self.pixel_to_cell(x, y);
-        let line = self.active_tab()?.emulator.visible_line_text(row);
-        link_at_col(&line, col)
-    }
-
-    pub fn clear_active_screen(&mut self) {
-        if let Some(tab) = self.active_tab_mut() {
-            tab.emulator.clear_screen();
-        }
-    }
-
-    pub fn send_paste(&mut self, text: &str) {
-        let Some(tab) = self.active_tab_mut() else {
-            return;
-        };
-        let bracketed = tab
-            .emulator
-            .mode_flags()
-            .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
-        let bytes = encode_paste(text, bracketed);
-        if let Some(pty) = tab.pty.as_mut() {
-            let _ = pty.write_bytes(&bytes);
-            tab.emulator.scroll_to_bottom();
-        }
-    }
-
-    pub fn send_interrupt(&mut self) {
-        if let Some(tab) = self.active_tab_mut()
-            && let Some(pty) = tab.pty.as_mut()
-        {
-            let _ = pty.send_interrupt();
-        }
-    }
-
-    pub fn scroll_active(&mut self, delta_lines: i32) {
-        if let Some(tab) = self.active_tab_mut() {
-            tab.emulator.scroll_lines(delta_lines);
-        }
-    }
-
-    pub fn scroll_active_to_bottom(&mut self) {
-        if let Some(tab) = self.active_tab_mut() {
-            tab.emulator.scroll_to_bottom();
-        }
-    }
-
     pub fn grid_size_for_pixels(&self, width_px: f32, height_px: f32) -> (u16, u16) {
         let (cell_w, line_h) = self.cell_metrics();
         let cols = ((width_px - 24.0).max(16.0) / cell_w).floor() as u16;
-        let rows = ((height_px - 24.0).max(18.0) / line_h).floor() as u16;
-        (cols.max(10), rows.max(4))
+        let rows = ((height_px - 20.0).max(18.0) / line_h).floor() as u16;
+        (cols.clamp(10, 1024), rows.clamp(4, 1024))
     }
 
     fn initial_grid_size(&self) -> (u16, u16) {
@@ -625,31 +518,65 @@ impl TerminalManager {
             return false;
         }
         self.last_viewport_px = Some((width_px, height_px));
-        let (cols, rows) = self.grid_size_for_pixels(width_px, height_px);
+        let now = Instant::now();
+        if let Some(prev) = self.last_pty_resize_at
+            && now.duration_since(prev).as_millis() < RESIZE_DEBOUNCE_MS
+        {
+            self.pending_resize_px = Some((width_px, height_px));
+            return false;
+        }
+        self.apply_resize_now(width_px, height_px)
+    }
 
+    fn apply_resize_now(&mut self, width_px: f32, height_px: f32) -> bool {
+        self.pending_resize_px = None;
+        let (cols, rows) = self.grid_size_for_pixels(width_px, height_px);
         let Some(tab) = self.active_tab_mut() else {
             return false;
         };
         if tab.cols == cols && tab.rows == rows {
             return false;
         }
+        let prev_offset = tab.emulator.display_offset();
         tab.cols = cols;
         tab.rows = rows;
         tab.emulator.resize(usize::from(cols), usize::from(rows));
+        if prev_offset == 0 {
+            tab.emulator.scroll_to_bottom();
+        } else {
+            let diff = prev_offset as i32 - tab.emulator.display_offset() as i32;
+            if diff != 0 {
+                tab.emulator.scroll_lines(diff);
+            }
+        }
         if let Some(pty) = tab.pty.as_mut() {
             let _ = pty.resize(cols, rows);
         }
+        self.last_pty_resize_at = Some(Instant::now());
         true
     }
 
-    /// Drains all PTY output, emulator DSR/DA responses, and sidecar activity events.
+    /// Drains bounded PTY output, emulator DSR/DA responses, and sidecar activity events.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some((w, h)) = self.pending_resize_px
+            && self
+                .last_pty_resize_at
+                .is_none_or(|t| t.elapsed().as_millis() >= RESIZE_DEBOUNCE_MS)
+            && self.apply_resize_now(w, h)
+        {
+            changed = true;
+        }
+
+        let mut more_pending = false;
         for tab in &mut self.tabs {
             let Some(pty) = tab.pty.as_mut() else {
                 continue;
             };
-            let events = pty.drain_events();
+            let (events, has_more) = pty.drain_events_bounded(256 * 1024, 16);
+            if has_more {
+                more_pending = true;
+            }
             if events.is_empty() {
                 continue;
             }
@@ -677,6 +604,12 @@ impl TerminalManager {
                 }
             }
         }
+        if more_pending && let Some(wake) = &self.waker {
+            wake();
+        }
+        if self.find.open {
+            self.refresh_find();
+        }
 
         let sidecar_events = self.sidecar.poll();
         if !sidecar_events.is_empty() {
@@ -698,98 +631,5 @@ impl TerminalManager {
             }
         }
         changed
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use selt_editor::kit::palette;
-    use selt_shared::preferences::ThemeId;
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn manager_spawns_real_pty_and_drains_output_into_emulator() {
-        let mut mgr = TerminalManager::new(None);
-        let id = mgr
-            .spawn_command(
-                "echo".into(),
-                "/bin/sh".into(),
-                vec!["-c".into(), "printf 'phase2-mgr-ok\\n'; exit 0".into()],
-                std::env::temp_dir(),
-            )
-            .expect("spawn command");
-
-        assert_eq!(id, "term-1");
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            mgr.poll();
-            if mgr.active_tab().and_then(|t| t.exited_code).is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(15));
-        }
-
-        let tab = mgr.active_tab().unwrap();
-        assert_eq!(tab.exited_code, Some(0));
-        let snap = tab.emulator.snapshot(palette(ThemeId::Dark));
-        assert!(snap.lines.iter().any(|l| l.text.contains("phase2-mgr-ok")));
-    }
-
-    #[test]
-    fn set_font_size_resizes_active_tab_from_last_viewport() {
-        let mut mgr = TerminalManager::new(None);
-        mgr.seed_demo_tab("term", b"hello\r\n");
-        assert!(mgr.resize_active_to_pixels(648.0, 384.0));
-        let (cols_13, rows_13) = (mgr.tabs[0].cols, mgr.tabs[0].rows);
-        mgr.set_font_size(18);
-        let tab = mgr.active_tab().unwrap();
-        assert_eq!(mgr.font_size, 18);
-        assert!(tab.cols < cols_13 && tab.rows < rows_13);
-    }
-
-    #[test]
-    fn spawn_and_tab_switch_inherit_last_viewport_dimensions() {
-        let mut mgr = TerminalManager::new(None);
-        mgr.seed_demo_tab("seed", b"hello\r\n");
-        assert!(mgr.resize_active_to_pixels(640.0, 800.0));
-        let expected = mgr.grid_size_for_pixels(640.0, 800.0);
-        assert!(expected.1 >= 40, "expected >= 40 rows, got {}", expected.1);
-        mgr.spawn_shell_path(std::env::temp_dir(), "/bin/sh".into())
-            .unwrap();
-        assert_eq!((mgr.tabs[1].cols, mgr.tabs[1].rows), expected);
-        mgr.tabs[0].cols = 80;
-        mgr.tabs[0].rows = 24;
-        mgr.next_tab();
-        assert_eq!(mgr.active, Some(0));
-        assert_eq!((mgr.tabs[0].cols, mgr.tabs[0].rows), expected);
-    }
-
-    #[test]
-    fn per_project_isolation_keeps_tabs_independent_and_scopes_roster() {
-        let mut mgr = TerminalManager::new(None);
-        mgr.set_active_project("proj-a");
-        let a1 = mgr.seed_demo_tab("a1", b"alpha");
-        let _a2 = mgr.seed_demo_tab("a2", b"alpha2");
-        assert_eq!(mgr.visible_tab_indices(), vec![0, 1]);
-
-        mgr.set_active_project("proj-b");
-        assert!(mgr.visible_tab_indices().is_empty());
-        assert!(mgr.active_tab().is_none());
-
-        mgr.spawn_shell_path(std::env::temp_dir(), "/bin/sh".to_string())
-            .expect("spawn in proj-b");
-        assert_eq!(mgr.visible_tab_indices(), vec![2]);
-        assert_eq!(mgr.to_roster_entries().len(), 1);
-
-        mgr.next_tab();
-        assert_eq!(mgr.active, Some(2));
-
-        mgr.set_active_project("proj-a");
-        assert_eq!(mgr.visible_tab_indices(), vec![0, 1]);
-        assert!(mgr.to_roster_entries().is_empty());
-        mgr.next_tab();
-        assert_eq!(mgr.active_tab().map(|t| t.id.as_str()), Some(a1.as_str()));
     }
 }

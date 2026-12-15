@@ -1,13 +1,10 @@
 //! Application command execution, project cycling, and multi-file save helpers.
 
-use std::path::PathBuf;
-
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use selt_editor::model::EditorContent;
 use selt_runtime::github::{resolve_repo_for_root, spawn_github_intake};
 use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::github_ref::parse_github_ref_or_url;
-use selt_shared::project_keys::sanitize_session_dir;
 use selt_shared::web_preview::PreviewEditAction;
 use selt_terminal::state::TerminalLayout;
 
@@ -213,9 +210,18 @@ impl AppState {
             "next-terminal" => self.terminals.next_tab(),
             "previous-terminal" => self.terminals.prev_tab(),
             "abort-terminal" => self.terminals.send_interrupt(),
+            "toggle-thinking" => {
+                self.update_prefs(|p| p.show_thinking = !p.show_thinking);
+                self.terminals
+                    .send_thinking_toggle(self.prefs.show_thinking);
+            }
             "terminal-find" => {
                 self.show_terminal = true;
-                self.terminals.find_open = !self.terminals.find_open;
+                if self.terminals.toggle_find() {
+                    tx.focus("terminal-find-input", false);
+                } else {
+                    tx.focus("terminal-viewport", false);
+                }
             }
             "layout-terminal-left" => self.set_terminal_layout(TerminalLayout::Left),
             "layout-terminal-right" => self.set_terminal_layout(TerminalLayout::Right),
@@ -386,8 +392,8 @@ impl AppState {
         if self.preview_errors_note_input.focused {
             return Some((&mut self.preview_errors_note_input, false));
         }
-        if self.terminals.find_query.focused {
-            return Some((&mut self.terminals.find_query, false));
+        if self.terminals.find.query.focused {
+            return Some((&mut self.terminals.find.query, false));
         }
         if self.editor.find_input.focused {
             return Some((&mut self.editor.find_input, false));
@@ -471,7 +477,8 @@ impl AppState {
                 tx.focus("editor-find-input", false);
             } else if self.show_terminal || self.terminal_fullscreen {
                 self.show_terminal = true;
-                self.terminals.find_open = true;
+                self.terminals.open_find();
+                tx.focus("terminal-find-input", false);
             } else if self.show_editor {
                 self.editor.open_find();
                 tx.focus("editor-find-input", false);
@@ -491,6 +498,8 @@ impl AppState {
                             s.on_after_editor_edit();
                         } else if s.editor.find_input.focused {
                             s.editor.refresh_find_matches();
+                        } else if s.terminals.find.query.focused {
+                            s.terminals.refresh_find();
                         }
                     }
                 });
@@ -501,6 +510,8 @@ impl AppState {
                 self.on_after_editor_edit();
             } else if mutated && self.editor.find_input.focused {
                 self.editor.refresh_find_matches();
+            } else if mutated && self.terminals.find.query.focused {
+                self.terminals.refresh_find();
             }
             return;
         }
@@ -529,6 +540,13 @@ impl AppState {
                 }
                 "paste" => {
                     tx.read_clipboard(|s: &mut AppState, content, _| {
+                        let is_agent = s.terminals.active_tab().is_some_and(|t| {
+                            matches!(t.kind, selt_terminal::state::TerminalTabKind::Agent { .. })
+                        });
+                        if is_agent && let Some(img) = content.image() {
+                            crate::terminal_images::stage_clipboard_image(s, img.png());
+                            return;
+                        }
                         let txt = content.text();
                         if !txt.is_empty() {
                             s.terminals.send_paste(txt);
@@ -627,21 +645,6 @@ fn key_event_to_preview_spec(event: &KeyEvent) -> Option<String> {
     }
 }
 
-pub(crate) fn resolve_core_agent_bin() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("SELT_CORE_BIN") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let sibling = exe.parent()?.join("selt-agent");
-    sibling.is_file().then_some(sibling)
-}
-
 impl AppState {
     pub(crate) fn spawn_default_shell(&mut self) {
         let cwd = self.default_terminal_cwd();
@@ -655,86 +658,6 @@ impl AppState {
             }
             Err(err) => {
                 self.status_message = Some(format!("Terminal failed: {err}"));
-            }
-        }
-    }
-
-    pub(crate) fn spawn_core_agent(&mut self) {
-        self.spawn_core_agent_with_resume(None, None, true);
-    }
-
-    pub(crate) fn spawn_core_agent_with_resume(
-        &mut self,
-        resume_session_id: Option<String>,
-        resume_session_file: Option<PathBuf>,
-        persist_roster: bool,
-    ) {
-        let Some(bin) = resolve_core_agent_bin() else {
-            self.status_message = Some(
-                "Could not locate selt-agent binary (build selt-agent or set SELT_CORE_BIN)"
-                    .to_string(),
-            );
-            return;
-        };
-        let cwd = self.default_terminal_cwd();
-        let proj_key = if self.workspace.active_project().is_some() {
-            self.active_project_key()
-        } else {
-            sanitize_session_dir(&cwd.to_string_lossy())
-        };
-        static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let session_id = resume_session_id.unwrap_or_else(|| {
-            let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            format!("core-{}-{ms}-{seq}", std::process::id())
-        });
-        let session_file = resume_session_file.or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|home| {
-                    PathBuf::from(home)
-                        .join(".selt")
-                        .join("agent-sessions")
-                        .join(proj_key)
-                        .join(&session_id)
-                        .join("current")
-                        .join("session.jsonl")
-                })
-        });
-        let mut extra_env = Vec::new();
-        if let Some(ref file) = session_file {
-            extra_env.push((
-                "SELT_CORE_SESSION_FILE".to_string(),
-                file.to_string_lossy().into_owned(),
-            ));
-            if file.is_file() {
-                extra_env.push(("SELT_CORE_RESUME".to_string(), "1".to_string()));
-            }
-        }
-
-        let args = vec!["--cwd".to_string(), cwd.to_string_lossy().into_owned()];
-        match self.terminals.spawn_agent(
-            cwd,
-            bin.to_string_lossy().into_owned(),
-            args,
-            extra_env,
-            Some(session_id),
-            session_file,
-        ) {
-            Ok(id) => {
-                self.show_terminal = true;
-                self.active_pane = ActivePane::Terminal;
-                self.terminal_fullscreen = false;
-                self.status_message = Some(format!("Opened Agent (core) · {id}"));
-                if persist_roster {
-                    crate::terminal_chooser::save_active_roster(self);
-                }
-            }
-            Err(err) => {
-                self.status_message = Some(format!("Agent (core) failed: {err}"));
             }
         }
     }

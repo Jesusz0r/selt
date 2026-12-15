@@ -115,7 +115,7 @@ fn editor_and_terminal_tab_drag_reorder_and_double_click_pin() {
     rt.pointer_move(tx + 96.0, ty);
     rt.pointer_up(tx + 96.0, ty);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.terminals.tabs[1].title, "Agent (core) · term-1");
+    assert_eq!(rt.state.terminals.tabs[1].title, "Agent");
 
     // Fullscreen button toggles terminal_fullscreen cleanly
     rt.click("terminal-fullscreen-btn");
@@ -590,7 +590,7 @@ fn welcome_placeholder_and_roster_restore_replace_auto_shell() {
     reopened.open_project_dir(&proj).unwrap();
     crate::terminal_chooser::restore_active_roster(&mut reopened);
     assert_eq!(reopened.terminals.tabs.len(), 1);
-    assert!(reopened.terminals.tabs[0].title.starts_with("sh · term-"));
+    assert_eq!(reopened.terminals.tabs[0].title, "sh");
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);

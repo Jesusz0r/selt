@@ -14,8 +14,8 @@ pub(crate) enum ContextAction {
     TerminalCopy,
     TerminalPaste,
     TerminalSelectAll,
-    TerminalClear,
     TerminalFind,
+    TerminalToggleThinking,
     EditorCopy,
     EditorCut,
     EditorPaste,
@@ -85,42 +85,58 @@ fn item(
     }
 }
 
-pub(crate) fn terminal_context_menu(has_selection: bool, x: f32, y: f32) -> ContextMenuState {
-    ContextMenuState {
-        x,
-        y,
-        items: vec![
-            item(
-                "Copy",
-                Some("Cmd+C"),
-                !has_selection,
-                false,
-                ContextAction::TerminalCopy,
-            ),
-            item(
-                "Paste",
-                Some("Cmd+V"),
-                false,
-                false,
-                ContextAction::TerminalPaste,
-            ),
-            item(
-                "Select All",
-                Some("Cmd+A"),
-                false,
-                false,
-                ContextAction::TerminalSelectAll,
-            ),
-            item(
-                "Find in Terminal",
-                Some("Cmd+F"),
-                false,
-                true,
-                ContextAction::TerminalFind,
-            ),
-            item("Clear", None, false, false, ContextAction::TerminalClear),
-        ],
+pub(crate) fn terminal_context_menu(
+    has_selection: bool,
+    is_agent: bool,
+    thinking_visible: bool,
+    x: f32,
+    y: f32,
+) -> ContextMenuState {
+    let mac = cfg!(target_os = "macos");
+    let mut items = vec![
+        item(
+            "Copy",
+            Some(if mac { "Cmd+C" } else { "Ctrl+Shift+C" }),
+            !has_selection,
+            false,
+            ContextAction::TerminalCopy,
+        ),
+        item(
+            "Paste",
+            Some(if mac { "Cmd+V" } else { "Ctrl+Shift+V" }),
+            false,
+            false,
+            ContextAction::TerminalPaste,
+        ),
+        item(
+            "Select All",
+            Some(if mac { "Cmd+A" } else { "Ctrl+Shift+A" }),
+            false,
+            false,
+            ContextAction::TerminalSelectAll,
+        ),
+        item(
+            "Find in Terminal",
+            Some(if mac { "Cmd+F" } else { "Ctrl+Shift+F" }),
+            false,
+            is_agent,
+            ContextAction::TerminalFind,
+        ),
+    ];
+    if is_agent {
+        items.push(item(
+            if thinking_visible {
+                "Hide Thinking"
+            } else {
+                "Show Thinking"
+            },
+            Some(if mac { "Cmd+Shift+H" } else { "Ctrl+Shift+H" }),
+            false,
+            false,
+            ContextAction::TerminalToggleThinking,
+        ));
     }
+    ContextMenuState { x, y, items }
 }
 
 pub(crate) fn editor_code_context_menu(
@@ -557,6 +573,13 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
         }
         ContextAction::TerminalPaste => {
             tx.read_clipboard(|s: &mut AppState, content, _| {
+                let is_agent = s.terminals.active_tab().is_some_and(|t| {
+                    matches!(t.kind, selt_terminal::state::TerminalTabKind::Agent { .. })
+                });
+                if is_agent && let Some(img) = content.image() {
+                    crate::terminal_images::stage_clipboard_image(s, img.png());
+                    return;
+                }
                 let txt = content.text();
                 if !txt.is_empty() {
                     s.terminals.send_paste(txt);
@@ -567,12 +590,13 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
             state.active_pane = ActivePane::Terminal;
             state.terminals.select_all();
         }
-        ContextAction::TerminalClear => {
-            state.terminals.clear_active_screen();
-        }
         ContextAction::TerminalFind => {
             state.show_terminal = true;
-            state.terminals.find_open = true;
+            state.terminals.open_find();
+            tx.focus("terminal-find-input", false);
+        }
+        ContextAction::TerminalToggleThinking => {
+            state.run_command("toggle-thinking", tx);
         }
         ContextAction::EditorCopy => state.apply_code_editor_action("copy", tx),
         ContextAction::EditorCut => state.apply_code_editor_action("cut", tx),

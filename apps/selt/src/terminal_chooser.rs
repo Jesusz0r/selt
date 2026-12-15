@@ -21,9 +21,9 @@ use selt_runtime::roster::RosterTerminalType;
 use selt_runtime::terminal::{
     available_shells, default_shell, external_cli_options, resolve_external_cli,
 };
-use selt_terminal::drop::format_terminal_drop;
-use selt_terminal::links::TerminalLinkTarget;
-use selt_terminal::state::TerminalTabKind;
+use selt_shared::project_keys::sanitize_session_dir;
+use selt_terminal::links::{TerminalLinkTarget, is_allowed_preview_url};
+use selt_terminal::state::{TerminalLayout, TerminalTabKind};
 
 use crate::app::{ActivePane, AppState};
 use crate::theme::SeltPalette;
@@ -208,6 +208,7 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
         match entry.kind {
             RosterTerminalType::Agent => {
                 state.spawn_core_agent_with_resume(
+                    Some(cwd),
                     entry.session_id,
                     entry.session_file.map(PathBuf::from),
                     false,
@@ -227,7 +228,7 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
                             spec.id,
                             spec.label,
                             path,
-                            entry.session_id,
+                            entry.cli_session.or(entry.session_id),
                             false,
                         );
                     }
@@ -257,7 +258,14 @@ pub(crate) fn sync_terminals_for_active_project(state: &mut AppState) {
 
 pub(crate) fn open_terminal_link(state: &mut AppState, target: TerminalLinkTarget, tx: &mut Tx) {
     match target {
+        TerminalLinkTarget::TranscriptFold(entry_id) => {
+            state.terminals.send_transcript_fold(entry_id);
+        }
         TerminalLinkTarget::WebUrl(url) => {
+            if is_allowed_preview_url(&url) {
+                state.open_preview_url(&url);
+                return;
+            }
             if tx.open_url(&url).is_err() {
                 state.status_message = Some(format!("Blocked external URL: {url}"));
             }
@@ -430,32 +438,7 @@ pub(crate) fn poll_external_hooks(state: &mut AppState) -> bool {
 }
 
 pub(crate) fn drop_files_into_terminal(state: &mut AppState, paths: Vec<PathBuf>) {
-    state.terminal_drop_hover = false;
-    let Some(tab) = state.terminals.active_tab() else {
-        state.status_message = Some("No active terminal to drop files into".to_string());
-        return;
-    };
-    let cwd = tab.cwd.clone();
-    let is_agent = matches!(tab.kind, TerminalTabKind::Agent { .. });
-    let has_open_pty = tab.exited_code.is_none() && tab.pty.is_some();
-    if !has_open_pty {
-        state.status_message = Some("Active terminal cannot accept input".to_string());
-        return;
-    }
-    match format_terminal_drop(&paths, &cwd, is_agent) {
-        Ok(text) => {
-            state.active_pane = ActivePane::Terminal;
-            let count = paths.len();
-            state.terminals.send_paste(&text);
-            state.status_message = Some(format!(
-                "Inserted {count} dropped path{}",
-                if count == 1 { "" } else { "s" }
-            ));
-        }
-        Err(err) => {
-            state.status_message = Some(format!("Drop failed: {err}"));
-        }
-    }
+    crate::terminal_images::handle_terminal_drop(state, paths);
 }
 
 pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent) -> bool {
@@ -595,6 +578,33 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
         list = list.child(choice_row(item, idx == state.terminal_chooser.selected, p));
     }
 
+    let win_w = state.window_span[0].max(640.0);
+    let win_h = state.window_span[1].max(480.0);
+    let pop_w = 304.0;
+    let explorer_offset = if state.show_explorer && !state.terminal_fullscreen {
+        state.explorer_width + 16.0
+    } else {
+        12.0
+    };
+    let avail_w = (win_w - explorer_offset - 12.0).max(pop_w);
+    let left = match state.terminals.layout {
+        TerminalLayout::Right if !state.terminal_fullscreen => (win_w - pop_w - 16.0).max(16.0),
+        TerminalLayout::Left if !state.terminal_fullscreen => {
+            let term_w = (avail_w * state.split_ratio).max(260.0);
+            (explorer_offset + term_w - pop_w - 12.0)
+                .max(explorer_offset)
+                .min(win_w - pop_w - 12.0)
+        }
+        _ => (win_w - pop_w - 16.0).max(explorer_offset),
+    };
+    let top = match state.terminals.layout {
+        TerminalLayout::Bottom if !state.terminal_fullscreen => {
+            let pane_h = (win_h - 48.0).max(320.0);
+            (44.0 + pane_h * (1.0 - state.split_ratio) + 42.0).min(win_h - 280.0)
+        }
+        _ => 84.0,
+    };
+
     let card = col()
         .key("terminal-chooser")
         .role("menu")
@@ -604,7 +614,8 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
         .modal_tx(true, |s: &mut AppState, _| s.terminal_chooser.close())
         .on_key_preview(|s: &mut AppState, ev: &KeyEvent, _| handle_chooser_key(s, ev))
         .on_key(|s: &mut AppState, ev: &KeyEvent, _| handle_chooser_key(s, ev))
-        .w(380.0)
+        .absolute(left, top)
+        .w(pop_w)
         .padding(space::S2)
         .gap(space::S2)
         .radius(10.0)
@@ -623,47 +634,136 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
                         .color(p.text),
                 )
                 .child(
-                    row()
-                        .center_y()
-                        .gap(6.0)
+                    el().key("terminal-chooser-close")
+                        .role("button")
+                        .label("Close terminal chooser")
+                        .focusable(true)
+                        .h(20.0)
+                        .px(6.0)
+                        .center()
+                        .radius(radius::SM)
+                        .fill(p.bg_raised)
+                        .hover(p.bg_hover)
+                        .border(1.0, p.border)
+                        .on_press(|s: &mut AppState| s.terminal_chooser.close())
                         .child(
-                            text("↑↓  Enter")
-                                .font(TextStyle::new(10.5, 400.0).mono())
-                                .color(p.text_dim),
-                        )
-                        .child(
-                            el().key("terminal-chooser-close")
-                                .role("button")
-                                .label("Close terminal chooser")
-                                .focusable(true)
-                                .h(20.0)
-                                .px(6.0)
-                                .center()
-                                .radius(radius::SM)
-                                .fill(p.bg_raised)
-                                .hover(p.bg_hover)
-                                .border(1.0, p.border)
-                                .on_press(|s: &mut AppState| s.terminal_chooser.close())
-                                .child(
-                                    text("Esc")
-                                        .font(TextStyle::new(10.5, 500.0).mono())
-                                        .color(p.text_dim)
-                                        .a11y_hidden(),
-                                ),
+                            text("Esc")
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(p.text_dim)
+                                .a11y_hidden(),
                         ),
                 ),
         )
         .child(list);
 
     Some(
-        col()
-            .key("terminal-chooser-backdrop")
+        el().key("terminal-chooser-backdrop")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .pt(72.0)
-            .items_center()
-            .fill(Color::BLACK.alpha(0.35))
+            .fill(Color::TRANSPARENT)
+            .on_press(|s: &mut AppState| s.terminal_chooser.close())
             .child(card),
     )
+}
+
+pub(crate) fn resolve_core_agent_bin() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("SELT_CORE_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let sibling = exe.parent()?.join("selt-agent");
+    sibling.is_file().then_some(sibling)
+}
+
+impl AppState {
+    pub(crate) fn spawn_core_agent(&mut self) {
+        self.spawn_core_agent_with_resume(None, None, None, true);
+    }
+
+    pub(crate) fn spawn_core_agent_with_resume(
+        &mut self,
+        cwd_override: Option<PathBuf>,
+        resume_session_id: Option<String>,
+        resume_session_file: Option<PathBuf>,
+        persist_roster: bool,
+    ) {
+        let Some(bin) = resolve_core_agent_bin() else {
+            self.status_message = Some(
+                "Could not locate selt-agent binary (build selt-agent or set SELT_CORE_BIN)"
+                    .to_string(),
+            );
+            return;
+        };
+        let cwd = cwd_override.unwrap_or_else(|| self.default_terminal_cwd());
+        let proj_key = if self.workspace.active_project().is_some() {
+            self.active_project_key()
+        } else {
+            sanitize_session_dir(&cwd.to_string_lossy())
+        };
+        static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let session_id = resume_session_id.unwrap_or_else(|| {
+            let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("core-{}-{ms}-{seq}", std::process::id())
+        });
+        let session_file = resume_session_file.or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|home| {
+                    PathBuf::from(home)
+                        .join(".selt")
+                        .join("agent-sessions")
+                        .join(proj_key)
+                        .join(&session_id)
+                        .join("current")
+                        .join("session.jsonl")
+                })
+        });
+        let mut extra_env = vec![("SELT_CORE_SESSION_ID".to_string(), session_id.clone())];
+        if let Some(ref file) = session_file {
+            extra_env.push((
+                "SELT_CORE_SESSION_FILE".to_string(),
+                file.to_string_lossy().into_owned(),
+            ));
+            if file.is_file() {
+                extra_env.push(("SELT_CORE_RESUME".to_string(), "1".to_string()));
+            }
+        }
+
+        let mut args = vec!["--cwd".to_string(), cwd.to_string_lossy().into_owned()];
+        if !self.prefs.show_thinking {
+            args.push("--hide-thinking".to_string());
+        }
+        match self.terminals.spawn_agent(
+            cwd,
+            bin.to_string_lossy().into_owned(),
+            args,
+            extra_env,
+            Some(session_id),
+            session_file,
+        ) {
+            Ok(id) => {
+                self.show_terminal = true;
+                self.active_pane = ActivePane::Terminal;
+                self.terminal_fullscreen = false;
+                self.status_message = Some(format!("Opened Agent · {id}"));
+                if persist_roster {
+                    save_active_roster(self);
+                }
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Agent failed: {err}"));
+            }
+        }
+    }
 }

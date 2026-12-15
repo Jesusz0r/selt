@@ -229,7 +229,7 @@ pub(crate) fn palette_hooks() -> PaletteHooks<AppState> {
 pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
     TerminalHooks {
         get: Rc::new(|s| &s.terminals),
-        get_find_mut: Rc::new(|s| &mut s.terminals.find_query),
+        get_find_mut: Rc::new(|s| &mut s.terminals.find.query),
         has_project: Rc::new(|s| s.workspace.active_project().is_some()),
         on_new_tab: Rc::new(|s, tx| {
             s.context_menu = None;
@@ -264,25 +264,21 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_move_tab: Rc::new(|s, from, to, _| {
             s.active_pane = ActivePane::Terminal;
             s.terminals.move_tab(from, to);
+            crate::terminal_chooser::save_active_roster(s);
         }),
-        on_toggle_find: Rc::new(|s, _| {
-            s.terminals.find_open = !s.terminals.find_open;
+        on_toggle_find: Rc::new(|s, tx| {
+            if s.terminals.toggle_find() {
+                tx.focus("terminal-find-input", false);
+            } else {
+                tx.focus("terminal-viewport", false);
+            }
         }),
+        on_find_step: Rc::new(|s, dir, _| s.terminals.step_find(dir)),
         on_jump_bottom: Rc::new(|s, _| s.terminals.scroll_active_to_bottom()),
         on_viewport_layout: Rc::new(|s, rect, _| {
             s.terminals.resize_active_to_pixels(rect[2], rect[3]);
         }),
-        on_wheel: Rc::new(|s, ev, _| {
-            let delta = if ev.dy > 0.0 {
-                3
-            } else if ev.dy < 0.0 {
-                -3
-            } else {
-                0
-            };
-            s.terminals.scroll_active(delta);
-            true
-        }),
+        on_wheel: Rc::new(|s, ev, _| s.terminals.handle_wheel(ev.dy, ev.x, ev.y)),
         on_key: Rc::new(|s, ev, _| {
             if s.terminal_chooser.open {
                 return crate::terminal_chooser::handle_chooser_key(s, ev);
@@ -297,6 +293,9 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, _| {
             s.active_pane = ActivePane::Terminal;
             s.context_menu = None;
+            if s.terminals.handle_mouse_event(phase, x, y, false) {
+                return;
+            }
             match phase {
                 Phase::Down => s.terminals.start_selection(x, y, clicks),
                 Phase::Move => s.terminals.update_selection(x, y),
@@ -322,6 +321,9 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_open_link: Rc::new(|s, target, tx| {
             crate::terminal_chooser::open_terminal_link(s, target, tx);
         }),
+        on_transcript_fold: Rc::new(|s, id, _| {
+            s.terminals.send_transcript_fold(id);
+        }),
         is_drop_hover: Rc::new(|s| s.terminal_drop_hover),
         on_drop_hover: Rc::new(|s, over, _| {
             s.terminal_drop_hover = over;
@@ -332,7 +334,16 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_context_menu: Rc::new(|s, press, _| {
             s.active_pane = ActivePane::Terminal;
             let has_sel = s.terminals.selected_text().is_some();
-            s.context_menu = Some(terminal_context_menu(has_sel, press.x, press.y));
+            let is_agent = s.terminals.active_tab().is_some_and(|t| {
+                matches!(t.kind, selt_terminal::state::TerminalTabKind::Agent { .. })
+            });
+            s.context_menu = Some(terminal_context_menu(
+                has_sel,
+                is_agent,
+                s.prefs.show_thinking,
+                press.x,
+                press.y,
+            ));
         }),
         on_toggle_fullscreen: Rc::new(|s, _| s.toggle_terminal_fullscreen()),
         on_minimize: Rc::new(|s, _| s.minimize_terminal()),

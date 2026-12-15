@@ -374,7 +374,7 @@ fn terminal_layout_switch_and_find_bar_via_command_palette() {
     });
     rt.frame(1.0 / 60.0);
     rt.click("palette-cmd-terminal-find");
-    assert!(rt.state.terminals.find_open);
+    assert!(rt.state.terminals.find.open);
     assert!(rt.find("terminal-find-bar").is_some());
 
     let _ = fs::remove_dir_all(&data_dir);

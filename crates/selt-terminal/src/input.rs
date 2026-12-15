@@ -1,7 +1,33 @@
-//! Rune `KeyEvent` and paste encoder targeting VT/xterm escape sequences.
+//! Rune `KeyEvent`, copy/paste, and keyboard-mode encoder targeting `v0.1.80` parity
+//! (`v0.1.80:src/terminal-keys.ts` + `src/pty-view.ts`).
 
 use alacritty_terminal::term::TermMode;
 use rune::{Key, KeyEvent};
+
+/// Hard cap matching `v0.1.80:electron/main.ts` (`MAX_CLIPBOARD_BYTES`).
+pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardEncodeContext {
+    pub mode: TermMode,
+    pub modifier_reporting: bool,
+    pub app_cursor: bool,
+    pub is_core_agent: bool,
+}
+
+impl KeyboardEncodeContext {
+    pub fn effective_app_cursor(self) -> bool {
+        self.app_cursor || self.mode.contains(TermMode::APP_CURSOR)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyEncodeResult {
+    Bytes(Vec<u8>),
+    Swallow,
+    ScrollPage(i32),
+    Bubble,
+}
 
 fn xterm_mod_code(ev: &KeyEvent) -> Option<u8> {
     let shift = u8::from(ev.mods.shift);
@@ -29,6 +55,24 @@ fn encode_cursor_key(letter: char, app_cursor: bool, mods: Option<u8>) -> Vec<u8
     }
 }
 
+fn encode_fn_key(n: u8, mods: Option<u8>) -> Option<Vec<u8>> {
+    match n {
+        1 => Some(encode_cursor_key('P', true, mods)),
+        2 => Some(encode_cursor_key('Q', true, mods)),
+        3 => Some(encode_cursor_key('R', true, mods)),
+        4 => Some(encode_cursor_key('S', true, mods)),
+        5 => Some(encode_csi_tilde(15, mods)),
+        6 => Some(encode_csi_tilde(17, mods)),
+        7 => Some(encode_csi_tilde(18, mods)),
+        8 => Some(encode_csi_tilde(19, mods)),
+        9 => Some(encode_csi_tilde(20, mods)),
+        10 => Some(encode_csi_tilde(21, mods)),
+        11 => Some(encode_csi_tilde(23, mods)),
+        12 => Some(encode_csi_tilde(24, mods)),
+        _ => None,
+    }
+}
+
 fn encode_ctrl_char(ch: char) -> Option<u8> {
     match ch.to_ascii_lowercase() {
         'a'..='z' => Some((ch.to_ascii_lowercase() as u8) - b'a' + 1),
@@ -43,67 +87,139 @@ fn encode_ctrl_char(ch: char) -> Option<u8> {
     }
 }
 
-/// Encodes a Rune `KeyEvent` into VT bytes, or returns `None` when the event is a
-/// host command shortcut (e.g., `Cmd+K`, `Cmd+T`) that should bubble to Selt.
-pub fn encode_key_event(event: &KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
-    if event.mods.logo || matches!(event.key, Key::Command(_)) {
-        return None;
+fn has_command_mod(ev: &KeyEvent) -> bool {
+    ev.mods.cmd || ev.mods.logo || matches!(ev.key, Key::Command(_))
+}
+
+/// Encodes a Rune `KeyEvent` into VT bytes or a terminal-local action (`v0.1.80:src/terminal-keys.ts` + `pty-view.ts`).
+pub fn encode_key_event(event: &KeyEvent, ctx: KeyboardEncodeContext) -> KeyEncodeResult {
+    encode_key_event_for_platform(event, ctx, cfg!(target_os = "macos"))
+}
+
+pub fn encode_key_event_for_platform(
+    event: &KeyEvent,
+    ctx: KeyboardEncodeContext,
+    is_mac: bool,
+) -> KeyEncodeResult {
+    let is_cmd = has_command_mod(event);
+
+    // Reserved emergency-stop chord: swallow before encoding ESC to PTY.
+    if matches!(event.key, Key::Escape)
+        && event.mods.ctrl
+        && event.mods.alt
+        && is_cmd
+        && !event.mods.shift
+    {
+        return KeyEncodeResult::Swallow;
     }
+
+    // Shift+PageUp / Shift+PageDown scrolls local viewport without transmitting to PTY.
+    if (matches!(event.key, Key::PageUp | Key::PageDown))
+        && event.mods.shift
+        && !event.mods.ctrl
+        && !event.mods.alt
+        && !is_cmd
+    {
+        return match event.key {
+            Key::PageUp => KeyEncodeResult::ScrollPage(-1),
+            Key::PageDown => KeyEncodeResult::ScrollPage(1),
+            _ => unreachable!(),
+        };
+    }
+
+    // Ctrl+Shift+P -> agent-core model cycle back chord.
+    if event.mods.ctrl
+        && event.mods.shift
+        && !event.mods.alt
+        && !is_cmd
+        && matches!(&event.key, Key::Text(s) if s.eq_ignore_ascii_case("p"))
+    {
+        return KeyEncodeResult::Bytes(b"\x1b[112;6u".to_vec());
+    }
+
+    // Enter newline chords (Shift+Enter, Ctrl+Enter, macOS Cmd+Enter) & Option+Enter follow-up.
+    if matches!(event.key, Key::Enter) {
+        if !event.mods.alt && (event.mods.shift || event.mods.ctrl || (is_mac && is_cmd)) {
+            return KeyEncodeResult::Bytes(b"\x1b[13;2u".to_vec());
+        }
+        if event.mods.alt && !is_cmd && !event.mods.ctrl {
+            return KeyEncodeResult::Bytes(b"\x1b\r".to_vec());
+        }
+        if !is_cmd {
+            return KeyEncodeResult::Bytes(vec![b'\r']);
+        }
+    }
+
+    // Command-held chords: navigation + delete stay terminal-local on macOS, everything else bubbles.
+    if is_cmd {
+        if is_mac && !event.mods.alt && !event.mods.ctrl {
+            match &event.key {
+                Key::Backspace => return KeyEncodeResult::Bytes(vec![0x15]),
+                Key::Delete => return KeyEncodeResult::Bytes(vec![0x0b]),
+                Key::Left | Key::Home => return KeyEncodeResult::Bytes(vec![0x01]),
+                Key::Right | Key::End => return KeyEncodeResult::Bytes(vec![0x05]),
+                Key::Up => return KeyEncodeResult::Bytes(vec![0x10]),
+                Key::Down => return KeyEncodeResult::Bytes(vec![0x0e]),
+                _ => {}
+            }
+        }
+        return KeyEncodeResult::Bubble;
+    }
+
+    // Global tab-switch / project-switch chords bubble to app shell.
     if event.mods.ctrl && matches!(event.key, Key::Tab) {
-        return None;
+        return KeyEncodeResult::Bubble;
     }
     if event.mods.ctrl
         && !event.mods.alt
         && matches!(&event.key, Key::Text(s) if s.len() == 1 && matches!(s.as_bytes()[0], b'1'..=b'9'))
     {
-        return None;
+        return KeyEncodeResult::Bubble;
     }
 
-    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    let app_cursor = ctx.effective_app_cursor();
     let mods = xterm_mod_code(event);
+    let gated_mods = if ctx.modifier_reporting { mods } else { None };
+
+    // Legacy Option word-edit chords when modifier reporting is off (`shellLineEdit`).
+    if !ctx.modifier_reporting && event.mods.alt && !event.mods.ctrl {
+        match event.key {
+            Key::Left => return KeyEncodeResult::Bytes(b"\x1bb".to_vec()),
+            Key::Right => return KeyEncodeResult::Bytes(b"\x1bf".to_vec()),
+            Key::Delete => return KeyEncodeResult::Bytes(b"\x1bd".to_vec()),
+            _ => {}
+        }
+    }
 
     match &event.key {
-        Key::Enter => Some(vec![b'\r']),
         Key::Backspace => {
             if event.mods.alt {
-                Some(vec![0x1b, 0x7f])
+                KeyEncodeResult::Bytes(vec![0x17])
             } else {
-                Some(vec![0x7f])
+                KeyEncodeResult::Bytes(vec![0x7f])
             }
         }
         Key::Tab => {
             if event.mods.shift {
-                Some(b"\x1b[Z".to_vec())
+                KeyEncodeResult::Bytes(b"\x1b[Z".to_vec())
             } else {
-                Some(vec![b'\t'])
+                KeyEncodeResult::Bytes(vec![b'\t'])
             }
         }
-        Key::Escape => Some(vec![0x1b]),
-        Key::Up => Some(encode_cursor_key('A', app_cursor, mods)),
-        Key::Down => Some(encode_cursor_key('B', app_cursor, mods)),
-        Key::Right => Some(encode_cursor_key('C', app_cursor, mods)),
-        Key::Left => Some(encode_cursor_key('D', app_cursor, mods)),
-        Key::Home => Some(encode_cursor_key('H', app_cursor, mods)),
-        Key::End => Some(encode_cursor_key('F', app_cursor, mods)),
-        Key::Insert => Some(encode_csi_tilde(2, mods)),
-        Key::Delete => Some(encode_csi_tilde(3, mods)),
-        Key::PageUp => Some(encode_csi_tilde(5, mods)),
-        Key::PageDown => Some(encode_csi_tilde(6, mods)),
-        Key::Function(n) => match n {
-            1 => Some(encode_cursor_key('P', true, mods)),
-            2 => Some(encode_cursor_key('Q', true, mods)),
-            3 => Some(encode_cursor_key('R', true, mods)),
-            4 => Some(encode_cursor_key('S', true, mods)),
-            5 => Some(encode_csi_tilde(15, mods)),
-            6 => Some(encode_csi_tilde(17, mods)),
-            7 => Some(encode_csi_tilde(18, mods)),
-            8 => Some(encode_csi_tilde(19, mods)),
-            9 => Some(encode_csi_tilde(20, mods)),
-            10 => Some(encode_csi_tilde(21, mods)),
-            11 => Some(encode_csi_tilde(23, mods)),
-            12 => Some(encode_csi_tilde(24, mods)),
-            _ => None,
-        },
+        Key::Escape => KeyEncodeResult::Bytes(vec![0x1b]),
+        Key::Up => KeyEncodeResult::Bytes(encode_cursor_key('A', app_cursor, gated_mods)),
+        Key::Down => KeyEncodeResult::Bytes(encode_cursor_key('B', app_cursor, gated_mods)),
+        Key::Right => KeyEncodeResult::Bytes(encode_cursor_key('C', app_cursor, gated_mods)),
+        Key::Left => KeyEncodeResult::Bytes(encode_cursor_key('D', app_cursor, gated_mods)),
+        Key::Home => KeyEncodeResult::Bytes(encode_cursor_key('H', app_cursor, gated_mods)),
+        Key::End => KeyEncodeResult::Bytes(encode_cursor_key('F', app_cursor, gated_mods)),
+        Key::Insert => KeyEncodeResult::Bytes(encode_csi_tilde(2, gated_mods)),
+        Key::Delete => KeyEncodeResult::Bytes(encode_csi_tilde(3, gated_mods)),
+        Key::PageUp => KeyEncodeResult::Bytes(encode_csi_tilde(5, gated_mods)),
+        Key::PageDown => KeyEncodeResult::Bytes(encode_csi_tilde(6, gated_mods)),
+        Key::Function(n) => encode_fn_key(*n, gated_mods)
+            .map(KeyEncodeResult::Bytes)
+            .unwrap_or(KeyEncodeResult::Bubble),
         Key::Text(s) => {
             if event.mods.ctrl
                 && let Some(ch) = s.chars().next()
@@ -111,26 +227,44 @@ pub fn encode_key_event(event: &KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
                 && let Some(ctrl_byte) = encode_ctrl_char(ch)
             {
                 if event.mods.alt {
-                    return Some(vec![0x1b, ctrl_byte]);
+                    return KeyEncodeResult::Bytes(vec![0x1b, ctrl_byte]);
                 }
-                return Some(vec![ctrl_byte]);
+                return KeyEncodeResult::Bytes(vec![ctrl_byte]);
             }
             if event.mods.alt {
                 let mut out = Vec::with_capacity(1 + s.len());
                 out.push(0x1b);
                 out.extend_from_slice(s.as_bytes());
-                return Some(out);
+                return KeyEncodeResult::Bytes(out);
             }
-            Some(s.as_bytes().to_vec())
+            KeyEncodeResult::Bytes(s.as_bytes().to_vec())
         }
-        _ => None,
+        _ => KeyEncodeResult::Bubble,
     }
 }
 
-/// Encodes pasted text, wrapping in bracketed paste markers when enabled by the PTY
-/// and sanitizing embedded end markers (`ESC[201~`).
+/// Encodes SGR mouse press/release/motion/wheel sequence (`ESC [ < btn ; col ; row M/m`).
+pub fn encode_sgr_mouse(btn: u8, col: usize, row: usize, release: bool) -> Vec<u8> {
+    let suffix = if release { 'm' } else { 'M' };
+    format!("\x1b[<{btn};{};{}{suffix}", col + 1, row + 1).into_bytes()
+}
+
+/// Normalizes CR/LF line endings from copied terminal text (`v0.1.80:shared/terminal-control.ts`).
+pub fn normalize_copied_terminal_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace("\n\r", "\n")
+        .replace('\r', "\n")
+}
+
+/// Clamps pasted text at `MAX_CLIPBOARD_BYTES` on a UTF-8 boundary, normalizes line endings,
+/// strips embedded `ESC[201~`, and wraps in bracketed paste markers when enabled.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    let cleaned = text.replace("\x1b[201~", "");
+    let mut end = text.len().min(MAX_CLIPBOARD_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let normalized = normalize_copied_terminal_text(&text[..end]);
+    let cleaned = normalized.replace("\x1b[201~", "");
     if bracketed {
         let mut out = Vec::with_capacity(cleaned.len() + 12);
         out.extend_from_slice(b"\x1b[200~");
@@ -151,48 +285,104 @@ mod tests {
         KeyEvent { key, mods }
     }
 
+    fn ctx(modifier_reporting: bool, app_cursor: bool) -> KeyboardEncodeContext {
+        KeyboardEncodeContext {
+            mode: TermMode::empty(),
+            modifier_reporting,
+            app_cursor,
+            is_core_agent: false,
+        }
+    }
+
     #[test]
     fn encodes_arrows_ctrl_c_shift_tab_and_bracketed_paste() {
         assert_eq!(
-            encode_key_event(&ev(Key::Up, Mods::NONE), TermMode::empty()),
-            Some(b"\x1b[A".to_vec())
+            encode_key_event(&ev(Key::Up, Mods::NONE), ctx(false, false)),
+            KeyEncodeResult::Bytes(b"\x1b[A".to_vec())
         );
         assert_eq!(
-            encode_key_event(&ev(Key::Up, Mods::NONE), TermMode::APP_CURSOR),
-            Some(b"\x1bOA".to_vec())
+            encode_key_event(&ev(Key::Up, Mods::NONE), ctx(false, true)),
+            KeyEncodeResult::Bytes(b"\x1bOA".to_vec())
         );
 
         let mut shift = Mods::NONE;
         shift.shift = true;
         assert_eq!(
-            encode_key_event(&ev(Key::Tab, shift), TermMode::empty()),
-            Some(b"\x1b[Z".to_vec())
+            encode_key_event(&ev(Key::Tab, shift), ctx(false, false)),
+            KeyEncodeResult::Bytes(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(&ev(Key::PageUp, shift), ctx(false, false)),
+            KeyEncodeResult::ScrollPage(-1)
+        );
+        assert_eq!(
+            encode_key_event(&ev(Key::Enter, shift), ctx(false, false)),
+            KeyEncodeResult::Bytes(b"\x1b[13;2u".to_vec())
         );
 
         let mut ctrl = Mods::NONE;
         ctrl.ctrl = true;
         assert_eq!(
-            encode_key_event(&ev(Key::Text("c".into()), ctrl), TermMode::empty()),
-            Some(vec![0x03])
+            encode_key_event(&ev(Key::Text("c".into()), ctrl), ctx(false, false)),
+            KeyEncodeResult::Bytes(vec![0x03])
+        );
+
+        let mut ctrl_shift = ctrl;
+        ctrl_shift.shift = true;
+        assert_eq!(
+            encode_key_event(&ev(Key::Text("p".into()), ctrl_shift), ctx(false, false)),
+            KeyEncodeResult::Bytes(b"\x1b[112;6u".to_vec())
+        );
+
+        let mut alt = Mods::NONE;
+        alt.alt = true;
+        assert_eq!(
+            encode_key_event(&ev(Key::Backspace, alt), ctx(false, false)),
+            KeyEncodeResult::Bytes(vec![0x17])
+        );
+        assert_eq!(
+            encode_key_event(&ev(Key::Left, alt), ctx(false, false)),
+            KeyEncodeResult::Bytes(b"\x1bb".to_vec())
+        );
+        // When modifier reporting is active, Option+Left emits CSI 1;3D.
+        assert_eq!(
+            encode_key_event(&ev(Key::Left, alt), ctx(true, false)),
+            KeyEncodeResult::Bytes(b"\x1b[1;3D".to_vec())
         );
 
         let mut cmd = Mods::NONE;
         cmd.cmd = true;
         cmd.logo = true;
         assert_eq!(
-            encode_key_event(&ev(Key::Command('k'), cmd), TermMode::empty()),
-            None
-        );
-
-        assert_eq!(
-            encode_key_event(&ev(Key::Tab, ctrl), TermMode::empty()),
-            None
+            encode_key_event_for_platform(&ev(Key::Command('k'), cmd), ctx(false, false), true),
+            KeyEncodeResult::Bubble
         );
         assert_eq!(
-            encode_key_event(&ev(Key::Text("1".into()), ctrl), TermMode::empty()),
-            None
+            encode_key_event_for_platform(&ev(Key::Enter, cmd), ctx(false, false), true),
+            KeyEncodeResult::Bytes(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event_for_platform(&ev(Key::Backspace, cmd), ctx(false, false), true),
+            KeyEncodeResult::Bytes(vec![0x15])
+        );
+        assert_eq!(
+            encode_key_event_for_platform(&ev(Key::Left, cmd), ctx(false, false), true),
+            KeyEncodeResult::Bytes(vec![0x01])
         );
 
+        let emergency = Mods {
+            ctrl: true,
+            alt: true,
+            cmd: true,
+            logo: true,
+            shift: false,
+        };
+        assert_eq!(
+            encode_key_event(&ev(Key::Escape, emergency), ctx(false, false)),
+            KeyEncodeResult::Swallow
+        );
+
+        assert_eq!(normalize_copied_terminal_text("a\r\nb\nc\rd"), "a\nb\nc\nd");
         assert_eq!(
             encode_paste("echo ok\x1b[201~!", true),
             b"\x1b[200~echo ok!\x1b[201~".to_vec()

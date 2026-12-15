@@ -4,7 +4,11 @@
 
 pub mod drop;
 pub mod emulator;
+pub mod find;
 pub mod input;
+pub mod interaction;
+pub mod keyboard_mode;
 pub mod links;
 pub mod state;
+pub mod theme;
 pub mod view;

@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use rune::Key;
+use rune::{Key, KeyEvent};
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::external_cli::ExternalCli;
 use selt_runtime::external_cli::server::HookServer;
@@ -174,6 +174,30 @@ fn external_cli_hook_messages_drive_working_blocked_and_idle_activity() {
         state.terminals.activity.status_for(&term_id),
         ActivityStatus::Working
     );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn terminal_find_escape_closes_bar_and_toggle_thinking_updates_pref() {
+    let data_dir = temp_dir("r1-find-think");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.seed_workspace_scene();
+    let mut rt = test_runtime_with(state);
+
+    rt.update(|s, tx| s.run_command("terminal-find", tx));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.terminals.find.open);
+    assert!(rt.find("terminal-find-bar").is_some());
+
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.terminals.find.open);
+    assert!(rt.find("terminal-find-bar").is_none());
+
+    let before_thinking = rt.state.prefs.show_thinking;
+    rt.update(|s, tx| s.run_command("toggle-thinking", tx));
+    assert_eq!(rt.state.prefs.show_thinking, !before_thinking);
 
     let _ = fs::remove_dir_all(&data_dir);
 }

@@ -38,6 +38,10 @@ pub struct TerminalRosterEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_file: Option<String>,
 }
 
@@ -230,6 +234,16 @@ pub fn parse_terminal_roster(raw: &Value) -> Vec<TerminalRosterEntry> {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20))
             .map(ToString::to_string);
+        let cli_session = obj
+            .get("cliSession")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20))
+            .map(ToString::to_string);
+        let model = obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20))
+            .map(ToString::to_string);
         let session_file = obj
             .get("sessionFile")
             .and_then(|v| v.as_str())
@@ -244,7 +258,9 @@ pub fn parse_terminal_roster(raw: &Value) -> Vec<TerminalRosterEntry> {
             shell,
             cli,
             cwd,
-            session_id,
+            session_id: session_id.or_else(|| cli_session.clone()),
+            cli_session,
+            model,
             session_file,
         });
     }
@@ -287,6 +303,8 @@ mod tests {
                 cli: None,
                 cwd: Some("/tmp".into()),
                 session_id: Some("core-123".into()),
+                cli_session: None,
+                model: None,
                 session_file: Some("/tmp/session.jsonl".into()),
             },
             TerminalRosterEntry {
@@ -297,6 +315,8 @@ mod tests {
                 cli: None,
                 cwd: Some("/tmp".into()),
                 session_id: None,
+                cli_session: None,
+                model: None,
                 session_file: None,
             },
             TerminalRosterEntry {
@@ -307,6 +327,8 @@ mod tests {
                 cli: Some("gemini".into()),
                 cwd: Some("/tmp".into()),
                 session_id: None,
+                cli_session: None,
+                model: None,
                 session_file: None,
             },
         ];

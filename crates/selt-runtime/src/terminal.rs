@@ -7,13 +7,32 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-const READ_CHUNK_BYTES: usize = 8192;
+const READ_CHUNK_BYTES: usize = 16 * 1024;
+const OUTPUT_CHANNEL_CHUNKS: usize = 128;
+const WRITER_CHANNEL_CHUNKS: usize = 256;
+const MAX_PENDING_INPUT_BYTES: usize = 16 * 1024 * 1024;
+const WRITE_CHUNK_BYTES: usize = 64 * 1024;
+pub const MAX_TERMINAL_DIMENSION: u16 = 1024;
+
+const AGENT_ENV_DENY_EXACT: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "SELT_CORE_RESUME",
+    "SELT_CORE_READ_ONLY",
+    "SELT_CORE_COMPANION",
+    "SELT_PERMISSIONS_FILE",
+];
+
+const AGENT_ENV_DENY_PREFIX: &[&str] = &["PI_", "SELT_CORE_SESSION_", "DYLD_", "ELECTRON_"];
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -195,11 +214,20 @@ pub fn default_shell() -> String {
     "/bin/sh".to_string()
 }
 
-/// Builds a sanitized child environment: preserves host env while stripping `PI_*`
-/// (including `PI_SESSION_*`), ensures `TERM`/`COLORTERM`/UTF-8 locale, and applies overrides.
+fn is_denied_host_env_key(key: &str) -> bool {
+    key.is_empty()
+        || AGENT_ENV_DENY_EXACT.contains(&key)
+        || AGENT_ENV_DENY_PREFIX
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+/// Builds a sanitized child environment: preserves host env while stripping loader-injection,
+/// Electron pins, `PI_*`, and stale `SELT_CORE_*` session bindings (`v0.1.80:agent-env.ts`),
+/// ensures `TERM`/`COLORTERM`/UTF-8 locale, and applies caller overrides.
 pub fn sanitize_child_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
     let mut env: BTreeMap<String, String> = std::env::vars()
-        .filter(|(k, _)| !k.starts_with("PI_"))
+        .filter(|(k, _)| !is_denied_host_env_key(k))
         .collect();
     for (k, v) in extra {
         if !k.starts_with("PI_") {
@@ -227,19 +255,40 @@ pub fn sanitize_child_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
     env.into_iter().collect()
 }
 
+fn kill_process_group(pid: u32, force: bool) {
+    #[cfg(unix)]
+    {
+        let sig = if force { "-KILL" } else { "-TERM" };
+        let pgid = format!("-{pid}");
+        let _ = std::process::Command::new("kill")
+            .args([sig, &pgid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, force);
+    }
+}
+
 pub struct PtySession {
-    master: Box<dyn MasterPty + Send>,
-    writer: Option<Box<dyn Write + Send>>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    pending_input_bytes: Arc<AtomicUsize>,
+    killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    pid: Option<u32>,
     rx: mpsc::Receiver<PtyEvent>,
+    pending_event: Option<PtyEvent>,
     exited: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
 }
 
 impl PtySession {
     pub fn spawn(spec: PtySpawnSpec, waker: Option<WakeCallback>) -> Result<Self, String> {
-        let cols = spec.cols.max(2);
-        let rows = spec.rows.max(1);
+        let cols = spec.cols.clamp(2, MAX_TERMINAL_DIMENSION);
+        let rows = spec.rows.clamp(1, MAX_TERMINAL_DIMENSION);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -259,12 +308,15 @@ impl PtySession {
         }
         cmd.env_clear();
 
-        let mut extra_pairs: Vec<(&str, &str)> = Vec::with_capacity(spec.extra_env.len() + 5);
+        let mut extra_pairs: Vec<(&str, &str)> = Vec::with_capacity(spec.extra_env.len() + 7);
         extra_pairs.push(("TERM", "xterm-256color"));
         extra_pairs.push(("COLORTERM", "truecolor"));
         extra_pairs.push(("SELT_TERMINAL_ID", &spec.terminal_id));
         let gen_str = spec.generation.to_string();
         extra_pairs.push(("SELT_GENERATION", &gen_str));
+        extra_pairs.push(("SELT_TERMINAL_GENERATION", &gen_str));
+        let host_pid_str = std::process::id().to_string();
+        extra_pairs.push(("SELT_HOST_PID", &host_pid_str));
         let events_dir_str = spec
             .events_dir
             .as_ref()
@@ -283,6 +335,7 @@ impl PtySession {
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("spawn PTY command `{}` failed: {e}", spec.program))?;
+        let pid = child.process_id();
         drop(pair.slave);
 
         let killer = child.clone_killer();
@@ -290,12 +343,37 @@ impl PtySession {
             .master
             .try_clone_reader()
             .map_err(|e| format!("clone PTY reader failed: {e}"))?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .map_err(|e| format!("take PTY writer failed: {e}"))?;
 
-        let (tx, rx) = mpsc::channel();
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CHUNKS);
+        let pending_input_bytes = Arc::new(AtomicUsize::new(0));
+        let pending_writer = Arc::clone(&pending_input_bytes);
+        thread::Builder::new()
+            .name(format!("selt-pty-write-{}", spec.terminal_id))
+            .spawn(move || {
+                while let Ok(chunk) = writer_rx.recv() {
+                    pending_writer.fetch_sub(chunk.len(), Ordering::AcqRel);
+                    let mut offset = 0usize;
+                    let mut failed = false;
+                    while offset < chunk.len() {
+                        let end = (offset + WRITE_CHUNK_BYTES).min(chunk.len());
+                        if writer.write_all(&chunk[offset..end]).is_err() {
+                            failed = true;
+                            break;
+                        }
+                        offset = end;
+                    }
+                    if failed || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn PTY writer thread failed: {e}"))?;
+
+        let (tx, rx) = mpsc::sync_channel(OUTPUT_CHANNEL_CHUNKS);
         let exited = Arc::new(AtomicBool::new(false));
         let exited_flag = Arc::clone(&exited);
 
@@ -331,24 +409,54 @@ impl PtySession {
             .map_err(|e| format!("spawn PTY reader thread failed: {e}"))?;
 
         Ok(Self {
-            master: pair.master,
-            writer: Some(writer),
-            killer,
+            master: Some(pair.master),
+            writer_tx: Some(writer_tx),
+            pending_input_bytes,
+            killer: Some(killer),
+            pid,
             rx,
+            pending_event: None,
             exited,
             reader_thread: Some(reader_thread),
         })
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let Some(writer) = self.writer.as_mut() else {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let Some(tx) = self.writer_tx.as_ref() else {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "PTY writer closed",
             ));
         };
-        writer.write_all(bytes)?;
-        writer.flush()
+        let len = bytes.len();
+        let current = self.pending_input_bytes.load(Ordering::Acquire);
+        if current.saturating_add(len) > MAX_PENDING_INPUT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "PTY input queue full",
+            ));
+        }
+        self.pending_input_bytes.fetch_add(len, Ordering::AcqRel);
+        match tx.try_send(bytes.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.pending_input_bytes.fetch_sub(len, Ordering::AcqRel);
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "PTY input channel full",
+                ))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.pending_input_bytes.fetch_sub(len, Ordering::AcqRel);
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "PTY writer disconnected",
+                ))
+            }
+        }
     }
 
     pub fn send_interrupt(&mut self) -> io::Result<()> {
@@ -356,22 +464,58 @@ impl PtySession {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
-        self.master
+        let Some(master) = self.master.as_ref() else {
+            return Err("PTY already closed".to_string());
+        };
+        master
             .resize(PtySize {
-                rows: rows.max(1),
-                cols: cols.max(2),
+                rows: rows.clamp(1, MAX_TERMINAL_DIMENSION),
+                cols: cols.clamp(2, MAX_TERMINAL_DIMENSION),
                 pixel_width: 0,
                 pixel_height: 0,
             })
             .map_err(|e| format!("resize PTY failed: {e}"))
     }
 
-    pub fn drain_events(&mut self) -> Vec<PtyEvent> {
+    /// Drains up to `max_bytes` / `max_chunks` of buffered PTY events and returns
+    /// whether more events remain queued (`v0.1.80:pty-egress.ts`).
+    pub fn drain_events_bounded(
+        &mut self,
+        max_bytes: usize,
+        max_chunks: usize,
+    ) -> (Vec<PtyEvent>, bool) {
         let mut out = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
+        let mut bytes = 0usize;
+        let mut chunks = 0usize;
+        loop {
+            let ev = if let Some(ev) = self.pending_event.take() {
+                ev
+            } else {
+                match self.rx.try_recv() {
+                    Ok(ev) => ev,
+                    Err(_) => return (out, false),
+                }
+            };
+            if let PtyEvent::Output(ref data) = ev {
+                if !out.is_empty() && (bytes + data.len() > max_bytes || chunks >= max_chunks) {
+                    self.pending_event = Some(ev);
+                    return (out, true);
+                }
+                bytes += data.len();
+                chunks += 1;
+            }
             out.push(ev);
+            if bytes >= max_bytes || chunks >= max_chunks {
+                if self.pending_event.is_none() {
+                    self.pending_event = self.rx.try_recv().ok();
+                }
+                return (out, self.pending_event.is_some());
+            }
         }
-        out
+    }
+
+    pub fn drain_events(&mut self) -> Vec<PtyEvent> {
+        self.drain_events_bounded(usize::MAX, usize::MAX).0
     }
 
     pub fn is_alive(&self) -> bool {
@@ -379,9 +523,14 @@ impl PtySession {
     }
 
     pub fn kill(&mut self) {
-        self.writer.take();
+        self.writer_tx.take();
         if !self.exited.load(Ordering::Acquire) {
-            let _ = self.killer.kill();
+            if let Some(pid) = self.pid {
+                kill_process_group(pid, false);
+            }
+            if let Some(killer) = self.killer.as_mut() {
+                let _ = killer.kill();
+            }
         }
     }
 }
@@ -389,9 +538,31 @@ impl PtySession {
 impl Drop for PtySession {
     fn drop(&mut self) {
         self.kill();
-        if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
-        }
+        let master = self.master.take();
+        let killer = self.killer.take();
+        let reader_thread = self.reader_thread.take();
+        let exited = Arc::clone(&self.exited);
+        let pid = self.pid;
+        let _ = thread::Builder::new()
+            .name("selt-pty-reap".to_string())
+            .spawn(move || {
+                drop(master);
+                let deadline = Instant::now() + Duration::from_millis(150);
+                while !exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if !exited.load(Ordering::Acquire) {
+                    if let Some(pid) = pid {
+                        kill_process_group(pid, true);
+                    }
+                    if let Some(mut killer) = killer {
+                        let _ = killer.kill();
+                    }
+                }
+                if let Some(handle) = reader_thread {
+                    let _ = handle.join();
+                }
+            });
     }
 }
 
@@ -506,5 +677,55 @@ mod tests {
         let clis = external_cli_options();
         let ids: Vec<&str> = clis.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec!["codex", "claude", "grok", "gemini", "muse"]);
+    }
+
+    #[test]
+    fn sanitize_child_env_denylist_blocks_loader_and_session_pins_while_allowing_fresh_extra() {
+        for key in [
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "ELECTRON_RUN_AS_NODE",
+            "SELT_CORE_SESSION_ID",
+            "SELT_CORE_RESUME",
+            "SELT_CORE_READ_ONLY",
+            "SELT_CORE_COMPANION",
+            "SELT_PERMISSIONS_FILE",
+            "PI_SESSION_ID",
+        ] {
+            assert!(is_denied_host_env_key(key), "expected {key} denied");
+        }
+        let cleaned = sanitize_child_env(&[("SELT_CORE_SESSION_ID", "fresh-session-1")]);
+        assert!(
+            cleaned
+                .iter()
+                .any(|(k, v)| k == "SELT_CORE_SESSION_ID" && v == "fresh-session-1")
+        );
+    }
+
+    #[test]
+    fn pty_session_drop_does_not_block_on_holding_grandchild() {
+        let spec = PtySpawnSpec {
+            terminal_id: "term-drop-test".to_string(),
+            generation: 1,
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 30 & wait".to_string()],
+            cwd: std::env::temp_dir(),
+            cols: 80,
+            rows: 24,
+            events_dir: None,
+            extra_env: Vec::new(),
+        };
+        let session = PtySession::spawn(spec, None).expect("spawn holding PTY");
+        thread::sleep(Duration::from_millis(40));
+        let start = Instant::now();
+        drop(session);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "PtySession::drop took {elapsed:?}, expected non-blocking < 200ms"
+        );
     }
 }

@@ -617,7 +617,7 @@ impl AppState {
         self.workspace
             .active_project()
             .map(|p| p.storage_key.clone())
-            .unwrap_or_else(|| "default".to_string())
+            .unwrap_or_else(|| "standalone".to_string())
     }
 
     pub(crate) fn sync_preview_pixels(&mut self) -> bool {

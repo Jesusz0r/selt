@@ -19,6 +19,7 @@ mod scenes;
 mod settings;
 mod settings_tabs;
 mod terminal_chooser;
+mod terminal_images;
 mod theme;
 mod topbar;
 
@@ -35,7 +36,7 @@ use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
 use selt_terminal::view::terminal_pane;
 
-use app::AppState;
+use app::{ActivePane, AppState};
 use context_menu::context_menu_overlay;
 use explorer::{ExplorerProps, files_panel, project_rail};
 use explorer_content::explorer_content_section;
@@ -269,6 +270,7 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
     ("mod+shift+t", "terminal.new_agent"),
     ("mod+t", "new-terminal"),
     ("mod+shift+w", "close-terminal"),
+    ("mod+shift+h", "toggle-thinking"),
     ("mod+period", "abort-terminal"),
     ("mod+f", "find"),
     ("mod+shift+bracketright", "next-project"),
@@ -302,6 +304,11 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.editor.close_find();
             return true;
         }
+        if state.terminals.find.open {
+            state.terminals.close_find();
+            tx.focus("terminal-viewport", false);
+            return true;
+        }
         if state.pending_delete.is_some() {
             state.cancel_delete_entry();
             return true;
@@ -323,6 +330,16 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
 
     for &(chord, cmd) in GLOBAL_KEY_COMMANDS {
         if matches_chord(chord, event, tx) {
+            if !cfg!(target_os = "macos")
+                && chord == "mod+p"
+                && state.active_pane == ActivePane::Terminal
+                && state.show_terminal
+                && state.terminals.active_tab().is_some_and(|t| {
+                    matches!(t.kind, selt_terminal::state::TerminalTabKind::Agent { .. })
+                })
+            {
+                return false;
+            }
             state.run_command(cmd, tx);
             return true;
         }
@@ -367,8 +384,9 @@ fn main() {
             ("workspace", |s| s.seed_workspace_scene()),
             ("terminal", |s| {
                 s.seed_workspace_scene();
-                s.terminals.find_open = true;
-                s.terminals.find_query.text = "ok".into();
+                s.terminals.find.open = true;
+                s.terminals.find.query.text = "ok".into();
+                s.terminals.refresh_find();
             }),
             ("terminal-chooser", |s| {
                 s.seed_workspace_scene();

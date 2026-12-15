@@ -2,17 +2,21 @@
 
 use std::rc::Rc;
 
+use alacritty_terminal::term::TermMode;
+use alacritty_terminal::vte::ansi::CursorShape;
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{
-    Align, Color, Cursor, El, Icon, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent, col,
-    el, icon, row, spacer, text, text_input,
+    Color, Cursor, El, Icon, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent, col, el,
+    icon, row, text,
 };
 use selt_editor::kit::{SeltPalette, code_font_family, palette};
 use selt_runtime::activity::ActivityStatus;
 use selt_shared::preferences::ThemeId;
 
+use crate::find::find_overlay;
 use crate::links::TerminalLinkTarget;
-use crate::state::TerminalManager;
+use crate::state::{TerminalManager, TerminalTabKind};
+use crate::theme::terminal_theme;
 
 pub type TerminalDragHook<S> = Rc<dyn Fn(&mut S, Phase, f32, f32, f32, f32, u32, &mut Tx)>;
 pub type TerminalMenuHook<S> = Rc<dyn Fn(&mut S, PointerPress, &mut Tx)>;
@@ -35,6 +39,7 @@ pub struct TerminalHooks<S: 'static> {
     pub on_close_tab: TerminalArgHook<S, usize>,
     pub on_move_tab: TerminalMoveTabHook<S>,
     pub on_toggle_find: TerminalTxHook<S>,
+    pub on_find_step: TerminalArgHook<S, i32>,
     pub on_jump_bottom: TerminalTxHook<S>,
     pub on_viewport_layout: TerminalArgHook<S, [f32; 4]>,
     pub on_wheel: TerminalWheelHook<S>,
@@ -44,6 +49,7 @@ pub struct TerminalHooks<S: 'static> {
     pub on_copy: TerminalTxHook<S>,
     pub on_select_all: TerminalTxHook<S>,
     pub on_open_link: TerminalArgHook<S, TerminalLinkTarget>,
+    pub on_transcript_fold: TerminalArgHook<S, u64>,
     pub is_drop_hover: Rc<dyn Fn(&S) -> bool>,
     pub on_drop_hover: TerminalArgHook<S, bool>,
     pub on_drop_files: TerminalArgHook<S, Vec<std::path::PathBuf>>,
@@ -116,17 +122,6 @@ fn empty_placeholder<S: 'static>(
     p: SeltPalette,
     hooks: &TerminalHooks<S>,
 ) -> El {
-    let mod_key = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl+"
-    };
-    let subtitle = if has_project {
-        "Start a chat or open a shell."
-    } else {
-        "Start a chat right away, or open a folder to edit code beside the agent."
-    };
-
     let mut actions = row()
         .gap(space::S2)
         .center_y()
@@ -144,15 +139,39 @@ fn empty_placeholder<S: 'static>(
             p,
             hooks.on_new_shell.clone(),
         ));
-    if !has_project {
-        actions = actions.child(empty_action_btn(
-            "terminal-empty-open-folder",
-            "Open folder",
-            false,
-            p,
-            hooks.on_open_folder.clone(),
-        ));
+    if has_project {
+        return col()
+            .key("terminal-empty")
+            .grow(1.0)
+            .w_full()
+            .center()
+            .gap(10.0)
+            .padding(space::S6)
+            .child(
+                text("No terminal open")
+                    .font(TextStyle::new(15.0, 500.0))
+                    .color(p.text),
+            )
+            .child(
+                text("Start a chat or open a shell.")
+                    .font(TextStyle::new(12.5, 400.0))
+                    .color(p.text_dim),
+            )
+            .child(actions);
     }
+
+    let mod_key = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    };
+    actions = actions.child(empty_action_btn(
+        "terminal-empty-open-folder",
+        "Open folder",
+        false,
+        p,
+        hooks.on_open_folder.clone(),
+    ));
 
     col()
         .key("terminal-empty")
@@ -164,7 +183,7 @@ fn empty_placeholder<S: 'static>(
         .child(icon(&SELT_MARK, 46.0).color(p.accent).a11y_hidden())
         .child(text("Selt").font(TextStyle::new(24.0, 300.0)).color(p.text))
         .child(
-            text(subtitle)
+            text("Start a chat right away, or open a folder to edit code beside the agent.")
                 .font(TextStyle::new(12.5, 400.0))
                 .color(p.text_dim),
         )
@@ -188,9 +207,29 @@ fn empty_placeholder<S: 'static>(
 fn activity_color(status: ActivityStatus, p: SeltPalette) -> Color {
     match status {
         ActivityStatus::Working => p.accent,
-        ActivityStatus::Blocked => p.red,
+        ActivityStatus::Blocked => p.yellow,
         ActivityStatus::Idle => p.green,
         ActivityStatus::Unknown => p.text_dim,
+    }
+}
+
+fn truncate_tab_title(title: &str, max_chars: usize) -> String {
+    let mut chars = title.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+fn tab_shell_badge(kind: &TerminalTabKind) -> Option<String> {
+    match kind {
+        TerminalTabKind::Shell { program } if !program.is_empty() => std::path::Path::new(program)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_uppercase())
+            .filter(|s| !s.is_empty()),
+        _ => None,
     }
 }
 
@@ -210,80 +249,100 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         let on_move = hooks.on_move_tab.clone();
         let visible_map = visible.clone();
 
-        list = list.child(
-            row()
-                .key(format!("terminal-tab-{vis_idx}"))
-                .role("button")
-                .label(format!("Terminal {}", tab.title))
-                .checked(is_active)
-                .focusable(true)
-                .h(26.0)
-                .pl(10.0)
-                .pr(6.0)
-                .center_y()
-                .gap(6.0)
-                .radius(7.0)
-                .fill(if is_active {
-                    p.bg_raised
+        let row_item = row()
+            .key(format!("terminal-tab-{vis_idx}"))
+            .role("button")
+            .label(format!("Terminal {}", tab.title))
+            .checked(is_active)
+            .focusable(true)
+            .h(26.0)
+            .pl(10.0)
+            .pr(6.0)
+            .center_y()
+            .gap(6.0)
+            .radius(7.0)
+            .fill(if is_active {
+                p.bg_raised
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(p.bg_hover)
+            .border(
+                1.0,
+                if is_active {
+                    p.border
                 } else {
                     Color::TRANSPARENT
-                })
+                },
+            )
+            .on_drag(move |s: &mut S, drag, tx| {
+                if drag.phase != Phase::Up || drag.cancelled() {
+                    return;
+                }
+                if drag.dx.abs() >= 28.0 && tab_count > 1 {
+                    let steps = (drag.dx / 96.0).round() as isize;
+                    let steps = if steps == 0 {
+                        if drag.dx > 0.0 { 1 } else { -1 }
+                    } else {
+                        steps
+                    };
+                    let target_vis =
+                        (vis_idx as isize + steps).clamp(0, (tab_count - 1) as isize) as usize;
+                    let target_idx = visible_map[target_vis];
+                    if target_idx != idx {
+                        on_move(s, idx, target_idx, tx);
+                    }
+                } else {
+                    on_activate(s, idx, tx);
+                }
+            })
+            .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
+            .child(
+                text(truncate_tab_title(&tab.title, 26))
+                    .font(mono)
+                    .max_w(200.0)
+                    .color(if is_active { p.text } else { p.text_dim })
+                    .a11y_hidden(),
+            );
+        let tab_el = if let Some(badge) = tab_shell_badge(&tab.kind) {
+            row_item.child(
+                el().h(16.0)
+                    .px(5.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(p.bg_panel)
+                    .border(1.0, p.border)
+                    .child(
+                        text(badge)
+                            .font(TextStyle::new(9.5, 600.0).mono())
+                            .color(p.text_dim)
+                            .a11y_hidden(),
+                    ),
+            )
+        } else {
+            row_item
+        }
+        .child(
+            el().key(format!("terminal-tab-close-{vis_idx}"))
+                .role("button")
+                .label(format!("Close {}", tab.id))
+                .focusable(true)
+                .size(16.0, 16.0)
+                .center()
+                .radius(4.0)
                 .hover(p.bg_hover)
-                .border(
-                    1.0,
-                    if is_active {
-                        p.border
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .on_drag(move |s: &mut S, drag, tx| {
-                    if drag.phase != Phase::Up || drag.cancelled() {
-                        return;
-                    }
-                    if drag.dx.abs() >= 28.0 && tab_count > 1 {
-                        let steps = (drag.dx / 96.0).round() as isize;
-                        let steps = if steps == 0 {
-                            if drag.dx > 0.0 { 1 } else { -1 }
-                        } else {
-                            steps
-                        };
-                        let target_vis =
-                            (vis_idx as isize + steps).clamp(0, (tab_count - 1) as isize) as usize;
-                        let target_idx = visible_map[target_vis];
-                        if target_idx != idx {
-                            on_move(s, idx, target_idx, tx);
-                        }
-                    } else {
-                        on_activate(s, idx, tx);
-                    }
-                })
-                .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
-                .child(
-                    text(tab.title.clone())
-                        .font(mono)
-                        .color(if is_active { p.text } else { p.text_dim })
-                        .a11y_hidden(),
-                )
-                .child(
-                    el().key(format!("terminal-tab-close-{vis_idx}"))
-                        .role("button")
-                        .label(format!("Close {}", tab.id))
-                        .focusable(true)
-                        .size(16.0, 16.0)
-                        .center()
-                        .radius(4.0)
-                        .hover(p.bg_hover)
-                        .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-                        .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
-                ),
+                .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
+                .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
         );
+        list = list.child(tab_el);
     }
 
     let on_new = hooks.on_new_tab.clone();
     let on_find = hooks.on_toggle_find.clone();
     let on_full = hooks.on_toggle_fullscreen.clone();
     let on_min = hooks.on_minimize.clone();
+    let on_tab_drop_hover = hooks.on_drop_hover.clone();
+    let on_tab_drop_files = hooks.on_drop_files.clone();
 
     let list_scroll = row()
         .grow(1.0)
@@ -303,6 +362,12 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         .gap(4.0)
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .on_drop_hover(move |s: &mut S, over: bool, tx: &mut Tx| on_tab_drop_hover(s, over, tx))
+        .on_drop_files(
+            move |s: &mut S, files: &[std::path::PathBuf], tx: &mut Tx| {
+                on_tab_drop_files(s, files.to_vec(), tx);
+            },
+        )
         .child(list_scroll)
         .child(
             row()
@@ -312,7 +377,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                     "terminal-find-btn",
                     "⌕",
                     "Find in terminal",
-                    mgr.find_open,
+                    mgr.find.open,
                     p,
                     on_find,
                 ))
@@ -375,97 +440,6 @@ fn icon_btn<S: 'static>(
         )
 }
 
-fn header_btn<S: 'static>(
-    key: &'static str,
-    label: &'static str,
-    active: bool,
-    p: SeltPalette,
-    on_press: TerminalTxHook<S>,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .checked(active)
-        .focusable(true)
-        .h(22.0)
-        .px(space::S2)
-        .center()
-        .radius(radius::SM)
-        .fill(if active { p.accent } else { p.bg_raised })
-        .hover(if active { p.accent } else { p.bg_hover })
-        .border(1.0, if active { p.accent } else { p.border })
-        .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(if active { p.on_accent } else { p.text })
-                .a11y_hidden(),
-        )
-}
-
-fn find_bar<S: 'static>(
-    mgr: &TerminalManager,
-    p: SeltPalette,
-    hooks: &TerminalHooks<S>,
-) -> Option<El> {
-    if !mgr.find_open {
-        return None;
-    }
-    let get_find_mut = hooks.get_find_mut.clone();
-    let on_close = hooks.on_toggle_find.clone();
-    let match_count = mgr
-        .active_tab()
-        .map(|tab| {
-            tab.emulator
-                .search_visible_and_scrollback(&mgr.find_query.text)
-                .len()
-        })
-        .unwrap_or(0);
-
-    let match_label = if match_count == 1 {
-        "1 match".to_string()
-    } else {
-        format!("{match_count} matches")
-    };
-
-    Some(
-        row()
-            .key("terminal-find-bar")
-            .w_full()
-            .h(32.0)
-            .px(space::S2)
-            .center_y()
-            .gap(space::S2)
-            .fill(p.bg_panel)
-            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-            .child(
-                text_input(&mgr.find_query, TextStyle::new(12.0, 400.0))
-                    .key("terminal-find-input")
-                    .label("Find in terminal")
-                    .single_line()
-                    .align_y(Align::Center)
-                    .w(220.0)
-                    .h(24.0)
-                    .px(space::S2)
-                    .radius(radius::SM)
-                    .fill(p.bg_raised)
-                    .border(1.0, p.border)
-                    .color(p.text)
-                    .placeholder("Find in scrollback…", p.text_dim)
-                    .on_edit(move |s: &mut S| get_find_mut(s)),
-            )
-            .child(text(match_label).font(type_::LABEL).color(p.text_dim))
-            .child(spacer())
-            .child(header_btn(
-                "terminal-find-close",
-                "Close",
-                false,
-                p,
-                on_close,
-            )),
-    )
-}
-
 pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>) -> El {
     let p = palette(theme);
     let mgr = (hooks.get)(s);
@@ -482,15 +456,17 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         .border(1.0, p.border)
         .child(tab_bar(mgr, p, hooks));
 
-    if let Some(bar) = find_bar(mgr, p, hooks) {
-        root = root.child(bar);
-    }
-
     let Some(tab) = mgr.active_tab() else {
         return root.child(empty_placeholder((hooks.has_project)(s), p, hooks));
     };
 
-    let snap = tab.emulator.snapshot(p);
+    let is_core_agent = matches!(tab.kind, TerminalTabKind::Agent { .. });
+    let term_theme = terminal_theme(theme, is_core_agent);
+    let highlights = mgr
+        .find
+        .open
+        .then_some((mgr.find.matches.as_slice(), mgr.find.active_index));
+    let snap = tab.emulator.snapshot(&term_theme, highlights);
     let (cell_w, line_h) = mgr.cell_metrics();
     let mono = TextStyle::new(f32::from(mgr.font_size.clamp(10, 20)), 400.0)
         .family(code_font_family(&mgr.font_family));
@@ -502,20 +478,36 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
     let on_copy = hooks.on_copy.clone();
     let on_select_all = hooks.on_select_all.clone();
     let on_open_link = hooks.on_open_link.clone();
+    let on_transcript_fold = hooks.on_transcript_fold.clone();
     let drop_hover = (hooks.is_drop_hover)(s);
     let on_drop_hover = hooks.on_drop_hover.clone();
     let on_drop_files = hooks.on_drop_files.clone();
     let on_context = hooks.on_context_menu.clone();
     let get_mgr = hooks.get.clone();
-    let has_selection = mgr.selected_text().is_some();
+    let get_mgr_key = hooks.get.clone();
 
-    let mut rows_col = col().w_full().padding(12.0).gap(0.0);
-    for line in snap.lines {
-        let mut t = text(line.text).font(mono).color(p.text).a11y_hidden();
+    let mut rows_col = col().w_full().px(12.0).py(10.0).gap(0.0);
+    for line in &snap.lines {
+        let mut t = text(line.text.clone())
+            .font(mono)
+            .color(term_theme.fg)
+            .a11y_hidden();
         if !line.spans.is_empty() {
-            t = t.spans(line.spans);
+            t = t.spans(line.spans.clone());
         }
-        rows_col = rows_col.child(el().w_full().h(line_h).center_y().child(t));
+        let mut row_el = el().w_full().h(line_h).child(t);
+        if !line.strikeout_cols.is_empty() {
+            for &(c_start, c_end, color) in &line.strikeout_cols {
+                let x = (c_start as f32) * cell_w;
+                let w = ((c_end.saturating_sub(c_start)).max(1) as f32) * cell_w;
+                row_el = row_el.child(
+                    el().absolute(x, (line_h * 0.52).round())
+                        .size(w, 1.0)
+                        .fill(color),
+                );
+            }
+        }
+        rows_col = rows_col.child(row_el);
     }
 
     let mut viewport = col()
@@ -536,19 +528,40 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
             if drag.cancelled() {
                 return;
             }
+            let press_mods = drag.press_mods();
             let link_mod = if cfg!(target_os = "macos") {
-                drag.press_mods().cmd
+                press_mods.cmd
             } else {
-                drag.press_mods().ctrl
+                press_mods.ctrl
             };
-            if drag.phase == Phase::Up
+            let is_click = drag.phase == Phase::Up
                 && drag.clicks <= 1
-                && (drag.x - drag.start_x).hypot(drag.y - drag.start_y) < 3.0
-                && link_mod
-                && let Some(target) = get_mgr(s).link_at_pixel(drag.x, drag.y)
-            {
-                on_open_link(s, target, tx);
-                return;
+                && (drag.x - drag.start_x).hypot(drag.y - drag.start_y) < 3.0;
+            if is_click {
+                let mgr_ref = get_mgr(s);
+                let plain_core_alt = !link_mod
+                    && !press_mods.alt
+                    && !press_mods.shift
+                    && mgr_ref.selected_text().is_none()
+                    && mgr_ref.active_tab().is_some_and(|t| {
+                        matches!(t.kind, TerminalTabKind::Agent { .. })
+                            && t.emulator.mode_flags().contains(TermMode::ALT_SCREEN)
+                    });
+                if plain_core_alt
+                    && let Some(TerminalLinkTarget::TranscriptFold(id)) =
+                        mgr_ref.link_at_pixel(drag.x, drag.y)
+                {
+                    on_transcript_fold(s, id, tx);
+                    return;
+                }
+                if link_mod && let Some(target) = mgr_ref.link_at_pixel(drag.x, drag.y) {
+                    if let TerminalLinkTarget::TranscriptFold(id) = target {
+                        on_transcript_fold(s, id, tx);
+                    } else {
+                        on_open_link(s, target, tx);
+                    }
+                    return;
+                }
             }
             on_sel_drag(
                 s,
@@ -564,6 +577,7 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         .on_secondary_press(move |s: &mut S, press, tx| on_context(s, press, tx))
         .on_wheel(move |s: &mut S, ev: WheelEvent, tx: &mut Tx| on_wheel(s, ev, tx))
         .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            let has_selection = get_mgr_key(s).selected_text().is_some();
             if has_selection && ev.is_command('c') && !ev.mods.shift && !ev.mods.alt {
                 on_copy(s, tx);
                 return true;
@@ -583,27 +597,69 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
         )
         .child(rows_col);
 
+    if let Some(overlay) = find_overlay(
+        &mgr.find,
+        mgr.last_viewport_width(),
+        p,
+        hooks.get_find_mut.clone(),
+        hooks.on_find_step.clone(),
+        hooks.on_toggle_find.clone(),
+    ) {
+        viewport = viewport.child(overlay);
+    }
+
     if drop_hover {
         viewport = viewport.child(
             el().key("terminal-drop-highlight")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
+                .center()
+                .fill(p.accent.alpha(0.08))
                 .border(2.0, p.accent)
                 .radius(radius::SM)
+                .child(
+                    el().px(14.0)
+                        .py(8.0)
+                        .radius(radius::MD)
+                        .fill(p.bg_panel)
+                        .border(1.0, p.accent)
+                        .child(
+                            text("Drop files for the terminal")
+                                .font(TextStyle::new(12.5, 500.0))
+                                .color(p.text),
+                        ),
+                )
                 .a11y_hidden(),
         );
     }
 
     if let Some(cursor) = snap.cursor {
         let cx = 12.0 + (cursor.col as f32) * cell_w;
-        let cy = 12.0 + (cursor.row as f32) * line_h;
-        viewport = viewport.child(
-            el().key("terminal-cursor")
+        let cy = 10.0 + (cursor.row as f32) * line_h;
+        let cursor_el = match cursor.shape {
+            CursorShape::Block => el()
+                .key("terminal-cursor")
+                .absolute(cx, cy)
+                .size(cell_w, line_h)
+                .fill(term_theme.cursor.alpha(0.45)),
+            CursorShape::HollowBlock => el()
+                .key("terminal-cursor")
+                .absolute(cx, cy)
+                .size(cell_w, line_h)
+                .border(1.0, term_theme.cursor),
+            CursorShape::Underline => el()
+                .key("terminal-cursor")
+                .absolute(cx, cy + line_h - 2.0)
+                .size(cell_w, 2.0)
+                .fill(term_theme.cursor),
+            CursorShape::Beam | CursorShape::Hidden => el()
+                .key("terminal-cursor")
                 .absolute(cx, cy + 1.0)
-                .size(2.0, line_h - 2.0)
-                .fill(p.accent),
-        );
+                .size(2.0, (line_h - 2.0).max(4.0))
+                .fill(term_theme.cursor),
+        };
+        viewport = viewport.child(cursor_el);
     }
 
     if snap.display_offset > 0 {
@@ -666,7 +722,7 @@ mod tests {
     fn hooks() -> TerminalHooks<TestApp> {
         TerminalHooks {
             get: Rc::new(|s| &s.mgr),
-            get_find_mut: Rc::new(|s| &mut s.mgr.find_query),
+            get_find_mut: Rc::new(|s| &mut s.mgr.find.query),
             has_project: Rc::new(|_| false),
             on_new_tab: Rc::new(|_, _| {}),
             on_new_agent: Rc::new(|_, _| {}),
@@ -675,29 +731,34 @@ mod tests {
             on_activate_tab: Rc::new(|s, idx, _| s.mgr.activate_tab(idx)),
             on_close_tab: Rc::new(|s, idx, _| s.mgr.close_tab(idx)),
             on_move_tab: Rc::new(|s, from, to, _| s.mgr.move_tab(from, to)),
-            on_toggle_find: Rc::new(|s, _| s.mgr.find_open = !s.mgr.find_open),
+            on_toggle_find: Rc::new(|s, _| {
+                s.mgr.toggle_find();
+            }),
+            on_find_step: Rc::new(|s, dir, _| s.mgr.step_find(dir)),
             on_jump_bottom: Rc::new(|s, _| s.mgr.scroll_active_to_bottom()),
             on_viewport_layout: Rc::new(|s, rect, _| {
                 s.mgr.resize_active_to_pixels(rect[2], rect[3]);
             }),
-            on_wheel: Rc::new(|s, ev, _| {
-                let delta = if ev.dy >= 0.0 { 1 } else { -1 };
-                s.mgr.scroll_active(delta);
-                true
-            }),
+            on_wheel: Rc::new(|s, ev, _| s.mgr.handle_wheel(ev.dy, ev.x, ev.y)),
             on_key: Rc::new(|s, ev, _| s.mgr.send_key(ev)),
             on_paste: Rc::new(|s, txt, _| s.mgr.send_paste(&txt)),
-            on_selection_drag: Rc::new(|s, phase, x, y, dx, dy, clicks, _| match phase {
-                Phase::Down => s.mgr.start_selection(x, y, clicks),
-                Phase::Move => s.mgr.update_selection(x, y),
-                Phase::Up if clicks == 1 && dx.abs() < 3.0 && dy.abs() < 3.0 => {
-                    s.mgr.clear_selection();
+            on_selection_drag: Rc::new(|s, phase, x, y, dx, dy, clicks, _| {
+                if s.mgr.handle_mouse_event(phase, x, y, false) {
+                    return;
                 }
-                Phase::Up => {}
+                match phase {
+                    Phase::Down => s.mgr.start_selection(x, y, clicks),
+                    Phase::Move => s.mgr.update_selection(x, y),
+                    Phase::Up if clicks == 1 && (x - dx).hypot(y - dy) < 3.0 => {
+                        s.mgr.clear_selection();
+                    }
+                    Phase::Up => {}
+                }
             }),
             on_copy: Rc::new(|_, _| {}),
             on_select_all: Rc::new(|s, _| s.mgr.select_all()),
             on_open_link: Rc::new(|_, _, _| {}),
+            on_transcript_fold: Rc::new(|s, id, _| s.mgr.send_transcript_fold(id)),
             is_drop_hover: Rc::new(|_| false),
             on_drop_hover: Rc::new(|_, _, _| {}),
             on_drop_files: Rc::new(|_, _, _| {}),
@@ -710,12 +771,10 @@ mod tests {
     #[test]
     fn terminal_pane_renders_ansi_grid_tabs_and_find_bar_in_rune_runtime() {
         let mut mgr = TerminalManager::new(None);
-        mgr.seed_demo_tab(
-            "zsh · term-1",
-            b"\x1b[32mok\x1b[0m selt-terminal rendered\r\n$ ",
-        );
-        mgr.find_open = true;
-        mgr.find_query.text = "selt-terminal".into();
+        mgr.seed_demo_tab("zsh", b"\x1b[32mok\x1b[0m selt-terminal rendered\r\n$ ");
+        mgr.find.open = true;
+        mgr.find.query.text = "selt-terminal".into();
+        mgr.refresh_find();
 
         let mut rt = Runtime::new(
             TestApp { mgr },
@@ -733,7 +792,7 @@ mod tests {
         assert!(rt.presented("terminal-cursor").is_some());
 
         rt.click("terminal-find-close");
-        assert!(!rt.state.mgr.find_open);
+        assert!(!rt.state.mgr.find.open);
         assert!(rt.find("terminal-find-bar").is_none());
     }
 }

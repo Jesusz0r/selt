@@ -8,6 +8,7 @@ pub enum TerminalLinkTarget {
         line: Option<usize>,
         column: Option<usize>,
     },
+    TranscriptFold(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,6 +441,68 @@ pub fn link_at_col(line: &str, col: usize) -> Option<TerminalLinkTarget> {
         .map(|link| link.target)
 }
 
+/// Parses an OSC 8 terminal hyperlink URI (`v0.1.80:shared/terminal-link.ts` + `pty-view.ts`).
+pub fn parse_osc8_hyperlink(uri: &str) -> Option<TerminalLinkTarget> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("selt-transcript://")
+        .or_else(|| trimmed.strip_prefix("selt-transcript:"))
+    {
+        let digits = rest.trim_end_matches('/');
+        if let Ok(id) = digits.parse::<u64>() {
+            return Some(TerminalLinkTarget::TranscriptFold(id));
+        }
+        return None;
+    }
+    if let Some(after) = trimmed.strip_prefix("file://selt.local/") {
+        let query = after.trim_start_matches('?');
+        for pair in query.split('&') {
+            if let Some(val) = pair.strip_prefix("target=") {
+                let decoded = percent_decode(val);
+                if let Some(target) = parse_target_reference(&decoded, false) {
+                    return Some(target);
+                }
+                return Some(TerminalLinkTarget::File {
+                    path: decoded,
+                    line: None,
+                    column: None,
+                });
+            }
+        }
+        return None;
+    }
+    if let Some(target) = parse_target_reference(trimmed, false) {
+        return Some(target);
+    }
+    terminal_web_url(trimmed).map(TerminalLinkTarget::WebUrl)
+}
+
+/// Returns true for local dev-server URLs that open inside the built-in Web Preview first
+/// (`v0.1.80:shared/preview.ts:isAllowedPreviewUrl`).
+pub fn is_allowed_preview_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || host.ends_with(".localhost")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +570,21 @@ mod tests {
             ))
         );
         assert_eq!(terminal_web_url("https://user:pass@example.com"), None);
+
+        assert_eq!(
+            parse_osc8_hyperlink("selt-transcript://42"),
+            Some(TerminalLinkTarget::TranscriptFold(42))
+        );
+        assert_eq!(
+            parse_osc8_hyperlink("file://selt.local/?target=src%2Fmain.rs%3A10"),
+            Some(TerminalLinkTarget::File {
+                path: "src/main.rs".into(),
+                line: Some(10),
+                column: None,
+            })
+        );
+        assert!(is_allowed_preview_url("http://localhost:5173/app"));
+        assert!(is_allowed_preview_url("http://127.0.0.1:3000"));
+        assert!(!is_allowed_preview_url("https://example.com"));
     }
 }

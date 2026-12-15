@@ -31,7 +31,7 @@ impl AppState {
         self.expanded_dirs.insert("src".to_string());
         if self.terminals.tabs.is_empty() {
             let term_id = self.terminals.seed_demo_tab(
-                "Agent (core) · term-1",
+                "Agent",
                 b"\x1b[33mselt\x1b[0m ~/pi-editor $ cargo test -p selt-terminal\r\n\
                   \x1b[32m    Finished\x1b[0m `test` profile in 0.04s\r\n\
                   test emulator::ansi_and_alt_screen ... \x1b[32mok\x1b[0m\r\n\

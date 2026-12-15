@@ -251,7 +251,10 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                     "Render agent reasoning summaries in timeline runs",
                     state.prefs.show_thinking,
                     p,
-                    |s, _| s.update_prefs(|prefs| prefs.show_thinking = !prefs.show_thinking),
+                    |s, _| {
+                        s.update_prefs(|prefs| prefs.show_thinking = !prefs.show_thinking);
+                        s.terminals.send_thinking_toggle(s.prefs.show_thinking);
+                    },
                 ))
                 .child(switch_row(
                     "settings-toggle-auto-open",
