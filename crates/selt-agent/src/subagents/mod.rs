@@ -534,6 +534,23 @@ impl SubagentRegistry {
             run.result_delivered = true;
         }
     }
+
+    pub fn has_undelivered_results(&self) -> bool {
+        self.runs
+            .iter()
+            .any(|r| r.state != SubagentRunState::Active && !r.result_delivered)
+    }
+
+    pub fn take_undelivered_results(&mut self) -> Vec<SubagentRun> {
+        let mut out = Vec::new();
+        for run in &mut self.runs {
+            if run.state != SubagentRunState::Active && !run.result_delivered {
+                run.result_delivered = true;
+                out.push(run.clone());
+            }
+        }
+        out
+    }
 }
 
 fn finished_message_error(run: &SubagentRun) -> String {

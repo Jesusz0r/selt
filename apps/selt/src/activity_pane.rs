@@ -129,8 +129,9 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         .iter()
         .filter(|t| t.state == PlanTaskState::Done)
         .count();
+    let pending_approvals = state.plan_board_ui.pending_approvals.len();
 
-    if ev_count == 0 && mod_count == 0 && !has_verify && plan_total == 0 {
+    if ev_count == 0 && mod_count == 0 && !has_verify && plan_total == 0 && pending_approvals == 0 {
         return None;
     }
 
@@ -266,13 +267,43 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             )),
     };
 
-    Some(
-        col()
-            .key("activity-pane")
-            .w_full()
-            .child(tab_bar)
-            .child(body),
-    )
+    let mut out = col().key("activity-pane").w_full();
+    if let Some(req) = state.plan_board_ui.pending_approvals.first() {
+        out = out.child(
+            row()
+                .key("activity-subagent-approval")
+                .w_full()
+                .h(28.0)
+                .px(space::S2)
+                .center_y()
+                .gap(6.0)
+                .fill(p.bg_raised)
+                .border(1.0, p.yellow)
+                .child(
+                    text(format!("Subagent {} asks: {}", req.run_id, req.command))
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(action_pill(
+                    "activity-subagent-approve",
+                    "Approve",
+                    p.green,
+                    p.bg_panel,
+                    |s| s.decide_subagent_approval(0, true),
+                ))
+                .child(action_pill(
+                    "activity-subagent-deny",
+                    "Deny",
+                    p.red,
+                    p.bg_panel,
+                    |s| s.decide_subagent_approval(0, false),
+                )),
+        );
+    }
+    Some(out.child(tab_bar).child(body))
 }
 
 fn render_files_tab(

@@ -728,6 +728,7 @@ impl AppState {
                 }
                 self.timeline
                     .record_sidecar_event(active_root.as_deref(), &ev);
+                self.handle_sidecar_workflow_event(&ev);
             }
             if mutated {
                 self.verify
@@ -742,7 +743,11 @@ impl AppState {
             self.sync_attention_and_notifications();
             if let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) {
                 self.notify_verify_finished(&tid);
+                self.finalize_plan_after_verify(&tid);
             }
+            changed = true;
+        }
+        if self.poll_block_f_workflows() {
             changed = true;
         }
         if self.flush_pending_drafts(false) {

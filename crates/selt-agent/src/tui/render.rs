@@ -304,6 +304,11 @@ fn build_status_bar(app: &TuiApp, w: usize) -> String {
     } else {
         format!(" [queued:{}]", app.queued_prompts.len())
     };
+    let subs = if app.active_subagents > 0 {
+        format!(" [{} sub]", app.active_subagents)
+    } else {
+        String::new()
+    };
     let cache = app
         .cache_share
         .map(|s| format!(" · cache:{:.0}%", s * 100.0))
@@ -337,7 +342,7 @@ fn build_status_bar(app: &TuiApp, w: usize) -> String {
         selt_shared::permissions::AgentPermissionMode::Always => " · perm:always",
     };
     format!(
-        " {BLUE_BOLD}▸{RESET} {DIM}Selt agent-core · {spin}{model_ref} · {}{plan}{queue}{cache}{ctx_pct}{cost_part}{think_part}{perm_part}{RESET}",
+        " {BLUE_BOLD}▸{RESET} {DIM}Selt agent-core · {spin}{model_ref} · {}{plan}{subs}{queue}{cache}{ctx_pct}{cost_part}{think_part}{perm_part}{RESET}",
         app.effort.as_str(),
     )
 }

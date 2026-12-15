@@ -168,6 +168,7 @@ pub struct TuiApp {
     pub estimated_context_tokens: u64,
     pub last_call_cost_usd: Option<f64>,
     pub spin_tick: usize,
+    pub active_subagents: usize,
     pub attached_images: Vec<AttachedImage>,
     pub reverse_search: Option<ReverseSearchState>,
     pub(crate) next_entry_id: u64,
@@ -210,6 +211,7 @@ impl TuiApp {
             estimated_context_tokens: 0,
             last_call_cost_usd: None,
             spin_tick: 0,
+            active_subagents: 0,
             attached_images: Vec::new(),
             reverse_search: None,
             next_entry_id: 1,
@@ -403,6 +405,9 @@ impl TuiApp {
             }
             EngineEvent::StallRecovery(msg) => {
                 self.push_system(msg.clone(), true);
+            }
+            EngineEvent::SubagentCount(n) => {
+                self.active_subagents = *n;
             }
         }
         self.cap_transcript();

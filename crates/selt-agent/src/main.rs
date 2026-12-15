@@ -509,6 +509,59 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
     );
     let effort = EffortLevel::parse(&task.effort).unwrap_or(EffortLevel::Off);
 
+    let cancel = Arc::new(AtomicBool::new(false));
+    let approve_bash: Option<selt_agent::tools::BashApprovalHook> = events_dir.clone().map(|dir| {
+        let parent_tid = task.parent_terminal_id.clone();
+        let run_id = task.run_id.clone();
+        let cancel_ref = Arc::clone(&cancel);
+        let req_seq = std::sync::atomic::AtomicU64::new(0);
+        let child_sidecar = SidecarWriter::new(
+            Some(dir.clone()),
+            env::var("SELT_TERMINAL_ID").ok().filter(|s| !s.is_empty()),
+            1,
+        );
+        Arc::new(move |command: &str, reason: &str| -> bool {
+            let n = req_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let req_id = format!("sub-{}-{n}", std::process::id());
+            let created_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let req = selt_shared::subagent_approval::SubagentApprovalRequest {
+                request_id: req_id.clone(),
+                parent_terminal_id: parent_tid.clone(),
+                run_id: run_id.clone(),
+                command: command.to_string(),
+                reason: reason.to_string(),
+                created_at,
+            };
+            if selt_shared::subagent_approval::write_approval_request(&dir, &req).is_err() {
+                return false;
+            }
+            child_sidecar.emit_intervention_requested(
+                &req_id,
+                &format!("Subagent {run_id}: {command}"),
+                &["Approve", "Deny"],
+                true,
+            );
+            let timeout_ms = env::var("SELT_SUBAGENT_APPROVAL_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(60_000);
+            let approved = selt_shared::subagent_approval::poll_approval_response(
+                &dir,
+                &parent_tid,
+                &run_id,
+                &req_id,
+                std::time::Duration::from_millis(timeout_ms),
+                &cancel_ref,
+            )
+            .unwrap_or(false);
+            child_sidecar.emit_intervention_resolved(&req_id);
+            approved
+        }) as selt_agent::tools::BashApprovalHook
+    });
+
     let mut engine = AgentEngine::new(
         AgentConfig {
             provider,
@@ -541,9 +594,10 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
                 terminal_id: Some(task.parent_terminal_id.clone()),
                 active_run_id: Some(task.run_id.clone()),
                 admission_timeout_ms: None,
+                fan_in_timeout_ms: None,
             },
-            approve_bash: None,
-            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash,
+            cancel,
         },
         client,
     );

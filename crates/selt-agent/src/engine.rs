@@ -20,6 +20,7 @@ use crate::engine_compaction::{
 use crate::engine_runtime::{compute_main_turn_cost, summarize_evicted_with_transport};
 use crate::engine_subagents::{
     connect_prompt_mcp_servers, drain_child_inbox_turns, record_child_outbox_turn,
+    wait_and_fan_in_subagents,
 };
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
 use crate::host::visible_assistant_text;
@@ -66,6 +67,7 @@ pub enum EngineEvent {
     },
     Meter(String),
     StallRecovery(String),
+    SubagentCount(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +92,7 @@ pub struct SubagentRuntimeConfig {
     pub terminal_id: Option<String>,
     pub active_run_id: Option<String>,
     pub admission_timeout_ms: Option<u64>,
+    pub fan_in_timeout_ms: Option<u64>,
 }
 
 pub struct AgentConfig {
@@ -475,6 +478,17 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     &mut self.next_seq,
                     &mut self.history,
                 )? {
+                    continue;
+                }
+                if wait_and_fan_in_subagents(
+                    &self.config,
+                    &mut self.subagent_registry,
+                    &mut self.next_seq,
+                    &mut self.history,
+                )? {
+                    on_event(EngineEvent::SubagentCount(
+                        self.subagent_registry.active_runs().len(),
+                    ));
                     continue;
                 }
                 let settled = apply_no_quiet_wins("success", Some(&outcomes));

@@ -43,6 +43,17 @@ pub enum SidecarEventKind {
     InterventionResolved {
         request_id: String,
     },
+    SubagentSpawn {
+        run_id: String,
+        task_file: String,
+        user_requested: bool,
+    },
+    SubagentCancel {
+        run_id: String,
+    },
+    Plan {
+        text: String,
+    },
     Unknown(String),
 }
 
@@ -210,6 +221,27 @@ fn parse_line(terminal_id: &str, expected_generation: u64, line: &str) -> Option
                 .or_else(|| str_field("request_id"))
                 .unwrap_or_default(),
         },
+        "subagent_spawn" => SidecarEventKind::SubagentSpawn {
+            run_id: str_field("runId")
+                .or_else(|| str_field("run_id"))
+                .unwrap_or_default(),
+            task_file: str_field("taskFile")
+                .or_else(|| str_field("task_file"))
+                .unwrap_or_default(),
+            user_requested: obj
+                .get("userRequested")
+                .or_else(|| obj.get("user_requested"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
+        "subagent_cancel" => SidecarEventKind::SubagentCancel {
+            run_id: str_field("runId")
+                .or_else(|| str_field("run_id"))
+                .unwrap_or_default(),
+        },
+        "plan" => SidecarEventKind::Plan {
+            text: str_field("text").unwrap_or_default(),
+        },
         other => SidecarEventKind::Unknown(other.to_string()),
     };
 
@@ -307,6 +339,47 @@ mod tests {
             got2[1].kind,
             SidecarEventKind::InterventionResolved {
                 request_id: "req-1".to_string(),
+            }
+        );
+
+        {
+            let mut f = OpenOptions::new().append(true).open(&file_path).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"subagent_spawn\",\"runId\":\"bg-1\",\"taskFile\":\"subagent-task-term-1-bg-1.json\",\"userRequested\":true,\"generation\":2}}"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"subagent_cancel\",\"runId\":\"bg-1\",\"generation\":2}}"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"plan\",\"text\":\"## Plan\\n- Fix src/lib.rs\",\"generation\":2}}"
+            )
+            .unwrap();
+        }
+        let got3 = tailer.poll();
+        assert_eq!(got3.len(), 3);
+        assert_eq!(
+            got3[0].kind,
+            SidecarEventKind::SubagentSpawn {
+                run_id: "bg-1".into(),
+                task_file: "subagent-task-term-1-bg-1.json".into(),
+                user_requested: true,
+            }
+        );
+        assert_eq!(
+            got3[1].kind,
+            SidecarEventKind::SubagentCancel {
+                run_id: "bg-1".into(),
+            }
+        );
+        assert_eq!(
+            got3[2].kind,
+            SidecarEventKind::Plan {
+                text: "## Plan\n- Fix src/lib.rs".into(),
             }
         );
 

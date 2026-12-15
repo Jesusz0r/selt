@@ -296,6 +296,7 @@ fn build_engine_for_route(
                 terminal_id: opts.terminal_id.clone(),
                 active_run_id: None,
                 admission_timeout_ms: None,
+                fan_in_timeout_ms: None,
             },
             approve_bash: Some(approve_bash),
             cancel,

@@ -254,10 +254,13 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.terminals.activate_tab(idx);
         }),
         on_close_tab: Rc::new(|s, idx, _| {
-            if let Some(tid) = s.terminals.tabs.get(idx).map(|t| t.id.clone())
-                && let Some(srv) = &s.hook_server
-            {
-                srv.revoke(&tid);
+            if let Some(tid) = s.terminals.tabs.get(idx).map(|t| t.id.clone()) {
+                if let Some(srv) = &s.hook_server {
+                    srv.revoke(&tid);
+                }
+                s.plan_board_ui
+                    .subagent_host
+                    .kill_owner_runs(&tid, "parent terminal closed");
             }
             s.terminals.close_tab(idx);
             crate::terminal_chooser::save_active_roster(s);

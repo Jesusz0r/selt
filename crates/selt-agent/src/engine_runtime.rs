@@ -18,7 +18,9 @@ use crate::engine_compaction::run_builtin_batch;
 use crate::engine_subagents::{
     execute_message_subagent, execute_spawn_subagent, prepare_mcp_tool_call,
 };
-use crate::host::{read_context_files, read_protected_paths, visible_assistant_text};
+use crate::host::{
+    admit_host_mutation, read_context_files, read_protected_paths, visible_assistant_text,
+};
 use crate::models::{EffortControl, EffortLevel, fallback_context_window};
 use crate::projection::{DEFAULT_OVERLAY_BYTES, WireMessage};
 use crate::protocol::client::ProviderTransport;
@@ -490,6 +492,23 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     exec_results[entry.index] = Some(ToolExecResult::refused(err));
                     continue;
                 }
+                if matches!(
+                    name.as_str(),
+                    "write_file" | "edit_file" | "delete_file" | "rename_file"
+                ) && let Some(target_path) = input_obj.get("path").and_then(Value::as_str)
+                    && let Err(err) = admit_host_mutation(
+                        self.config.subagent.events_dir.as_deref(),
+                        self.config.subagent.terminal_id.as_deref(),
+                        &self.config.cwd,
+                        name,
+                        target_path,
+                        &tool_ctx.protected_paths,
+                        &self.config.cancel,
+                    )
+                {
+                    exec_results[entry.index] = Some(ToolExecResult::refused(err));
+                    continue;
+                }
                 runnable_builtins.push((entry.index, name.clone(), input_obj));
             }
 
@@ -544,6 +563,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 } else {
                     execute_message_subagent(&self.config, &mut self.subagent_registry, &inp)
                 };
+                on_event(EngineEvent::SubagentCount(
+                    self.subagent_registry.active_runs().len(),
+                ));
                 exec_results[idx] = Some(res);
             }
 

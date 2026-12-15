@@ -16,6 +16,7 @@ pub mod permissions_store;
 pub mod plan_board;
 pub mod preview;
 pub mod roster;
+pub mod scheduler;
 pub mod search;
 pub mod session_retention;
 pub mod session_search;

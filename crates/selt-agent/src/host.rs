@@ -8,9 +8,12 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use selt_shared::durable_write::durable_atomic_write;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::hash::sha256_hex;
 
@@ -237,4 +240,93 @@ pub fn visible_assistant_text(blocks: &[Value]) -> String {
         .filter_map(|b| b.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+static PREFLIGHT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Fail-closed host mutation admission (`v0.1.80:agent-core/host/mutation.ts`).
+///
+/// 1. Refuses any path marked Mine (`protected_paths` from `mine-<tid>.json`).
+/// 2. When the host activates a preflight gate (`preflight-gate-<tid>.json`),
+///    writes `preflight-request-<tid>-<id>.json` and waits for
+///    `preflight-response-<tid>-<id>.json` (`{ "admitted": bool, "reason"?: string }`).
+pub fn admit_host_mutation(
+    events_dir: Option<&Path>,
+    terminal_id: Option<&str>,
+    cwd: &Path,
+    tool_name: &str,
+    raw_path: &str,
+    protected_paths: &BTreeSet<PathBuf>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let abs = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        cwd.join(trimmed)
+    };
+    let canon = fs::canonicalize(&abs).unwrap_or(abs);
+    if protected_paths
+        .iter()
+        .any(|prot| canon == *prot || canon.starts_with(prot))
+    {
+        return Err(format!(
+            "error: '{trimmed}' is marked Mine by the user; ask before editing it"
+        ));
+    }
+
+    let (Some(dir), Some(tid)) = (events_dir, terminal_id.filter(|s| !s.is_empty())) else {
+        return Ok(());
+    };
+    let gate_path = dir.join(format!("preflight-gate-{tid}.json"));
+    if !gate_path.is_file() {
+        return Ok(());
+    }
+    let req_id = format!(
+        "pf-{}-{}",
+        std::process::id(),
+        PREFLIGHT_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+    );
+    let req_path = dir.join(format!("preflight-request-{tid}-{req_id}.json"));
+    let resp_path = dir.join(format!("preflight-response-{tid}-{req_id}.json"));
+    let payload = json!({
+        "requestId": req_id,
+        "terminalId": tid,
+        "tool": tool_name,
+        "path": trimmed,
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    durable_atomic_write(&req_path, &bytes).map_err(|e| e.to_string())?;
+
+    let timeout_ms = std::env::var("SELT_PREFLIGHT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(15_000);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&req_path);
+            return Err("error: mutation cancelled while awaiting host preflight".into());
+        }
+        if let Ok(raw) = fs::read(&resp_path)
+            && let Ok(val) = serde_json::from_slice::<Value>(&raw)
+        {
+            let _ = fs::remove_file(&resp_path);
+            let _ = fs::remove_file(&req_path);
+            if val.get("admitted").and_then(Value::as_bool) == Some(true) {
+                return Ok(());
+            }
+            let reason = val
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("host preflight denied mutation");
+            return Err(format!("error: {reason}"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = fs::remove_file(&req_path);
+    Err("error: timed out awaiting host mutation preflight".into())
 }

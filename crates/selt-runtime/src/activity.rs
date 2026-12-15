@@ -134,7 +134,10 @@ impl ActivityReducer {
                 entry.pending_intervention_id = None;
                 entry.consecutive_tool_failures = 0;
             }
-            SidecarEventKind::Unknown(_) => {}
+            SidecarEventKind::SubagentSpawn { .. }
+            | SidecarEventKind::SubagentCancel { .. }
+            | SidecarEventKind::Plan { .. }
+            | SidecarEventKind::Unknown(_) => {}
         }
     }
 

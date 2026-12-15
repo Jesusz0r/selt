@@ -5,14 +5,22 @@
 //! via `mark_plan_progress`, lets users add/toggle tasks, and dispatches tasks
 //! directly to the active agent terminal. Zero FS I/O inside `view()`.
 
+use std::collections::BTreeMap;
+use std::time::Instant;
+
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Align, Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
 use selt_runtime::plan_board::{
     PlanTask, PlanTaskState, is_review_task, mark_plan_progress, parse_plan_tasks,
+    parse_schedule_marker,
 };
+use selt_runtime::scheduler::{ScheduleRunner, format_schedule_badge};
+use selt_runtime::subagent_host::SubagentHost;
 use selt_runtime::workspace::WorkspaceManager;
+use selt_shared::subagent_approval::SubagentApprovalRequest;
 
 use crate::app::{ActivePane, AppState};
+use crate::plan_board_workers::{DispatchedWorker, default_subagent_host};
 use crate::theme::SeltPalette;
 
 const PLAN_CANDIDATE_FILES: [&str; 3] = ["PLAN.md", ".selt/plan.md", "TODO.md"];
@@ -22,6 +30,15 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) source_file: Option<String>,
     pub(crate) tasks: Vec<PlanTask>,
     pub(crate) new_task_input: TextEdit,
+    pub(crate) subagent_host: SubagentHost,
+    pub(crate) scheduler: ScheduleRunner,
+    pub(crate) workers: BTreeMap<String, DispatchedWorker>,
+    pub(crate) terminal_tool_outcomes: BTreeMap<String, BTreeMap<String, bool>>,
+    pub(crate) pending_approvals: Vec<SubagentApprovalRequest>,
+    pub(crate) next_worker_seq: u64,
+    pub(crate) markers_swept: bool,
+    pub(crate) last_approval_poll: Option<Instant>,
+    pub(crate) last_schedule_poll: Option<Instant>,
 }
 
 impl Default for PlanBoardUiState {
@@ -31,6 +48,15 @@ impl Default for PlanBoardUiState {
             source_file: None,
             tasks: Vec::new(),
             new_task_input: TextEdit::new(""),
+            subagent_host: default_subagent_host(),
+            scheduler: ScheduleRunner::new(),
+            workers: BTreeMap::new(),
+            terminal_tool_outcomes: BTreeMap::new(),
+            pending_approvals: Vec::new(),
+            next_worker_seq: 0,
+            markers_swept: false,
+            last_approval_poll: None,
+            last_schedule_poll: None,
         }
     }
 }
@@ -52,6 +78,7 @@ impl AppState {
                 if !parsed.is_empty() {
                     self.plan_board_ui.source_file = Some(rel.to_string());
                     self.plan_board_ui.tasks = parsed;
+                    self.sync_plan_scheduler();
                     return;
                 }
             }
@@ -91,6 +118,7 @@ impl AppState {
         let parsed = parse_plan_tasks(&bullet, root.as_deref());
         if let Some(task) = parsed.into_iter().next() {
             self.plan_board_ui.tasks.push(task);
+            self.sync_plan_scheduler();
         }
         self.plan_board_ui.new_task_input = TextEdit::new("");
     }
@@ -102,23 +130,11 @@ impl AppState {
                 PlanTaskState::Pending | PlanTaskState::Active => PlanTaskState::Done,
             };
         }
+        self.sync_plan_scheduler();
     }
 
     pub(crate) fn dispatch_plan_task(&mut self, idx: usize) {
-        let Some(task) = self.plan_board_ui.tasks.get_mut(idx) else {
-            return;
-        };
-        task.state = PlanTaskState::Active;
-        let prompt = if task.paths.is_empty() {
-            task.text.clone()
-        } else {
-            format!("{} (files: {})", task.text, task.paths.join(", "))
-        };
-        self.terminals.send_paste(&prompt);
-        self.last_preview_draft = Some(prompt);
-        self.show_terminal = true;
-        self.active_pane = ActivePane::Terminal;
-        self.status_message = Some(format!("Dispatched plan task #{}", idx + 1));
+        self.dispatch_plan_task_by_index(idx);
     }
 
     pub(crate) fn mark_plan_progress_for_path(&mut self, rel_path: &str) {
@@ -170,7 +186,15 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .as_deref()
         .unwrap_or("in-memory");
 
-    let header = row()
+    let active_subs = state.plan_board_ui.subagent_host.active_count();
+    let sched_count = state.plan_board_ui.scheduler.scheduled_count();
+    let sched_label = if state.plan_board_ui.scheduler.enabled {
+        format!("Schedules ({sched_count})")
+    } else {
+        format!("Schedules Paused ({sched_count})")
+    };
+
+    let mut header = row()
         .key("plan-board-header")
         .w_full()
         .h(38.0)
@@ -186,8 +210,34 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .font(TextStyle::new(12.5, 600.0))
                 .color(p.text),
         )
-        .child(text(src_badge).font(mono).color(p.text_dim))
+        .child(text(src_badge).font(mono).color(p.text_dim));
+    if active_subs > 0 {
+        header = header.child(
+            text(format!("{active_subs} sub"))
+                .font(mono)
+                .color(p.accent),
+        );
+    }
+    header = header
         .child(spacer())
+        .child(pill(
+            "plan-schedules-toggle",
+            sched_label,
+            if state.plan_board_ui.scheduler.enabled {
+                p.text_dim
+            } else {
+                p.yellow
+            },
+            p.bg_raised,
+            |s| s.toggle_plan_scheduler(),
+        ))
+        .child(pill(
+            "plan-dispatch-batch-btn",
+            "Dispatch Batch",
+            p.accent,
+            p.bg_raised,
+            |s| s.dispatch_plan_batch(),
+        ))
         .child(pill(
             "plan-refresh-btn",
             "Reload",
@@ -234,6 +284,42 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .scroll(ScrollSpec::default())
         .child(add_row);
 
+    for (idx, req) in state.plan_board_ui.pending_approvals.iter().enumerate() {
+        body = body.child(
+            row()
+                .key(format!("subagent-approval-{idx}"))
+                .w_full()
+                .padding(space::S2)
+                .center_y()
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(p.bg_raised)
+                .border(1.0, p.yellow)
+                .child(
+                    text(format!("Subagent {} requests: {}", req.run_id, req.command))
+                        .font(mono)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(pill(
+                    format!("subagent-approve-{idx}"),
+                    "Approve",
+                    p.green,
+                    p.bg_panel,
+                    move |s| s.decide_subagent_approval(idx, true),
+                ))
+                .child(pill(
+                    format!("subagent-deny-{idx}"),
+                    "Deny",
+                    p.red,
+                    p.bg_panel,
+                    move |s| s.decide_subagent_approval(idx, false),
+                )),
+        );
+    }
+
     if state.plan_board_ui.tasks.is_empty() {
         body = body.child(
             text("No tasks found in PLAN.md / TODO.md. Add a task above to start tracking.")
@@ -256,6 +342,15 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
             }
             if is_review_task(task) {
                 meta_parts.push("@review".to_string());
+            }
+            if let Some(sched) = parse_schedule_marker(&task.text) {
+                meta_parts.push(format_schedule_badge(sched));
+            }
+            if let Some(wid) = &task.worker_id {
+                meta_parts.push(format!("worker:{wid}"));
+            }
+            if let Some(res) = &task.dispatch_result {
+                meta_parts.push(format!("last:{:?}", res.outcome));
             }
 
             let mut card = col()

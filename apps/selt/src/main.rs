@@ -21,6 +21,7 @@ mod notifications;
 mod palette;
 mod palette_view;
 mod plan_board_panel;
+mod plan_board_workers;
 mod preview;
 mod preview_ops;
 mod review_diff;
@@ -48,6 +49,8 @@ mod tests_block_b;
 mod tests_block_d;
 #[cfg(test)]
 mod tests_block_e;
+#[cfg(test)]
+mod tests_block_f;
 #[cfg(test)]
 mod tests_checks;
 #[cfg(test)]

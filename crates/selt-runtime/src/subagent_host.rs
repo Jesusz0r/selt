@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use selt_shared::durable_write::durable_atomic_write;
 use selt_shared::subagent_wire::{
-    SUBAGENT_RESULT_PREFIX, SubagentClaimSet, SubagentOutcome, SubagentResultFile,
-    SubagentTaskFile, commit_subagent_admission, is_valid_run_id, parse_subagent_result_frame,
-    read_subagent_result_file, read_subagent_task_file, remove_subagent_marker,
-    scan_subagent_output, subagent_child_tid, subagent_live_file_name, subagent_paths_overlap,
-    subagent_settling_file_name, subagent_task_file_name, write_subagent_claims_file,
-    write_subagent_marker, write_subagent_result_file,
+    MAX_SUBAGENT_TOUCHED, SUBAGENT_RESULT_PREFIX, SubagentClaimSet, SubagentOutcome,
+    SubagentResultFile, SubagentTaskFile, commit_subagent_admission, is_valid_run_id,
+    parse_subagent_result_frame, read_subagent_result_file, read_subagent_task_file,
+    remove_subagent_marker, scan_subagent_output, subagent_child_tid, subagent_live_file_name,
+    subagent_paths_overlap, subagent_settling_file_name, subagent_task_file_name,
+    write_subagent_claims_file, write_subagent_marker, write_subagent_result_file,
 };
 
 pub const MAX_SUBAGENT_HOST_CHILDREN: usize = 4;
@@ -63,6 +64,7 @@ struct LiveHostRun {
 struct HostState {
     runs: BTreeMap<String, LiveHostRun>,
     settled: BTreeMap<String, SubagentResultFile>,
+    unseen_settled: Vec<(String, SubagentResultFile)>,
 }
 
 pub struct SubagentHost {
@@ -76,6 +78,35 @@ impl SubagentHost {
             config,
             state: Arc::new(Mutex::new(HostState::default())),
         }
+    }
+
+    /// Startup sweep removing stale `subagent-live-*` / `subagent-settling-*` markers
+    /// left behind by a crashed host process.
+    pub fn sweep_stale_markers(events_dir: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(events_dir) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("subagent-")
+                && (name.ends_with(".live")
+                    || name.ends_with(".settling")
+                    || name.ends_with(".commit.lock"))
+                && fs::remove_file(entry.path()).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Drain newly settled `(parent_tid, result)` pairs for UI/Plan Board notifications.
+    pub fn drain_settled_notifications(&self) -> Vec<(String, SubagentResultFile)> {
+        self.state
+            .lock()
+            .map(|mut s| std::mem::take(&mut s.unseen_settled))
+            .unwrap_or_default()
     }
 
     pub fn active_count(&self) -> usize {
@@ -261,10 +292,17 @@ impl SubagentHost {
                 subagent_live_file_name(&tid_owned, &run_owned).as_deref(),
             );
             if let Ok(mut st) = state_arc.lock() {
+                let sibling_conflicts =
+                    detect_sibling_conflicts(&st, &tid_owned, &run_owned, &res_file.touched);
                 st.runs.remove(&key);
-                st.settled.insert(key, res_file);
+                st.settled.insert(key, res_file.clone());
+                st.unseen_settled
+                    .push((tid_owned.clone(), res_file.clone()));
                 let claims = owner_claim_sets(&st, &tid_owned);
                 let _ = write_subagent_claims_file(&dir_owned, &tid_owned, &claims);
+                drop(st);
+                let note = format_owner_mailbox_note(&res_file, &sibling_conflicts);
+                let _ = append_owner_mailbox(&dir_owned, &tid_owned, &note);
             }
         });
 
@@ -561,6 +599,8 @@ fn run_supervised_child(
         let stdout = h_out.and_then(|h| h.join().ok()).unwrap_or_default();
         let stderr = h_err.and_then(|h| h.join().ok()).unwrap_or_default();
 
+        let touched = collect_child_touched_paths(events_dir, &child_tid);
+
         if killed.load(Ordering::Acquire) {
             let reason = kill_reason
                 .lock()
@@ -574,7 +614,7 @@ fn run_supervised_child(
                 result: String::new(),
                 error: Some(reason),
                 flags: Vec::new(),
-                touched: Vec::new(),
+                touched,
                 settled_at: now_ms(),
             };
         }
@@ -590,7 +630,7 @@ fn run_supervised_child(
                     result: scanned.text,
                     error: None,
                     flags: scanned.flags,
-                    touched: BTreeSet::new().into_iter().collect(),
+                    touched,
                     settled_at: now_ms(),
                 };
             }
@@ -602,7 +642,7 @@ fn run_supervised_child(
                 result: String::new(),
                 error: Some(last_err),
                 flags: Vec::new(),
-                touched: Vec::new(),
+                touched,
                 settled_at: now_ms(),
             };
         }
@@ -627,7 +667,106 @@ fn run_supervised_child(
         result: String::new(),
         error: Some(last_err),
         flags: Vec::new(),
-        touched: Vec::new(),
+        touched: collect_child_touched_paths(events_dir, &child_tid),
         settled_at: now_ms(),
     }
+}
+
+/// Extract distinct mutated paths recorded in a child subagent's sidecar JSONL.
+pub fn collect_child_touched_paths(events_dir: &Path, child_tid: &str) -> Vec<String> {
+    let path = events_dir.join(format!("{child_tid}.jsonl"));
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) != Some("tool_end")
+            || val.get("ok").and_then(|v| v.as_bool()) != Some(true)
+        {
+            continue;
+        }
+        let tool = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(
+            tool,
+            "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+        ) {
+            continue;
+        }
+        if let Some(p) = val
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && seen.insert(p.to_string())
+        {
+            out.push(p.to_string());
+            if out.len() >= MAX_SUBAGENT_TOUCHED {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn detect_sibling_conflicts(
+    st: &HostState,
+    parent_tid: &str,
+    self_run_id: &str,
+    touched: &[String],
+) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    for run in st.runs.values() {
+        if run.parent_tid != parent_tid || run.run_id == self_run_id {
+            continue;
+        }
+        for path in touched {
+            if run
+                .paths
+                .iter()
+                .any(|claim| subagent_paths_overlap(path, claim))
+            {
+                conflicts.push(format!("{path} overlaps sibling {}", run.run_id));
+            }
+        }
+    }
+    conflicts
+}
+
+fn format_owner_mailbox_note(res: &SubagentResultFile, conflicts: &[String]) -> String {
+    let mut line = format!("[subagent {} {}]", res.run_id, res.outcome.as_str());
+    if !res.touched.is_empty() {
+        line.push_str(&format!(" touched: {}", res.touched.join(", ")));
+    }
+    if let Some(err) = &res.error {
+        line.push_str(&format!(" error: {err}"));
+    }
+    if !conflicts.is_empty() {
+        line.push_str(&format!(" CONFLICTS: {}", conflicts.join("; ")));
+    }
+    line
+}
+
+/// Append a bounded note to `<events_dir>/mailbox-<parent_tid>.txt` so the parent agent
+/// observes child subagent completions and sibling conflict warnings on its next turn.
+pub fn append_owner_mailbox(events_dir: &Path, parent_tid: &str, note: &str) -> Result<(), String> {
+    const MAX_MAILBOX_BYTES: usize = 32 * 1024;
+    let path = events_dir.join(format!("mailbox-{parent_tid}.txt"));
+    let mut content = fs::read_to_string(&path).unwrap_or_default();
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(note.trim());
+    content.push('\n');
+    if content.len() > MAX_MAILBOX_BYTES {
+        let mut cut = content.len() - MAX_MAILBOX_BYTES;
+        while cut < content.len() && !content.is_char_boundary(cut) {
+            cut += 1;
+        }
+        content = content[cut..].to_string();
+    }
+    durable_atomic_write(&path, content.as_bytes()).map_err(|e| e.to_string())
 }

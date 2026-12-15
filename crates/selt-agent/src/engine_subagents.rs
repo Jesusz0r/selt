@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::auth::{AuthStore, default_auth_path};
 use crate::engine::AgentConfig;
 use crate::mcp::client::McpSession;
 use crate::mcp::command::mcp_servers_named_in;
@@ -20,11 +21,12 @@ use crate::subagents::protocol::{
     rewind_subagent_inbox_message,
 };
 use crate::subagents::{
-    SubagentDecisionRead, SubagentOutcome, SubagentParent, SubagentRegistry, SubagentSpawnRequest,
-    SubagentTaskFile, format_subagent_brief, permission_mode_str, protocol_str,
-    read_subagent_decision_file, read_subagent_result_file, reconcile_subagent_runs,
-    subagent_cancel_file_name, subagent_live_file_name, subagent_marker_exists,
-    subagent_settling_file_name, write_subagent_marker, write_subagent_task_file,
+    SubagentDecisionRead, SubagentOutcome, SubagentParent, SubagentRegistry, SubagentRunState,
+    SubagentSpawnRequest, SubagentTaskFile, consume_subagent_result_file, format_subagent_brief,
+    permission_mode_str, protocol_str, read_subagent_decision_file, read_subagent_result_file,
+    reconcile_subagent_runs, subagent_cancel_file_name, subagent_live_file_name,
+    subagent_marker_exists, subagent_settling_file_name, write_subagent_marker,
+    write_subagent_task_file,
 };
 use crate::tool_dispatch::decode_tool_call_arguments;
 use crate::tools::ToolExecResult;
@@ -150,7 +152,24 @@ pub(crate) fn execute_spawn_subagent(
         depth: config.subagent.depth,
     };
 
-    let run = match registry.spawn(req, &parent, |_| Ok(())) {
+    let run = match registry.spawn(req, &parent, |target_provider| {
+        if target_provider == config.provider {
+            return Ok(());
+        }
+        let Some(auth_path) = default_auth_path() else {
+            return Ok(());
+        };
+        let store = AuthStore::new(auth_path);
+        store
+            .resolve_or_refresh_credential(target_provider, |k| std::env::var(k).ok(), false)
+            .map(|_| ())
+            .map_err(|_| {
+                format!(
+                    "no credentials configured for subagent provider '{}'",
+                    target_provider.as_str()
+                )
+            })
+    }) {
         Ok(r) => r,
         Err(e) => return ToolExecResult::refused(format!("error: {e}")),
     };
@@ -354,6 +373,78 @@ pub(crate) fn record_child_outbox_turn(config: &AgentConfig, text: &str) {
     if !trimmed.is_empty() {
         let _ = append_subagent_outbox_message(dir, tid, run_id, trimmed);
     }
+}
+
+/// Wait for active background subagents to settle and fan their results into a
+/// follow-up user turn so the parent synthesizes child work before settling.
+pub(crate) fn wait_and_fan_in_subagents(
+    config: &AgentConfig,
+    registry: &mut SubagentRegistry,
+    next_seq: &mut u64,
+    history: &mut Vec<ReplayMessage>,
+) -> Result<bool, String> {
+    let (Some(dir), Some(tid)) = (
+        config.subagent.events_dir.as_deref(),
+        config.subagent.terminal_id.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    if registry.active_runs().is_empty() && !registry.has_undelivered_results() {
+        return Ok(false);
+    }
+    let timeout_ms = config
+        .subagent
+        .fan_in_timeout_ms
+        .or_else(|| {
+            std::env::var("SELT_SUBAGENT_FANIN_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(120_000);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while !registry.active_runs().is_empty() && Instant::now() < deadline {
+        reconcile_subagent_runs(dir, tid, registry);
+        if registry.active_runs().is_empty() || config.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    reconcile_subagent_runs(dir, tid, registry);
+
+    let pending = registry.take_undelivered_results();
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let mut sections = vec!["[Subagent results]".to_string()];
+    for run in pending {
+        consume_subagent_result_file(dir, tid, &run.id);
+        let state = run.state.as_str();
+        let body = if run.state == SubagentRunState::Settled {
+            run.result.unwrap_or_default()
+        } else {
+            run.error
+                .or(run.result)
+                .unwrap_or_else(|| format!("subagent {state}"))
+        };
+        sections.push(format!("### {} ({state})\n{}", run.id, body.trim()));
+    }
+    let text = sections.join("\n\n");
+    let sseq = *next_seq;
+    *next_seq += 1;
+    let msg = ReplayMessage {
+        role: MessageRole::User,
+        content: ReplayContent::Text(text),
+        sseq,
+        tokens: None,
+    };
+    config
+        .session_bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: sseq,
+            message: msg.clone(),
+        })?;
+    history.push(msg);
+    Ok(true)
 }
 
 pub(crate) fn prepare_mcp_tool_call(
