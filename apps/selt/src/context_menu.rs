@@ -56,6 +56,10 @@ pub(crate) enum ContextAction {
     ExplorerReveal(String),
     ExplorerCopyRootPath,
     ExplorerRefresh,
+    TimelineView { terminal_id: String, seq: u64 },
+    TimelineOpenEditor { terminal_id: String, seq: u64 },
+    TimelineRestore { terminal_id: String, seq: u64 },
+    TimelineFork { terminal_id: String, seq: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -751,5 +755,17 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
             }
         }
         ContextAction::ExplorerRefresh => state.refresh_tree(),
+        ContextAction::TimelineView { terminal_id, seq } => {
+            state.open_timeline_snapshot(&terminal_id, seq);
+        }
+        ContextAction::TimelineOpenEditor { terminal_id, seq } => {
+            state.open_snapshot_in_editor_tab(&terminal_id, seq);
+        }
+        ContextAction::TimelineRestore { terminal_id, seq } => {
+            state.restore_timeline_moment(&terminal_id, seq);
+        }
+        ContextAction::TimelineFork { terminal_id, seq } => {
+            state.fork_worldline_at_timeline_dot(&terminal_id, seq);
+        }
     }
 }

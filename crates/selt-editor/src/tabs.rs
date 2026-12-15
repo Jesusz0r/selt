@@ -56,7 +56,7 @@ impl EditorState {
         self.image_cache = ImageCache::new(waker);
     }
 
-    fn alloc_id(&mut self) -> String {
+    pub(crate) fn alloc_id(&mut self) -> String {
         let id = self.next_id;
         self.next_id += 1;
         format!("tab-{id}")
@@ -76,6 +76,9 @@ impl EditorState {
 
     pub fn active_text_edit_mut(&mut self) -> Option<&mut TextEdit> {
         let tab = self.active_tab_mut()?;
+        if tab.read_only {
+            return None;
+        }
         match &mut tab.content {
             EditorContent::Code { edit, .. } => Some(edit),
             _ => None,
@@ -111,6 +114,7 @@ impl EditorState {
             rel_path: rel_path.to_string(),
             title: Self::title_of(rel_path),
             is_preview: preview,
+            read_only: false,
             dirty: false,
             disk_conflict: false,
             diagnostics,
@@ -148,6 +152,7 @@ impl EditorState {
             rel_path: rel_path.to_string(),
             title: Self::title_of(rel_path),
             is_preview: false,
+            read_only: false,
             dirty: false,
             disk_conflict: false,
             diagnostics: Vec::new(),
@@ -184,6 +189,7 @@ impl EditorState {
             rel_path: rel_path.to_string(),
             title: Self::title_of(rel_path),
             is_preview: false,
+            read_only: false,
             dirty: false,
             disk_conflict: false,
             diagnostics: Vec::new(),
@@ -243,6 +249,9 @@ impl EditorState {
 
     pub fn sync_dirty_after_edit(&mut self) -> Option<(String, String, i32, String)> {
         let tab = self.active_tab_mut()?;
+        if tab.read_only {
+            return None;
+        }
         let EditorContent::Code {
             edit,
             saved_text,
@@ -292,6 +301,7 @@ impl EditorState {
     pub fn apply_disk_change(&mut self, rel_path: &str, disk_text: &str) {
         for tab in &mut self.tabs {
             if tab.rel_path == rel_path
+                && !tab.read_only
                 && let EditorContent::Code {
                     edit,
                     saved_text,

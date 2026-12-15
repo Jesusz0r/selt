@@ -1,0 +1,259 @@
+use super::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_root(label: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("selt-timeline-{label}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn sidecar_lifecycle_captures_baseline_snapshot_and_supports_hunk_and_file_revert() {
+    let root = temp_root("lifecycle");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/app.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::AgentStart {
+                run_id: Some("run-1".into()),
+            },
+        },
+    );
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolStart {
+                name: "edit_file".into(),
+                path: Some("src/app.rs".into()),
+            },
+        },
+    );
+
+    let edited = "fn a() { 1 }\nfn b() {}\nfn c() { 3 }\n";
+    fs::write(root.join("src/app.rs"), edited).unwrap();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/app.rs".into()),
+            },
+        },
+    );
+
+    let evs = store.events_for("term-1");
+    assert_eq!(evs.len(), 2);
+    assert!(
+        evs.iter()
+            .all(|e| e.state_id.as_deref().is_some_and(|s| s.len() == 16))
+    );
+    assert_ne!(evs[0].state_id, evs[1].state_id);
+    assert_eq!(store.modified_count("term-1"), 1);
+    let (_, _, hunks) = store.hunks_for_file("term-1", &root, "src/app.rs").unwrap();
+    assert_eq!(hunks.len(), 2);
+
+    // Accept first hunk -> baseline advances, still 1 hunk left.
+    let acc = store
+        .accept_hunk("term-1", "src/app.rs", edited, &hunks[0].spec)
+        .unwrap();
+    assert!(!acc.fully_accepted);
+    let (_, cur2, hunks2) = store.hunks_for_file("term-1", &root, "src/app.rs").unwrap();
+    assert_eq!(hunks2.len(), 1);
+
+    // Revert remaining hunk -> disk matches accepted baseline, review entry cleared.
+    let rev = store
+        .revert_hunk("term-1", &root, "src/app.rs", &cur2, &hunks2[0].spec)
+        .unwrap();
+    assert!(rev.fully_reverted);
+    assert_eq!(store.modified_count("term-1"), 0);
+    assert_eq!(
+        fs::read_to_string(root.join("src/app.rs")).unwrap(),
+        "fn a() { 1 }\nfn b() {}\nfn c() {}\n"
+    );
+
+    // Newly created file revert removes the file and returns previous content + baseline for Undo.
+    store.capture_baseline_if_missing("term-1", &root, "src/new.rs");
+    fs::write(root.join("src/new.rs"), "pub const X: i32 = 1;\n").unwrap();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "write_file".into(),
+                ok: true,
+                path: Some("src/new.rs".into()),
+            },
+        },
+    );
+    assert_eq!(
+        store.reviewed_file("term-1", "src/new.rs").unwrap().status,
+        ReviewFileStatus::Created
+    );
+    let outcome = store.revert_file("term-1", &root, "src/new.rs").unwrap();
+    assert_eq!(
+        outcome.previous_disk.as_deref(),
+        Some("pub const X: i32 = 1;\n")
+    );
+    assert_eq!(outcome.baseline, None);
+    assert!(!root.join("src/new.rs").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fail_closed_revert_rejects_stale_hash_and_undo_restores_review_tracking() {
+    let root = temp_root("fail-closed");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let baseline = "let x = 1;\n";
+    let first_edit = "let x = 2;\n";
+    fs::write(root.join("src/main.rs"), baseline).unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    store.capture_baseline_if_missing("term-1", &root, "src/main.rs");
+    fs::write(root.join("src/main.rs"), first_edit).unwrap();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/main.rs".into()),
+            },
+        },
+    );
+
+    let sha_v1 = content_sha256_hex(first_edit.as_bytes());
+    // Concurrent external modification invalidates the expected SHA.
+    fs::write(root.join("src/main.rs"), "let x = 999;\n").unwrap();
+    let err = store
+        .revert_file_checked("term-1", &root, "src/main.rs", Some(&sha_v1))
+        .unwrap_err();
+    assert!(err.contains("changed on disk"));
+    assert_eq!(store.modified_count("term-1"), 1);
+
+    // Refresh digest -> revert succeeds and returns baseline for Undo.
+    let sha_v2 = content_sha256_hex(b"let x = 999;\n");
+    let out = store
+        .revert_file_checked("term-1", &root, "src/main.rs", Some(&sha_v2))
+        .unwrap();
+    assert_eq!(out.baseline.as_deref(), Some(baseline));
+    assert_eq!(out.previous_disk.as_deref(), Some("let x = 999;\n"));
+    assert_eq!(store.modified_count("term-1"), 0);
+
+    // Undo restores both disk and TimelineReviewStore baseline/modified tracking.
+    fs::write(root.join("src/main.rs"), "let x = 999;\n").unwrap();
+    store.restore_reverted_file("term-1", "src/main.rs", out.baseline, "let x = 999;\n");
+    assert_eq!(store.modified_count("term-1"), 1);
+    let (_, _, hunks) = store
+        .hunks_for_file("term-1", &root, "src/main.rs")
+        .unwrap();
+    assert_eq!(hunks.len(), 1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restore_event_snapshot_and_accept_all_work_atomically() {
+    let root = temp_root("restore-snap");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "v0\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    store.capture_baseline_if_missing("term-1", &root, "src/a.rs");
+    fs::write(root.join("src/a.rs"), "v1\n").unwrap();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/a.rs".into()),
+            },
+        },
+    );
+    let seq_v1 = store.events_for("term-1").last().unwrap().seq;
+
+    fs::write(root.join("src/a.rs"), "v2\n").unwrap();
+    store.record_disk_change("term-1", &root, "src/a.rs");
+
+    let (rel, restored) = store
+        .restore_event_snapshot("term-1", &root, seq_v1)
+        .unwrap();
+    assert_eq!(rel, "src/a.rs");
+    assert_eq!(restored, "v1\n");
+    assert_eq!(fs::read_to_string(root.join("src/a.rs")).unwrap(), "v1\n");
+    assert_eq!(store.modified_count("term-1"), 1);
+
+    assert_eq!(store.accept_all_files("term-1"), 1);
+    assert_eq!(store.modified_count("term-1"), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn fail_closed_revert_rejects_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_root("symlink");
+    let outside = temp_root("symlink-outside");
+    let target = outside.join("secret.txt");
+    fs::write(&target, "do not touch\n").unwrap();
+    symlink(&target, root.join("link.txt")).unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    store.capture_baseline_if_missing("term-1", &root, "link.txt");
+    let err = store.revert_file("term-1", &root, "link.txt").unwrap_err();
+    assert!(err.contains("symlink"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "do not touch\n");
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn timeline_evicts_oldest_past_400_cap_and_steps_clamped() {
+    let mut store = TimelineReviewStore::new();
+    for i in 0..420 {
+        store.record_sidecar_event(
+            None,
+            &SidecarEvent {
+                terminal_id: "term-1".into(),
+                generation: 1,
+                kind: SidecarEventKind::ToolEnd {
+                    name: format!("tool-{i}"),
+                    ok: true,
+                    path: None,
+                },
+            },
+        );
+    }
+    let evs = store.events_for("term-1");
+    assert_eq!(evs.len(), MAX_TIMELINE_EVENTS);
+    assert_eq!(evs.first().unwrap().seq, 21);
+    assert_eq!(evs.last().unwrap().seq, 420);
+    assert_eq!(step_timeline_index(3, 0, -1), None);
+    assert_eq!(step_timeline_index(3, 0, 1), Some(1));
+    assert_eq!(step_timeline_index(3, 2, 1), None);
+}

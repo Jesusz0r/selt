@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod activity_pane;
 mod app;
 mod checks_panel;
 mod cli_bridge;
@@ -22,6 +23,7 @@ mod palette_view;
 mod plan_board_panel;
 mod preview;
 mod preview_ops;
+mod review_diff;
 mod review_panel;
 mod scenes;
 mod settings;
@@ -45,6 +47,8 @@ mod tests_block_b;
 #[cfg(test)]
 mod tests_block_d;
 #[cfg(test)]
+mod tests_block_e;
+#[cfg(test)]
 mod tests_checks;
 #[cfg(test)]
 mod tests_p2c;
@@ -65,6 +69,7 @@ use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
 use selt_terminal::view::terminal_pane;
 
+use activity_pane::activity_pane;
 use app::{ActivePane, AppState};
 use checks_panel::checks_pane;
 use context_menu::context_menu_overlay;
@@ -83,7 +88,6 @@ use plan_board_panel::plan_board_pane;
 use preview::{PreviewProps, web_preview_pane};
 use review_panel::review_pane;
 use theme::palette;
-use timeline_bar::timeline_strip;
 use topbar::{TOPBAR_HEIGHT, TopbarProps, topbar, topbar_popovers};
 use worldlines_panel::worldlines_pane;
 
@@ -171,7 +175,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let term_el = if state.show_terminal || state.terminal_fullscreen {
         let pane = terminal_pane(state, state.prefs.theme, &terminal_hooks());
         if !state.terminal_fullscreen
-            && let Some(strip) = timeline_strip(state, p)
+            && let Some(strip) = activity_pane(state, p)
         {
             Some(
                 col()
@@ -446,6 +450,33 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             return true;
         }
         return false;
+    }
+
+    if state.review_ui.open
+        && state.review_ui.snapshot_view.is_none()
+        && event.mods.alt
+        && !event.mods.ctrl
+        && !event.mods.cmd
+    {
+        match event.key {
+            Key::Up if state.review_step_hunk(-1) => return true,
+            Key::Down if state.review_step_hunk(1) => return true,
+            _ => {}
+        }
+    }
+    if state.review_ui.open
+        && state.review_ui.snapshot_view.is_some()
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && !event.mods.cmd
+    {
+        match event.key {
+            Key::Left if state.step_timeline_selection(-1) => return true,
+            Key::Right if state.step_timeline_selection(1) => return true,
+            Key::Home if state.jump_timeline_selection(false) => return true,
+            Key::End if state.jump_timeline_selection(true) => return true,
+            _ => {}
+        }
     }
 
     if shortcuts::dispatch_custom_shortcuts(state, event, tx) {

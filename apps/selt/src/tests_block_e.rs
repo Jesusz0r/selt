@@ -1,0 +1,286 @@
+use std::fs;
+
+use rune::{Key, KeyEvent, Mods};
+use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
+
+use crate::activity_pane::ActivityTab;
+use crate::app::AppState;
+use crate::tests::{temp_dir, test_runtime_with};
+
+fn seed_two_hunk_project(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, AppState, String) {
+    let data_dir = temp_dir(&format!("block-e-data-{tag}"));
+    let proj_dir = temp_dir(&format!("block-e-proj-{tag}"));
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::write(
+        proj_dir.join("src/lib.rs"),
+        "pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\npub fn three() -> i32 { 3 }\n",
+    )
+    .unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let tid = state.terminals.seed_demo_tab("agent", b"ready\r\n");
+
+    state.timeline.record_sidecar_event(
+        Some(&proj_dir),
+        &SidecarEvent {
+            terminal_id: tid.clone(),
+            generation: 1,
+            kind: SidecarEventKind::AgentStart {
+                run_id: Some("run-e".into()),
+            },
+        },
+    );
+    state.timeline.record_sidecar_event(
+        Some(&proj_dir),
+        &SidecarEvent {
+            terminal_id: tid.clone(),
+            generation: 1,
+            kind: SidecarEventKind::ToolStart {
+                name: "edit_file".into(),
+                path: Some("src/lib.rs".into()),
+            },
+        },
+    );
+    fs::write(
+        proj_dir.join("src/lib.rs"),
+        "pub fn one() -> i32 { 10 }\npub fn two() -> i32 { 2 }\npub fn three() -> i32 { 30 }\n",
+    )
+    .unwrap();
+    state.timeline.record_sidecar_event(
+        Some(&proj_dir),
+        &SidecarEvent {
+            terminal_id: tid.clone(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/lib.rs".into()),
+            },
+        },
+    );
+    (data_dir, proj_dir, state, tid)
+}
+
+#[test]
+fn timeline_state_id_readonly_editor_tab_keyboard_nav_and_moment_restore() {
+    let (data_dir, proj_dir, mut state, tid) = seed_two_hunk_project("timeline");
+
+    // Second edit produces dot #3 so we can test keyboard stepping & moment restore to dot #2.
+    fs::write(
+        proj_dir.join("src/lib.rs"),
+        "pub fn one() -> i32 { 99 }\npub fn two() -> i32 { 2 }\npub fn three() -> i32 { 30 }\n",
+    )
+    .unwrap();
+    state
+        .timeline
+        .record_disk_change(&tid, &proj_dir, "src/lib.rs");
+
+    let events = state.timeline.events_for(&tid);
+    assert_eq!(events.len(), 3);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.state_id.as_deref().is_some_and(|s| s.len() == 16))
+    );
+
+    let mut rt = test_runtime_with(state);
+    rt.on_key = Some(crate::handle_global_key);
+    rt.frame(1.0 / 60.0);
+
+    // Click dot #3 -> opens snapshot pane with state_id & action buttons.
+    rt.click("timeline-dot-3");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("snapshot-pane").is_some());
+    assert!(rt.presented("snapshot-open-editor").is_some());
+    assert!(rt.presented("snapshot-restore-moment").is_some());
+    assert!(rt.presented("snapshot-fork-moment").is_some());
+    assert_eq!(rt.state.timeline_ui.selected_seq, Some(3));
+
+    // Left arrow steps back to dot #2; End jumps back to dot #3.
+    rt.key(KeyEvent {
+        key: Key::Left,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.timeline_ui.selected_seq, Some(2));
+    rt.key(KeyEvent {
+        key: Key::End,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.timeline_ui.selected_seq, Some(3));
+    rt.key(KeyEvent {
+        key: Key::Left,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.timeline_ui.selected_seq, Some(2));
+
+    // Restore moment #2 -> overwrites disk v2 (99) back to v1 (10).
+    rt.click("snapshot-restore-moment");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        fs::read_to_string(proj_dir.join("src/lib.rs"))
+            .unwrap()
+            .contains("10")
+    );
+
+    // Open in Editor -> creates read-only tab that refuses mutation and save.
+    rt.click("snapshot-open-editor");
+    rt.frame(1.0 / 60.0);
+    let tab = rt.state.editor.active_tab().expect("readonly snapshot tab");
+    assert!(tab.read_only);
+    assert!(tab.title.contains("(RO)"));
+    assert!(rt.state.editor.active_text_edit_mut().is_none());
+    rt.state.save_active_file();
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("Snapshot tab is read-only")
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn review_side_by_side_alt_hunk_nav_fail_closed_revert_and_undo_restores_tracking() {
+    let (data_dir, proj_dir, state, tid) = seed_two_hunk_project("review");
+    let mut rt = test_runtime_with(state);
+    rt.on_key = Some(crate::handle_global_key);
+    rt.frame(1.0 / 60.0);
+
+    // Open Change Review.
+    rt.click("timeline-review-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("review-pane").is_some());
+    assert!(rt.presented("review-mode-toggle").is_some());
+    assert!(!rt.state.review_ui.side_by_side);
+
+    // Toggle to Side-by-Side mode.
+    rt.click("review-mode-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.review_ui.side_by_side);
+    assert!(rt.find("review-hunk-split-0").is_some());
+    assert!(rt.find("review-hunk-split-1").is_some());
+
+    // Alt+Down / Alt+Up navigate between hunks.
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    assert_eq!(rt.state.review_ui.active_hunk_idx, 0);
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: alt,
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.review_ui.active_hunk_idx, 1);
+    rt.key(KeyEvent {
+        key: Key::Up,
+        mods: alt,
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.review_ui.active_hunk_idx, 0);
+
+    // Fail-closed revert: concurrent external edit causes SHA mismatch -> revert rejected.
+    fs::write(
+        proj_dir.join("src/lib.rs"),
+        "pub fn one() -> i32 { 777 }\npub fn two() -> i32 { 2 }\npub fn three() -> i32 { 30 }\n",
+    )
+    .unwrap();
+    rt.click("review-revert");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("changed on disk"))
+    );
+    assert!(
+        fs::read_to_string(proj_dir.join("src/lib.rs"))
+            .unwrap()
+            .contains("777")
+    );
+
+    // Refresh hunks -> now revert succeeds & shows Undo banner.
+    rt.state.refresh_review_hunks();
+    rt.frame(1.0 / 60.0);
+    rt.click("review-revert");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("review-undo-banner").is_some());
+    assert_eq!(rt.state.timeline.modified_count(&tid), 0);
+    assert!(
+        fs::read_to_string(proj_dir.join("src/lib.rs"))
+            .unwrap()
+            .contains("1 }")
+    );
+
+    // Clicking Undo restores BOTH disk content AND TimelineReviewStore review hunks!
+    rt.click("review-undo-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("review-undo-banner").is_none());
+    assert!(
+        fs::read_to_string(proj_dir.join("src/lib.rs"))
+            .unwrap()
+            .contains("777")
+    );
+    assert_eq!(rt.state.timeline.modified_count(&tid), 1);
+    assert!(rt.find("review-hunk-0").is_some());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn activity_tabs_files_two_click_clear_and_review_open() {
+    let (data_dir, proj_dir, state, tid) = seed_two_hunk_project("activity");
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+
+    // Default tab is Timeline with activity tabs strip visible.
+    assert!(rt.presented("activity-tabs-bar").is_some());
+    assert!(rt.presented("timeline-strip").is_some());
+    assert_eq!(rt.state.activity_ui.tab, ActivityTab::Timeline);
+
+    // Switch to Files tab -> lists modified file + Accept all + 2-click Clear.
+    rt.click("activity-tab-files");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.activity_ui.tab, ActivityTab::Files);
+    assert!(rt.presented("activity-files-pane").is_some());
+    assert!(rt.presented("activity-file-0").is_some());
+    assert!(rt.presented("activity-files-accept-all").is_some());
+    assert!(rt.presented("activity-files-clear").is_some());
+
+    // Clicking file opens Change Review directly on that file.
+    rt.click("activity-file-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("review-pane").is_some());
+    assert_eq!(
+        rt.state.review_ui.active_path.as_deref(),
+        Some("src/lib.rs")
+    );
+
+    // First click on Clear arms confirmation without clearing.
+    rt.click("activity-files-clear");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.activity_ui.confirm_clear_files);
+    assert_eq!(rt.state.timeline.modified_count(&tid), 1);
+
+    // Second click clears modified files.
+    rt.click("activity-files-clear");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.activity_ui.confirm_clear_files);
+    assert_eq!(rt.state.timeline.modified_count(&tid), 0);
+
+    // Checks & Plan tabs switch cleanly.
+    rt.click("activity-tab-checks");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("activity-checks-bar").is_some());
+    rt.click("activity-tab-plan");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("activity-plan-bar").is_some());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

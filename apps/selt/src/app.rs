@@ -28,6 +28,7 @@ use selt_shared::permissions::{PermissionRuleKind, ProjectPermissionRules};
 use selt_shared::preferences::{AppPreferences, default_app_preferences};
 use selt_terminal::state::{TerminalLayout, TerminalManager};
 
+use crate::activity_pane::ActivityUiState;
 use crate::checks_panel::ChecksUiState;
 use crate::commit_modal::CommitModalState;
 use crate::context_menu::ContextMenuState;
@@ -89,6 +90,7 @@ pub(crate) struct AppState {
     pub(crate) terminals: TerminalManager,
     pub(crate) timeline: TimelineReviewStore,
     pub(crate) timeline_ui: TimelineUiState,
+    pub(crate) activity_ui: ActivityUiState,
     pub(crate) review_ui: ReviewUiState,
     pub(crate) verify: VerifyManager,
     pub(crate) checks_ui: ChecksUiState,
@@ -192,6 +194,7 @@ impl AppState {
             terminals: TerminalManager::new(Some(events_dir)),
             timeline: TimelineReviewStore::new(),
             timeline_ui: TimelineUiState::default(),
+            activity_ui: ActivityUiState::default(),
             review_ui: ReviewUiState::default(),
             verify: VerifyManager::new(),
             checks_ui: ChecksUiState::default(),
@@ -559,6 +562,10 @@ impl AppState {
         let Some(tab) = self.editor.active_tab() else {
             return;
         };
+        if tab.read_only {
+            self.status_message = Some("Snapshot tab is read-only".to_string());
+            return;
+        }
         let rel_path = tab.rel_path.clone();
         let EditorContent::Code { edit, language, .. } = &tab.content else {
             return;

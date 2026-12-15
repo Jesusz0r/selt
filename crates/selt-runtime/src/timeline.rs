@@ -6,7 +6,8 @@
 //! and fail-closed per-hunk and whole-file Accept / Revert / Undo operations.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,7 @@ use selt_shared::durable_write::durable_atomic_write;
 use selt_shared::review_hunk::{
     HunkDirection, ReviewHunkSpec, ReviewHunkView, apply_hunk_replacement, compute_review_hunks,
 };
+use sha2::{Digest, Sha256};
 
 use crate::sidecar::{SidecarEvent, SidecarEventKind};
 use crate::workspace::validate_rel_path;
@@ -92,6 +94,8 @@ pub struct FileRevertOutcome {
     pub rel_path: String,
     /// Previous disk content before revert (used to offer 1-click Undo).
     pub previous_disk: Option<String>,
+    /// Pre-run baseline active before revert (restored on Undo).
+    pub baseline: Option<String>,
 }
 
 #[derive(Default)]
@@ -107,6 +111,9 @@ impl TerminalTimelineState {
     fn push_event(&mut self, mut ev: TimelineEvent) -> u64 {
         self.next_seq += 1;
         ev.seq = self.next_seq;
+        if ev.state_id.is_none() {
+            ev.state_id = Some(compute_event_state_id(&ev));
+        }
         let seq = ev.seq;
         if self.events.len() >= MAX_TIMELINE_EVENTS {
             self.events.pop_front();
@@ -114,6 +121,66 @@ impl TerminalTimelineState {
         self.events.push_back(ev);
         seq
     }
+}
+
+/// Deterministic SHA-256 hex digest for fail-closed review revert guards.
+pub fn content_sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn compute_event_state_id(ev: &TimelineEvent) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ev.terminal_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(ev.seq.to_le_bytes());
+    hasher.update(b"\0");
+    match &ev.kind {
+        TimelineEventKind::AgentStart { run_id } => {
+            hasher.update(b"start:");
+            if let Some(id) = run_id {
+                hasher.update(id.as_bytes());
+            }
+        }
+        TimelineEventKind::AgentSettled { outcome } => {
+            hasher.update(b"settled:");
+            if let Some(o) = outcome {
+                hasher.update(o.as_bytes());
+            }
+        }
+        TimelineEventKind::Tool { name, rel_path, ok } => {
+            hasher.update(b"tool:");
+            hasher.update(name.as_bytes());
+            hasher.update(if *ok {
+                ":ok:".as_bytes()
+            } else {
+                ":err:".as_bytes()
+            });
+            if let Some(p) = rel_path {
+                hasher.update(p.as_bytes());
+            }
+        }
+        TimelineEventKind::DiskChange { rel_path } => {
+            hasher.update(b"disk:");
+            hasher.update(rel_path.as_bytes());
+        }
+    }
+    hasher.update(b"\0");
+    if let Some(snap) = &ev.snapshot_content {
+        hasher.update(snap.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Clamped timeline navigation matching `v0.1.80:stepTimelineIndex`.
@@ -426,6 +493,80 @@ impl TimelineReviewStore {
         }
     }
 
+    /// Accept/clear all pending modified files for `terminal_id`. Returns cleared count.
+    pub fn accept_all_files(&mut self, terminal_id: &str) -> usize {
+        let Some(st) = self.by_terminal.get_mut(terminal_id) else {
+            return 0;
+        };
+        let count = st.modified.len();
+        st.modified.clear();
+        st.baselines.clear();
+        count
+    }
+
+    /// Restore review tracking after undoing a whole-file revert.
+    pub fn restore_reverted_file(
+        &mut self,
+        terminal_id: &str,
+        rel_path: &str,
+        baseline: Option<String>,
+        restored_content: &str,
+    ) {
+        let st = self.by_terminal.entry(terminal_id.to_string()).or_default();
+        if baseline.as_deref() == Some(restored_content) {
+            st.baselines.remove(rel_path);
+            st.modified.remove(rel_path);
+            return;
+        }
+        let status = if baseline.is_none() {
+            ReviewFileStatus::Created
+        } else {
+            ReviewFileStatus::Modified
+        };
+        st.baselines.insert(rel_path.to_string(), baseline.clone());
+        st.modified.insert(
+            rel_path.to_string(),
+            ReviewedFile {
+                rel_path: rel_path.to_string(),
+                status,
+                baseline,
+                last_modified_ms: now_ms(),
+            },
+        );
+    }
+
+    /// Restore a timeline moment's captured file snapshot back to disk atomically.
+    pub fn restore_event_snapshot(
+        &mut self,
+        terminal_id: &str,
+        project_root: &Path,
+        seq: u64,
+    ) -> Result<(String, String), String> {
+        let ev = self
+            .event_by_seq(terminal_id, seq)
+            .cloned()
+            .ok_or_else(|| format!("Timeline event #{seq} not found"))?;
+        let rel_path = match &ev.kind {
+            TimelineEventKind::Tool { rel_path, .. } => rel_path.clone(),
+            TimelineEventKind::DiskChange { rel_path } => Some(rel_path.clone()),
+            _ => None,
+        }
+        .ok_or_else(|| format!("Timeline #{seq} has no file path to restore"))?;
+        let content = ev
+            .snapshot_content
+            .ok_or_else(|| format!("Timeline #{seq} has no file snapshot to restore"))?;
+        let validated = validate_rel_path(&rel_path).map_err(|e| e.to_string())?;
+        reject_symlinks_under(project_root, &validated)?;
+        self.capture_baseline_if_missing(terminal_id, project_root, &rel_path);
+        let full = project_root.join(&validated);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        durable_atomic_write(&full, content.as_bytes()).map_err(|e| e.to_string())?;
+        self.record_disk_change(terminal_id, project_root, &rel_path);
+        Ok((rel_path, content))
+    }
+
     /// Revert an entire reviewed file back to its pre-run baseline (or remove it if newly created).
     pub fn revert_file(
         &mut self,
@@ -433,7 +574,30 @@ impl TimelineReviewStore {
         project_root: &Path,
         rel_path: &str,
     ) -> Result<FileRevertOutcome, String> {
-        let full = project_root.join(validate_rel_path(rel_path).map_err(|e| e.to_string())?);
+        self.revert_file_checked(terminal_id, project_root, rel_path, None)
+    }
+
+    /// Fail-closed file revert verifying no symlinks, inode stability, and expected disk digest.
+    pub fn revert_file_checked(
+        &mut self,
+        terminal_id: &str,
+        project_root: &Path,
+        rel_path: &str,
+        expected_disk_sha: Option<&str>,
+    ) -> Result<FileRevertOutcome, String> {
+        let validated = validate_rel_path(rel_path).map_err(|e| e.to_string())?;
+        reject_symlinks_under(project_root, &validated)?;
+        let full = project_root.join(&validated);
+        let (previous_disk, disk_bytes) = read_verified_file(&full)?;
+        if let Some(expected) = expected_disk_sha {
+            let actual = content_sha256_hex(disk_bytes.as_deref().unwrap_or(b""));
+            if actual != expected {
+                return Err(
+                    "File changed on disk since review opened; refresh before reverting"
+                        .to_string(),
+                );
+            }
+        }
         let st = self
             .by_terminal
             .get_mut(terminal_id)
@@ -443,8 +607,7 @@ impl TimelineReviewStore {
             .get(rel_path)
             .cloned()
             .ok_or_else(|| format!("no baseline captured for {rel_path}"))?;
-        let previous_disk = read_bounded_utf8(&full);
-        match baseline {
+        match &baseline {
             Some(orig) => {
                 if let Some(parent) = full.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -462,6 +625,7 @@ impl TimelineReviewStore {
         Ok(FileRevertOutcome {
             rel_path: rel_path.to_string(),
             previous_disk,
+            baseline,
         })
     }
 }
@@ -492,6 +656,56 @@ fn normalize_project_rel(project_root: &Path, raw: &str) -> Option<String> {
     Some(s)
 }
 
+fn reject_symlinks_under(project_root: &Path, validated_rel: &Path) -> Result<(), String> {
+    let mut cur = project_root.to_path_buf();
+    for comp in validated_rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing to traverse or overwrite symlink: {}",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn read_verified_file(path: &Path) -> Result<(Option<String>, Option<Vec<u8>>), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(e) => return Err(e.to_string()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing to revert symlink: {}", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("Target is not a regular file: {}", path.display()));
+    }
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return Err("File replaced concurrently during revert check".to_string());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let text = if bytes.len() <= MAX_SNAPSHOT_BYTES {
+        String::from_utf8(bytes.clone()).ok()
+    } else {
+        None
+    };
+    Ok((text, Some(bytes)))
+}
+
 fn read_bounded_utf8(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() as usize > MAX_SNAPSHOT_BYTES {
@@ -508,143 +722,5 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_root(label: &str) -> PathBuf {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("selt-timeline-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn sidecar_lifecycle_captures_baseline_snapshot_and_supports_hunk_and_file_revert() {
-        let root = temp_root("lifecycle");
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("src/app.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
-
-        let mut store = TimelineReviewStore::new();
-        store.record_sidecar_event(
-            Some(&root),
-            &SidecarEvent {
-                terminal_id: "term-1".into(),
-                generation: 1,
-                kind: SidecarEventKind::AgentStart {
-                    run_id: Some("run-1".into()),
-                },
-            },
-        );
-        store.record_sidecar_event(
-            Some(&root),
-            &SidecarEvent {
-                terminal_id: "term-1".into(),
-                generation: 1,
-                kind: SidecarEventKind::ToolStart {
-                    name: "edit_file".into(),
-                    path: Some("src/app.rs".into()),
-                },
-            },
-        );
-
-        // Tool modifies file on disk.
-        let edited = "fn a() { 1 }\nfn b() {}\nfn c() { 3 }\n";
-        fs::write(root.join("src/app.rs"), edited).unwrap();
-        store.record_sidecar_event(
-            Some(&root),
-            &SidecarEvent {
-                terminal_id: "term-1".into(),
-                generation: 1,
-                kind: SidecarEventKind::ToolEnd {
-                    name: "edit_file".into(),
-                    ok: true,
-                    path: Some("src/app.rs".into()),
-                },
-            },
-        );
-
-        assert_eq!(store.events_for("term-1").len(), 2);
-        assert_eq!(store.modified_count("term-1"), 1);
-        let (_, _, hunks) = store.hunks_for_file("term-1", &root, "src/app.rs").unwrap();
-        assert_eq!(hunks.len(), 2);
-
-        // Accept first hunk -> baseline advances, still 1 hunk left.
-        let acc = store
-            .accept_hunk("term-1", "src/app.rs", edited, &hunks[0].spec)
-            .unwrap();
-        assert!(!acc.fully_accepted);
-        let (_, cur2, hunks2) = store.hunks_for_file("term-1", &root, "src/app.rs").unwrap();
-        assert_eq!(hunks2.len(), 1);
-
-        // Revert remaining hunk -> disk matches accepted baseline, review entry cleared.
-        let rev = store
-            .revert_hunk("term-1", &root, "src/app.rs", &cur2, &hunks2[0].spec)
-            .unwrap();
-        assert!(rev.fully_reverted);
-        assert_eq!(store.modified_count("term-1"), 0);
-        assert_eq!(
-            fs::read_to_string(root.join("src/app.rs")).unwrap(),
-            "fn a() { 1 }\nfn b() {}\nfn c() {}\n"
-        );
-
-        // Newly created file revert removes the file and returns previous content for Undo.
-        store.capture_baseline_if_missing("term-1", &root, "src/new.rs");
-        fs::write(root.join("src/new.rs"), "pub const X: i32 = 1;\n").unwrap();
-        store.record_sidecar_event(
-            Some(&root),
-            &SidecarEvent {
-                terminal_id: "term-1".into(),
-                generation: 1,
-                kind: SidecarEventKind::ToolEnd {
-                    name: "write_file".into(),
-                    ok: true,
-                    path: Some("src/new.rs".into()),
-                },
-            },
-        );
-        assert_eq!(
-            store.reviewed_file("term-1", "src/new.rs").unwrap().status,
-            ReviewFileStatus::Created
-        );
-        let outcome = store.revert_file("term-1", &root, "src/new.rs").unwrap();
-        assert_eq!(
-            outcome.previous_disk.as_deref(),
-            Some("pub const X: i32 = 1;\n")
-        );
-        assert!(!root.join("src/new.rs").exists());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn timeline_evicts_oldest_past_400_cap_and_steps_clamped() {
-        let mut store = TimelineReviewStore::new();
-        for i in 0..420 {
-            store.record_sidecar_event(
-                None,
-                &SidecarEvent {
-                    terminal_id: "term-1".into(),
-                    generation: 1,
-                    kind: SidecarEventKind::ToolEnd {
-                        name: format!("tool-{i}"),
-                        ok: true,
-                        path: None,
-                    },
-                },
-            );
-        }
-        let evs = store.events_for("term-1");
-        assert_eq!(evs.len(), MAX_TIMELINE_EVENTS);
-        assert_eq!(evs.first().unwrap().seq, 21);
-        assert_eq!(evs.last().unwrap().seq, 420);
-        assert_eq!(step_timeline_index(3, 0, -1), None);
-        assert_eq!(step_timeline_index(3, 0, 1), Some(1));
-        assert_eq!(step_timeline_index(3, 2, 1), None);
-    }
-}
+#[path = "timeline_tests.rs"]
+mod tests;
