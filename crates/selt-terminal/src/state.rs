@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use selt_runtime::activity::ActivityReducer;
 use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
-use selt_runtime::sidecar::{SidecarEventKind, SidecarTailer};
+use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind, SidecarTailer};
 use selt_runtime::terminal::{PtyEvent, PtySession, PtySpawnSpec, default_shell};
 
 use crate::emulator::{EmulatorEvent, TerminalEmulator};
@@ -82,6 +82,7 @@ pub struct TerminalManager {
     last_active_by_project: HashMap<String, String>,
     restored_projects: HashSet<String>,
     pending_edited_paths: Vec<PathBuf>,
+    pending_sidecar_events: Vec<SidecarEvent>,
     pub(crate) last_viewport_px: Option<(f32, f32)>,
     pending_resize_px: Option<(f32, f32)>,
     last_pty_resize_at: Option<Instant>,
@@ -113,6 +114,7 @@ impl TerminalManager {
             last_active_by_project: HashMap::new(),
             restored_projects: HashSet::new(),
             pending_edited_paths: Vec::new(),
+            pending_sidecar_events: Vec::new(),
             last_viewport_px: None,
             pending_resize_px: None,
             last_pty_resize_at: None,
@@ -500,6 +502,10 @@ impl TerminalManager {
         }
     }
 
+    pub fn take_sidecar_events(&mut self) -> Vec<SidecarEvent> {
+        std::mem::take(&mut self.pending_sidecar_events)
+    }
+
     pub fn grid_size_for_pixels(&self, width_px: f32, height_px: f32) -> (u16, u16) {
         let (cell_w, line_h) = self.cell_metrics();
         let cols = ((width_px - 24.0).max(16.0) / cell_w).floor() as u16;
@@ -628,6 +634,7 @@ impl TerminalManager {
                     }
                 }
                 self.activity.apply_sidecar_event(&ev);
+                self.pending_sidecar_events.push(ev);
             }
         }
         changed

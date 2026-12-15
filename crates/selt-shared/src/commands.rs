@@ -432,6 +432,22 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
+        command: "open-review",
+        label: "Open Change Review",
+        category: CommandCategory::View,
+        description: "Review, accept, or revert agent file changes by hunk",
+        default_shortcut: "CmdOrCtrl+Shift+R",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
+        command: "timeline-replay",
+        label: "Toggle Timeline Replay",
+        category: CommandCategory::View,
+        description: "Replay or stop replaying the active terminal session timeline",
+        default_shortcut: "",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
         command: "open-settings",
         label: "Open settings",
         category: CommandCategory::Settings,
@@ -462,7 +478,7 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 51);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 53);
         assert!(
             COMMAND_DEFINITIONS
                 .iter()

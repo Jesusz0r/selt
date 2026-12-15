@@ -9,5 +9,6 @@ pub mod permissions;
 pub mod plan_task;
 pub mod preferences;
 pub mod project_keys;
+pub mod review_hunk;
 pub mod subagent_wire;
 pub mod web_preview;

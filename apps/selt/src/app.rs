@@ -15,6 +15,7 @@ use selt_runtime::leases::LeaseManager;
 use selt_runtime::lsp::{LspDiagnosticSeverity, LspManager};
 use selt_runtime::preview::WebPreviewManager;
 use selt_runtime::roster::TerminalRosterStore;
+use selt_runtime::timeline::TimelineReviewStore;
 use selt_runtime::watcher::ProjectWatcher;
 use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_rel_path};
 use selt_shared::preferences::{AppPreferences, default_app_preferences};
@@ -26,8 +27,10 @@ use crate::explorer_content::ExplorerContentState;
 use crate::explorer_kbd::ExplorerKbdState;
 use crate::explorer_ops::{DeleteTarget, ExplorerClipboard, RenameTarget};
 use crate::palette::PaletteState;
+use crate::review_panel::ReviewUiState;
 use crate::settings::SettingsTab;
 use crate::terminal_chooser::TerminalChooserState;
+use crate::timeline_bar::TimelineUiState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ToastNotice {
@@ -62,6 +65,9 @@ pub(crate) struct AppState {
     pub(crate) lsp: LspManager,
     pub(crate) editor: EditorState,
     pub(crate) terminals: TerminalManager,
+    pub(crate) timeline: TimelineReviewStore,
+    pub(crate) timeline_ui: TimelineUiState,
+    pub(crate) review_ui: ReviewUiState,
     pub(crate) active_branch: Option<String>,
     pub(crate) cached_tree: Vec<TreeNode>,
     pub(crate) explorer_filter: TextEdit,
@@ -136,6 +142,9 @@ impl AppState {
             lsp: LspManager::new(None),
             editor: EditorState::default(),
             terminals: TerminalManager::new(Some(events_dir)),
+            timeline: TimelineReviewStore::new(),
+            timeline_ui: TimelineUiState::default(),
+            review_ui: ReviewUiState::default(),
             active_branch: None,
             cached_tree: Vec::new(),
             explorer_filter: TextEdit::new(""),
@@ -487,15 +496,28 @@ impl AppState {
             .unwrap_or_default();
         if !fs_events.is_empty() {
             let active = self.active_root();
+            let active_run_tid = self.terminals.active_tab().and_then(|t| {
+                self.terminals
+                    .activity
+                    .activity_for(&t.id)
+                    .is_some_and(|a| a.run_active)
+                    .then(|| t.id.clone())
+            });
             for ev in fs_events {
-                if active.as_ref() == Some(&ev.project_root)
-                    && let Ok(text) =
+                if active.as_ref() == Some(&ev.project_root) {
+                    if let Ok(text) =
                         WorkspaceManager::read_text_file(&ev.project_root, &ev.rel_path)
-                {
-                    self.editor.apply_disk_change(&ev.rel_path, &text);
+                    {
+                        self.editor.apply_disk_change(&ev.rel_path, &text);
+                    }
+                    if let Some(tid) = active_run_tid.as_deref() {
+                        self.timeline
+                            .record_disk_change(tid, &ev.project_root, &ev.rel_path);
+                    }
                 }
             }
             self.refresh_tree();
+            self.refresh_review_hunks();
             changed = true;
         }
 
@@ -532,8 +554,17 @@ impl AppState {
             changed = true;
         }
         if self.terminals.poll() {
+            let active_root = self.active_root();
+            for ev in self.terminals.take_sidecar_events() {
+                self.timeline
+                    .record_sidecar_event(active_root.as_deref(), &ev);
+            }
             self.apply_agent_edited_paths();
+            self.refresh_review_hunks();
             self.sync_attention_notifications();
+            changed = true;
+        }
+        if self.step_timeline_replay() {
             changed = true;
         }
         if let Some(rx) = &self.github_intake_rx

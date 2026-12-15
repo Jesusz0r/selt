@@ -15,12 +15,14 @@ mod menu;
 mod palette;
 mod palette_view;
 mod preview;
+mod review_panel;
 mod scenes;
 mod settings;
 mod settings_tabs;
 mod terminal_chooser;
 mod terminal_images;
 mod theme;
+mod timeline_bar;
 mod topbar;
 
 #[cfg(test)]
@@ -29,6 +31,8 @@ mod tests;
 mod tests_p2c;
 #[cfg(test)]
 mod tests_parity;
+#[cfg(test)]
+mod tests_review;
 
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, row};
 use selt_editor::view::editor_pane;
@@ -50,7 +54,9 @@ use layout::{
 use menu::{attach_native_menus, matches_chord};
 use palette::{PaletteMode, palette_overlay};
 use preview::{PreviewProps, web_preview_pane};
+use review_panel::review_pane;
 use theme::palette;
+use timeline_bar::timeline_strip;
 use topbar::{TOPBAR_HEIGHT, TopbarProps, topbar, topbar_popovers};
 
 fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -122,7 +128,22 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     let term_el = if state.show_terminal || state.terminal_fullscreen {
-        Some(terminal_pane(state, state.prefs.theme, &terminal_hooks()))
+        let pane = terminal_pane(state, state.prefs.theme, &terminal_hooks());
+        if !state.terminal_fullscreen
+            && let Some(strip) = timeline_strip(state, p)
+        {
+            Some(
+                col()
+                    .w_full()
+                    .h_full()
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .child(col().w_full().grow(1.0).min_h(0.0).child(pane))
+                    .child(strip),
+            )
+        } else {
+            Some(pane)
+        }
     } else {
         None
     };
@@ -142,6 +163,8 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             p,
             &preview_hooks(),
         ))
+    } else if state.review_ui.open {
+        Some(review_pane(state, p))
     } else if state.show_editor {
         Some(editor_pane(state, state.prefs.theme, &editor_hooks()))
     } else {
@@ -165,30 +188,40 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
     if state.terminal_fullscreen {
         if let Some(t) = term_el {
-            panes = panes.child(wrap_split_pane(is_horizontal, 100.0, t));
+            panes = panes.child(wrap_split_pane("split-term-full", is_horizontal, 100.0, t));
         }
     } else {
         let ratio = state.split_ratio.clamp(0.20, 0.80);
         match (term_el, ed_el) {
             (Some(t), Some(e)) => {
-                let (first_el, second_el) = match state.terminals.layout {
-                    TerminalLayout::Left | TerminalLayout::Top => (t, e),
-                    TerminalLayout::Right | TerminalLayout::Bottom => (e, t),
+                let (first_key, first_el, second_key, second_el) = match state.terminals.layout {
+                    TerminalLayout::Left | TerminalLayout::Top => {
+                        ("split-term", t, "split-right", e)
+                    }
+                    TerminalLayout::Right | TerminalLayout::Bottom => {
+                        ("split-right", e, "split-term", t)
+                    }
                 };
                 panes = panes
-                    .child(wrap_split_pane(is_horizontal, ratio * 100.0, first_el))
+                    .child(wrap_split_pane(
+                        first_key,
+                        is_horizontal,
+                        ratio * 100.0,
+                        first_el,
+                    ))
                     .child(main_split_divider(is_horizontal, p))
                     .child(wrap_split_pane(
+                        second_key,
                         is_horizontal,
                         (1.0 - ratio) * 100.0,
                         second_el,
                     ));
             }
             (Some(t), None) => {
-                panes = panes.child(wrap_split_pane(is_horizontal, 100.0, t));
+                panes = panes.child(wrap_split_pane("split-term", is_horizontal, 100.0, t));
             }
             (None, Some(e)) => {
-                panes = panes.child(wrap_split_pane(is_horizontal, 100.0, e));
+                panes = panes.child(wrap_split_pane("split-right", is_horizontal, 100.0, e));
             }
             (None, None) => {}
         }
@@ -264,6 +297,7 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
     ("mod+alt+a", "attention"),
     ("mod+shift+f", "fullscreen"),
     ("mod+shift+l", "open-web-preview"),
+    ("mod+shift+r", "open-review"),
     ("mod+shift+e", "toggle-terminal"),
     ("mod+e", "toggle-editor"),
     ("mod+b", "toggle-explorer"),
@@ -319,6 +353,15 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         }
         if state.new_entry_kind.is_some() {
             state.new_entry_kind = None;
+            return true;
+        }
+        if state.timeline_ui.replaying {
+            state.timeline_ui.replaying = false;
+            state.timeline_ui.last_replay_step = None;
+            return true;
+        }
+        if state.review_ui.open && state.active_pane != ActivePane::Terminal {
+            state.close_review_pane();
             return true;
         }
         if state.terminal_fullscreen {

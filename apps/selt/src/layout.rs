@@ -65,8 +65,13 @@ pub(crate) fn main_split_divider(is_horizontal: bool, p: SeltPalette) -> El {
     }
 }
 
-pub(crate) fn wrap_split_pane(is_horizontal: bool, weight: f32, pane: El) -> El {
-    let base = row().grow(weight).min_w(0.0).min_h(0.0).child(pane);
+pub(crate) fn wrap_split_pane(key: &'static str, is_horizontal: bool, weight: f32, pane: El) -> El {
+    let base = row()
+        .key(key)
+        .grow(weight)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(pane);
     if is_horizontal {
         base.h_full()
     } else {
