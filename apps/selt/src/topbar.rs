@@ -3,11 +3,10 @@
 
 use std::rc::Rc;
 
+use crate::notifications::AttentionEntry;
+use crate::theme::SeltPalette;
 use rune::tok::{TextStyle, type_};
 use rune::{ChromeInsets, Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
-use selt_runtime::activity::AttentionItem;
-
-use crate::theme::SeltPalette;
 
 pub const TOPBAR_HEIGHT: f32 = 42.0;
 
@@ -34,9 +33,10 @@ pub struct TopbarProps<'a> {
     pub show_preview: bool,
     pub show_editor: bool,
     pub attention_count: usize,
-    pub attention_items: &'a [AttentionItem],
+    pub attention_items: &'a [AttentionEntry],
     pub attention_open: bool,
     pub settings_open: bool,
+    pub omnibar_shortcut: String,
 }
 
 fn icon_btn<S: 'static>(
@@ -157,7 +157,12 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .radius(5.0)
                 .fill(p.bg_raised)
                 .border(1.0, p.border)
-                .child(text("⌘K").font(mono).color(p.text_dim).a11y_hidden()),
+                .child(
+                    text(props.omnibar_shortcut.clone())
+                        .font(mono)
+                        .color(p.text_dim)
+                        .a11y_hidden(),
+                ),
         );
 
     let has_attention = props.attention_count > 0;
@@ -309,6 +314,10 @@ pub fn topbar_popovers<S: 'static>(
         for (idx, item) in props.attention_items.iter().enumerate() {
             let tid = item.terminal_id.clone();
             let on_focus = hooks.on_focus_attention_terminal.clone();
+            let header_line = format!(
+                "{} · {} ({})",
+                item.project_name, item.title, item.terminal_id
+            );
             list = list.child(
                 col()
                     .key(format!("attention-item-{idx}"))
@@ -324,7 +333,7 @@ pub fn topbar_popovers<S: 'static>(
                     .border(1.0, p.border)
                     .on_press(move |s: &mut S, tx: &mut Tx| on_focus(s, tid.clone(), tx))
                     .child(
-                        text(item.terminal_id.clone())
+                        text(header_line)
                             .font(TextStyle::new(11.0, 600.0).mono())
                             .color(p.yellow)
                             .a11y_hidden(),

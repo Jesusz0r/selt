@@ -80,6 +80,36 @@ pub(crate) fn attach_native_menus(app: App<AppState>) -> App<AppState> {
             Some("mod+alt+s"),
             |s, tx| s.run_command("save-all", tx),
         ))
+        .menu_item(MenuItem::separator().menu("File"))
+        .menu_item(cmd_item(
+            "menu-rename",
+            "Rename",
+            Some("File"),
+            None,
+            |s, tx| s.run_command("rename", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-delete",
+            "Delete",
+            Some("File"),
+            None,
+            |s, tx| s.run_command("delete", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-refresh",
+            "Refresh Explorer",
+            Some("File"),
+            None,
+            |s, tx| s.run_command("refresh", tx),
+        ))
+        .menu_item(MenuItem::separator().menu("File"))
+        .menu_item(cmd_item(
+            "menu-close-window",
+            "Close Window",
+            Some("File"),
+            Some("mod+w"),
+            |s, tx| s.run_command("close-window", tx),
+        ))
         // Edit menu
         .menu_item(cmd_item(
             "menu-undo",
@@ -161,6 +191,13 @@ pub(crate) fn attach_native_menus(app: App<AppState>) -> App<AppState> {
             Some("mod+period"),
             |s, tx| s.run_command("abort-terminal", tx),
         ))
+        .menu_item(cmd_item(
+            "menu-toggle-thinking",
+            "Toggle Thinking",
+            Some("Terminal"),
+            Some("mod+shift+h"),
+            |s, tx| s.run_command("toggle-thinking", tx),
+        ))
         .menu_item(MenuItem::separator().menu("Terminal"))
         .menu_item(cmd_item(
             "menu-find-terminal",
@@ -204,6 +241,20 @@ pub(crate) fn attach_native_menus(app: App<AppState>) -> App<AppState> {
             Some("View"),
             Some("mod+alt+f"),
             |s, tx| s.run_command("content-search", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-session-search",
+            "Search Sessions…",
+            Some("View"),
+            Some("mod+shift+p"),
+            |s, tx| s.run_command("session-search", tx),
+        ))
+        .menu_item(cmd_item(
+            "menu-import-github",
+            "Import from GitHub Issue / PR…",
+            Some("View"),
+            None,
+            |s, tx| s.run_command("import-github", tx),
         ))
         .menu_item(MenuItem::separator().menu("View"))
         .menu_item(cmd_item(
@@ -354,8 +405,10 @@ mod tests {
         for s in menu_shortcuts {
             assert!(Shortcut::from_str(s).is_ok(), "invalid Shortcut: {s}");
         }
-        for &(chord, _) in crate::GLOBAL_KEY_COMMANDS {
-            assert!(Chord::from_str(chord).is_ok(), "invalid Chord: {chord}");
+        for def in selt_shared::commands::COMMAND_DEFINITIONS {
+            if let Some(chord) = crate::shortcuts::electron_to_rune_chord(def.default_shortcut) {
+                assert!(Chord::from_str(&chord).is_ok(), "invalid Chord: {chord}");
+            }
         }
         for n in 1..=9 {
             assert!(Chord::from_str(&format!("ctrl+{n}")).is_ok());

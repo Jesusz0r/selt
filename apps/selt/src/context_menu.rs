@@ -28,7 +28,11 @@ pub(crate) enum ContextAction {
     TabPin(usize),
     TabClose(usize),
     TabCloseOthers(usize),
+    TabCloseLeft(usize),
+    TabCloseRight(usize),
+    TabCloseAll,
     TabCopyPath(usize),
+    TabCopyFullPath(usize),
     PreviewCopy,
     PreviewCut,
     PreviewPaste,
@@ -50,6 +54,7 @@ pub(crate) enum ContextAction {
     ExplorerCopyAbsPath(String),
     ExplorerToggleMine(String),
     ExplorerReveal(String),
+    ExplorerCopyRootPath,
     ExplorerRefresh,
 }
 
@@ -253,11 +258,39 @@ pub(crate) fn editor_tab_context_menu(
         ContextAction::TabCloseOthers(idx),
     ));
     items.push(item(
+        "Close to the Left",
+        None,
+        idx == 0,
+        false,
+        ContextAction::TabCloseLeft(idx),
+    ));
+    items.push(item(
+        "Close to the Right",
+        None,
+        idx + 1 >= tab_count,
+        false,
+        ContextAction::TabCloseRight(idx),
+    ));
+    items.push(item(
+        "Close All",
+        None,
+        tab_count == 0,
+        false,
+        ContextAction::TabCloseAll,
+    ));
+    items.push(item(
         "Copy Relative Path",
         None,
         false,
         true,
         ContextAction::TabCopyPath(idx),
+    ));
+    items.push(item(
+        "Copy Path",
+        None,
+        false,
+        false,
+        ContextAction::TabCopyFullPath(idx),
     ));
     ContextMenuState { x, y, items }
 }
@@ -480,7 +513,20 @@ pub(crate) fn explorer_root_context_menu(can_paste: bool, x: f32, y: f32) -> Con
                 false,
                 ContextAction::ExplorerPaste(String::new()),
             ),
-            item("Refresh", None, false, true, ContextAction::ExplorerRefresh),
+            item(
+                "Copy Path",
+                None,
+                false,
+                true,
+                ContextAction::ExplorerCopyRootPath,
+            ),
+            item(
+                "Refresh",
+                None,
+                false,
+                false,
+                ContextAction::ExplorerRefresh,
+            ),
         ],
     }
 }
@@ -614,9 +660,19 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
         ContextAction::TabPin(idx) => state.editor.pin_tab(idx),
         ContextAction::TabClose(idx) => state.close_editor_tab(idx),
         ContextAction::TabCloseOthers(idx) => state.close_other_editor_tabs(idx),
+        ContextAction::TabCloseLeft(idx) => state.request_close_tabs_left(idx),
+        ContextAction::TabCloseRight(idx) => state.request_close_tabs_right(idx),
+        ContextAction::TabCloseAll => state.request_close_all_tabs(),
         ContextAction::TabCopyPath(idx) => {
             if let Some(tab) = state.editor.tabs.get(idx) {
                 tx.copy(tab.rel_path.clone());
+            }
+        }
+        ContextAction::TabCopyFullPath(idx) => {
+            if let Some(tab) = state.editor.tabs.get(idx)
+                && let Some(root) = state.active_root()
+            {
+                tx.copy(root.join(&tab.rel_path).to_string_lossy().to_string());
             }
         }
         ContextAction::PreviewCopy => state.send_preview_edit_action(PreviewEditAction::Copy),
@@ -689,6 +745,11 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
         }
         ContextAction::ExplorerToggleMine(rel_path) => state.explorer_toggle_mine(&rel_path),
         ContextAction::ExplorerReveal(rel_path) => state.explorer_reveal_in_os(&rel_path),
+        ContextAction::ExplorerCopyRootPath => {
+            if let Some(root) = state.active_root() {
+                tx.copy(root.to_string_lossy().into_owned());
+            }
+        }
         ContextAction::ExplorerRefresh => state.refresh_tree(),
     }
 }

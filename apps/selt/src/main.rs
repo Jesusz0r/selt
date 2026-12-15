@@ -13,23 +13,29 @@ mod explorer_ops;
 mod hooks;
 mod layout;
 mod menu;
+mod notifications;
 mod palette;
 mod palette_view;
 mod plan_board_panel;
 mod preview;
+mod preview_ops;
 mod review_panel;
 mod scenes;
 mod settings;
 mod settings_tabs;
+mod shortcuts;
 mod terminal_chooser;
 mod terminal_images;
 mod theme;
 mod timeline_bar;
 mod topbar;
+mod unsaved;
 mod worldlines_panel;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_block_a;
 #[cfg(test)]
 mod tests_checks;
 #[cfg(test)]
@@ -77,13 +83,25 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = palette(state.prefs.theme);
     cx.caption_color(p.text);
     let chrome_insets = cx.chrome_insets();
-    let attention_items = state.terminals.activity.attention_items();
-    let working_count = state.terminals.activity.working_count();
+    let attention_items = notifications::collect_attention_entries(state);
+    let project_counts: Vec<(usize, usize)> = state
+        .workspace
+        .projects()
+        .iter()
+        .map(|proj| notifications::project_work_counts(state, &proj.storage_key, &attention_items))
+        .collect();
+    let general_counts =
+        notifications::project_work_counts(state, unsaved::GENERAL_WORKSPACE_KEY, &attention_items);
     let project_name = state
         .workspace
         .active_project()
-        .map(|proj| proj.name.as_str());
+        .map(|proj| proj.name.as_str())
+        .or(Some("General"));
     let active_file = state.editor.active_tab().map(|tab| tab.rel_path.as_str());
+    let omnibar_shortcut = shortcuts::format_platform_shortcut(shortcuts::effective_shortcut(
+        &state.prefs,
+        "command-palette",
+    ));
 
     let tb_props = TopbarProps {
         chrome_insets,
@@ -96,6 +114,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         attention_items: &attention_items,
         attention_open: state.attention_open,
         settings_open: state.settings_open,
+        omnibar_shortcut,
     };
     let tb_hooks = topbar_hooks();
 
@@ -121,8 +140,8 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             pending_delete: state.pending_delete.as_ref(),
             cut_rel_path,
             tree: &state.cached_tree,
-            attention_count: attention_items.len(),
-            working_count,
+            project_counts: &project_counts,
+            general_counts,
         };
         let ex_hooks = explorer_hooks();
         workspace = workspace.child(project_rail(&ex_props, p, &ex_hooks));
@@ -277,6 +296,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 attention_items: tb_props.attention_items,
                 attention_open: tb_props.attention_open,
                 settings_open: tb_props.settings_open,
+                omnibar_shortcut: tb_props.omnibar_shortcut.clone(),
             },
             p,
             &tb_hooks,
@@ -292,11 +312,16 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(modal) = settings::settings_overlay(state, p) {
         root = root.child(modal);
     }
-    if let Some(overlay) = palette_overlay(&state.palette, p, &palette_hooks()) {
+    if let Some(overlay) =
+        palette_overlay(&state.palette, &state.prefs.shortcuts, p, &palette_hooks())
+    {
         root = root.child(overlay);
     }
     if let Some(chooser) = terminal_chooser::terminal_chooser_overlay(state, p) {
         root = root.child(chooser);
+    }
+    if let Some(unsaved) = unsaved::unsaved_confirm_overlay(state, p) {
+        root = root.child(unsaved);
     }
     if let Some(menu) = &state.context_menu {
         root = root.child(context_menu_overlay(menu, state.window_span, p));
@@ -304,43 +329,17 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
-pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
-    ("mod+comma", "open-settings"),
-    ("mod+o", "open-folder"),
-    ("mod+alt+shift+n", "new-folder"),
-    ("mod+alt+n", "new-file"),
-    ("mod+alt+s", "save-all"),
-    ("mod+s", "save"),
-    ("mod+k", "command-palette"),
-    ("mod+shift+p", "session-search"),
-    ("mod+p", "quick-open"),
-    ("mod+alt+f", "content-search"),
-    ("mod+alt+a", "attention"),
-    ("mod+shift+f", "fullscreen"),
-    ("mod+shift+l", "open-web-preview"),
-    ("mod+shift+r", "open-review"),
-    ("mod+shift+v", "open-checks"),
-    ("mod+shift+b", "open-worldlines"),
-    ("mod+shift+m", "open-plan-board"),
-    ("mod+shift+e", "toggle-terminal"),
-    ("mod+e", "toggle-editor"),
-    ("mod+b", "toggle-explorer"),
-    ("mod+shift+t", "terminal.new_agent"),
-    ("mod+t", "new-terminal"),
-    ("mod+shift+w", "close-terminal"),
-    ("mod+shift+h", "toggle-thinking"),
-    ("mod+period", "abort-terminal"),
-    ("mod+f", "find"),
-    ("mod+shift+bracketright", "next-project"),
-    ("mod+shift+bracketleft", "previous-project"),
-    ("mod+equal", "zoom-in"),
-    ("mod+minus", "zoom-out"),
-    ("mod+0", "zoom-reset"),
-    ("ctrl+shift+tab", "previous-terminal"),
-    ("ctrl+tab", "next-terminal"),
-];
-
 fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.shortcut_recorder.command.is_some() {
+        return shortcuts::handle_shortcut_record_key(state, event);
+    }
+    if state.pending_unsaved.is_some() {
+        if matches!(event.key, Key::Escape) {
+            state.pending_unsaved = None;
+            return true;
+        }
+        return false;
+    }
     if state.terminal_chooser.open {
         return terminal_chooser::handle_chooser_key(state, event);
     }
@@ -407,21 +406,8 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         return false;
     }
 
-    for &(chord, cmd) in GLOBAL_KEY_COMMANDS {
-        if matches_chord(chord, event, tx) {
-            if !cfg!(target_os = "macos")
-                && chord == "mod+p"
-                && state.active_pane == ActivePane::Terminal
-                && state.show_terminal
-                && state.terminals.active_tab().is_some_and(|t| {
-                    matches!(t.kind, selt_terminal::state::TerminalTabKind::Agent { .. })
-                })
-            {
-                return false;
-            }
-            state.run_command(cmd, tx);
-            return true;
-        }
+    if shortcuts::dispatch_custom_shortcuts(state, event, tx) {
+        return true;
     }
     for n in 1..=9 {
         let chord = format!("ctrl+{n}");

@@ -231,6 +231,10 @@ impl TerminalManager {
         std::mem::take(&mut self.pending_edited_paths)
     }
 
+    pub fn queue_edited_path(&mut self, path: PathBuf) {
+        self.pending_edited_paths.push(path);
+    }
+
     pub fn spawn_shell(&mut self, cwd: PathBuf) -> Result<String, String> {
         self.spawn_shell_path(cwd, default_shell())
     }

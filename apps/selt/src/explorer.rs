@@ -34,6 +34,7 @@ pub struct ExplorerHooks<S: 'static> {
     pub on_open_folder_picked: ExplorerArgHook<S, std::path::PathBuf>,
     pub on_hide_explorer: ExplorerTxHook<S>,
     pub on_select_project: ExplorerArgHook<S, usize>,
+    pub on_select_general: ExplorerTxHook<S>,
     pub on_close_project: ExplorerArgHook<S, usize>,
     pub get_filter_mut: Rc<dyn Fn(&mut S) -> &mut TextEdit>,
     pub on_filter_change: ExplorerTxHook<S>,
@@ -68,8 +69,8 @@ pub struct ExplorerProps<'a> {
     pub pending_delete: Option<&'a DeleteTarget>,
     pub cut_rel_path: Option<&'a str>,
     pub tree: &'a [TreeNode],
-    pub attention_count: usize,
-    pub working_count: usize,
+    pub project_counts: &'a [(usize, usize)],
+    pub general_counts: (usize, usize),
 }
 
 fn header_icon_btn<S: 'static>(
@@ -174,14 +175,103 @@ fn inline_entry_card<S: 'static>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn rail_card<S: 'static>(
+    key: String,
+    a11y_label: String,
+    badge: String,
+    title: String,
+    subtitle: String,
+    working: usize,
+    attention: usize,
+    is_active: bool,
+    close_btn: Option<El>,
+    p: SeltPalette,
+    on_select: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let mono_small = TextStyle::new(9.5, 500.0).mono();
+    let mono_badge = TextStyle::new(9.5, 700.0).mono();
+    let card_bg = if is_active {
+        p.accent.alpha(0.10)
+    } else {
+        Color::TRANSPARENT
+    };
+    let card_border = if is_active {
+        p.accent.alpha(0.45)
+    } else {
+        p.border
+    };
+    let mut header = row().w_full().center_y().justify_between().gap(4.0).child(
+        text(title)
+            .font(TextStyle::new(12.0, 500.0))
+            .color(p.text)
+            .truncate()
+            .a11y_hidden(),
+    );
+    if let Some(btn) = close_btn {
+        header = header.child(btn);
+    }
+    row()
+        .key(key)
+        .role("button")
+        .label(a11y_label)
+        .checked(is_active)
+        .focusable(true)
+        .w_full()
+        .padding(8.0)
+        .gap(8.0)
+        .items_start()
+        .radius(8.0)
+        .fill(card_bg)
+        .hover(p.bg_hover)
+        .border(1.0, card_border)
+        .on_press(on_select)
+        .child(
+            el().size(22.0, 22.0)
+                .center()
+                .radius(6.0)
+                .fill(p.bg_raised)
+                .border(1.0, card_border)
+                .child(
+                    text(badge)
+                        .font(mono_badge)
+                        .color(if is_active { p.accent } else { p.text_dim })
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(header)
+                .child(
+                    text(subtitle)
+                        .font(mono_small)
+                        .color(p.text_dim)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(format!("{working} working · {attention} attention"))
+                        .font(mono_small)
+                        .color(if attention > 0 {
+                            p.yellow
+                        } else if working > 0 {
+                            p.accent
+                        } else {
+                            p.text_dim
+                        })
+                        .a11y_hidden(),
+                ),
+        )
+}
+
 pub fn project_rail<S: 'static>(
     props: &ExplorerProps<'_>,
     p: SeltPalette,
     hooks: &ExplorerHooks<S>,
 ) -> El {
-    let mono_small = TextStyle::new(9.5, 500.0).mono();
-    let mono_badge = TextStyle::new(9.5, 700.0).mono();
-
     let mut cards = col()
         .key("project-tabs")
         .w_full()
@@ -190,142 +280,50 @@ pub fn project_rail<S: 'static>(
         .gap(6.0)
         .scroll(ScrollSpec::default());
 
-    if props.projects.is_empty() {
-        cards = cards.child(
-            col()
-                .w_full()
-                .padding(8.0)
-                .gap(4.0)
-                .radius(8.0)
-                .fill(p.bg_raised)
-                .border(1.0, p.border)
-                .child(
-                    text("No project")
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(p.text_dim),
-                )
-                .child(
-                    text("Open a folder below")
-                        .font(mono_small)
-                        .color(p.text_dim),
-                ),
-        );
-    } else {
-        for (idx, proj) in props.projects.iter().enumerate() {
-            let is_active = props.active_project == Some(idx);
-            let on_select = hooks.on_select_project.clone();
-            let on_close = hooks.on_close_project.clone();
-            let working = if is_active { props.working_count } else { 0 };
-            let attention = if is_active { props.attention_count } else { 0 };
+    let (gw, ga) = props.general_counts;
+    let on_general = hooks.on_select_general.clone();
+    cards = cards.child(rail_card(
+        "project-general".into(),
+        "General workspace (No folder)".into(),
+        "GN".into(),
+        "General".into(),
+        "No folder".into(),
+        gw,
+        ga,
+        props.active_project.is_none(),
+        None,
+        p,
+        move |s: &mut S, tx: &mut Tx| on_general(s, tx),
+    ));
 
-            let card_bg = if is_active {
-                p.accent.alpha(0.10)
-            } else {
-                Color::TRANSPARENT
-            };
-            let card_border = if is_active {
-                p.accent.alpha(0.45)
-            } else {
-                p.border
-            };
-
-            let monogram = el()
-                .size(22.0, 22.0)
-                .center()
-                .radius(6.0)
-                .fill(p.bg_raised)
-                .border(
-                    1.0,
-                    if is_active {
-                        p.accent.alpha(0.45)
-                    } else {
-                        p.border
-                    },
-                )
-                .child(
-                    text(project_monogram(&proj.name))
-                        .font(mono_badge)
-                        .color(if is_active { p.accent } else { p.text_dim })
-                        .a11y_hidden(),
-                );
-
-            let meta_col = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(4.0)
-                        .child(
-                            text(proj.name.clone())
-                                .font(TextStyle::new(12.0, 500.0))
-                                .color(p.text)
-                                .truncate()
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            el().key(format!("close-project-{idx}"))
-                                .role("button")
-                                .label(format!("Close project {}", proj.name))
-                                .focusable(true)
-                                .size(16.0, 16.0)
-                                .center()
-                                .radius(4.0)
-                                .hover(p.bg_hover)
-                                .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-                                .child(
-                                    text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden(),
-                                ),
-                        ),
-                )
-                .child(
-                    text(proj.root.to_string_lossy().to_string())
-                        .font(mono_small)
-                        .color(p.text_dim)
-                        .truncate()
-                        .a11y_hidden(),
-                )
-                .child(
-                    col()
-                        .gap(2.0)
-                        .pt(2.0)
-                        .child(
-                            text(format!("{working} working"))
-                                .font(mono_small)
-                                .color(if working > 0 { p.accent } else { p.text_dim })
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            text(format!("{attention} attention"))
-                                .font(mono_small)
-                                .color(if attention > 0 { p.yellow } else { p.text_dim })
-                                .a11y_hidden(),
-                        ),
-                );
-
-            cards = cards.child(
-                row()
-                    .key(format!("project-tab-{idx}"))
-                    .role("button")
-                    .label(format!("Project {}", proj.name))
-                    .checked(is_active)
-                    .focusable(true)
-                    .w_full()
-                    .padding(8.0)
-                    .gap(8.0)
-                    .items_start()
-                    .radius(8.0)
-                    .fill(card_bg)
-                    .hover(p.bg_hover)
-                    .border(1.0, card_border)
-                    .on_press(move |s: &mut S, tx: &mut Tx| on_select(s, idx, tx))
-                    .child(monogram)
-                    .child(meta_col),
-            );
-        }
+    for (idx, proj) in props.projects.iter().enumerate() {
+        let on_select = hooks.on_select_project.clone();
+        let on_close = hooks.on_close_project.clone();
+        let (working, attention) = props.project_counts.get(idx).copied().unwrap_or((0, 0));
+        let close_btn = el()
+            .key(format!("close-project-{idx}"))
+            .role("button")
+            .label(format!("Close project {}", proj.name))
+            .focusable(true)
+            .size(16.0, 16.0)
+            .center()
+            .radius(4.0)
+            .hover(p.bg_hover)
+            .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
+            .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden());
+        cards = cards.child(rail_card(
+            format!("project-tab-{idx}"),
+            format!("Project {}", proj.name),
+            project_monogram(&proj.name),
+            proj.name.clone(),
+            proj.root.to_string_lossy().to_string(),
+            working,
+            attention,
+            props.active_project == Some(idx),
+            Some(close_btn),
+            p,
+            move |s: &mut S, tx: &mut Tx| on_select(s, idx, tx),
+        ));
     }
 
     let on_picked = hooks.on_open_folder_picked.clone();

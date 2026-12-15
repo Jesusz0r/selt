@@ -413,12 +413,19 @@ fn code_body<S: 'static>(
     } else {
         scroll_box.scroll_xy()
     };
-    scroll_box
+    let code_area = scroll_box
         .fill(p.bg)
-        .on_secondary_press(move |s: &mut S, press, tx| {
-            on_code_menu(s, press.x, press.y, tx);
-        })
-        .child(editor)
+        .on_secondary_press(move |s: &mut S, press, tx| on_code_menu(s, press.x, press.y, tx))
+        .child(editor);
+    let get_mut_jump = hooks.get_mut.clone();
+    crate::minimap::with_optional_minimap(
+        code_area,
+        state.show_minimap,
+        &edit.text,
+        &tab.diagnostics,
+        p,
+        move |s: &mut S, line| get_mut_jump(s).goto_line_col(line + 1, 1),
+    )
 }
 
 fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<S>) -> El {
@@ -775,21 +782,15 @@ mod tests {
         assert!(rt.find("editor-code-scroll").is_some());
         assert!(rt.find("editor-diagnostics").is_some());
 
-        let (wx, wy) = rt.find("editor-wrap-toggle").unwrap();
-        rt.pointer_down(wx, wy);
-        rt.pointer_up(wx, wy);
+        rt.click("editor-wrap-toggle");
         rt.frame(1.0 / 60.0);
         assert!(rt.state.editor.word_wrap);
 
-        let (dx, dy) = rt.find("editor-diff-toggle").unwrap();
-        rt.pointer_down(dx, dy);
-        rt.pointer_up(dx, dy);
+        rt.click("editor-diff-toggle");
         rt.frame(1.0 / 60.0);
         assert!(rt.find("editor-diff").is_some());
 
-        let (fx, fy) = rt.find("editor-find-toggle").unwrap();
-        rt.pointer_down(fx, fy);
-        rt.pointer_up(fx, fy);
+        rt.click("editor-find-toggle");
         rt.frame(1.0 / 60.0);
         assert!(rt.find("editor-find-bar").is_some());
         assert!(rt.find("editor-find-input").is_some());

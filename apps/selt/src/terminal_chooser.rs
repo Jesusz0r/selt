@@ -740,7 +740,12 @@ impl AppState {
             }
         }
 
-        let mut args = vec!["--cwd".to_string(), cwd.to_string_lossy().into_owned()];
+        let mut args = vec![
+            "--cwd".to_string(),
+            cwd.to_string_lossy().into_owned(),
+            "--permissions".to_string(),
+            self.prefs.default_permissions.as_str().to_string(),
+        ];
         if !self.prefs.show_thinking {
             args.push("--hide-thinking".to_string());
         }

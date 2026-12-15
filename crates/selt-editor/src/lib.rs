@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod kit;
+mod minimap;
 pub mod model;
 pub mod tabs;
 pub mod view;

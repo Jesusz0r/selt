@@ -16,6 +16,16 @@ pub enum AgentPermissionMode {
     Always,
 }
 
+impl AgentPermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Dangerous => "dangerous",
+            Self::Always => "always",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionRuleKind {
     Bash,

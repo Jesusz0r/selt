@@ -190,6 +190,7 @@ fn status_line(state: &PaletteState, item_count: usize) -> Option<(String, bool)
 
 pub fn palette_overlay<S: 'static>(
     state: &PaletteState,
+    shortcuts: &selt_shared::commands::ShortcutMap,
     p: SeltPalette,
     hooks: &PaletteHooks<S>,
 ) -> Option<El> {
@@ -282,7 +283,15 @@ pub fn palette_overlay<S: 'static>(
                 let cmd = def.command;
                 let on_run = hooks.on_run_command.clone();
                 let cat = category_label(def.category);
-                let shortcut = format_shortcut(def.default_shortcut);
+                let raw_sc = shortcuts
+                    .get(def.command)
+                    .map(String::as_str)
+                    .unwrap_or(def.default_shortcut);
+                let shortcut = if raw_sc.is_empty() {
+                    String::new()
+                } else {
+                    crate::shortcuts::format_platform_shortcut(raw_sc)
+                };
                 let detail = if shortcut.is_empty() {
                     cat.to_string()
                 } else {

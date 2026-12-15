@@ -71,31 +71,6 @@ impl AppState {
         }
     }
 
-    pub(crate) fn select_project_index(&mut self, idx: usize) {
-        if self.workspace.set_active(idx) {
-            self.expanded_dirs.clear();
-            self.explorer_kbd.reset();
-            self.explorer_content.clear();
-            self.close_review_pane();
-            self.plan_board_ui.tasks.clear();
-            self.refresh_detected_verify_command();
-            self.refresh_active_branch();
-            self.refresh_tree();
-            crate::terminal_chooser::sync_terminals_for_active_project(self);
-            let _ = self.workspace.save_preferences(&self.prefs);
-        }
-    }
-
-    pub(crate) fn cycle_project(&mut self, delta: isize) {
-        let len = self.workspace.projects().len();
-        if len <= 1 {
-            return;
-        }
-        let cur = self.workspace.active_index().unwrap_or(0) as isize;
-        let next = (cur + delta).rem_euclid(len as isize) as usize;
-        self.select_project_index(next);
-    }
-
     pub(crate) fn minimize_terminal(&mut self) {
         if self.terminal_fullscreen {
             self.terminal_fullscreen = false;
@@ -119,6 +94,7 @@ impl AppState {
         self.terminal_fullscreen = false;
         self.terminals.layout = layout;
         self.split_ratio = 0.50;
+        self.save_layout_prefs();
     }
 
     pub(crate) fn run_command(&mut self, cmd: &str, tx: &mut Tx) {
@@ -143,6 +119,7 @@ impl AppState {
             "toggle-explorer" => {
                 self.terminal_fullscreen = false;
                 self.show_explorer = !self.show_explorer;
+                self.save_layout_prefs();
             }
             "toggle-terminal" => {
                 self.terminal_fullscreen = false;
@@ -150,6 +127,7 @@ impl AppState {
                 if !self.show_terminal && !self.show_editor && !self.show_preview {
                     self.show_editor = true;
                 }
+                self.save_layout_prefs();
             }
             "toggle-editor" => {
                 self.terminal_fullscreen = false;
@@ -162,9 +140,41 @@ impl AppState {
                         self.show_terminal = true;
                     }
                 }
+                self.save_layout_prefs();
             }
             "save" => self.save_active_file(),
             "save-all" => self.save_all_files(),
+            "close-window" => self.request_close_window(tx),
+            "rename" => {
+                if let Some(rel) = self.explorer_kbd.selected_rel.clone() {
+                    let is_dir = self
+                        .cached_tree
+                        .iter()
+                        .find(|n| n.rel_path == rel)
+                        .is_some_and(|n| n.is_dir);
+                    self.start_rename_entry(&rel, is_dir, tx);
+                } else if let Some(tab) = self.editor.active_tab() {
+                    let rel = tab.rel_path.clone();
+                    self.start_rename_entry(&rel, false, tx);
+                }
+            }
+            "delete" => {
+                if let Some(rel) = self.explorer_kbd.selected_rel.clone() {
+                    let is_dir = self
+                        .cached_tree
+                        .iter()
+                        .find(|n| n.rel_path == rel)
+                        .is_some_and(|n| n.is_dir);
+                    self.request_delete_entry(&rel, is_dir);
+                }
+            }
+            "toggle-modified" => {
+                if self.review_ui.open {
+                    self.close_review_pane();
+                } else {
+                    self.open_review_for_active_terminal();
+                }
+            }
             "new-file" => self.start_new_entry_in(NewEntryKind::File, None, tx),
             "new-folder" => self.start_new_entry_in(NewEntryKind::Folder, None, tx),
             "next-project" => self.cycle_project(1),
@@ -419,20 +429,11 @@ impl AppState {
     }
 
     pub(crate) fn close_editor_tab(&mut self, idx: usize) {
-        if let Some((rel_path, language)) = self.editor.close_tab(idx)
-            && let Some(root) = self.active_root()
-        {
-            self.lsp.did_close(&root, &rel_path, &language);
-        }
+        self.request_close_editor_tab(idx);
     }
 
     pub(crate) fn close_other_editor_tabs(&mut self, keep_idx: usize) {
-        let closed = self.editor.close_other_tabs(keep_idx);
-        if let Some(root) = self.active_root() {
-            for (rel_path, language) in closed {
-                self.lsp.did_close(&root, &rel_path, &language);
-            }
-        }
+        self.request_close_other_editor_tabs(keep_idx);
     }
 
     pub(crate) fn send_preview_edit_action(&mut self, action: PreviewEditAction) {
@@ -770,7 +771,7 @@ impl AppState {
                 {
                     self.editor.apply_disk_change(&rel, &text);
                 }
-            } else {
+            } else if self.prefs.auto_open_agent_files {
                 self.open_file(&rel, true);
             }
             self.mark_plan_progress_for_path(&rel);

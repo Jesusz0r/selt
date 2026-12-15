@@ -330,11 +330,50 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
         CommandCategory::View,
         CommandCategory::Settings,
     ];
-    let mut root = col().w_full().gap(16.0).child(section_heading(
-        "Keyboard Shortcuts",
-        "All registered workbench commands and active key bindings.",
-        p,
-    ));
+    let header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(section_heading(
+            "Keyboard Shortcuts",
+            "Click any binding to record a new key chord; Backspace clears, Esc cancels.",
+            p,
+        ))
+        .child(
+            el().key("shortcut-restore-defaults")
+                .role("button")
+                .label("Restore default shortcuts")
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(6.0)
+                .fill(p.bg_raised)
+                .hover(p.bg_hover)
+                .border(1.0, p.border)
+                .on_press(|s: &mut AppState| crate::shortcuts::restore_default_shortcuts(s))
+                .child(
+                    text("Restore defaults")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(p.text_dim)
+                        .a11y_hidden(),
+                ),
+        );
+
+    let mut root = col().w_full().gap(14.0).child(header);
+    if let Some(msg) = &state.shortcut_recorder.feedback {
+        root = root.child(
+            el().key("shortcut-recorder-feedback")
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(p.accent.alpha(0.12))
+                .border(1.0, p.accent.alpha(0.45))
+                .child(text(msg.clone()).font(mono).color(p.accent)),
+        );
+    }
 
     for cat in categories {
         let mut group = col()
@@ -344,14 +383,12 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
         let mut has_rows = false;
         for def in COMMAND_DEFINITIONS.iter().filter(|d| d.category == cat) {
             has_rows = true;
-            let raw_sc = state
-                .prefs
-                .shortcuts
-                .get(def.command)
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(def.default_shortcut);
-            let display_sc = if raw_sc.is_empty() {
+            let cmd = def.command;
+            let is_recording = state.shortcut_recorder.command.as_deref() == Some(cmd);
+            let raw_sc = crate::shortcuts::effective_shortcut(&state.prefs, cmd);
+            let display_sc = if is_recording {
+                "Press a key…".to_string()
+            } else if raw_sc.is_empty() {
                 "—".to_string()
             } else {
                 format_shortcut(raw_sc)
@@ -366,7 +403,7 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
                     .gap(12.0)
                     .radius(rune::tok::radius::SM)
                     .fill(p.bg)
-                    .border(1.0, p.border)
+                    .border(1.0, if is_recording { p.accent } else { p.border })
                     .child(
                         col()
                             .grow(1.0)
@@ -385,17 +422,36 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
                             ),
                     )
                     .child(
-                        el().h(22.0)
+                        el().key(format!("shortcut-bind-{cmd}"))
+                            .role("button")
+                            .label(format!("Bind shortcut for {}", def.label))
+                            .focusable(true)
+                            .h(22.0)
                             .px(7.0)
                             .center()
                             .radius(5.0)
-                            .fill(p.bg_raised)
-                            .border(1.0, p.border)
-                            .child(text(display_sc).font(mono).color(if raw_sc.is_empty() {
-                                p.text_dim
+                            .fill(if is_recording {
+                                p.accent.alpha(0.18)
                             } else {
-                                p.accent
-                            })),
+                                p.bg_raised
+                            })
+                            .hover(p.bg_hover)
+                            .border(1.0, if is_recording { p.accent } else { p.border })
+                            .on_press(move |s: &mut AppState| {
+                                if s.shortcut_recorder.command.as_deref() == Some(cmd) {
+                                    s.shortcut_recorder.command = None;
+                                } else {
+                                    s.shortcut_recorder.command = Some(cmd.to_string());
+                                    s.shortcut_recorder.feedback = None;
+                                }
+                            })
+                            .child(text(display_sc).font(mono).color(
+                                if is_recording || !raw_sc.is_empty() {
+                                    p.accent
+                                } else {
+                                    p.text_dim
+                                },
+                            )),
                     ),
             );
         }

@@ -343,11 +343,86 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
         },
     );
 
-    let body_content = match state.settings_tab {
-        SettingsTab::General => general_tab(state, p),
-        SettingsTab::EditorTerminal => editor_terminal_tab(state, p),
-        SettingsTab::AgentAlerts => agent_alerts_tab(state, p),
-        SettingsTab::Shortcuts => shortcuts_tab(state, p),
+    let body_content = if let Some(err) = &state.prefs_load_error {
+        col()
+            .key("settings-prefs-error")
+            .w_full()
+            .gap(12.0)
+            .padding(14.0)
+            .radius(radius::MD)
+            .fill(p.red.alpha(0.12))
+            .border(1.0, p.red)
+            .child(
+                text("Preferences file could not be loaded")
+                    .font(TextStyle::new(13.0, 600.0))
+                    .color(p.red),
+            )
+            .child(
+                text(format!(
+                    "{err}. Edits are paused so your existing file is not overwritten."
+                ))
+                .font(TextStyle::new(11.5, 400.0))
+                .color(p.text),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        el().key("settings-prefs-retry")
+                            .role("button")
+                            .label("Retry loading preferences")
+                            .focusable(true)
+                            .h(28.0)
+                            .px(12.0)
+                            .center()
+                            .radius(radius::SM)
+                            .fill(p.bg_raised)
+                            .border(1.0, p.border)
+                            .on_press(|s: &mut AppState| {
+                                match s.workspace.load_preferences_checked() {
+                                    Ok(prefs) => {
+                                        s.prefs = prefs;
+                                        s.prefs_load_error = None;
+                                        s.apply_prefs_to_components();
+                                        s.status_message = Some("Reloaded preferences".into());
+                                    }
+                                    Err(e) => {
+                                        s.prefs_load_error = Some(e);
+                                    }
+                                }
+                            })
+                            .child(
+                                text("Retry")
+                                    .font(TextStyle::new(11.5, 500.0))
+                                    .color(p.text),
+                            ),
+                    )
+                    .child(
+                        el().key("settings-prefs-reset")
+                            .role("button")
+                            .label("Reset preferences to defaults")
+                            .focusable(true)
+                            .h(28.0)
+                            .px(12.0)
+                            .center()
+                            .radius(radius::SM)
+                            .fill(p.red.alpha(0.18))
+                            .border(1.0, p.red)
+                            .on_press(|s: &mut AppState, tx: &mut Tx| s.reset_preferences(tx))
+                            .child(
+                                text("Reset all")
+                                    .font(TextStyle::new(11.5, 500.0))
+                                    .color(p.red),
+                            ),
+                    ),
+            )
+    } else {
+        match state.settings_tab {
+            SettingsTab::General => general_tab(state, p),
+            SettingsTab::EditorTerminal => editor_terminal_tab(state, p),
+            SettingsTab::AgentAlerts => agent_alerts_tab(state, p),
+            SettingsTab::Shortcuts => shortcuts_tab(state, p),
+        }
     };
 
     let modal = col()

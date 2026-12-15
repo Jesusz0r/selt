@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use rune::{ColorScheme, Pixels, TextEdit, Tx, Waker};
 use selt_editor::kit::{MediaKind, classify_media};
@@ -19,9 +20,10 @@ use selt_runtime::timeline::TimelineReviewStore;
 use selt_runtime::verify::VerifyManager;
 use selt_runtime::watcher::ProjectWatcher;
 use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_rel_path};
+use selt_runtime::workspace_layout::{LayoutState, load_layout_state, save_layout_state};
 use selt_runtime::worldlines::WorldlineManager;
 use selt_shared::preferences::{AppPreferences, default_app_preferences};
-use selt_terminal::state::TerminalManager;
+use selt_terminal::state::{TerminalLayout, TerminalManager};
 
 use crate::checks_panel::ChecksUiState;
 use crate::context_menu::ContextMenuState;
@@ -33,8 +35,12 @@ use crate::palette::PaletteState;
 use crate::plan_board_panel::PlanBoardUiState;
 use crate::review_panel::ReviewUiState;
 use crate::settings::SettingsTab;
+use crate::shortcuts::ShortcutRecorderState;
 use crate::terminal_chooser::TerminalChooserState;
 use crate::timeline_bar::TimelineUiState;
+use crate::unsaved::{
+    GENERAL_WORKSPACE_KEY, PendingDraftWrite, PendingUnsavedPrompt, empty_project_editors,
+};
 use crate::worldlines_panel::WorldlinesUiState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +75,10 @@ pub(crate) struct AppState {
     pub(crate) roster: TerminalRosterStore,
     pub(crate) lsp: LspManager,
     pub(crate) editor: EditorState,
+    pub(crate) project_editors: HashMap<String, EditorState>,
+    pub(crate) editor_project_key: String,
+    pub(crate) pending_unsaved: Option<PendingUnsavedPrompt>,
+    pub(crate) pending_draft_writes: HashMap<String, PendingDraftWrite>,
     pub(crate) terminals: TerminalManager,
     pub(crate) timeline: TimelineReviewStore,
     pub(crate) timeline_ui: TimelineUiState,
@@ -115,8 +125,13 @@ pub(crate) struct AppState {
     pub(crate) attention_open: bool,
     pub(crate) settings_open: bool,
     pub(crate) settings_tab: SettingsTab,
+    pub(crate) shortcut_recorder: ShortcutRecorderState,
+    pub(crate) prefs_load_error: Option<String>,
+    pub(crate) window_focused: bool,
     pub(crate) toast_notice: Option<ToastNotice>,
-    seen_attention_keys: HashSet<String>,
+    pub(crate) seen_attention_keys: HashSet<String>,
+    pub(crate) previously_working_terminals: HashSet<String>,
+    pub(crate) os_notify_cooldowns: HashMap<String, Instant>,
     pub(crate) bg_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) hook_server: Option<HookServer>,
     pub(crate) github_intake_rx: Option<mpsc::Receiver<GithubIntakeResult>>,
@@ -151,6 +166,10 @@ impl AppState {
             roster: TerminalRosterStore::new(data_dir.clone()),
             lsp: LspManager::new(None),
             editor: EditorState::default(),
+            project_editors: empty_project_editors(),
+            editor_project_key: GENERAL_WORKSPACE_KEY.to_string(),
+            pending_unsaved: None,
+            pending_draft_writes: HashMap::new(),
             terminals: TerminalManager::new(Some(events_dir)),
             timeline: TimelineReviewStore::new(),
             timeline_ui: TimelineUiState::default(),
@@ -197,8 +216,13 @@ impl AppState {
             attention_open: false,
             settings_open: false,
             settings_tab: SettingsTab::General,
+            shortcut_recorder: ShortcutRecorderState::default(),
+            prefs_load_error: None,
+            window_focused: true,
             toast_notice: None,
             seen_attention_keys: HashSet::new(),
+            previously_working_terminals: HashSet::new(),
+            os_notify_cooldowns: HashMap::new(),
             bg_wake: None,
             hook_server: None,
             github_intake_rx: None,
@@ -213,7 +237,29 @@ impl AppState {
 
     pub(crate) fn from_cli_args() -> Self {
         let mut state = Self::default();
-        state.prefs = state.workspace.load_preferences();
+        match state.workspace.load_preferences_checked() {
+            Ok(prefs) => {
+                state.prefs = prefs;
+                state.prefs_load_error = None;
+            }
+            Err(err) => {
+                state.prefs = default_app_preferences();
+                state.prefs_load_error = Some(err.clone());
+                state.status_message = Some(err);
+            }
+        }
+        if let Some(layout) = load_layout_state(state.workspace.data_dir()) {
+            state.show_explorer = layout.show_explorer;
+            state.show_editor = layout.show_editor;
+            state.explorer_width = layout.explorer_width;
+            state.split_ratio = layout.split_ratio;
+            state.terminals.layout = match layout.terminal_layout.as_str() {
+                "right" => TerminalLayout::Right,
+                "top" => TerminalLayout::Top,
+                "bottom" => TerminalLayout::Bottom,
+                _ => TerminalLayout::Left,
+            };
+        }
         let saved_open = state.prefs.open_projects.clone();
         let saved_active = state.prefs.active_project.clone();
         state.apply_prefs_to_components();
@@ -232,6 +278,7 @@ impl AppState {
                 .position(|p| p.root.to_string_lossy() == active)
         {
             state.workspace.set_active(idx);
+            state.swap_editor_for_active_project();
             state.refresh_tree();
             state.refresh_active_branch();
         }
@@ -277,10 +324,43 @@ impl AppState {
         self.terminals.font_family = self.prefs.font_family.clone();
     }
 
+    pub(crate) fn persist_preferences_if_healthy(&mut self) {
+        if self.prefs_load_error.is_some() {
+            return;
+        }
+        if let Err(err) = self.workspace.save_preferences(&self.prefs) {
+            self.status_message = Some(format!("Failed to save preferences: {err}"));
+        }
+    }
+
+    pub(crate) fn save_layout_prefs(&self) {
+        let terminal_layout = match self.terminals.layout {
+            TerminalLayout::Left => "left",
+            TerminalLayout::Right => "right",
+            TerminalLayout::Top => "top",
+            TerminalLayout::Bottom => "bottom",
+        };
+        let _ = save_layout_state(
+            self.workspace.data_dir(),
+            &LayoutState {
+                show_explorer: self.show_explorer,
+                show_editor: self.show_editor,
+                explorer_width: self.explorer_width,
+                split_ratio: self.split_ratio,
+                terminal_layout: terminal_layout.to_string(),
+            },
+        );
+    }
+
     pub(crate) fn update_prefs(&mut self, mutate: impl FnOnce(&mut AppPreferences)) {
+        if self.prefs_load_error.is_some() {
+            self.status_message =
+                Some("Preferences file is corrupt — retry or Reset all in Settings".to_string());
+            return;
+        }
         mutate(&mut self.prefs);
         self.apply_prefs_to_components();
-        let _ = self.workspace.save_preferences(&self.prefs);
+        self.persist_preferences_if_healthy();
     }
 
     pub(crate) fn reset_preferences(&mut self, tx: &mut Tx) {
@@ -289,8 +369,9 @@ impl AppState {
         self.prefs = default_app_preferences();
         self.prefs.open_projects = open_projects;
         self.prefs.active_project = active_project;
+        self.prefs_load_error = None;
         self.apply_prefs_to_components();
-        let _ = self.workspace.save_preferences(&self.prefs);
+        self.persist_preferences_if_healthy();
         tx.set_color_scheme(ColorScheme::Dark);
         self.status_message = Some("Settings reset to defaults".to_string());
     }
@@ -343,6 +424,7 @@ impl AppState {
             .open_project(dir)
             .map_err(|e| e.to_string())?;
         self.workspace.set_active(idx);
+        self.swap_editor_for_active_project();
         self.expanded_dirs.clear();
         self.explorer_kbd.reset();
         self.explorer_content.clear();
@@ -351,19 +433,26 @@ impl AppState {
         self.refresh_tree();
         if let Some(project) = self.workspace.active_project() {
             let key = project.storage_key.clone();
+            let root = project.root.clone();
             let drafts = self.drafts.load_drafts(&key);
             self.terminals.set_active_project(key);
             for (rel_path, content) in drafts {
                 if validate_rel_path(&rel_path).is_err() {
                     continue;
                 }
-                self.editor.open_text(&rel_path, &content, false);
+                let disk_text = WorkspaceManager::read_text_file(&root, &rel_path).ok();
+                self.editor
+                    .open_text(&rel_path, disk_text.as_deref().unwrap_or(&content), false);
                 if let Some(tab) = self.editor.tabs.last_mut() {
-                    tab.dirty = true;
+                    if let EditorContent::Code { edit, .. } = &mut tab.content {
+                        **edit = TextEdit::new(&content);
+                    }
+                    tab.dirty = disk_text.as_deref() != Some(content.as_str());
+                    tab.disk_conflict = disk_text.is_none();
                 }
             }
         }
-        let _ = self.workspace.save_preferences(&self.prefs);
+        self.persist_preferences_if_healthy();
         self.status_message = self
             .workspace
             .active_project()
@@ -415,10 +504,15 @@ impl AppState {
         let Some((rel_path, language, version, text)) = self.editor.sync_dirty_after_edit() else {
             return;
         };
+        let is_dirty = self.editor.active_tab().is_some_and(|t| t.dirty);
         if let Some(project) = self.workspace.active_project() {
             let root = project.root.clone();
             let storage_key = project.storage_key.clone();
-            let _ = self.drafts.save_draft(&storage_key, &rel_path, &text);
+            self.queue_draft_update(
+                storage_key,
+                rel_path.clone(),
+                is_dirty.then(|| text.clone()),
+            );
             self.lsp
                 .did_change(&root, &rel_path, &language, version, &text);
         }
@@ -525,6 +619,8 @@ impl AppState {
                         WorkspaceManager::read_text_file(&ev.project_root, &ev.rel_path)
                     {
                         self.editor.apply_disk_change(&ev.rel_path, &text);
+                    } else if !ev.project_root.join(&ev.rel_path).exists() {
+                        self.editor.apply_disk_deleted(&ev.rel_path);
                     }
                     if let Some(tid) = active_run_tid.as_deref() {
                         self.timeline
@@ -568,7 +664,7 @@ impl AppState {
             changed = true;
         }
         if crate::terminal_chooser::poll_external_hooks(self) {
-            self.sync_attention_notifications();
+            self.sync_attention_and_notifications();
             changed = true;
         }
         if self.terminals.poll() {
@@ -597,10 +693,17 @@ impl AppState {
             }
             self.apply_agent_edited_paths();
             self.refresh_review_hunks();
-            self.sync_attention_notifications();
+            self.sync_attention_and_notifications();
             changed = true;
         }
         if self.verify.poll() {
+            self.sync_attention_and_notifications();
+            if let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) {
+                self.notify_verify_finished(&tid);
+            }
+            changed = true;
+        }
+        if self.flush_pending_drafts(false) {
             changed = true;
         }
         if self.step_timeline_replay() {
@@ -629,33 +732,6 @@ impl AppState {
         changed
     }
 
-    pub(crate) fn sync_attention_notifications(&mut self) {
-        let items = self.terminals.activity.attention_items();
-        let mut live_keys = HashSet::new();
-        let mut newest: Option<ToastNotice> = None;
-        for item in &items {
-            let key = format!("{}::{}", item.terminal_id, item.summary);
-            if self.seen_attention_keys.insert(key.clone()) {
-                newest = Some(ToastNotice {
-                    terminal_id: item.terminal_id.clone(),
-                    summary: item.summary.clone(),
-                });
-            }
-            live_keys.insert(key);
-        }
-        self.seen_attention_keys.retain(|k| live_keys.contains(k));
-        if self.prefs.notify_on_blocked
-            && let Some(notice) = newest
-        {
-            self.toast_notice = Some(notice);
-        } else if let Some(cur) = &self.toast_notice {
-            let cur_key = format!("{}::{}", cur.terminal_id, cur.summary);
-            if !live_keys.contains(&cur_key) {
-                self.toast_notice = None;
-            }
-        }
-    }
-
     pub(crate) fn focus_attention_terminal(&mut self, terminal_id: &str) {
         if let Some(proj_key) = self
             .terminals
@@ -663,17 +739,22 @@ impl AppState {
             .iter()
             .find(|t| t.id == terminal_id)
             .map(|t| t.project_key.clone())
-            && let Some(idx) = self
+        {
+            if let Some(idx) = self
                 .workspace
                 .projects()
                 .iter()
                 .position(|p| p.storage_key == proj_key)
-        {
-            self.workspace.set_active(idx);
-            self.expanded_dirs.clear();
-            self.refresh_active_branch();
-            self.refresh_tree();
-            self.terminals.set_active_project(proj_key);
+            {
+                self.workspace.set_active(idx);
+                self.swap_editor_for_active_project();
+                self.expanded_dirs.clear();
+                self.refresh_active_branch();
+                self.refresh_tree();
+                self.terminals.set_active_project(proj_key);
+            } else if proj_key == GENERAL_WORKSPACE_KEY {
+                self.select_general_workspace();
+            }
         }
         self.terminals.activate_by_id(terminal_id);
         self.terminal_fullscreen = false;
@@ -687,114 +768,6 @@ impl AppState {
         self.workspace
             .active_project()
             .map(|p| p.storage_key.clone())
-            .unwrap_or_else(|| "standalone".to_string())
-    }
-
-    pub(crate) fn sync_preview_pixels(&mut self) -> bool {
-        let mut changed = false;
-        let active_id = self
-            .previews
-            .active_session()
-            .map(|s| (s.state.preview_id.clone(), s.state.url.clone()));
-
-        for session in self.previews.sessions() {
-            let id = &session.state.preview_id;
-            if let Some(frame) = &session.frame
-                && self.preview_synced_gen.get(id).copied() != Some(frame.generation)
-            {
-                let pixels = self.preview_pixels.entry(id.clone()).or_default();
-                pixels.set(frame.width, frame.height, frame.rgba.clone());
-                self.preview_synced_gen.insert(id.clone(), frame.generation);
-                changed = true;
-            }
-        }
-        self.preview_pixels
-            .retain(|id, _| self.previews.session_by_id(id).is_some());
-        self.preview_synced_gen
-            .retain(|id, _| self.previews.session_by_id(id).is_some());
-
-        if let Some((id, url)) = active_id {
-            if url != "about:blank" {
-                let key = (id, url.clone());
-                if self.preview_synced_url.as_ref() != Some(&key) {
-                    self.preview_url_input.text = url;
-                    self.preview_synced_url = Some(key);
-                }
-            }
-        } else {
-            self.preview_synced_url = None;
-        }
-        changed
-    }
-
-    pub(crate) fn open_preview_url(&mut self, raw_url: &str) {
-        let project_id = self.active_project_key();
-        let active_id = self
-            .previews
-            .active_session()
-            .map(|s| s.state.preview_id.clone());
-        let res = if let Some(id) = active_id {
-            self.previews.navigate(&id, raw_url)
-        } else {
-            self.previews.open_preview(&project_id, raw_url).map(|_| ())
-        };
-        if let Err(err) = res {
-            self.status_message = Some(err);
-        } else {
-            self.show_preview = true;
-            let _ = self.sync_preview_pixels();
-        }
-    }
-
-    pub(crate) fn open_new_preview_tab(&mut self, raw_url: &str) {
-        let project_id = self.active_project_key();
-        match self.previews.open_preview(&project_id, raw_url) {
-            Ok(_) => {
-                self.show_preview = true;
-                let _ = self.sync_preview_pixels();
-            }
-            Err(err) => self.status_message = Some(err),
-        }
-    }
-
-    pub(crate) fn send_preview_selection_to_terminal(&mut self) {
-        let Some(id) = self
-            .previews
-            .active_session()
-            .map(|s| s.state.preview_id.clone())
-        else {
-            return;
-        };
-        let note = self.preview_note_input.text.clone();
-        let Some(draft) =
-            self.previews
-                .draft_for_selection(&id, Some(&note), self.preview_include_errors)
-        else {
-            return;
-        };
-        self.terminals.send_paste(&draft);
-        self.last_preview_draft = Some(draft);
-        self.preview_note_input = TextEdit::new("");
-        self.previews.clear_selection(&id);
-        self.status_message = Some("Sent preview selection to terminal".to_string());
-    }
-
-    pub(crate) fn send_preview_errors_to_terminal(&mut self) {
-        let Some(id) = self
-            .previews
-            .active_session()
-            .map(|s| s.state.preview_id.clone())
-        else {
-            return;
-        };
-        let note = self.preview_errors_note_input.text.clone();
-        let Some(draft) = self.previews.draft_for_errors(&id, Some(&note)) else {
-            return;
-        };
-        self.terminals.send_paste(&draft);
-        self.last_preview_draft = Some(draft);
-        self.preview_errors_note_input = TextEdit::new("");
-        self.preview_errors_open = false;
-        self.status_message = Some("Sent preview errors to terminal".to_string());
+            .unwrap_or_else(|| GENERAL_WORKSPACE_KEY.to_string())
     }
 }

@@ -24,4 +24,5 @@ pub mod timeline;
 pub mod verify;
 pub mod watcher;
 pub mod workspace;
+pub mod workspace_layout;
 pub mod worldlines;

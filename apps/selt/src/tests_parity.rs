@@ -178,7 +178,7 @@ fn attention_toast_and_clickable_attention_item_jump_to_terminal() {
             reason: "Approve write to Cargo.toml".to_string(),
         },
     });
-    state.sync_attention_notifications();
+    state.sync_attention_and_notifications();
 
     let mut rt = test_runtime_with(state);
     assert!(rt.presented("notification-toast").is_some());

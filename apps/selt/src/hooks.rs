@@ -28,20 +28,13 @@ pub(crate) fn explorer_hooks() -> ExplorerHooks<AppState> {
                 crate::terminal_chooser::sync_terminals_for_active_project(s);
             }
         }),
-        on_hide_explorer: Rc::new(|s, _| s.show_explorer = false),
-        on_select_project: Rc::new(|s, idx, _| s.select_project_index(idx)),
-        on_close_project: Rc::new(|s, idx, _| {
-            if let Some(proj) = s.workspace.projects().get(idx).cloned() {
-                s.terminals.close_project_tabs(&proj.storage_key);
-            }
-            s.workspace.close_project(idx);
-            s.explorer_kbd.reset();
-            s.explorer_content.clear();
-            s.sync_watcher_roots();
-            s.refresh_active_branch();
-            s.refresh_tree();
-            crate::terminal_chooser::sync_terminals_for_active_project(s);
+        on_hide_explorer: Rc::new(|s, _| {
+            s.show_explorer = false;
+            s.save_layout_prefs();
         }),
+        on_select_project: Rc::new(|s, idx, _| s.select_project_index(idx)),
+        on_select_general: Rc::new(|s, _| s.select_general_workspace()),
+        on_close_project: Rc::new(|s, idx, _| s.request_close_project(idx)),
         get_filter_mut: Rc::new(|s| &mut s.explorer_filter),
         on_filter_change: Rc::new(|s, _| s.refresh_tree()),
         on_refresh_tree: Rc::new(|s, _| s.refresh_tree()),

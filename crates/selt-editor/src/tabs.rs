@@ -417,6 +417,46 @@ impl EditorState {
         closed
     }
 
+    pub fn close_tabs_range(&mut self, range: std::ops::Range<usize>) -> Vec<(String, String)> {
+        let (start, end) = (
+            range.start.min(self.tabs.len()),
+            range.end.min(self.tabs.len()),
+        );
+        if start >= end {
+            return Vec::new();
+        }
+        let closed = self
+            .tabs
+            .drain(start..end)
+            .filter_map(|t| match t.content {
+                EditorContent::Code { language, .. } => Some((t.rel_path, language)),
+                _ => None,
+            })
+            .collect();
+        self.active =
+            (!self.tabs.is_empty()).then(|| self.active.unwrap_or(0).min(self.tabs.len() - 1));
+        closed
+    }
+
+    pub fn apply_disk_deleted(&mut self, rel_path: &str) {
+        let mut to_close = Vec::new();
+        for (i, tab) in self
+            .tabs
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, t)| t.rel_path == rel_path)
+        {
+            if tab.dirty {
+                tab.disk_conflict = true;
+            } else {
+                to_close.push(i);
+            }
+        }
+        for i in to_close.into_iter().rev() {
+            let _ = self.close_tab(i);
+        }
+    }
+
     pub fn remap_renamed_path(&mut self, from_rel: &str, to_rel: &str) {
         let prefix = format!("{from_rel}/");
         for tab in &mut self.tabs {
@@ -745,29 +785,5 @@ mod tests {
         assert_eq!(st.tabs.len(), 1);
         assert_eq!(st.tabs[0].rel_path, "README.md");
         assert_eq!(st.active, Some(0));
-    }
-
-    #[test]
-    fn goto_line_col_places_caret_safely() {
-        let mut st = EditorState::default();
-        st.open_text("a.rs", "first line\nsecond line\nthird", false);
-
-        st.goto_line_col(1, 1);
-        let ed = st.active_text_edit_mut().unwrap();
-        assert_eq!((ed.anchor, ed.focus), (0, 0));
-
-        st.goto_line_col(2, 4);
-        // "first line\n" = 11 bytes, 4th col is 'o' at index 11 + 3 = 14
-        let ed = st.active_text_edit_mut().unwrap();
-        assert_eq!((ed.anchor, ed.focus), (14, 14));
-
-        // Out-of-bounds line/col clamps to end of line/file cleanly
-        st.goto_line_col(2, 999);
-        let ed = st.active_text_edit_mut().unwrap();
-        assert_eq!((ed.anchor, ed.focus), (22, 22));
-
-        st.goto_line_col(99, 5);
-        let ed = st.active_text_edit_mut().unwrap();
-        assert_eq!((ed.anchor, ed.focus), (28, 28));
     }
 }

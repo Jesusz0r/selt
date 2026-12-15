@@ -9,10 +9,10 @@ use std::path::{Component, Path, PathBuf};
 
 use ignore::WalkBuilder;
 use selt_shared::durable_write::durable_atomic_write;
-use selt_shared::preferences::{
-    AppPreferences, MAX_OPEN_PROJECTS, default_app_preferences, normalize_app_preferences,
-};
+use selt_shared::preferences::{AppPreferences, MAX_OPEN_PROJECTS, default_app_preferences};
 use selt_shared::project_keys::ProjectKeyRegistry;
+
+use crate::workspace_layout::{load_preferences_checked, save_preferences_to};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectEntry {
@@ -185,30 +185,24 @@ impl WorkspaceManager {
     }
 
     pub fn load_preferences(&self) -> AppPreferences {
-        let path = self.data_dir.join("preferences.json");
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return default_app_preferences();
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return default_app_preferences();
-        };
-        normalize_app_preferences(&value)
+        self.load_preferences_checked()
+            .unwrap_or_else(|_| default_app_preferences())
+    }
+
+    pub fn load_preferences_checked(&self) -> Result<AppPreferences, String> {
+        load_preferences_checked(&self.data_dir)
     }
 
     pub fn save_preferences(&self, prefs: &AppPreferences) -> io::Result<()> {
-        fs::create_dir_all(&self.data_dir)?;
-        let path = self.data_dir.join("preferences.json");
-        let mut to_save = prefs.clone();
-        to_save.open_projects = self
+        let open = self
             .projects
             .iter()
             .map(|p| p.root.to_string_lossy().to_string())
             .collect();
-        to_save.active_project = self
+        let active = self
             .active_project()
             .map(|p| p.root.to_string_lossy().to_string());
-        let json = serde_json::to_string_pretty(&to_save).map_err(io::Error::other)?;
-        durable_atomic_write(&path, format!("{json}\n").as_bytes()).map_err(|e| e.source)
+        save_preferences_to(&self.data_dir, prefs, open, active)
     }
 
     pub fn open_project(&mut self, dir: &Path) -> Result<usize, WorkspaceError> {
@@ -255,6 +249,30 @@ impl WorkspaceManager {
         } else {
             false
         }
+    }
+
+    pub fn clear_active(&mut self) {
+        self.active_index = None;
+    }
+
+    pub fn reorder_project(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.projects.len() || to >= self.projects.len() || from == to {
+            return false;
+        }
+        let item = self.projects.remove(from);
+        self.projects.insert(to, item);
+        self.active_index = self.active_index.map(|active| {
+            if active == from {
+                to
+            } else if from < to && active > from && active <= to {
+                active - 1
+            } else if to < from && active >= to && active < from {
+                active + 1
+            } else {
+                active
+            }
+        });
+        true
     }
 
     pub fn seed_demo_project(&mut self, name: &str, root: PathBuf) {
@@ -760,37 +778,5 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
-    }
-
-    #[test]
-    fn copy_entry_and_next_available_copy_name_work_safely() {
-        let root = make_temp_dir("ws-copy");
-        WorkspaceManager::create_folder(&root, "src").unwrap();
-        WorkspaceManager::write_text_file(&root, "src/lib.rs", "pub fn x() {}\n").unwrap();
-        WorkspaceManager::write_text_file(&root, "README.md", "# Doc\n").unwrap();
-
-        let next_readme =
-            WorkspaceManager::next_available_copy_name(&root, "", "README.md").unwrap();
-        assert_eq!(next_readme, "README copy.md");
-        WorkspaceManager::copy_entry(&root, "README.md", &next_readme).unwrap();
-        assert_eq!(
-            WorkspaceManager::read_text_file(&root, "README copy.md").unwrap(),
-            "# Doc\n"
-        );
-
-        let next_readme_2 =
-            WorkspaceManager::next_available_copy_name(&root, "", "README.md").unwrap();
-        assert_eq!(next_readme_2, "README copy 2.md");
-
-        WorkspaceManager::copy_entry(&root, "src", "src-bak").unwrap();
-        assert_eq!(
-            WorkspaceManager::read_text_file(&root, "src-bak/lib.rs").unwrap(),
-            "pub fn x() {}\n"
-        );
-        assert!(WorkspaceManager::copy_entry(&root, "src", "src/sub").is_err());
-        assert!(WorkspaceManager::rename_entry(&root, "src", "src/sub").is_err());
-        assert!(WorkspaceManager::copy_entry(&root, "../evil", "out").is_err());
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

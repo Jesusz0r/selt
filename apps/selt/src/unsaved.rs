@@ -1,0 +1,689 @@
+//! Per-project editor tab isolation, debounced draft writes, and unsaved
+//! changes confirmation modal (`v0.1.80:shared/unsaved-close.ts`).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use rune::tok::{TextStyle, radius, space, type_};
+use rune::{El, Tx, col, el, row, spacer, text};
+use selt_editor::model::EditorContent;
+use selt_editor::tabs::EditorState;
+use selt_runtime::workspace::WorkspaceManager;
+
+use crate::app::AppState;
+use crate::theme::SeltPalette;
+
+pub(crate) const GENERAL_WORKSPACE_KEY: &str = "__general__";
+const DRAFT_DEBOUNCE_MS: u64 = 300;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingUnsavedAction {
+    Tab { index: usize },
+    OtherTabs { keep: usize },
+    TabsLeft { idx: usize },
+    TabsRight { idx: usize },
+    AllTabs,
+    Project { index: usize },
+    Window,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingUnsavedPrompt {
+    pub(crate) action: PendingUnsavedAction,
+    pub(crate) dirty_paths: Vec<String>,
+    pub(crate) project_index: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingDraftWrite {
+    pub(crate) storage_key: String,
+    pub(crate) rel_path: String,
+    pub(crate) text: Option<String>,
+    pub(crate) queued_at: Instant,
+}
+
+impl AppState {
+    pub(crate) fn active_editor_key(&self) -> String {
+        self.workspace
+            .active_project()
+            .map(|p| p.storage_key.clone())
+            .unwrap_or_else(|| GENERAL_WORKSPACE_KEY.to_string())
+    }
+
+    /// Swap `self.editor` with the `EditorState` owned by the newly active project
+    /// so tabs from one project never leak into another.
+    pub(crate) fn select_project_index(&mut self, idx: usize) {
+        if self.workspace.set_active(idx) {
+            self.swap_editor_for_active_project();
+            self.expanded_dirs.clear();
+            self.explorer_kbd.reset();
+            self.explorer_content.clear();
+            self.close_review_pane();
+            self.plan_board_ui.tasks.clear();
+            self.refresh_detected_verify_command();
+            self.refresh_active_branch();
+            self.refresh_tree();
+            crate::terminal_chooser::sync_terminals_for_active_project(self);
+            self.persist_preferences_if_healthy();
+        }
+    }
+
+    pub(crate) fn select_general_workspace(&mut self) {
+        self.workspace.clear_active();
+        self.swap_editor_for_active_project();
+        self.expanded_dirs.clear();
+        self.explorer_kbd.reset();
+        self.explorer_content.clear();
+        self.close_review_pane();
+        self.plan_board_ui.tasks.clear();
+        self.active_branch = None;
+        self.cached_tree.clear();
+        self.terminals.set_active_project(GENERAL_WORKSPACE_KEY);
+        self.persist_preferences_if_healthy();
+    }
+
+    pub(crate) fn move_active_project(&mut self, delta: isize) {
+        let Some(cur) = self.workspace.active_index() else {
+            return;
+        };
+        let len = self.workspace.projects().len();
+        if len <= 1 {
+            return;
+        }
+        let target = (cur as isize + delta).clamp(0, (len - 1) as isize) as usize;
+        if self.workspace.reorder_project(cur, target) {
+            self.persist_preferences_if_healthy();
+        }
+    }
+
+    pub(crate) fn cycle_project(&mut self, delta: isize) {
+        let len = self.workspace.projects().len();
+        if len <= 1 {
+            return;
+        }
+        let cur = self.workspace.active_index().unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.select_project_index(next);
+    }
+
+    pub(crate) fn swap_editor_for_active_project(&mut self) {
+        let next_key = self.active_editor_key();
+        if self.editor_project_key == next_key {
+            return;
+        }
+        let prev_key = std::mem::replace(&mut self.editor_project_key, next_key.clone());
+        let mut next_editor = self.project_editors.remove(&next_key).unwrap_or_default();
+        if let Some(wake) = self.bg_wake.clone() {
+            next_editor.set_waker(wake);
+        }
+        let prev_editor = std::mem::replace(&mut self.editor, next_editor);
+        self.project_editors.insert(prev_key, prev_editor);
+        self.apply_prefs_to_components();
+    }
+
+    pub(crate) fn queue_draft_update(
+        &mut self,
+        storage_key: String,
+        rel_path: String,
+        text: Option<String>,
+    ) {
+        let map_key = format!("{storage_key}::{rel_path}");
+        self.pending_draft_writes.insert(
+            map_key,
+            PendingDraftWrite {
+                storage_key,
+                rel_path,
+                text,
+                queued_at: Instant::now(),
+            },
+        );
+    }
+
+    pub(crate) fn flush_pending_drafts(&mut self, force: bool) -> bool {
+        if self.pending_draft_writes.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .pending_draft_writes
+            .iter()
+            .filter(|(_, w)| {
+                force || now.duration_since(w.queued_at) >= Duration::from_millis(DRAFT_DEBOUNCE_MS)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if due.is_empty() {
+            return false;
+        }
+        for key in due {
+            if let Some(item) = self.pending_draft_writes.remove(&key) {
+                match item.text {
+                    Some(body) => {
+                        if let Err(err) =
+                            self.drafts
+                                .save_draft(&item.storage_key, &item.rel_path, &body)
+                        {
+                            self.status_message =
+                                Some(format!("Draft save failed ({}): {err}", item.rel_path));
+                        }
+                    }
+                    None => {
+                        let _ = self.drafts.clear_draft(&item.storage_key, &item.rel_path);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn request_close_editor_tab(&mut self, idx: usize) {
+        let Some(tab) = self.editor.tabs.get(idx) else {
+            return;
+        };
+        if tab.dirty {
+            self.pending_unsaved = Some(PendingUnsavedPrompt {
+                action: PendingUnsavedAction::Tab { index: idx },
+                dirty_paths: vec![tab.rel_path.clone()],
+                project_index: self.workspace.active_index(),
+            });
+            return;
+        }
+        self.close_editor_tab_confirmed(idx);
+    }
+
+    pub(crate) fn request_close_other_editor_tabs(&mut self, keep: usize) {
+        let dirty: Vec<String> = self
+            .editor
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i != keep && t.dirty)
+            .map(|(_, t)| t.rel_path.clone())
+            .collect();
+        if !dirty.is_empty() {
+            self.pending_unsaved = Some(PendingUnsavedPrompt {
+                action: PendingUnsavedAction::OtherTabs { keep },
+                dirty_paths: dirty,
+                project_index: self.workspace.active_index(),
+            });
+            return;
+        }
+        self.close_other_editor_tabs_confirmed(keep);
+    }
+
+    pub(crate) fn request_close_tabs_left(&mut self, idx: usize) {
+        let dirty: Vec<String> = self
+            .editor
+            .tabs
+            .iter()
+            .take(idx)
+            .filter(|t| t.dirty)
+            .map(|t| t.rel_path.clone())
+            .collect();
+        if !dirty.is_empty() {
+            self.pending_unsaved = Some(PendingUnsavedPrompt {
+                action: PendingUnsavedAction::TabsLeft { idx },
+                dirty_paths: dirty,
+                project_index: self.workspace.active_index(),
+            });
+            return;
+        }
+        self.close_tabs_range_confirmed(0..idx);
+    }
+
+    pub(crate) fn request_close_tabs_right(&mut self, idx: usize) {
+        let start = (idx + 1).min(self.editor.tabs.len());
+        let dirty: Vec<String> = self
+            .editor
+            .tabs
+            .iter()
+            .skip(start)
+            .filter(|t| t.dirty)
+            .map(|t| t.rel_path.clone())
+            .collect();
+        if !dirty.is_empty() {
+            self.pending_unsaved = Some(PendingUnsavedPrompt {
+                action: PendingUnsavedAction::TabsRight { idx },
+                dirty_paths: dirty,
+                project_index: self.workspace.active_index(),
+            });
+            return;
+        }
+        self.close_tabs_range_confirmed(start..self.editor.tabs.len());
+    }
+
+    pub(crate) fn request_close_all_tabs(&mut self) {
+        let dirty = self.editor.dirty_paths();
+        if !dirty.is_empty() {
+            self.pending_unsaved = Some(PendingUnsavedPrompt {
+                action: PendingUnsavedAction::AllTabs,
+                dirty_paths: dirty,
+                project_index: self.workspace.active_index(),
+            });
+            return;
+        }
+        self.close_tabs_range_confirmed(0..self.editor.tabs.len());
+    }
+
+    pub(crate) fn request_close_project(&mut self, idx: usize) {
+        let Some(proj) = self.workspace.projects().get(idx).cloned() else {
+            return;
+        };
+        let dirty = self.dirty_paths_for_project_key(&proj.storage_key);
+        if !dirty.is_empty() {
+            self.pending_unsaved = Some(PendingUnsavedPrompt {
+                action: PendingUnsavedAction::Project { index: idx },
+                dirty_paths: dirty,
+                project_index: Some(idx),
+            });
+            return;
+        }
+        self.close_project_confirmed(idx);
+    }
+
+    pub(crate) fn request_close_window(&mut self, tx: &mut Tx) {
+        let mut dirty = self.editor.dirty_paths();
+        for ed in self.project_editors.values() {
+            dirty.extend(ed.dirty_paths());
+        }
+        if !dirty.is_empty() {
+            self.pending_unsaved = Some(PendingUnsavedPrompt {
+                action: PendingUnsavedAction::Window,
+                dirty_paths: dirty,
+                project_index: self.workspace.active_index(),
+            });
+            return;
+        }
+        let _ = self.flush_pending_drafts(true);
+        self.save_layout_prefs();
+        tx.quit();
+    }
+
+    pub(crate) fn dirty_paths_for_project_key(&self, storage_key: &str) -> Vec<String> {
+        if self.editor_project_key == storage_key {
+            self.editor.dirty_paths()
+        } else {
+            self.project_editors
+                .get(storage_key)
+                .map(EditorState::dirty_paths)
+                .unwrap_or_default()
+        }
+    }
+
+    pub(crate) fn resolve_unsaved_prompt(&mut self, save: bool, tx: &mut Tx) {
+        let Some(prompt) = self.pending_unsaved.clone() else {
+            return;
+        };
+        if save {
+            let ok = match prompt.action {
+                PendingUnsavedAction::Project { index } => self.save_project_dirty(index),
+                PendingUnsavedAction::Window => self.save_all_projects_dirty(),
+                _ => self.save_specific_dirty_paths(&prompt.dirty_paths),
+            };
+            if !ok {
+                return;
+            }
+        }
+        self.pending_unsaved = None;
+        match prompt.action {
+            PendingUnsavedAction::Tab { index } => self.close_editor_tab_confirmed(index),
+            PendingUnsavedAction::OtherTabs { keep } => {
+                self.close_other_editor_tabs_confirmed(keep);
+            }
+            PendingUnsavedAction::TabsLeft { idx } => {
+                self.close_tabs_range_confirmed(0..idx);
+            }
+            PendingUnsavedAction::TabsRight { idx } => {
+                let start = (idx + 1).min(self.editor.tabs.len());
+                self.close_tabs_range_confirmed(start..self.editor.tabs.len());
+            }
+            PendingUnsavedAction::AllTabs => {
+                self.close_tabs_range_confirmed(0..self.editor.tabs.len());
+            }
+            PendingUnsavedAction::Project { index } => self.close_project_confirmed(index),
+            PendingUnsavedAction::Window => {
+                self.clear_all_discarded_drafts();
+                self.save_layout_prefs();
+                tx.quit();
+            }
+        }
+    }
+
+    fn save_specific_dirty_paths(&mut self, paths: &[String]) -> bool {
+        let Some(project) = self.workspace.active_project() else {
+            return true;
+        };
+        let root = project.root.clone();
+        let storage_key = project.storage_key.clone();
+        save_paths_in_editor(
+            &mut self.editor,
+            &mut self.leases,
+            &self.drafts,
+            &mut self.lsp,
+            &root,
+            &storage_key,
+            paths,
+            &mut self.status_message,
+        )
+    }
+
+    fn save_project_dirty(&mut self, project_idx: usize) -> bool {
+        let Some(project) = self.workspace.projects().get(project_idx).cloned() else {
+            return true;
+        };
+        let dirty = self.dirty_paths_for_project_key(&project.storage_key);
+        if dirty.is_empty() {
+            return true;
+        }
+        if self.editor_project_key == project.storage_key {
+            save_paths_in_editor(
+                &mut self.editor,
+                &mut self.leases,
+                &self.drafts,
+                &mut self.lsp,
+                &project.root,
+                &project.storage_key,
+                &dirty,
+                &mut self.status_message,
+            )
+        } else if let Some(ed) = self.project_editors.get_mut(&project.storage_key) {
+            save_paths_in_editor(
+                ed,
+                &mut self.leases,
+                &self.drafts,
+                &mut self.lsp,
+                &project.root,
+                &project.storage_key,
+                &dirty,
+                &mut self.status_message,
+            )
+        } else {
+            true
+        }
+    }
+
+    fn save_all_projects_dirty(&mut self) -> bool {
+        let projects: Vec<(PathBuf, String)> = self
+            .workspace
+            .projects()
+            .iter()
+            .map(|p| (p.root.clone(), p.storage_key.clone()))
+            .collect();
+        for (root, key) in projects {
+            let dirty = self.dirty_paths_for_project_key(&key);
+            if dirty.is_empty() {
+                continue;
+            }
+            let ok = if self.editor_project_key == key {
+                save_paths_in_editor(
+                    &mut self.editor,
+                    &mut self.leases,
+                    &self.drafts,
+                    &mut self.lsp,
+                    &root,
+                    &key,
+                    &dirty,
+                    &mut self.status_message,
+                )
+            } else if let Some(ed) = self.project_editors.get_mut(&key) {
+                save_paths_in_editor(
+                    ed,
+                    &mut self.leases,
+                    &self.drafts,
+                    &mut self.lsp,
+                    &root,
+                    &key,
+                    &dirty,
+                    &mut self.status_message,
+                )
+            } else {
+                true
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn clear_all_discarded_drafts(&mut self) {
+        self.pending_draft_writes.clear();
+        let active_key = self.editor_project_key.clone();
+        for rel in self.editor.dirty_paths() {
+            let _ = self.drafts.clear_draft(&active_key, &rel);
+        }
+        for (key, ed) in &self.project_editors {
+            for rel in ed.dirty_paths() {
+                let _ = self.drafts.clear_draft(key, &rel);
+            }
+        }
+    }
+
+    pub(crate) fn close_editor_tab_confirmed(&mut self, idx: usize) {
+        if let Some((rel, lang)) = self.editor.close_tab(idx) {
+            let key = self.editor_project_key.clone();
+            self.pending_draft_writes.remove(&format!("{key}::{rel}"));
+            let _ = self.drafts.clear_draft(&key, &rel);
+            if let Some(root) = self.active_root() {
+                self.lsp.did_close(&root, &rel, &lang);
+            }
+        }
+    }
+
+    pub(crate) fn close_other_editor_tabs_confirmed(&mut self, keep: usize) {
+        let closed = self.editor.close_other_tabs(keep);
+        self.finalize_closed_tabs(closed);
+    }
+
+    pub(crate) fn close_tabs_range_confirmed(&mut self, range: std::ops::Range<usize>) {
+        let closed = self.editor.close_tabs_range(range);
+        self.finalize_closed_tabs(closed);
+    }
+
+    fn finalize_closed_tabs(&mut self, closed: Vec<(String, String)>) {
+        let key = self.editor_project_key.clone();
+        let root = self.active_root();
+        for (rel, lang) in closed {
+            self.pending_draft_writes.remove(&format!("{key}::{rel}"));
+            let _ = self.drafts.clear_draft(&key, &rel);
+            if let Some(ref root) = root {
+                self.lsp.did_close(root, &rel, &lang);
+            }
+        }
+    }
+
+    pub(crate) fn close_project_confirmed(&mut self, idx: usize) {
+        if let Some(proj) = self.workspace.projects().get(idx).cloned() {
+            let key = proj.storage_key.clone();
+            for rel in self.dirty_paths_for_project_key(&key) {
+                let _ = self.drafts.clear_draft(&key, &rel);
+            }
+            self.terminals.close_project_tabs(&key);
+            if self.editor_project_key == key {
+                self.editor = EditorState::default();
+            } else {
+                self.project_editors.remove(&key);
+            }
+            self.pending_draft_writes
+                .retain(|_, w| w.storage_key != key);
+        }
+        self.workspace.close_project(idx);
+        self.swap_editor_for_active_project();
+        self.explorer_kbd.reset();
+        self.explorer_content.clear();
+        self.sync_watcher_roots();
+        self.refresh_active_branch();
+        self.refresh_tree();
+        crate::terminal_chooser::sync_terminals_for_active_project(self);
+        self.persist_preferences_if_healthy();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_paths_in_editor(
+    editor: &mut EditorState,
+    leases: &mut selt_runtime::leases::LeaseManager,
+    drafts: &selt_runtime::drafts::DraftStore,
+    lsp: &mut selt_runtime::lsp::LspManager,
+    root: &std::path::Path,
+    storage_key: &str,
+    paths: &[String],
+    status_message: &mut Option<String>,
+) -> bool {
+    let to_save: Vec<(String, String, String)> = editor
+        .tabs
+        .iter()
+        .filter(|t| t.dirty && paths.iter().any(|p| p == &t.rel_path))
+        .filter_map(|t| match &t.content {
+            EditorContent::Code { edit, language, .. } => {
+                Some((t.rel_path.clone(), edit.text.clone(), language.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    if to_save.is_empty() {
+        return true;
+    }
+    let lease = match leases.acquire(root, "editor") {
+        Ok(l) => l,
+        Err(err) => {
+            *status_message = Some(err.to_string());
+            return false;
+        }
+    };
+    for (rel_path, content, language) in to_save {
+        match WorkspaceManager::write_text_file(root, &rel_path, &content) {
+            Ok(()) => {
+                editor.mark_saved(&rel_path, &content);
+                let _ = drafts.clear_draft(storage_key, &rel_path);
+                lsp.did_save(root, &rel_path, &language);
+            }
+            Err(err) => {
+                *status_message = Some(format!("Save failed ({rel_path}): {err}"));
+                leases.release(&lease);
+                return false;
+            }
+        }
+    }
+    leases.release(&lease);
+    true
+}
+
+pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
+    let prompt = state.pending_unsaved.as_ref()?;
+    let count = prompt.dirty_paths.len();
+    let title = if count == 1 {
+        format!("Save changes to {}?", prompt.dirty_paths[0])
+    } else {
+        format!("Save changes to {count} unsaved files?")
+    };
+    let preview = prompt
+        .dirty_paths
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let card = col()
+        .key("unsaved-confirm-modal")
+        .role("dialog")
+        .label("Unsaved changes")
+        .w(420.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(p.bg_panel)
+        .border(1.0, p.border)
+        .child(text(title).font(TextStyle::new(13.5, 600.0)).color(p.text))
+        .child(
+            text(format!(
+                "Your changes will be lost if you don't save them ({preview})."
+            ))
+            .font(type_::BODY)
+            .color(p.text_dim),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(spacer())
+                .child(
+                    el().key("unsaved-cancel-btn")
+                        .role("button")
+                        .label("Cancel")
+                        .focusable(true)
+                        .h(28.0)
+                        .px(space::S3)
+                        .center()
+                        .radius(radius::SM)
+                        .fill(p.bg_raised)
+                        .border(1.0, p.border)
+                        .on_press(|s: &mut AppState| s.pending_unsaved = None)
+                        .child(
+                            text("Cancel")
+                                .font(type_::LABEL)
+                                .color(p.text)
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    el().key("unsaved-discard-btn")
+                        .role("button")
+                        .label("Discard")
+                        .focusable(true)
+                        .h(28.0)
+                        .px(space::S3)
+                        .center()
+                        .radius(radius::SM)
+                        .fill(p.red.alpha(0.14))
+                        .border(1.0, p.red)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.resolve_unsaved_prompt(false, tx)
+                        })
+                        .child(
+                            text("Discard")
+                                .font(type_::LABEL)
+                                .color(p.red)
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    el().key("unsaved-save-btn")
+                        .role("button")
+                        .label("Save")
+                        .focusable(true)
+                        .h(28.0)
+                        .px(space::S3)
+                        .center()
+                        .radius(radius::SM)
+                        .fill(p.accent.alpha(0.18))
+                        .border(1.0, p.accent)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.resolve_unsaved_prompt(true, tx)
+                        })
+                        .child(
+                            text("Save")
+                                .font(type_::LABEL)
+                                .color(p.accent)
+                                .a11y_hidden(),
+                        ),
+                ),
+        );
+
+    Some(
+        el().key("unsaved-confirm-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .fill(p.bg.alpha(0.65))
+            .child(card.modal_tx(true, |s: &mut AppState, _| s.pending_unsaved = None)),
+    )
+}
+
+pub(crate) fn empty_project_editors() -> HashMap<String, EditorState> {
+    HashMap::new()
+}
