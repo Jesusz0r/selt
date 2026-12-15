@@ -13,7 +13,6 @@ use crate::mcp::client::McpSession;
 use crate::mcp::command::mcp_servers_named_in;
 use crate::mcp::config::load_mcp_configs;
 use crate::mcp::tools::{McpClientTool, mcp_tool_needs_approval, mcp_tool_target};
-use crate::providers::provider_protocol;
 use crate::session::{MessageRole, ReplayContent, ReplayMessage, StoredSessionRecord};
 use crate::subagents::claims::subagent_unconfined_tool_block;
 use crate::subagents::protocol::{
@@ -144,7 +143,9 @@ pub(crate) fn execute_spawn_subagent(
     let parent = SubagentParent {
         provider: config.provider,
         model: config.model.clone(),
-        protocol: provider_protocol(config.provider, &config.model, None),
+        protocol: config
+            .catalog_hints
+            .resolve_protocol(config.provider, &config.model),
         permission_mode: config.permission_mode,
         depth: config.subagent.depth,
     };

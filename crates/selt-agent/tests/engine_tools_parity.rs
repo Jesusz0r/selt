@@ -538,6 +538,7 @@ fn engine_recovers_from_mid_turn_context_overflow_and_drains_steering() {
             effort: EffortLevel::Off,
             max_tokens: 1024,
             context_window: Some(200_000),
+            catalog_hints: Default::default(),
             permission_mode: AgentPermissionMode::Always,
             permission_rules: ProjectPermissionRules::default(),
             plan_mode: false,

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::cache::CacheUsageTracker;
 use crate::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
+use crate::catalog::CatalogRouteHints;
 use crate::engine_compaction::{
     CompactionCtx, StreamTurnCtx, format_turn_meter, history_has_pending_server_tools,
     pre_request_compact, run_builtin_batch, stream_turn_with_overflow_recovery,
@@ -27,7 +28,7 @@ use crate::models::{EffortLevel, clamp_effort, fallback_context_window, supporte
 use crate::projection::{DEFAULT_OVERLAY_BYTES, RequestOverlays};
 use crate::protocol::client::ProviderTransport;
 use crate::protocol::wire::StopReason;
-use crate::providers::{ProviderId, ProviderProtocol, provider_definition, provider_protocol};
+use crate::providers::{ProviderId, ProviderProtocol, provider_definition};
 use crate::quiet_wins::{PauseTurnTracker, ToolOutcomeRecord, apply_no_quiet_wins};
 use crate::reclaim::PruneCooldown;
 use crate::session::{
@@ -102,6 +103,7 @@ pub struct AgentConfig {
     pub effort: EffortLevel,
     pub max_tokens: u64,
     pub context_window: Option<u64>,
+    pub catalog_hints: CatalogRouteHints,
     pub permission_mode: AgentPermissionMode,
     pub permission_rules: ProjectPermissionRules,
     pub plan_mode: bool,
@@ -240,16 +242,20 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.append_user_prompt(&expanded, host_context)?;
         connect_prompt_mcp_servers(&self.config, &mut self.mcp_session, &expanded);
 
-        let protocol = provider_protocol(self.config.provider, &self.config.model, None);
-        let include_anthropic_web_search = self.config.provider == ProviderId::Anthropic
+        let cfg = &self.config;
+        let protocol = cfg.catalog_hints.resolve_protocol(cfg.provider, &cfg.model);
+        let include_anthropic_web_search = cfg.provider == ProviderId::Anthropic
             && protocol == ProviderProtocol::AnthropicMessages;
-        let supported_efforts =
-            supported_effort_levels(self.config.provider, &self.config.model, protocol, None);
-        let (effort, effort_control) = clamp_effort(self.config.effort, &supported_efforts);
-        let usable_window = self
-            .config
+        let supported_efforts = supported_effort_levels(
+            cfg.provider,
+            &cfg.model,
+            protocol,
+            cfg.catalog_hints.effort_slice(),
+        );
+        let (effort, effort_control) = clamp_effort(cfg.effort, &supported_efforts);
+        let usable_window = cfg
             .context_window
-            .unwrap_or_else(|| fallback_context_window(self.config.provider, &self.config.model));
+            .unwrap_or_else(|| fallback_context_window(cfg.provider, &cfg.model));
 
         let mut wire_tools: Vec<Value> = self
             .builtin_defs
@@ -301,7 +307,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
         loop {
             if self.config.cancel.load(Ordering::Relaxed) {
-                return self.finish_settled("failure", None, String::new(), turns, on_event);
+                return self.finish_settled("failure", None, String::new(), turns);
             }
             if !self.steering.is_empty() {
                 for steer in self.steering.drain_all() {
@@ -405,7 +411,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
                             None,
                             "Exceeded pause_turn continuation limit.".to_string(),
                             turns,
-                            on_event,
                         );
                     }
                     continue;
@@ -444,7 +449,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     settled.critical_class.as_deref(),
                     final_text,
                     turns,
-                    on_event,
                 );
             }
 
@@ -453,7 +457,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             if !truncated_turn
                 && let Some(adm_err) = provider_tool_admission_error(&response.blocks)
             {
-                return self.finish_settled("failure", None, adm_err.to_string(), turns, on_event);
+                return self.finish_settled("failure", None, adm_err.to_string(), turns);
             }
 
             let dispatch_calls: Vec<ToolDispatchCall> = tool_uses
@@ -762,7 +766,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
 
             if let StallVerdict::Stop(reason) = stall_verdict {
-                return self.finish_settled("failure", None, reason, turns, on_event);
+                return self.finish_settled("failure", None, reason, turns);
             }
         }
     }
@@ -773,7 +777,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
         critical_class: Option<&str>,
         final_text: String,
         turns: usize,
-        _on_event: &mut dyn FnMut(EngineEvent),
     ) -> Result<RunSummary, String> {
         self.config
             .sidecar

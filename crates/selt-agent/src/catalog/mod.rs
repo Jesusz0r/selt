@@ -7,10 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use url::Url;
 
+use crate::models::EffortLevel;
 use crate::oauth::test_loopback_override;
 use crate::providers::{
-    OPENAI_CODEX_CLIENT_VERSION, ProviderId, SUPPORTED_PROVIDERS, model_looks_claude,
-    model_looks_gemini, model_looks_grok, model_looks_openai, provider_definition,
+    OPENAI_CODEX_CLIENT_VERSION, ProviderId, ProviderProtocol, SUPPORTED_PROVIDERS,
+    model_looks_claude, model_looks_gemini, model_looks_grok, model_looks_openai,
+    provider_definition, provider_protocol,
 };
 
 mod fetch;
@@ -40,6 +42,44 @@ pub struct ModelInfo {
     pub aliases: Vec<String>,
     pub supported_parameters: Vec<String>,
     pub reasoning_supported: Option<bool>,
+}
+
+/// Catalog-advertised route hints passed from callers/TUI into `AgentEngine`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogRouteHints {
+    pub supported_endpoints: Vec<String>,
+    pub effort_levels: Vec<EffortLevel>,
+}
+
+impl CatalogRouteHints {
+    pub fn from_model(info: &ModelInfo) -> Self {
+        let effort_levels = info
+            .reasoning_levels
+            .iter()
+            .filter_map(|raw| EffortLevel::parse(raw))
+            .collect();
+        Self {
+            supported_endpoints: info.supported_endpoints.clone(),
+            effort_levels,
+        }
+    }
+
+    pub fn resolve_protocol(&self, provider: ProviderId, model: &str) -> ProviderProtocol {
+        let refs: Vec<&str> = self
+            .supported_endpoints
+            .iter()
+            .map(String::as_str)
+            .collect();
+        provider_protocol(
+            provider,
+            model,
+            (!refs.is_empty()).then_some(refs.as_slice()),
+        )
+    }
+
+    pub fn effort_slice(&self) -> Option<&[EffortLevel]> {
+        (!self.effort_levels.is_empty()).then_some(self.effort_levels.as_slice())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

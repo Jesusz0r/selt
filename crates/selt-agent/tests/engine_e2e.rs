@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::{Value, json};
 
+use selt_agent::catalog::CatalogRouteHints;
 use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
 use selt_agent::models::EffortLevel;
 use selt_agent::permissions::{PermissionDecision, evaluate_bash_permission};
@@ -172,6 +173,7 @@ fn anthropic_messages_sse_e2e_verifies_edit_bash_sidecar_prefix_and_replay() {
             effort: EffortLevel::Medium,
             max_tokens: 4096,
             context_window: None,
+            catalog_hints: Default::default(),
             permission_mode: AgentPermissionMode::Always,
             permission_rules: ProjectPermissionRules::default(),
             plan_mode: false,
@@ -291,6 +293,7 @@ fn openai_responses_e2e_triggers_no_quiet_wins_without_bash_check() {
             effort: EffortLevel::Medium,
             max_tokens: 4096,
             context_window: None,
+            catalog_hints: Default::default(),
             permission_mode: AgentPermissionMode::Always,
             permission_rules: ProjectPermissionRules::default(),
             plan_mode: false,
@@ -491,6 +494,7 @@ fn sse_trailing_comma_repair_max_tokens_refusal_and_utf8_overlay_bounds() {
             effort: EffortLevel::Medium,
             max_tokens: 4096,
             context_window: None,
+            catalog_hints: Default::default(),
             permission_mode: AgentPermissionMode::Always,
             permission_rules: ProjectPermissionRules::default(),
             plan_mode: false,
@@ -519,4 +523,66 @@ fn sse_trailing_comma_repair_max_tokens_refusal_and_utf8_overlay_bounds() {
     let truncated = build_request_overlay(&multibyte, 72).unwrap();
     assert!(truncated.bytes <= 72);
     assert!(truncated.text.contains("<!-- host context omitted -->"));
+}
+
+#[test]
+fn opencode_go_catalog_hints_override_protocol_and_clamp_effort() {
+    let tmp = TempDir::new("catalog-hints");
+    let proj = tmp.path.join("proj");
+    let bundle_dir = tmp.path.join("bundle");
+    fs::create_dir_all(&proj).unwrap();
+
+    // OpenAI Chat Completions SSE chunk + usage.
+    let sse = concat!(
+        "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Routed via completions.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+
+    let (base_url, captured, server) = spawn_mock_sse_server(vec![sse]);
+    let client = UreqProviderClient::new(ProviderId::OpenCodeGo, base_url, BTreeMap::new());
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::OpenCodeGo,
+            // Without catalog hints, `minimax-*` falls back to AnthropicMessages (`/messages`).
+            model: "minimax-m4".to_string(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "sess-hints".to_string(),
+            session_bundle: SessionBundle::new(&bundle_dir),
+            sidecar: SidecarWriter::noop(),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: Some(1_000_000),
+            catalog_hints: CatalogRouteHints {
+                supported_endpoints: vec!["/chat/completions".to_string()],
+                effort_levels: vec![EffortLevel::Low, EffortLevel::High, EffortLevel::Max],
+            },
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: true,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        client,
+    );
+
+    let summary = engine.run_prompt("Hello", None, &mut |_| {}).unwrap();
+    server.join().unwrap();
+    assert_eq!(summary.status, "success");
+    assert_eq!(summary.final_text, "Routed via completions.");
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["model"], "minimax-m4");
+    assert!(reqs[0].get("system").is_none());
+    assert_eq!(reqs[0]["messages"][0]["role"], "system");
+    assert_eq!(reqs[0]["reasoning_effort"], "high");
 }

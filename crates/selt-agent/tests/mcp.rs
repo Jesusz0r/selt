@@ -754,6 +754,7 @@ fn agent_engine_mcp_auto_connect_and_approval_e2e() {
             effort: EffortLevel::Medium,
             max_tokens: 1024,
             context_window: None,
+            catalog_hints: Default::default(),
             permission_mode: AgentPermissionMode::Always,
             permission_rules: ProjectPermissionRules::default(),
             plan_mode: true,
@@ -805,6 +806,7 @@ fn agent_engine_mcp_auto_connect_and_approval_e2e() {
             effort: EffortLevel::Medium,
             max_tokens: 1024,
             context_window: None,
+            catalog_hints: Default::default(),
             permission_mode: AgentPermissionMode::Ask,
             permission_rules: ProjectPermissionRules::default(),
             plan_mode: false,
@@ -854,6 +856,7 @@ fn agent_engine_mcp_auto_connect_and_approval_e2e() {
             effort: EffortLevel::Medium,
             max_tokens: 1024,
             context_window: None,
+            catalog_hints: Default::default(),
             permission_mode: AgentPermissionMode::Ask,
             permission_rules: ProjectPermissionRules {
                 mcp_allow: vec!["httpdemo/mutate".into()],

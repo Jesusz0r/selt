@@ -9,13 +9,13 @@ use std::sync::mpsc;
 
 use crate::auth::AuthStore;
 use crate::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
-use crate::catalog::{ModelInfo, find_catalog_model, load_provider_models};
+use crate::catalog::{CatalogRouteHints, ModelInfo, find_catalog_model, load_provider_models};
 use crate::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
 use crate::mcp::client::{McpServerReport, McpSession};
 use crate::mcp::config::{allow_loopback_mcp, load_mcp_configs};
 use crate::mcp::oauth::authenticate_mcp_server;
 use crate::protocol::client::UreqProviderClient;
-use crate::providers::{HeaderOptions, LoginMode, ProviderId, provider_headers, provider_protocol};
+use crate::providers::{HeaderOptions, LoginMode, ProviderId, provider_headers};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
 use crate::tui::InteractiveLaunchOpts;
@@ -94,11 +94,11 @@ pub(super) fn spawn_turn_worker(
     let model = app.model.clone();
     let effort = app.effort;
     let context_window = app.context_window;
-    let cached_endpoints: Vec<String> = app
+    let catalog_hints = app
         .catalogs
         .get(&provider)
         .and_then(|list| find_catalog_model(list, &model))
-        .map(|m| m.supported_endpoints.clone())
+        .map(CatalogRouteHints::from_model)
         .unwrap_or_default();
     let perm_mode = app.permission_mode;
     let permission_rules = ops::load_project_permission_rules(&app.cwd);
@@ -144,12 +144,7 @@ pub(super) fn spawn_turn_worker(
 
     let auth_store_bg = auth_store.clone();
     *worker_handle = Some(std::thread::spawn(move || {
-        let endpoint_refs: Vec<&str> = cached_endpoints.iter().map(String::as_str).collect();
-        let proto = provider_protocol(
-            provider,
-            &model,
-            (!endpoint_refs.is_empty()).then_some(endpoint_refs.as_slice()),
-        );
+        let proto = catalog_hints.resolve_protocol(provider, &model);
         let cache_key = cache_identity_for(
             &cache_session_seed(Some(&session_id)),
             CacheRole::Main,
@@ -190,6 +185,7 @@ pub(super) fn spawn_turn_worker(
                 effort,
                 max_tokens: 8192,
                 context_window: Some(context_window),
+                catalog_hints,
                 permission_mode: perm_mode,
                 permission_rules,
                 plan_mode,
