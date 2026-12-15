@@ -16,11 +16,13 @@ use selt_runtime::lsp::{LspDiagnosticSeverity, LspManager};
 use selt_runtime::preview::WebPreviewManager;
 use selt_runtime::roster::TerminalRosterStore;
 use selt_runtime::timeline::TimelineReviewStore;
+use selt_runtime::verify::VerifyManager;
 use selt_runtime::watcher::ProjectWatcher;
 use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_rel_path};
 use selt_shared::preferences::{AppPreferences, default_app_preferences};
 use selt_terminal::state::TerminalManager;
 
+use crate::checks_panel::ChecksUiState;
 use crate::context_menu::ContextMenuState;
 use crate::explorer::NewEntryKind;
 use crate::explorer_content::ExplorerContentState;
@@ -68,6 +70,8 @@ pub(crate) struct AppState {
     pub(crate) timeline: TimelineReviewStore,
     pub(crate) timeline_ui: TimelineUiState,
     pub(crate) review_ui: ReviewUiState,
+    pub(crate) verify: VerifyManager,
+    pub(crate) checks_ui: ChecksUiState,
     pub(crate) active_branch: Option<String>,
     pub(crate) cached_tree: Vec<TreeNode>,
     pub(crate) explorer_filter: TextEdit,
@@ -145,6 +149,8 @@ impl AppState {
             timeline: TimelineReviewStore::new(),
             timeline_ui: TimelineUiState::default(),
             review_ui: ReviewUiState::default(),
+            verify: VerifyManager::new(),
+            checks_ui: ChecksUiState::default(),
             active_branch: None,
             cached_tree: Vec::new(),
             explorer_filter: TextEdit::new(""),
@@ -239,6 +245,7 @@ impl AppState {
         self.lsp = LspManager::new(Some(wake.clone()));
         self.editor.set_waker(wake.clone());
         self.previews.set_waker(wake.clone());
+        self.verify.set_waker(wake.clone());
         self.terminals.set_waker(wake);
         self.apply_prefs_to_components();
         self.sync_watcher_roots();
@@ -518,6 +525,8 @@ impl AppState {
             }
             self.refresh_tree();
             self.refresh_review_hunks();
+            self.verify
+                .invalidate_all("Workspace files changed after the last verify run.");
             changed = true;
         }
 
@@ -555,13 +564,34 @@ impl AppState {
         }
         if self.terminals.poll() {
             let active_root = self.active_root();
+            let mut mutated = false;
             for ev in self.terminals.take_sidecar_events() {
+                if matches!(
+                    ev.kind,
+                    selt_runtime::sidecar::SidecarEventKind::ToolEnd {
+                        ref name,
+                        ok: true,
+                        ..
+                    } if matches!(
+                        name.as_str(),
+                        "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+                    )
+                ) {
+                    mutated = true;
+                }
                 self.timeline
                     .record_sidecar_event(active_root.as_deref(), &ev);
+            }
+            if mutated {
+                self.verify
+                    .invalidate_all("Agent edited files after the last verify run.");
             }
             self.apply_agent_edited_paths();
             self.refresh_review_hunks();
             self.sync_attention_notifications();
+            changed = true;
+        }
+        if self.verify.poll() {
             changed = true;
         }
         if self.step_timeline_replay() {

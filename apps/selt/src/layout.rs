@@ -2,6 +2,7 @@
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Cursor, El, Phase, col, el, row, spacer, text};
+use selt_runtime::verify::VerifyState;
 
 use crate::app::{ActivePane, AppState, ToastNotice};
 use crate::theme::SeltPalette;
@@ -182,6 +183,49 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
         p.text_dim
     };
 
+    let verify_state = state
+        .terminals
+        .active_tab()
+        .map(|t| state.verify.info_for(&t.id).state)
+        .unwrap_or(VerifyState::Untested);
+    let (checks_label, checks_color) = match verify_state {
+        VerifyState::Pass => ("Checks ✓", p.green),
+        VerifyState::Fail | VerifyState::Timeout => ("Checks ✗", p.red),
+        VerifyState::Running => ("Checks ⟳", p.accent),
+        VerifyState::Stale => ("Checks !", p.yellow),
+        VerifyState::Untested | VerifyState::Cancelled => ("Checks", p.text_dim),
+    };
+    let checks_btn = el()
+        .key("status-checks-btn")
+        .role("button")
+        .label("Open Checks")
+        .focusable(true)
+        .h(18.0)
+        .px(space::S2)
+        .center()
+        .radius(5.0)
+        .fill(if state.checks_ui.open {
+            p.bg_raised
+        } else {
+            p.bg_panel
+        })
+        .hover(p.bg_raised)
+        .border(
+            1.0,
+            if state.checks_ui.open {
+                p.accent
+            } else {
+                p.border
+            },
+        )
+        .on_press(|s: &mut AppState| s.open_checks_panel())
+        .child(
+            text(checks_label)
+                .font(type_::LABEL)
+                .color(checks_color)
+                .a11y_hidden(),
+        );
+
     row()
         .key("status-bar")
         .w_full()
@@ -191,6 +235,7 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
         .gap(10.0)
         .child(left)
         .child(spacer())
+        .child(checks_btn)
         .child(text(activity_label).font(mono).color(activity_color))
 }
 

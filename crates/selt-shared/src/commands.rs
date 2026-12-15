@@ -448,6 +448,22 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
+        command: "open-checks",
+        label: "Open Checks",
+        category: CommandCategory::View,
+        description: "Inspect or run project verification checks for the active terminal",
+        default_shortcut: "CmdOrCtrl+Shift+V",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
+        command: "run-verify",
+        label: "Run Verify",
+        category: CommandCategory::View,
+        description: "Run the detected project test command in the background",
+        default_shortcut: "",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
         command: "open-settings",
         label: "Open settings",
         category: CommandCategory::Settings,
@@ -478,7 +494,7 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 53);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 55);
         assert!(
             COMMAND_DEFINITIONS
                 .iter()

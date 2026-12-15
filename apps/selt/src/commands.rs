@@ -76,6 +76,7 @@ impl AppState {
             self.explorer_kbd.reset();
             self.explorer_content.clear();
             self.close_review_pane();
+            self.refresh_detected_verify_command();
             self.refresh_active_branch();
             self.refresh_tree();
             crate::terminal_chooser::sync_terminals_for_active_project(self);
@@ -207,6 +208,7 @@ impl AppState {
                     if let Some(tab) = self.terminals.tabs.get(idx) {
                         let tid = tab.id.clone();
                         self.timeline.remove_terminal(&tid);
+                        self.verify.remove_terminal(&tid);
                         if self.review_ui.terminal_id.as_deref() == Some(tid.as_str()) {
                             self.close_review_pane();
                         }
@@ -238,6 +240,7 @@ impl AppState {
             "open-web-preview" => {
                 self.terminal_fullscreen = false;
                 self.review_ui.open = false;
+                self.checks_ui.open = false;
                 self.show_preview = true;
                 self.active_pane = ActivePane::Preview;
                 if self.previews.active_session().is_none()
@@ -246,8 +249,13 @@ impl AppState {
                     self.preview_url_input.text = "http://localhost:3000".into();
                 }
             }
-            "open-review" => self.open_review_for_active_terminal(),
+            "open-review" => {
+                self.checks_ui.open = false;
+                self.open_review_for_active_terminal();
+            }
             "timeline-replay" => self.toggle_timeline_replay(),
+            "open-checks" => self.open_checks_panel(),
+            "run-verify" => self.run_verify_for_active_terminal(),
             "copy" | "cut" | "paste" | "select-all" | "undo" | "redo" | "find" => {
                 self.dispatch_edit_command(cmd, tx);
             }

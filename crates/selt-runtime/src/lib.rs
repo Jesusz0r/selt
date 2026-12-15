@@ -17,5 +17,6 @@ pub mod sidecar;
 pub mod subagent_host;
 pub mod terminal;
 pub mod timeline;
+pub mod verify;
 pub mod watcher;
 pub mod workspace;

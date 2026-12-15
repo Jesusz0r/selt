@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod checks_panel;
 mod commands;
 mod context_menu;
 mod explorer;
@@ -28,6 +29,8 @@ mod topbar;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_checks;
+#[cfg(test)]
 mod tests_p2c;
 #[cfg(test)]
 mod tests_parity;
@@ -41,6 +44,7 @@ use selt_terminal::state::TerminalLayout;
 use selt_terminal::view::terminal_pane;
 
 use app::{ActivePane, AppState};
+use checks_panel::checks_pane;
 use context_menu::context_menu_overlay;
 use explorer::{ExplorerProps, files_panel, project_rail};
 use explorer_content::explorer_content_section;
@@ -163,6 +167,8 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             p,
             &preview_hooks(),
         ))
+    } else if state.checks_ui.open {
+        Some(checks_pane(state, p))
     } else if state.review_ui.open {
         Some(review_pane(state, p))
     } else if state.show_editor {
@@ -298,6 +304,7 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
     ("mod+shift+f", "fullscreen"),
     ("mod+shift+l", "open-web-preview"),
     ("mod+shift+r", "open-review"),
+    ("mod+shift+v", "open-checks"),
     ("mod+shift+e", "toggle-terminal"),
     ("mod+e", "toggle-editor"),
     ("mod+b", "toggle-explorer"),
@@ -358,6 +365,10 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         if state.timeline_ui.replaying {
             state.timeline_ui.replaying = false;
             state.timeline_ui.last_replay_step = None;
+            return true;
+        }
+        if state.checks_ui.open && state.active_pane != ActivePane::Terminal {
+            state.close_checks_panel();
             return true;
         }
         if state.review_ui.open && state.active_pane != ActivePane::Terminal {
