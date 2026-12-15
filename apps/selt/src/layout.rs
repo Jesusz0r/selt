@@ -270,6 +270,47 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
                 .a11y_hidden(),
         );
 
+    let plan_count = state.plan_board_ui.tasks.len();
+    let plan_label = if plan_count > 0 {
+        format!("Plan ({plan_count})")
+    } else {
+        "Plan".to_string()
+    };
+    let plan_btn = el()
+        .key("status-plan-btn")
+        .role("button")
+        .label("Open Plan Board")
+        .focusable(true)
+        .h(18.0)
+        .px(space::S2)
+        .center()
+        .radius(5.0)
+        .fill(if state.plan_board_ui.open {
+            p.bg_raised
+        } else {
+            p.bg_panel
+        })
+        .hover(p.bg_raised)
+        .border(
+            1.0,
+            if state.plan_board_ui.open || plan_count > 0 {
+                p.accent
+            } else {
+                p.border
+            },
+        )
+        .on_press(|s: &mut AppState| s.open_plan_board_panel())
+        .child(
+            text(plan_label)
+                .font(type_::LABEL)
+                .color(if plan_count > 0 || state.plan_board_ui.open {
+                    p.accent
+                } else {
+                    p.text_dim
+                })
+                .a11y_hidden(),
+        );
+
     row()
         .key("status-bar")
         .w_full()
@@ -279,6 +320,7 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
         .gap(10.0)
         .child(left)
         .child(spacer())
+        .child(plan_btn)
         .child(wl_btn)
         .child(checks_btn)
         .child(text(activity_label).font(mono).color(activity_color))

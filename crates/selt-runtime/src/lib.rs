@@ -4,6 +4,8 @@
 //! agent activity reduction. Zero UI framework dependencies.
 
 pub mod activity;
+pub mod cli_install;
+pub mod commit_message;
 pub mod drafts;
 pub mod external_cli;
 pub mod github;
@@ -13,6 +15,7 @@ pub mod plan_board;
 pub mod preview;
 pub mod roster;
 pub mod search;
+pub mod session_retention;
 pub mod session_search;
 pub mod sidecar;
 pub mod subagent_host;

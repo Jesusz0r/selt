@@ -1,0 +1,331 @@
+//! Plan Board & Task Dispatch pane (`v0.1.80:electron/plan-board.ts`).
+//!
+//! Parses project plan tasks (`PLAN.md`, `TODO.md`, `.selt/plan.md`) via
+//! `selt_runtime::plan_board::parse_plan_tasks`, tracks live file-edit progress
+//! via `mark_plan_progress`, lets users add/toggle tasks, and dispatches tasks
+//! directly to the active agent terminal. Zero FS I/O inside `view()`.
+
+use rune::tok::{TextStyle, radius, space, type_};
+use rune::{Align, Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use selt_runtime::plan_board::{
+    PlanTask, PlanTaskState, is_review_task, mark_plan_progress, parse_plan_tasks,
+};
+use selt_runtime::workspace::WorkspaceManager;
+
+use crate::app::{ActivePane, AppState};
+use crate::theme::SeltPalette;
+
+const PLAN_CANDIDATE_FILES: [&str; 3] = ["PLAN.md", ".selt/plan.md", "TODO.md"];
+
+pub(crate) struct PlanBoardUiState {
+    pub(crate) open: bool,
+    pub(crate) source_file: Option<String>,
+    pub(crate) tasks: Vec<PlanTask>,
+    pub(crate) new_task_input: TextEdit,
+}
+
+impl Default for PlanBoardUiState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            source_file: None,
+            tasks: Vec::new(),
+            new_task_input: TextEdit::new(""),
+        }
+    }
+}
+
+impl AppState {
+    pub(crate) fn refresh_plan_board(&mut self) {
+        let Some(root) = self.active_root() else {
+            self.plan_board_ui.source_file = None;
+            self.plan_board_ui.tasks.clear();
+            return;
+        };
+        for rel in PLAN_CANDIDATE_FILES {
+            if let Ok(content) = WorkspaceManager::read_text_file(&root, rel) {
+                let mut parsed = parse_plan_tasks(&content, Some(&root));
+                if parsed.is_empty() {
+                    let wrapped = format!("## Plan\n{content}");
+                    parsed = parse_plan_tasks(&wrapped, Some(&root));
+                }
+                if !parsed.is_empty() {
+                    self.plan_board_ui.source_file = Some(rel.to_string());
+                    self.plan_board_ui.tasks = parsed;
+                    return;
+                }
+            }
+        }
+        self.plan_board_ui.source_file = None;
+    }
+
+    pub(crate) fn open_plan_board_panel(&mut self) {
+        if self.plan_board_ui.tasks.is_empty() {
+            self.refresh_plan_board();
+        }
+        self.plan_board_ui.open = true;
+        self.worldlines_ui.open = false;
+        self.checks_ui.open = false;
+        self.review_ui.open = false;
+        self.show_preview = false;
+        self.show_editor = true;
+        self.terminal_fullscreen = false;
+        self.active_pane = ActivePane::Editor;
+    }
+
+    pub(crate) fn close_plan_board_panel(&mut self) {
+        self.plan_board_ui.open = false;
+    }
+
+    pub(crate) fn add_plan_board_task(&mut self) {
+        let raw = self.plan_board_ui.new_task_input.text.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let bullet = if raw.starts_with("- ") || raw.starts_with("* ") || raw.starts_with("+ ") {
+            format!("## Plan\n{raw}")
+        } else {
+            format!("## Plan\n- {raw}")
+        };
+        let root = self.active_root();
+        let parsed = parse_plan_tasks(&bullet, root.as_deref());
+        if let Some(task) = parsed.into_iter().next() {
+            self.plan_board_ui.tasks.push(task);
+        }
+        self.plan_board_ui.new_task_input = TextEdit::new("");
+    }
+
+    pub(crate) fn toggle_plan_task_done(&mut self, idx: usize) {
+        if let Some(task) = self.plan_board_ui.tasks.get_mut(idx) {
+            task.state = match task.state {
+                PlanTaskState::Done => PlanTaskState::Pending,
+                PlanTaskState::Pending | PlanTaskState::Active => PlanTaskState::Done,
+            };
+        }
+    }
+
+    pub(crate) fn dispatch_plan_task(&mut self, idx: usize) {
+        let Some(task) = self.plan_board_ui.tasks.get_mut(idx) else {
+            return;
+        };
+        task.state = PlanTaskState::Active;
+        let prompt = if task.paths.is_empty() {
+            task.text.clone()
+        } else {
+            format!("{} (files: {})", task.text, task.paths.join(", "))
+        };
+        self.terminals.send_paste(&prompt);
+        self.last_preview_draft = Some(prompt);
+        self.show_terminal = true;
+        self.active_pane = ActivePane::Terminal;
+        self.status_message = Some(format!("Dispatched plan task #{}", idx + 1));
+    }
+
+    pub(crate) fn mark_plan_progress_for_path(&mut self, rel_path: &str) {
+        if !self.plan_board_ui.tasks.is_empty() {
+            let _ = mark_plan_progress(&mut self.plan_board_ui.tasks, rel_path);
+        }
+    }
+}
+
+fn pill(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    tint: Color,
+    fill: Color,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let text_label = label.into();
+    el().key(key.into())
+        .role("button")
+        .label(text_label.clone())
+        .focusable(true)
+        .h(24.0)
+        .px(space::S2)
+        .center()
+        .radius(radius::SM)
+        .fill(fill)
+        .border(1.0, tint)
+        .on_press(on_press)
+        .child(
+            text(text_label)
+                .font(type_::LABEL)
+                .color(tint)
+                .a11y_hidden(),
+        )
+}
+
+pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
+    let mono = TextStyle::new(11.5, 400.0).mono();
+    let total = state.plan_board_ui.tasks.len();
+    let done = state
+        .plan_board_ui
+        .tasks
+        .iter()
+        .filter(|t| t.state == PlanTaskState::Done)
+        .count();
+    let src_badge = state
+        .plan_board_ui
+        .source_file
+        .as_deref()
+        .unwrap_or("in-memory");
+
+    let header = row()
+        .key("plan-board-header")
+        .w_full()
+        .h(38.0)
+        .px(space::S2)
+        .center_y()
+        .gap(6.0)
+        .fill(p.bg_panel)
+        .child(pill("plan-back", "Back", p.text_dim, p.bg_raised, |s| {
+            s.close_plan_board_panel();
+        }))
+        .child(
+            text(format!("Plan Board ({done}/{total})"))
+                .font(TextStyle::new(12.5, 600.0))
+                .color(p.text),
+        )
+        .child(text(src_badge).font(mono).color(p.text_dim))
+        .child(spacer())
+        .child(pill(
+            "plan-refresh-btn",
+            "Reload",
+            p.text_dim,
+            p.bg_raised,
+            |s| s.refresh_plan_board(),
+        ));
+
+    let add_row = row()
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(
+            text_input(&state.plan_board_ui.new_task_input, mono)
+                .key("plan-add-input")
+                .label("Add plan task")
+                .single_line()
+                .align_y(Align::Center)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(28.0)
+                .px(8.0)
+                .radius(radius::SM)
+                .fill(p.bg_panel)
+                .border(1.0, p.border)
+                .color(p.text)
+                .placeholder(
+                    "Add a task (mention files or @model provider/id)…",
+                    p.text_dim,
+                )
+                .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_task_input)
+                .on_submit(|s: &mut AppState, _| s.add_plan_board_task()),
+        )
+        .child(pill("plan-add-btn", "Add", p.accent, p.bg_raised, |s| {
+            s.add_plan_board_task();
+        }));
+
+    let mut body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(space::S3)
+        .gap(8.0)
+        .scroll(ScrollSpec::default())
+        .child(add_row);
+
+    if state.plan_board_ui.tasks.is_empty() {
+        body = body.child(
+            text("No tasks found in PLAN.md / TODO.md. Add a task above to start tracking.")
+                .font(type_::BODY)
+                .color(p.text_dim),
+        );
+    } else {
+        for (idx, task) in state.plan_board_ui.tasks.iter().enumerate() {
+            let (glyph, col_state) = match task.state {
+                PlanTaskState::Pending => ("[ ]", p.text_dim),
+                PlanTaskState::Active => ("[~]", p.accent),
+                PlanTaskState::Done => ("[x]", p.green),
+            };
+            let mut meta_parts = Vec::new();
+            if !task.paths.is_empty() {
+                meta_parts.push(task.paths.join(", "));
+            }
+            if let Some(m) = &task.model {
+                meta_parts.push(format!("@{m}"));
+            }
+            if is_review_task(task) {
+                meta_parts.push("@review".to_string());
+            }
+
+            let mut card = col()
+                .key(format!("plan-task-{idx}"))
+                .w_full()
+                .padding(space::S2)
+                .gap(4.0)
+                .radius(radius::MD)
+                .fill(p.bg_panel)
+                .border(
+                    1.0,
+                    if task.state == PlanTaskState::Active {
+                        p.accent
+                    } else {
+                        p.border
+                    },
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(pill(
+                            format!("plan-task-toggle-{idx}"),
+                            glyph,
+                            col_state,
+                            p.bg_raised,
+                            move |s| s.toggle_plan_task_done(idx),
+                        ))
+                        .child(
+                            text(task.text.clone())
+                                .font(type_::BODY)
+                                .color(if task.state == PlanTaskState::Done {
+                                    p.text_dim
+                                } else {
+                                    p.text
+                                })
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(pill(
+                            format!("plan-task-dispatch-{idx}"),
+                            "Dispatch",
+                            p.accent,
+                            p.bg_raised,
+                            move |s| s.dispatch_plan_task(idx),
+                        )),
+                );
+            if !meta_parts.is_empty() {
+                card = card.child(
+                    text(meta_parts.join(" · "))
+                        .font(mono)
+                        .color(p.text_dim)
+                        .truncate(),
+                );
+            }
+            body = body.child(card);
+        }
+    }
+
+    col()
+        .key("plan-board-pane")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .radius(radius::LG)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(body)
+}

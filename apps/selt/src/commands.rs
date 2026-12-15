@@ -77,6 +77,7 @@ impl AppState {
             self.explorer_kbd.reset();
             self.explorer_content.clear();
             self.close_review_pane();
+            self.plan_board_ui.tasks.clear();
             self.refresh_detected_verify_command();
             self.refresh_active_branch();
             self.refresh_tree();
@@ -262,6 +263,9 @@ impl AppState {
             "run-verify" => self.run_verify_for_active_terminal(),
             "open-worldlines" => self.open_worldlines_panel(),
             "fork-worldline" => self.fork_worldline_for_active_project(),
+            "open-plan-board" => self.open_plan_board_panel(),
+            "install-cli" => self.install_cli_command(),
+            "prune-sessions" => self.prune_old_sessions_command(),
             "copy" | "cut" | "paste" | "select-all" | "undo" | "redo" | "find" => {
                 self.dispatch_edit_command(cmd, tx);
             }
@@ -769,6 +773,7 @@ impl AppState {
             } else {
                 self.open_file(&rel, true);
             }
+            self.mark_plan_progress_for_path(&rel);
         }
         if refreshed_tree {
             self.refresh_tree();

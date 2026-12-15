@@ -15,6 +15,7 @@ mod layout;
 mod menu;
 mod palette;
 mod palette_view;
+mod plan_board_panel;
 mod preview;
 mod review_panel;
 mod scenes;
@@ -35,6 +36,8 @@ mod tests_checks;
 mod tests_p2c;
 #[cfg(test)]
 mod tests_parity;
+#[cfg(test)]
+mod tests_plan_board;
 #[cfg(test)]
 mod tests_review;
 #[cfg(test)]
@@ -62,6 +65,7 @@ use layout::{
 };
 use menu::{attach_native_menus, matches_chord};
 use palette::{PaletteMode, palette_overlay};
+use plan_board_panel::plan_board_pane;
 use preview::{PreviewProps, web_preview_pane};
 use review_panel::review_pane;
 use theme::palette;
@@ -173,6 +177,8 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             p,
             &preview_hooks(),
         ))
+    } else if state.plan_board_ui.open {
+        Some(plan_board_pane(state, p))
     } else if state.worldlines_ui.open {
         Some(worldlines_pane(state, p))
     } else if state.checks_ui.open {
@@ -315,6 +321,7 @@ pub(crate) const GLOBAL_KEY_COMMANDS: &[(&str, &str)] = &[
     ("mod+shift+r", "open-review"),
     ("mod+shift+v", "open-checks"),
     ("mod+shift+b", "open-worldlines"),
+    ("mod+shift+m", "open-plan-board"),
     ("mod+shift+e", "toggle-terminal"),
     ("mod+e", "toggle-editor"),
     ("mod+b", "toggle-explorer"),
@@ -375,6 +382,10 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         if state.timeline_ui.replaying {
             state.timeline_ui.replaying = false;
             state.timeline_ui.last_replay_step = None;
+            return true;
+        }
+        if state.plan_board_ui.open && state.active_pane != ActivePane::Terminal {
+            state.close_plan_board_panel();
             return true;
         }
         if state.worldlines_ui.open && state.active_pane != ActivePane::Terminal {

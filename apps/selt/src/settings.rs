@@ -451,3 +451,49 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
             .child(modal),
     )
 }
+
+impl AppState {
+    pub(crate) fn install_cli_command(&mut self) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.status_message = Some("Could not locate running selt binary".to_string());
+            return;
+        };
+        let Some(target) = selt_runtime::cli_install::default_cli_target_path() else {
+            self.status_message = Some("HOME directory not set".to_string());
+            return;
+        };
+        match selt_runtime::cli_install::install_cli_symlink(&exe, &target) {
+            Ok(path) => self.status_message = Some(format!("Installed CLI at {}", path.display())),
+            Err(err) => self.status_message = Some(format!("CLI install failed: {err}")),
+        }
+    }
+
+    pub(crate) fn prune_old_sessions_command(&mut self) {
+        let sessions_root = self.sessions_root_for_active_project();
+        let active: std::collections::BTreeSet<String> = self
+            .terminals
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                selt_terminal::state::TerminalTabKind::Agent { session_id, .. } => {
+                    session_id.clone()
+                }
+                _ => None,
+            })
+            .collect();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let rep = selt_runtime::session_retention::prune_old_sessions(
+            &sessions_root,
+            &active,
+            &selt_runtime::session_retention::RetentionPolicy::default(),
+            now_ms,
+        );
+        self.status_message = Some(format!(
+            "Sessions pruned: {} removed, {} kept ({} bytes reclaimed)",
+            rep.pruned, rep.kept, rep.reclaimed_bytes
+        ));
+    }
+}

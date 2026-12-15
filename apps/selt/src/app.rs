@@ -30,6 +30,7 @@ use crate::explorer_content::ExplorerContentState;
 use crate::explorer_kbd::ExplorerKbdState;
 use crate::explorer_ops::{DeleteTarget, ExplorerClipboard, RenameTarget};
 use crate::palette::PaletteState;
+use crate::plan_board_panel::PlanBoardUiState;
 use crate::review_panel::ReviewUiState;
 use crate::settings::SettingsTab;
 use crate::terminal_chooser::TerminalChooserState;
@@ -76,6 +77,7 @@ pub(crate) struct AppState {
     pub(crate) checks_ui: ChecksUiState,
     pub(crate) worldlines: WorldlineManager,
     pub(crate) worldlines_ui: WorldlinesUiState,
+    pub(crate) plan_board_ui: PlanBoardUiState,
     pub(crate) active_branch: Option<String>,
     pub(crate) cached_tree: Vec<TreeNode>,
     pub(crate) explorer_filter: TextEdit,
@@ -157,6 +159,7 @@ impl AppState {
             checks_ui: ChecksUiState::default(),
             worldlines: WorldlineManager::new(data_dir.clone()),
             worldlines_ui: WorldlinesUiState::default(),
+            plan_board_ui: PlanBoardUiState::default(),
             active_branch: None,
             cached_tree: Vec::new(),
             explorer_filter: TextEdit::new(""),

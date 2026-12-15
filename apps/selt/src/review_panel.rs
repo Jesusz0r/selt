@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Color, El, ScrollSpec, col, el, row, spacer, text};
+use selt_runtime::commit_message::{
+    CommitDiffFile, CommitFileStatus, CommitMessageDraft, format_git_commit_command,
+    suggest_commit_draft,
+};
 use selt_runtime::timeline::{ReviewFileStatus, TimelineEventKind};
 use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::review_hunk::{ReviewHunkSpec, ReviewHunkView};
@@ -33,6 +37,7 @@ pub(crate) struct ReviewUiState {
     pub(crate) snapshot_view: Option<SnapshotPreview>,
     pub(crate) cached_hunks: Vec<ReviewHunkView>,
     pub(crate) cached_error: Option<String>,
+    pub(crate) commit_draft: Option<(CommitMessageDraft, String)>,
 }
 
 impl AppState {
@@ -90,6 +95,7 @@ impl AppState {
         self.review_ui.open = true;
         self.checks_ui.open = false;
         self.worldlines_ui.open = false;
+        self.plan_board_ui.open = false;
         self.review_ui.snapshot_view = None;
         self.review_ui.terminal_id = Some(tid);
         self.review_ui.active_path = keep_active.or(first_path);
@@ -183,6 +189,53 @@ impl AppState {
         self.timeline_ui.last_replay_step = Some(Instant::now());
         self.open_timeline_snapshot(&tid, seq);
         true
+    }
+
+    pub(crate) fn suggest_commit_for_active_review(&mut self) {
+        let Some(tid) = self
+            .review_ui
+            .terminal_id
+            .clone()
+            .or_else(|| self.terminals.active_tab().map(|t| t.id.clone()))
+        else {
+            return;
+        };
+        let Some(root) = self.active_root() else {
+            return;
+        };
+        let files: Vec<CommitDiffFile> = self
+            .timeline
+            .modified_files(&tid)
+            .into_iter()
+            .map(|f| {
+                let after = WorkspaceManager::read_text_file(&root, &f.rel_path).ok();
+                let status = match f.status {
+                    ReviewFileStatus::Created => CommitFileStatus::Created,
+                    ReviewFileStatus::Modified => CommitFileStatus::Modified,
+                    ReviewFileStatus::Deleted => CommitFileStatus::Deleted,
+                };
+                CommitDiffFile {
+                    rel_path: f.rel_path.clone(),
+                    before: f.baseline.clone(),
+                    after,
+                    status,
+                }
+            })
+            .collect();
+        let draft = suggest_commit_draft(&files);
+        let cmd = format_git_commit_command(&draft);
+        self.review_ui.commit_draft = Some((draft, cmd));
+        self.status_message = Some("Drafted commit message from reviewed files".to_string());
+    }
+
+    pub(crate) fn send_commit_draft_to_terminal(&mut self) {
+        let Some((_, cmd)) = self.review_ui.commit_draft.clone() else {
+            return;
+        };
+        self.terminals.send_paste(&cmd);
+        self.last_preview_draft = Some(cmd);
+        self.active_pane = ActivePane::Terminal;
+        self.status_message = Some("Sent commit command to terminal".to_string());
     }
 
     pub(crate) fn review_accept_active_file(&mut self) {
@@ -466,6 +519,13 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 },
             ))
             .child(action_pill(
+                "review-commit",
+                "Commit Msg",
+                p.accent,
+                p.bg_raised,
+                |s| s.suggest_commit_for_active_review(),
+            ))
+            .child(action_pill(
                 "review-accept",
                 "Accept",
                 p.green,
@@ -528,6 +588,48 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                         Color::TRANSPARENT,
                         |s| s.review_ui.undo_revert = None,
                     )),
+            )
+            .child(el().w_full().h(1.0).fill(p.border));
+    }
+
+    if let Some((draft, cmd)) = &state.review_ui.commit_draft {
+        root_col = root_col
+            .child(
+                col()
+                    .key("review-commit-box")
+                    .w_full()
+                    .padding(space::S2)
+                    .gap(4.0)
+                    .fill(p.bg_raised)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(6.0)
+                            .child(
+                                text(draft.subject.clone())
+                                    .font(TextStyle::new(11.5, 600.0).mono())
+                                    .color(p.accent)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(action_pill(
+                                "review-commit-send",
+                                "Send to Terminal",
+                                p.accent,
+                                p.bg_panel,
+                                |s| s.send_commit_draft_to_terminal(),
+                            ))
+                            .child(action_pill(
+                                "review-commit-dismiss",
+                                "×",
+                                p.text_dim,
+                                Color::TRANSPARENT,
+                                |s| s.review_ui.commit_draft = None,
+                            )),
+                    )
+                    .child(text(cmd.clone()).font(mono).color(p.text_dim).truncate()),
             )
             .child(el().w_full().h(1.0).fill(p.border));
     }

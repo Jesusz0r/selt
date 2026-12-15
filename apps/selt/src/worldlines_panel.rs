@@ -29,6 +29,7 @@ impl AppState {
         self.worldlines_ui.open = true;
         self.checks_ui.open = false;
         self.review_ui.open = false;
+        self.plan_board_ui.open = false;
         self.show_preview = false;
         self.show_editor = true;
         self.terminal_fullscreen = false;

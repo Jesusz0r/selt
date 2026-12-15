@@ -480,6 +480,30 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
+        command: "open-plan-board",
+        label: "Open Plan Board",
+        category: CommandCategory::View,
+        description: "Inspect, add, toggle, and dispatch project plan tasks",
+        default_shortcut: "CmdOrCtrl+Shift+M",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
+        command: "install-cli",
+        label: "Install selt CLI in PATH",
+        category: CommandCategory::Settings,
+        description: "Install a ~/.local/bin/selt symlink pointing at the Selt binary",
+        default_shortcut: "",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
+        command: "prune-sessions",
+        label: "Prune Old Sessions",
+        category: CommandCategory::Settings,
+        description: "Clean up old inactive agent sessions according to retention policy",
+        default_shortcut: "",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
         command: "open-settings",
         label: "Open settings",
         category: CommandCategory::Settings,
@@ -510,7 +534,7 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 57);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 60);
         assert!(
             COMMAND_DEFINITIONS
                 .iter()
