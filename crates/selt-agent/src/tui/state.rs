@@ -6,20 +6,22 @@ use std::path::PathBuf;
 
 use selt_shared::permissions::AgentPermissionMode;
 
-use crate::catalog::{CatalogModel, ModelInfo, all_catalog_models, filter_catalog_models};
+use crate::catalog::{CatalogModel, ModelInfo, all_catalog_models};
 use crate::engine::EngineEvent;
 use crate::front_matter::FrontMatterDiagnostics;
 use crate::mcp::client::McpServerReport;
 use crate::models::EffortLevel;
 use crate::providers::ProviderId;
 use crate::skills::SkillIndexSkill;
-use crate::tui::auth_flow::login_picker_items;
-use crate::tui::commands::filter_slash_commands;
+use crate::tui::composer::{
+    char_to_byte, delete_word_left, delete_word_right, kill_to_line_end, kill_to_line_start,
+    line_end, line_start, move_vertical, word_left, word_right,
+};
 use crate::tui::pickers::{
-    effort_picker_rows, filter_picker_items, mcp_picker_rows, permission_picker_rows,
-    skill_picker_rows,
+    catalog_model_rows, effort_picker_rows, handle_choice_key, matching_picker_items,
 };
 use crate::tui::term::TuiKey;
+use crate::tui::text::{normalize_paste_text, parse_meter_input_tokens};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlashPickerItem {
@@ -30,6 +32,7 @@ pub struct SlashPickerItem {
 
 pub const SECRET_ECHO: &str = "********";
 pub const MAX_QUEUED_PROMPTS: usize = 16;
+pub const MAX_TRANSCRIPT_ENTRIES: usize = 2_000;
 const MAX_DRAFT_BYTES: usize = 256 * 1024;
 const MAX_HISTORY: usize = 100;
 
@@ -45,6 +48,7 @@ pub enum TranscriptEntry {
         streaming: bool,
     },
     Tool {
+        call_id: Option<String>,
         name: String,
         path: Option<String>,
         output: String,
@@ -147,6 +151,7 @@ pub struct TuiApp {
 
     pub secret_prompt_for: Option<ProviderId>,
     pub choice: Option<ChoiceOverlay>,
+    pub choice_draft: Option<(String, usize)>,
     pub catalogs: BTreeMap<ProviderId, Vec<ModelInfo>>,
     pub mcp_reports: Vec<McpServerReport>,
     pub queued_prompts: VecDeque<String>,
@@ -185,6 +190,7 @@ impl TuiApp {
             picker_suppressed: false,
             secret_prompt_for: None,
             choice: None,
+            choice_draft: None,
             catalogs: BTreeMap::new(),
             mcp_reports: Vec::new(),
             queued_prompts: VecDeque::new(),
@@ -217,34 +223,8 @@ impl TuiApp {
         all_catalog_models(&self.catalogs)
     }
 
-    fn catalog_model_rows(&self, models: Vec<CatalogModel>) -> Vec<SlashPickerItem> {
-        let active = self
-            .provider
-            .map(|p| format!("{}/{}", p.as_str(), self.model));
-        models
-            .into_iter()
-            .map(|m| {
-                let full = format!("{}/{}", m.provider.as_str(), m.id);
-                let base = match m.name {
-                    Some(name) if name != m.id => name,
-                    _ => m.provider.as_str().to_string(),
-                };
-                let description = if active.as_deref() == Some(full.as_str()) {
-                    format!("{base} (active)")
-                } else {
-                    base
-                };
-                SlashPickerItem {
-                    submit: format!("/model {full}"),
-                    name: full,
-                    description,
-                }
-            })
-            .collect()
-    }
-
     pub fn model_picker_rows(&self) -> Vec<SlashPickerItem> {
-        self.catalog_model_rows(self.all_catalog_models())
+        catalog_model_rows(self.provider, &self.model, self.all_catalog_models())
     }
 
     pub fn open_model_picker(&mut self, query: &str) {
@@ -283,67 +263,7 @@ impl TuiApp {
     }
 
     pub fn matching_slash(&self) -> Vec<SlashPickerItem> {
-        if self.secret_prompt_for.is_some() || self.choice.is_some() || self.picker_suppressed {
-            return Vec::new();
-        }
-        let trimmed = self.composer.trim_start();
-        if !trimmed.starts_with('/') {
-            return Vec::new();
-        }
-        let model_query = if trimmed == "/model" || trimmed == "/models" {
-            Some("")
-        } else if let Some(after) = trimmed.strip_prefix("/models ") {
-            let rest = after.trim();
-            let first = rest.split_whitespace().next().unwrap_or("");
-            if matches!(first, "refresh" | "reload") {
-                return Vec::new();
-            }
-            Some(rest)
-        } else {
-            trimmed.strip_prefix("/model ").map(str::trim)
-        };
-        if let Some(rest) = model_query {
-            let catalog = self.all_catalog_models();
-            if !catalog.is_empty() {
-                let models = if rest.is_empty() {
-                    catalog
-                } else {
-                    filter_catalog_models(&catalog, rest)
-                };
-                return self.catalog_model_rows(models);
-            }
-        }
-        if let Some(after) = trimmed
-            .strip_prefix("/login ")
-            .or_else(|| trimmed.strip_prefix("/logout "))
-        {
-            let head = if trimmed.starts_with("/login ") {
-                "/login"
-            } else {
-                "/logout"
-            };
-            return filter_picker_items(&login_picker_items(head), after.trim());
-        }
-        if let Some(after) = trimmed.strip_prefix("/effort ") {
-            return filter_picker_items(&self.effort_picker_rows(), after.trim());
-        }
-        if let Some(after) = trimmed.strip_prefix("/permissions ") {
-            return filter_picker_items(&permission_picker_rows(), after.trim());
-        }
-        if let Some(after) = trimmed.strip_prefix("/skills ") {
-            return filter_picker_items(&skill_picker_rows(&self.skills), after.trim());
-        }
-        if let Some(after) = trimmed.strip_prefix("/mcp ") {
-            return filter_picker_items(&mcp_picker_rows(), after.trim());
-        }
-        filter_slash_commands(&self.composer)
-            .into_iter()
-            .map(|c| SlashPickerItem {
-                name: c.name.to_string(),
-                description: c.description.to_string(),
-                submit: c.name.to_string(),
-            })
-            .collect()
+        matching_picker_items(self)
     }
 
     pub fn composer_display(&self) -> String {
@@ -399,6 +319,31 @@ impl TuiApp {
         false
     }
 
+    /// Open a choice overlay while preserving any in-progress composer draft.
+    pub fn open_choice(&mut self, overlay: ChoiceOverlay) {
+        if self.choice.is_none() && !self.composer.is_empty() {
+            self.choice_draft = Some((std::mem::take(&mut self.composer), self.cursor_chars));
+            self.cursor_chars = 0;
+        }
+        self.choice = Some(overlay);
+    }
+
+    pub(crate) fn restore_choice_draft(&mut self) {
+        if let Some((draft, cur)) = self.choice_draft.take()
+            && self.composer.is_empty()
+        {
+            self.composer = draft;
+            self.cursor_chars = cur.min(self.composer.chars().count());
+        }
+    }
+
+    fn cap_transcript(&mut self) {
+        if self.entries.len() > MAX_TRANSCRIPT_ENTRIES {
+            let excess = self.entries.len() - MAX_TRANSCRIPT_ENTRIES;
+            self.entries.drain(..excess);
+        }
+    }
+
     pub fn apply_engine_event(&mut self, ev: &EngineEvent) {
         match ev {
             EngineEvent::ThinkingDelta(delta) => {
@@ -423,9 +368,14 @@ impl TuiApp {
                     });
                 }
             }
-            EngineEvent::ToolStart { name, path } => {
+            EngineEvent::ToolStart {
+                call_id,
+                name,
+                path,
+            } => {
                 self.collapse_streaming_thinking();
                 self.entries.push(TranscriptEntry::Tool {
+                    call_id: (!call_id.is_empty()).then(|| call_id.clone()),
                     name: name.clone(),
                     path: path.clone(),
                     output: "running...".to_string(),
@@ -433,28 +383,47 @@ impl TuiApp {
                     expanded: false,
                 });
             }
-            EngineEvent::ToolEnd { name, ok, entry_id } => {
-                for entry in self.entries.iter_mut().rev() {
-                    if let TranscriptEntry::Tool {
-                        name: en,
-                        ok: e_ok,
-                        output,
-                        ..
-                    } = entry
-                        && en == name
-                        && output == "running..."
-                    {
-                        *e_ok = *ok;
-                        *output = format!(
-                            "{} (seq {})",
-                            if *ok { "completed" } else { "failed" },
-                            entry_id
-                        );
-                        break;
-                    }
+            EngineEvent::ToolEnd {
+                call_id,
+                name,
+                ok,
+                entry_id,
+                output: tool_out,
+            } => {
+                let formatted = if tool_out.trim().is_empty() {
+                    format!(
+                        "{} (seq {})",
+                        if *ok { "completed" } else { "failed" },
+                        entry_id
+                    )
+                } else {
+                    tool_out.clone()
+                };
+                let idx = if !call_id.is_empty() {
+                    self.entries.iter().rposition(|e| {
+                        matches!(e, TranscriptEntry::Tool { call_id: Some(cid), .. } if cid == call_id)
+                    })
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    self.entries.iter().rposition(|e| {
+                        matches!(e, TranscriptEntry::Tool { name: en, output, .. } if en == name && output == "running...")
+                    })
+                });
+                if let Some(i) = idx
+                    && let TranscriptEntry::Tool {
+                        ok: e_ok, output, ..
+                    } = &mut self.entries[i]
+                {
+                    *e_ok = *ok;
+                    *output = formatted;
                 }
             }
             EngineEvent::Meter(text) => {
+                if let Some(in_tok) = parse_meter_input_tokens(text) {
+                    self.estimated_context_tokens = in_tok;
+                }
                 self.entries
                     .push(TranscriptEntry::Meter { text: text.clone() });
             }
@@ -462,7 +431,7 @@ impl TuiApp {
                 self.push_system(msg.clone(), true);
             }
         }
-        self.follow = true;
+        self.cap_transcript();
     }
 
     /// Process one decoded `TuiKey` and return any host/engine command to perform.
@@ -477,6 +446,7 @@ impl TuiApp {
                     return TuiAction::None;
                 }
                 if let Some(choice) = self.choice.take() {
+                    self.restore_choice_draft();
                     return TuiAction::CancelChoice { kind: choice.kind };
                 }
                 if self.busy {
@@ -491,8 +461,45 @@ impl TuiApp {
                 return TuiAction::Exit;
             }
             TuiKey::CtrlD => {
+                let len = self.composer.chars().count();
+                if self.cursor_chars < len {
+                    let b0 = char_to_byte(&self.composer, self.cursor_chars);
+                    let b1 = char_to_byte(&self.composer, self.cursor_chars + 1);
+                    self.composer.drain(b0..b1);
+                    return TuiAction::None;
+                }
                 if self.composer.is_empty() && !self.busy {
                     return TuiAction::Exit;
+                }
+                return TuiAction::None;
+            }
+            TuiKey::HostSetThinking(visible) => {
+                self.thinking_visible = visible;
+                return TuiAction::None;
+            }
+            TuiKey::HostToggleFold(_) => {
+                self.toggle_latest_foldable();
+                return TuiAction::None;
+            }
+            TuiKey::ScrollUp(n) => {
+                self.follow = false;
+                self.scroll_lines = self.scroll_lines.saturating_add(n);
+                return TuiAction::None;
+            }
+            TuiKey::ScrollDown(n) => {
+                self.scroll_lines = self.scroll_lines.saturating_sub(n);
+                if self.scroll_lines == 0 {
+                    self.follow = true;
+                }
+                return TuiAction::None;
+            }
+            TuiKey::ShiftTab => {
+                let rows = self.effort_picker_rows();
+                if !rows.is_empty() {
+                    let cur = self.effort.as_str();
+                    let pos = rows.iter().position(|r| r.name == cur).unwrap_or(0);
+                    let next = &rows[(pos + 1) % rows.len()];
+                    return TuiAction::RunSlash(next.submit.clone());
                 }
                 return TuiAction::None;
             }
@@ -544,7 +551,7 @@ impl TuiApp {
 
         // Inline choice picker intercepts arrows, Enter, and Esc.
         if self.choice.is_some() {
-            return self.handle_choice_key(key);
+            return handle_choice_key(self, key);
         }
 
         let slash_matches = self.matching_slash();
@@ -556,6 +563,9 @@ impl TuiApp {
                     } else {
                         self.slash_index - 1
                     };
+                } else if let Some(next_cur) = move_vertical(&self.composer, self.cursor_chars, -1)
+                {
+                    self.cursor_chars = next_cur;
                 } else if !self.history.is_empty() {
                     match self.history_idx {
                         None => {
@@ -574,6 +584,8 @@ impl TuiApp {
             TuiKey::Down => {
                 if !slash_matches.is_empty() {
                     self.slash_index = (self.slash_index + 1) % slash_matches.len();
+                } else if let Some(next_cur) = move_vertical(&self.composer, self.cursor_chars, 1) {
+                    self.cursor_chars = next_cur;
                 } else if let Some(i) = self.history_idx {
                     if i + 1 < self.history.len() {
                         self.history_idx = Some(i + 1);
@@ -605,17 +617,59 @@ impl TuiApp {
                     self.picker_suppressed = false;
                 } else if !slash_matches.is_empty() {
                     self.picker_suppressed = true;
+                } else if self.busy {
+                    return TuiAction::Interrupt;
                 }
             }
-            TuiKey::Left => {
+            TuiKey::Left | TuiKey::CtrlB => {
                 self.cursor_chars = self.cursor_chars.saturating_sub(1);
             }
-            TuiKey::Right => {
+            TuiKey::Right | TuiKey::CtrlF => {
                 let len = self.composer.chars().count();
                 self.cursor_chars = (self.cursor_chars + 1).min(len);
             }
-            TuiKey::Home => self.cursor_chars = 0,
-            TuiKey::End => self.cursor_chars = self.composer.chars().count(),
+            TuiKey::WordLeft => {
+                self.cursor_chars = word_left(&self.composer, self.cursor_chars);
+            }
+            TuiKey::WordRight => {
+                self.cursor_chars = word_right(&self.composer, self.cursor_chars);
+            }
+            TuiKey::Home | TuiKey::CtrlA => {
+                self.cursor_chars = line_start(&self.composer, self.cursor_chars);
+            }
+            TuiKey::End | TuiKey::CtrlE => {
+                let target = line_end(&self.composer, self.cursor_chars);
+                if target == self.cursor_chars && !self.follow {
+                    self.scroll_lines = 0;
+                    self.follow = true;
+                }
+                self.cursor_chars = target;
+            }
+            TuiKey::CtrlK => {
+                if kill_to_line_end(&mut self.composer, self.cursor_chars) {
+                    self.slash_index = 0;
+                    self.picker_suppressed = false;
+                }
+            }
+            TuiKey::CtrlU => {
+                if kill_to_line_start(&mut self.composer, &mut self.cursor_chars) {
+                    self.slash_index = 0;
+                    self.picker_suppressed = false;
+                }
+            }
+            TuiKey::CtrlW | TuiKey::DeleteWordLeft => {
+                if delete_word_left(&mut self.composer, &mut self.cursor_chars) {
+                    self.slash_index = 0;
+                    self.picker_suppressed = false;
+                }
+            }
+            TuiKey::DeleteWordRight => {
+                if delete_word_right(&mut self.composer, self.cursor_chars) {
+                    self.slash_index = 0;
+                    self.picker_suppressed = false;
+                }
+            }
+            TuiKey::Newline => self.insert_str("\n"),
             TuiKey::Backspace => {
                 if self.cursor_chars > 0 {
                     let byte_end = char_to_byte(&self.composer, self.cursor_chars);
@@ -638,8 +692,8 @@ impl TuiApp {
             }
             TuiKey::Char(ch) => self.insert_str(&ch.to_string()),
             TuiKey::Paste(text) => {
-                let single_line = text.replace("\r\n", "\n");
-                self.insert_str(&single_line);
+                let normalized = normalize_paste_text(&text);
+                self.insert_str(&normalized);
             }
             TuiKey::Enter => {
                 if let Some(provider) = self.secret_prompt_for.take() {
@@ -658,6 +712,12 @@ impl TuiApp {
                     let selected = slash_matches
                         .get(self.slash_index)
                         .unwrap_or(&slash_matches[0]);
+                    if selected.name.starts_with('@') {
+                        self.composer = selected.submit.clone();
+                        self.cursor_chars = self.composer.chars().count();
+                        self.slash_index = 0;
+                        return TuiAction::None;
+                    }
                     if matches!(selected.submit.as_str(), "/models" | "/model")
                         && trimmed != selected.name
                         && !self.all_catalog_models().is_empty()
@@ -699,47 +759,12 @@ impl TuiApp {
         TuiAction::None
     }
 
-    fn handle_choice_key(&mut self, key: TuiKey) -> TuiAction {
-        let Some(choice) = self.choice.as_mut() else {
-            return TuiAction::None;
-        };
-        match key {
-            TuiKey::Up => {
-                choice.selected = if choice.selected == 0 {
-                    choice.items.len().saturating_sub(1)
-                } else {
-                    choice.selected - 1
-                };
-                TuiAction::None
-            }
-            TuiKey::Down => {
-                if !choice.items.is_empty() {
-                    choice.selected = (choice.selected + 1) % choice.items.len();
-                }
-                TuiAction::None
-            }
-            TuiKey::Esc => {
-                let taken = self.choice.take().unwrap();
-                TuiAction::CancelChoice { kind: taken.kind }
-            }
-            TuiKey::Enter => {
-                let taken = self.choice.take().unwrap();
-                let value = taken
-                    .items
-                    .get(taken.selected)
-                    .map(|i| i.value.clone())
-                    .unwrap_or_default();
-                TuiAction::SelectChoice {
-                    kind: taken.kind,
-                    value,
-                }
-            }
-            _ => TuiAction::None,
-        }
-    }
-
     fn insert_str(&mut self, text: &str) {
         if self.composer.len().saturating_add(text.len()) > MAX_DRAFT_BYTES {
+            self.push_system(
+                "(draft hit the 256 KiB cap; further input is trimmed)",
+                true,
+            );
             return;
         }
         let byte_idx = char_to_byte(&self.composer, self.cursor_chars);
@@ -748,11 +773,4 @@ impl TuiApp {
         self.slash_index = 0;
         self.picker_suppressed = false;
     }
-}
-
-fn char_to_byte(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map(|(b, _)| b)
-        .unwrap_or(s.len())
 }

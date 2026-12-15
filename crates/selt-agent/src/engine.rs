@@ -55,13 +55,16 @@ pub enum EngineEvent {
     ThinkingDelta(String),
     TextDelta(String),
     ToolStart {
+        call_id: String,
         name: String,
         path: Option<String>,
     },
     ToolEnd {
+        call_id: String,
         name: String,
         ok: bool,
         entry_id: u64,
+        output: String,
     },
     Meter(String),
     StallRecovery(String),
@@ -603,11 +606,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     runnable_builtins.push((entry.index, name.clone(), input_obj));
                 }
 
-                for (_, name, inp) in runnable_builtins
+                for (idx, name, inp) in runnable_builtins
                     .iter()
                     .chain(runnable_mcp.iter())
                     .chain(runnable_subagents.iter())
                 {
+                    let call_id = tool_uses[*idx].0.clone();
                     let path_hint = inp
                         .get("path")
                         .and_then(Value::as_str)
@@ -616,6 +620,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         .sidecar
                         .emit_tool_start(name, path_hint.as_deref());
                     on_event(EngineEvent::ToolStart {
+                        call_id,
                         name: name.clone(),
                         path: path_hint,
                     });
@@ -732,18 +737,22 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 })?;
             self.history.push(tool_msg);
 
-            for (idx, (_, name, input)) in tool_uses.iter().enumerate() {
+            for (idx, (call_id, name, input)) in tool_uses.iter().enumerate() {
                 let ok = !turn_calls[idx].is_error;
                 let path_hint = touched_paths[idx]
                     .as_deref()
                     .or_else(|| input.get("path").and_then(Value::as_str));
+                let raw_out = turn_calls[idx].result["content"].as_str().unwrap_or("");
+                let output: String = raw_out.chars().take(2_048).collect();
                 self.config
                     .sidecar
                     .emit_tool_end(name, ok, path_hint, Some(tool_sseq));
                 on_event(EngineEvent::ToolEnd {
+                    call_id: call_id.clone(),
                     name: name.clone(),
                     ok,
                     entry_id: tool_sseq,
+                    output,
                 });
             }
 

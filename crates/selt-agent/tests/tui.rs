@@ -108,13 +108,16 @@ fn tui_renders_two_row_header_folds_and_toggles_thinking() {
 
     // Empty Enter toggles latest foldable entry.
     app.apply_engine_event(&EngineEvent::ToolStart {
+        call_id: "call-1".into(),
         name: "read_file".into(),
         path: Some("src/main.rs".into()),
     });
     app.apply_engine_event(&EngineEvent::ToolEnd {
+        call_id: "call-1".into(),
         name: "read_file".into(),
         ok: true,
         entry_id: 4,
+        output: "fn main() {}".into(),
     });
     assert!(matches!(
         app.entries.last(),

@@ -697,10 +697,26 @@ pub fn apply_choice_selection(
         ChoiceKind::LogoutProvider => {
             ProviderId::from_id(value).map(json_marker::ChoiceEffect::LogoutProvider)
         }
-        ChoiceKind::BashApproval { request_id, .. } => {
+        ChoiceKind::BashApproval {
+            request_id,
+            command,
+        } => {
+            let allow_prefix = value.strip_prefix("allow_prefix:").map(ToString::to_string);
+            let approved = match value {
+                "approve" | "mode:dangerous" | "mode:always" => true,
+                _ if allow_prefix.is_some() => true,
+                _ => false,
+            };
+            if value == "mode:dangerous" {
+                app.permission_mode = AgentPermissionMode::Dangerous;
+            } else if value == "mode:always" {
+                app.permission_mode = AgentPermissionMode::Always;
+            }
             Some(json_marker::ChoiceEffect::BashApproval {
                 request_id,
-                approved: value == "approve",
+                command,
+                approved,
+                allow_prefix,
             })
         }
         ChoiceKind::BangApproval { command } => Some(json_marker::ChoiceEffect::BangApproval {
@@ -736,7 +752,9 @@ pub mod json_marker {
     pub enum ChoiceEffect {
         BashApproval {
             request_id: String,
+            command: String,
             approved: bool,
+            allow_prefix: Option<String>,
         },
         BangApproval {
             command: String,

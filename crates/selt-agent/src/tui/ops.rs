@@ -3,10 +3,17 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::permissions::{
+    AgentPermissionMode, MAX_PERMISSION_RULES_PER_KIND, ProjectPermissionRules,
+    normalize_bash_prefix_rule,
+};
 use serde_json::Value;
 
 use crate::auth::AuthStore;
@@ -15,7 +22,9 @@ use crate::catalog::{
     catalog_supports_tools, filter_catalog_models, find_catalog_model, format_catalog_lines,
     parse_model_ref, parse_model_switch, pick_default_model,
 };
-use crate::compaction::{estimate_message_tokens, estimate_tokens, plan_summarization_span};
+use crate::compaction::{
+    build_handoff_message, estimate_message_tokens, estimate_tokens, plan_summarization_span,
+};
 use crate::front_matter::FrontMatterDiagnostics;
 use crate::mcp::client::{McpServerReport, McpServerState};
 use crate::models::{EffortLevel, clamp_effort, supported_effort_levels};
@@ -38,6 +47,28 @@ pub fn load_project_permission_rules(project_root: &Path) -> ProjectPermissionRu
         return ProjectPermissionRules::default();
     };
     serde_json::from_str::<ProjectPermissionRules>(&raw).unwrap_or_default()
+}
+
+pub fn save_project_bash_allow_prefix(project_root: &Path, prefix: &str) -> Result<(), String> {
+    let Some(norm) = normalize_bash_prefix_rule(prefix) else {
+        return Err(format!("invalid bash allow prefix: {prefix}"));
+    };
+    let mut rules = load_project_permission_rules(project_root);
+    if !rules.bash_allow.iter().any(|existing| existing == &norm) {
+        if rules.bash_allow.len() >= MAX_PERMISSION_RULES_PER_KIND {
+            return Err("project bash allow list is full".to_string());
+        }
+        rules.bash_allow.push(norm);
+    }
+    let path = project_permissions_path(project_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let body = serde_json::to_vec_pretty(&rules)
+        .map_err(|e| format!("failed to serialize permissions: {e}"))?;
+    durable_atomic_write(&path, &body)
+        .map_err(|e| format!("failed to persist {}: {e}", path.display()))
 }
 
 pub fn clear_project_permission_rules(project_root: &Path) -> Result<(), String> {
@@ -91,28 +122,75 @@ pub fn persist_route_settings(
     })
 }
 
-fn push_replay_message_entries(app: &mut TuiApp, msg: &ReplayMessage) {
+fn push_replay_text(app: &mut TuiApp, role: &MessageRole, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with("[meter] ") {
+        return;
+    }
+    if trimmed.starts_with("<context-handoff>") && trimmed.ends_with("</context-handoff>") {
+        let inner = trimmed
+            .trim_start_matches("<context-handoff>")
+            .trim_end_matches("</context-handoff>")
+            .trim();
+        let summary = if inner.is_empty() {
+            "(compacted context handoff)".to_string()
+        } else {
+            format!("(compacted context)\n{inner}")
+        };
+        app.entries.push(TranscriptEntry::System {
+            text: summary,
+            is_error: false,
+        });
+        return;
+    }
+    match role {
+        MessageRole::User => app.entries.push(TranscriptEntry::User {
+            text: text.to_string(),
+        }),
+        MessageRole::Assistant => app.entries.push(TranscriptEntry::Assistant {
+            text: text.to_string(),
+        }),
+    }
+}
+
+fn push_replay_message_entries(
+    app: &mut TuiApp,
+    msg: &ReplayMessage,
+    tool_indices: &mut BTreeMap<String, usize>,
+) {
     match (&msg.role, &msg.content) {
         (MessageRole::User, ReplayContent::Text(t)) => {
-            app.entries.push(TranscriptEntry::User { text: t.clone() });
+            push_replay_text(app, &MessageRole::User, t);
         }
         (MessageRole::Assistant, ReplayContent::Text(t)) => {
-            app.entries
-                .push(TranscriptEntry::Assistant { text: t.clone() });
+            push_replay_text(app, &MessageRole::Assistant, t);
         }
         (MessageRole::User, ReplayContent::Blocks(blocks)) => {
             let mut text_parts = Vec::new();
             for b in blocks {
                 match b.get("type").and_then(Value::as_str) {
                     Some("text") => {
-                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                        if let Some(t) = b.get("text").and_then(Value::as_str)
+                            && !t.trim_start().starts_with("[meter] ")
+                        {
                             text_parts.push(t.to_string());
                         }
                     }
                     Some("tool_result") => {
                         let out = b.get("content").and_then(Value::as_str).unwrap_or("");
                         let is_err = b.get("is_error").and_then(Value::as_bool) == Some(true);
+                        let call_id = b.get("tool_use_id").and_then(Value::as_str);
+                        if let Some(cid) = call_id
+                            && let Some(&idx) = tool_indices.get(cid)
+                            && let Some(TranscriptEntry::Tool { output, ok, .. }) =
+                                app.entries.get_mut(idx)
+                        {
+                            *output = out.to_string();
+                            *ok = !is_err;
+                            continue;
+                        }
                         app.entries.push(TranscriptEntry::Tool {
+                            call_id: call_id.map(ToString::to_string),
                             name: "tool_result".into(),
                             path: None,
                             output: out.to_string(),
@@ -124,9 +202,7 @@ fn push_replay_message_entries(app: &mut TuiApp, msg: &ReplayMessage) {
                 }
             }
             if !text_parts.is_empty() {
-                app.entries.push(TranscriptEntry::User {
-                    text: text_parts.join("\n"),
-                });
+                push_replay_text(app, &MessageRole::User, &text_parts.join("\n"));
             }
         }
         (MessageRole::Assistant, ReplayContent::Blocks(blocks)) => {
@@ -134,7 +210,9 @@ fn push_replay_message_entries(app: &mut TuiApp, msg: &ReplayMessage) {
             for b in blocks {
                 match b.get("type").and_then(Value::as_str) {
                     Some("text") => {
-                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                        if let Some(t) = b.get("text").and_then(Value::as_str)
+                            && !t.trim_start().starts_with("[meter] ")
+                        {
                             text_parts.push(t.to_string());
                         }
                     }
@@ -149,12 +227,18 @@ fn push_replay_message_entries(app: &mut TuiApp, msg: &ReplayMessage) {
                         }
                     }
                     Some("tool_use") => {
+                        let call_id = b.get("id").and_then(Value::as_str).map(ToString::to_string);
                         let name = b
                             .get("name")
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_string();
+                        let idx = app.entries.len();
+                        if let Some(cid) = call_id.clone() {
+                            tool_indices.insert(cid, idx);
+                        }
                         app.entries.push(TranscriptEntry::Tool {
+                            call_id,
                             name,
                             path: b
                                 .get("input")
@@ -170,9 +254,7 @@ fn push_replay_message_entries(app: &mut TuiApp, msg: &ReplayMessage) {
                 }
             }
             if !text_parts.is_empty() {
-                app.entries.push(TranscriptEntry::Assistant {
-                    text: text_parts.join("\n"),
-                });
+                push_replay_text(app, &MessageRole::Assistant, &text_parts.join("\n"));
             }
         }
     }
@@ -194,8 +276,9 @@ pub fn apply_resume_session(app: &mut TuiApp, bundle: &SessionBundle, stamp_ms: 
             {
                 app.effort = eff;
             }
+            let mut tool_indices = BTreeMap::new();
             for msg in &replayed.messages {
-                push_replay_message_entries(app, msg);
+                push_replay_message_entries(app, msg, &mut tool_indices);
             }
             app.estimated_context_tokens = replayed
                 .messages
@@ -266,29 +349,14 @@ pub fn run_compact_session(app: &mut TuiApp, bundle: &SessionBundle) {
         app.estimated_context_tokens,
         true,
     ) {
-        let mut handoff = format!(
-            "<compaction_handoff evicted=\"{}\">\nCompacted {} earlier messages (~{} tokens).",
-            plan.evict_count, plan.evict_count, plan.estimated_evicted_tokens
+        let summary = format!(
+            "Compacted {} earlier messages (~{} tokens).",
+            plan.evict_count, plan.estimated_evicted_tokens
         );
-        if !plan.inventory.files_read.is_empty() {
-            handoff.push_str(&format!(
-                "\nFiles read: {}",
-                plan.inventory.files_read.join(", ")
-            ));
+        let mut msg = build_handoff_message(&summary, &plan.inventory, next_seq);
+        if let ReplayContent::Text(ref body) = msg.content {
+            msg.tokens = Some(estimate_tokens(body));
         }
-        if !plan.inventory.files_modified.is_empty() {
-            handoff.push_str(&format!(
-                "\nFiles modified: {}",
-                plan.inventory.files_modified.join(", ")
-            ));
-        }
-        handoff.push_str("\n</compaction_handoff>");
-        let msg = ReplayMessage {
-            role: MessageRole::User,
-            content: ReplayContent::Text(handoff.clone()),
-            sseq: next_seq,
-            tokens: Some(estimate_tokens(&handoff)),
-        };
         if let Err(e) = bundle.append_record(&StoredSessionRecord::Revision {
             storage_seq: next_seq,
             revision: SessionRevisionKind::Summarize {
@@ -327,37 +395,85 @@ pub fn bang_command_context(command: &str, output: &str) -> String {
     )
 }
 
-pub fn run_bang_command_blocking(cmd: &str, cwd: &Path) -> (bool, String) {
+pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> (bool, String) {
     let mut builder = Command::new("/bin/sh");
-    builder.arg("-c").arg(cmd).current_dir(cwd).env_clear();
+    builder
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear();
     for (k, v) in std::env::vars() {
         if !k.starts_with("PI_") {
             builder.env(k, v);
         }
     }
-    let (ok, mut output) = match builder.output() {
-        Ok(out) => {
-            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-            if !out.stderr.is_empty() {
+    let mut child = match builder.spawn() {
+        Ok(c) => c,
+        Err(err) => return (false, format!("failed to run `{cmd}`: {err}")),
+    };
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return (false, "[command cancelled]".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => break Err(e),
+        }
+    };
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let (ok, mut output) = match status {
+        Ok(st) => {
+            let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
+            if !stderr_bytes.is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {
                     combined.push('\n');
                 }
-                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                combined.push_str(&String::from_utf8_lossy(&stderr_bytes));
             }
             if combined.trim().is_empty() {
-                combined = format!("exit {}", out.status.code().unwrap_or(-1));
+                combined = format!("exit {}", st.code().unwrap_or(-1));
             }
-            (out.status.success(), combined)
+            (st.success(), combined)
         }
         Err(err) => (false, format!("failed to run `{cmd}`: {err}")),
     };
     if output.len() > BANG_OUTPUT_CAP_BYTES {
-        let mut end = BANG_OUTPUT_CAP_BYTES;
-        while end > 0 && !output.is_char_boundary(end) {
-            end -= 1;
+        let mut start = output.len() - BANG_OUTPUT_CAP_BYTES;
+        while start < output.len() && !output.is_char_boundary(start) {
+            start += 1;
         }
-        output.truncate(end);
-        output.push_str("\n[truncated]");
+        output = format!("[truncated]\n{}", &output[start..]);
     }
     (ok, output)
 }

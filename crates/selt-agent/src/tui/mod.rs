@@ -2,12 +2,14 @@
 
 pub mod auth_flow;
 pub mod commands;
+pub mod composer;
 pub mod mcp_ops;
 pub mod ops;
 mod pickers;
 pub mod render;
 pub mod state;
 pub mod term;
+pub mod text;
 mod workers;
 
 use std::collections::BTreeMap;
@@ -26,7 +28,7 @@ use crate::catalog::{
 };
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
 use crate::models::{EffortLevel, fallback_context_window};
-use crate::permissions::{PermissionDecision, evaluate_bash_permission};
+use crate::permissions::{PermissionDecision, bash_command_prefix, evaluate_bash_permission};
 use crate::providers::{ProviderId, provider_definition};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
@@ -45,7 +47,8 @@ pub use crate::tui::commands::{
 };
 pub use crate::tui::ops::{
     apply_resume_session, bang_command_context, format_doctor, format_permissions_status,
-    load_project_permission_rules, persist_bang_to_session, run_compact_session,
+    load_project_permission_rules, persist_bang_to_session, run_bang_command_blocking,
+    run_compact_session, save_project_bash_allow_prefix,
 };
 pub use crate::tui::render::render_frame;
 pub use crate::tui::state::{
@@ -72,9 +75,14 @@ pub struct InteractiveLaunchOpts {
     pub user_skill_dir: Option<PathBuf>,
 }
 
-/// Helper to create a test/host bash approval gate emitting sidecar intervention events.
+/// Helper to emit sidecar intervention events for bash approval without leaking raw
+/// commands by default (opt-in via `SELT_REMOTE_APPROVAL=1`).
 pub fn emit_bash_intervention(sidecar: &SidecarWriter, request_id: &str, command: &str) {
-    let summary = format!("Approve bash: {}", command.trim());
+    let summary = if std::env::var("SELT_REMOTE_APPROVAL").as_deref() == Ok("1") {
+        format!("Approve bash: {}", command.trim())
+    } else {
+        "Bash command approval requested".to_string()
+    };
     sidecar.emit_intervention_requested(request_id, &summary, &["Approve once", "Deny"], false);
 }
 
@@ -143,12 +151,12 @@ pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
     }
 
     let mut stdout = io::stdout();
-    let _ = write!(stdout, "\x1b[?1049h\x1b[?2004h\x1b[?25l");
+    let _ = write!(stdout, "\x1b[?1049h\x1b[?2004h\x1b[?7l\x1b[?25l");
     let _ = stdout.flush();
 
     let res = run_tui_loop(&mut app, &auth_store, &bundle, &sidecar, &opts, &mut stdout);
 
-    let _ = write!(stdout, "\x1b[?25h\x1b[?2004l\x1b[?1049l");
+    let _ = write!(stdout, "\x1b[?2026l\x1b[?7h\x1b[?2004l\x1b[?25h\x1b[?1049l");
     let _ = stdout.flush();
     res
 }
@@ -229,24 +237,40 @@ fn run_tui_loop(
                 } => {
                     pending_bash_replies.insert(request_id.clone(), reply);
                     emit_bash_intervention(sidecar, &request_id, &command);
-                    app.choice = Some(ChoiceOverlay {
+                    let mut items = vec![ChoiceItem {
+                        label: "Approve once".into(),
+                        value: "approve".into(),
+                        description: "Execute this command".into(),
+                    }];
+                    if let Some(prefix) = bash_command_prefix(&command) {
+                        items.push(ChoiceItem {
+                            label: format!("Allow '{prefix}' in this project"),
+                            value: format!("allow_prefix:{prefix}"),
+                            description: "Save project allow rule and execute".into(),
+                        });
+                    }
+                    items.push(ChoiceItem {
+                        label: "Ask on dangerous requests".into(),
+                        value: "mode:dangerous".into(),
+                        description: "Allow safe commands this terminal".into(),
+                    });
+                    items.push(ChoiceItem {
+                        label: "Always approve".into(),
+                        value: "mode:always".into(),
+                        description: "Run commands without asking this terminal".into(),
+                    });
+                    items.push(ChoiceItem {
+                        label: "Deny".into(),
+                        value: "deny".into(),
+                        description: "Refuse execution".into(),
+                    });
+                    app.open_choice(ChoiceOverlay {
                         kind: ChoiceKind::BashApproval {
                             request_id,
                             command: command.clone(),
                         },
                         prompt: format!("Approve bash? ({reason}): {command}"),
-                        items: vec![
-                            ChoiceItem {
-                                label: "Approve once".into(),
-                                value: "approve".into(),
-                                description: "Execute this command".into(),
-                            },
-                            ChoiceItem {
-                                label: "Deny".into(),
-                                value: "deny".into(),
-                                description: "Refuse execution".into(),
-                            },
-                        ],
+                        items,
                         selected: 0,
                     });
                 }
@@ -265,6 +289,9 @@ fn run_tui_loop(
                         Ok((tin, tout, cache, status, crit)) => {
                             app.tokens_in = app.tokens_in.saturating_add(tin);
                             app.tokens_out = app.tokens_out.saturating_add(tout);
+                            if tin > 0 {
+                                app.estimated_context_tokens = tin;
+                            }
                             app.cache_share = cache;
                             if status != "success" {
                                 app.push_system(format!("Run settled as {status} ({crit})"), true);
@@ -309,6 +336,7 @@ fn run_tui_loop(
                     active_cancel = None;
                     let _ = ops::persist_bang_to_session(bundle, &cmd, &output);
                     app.entries.push(TranscriptEntry::Tool {
+                        call_id: None,
                         name: "!".to_string(),
                         path: Some(cmd),
                         output,
@@ -400,6 +428,8 @@ fn run_tui_loop(
                             _ => Err("catalog fetch unavailable".to_string()),
                         },
                     );
+                    let _ =
+                        ops::persist_route_settings(bundle, app.provider, &app.model, app.effort);
                 }
             }
         }
@@ -410,12 +440,6 @@ fn run_tui_loop(
             while let Ok(more) = key_rx.try_recv() {
                 keys.extend(decoder.push_bytes(&more));
             }
-            let cur = terminal_size();
-            if cur != last_size {
-                last_size = cur;
-                needs_redraw = true;
-                clear_screen = true;
-            }
         } else {
             keys.extend(decoder.flush_pending_esc());
             if app.busy {
@@ -423,7 +447,7 @@ fn run_tui_loop(
                 needs_redraw = true;
             }
             resize_ticks = resize_ticks.wrapping_add(1);
-            if first_size_check || resize_ticks >= 3 {
+            if first_size_check || resize_ticks >= 10 {
                 first_size_check = false;
                 resize_ticks = 0;
                 let cur = terminal_size();
@@ -440,9 +464,7 @@ fn run_tui_loop(
             match app.handle_key(k) {
                 TuiAction::None => {}
                 TuiAction::Exit => {
-                    if let Some(c) = active_cancel.take() {
-                        c.store(true, Ordering::Relaxed);
-                    }
+                    cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
                     return Ok(());
                 }
                 TuiAction::Interrupt => {
@@ -483,7 +505,15 @@ fn run_tui_loop(
                         Some(commands::json_marker::ChoiceEffect::BashApproval {
                             request_id,
                             approved,
+                            allow_prefix,
+                            ..
                         }) => {
+                            if let Some(prefix) = allow_prefix
+                                && let Err(err) =
+                                    ops::save_project_bash_allow_prefix(&opts.cwd, &prefix)
+                            {
+                                app.push_system(format!("({err})"), true);
+                            }
                             sidecar.emit_intervention_resolved(&request_id);
                             if let Some(tx) = pending_bash_replies.remove(&request_id) {
                                 let _ = tx.send(approved);
@@ -530,7 +560,10 @@ fn run_tui_loop(
                 TuiAction::RunSlash(line) => {
                     match execute_slash_command(app, &line, auth_store, bundle, &opts.cwd) {
                         SlashOutcome::Handled | SlashOutcome::ClearSession => {}
-                        SlashOutcome::Quit => return Ok(()),
+                        SlashOutcome::Quit => {
+                            cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
+                            return Ok(());
+                        }
                         SlashOutcome::McpReconnect => {
                             spawn_mcp_connect_bg(app, auth_store, &opts.cwd, &bg_tx);
                         }
@@ -658,7 +691,7 @@ fn run_tui_loop(
                                 spawn_bang_bg(app, cmd, &opts.cwd, &bg_tx, &mut active_cancel);
                             }
                             PermissionDecision::Prompt(reason) => {
-                                app.choice = Some(ChoiceOverlay {
+                                app.open_choice(ChoiceOverlay {
                                     kind: ChoiceKind::BangApproval {
                                         command: cmd.clone(),
                                     },
@@ -694,6 +727,21 @@ fn run_tui_loop(
                 }
             }
         }
+    }
+}
+
+fn cleanup_on_exit(
+    active_cancel: &mut Option<Arc<AtomicBool>>,
+    pending_bash_replies: &mut BTreeMap<String, mpsc::Sender<bool>>,
+    sidecar: &SidecarWriter,
+) {
+    if let Some(c) = active_cancel.take() {
+        c.store(true, Ordering::Relaxed);
+    }
+    let pending = std::mem::take(pending_bash_replies);
+    for (request_id, tx) in pending {
+        sidecar.emit_intervention_resolved(&request_id);
+        let _ = tx.send(false);
     }
 }
 

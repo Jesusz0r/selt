@@ -306,7 +306,7 @@ pub(super) fn spawn_bang_bg(
     let dir = cwd.to_path_buf();
     let tx_bg = bg_tx.clone();
     std::thread::spawn(move || {
-        let (ok, output) = ops::run_bang_command_blocking(&cmd, &dir);
+        let (ok, output) = ops::run_bang_command_blocking(&cmd, &dir, &cancel);
         let _ = tx_bg.send(BgWorkerMsg::BangFinished { cmd, ok, output });
     });
 }

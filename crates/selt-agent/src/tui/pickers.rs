@@ -3,12 +3,18 @@
 
 use std::collections::BTreeMap;
 
-use crate::catalog::{ModelInfo, catalog_effort_levels, find_catalog_model};
+use crate::catalog::{
+    CatalogModel, ModelInfo, catalog_effort_levels, filter_catalog_models, find_catalog_model,
+};
 use crate::mcp::config::MCP_CATALOG;
 use crate::models::{ALL_EFFORT_LEVELS, EffortLevel, supported_effort_levels};
 use crate::providers::{ProviderId, provider_protocol};
 use crate::skills::SkillIndexSkill;
-use crate::tui::state::SlashPickerItem;
+use crate::tui::auth_flow::login_picker_items;
+use crate::tui::commands::filter_slash_commands;
+use crate::tui::state::{SlashPickerItem, TuiAction, TuiApp};
+use crate::tui::term::TuiKey;
+use crate::tui::text::{file_mention_at, list_tagged_files};
 
 pub fn effort_picker_rows(
     provider: Option<ProviderId>,
@@ -134,4 +140,156 @@ pub fn filter_picker_items(rows: &[SlashPickerItem], query: &str) -> Vec<SlashPi
         })
         .cloned()
         .collect()
+}
+
+pub fn catalog_model_rows(
+    provider: Option<ProviderId>,
+    active_model: &str,
+    models: Vec<CatalogModel>,
+) -> Vec<SlashPickerItem> {
+    let active = provider.map(|p| format!("{}/{active_model}", p.as_str()));
+    models
+        .into_iter()
+        .map(|m| {
+            let full = format!("{}/{}", m.provider.as_str(), m.id);
+            let base = match m.name {
+                Some(name) if name != m.id => name,
+                _ => m.provider.as_str().to_string(),
+            };
+            let description = if active.as_deref() == Some(full.as_str()) {
+                format!("{base} (active)")
+            } else {
+                base
+            };
+            SlashPickerItem {
+                submit: format!("/model {full}"),
+                name: full,
+                description,
+            }
+        })
+        .collect()
+}
+
+pub fn matching_picker_items(app: &TuiApp) -> Vec<SlashPickerItem> {
+    if app.secret_prompt_for.is_some() || app.choice.is_some() || app.picker_suppressed {
+        return Vec::new();
+    }
+    if let Some((at_idx, query)) = file_mention_at(&app.composer, app.cursor_chars) {
+        let prefix = app.composer.chars().take(at_idx).collect::<String>();
+        let suffix = app
+            .composer
+            .chars()
+            .skip(app.cursor_chars)
+            .collect::<String>();
+        return list_tagged_files(&app.cwd, &query, 12)
+            .into_iter()
+            .map(|rel| SlashPickerItem {
+                name: format!("@{rel}"),
+                description: "file".to_string(),
+                submit: format!("{prefix}@{rel} {suffix}"),
+            })
+            .collect();
+    }
+    let trimmed = app.composer.trim_start();
+    if !trimmed.starts_with('/') {
+        return Vec::new();
+    }
+    let model_query = if trimmed == "/model" || trimmed == "/models" {
+        Some("")
+    } else if let Some(after) = trimmed.strip_prefix("/models ") {
+        let rest = after.trim();
+        let first = rest.split_whitespace().next().unwrap_or("");
+        if matches!(first, "refresh" | "reload") {
+            return Vec::new();
+        }
+        Some(rest)
+    } else {
+        trimmed.strip_prefix("/model ").map(str::trim)
+    };
+    if let Some(rest) = model_query {
+        let catalog = app.all_catalog_models();
+        if !catalog.is_empty() {
+            let models = if rest.is_empty() {
+                catalog
+            } else {
+                filter_catalog_models(&catalog, rest)
+            };
+            return catalog_model_rows(app.provider, &app.model, models);
+        }
+    }
+    if trimmed == "/login" {
+        return login_picker_items("/login");
+    }
+    if let Some(after) = trimmed
+        .strip_prefix("/login ")
+        .or_else(|| trimmed.strip_prefix("/logout "))
+    {
+        let head = if trimmed.starts_with("/login ") {
+            "/login"
+        } else {
+            "/logout"
+        };
+        return filter_picker_items(&login_picker_items(head), after.trim());
+    }
+    if let Some(after) = trimmed.strip_prefix("/effort ") {
+        return filter_picker_items(&app.effort_picker_rows(), after.trim());
+    }
+    if let Some(after) = trimmed.strip_prefix("/permissions ") {
+        return filter_picker_items(&permission_picker_rows(), after.trim());
+    }
+    if let Some(after) = trimmed.strip_prefix("/skills ") {
+        return filter_picker_items(&skill_picker_rows(&app.skills), after.trim());
+    }
+    if let Some(after) = trimmed.strip_prefix("/mcp ") {
+        return filter_picker_items(&mcp_picker_rows(), after.trim());
+    }
+    filter_slash_commands(&app.composer)
+        .into_iter()
+        .map(|c| SlashPickerItem {
+            name: c.name.to_string(),
+            description: c.description.to_string(),
+            submit: c.name.to_string(),
+        })
+        .collect()
+}
+
+pub fn handle_choice_key(app: &mut TuiApp, key: TuiKey) -> TuiAction {
+    let Some(choice) = app.choice.as_mut() else {
+        return TuiAction::None;
+    };
+    match key {
+        TuiKey::Up => {
+            choice.selected = if choice.selected == 0 {
+                choice.items.len().saturating_sub(1)
+            } else {
+                choice.selected - 1
+            };
+            TuiAction::None
+        }
+        TuiKey::Down => {
+            if !choice.items.is_empty() {
+                choice.selected = (choice.selected + 1) % choice.items.len();
+            }
+            TuiAction::None
+        }
+        TuiKey::Esc => {
+            let taken = app.choice.take().unwrap();
+            app.restore_choice_draft();
+            TuiAction::CancelChoice { kind: taken.kind }
+        }
+        TuiKey::Enter => {
+            let taken = app.choice.take().unwrap();
+            app.restore_choice_draft();
+            let value = taken
+                .items
+                .get(taken.selected)
+                .map(|i| i.value.clone())
+                .unwrap_or_default();
+            TuiAction::SelectChoice {
+                kind: taken.kind,
+                value,
+            }
+        }
+        _ => TuiAction::None,
+    }
 }

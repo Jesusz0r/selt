@@ -1,78 +1,49 @@
-//! Deterministic synchronized ANSI frame renderer for `TuiApp`.
+//! Deterministic synchronized ANSI frame renderer (`v0.1.80:agent-core/tui/layout.ts` + `app.ts`).
+//!
+//! Vertical hierarchy (1:1 `v0.1.80`):
+//! 1. Transcript viewport (top, sanitized markdown + OSC 8 links + foldable tool/thinking cards)
+//! 2. Rounded composer box (`╭─…─╮`, wrapped multiline rows with `│ … │`, `╰─…─╯`, `!` bash tint)
+//! 3. Dropdown picker / choice list (below composer, inverse highlight)
+//! 4. Single horizontal separator (`─`)
+//! 5. Single-row bottom status bar (`▸ selt · Selt agent-core · …`)
+//! 6. Real hardware cursor placed inside composer (`\x1b[<row>;<col>H\x1b[?25h`).
 
+use crate::tui::composer::wrap_composer_with_cursor;
 use crate::tui::state::{TranscriptEntry, TuiApp};
+use crate::tui::text::{
+    EMPTY_STATE_LINES, render_markdown_lines, sanitize_terminal_text, truncate_ansi_line,
+    truncate_middle, visible_width, wrap_plain_cols,
+};
 
-const SYNC_BEGIN: &str = "\x1b[?2026h";
+const SYNC_BEGIN: &str = "\x1b[?2026h\x1b[?25l";
 const SYNC_END: &str = "\x1b[?2026l";
 const CLEAR_EOL: &str = "\x1b[K";
 const RESET: &str = "\x1b[0m";
-const DIM: &str = "\x1b[2m";
-const BOLD: &str = "\x1b[1m";
-const ACCENT: &str = "\x1b[38;2;245;176;65m";
-const GREEN: &str = "\x1b[38;2;118;200;147m";
-const RED: &str = "\x1b[38;2;229;115;115m";
-const CYAN: &str = "\x1b[38;2;125;207;255m";
-const SLATE: &str = "\x1b[38;2;148;163;184m";
-const SPIN_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+const DIM: &str = "\x1b[90m";
+const BLUE_BOLD: &str = "\x1b[1;34m";
+const SELECT_HL: &str = "\x1b[7;34m";
+const GREEN: &str = "\x1b[32m";
+const RED: &str = "\x1b[31m";
+const CYAN: &str = "\x1b[36m";
+const THINK_STYLE: &str = "\x1b[3;90m";
+const TOOL_BG_OK: &str = "\x1b[48;5;17m";
+const TOOL_BG_ERR: &str = "\x1b[48;5;52m";
+const BASH_BOX_STYLE: &str = "\x1b[1;38;5;229;48;5;58m";
+const SPIN_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const COMPOSER_PLACEHOLDER: &str = "Type a task…  @ files  ·  / commands  ·  ! bash";
+const MAX_COMPOSER_ROWS: usize = 6;
 
-/// Render the full TUI screen (two-row header, transcript, slash/choice overlay, composer, footer).
+/// Render the full TUI screen with exact height `rows` and real hardware cursor placement.
 pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
     let w = cols.max(24);
     let h = rows.max(8);
 
-    let prov = app
-        .provider
-        .map(|p| p.as_str())
-        .unwrap_or("no-provider (/login)");
-    let plan_badge = if app.plan_mode { " [PLAN]" } else { "" };
-    let queue_badge = if app.queued_prompts.is_empty() {
-        String::new()
-    } else {
-        format!(" [queued:{}]", app.queued_prompts.len())
-    };
-    let busy_badge = if app.busy {
-        format!(
-            " {} working",
-            SPIN_FRAMES[app.spin_tick % SPIN_FRAMES.len()]
-        )
-    } else {
-        String::new()
-    };
-    let row1 = format!(
-        "{BOLD}{ACCENT}Selt agent-core{RESET}  {CYAN}{prov}/{}{RESET}  {SLATE}effort:{}{RESET}  {SLATE}perm:{:?}{RESET}{plan_badge}{queue_badge}{busy_badge}",
-        app.model,
-        app.effort.as_str(),
-        app.permission_mode
-    );
-
-    let cache_str = app
-        .cache_share
-        .map(|s| format!("{:.0}%", s * 100.0))
-        .unwrap_or_else(|| "--".to_string());
-    let ctx_pct = if app.context_window > 0 {
-        ((app.estimated_context_tokens as f64 / app.context_window as f64) * 100.0).min(100.0)
-    } else {
-        0.0
-    };
-    let row2 = format!(
-        "{DIM}in:{}  out:{}  cache:{}  ctx:{:.0}%/{}k  cwd:{}{RESET}",
-        app.tokens_in,
-        app.tokens_out,
-        cache_str,
-        ctx_pct,
-        app.context_window / 1000,
-        truncate_chars(&app.cwd.display().to_string(), w.saturating_sub(52).max(16))
-    );
-
-    let sep = format!("{DIM}{}{RESET}", "-".repeat(w));
-
-    // Overlay rows (inline choice picker or slash command dropdown).
-    let mut overlay_lines: Vec<String> = Vec::new();
+    // 1. Build dropdown overlay rows (choice list OR slash/@file picker, below composer).
+    let mut picker_lines: Vec<String> = Vec::new();
     if let Some(choice) = &app.choice {
-        overlay_lines.push(format!("{ACCENT}{BOLD}{}{RESET}", choice.prompt));
         let total = choice.items.len();
         if total > 0 {
-            let max_rows = 10usize;
+            let max_rows = h.saturating_sub(10).clamp(2, 10);
             let sel = choice.selected.min(total - 1);
             let start = sel
                 .saturating_sub(max_rows / 2)
@@ -81,20 +52,25 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
             for (offset, item) in choice.items[start..end].iter().enumerate() {
                 let i = start + offset;
                 let marker = if i == sel { "▸" } else { " " };
-                let hl = if i == sel { ACCENT } else { SLATE };
-                overlay_lines.push(format!(
-                    " {hl}{marker} {:<24}{RESET} {DIM}{}{RESET}",
-                    item.label, item.description
-                ));
+                let body = format!(
+                    " {marker} {:<24} {}",
+                    sanitize_terminal_text(&item.label),
+                    sanitize_terminal_text(&item.description)
+                );
+                if i == sel {
+                    picker_lines.push(format!("{SELECT_HL}{body}"));
+                } else {
+                    picker_lines.push(format!("{DIM}{body}{RESET}"));
+                }
             }
         }
     } else {
         let matches = app.matching_slash();
         if !matches.is_empty() {
-            let max_rows = h.saturating_sub(8).clamp(3, 10);
+            let max_rows = h.saturating_sub(10).clamp(2, 10);
             let sel = app.slash_index.min(matches.len() - 1);
             if matches.len() > 1 {
-                overlay_lines.push(format!(
+                picker_lines.push(format!(
                     "{DIM} {}/{} · ↑↓ navigate · Enter select · Esc close{RESET}",
                     sel + 1,
                     matches.len()
@@ -106,46 +82,125 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
             let end = (start + max_rows).min(matches.len());
             let name_w = matches[start..end]
                 .iter()
-                .map(|m| m.name.len())
+                .map(|m| visible_width(&m.name))
                 .max()
                 .unwrap_or(14)
                 .clamp(14, 34);
             for (offset, cmd) in matches[start..end].iter().enumerate() {
                 let i = start + offset;
                 let marker = if i == sel { "▸" } else { " " };
-                let hl = if i == sel { ACCENT } else { CYAN };
-                overlay_lines.push(format!(
-                    " {hl}{marker} {:<name_w$}{RESET} {DIM}{}{RESET}",
-                    cmd.name, cmd.description
-                ));
+                let safe_name = sanitize_terminal_text(&cmd.name);
+                let safe_desc = sanitize_terminal_text(&cmd.description);
+                if i == sel {
+                    picker_lines.push(format!(
+                        "{SELECT_HL} {marker} {:<name_w$} {}",
+                        safe_name, safe_desc
+                    ));
+                } else {
+                    picker_lines.push(format!(
+                        " {CYAN}{marker} {:<name_w$}{RESET} {DIM}{}{RESET}",
+                        safe_name, safe_desc
+                    ));
+                }
             }
         }
     }
 
-    let prompt_prefix = if app.secret_prompt_for.is_some() {
-        "key> "
-    } else {
-        "> "
-    };
-    let composer_text = app.composer_display();
-    let input_line = format!(
-        "{ACCENT}{prompt_prefix}{RESET}{}",
-        truncate_chars(&composer_text, w.saturating_sub(prompt_prefix.len() + 1))
-    );
-    let footer = format!(
-        "{DIM}Enter submit/fold · / commands · Ctrl+P models · Ctrl+H thinking ({}) · Ctrl+C cancel/quit{RESET}",
-        if app.thinking_visible { "on" } else { "off" }
-    );
+    // 2. Build bordered multiline composer box.
+    let inner_w = w.saturating_sub(4).max(10);
+    let is_bang = app.choice.is_none()
+        && app.secret_prompt_for.is_none()
+        && app.composer.trim_start().starts_with('!');
+    let border_style = if is_bang { BASH_BOX_STYLE } else { DIM };
 
-    // Chrome rows: 2 header + 1 top sep + overlay + 1 bottom sep + 1 input + 1 footer.
-    let fixed_rows = 6 + overlay_lines.len();
-    let transcript_height = h.saturating_sub(fixed_rows).max(1);
+    let (composer_rows, cursor_rel_row, cursor_rel_col, show_cursor) =
+        if let Some(choice) = &app.choice {
+            let prompt_clean = sanitize_terminal_text(&choice.prompt);
+            let wrapped = wrap_plain_cols(&prompt_clean, inner_w);
+            let styled: Vec<String> = wrapped
+                .into_iter()
+                .take(MAX_COMPOSER_ROWS)
+                .map(|l| format!("{BLUE_BOLD}{l}{RESET}"))
+                .collect();
+            (styled, 0usize, 0usize, false)
+        } else {
+            let prefix = if app.secret_prompt_for.is_some() {
+                "key> "
+            } else {
+                ""
+            };
+            let display = app.composer_display();
+            if display.is_empty() && app.secret_prompt_for.is_none() {
+                (
+                    vec![format!("{DIM}{COMPOSER_PLACEHOLDER}{RESET}")],
+                    0usize,
+                    0usize,
+                    true,
+                )
+            } else {
+                let eff_cursor = if app.secret_prompt_for.is_some() {
+                    display.chars().count()
+                } else {
+                    app.cursor_chars
+                };
+                let full_text = format!("{prefix}{display}");
+                let (all_rows, c_row, c_col) =
+                    wrap_composer_with_cursor(&full_text, eff_cursor + prefix.len(), inner_w);
+                let visible_cap = MAX_COMPOSER_ROWS.min(h.saturating_sub(6).max(1));
+                let win_end = (c_row + 1).max(visible_cap).min(all_rows.len());
+                let win_start = win_end.saturating_sub(visible_cap);
+                let slice: Vec<String> = all_rows[win_start..win_end]
+                    .iter()
+                    .map(|r| {
+                        if is_bang {
+                            format!("{BASH_BOX_STYLE}{r}{RESET}")
+                        } else {
+                            r.clone()
+                        }
+                    })
+                    .collect();
+                (
+                    slice,
+                    c_row.saturating_sub(win_start),
+                    c_col.min(inner_w),
+                    true,
+                )
+            }
+        };
+
+    let horiz = "─".repeat(w.saturating_sub(2));
+    let box_top = format!("{border_style}╭{horiz}╮{RESET}");
+    let box_bot = format!("{border_style}╰{horiz}╯{RESET}");
+    let mut box_lines = Vec::with_capacity(composer_rows.len() + 2);
+    box_lines.push(box_top);
+    for row in &composer_rows {
+        let clipped = truncate_ansi_line(row, inner_w);
+        let pad = " ".repeat(inner_w.saturating_sub(visible_width(&clipped)));
+        if is_bang {
+            box_lines.push(format!(
+                "{border_style}│{RESET}{BASH_BOX_STYLE} {clipped}{BASH_BOX_STYLE}{pad} {RESET}{border_style}│{RESET}"
+            ));
+        } else {
+            box_lines.push(format!(
+                "{border_style}│{RESET} {clipped}{pad} {border_style}│{RESET}"
+            ));
+        }
+    }
+    box_lines.push(box_bot);
+
+    // 3. Single-row bottom status bar (`v0.1.80:titleLine` + metrics).
+    let sep = format!("{DIM}{}{RESET}", "─".repeat(w));
+    let status_bar = build_status_bar(app, w);
+
+    // 4. Compute exact transcript viewport height so total output is always exactly `h` rows.
+    let chrome_rows = box_lines.len() + picker_lines.len() + 2; // +1 sep +1 status_bar
+    let transcript_height = h.saturating_sub(chrome_rows).max(1);
 
     let mut transcript_lines = build_transcript_lines(app, w);
     if transcript_lines.is_empty() {
-        transcript_lines.push(format!(
-            "{DIM}Ready. Type a prompt, /help for commands, or /login to configure a provider.{RESET}"
-        ));
+        for empty in EMPTY_STATE_LINES {
+            transcript_lines.push(format!("{DIM}{empty}{RESET}"));
+        }
     }
 
     let total = transcript_lines.len();
@@ -162,31 +217,99 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
     let mut screen = String::with_capacity(4096);
     screen.push_str(SYNC_BEGIN);
     screen.push_str("\x1b[H");
-    push_row(&mut screen, &truncate_ansi_preserving_line(&row1, w));
-    push_row(&mut screen, &truncate_ansi_preserving_line(&row2, w));
-    push_row(&mut screen, &sep);
+    let mut rendered_rows = 0usize;
+    let push_bounded = |out: &mut String, text: &str, count: &mut usize, is_last: bool| {
+        let clipped = truncate_ansi_line(text, w);
+        out.push_str(&clipped);
+        out.push_str(RESET);
+        out.push_str(CLEAR_EOL);
+        if !is_last {
+            out.push_str("\r\n");
+        }
+        *count += 1;
+    };
+
     for line in visible {
-        push_row(&mut screen, line);
+        if rendered_rows + chrome_rows >= h {
+            break;
+        }
+        push_bounded(&mut screen, line, &mut rendered_rows, false);
     }
-    for _ in visible.len()..transcript_height {
-        push_row(&mut screen, "");
+    while rendered_rows < transcript_height && rendered_rows + chrome_rows < h {
+        push_bounded(&mut screen, "", &mut rendered_rows, false);
     }
-    for ol in &overlay_lines {
-        push_row(&mut screen, &truncate_ansi_preserving_line(ol, w));
+
+    let composer_top_row_1based = rendered_rows + 1;
+    for bl in &box_lines {
+        if rendered_rows + 1 >= h {
+            break;
+        }
+        push_bounded(&mut screen, bl, &mut rendered_rows, false);
     }
-    push_row(&mut screen, &sep);
-    push_row(&mut screen, &input_line);
-    // Final footer row without trailing newline so terminal doesn't scroll.
-    screen.push_str(&truncate_ansi_preserving_line(&footer, w));
-    screen.push_str(CLEAR_EOL);
+    for pl in &picker_lines {
+        if rendered_rows + 2 >= h {
+            break;
+        }
+        push_bounded(&mut screen, pl, &mut rendered_rows, false);
+    }
+    if rendered_rows + 1 < h {
+        push_bounded(&mut screen, &sep, &mut rendered_rows, false);
+    }
+    while rendered_rows + 1 < h {
+        push_bounded(&mut screen, "", &mut rendered_rows, false);
+    }
+    push_bounded(&mut screen, &status_bar, &mut rendered_rows, true);
+
+    if show_cursor {
+        let cur_row = (composer_top_row_1based + 1 + cursor_rel_row).min(h);
+        let cur_col = (3 + cursor_rel_col).min(w.saturating_sub(1).max(1));
+        screen.push_str(&format!("\x1b[{cur_row};{cur_col}H\x1b[?25h"));
+    }
     screen.push_str(SYNC_END);
     screen
 }
 
-fn push_row(out: &mut String, text: &str) {
-    out.push_str(text);
-    out.push_str(CLEAR_EOL);
-    out.push_str("\r\n");
+fn build_status_bar(app: &TuiApp, w: usize) -> String {
+    let prov = app.provider.map(|p| p.as_str()).unwrap_or("no-provider");
+    let spin = if app.busy {
+        format!("{} ", SPIN_FRAMES[app.spin_tick % SPIN_FRAMES.len()])
+    } else {
+        String::new()
+    };
+    let model_max = w.saturating_sub(56).clamp(14, 30);
+    let model_ref = truncate_middle(&format!("{prov}/{}", app.model), model_max);
+    let plan = if app.plan_mode { " [PLAN]" } else { "" };
+    let queue = if app.queued_prompts.is_empty() {
+        String::new()
+    } else {
+        format!(" [queued:{}]", app.queued_prompts.len())
+    };
+    let cache = app
+        .cache_share
+        .map(|s| format!(" · cache:{:.0}%", s * 100.0))
+        .unwrap_or_default();
+    let ctx_pct = if app.context_window > 0 && app.estimated_context_tokens > 0 {
+        format!(
+            " · ctx:{:.0}%",
+            ((app.estimated_context_tokens as f64 / app.context_window as f64) * 100.0).min(100.0)
+        )
+    } else {
+        String::new()
+    };
+    let think_part = if app.thinking_visible {
+        String::new()
+    } else {
+        " · thinking (off)".to_string()
+    };
+    let perm_part = match app.permission_mode {
+        selt_shared::permissions::AgentPermissionMode::Ask => "",
+        selt_shared::permissions::AgentPermissionMode::Dangerous => " · perm:dangerous",
+        selt_shared::permissions::AgentPermissionMode::Always => " · perm:always",
+    };
+    format!(
+        " {BLUE_BOLD}▸{RESET} {DIM}Selt agent-core · {spin}{model_ref} · {}{plan}{queue}{cache}{ctx_pct}{think_part}{perm_part}{RESET}",
+        app.effort.as_str(),
+    )
 }
 
 fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
@@ -195,9 +318,10 @@ fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
     for entry in &app.entries {
         match entry {
             TranscriptEntry::User { text } => {
-                for (i, line) in wrap_plain(text, wrap_w).into_iter().enumerate() {
+                let clean = sanitize_terminal_text(text);
+                for (i, line) in wrap_plain_cols(&clean, wrap_w).into_iter().enumerate() {
                     if i == 0 {
-                        lines.push(format!("{ACCENT}{BOLD}you>{RESET} {line}"));
+                        lines.push(format!("{BLUE_BOLD}you>{RESET} {line}"));
                     } else {
                         lines.push(format!("     {line}"));
                     }
@@ -209,10 +333,13 @@ fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
                 }
                 let glyph = if *expanded { "▾" } else { "▸" };
                 let chars = text.chars().count();
-                lines.push(format!("{DIM}{glyph} thinking ({chars} chars){RESET}"));
+                lines.push(format!(
+                    "{THINK_STYLE}{glyph} thinking ({chars} chars){RESET}"
+                ));
                 if *expanded {
-                    for line in wrap_plain(text, wrap_w) {
-                        lines.push(format!("  {DIM}{line}{RESET}"));
+                    let clean = sanitize_terminal_text(text);
+                    for line in wrap_plain_cols(&clean, wrap_w) {
+                        lines.push(format!("  {THINK_STYLE}{line}{RESET}"));
                     }
                 }
             }
@@ -222,80 +349,41 @@ fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
                 output,
                 ok,
                 expanded,
+                ..
             } => {
                 let glyph = if *expanded { "▾" } else { "▸" };
                 let color = if *ok { GREEN } else { RED };
-                let path_part = path.as_deref().map(|p| format!(" {p}")).unwrap_or_default();
+                let bg = if *ok { TOOL_BG_OK } else { TOOL_BG_ERR };
+                let path_part = path
+                    .as_deref()
+                    .map(|p| format!(" {}", sanitize_terminal_text(p)))
+                    .unwrap_or_default();
+                let preview =
+                    truncate_middle(&sanitize_terminal_text(output).replace('\n', " "), 44);
                 lines.push(format!(
-                    "{color}{glyph} tool:{name}{path_part}{RESET} {DIM}({}){RESET}",
-                    truncate_chars(output, 40)
+                    "{bg}{color}{glyph} ◆ {name}{path_part}{RESET}{bg} {DIM}({preview}){RESET}"
                 ));
                 if *expanded {
-                    for line in wrap_plain(output, wrap_w) {
-                        lines.push(format!("  {SLATE}{line}{RESET}"));
+                    let clean = sanitize_terminal_text(output);
+                    for line in wrap_plain_cols(&clean, wrap_w) {
+                        lines.push(format!("  {DIM}{line}{RESET}"));
                     }
                 }
             }
             TranscriptEntry::Assistant { text } => {
-                for line in wrap_plain(text, width.saturating_sub(1).max(16)) {
-                    lines.push(line);
-                }
+                lines.extend(render_markdown_lines(text, width.saturating_sub(2).max(16)));
             }
             TranscriptEntry::Meter { text } => {
-                lines.push(format!("{DIM}{text}{RESET}"));
+                lines.push(format!("{DIM}{}{RESET}", sanitize_terminal_text(text)));
             }
             TranscriptEntry::System { text, is_error } => {
                 let col = if *is_error { RED } else { CYAN };
-                for line in wrap_plain(text, wrap_w) {
+                let clean = sanitize_terminal_text(text);
+                for line in wrap_plain_cols(&clean, wrap_w) {
                     lines.push(format!("{col}{line}{RESET}"));
                 }
             }
         }
     }
     lines
-}
-
-fn wrap_plain(text: &str, max_w: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw_line in text.lines() {
-        if raw_line.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let mut cur = String::new();
-        let mut count = 0usize;
-        for ch in raw_line.chars() {
-            cur.push(ch);
-            count += 1;
-            if count >= max_w {
-                out.push(std::mem::take(&mut cur));
-                count = 0;
-            }
-        }
-        if !cur.is_empty() {
-            out.push(cur);
-        }
-    }
-    if text.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
-    }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
-    out.push('…');
-    out
-}
-
-fn truncate_ansi_preserving_line(s: &str, _w: usize) -> String {
-    s.to_string()
 }

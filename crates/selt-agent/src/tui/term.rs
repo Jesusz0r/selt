@@ -7,22 +7,41 @@ use std::process::{Command, Stdio};
 pub enum TuiKey {
     Char(char),
     Enter,
+    Newline,
     Backspace,
     Delete,
     Tab,
+    ShiftTab,
     Esc,
     Up,
     Down,
     Left,
     Right,
+    WordLeft,
+    WordRight,
     Home,
     End,
     PageUp,
     PageDown,
+    ScrollUp(usize),
+    ScrollDown(usize),
+    CtrlA,
+    CtrlE,
+    CtrlB,
+    CtrlF,
+    CtrlK,
+    CtrlU,
+    CtrlW,
+    CtrlR,
+    DeleteWordLeft,
+    DeleteWordRight,
     CtrlC,
     CtrlD,
     ModelPicker,
     ToggleThinking,
+    HostSetThinking(bool),
+    HostToggleFold(String),
+    HostRefresh,
     Paste(String),
 }
 
@@ -108,12 +127,12 @@ pub fn terminal_size() -> (usize, usize) {
     (cols, rows)
 }
 
-/// Incremental byte-stream decoder for ANSI keyboard, bracketed paste, and UTF-8 input.
+/// Incremental byte-stream decoder for ANSI keyboard, bracketed paste, SGR wheel, and UTF-8 input.
 #[derive(Debug, Default)]
 pub struct KeyDecoder {
     buf: Vec<u8>,
     in_paste: bool,
-    paste_buf: String,
+    paste_bytes: Vec<u8>,
 }
 
 impl KeyDecoder {
@@ -123,19 +142,19 @@ impl KeyDecoder {
         loop {
             if self.in_paste {
                 if let Some(end_idx) = find_subslice(&self.buf, b"\x1b[201~") {
-                    let chunk = String::from_utf8_lossy(&self.buf[..end_idx]).into_owned();
-                    self.paste_buf.push_str(&chunk);
+                    self.paste_bytes.extend_from_slice(&self.buf[..end_idx]);
                     self.buf.drain(..end_idx + 6);
                     self.in_paste = false;
-                    let pasted = std::mem::take(&mut self.paste_buf);
+                    let raw = std::mem::take(&mut self.paste_bytes);
+                    let pasted = String::from_utf8_lossy(&raw).into_owned();
                     keys.push(TuiKey::Paste(pasted));
                     continue;
                 }
-                // Wait for full UTF-8 suffix if incomplete sequence sits at tail.
-                if !self.buf.is_empty() {
-                    let text = String::from_utf8_lossy(&self.buf).into_owned();
-                    self.paste_buf.push_str(&text);
-                    self.buf.clear();
+                // Keep trailing 5 bytes in `buf` so a split `\x1b[201~` end marker is never missed.
+                if self.buf.len() > 5 {
+                    let take = self.buf.len() - 5;
+                    self.paste_bytes.extend_from_slice(&self.buf[..take]);
+                    self.buf.drain(..take);
                 }
                 break;
             }
@@ -146,7 +165,12 @@ impl KeyDecoder {
             if self.buf.starts_with(b"\x1b[200~") {
                 self.buf.drain(..6);
                 self.in_paste = true;
-                self.paste_buf.clear();
+                self.paste_bytes.clear();
+                continue;
+            }
+            if self.buf.starts_with(b"\x1b[201~") {
+                self.buf.drain(..6);
+                keys.push(TuiKey::HostRefresh);
                 continue;
             }
             if self.buf[0] == 0x1b {
@@ -157,6 +181,10 @@ impl KeyDecoder {
                     EscapeOutcome::Key(k, used) => {
                         self.buf.drain(..used);
                         keys.push(k);
+                        continue;
+                    }
+                    EscapeOutcome::Ignore(used) => {
+                        self.buf.drain(..used);
                         continue;
                     }
                     EscapeOutcome::NeedMore => break,
@@ -170,22 +198,34 @@ impl KeyDecoder {
 
             let b = self.buf[0];
             match b {
-                b'\r' | b'\n' => {
+                b'\r' => {
                     self.buf.drain(..1);
                     keys.push(TuiKey::Enter);
                 }
-                0x7f | 0x08 => {
+                b'\n' => {
+                    // Ctrl+J inserts a literal newline in multiline composer (`v0.1.80:tui/app.ts`).
                     self.buf.drain(..1);
-                    if b == 0x08 {
-                        // Ctrl+H toggles thinking visibility when distinct from Backspace (0x7f).
-                        keys.push(TuiKey::ToggleThinking);
-                    } else {
-                        keys.push(TuiKey::Backspace);
-                    }
+                    keys.push(TuiKey::Newline);
+                }
+                0x7f => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::Backspace);
+                }
+                0x08 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::ToggleThinking);
                 }
                 b'\t' => {
                     self.buf.drain(..1);
                     keys.push(TuiKey::Tab);
+                }
+                0x01 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::CtrlA);
+                }
+                0x02 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::CtrlB);
                 }
                 0x03 => {
                     self.buf.drain(..1);
@@ -195,9 +235,33 @@ impl KeyDecoder {
                     self.buf.drain(..1);
                     keys.push(TuiKey::CtrlD);
                 }
-                0x10 => {
+                0x05 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::CtrlE);
+                }
+                0x06 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::CtrlF);
+                }
+                0x0b => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::CtrlK);
+                }
+                0x0c | 0x10 => {
                     self.buf.drain(..1);
                     keys.push(TuiKey::ModelPicker);
+                }
+                0x12 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::CtrlR);
+                }
+                0x15 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::CtrlU);
+                }
+                0x17 => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::CtrlW);
                 }
                 0x20..=0x7e => {
                     self.buf.drain(..1);
@@ -250,33 +314,21 @@ impl KeyDecoder {
                 if self.buf.len() < 3 {
                     return EscapeOutcome::NeedMore;
                 }
-                // Check simple CSI sequences and tilde-terminated ones (e.g., \x1b[5~, \x1b[72;6u).
-                let max_scan = self.buf.len().min(24);
+                let max_scan = self.buf.len().min(48);
                 for idx in 2..max_scan {
                     let ch = self.buf[idx];
                     if (0x40..=0x7e).contains(&ch) {
                         let seq = &self.buf[2..=idx];
-                        let key = match seq {
-                            b"A" => Some(TuiKey::Up),
-                            b"B" => Some(TuiKey::Down),
-                            b"C" => Some(TuiKey::Right),
-                            b"D" => Some(TuiKey::Left),
-                            b"H" | b"1~" => Some(TuiKey::Home),
-                            b"F" | b"4~" => Some(TuiKey::End),
-                            b"3~" => Some(TuiKey::Delete),
-                            b"5~" => Some(TuiKey::PageUp),
-                            b"6~" => Some(TuiKey::PageDown),
-                            b"72;6u" | b"104;6u" => Some(TuiKey::ToggleThinking),
-                            _ => None,
-                        };
-                        return match key {
-                            Some(k) => EscapeOutcome::Key(k, idx + 1),
-                            None => EscapeOutcome::Key(TuiKey::Esc, idx + 1),
-                        };
+                        if let Some(key) = parse_csi_sequence(seq) {
+                            return EscapeOutcome::Key(key, idx + 1);
+                        }
+                        // Unrecognized CSI sequences (focus events, unknown mouse, etc.) are
+                        // ignored rather than masquerading as Esc (`v0.1.80:tui/app.ts`).
+                        return EscapeOutcome::Ignore(idx + 1);
                     }
                 }
-                if self.buf.len() >= 24 {
-                    EscapeOutcome::ConsumeEsc
+                if self.buf.len() >= 48 {
+                    EscapeOutcome::Ignore(self.buf.len())
                 } else {
                     EscapeOutcome::NeedMore
                 }
@@ -296,16 +348,63 @@ impl KeyDecoder {
                 };
                 match k {
                     Some(key) => EscapeOutcome::Key(key, 3),
-                    None => EscapeOutcome::ConsumeEsc,
+                    None => EscapeOutcome::Ignore(3),
                 }
             }
+            b'\r' | b'\n' => EscapeOutcome::Key(TuiKey::Newline, 2),
+            0x7f | 0x08 => EscapeOutcome::Key(TuiKey::DeleteWordLeft, 2),
+            b'b' | b'B' => EscapeOutcome::Key(TuiKey::WordLeft, 2),
+            b'f' | b'F' => EscapeOutcome::Key(TuiKey::WordRight, 2),
+            b'd' | b'D' => EscapeOutcome::Key(TuiKey::DeleteWordRight, 2),
             _ => EscapeOutcome::ConsumeEsc,
         }
     }
 }
 
+fn parse_csi_sequence(seq: &[u8]) -> Option<TuiKey> {
+    if let Some(rest) = seq.strip_prefix(b"<") {
+        // SGR mouse wheel: `<64;x;yM` (scroll up) / `<65;x;yM` (scroll down).
+        let text = std::str::from_utf8(rest).ok()?;
+        let btn: u32 = text.split(';').next()?.parse().ok()?;
+        return match btn & 0b1111_1111 {
+            64 => Some(TuiKey::ScrollUp(3)),
+            65 => Some(TuiKey::ScrollDown(3)),
+            _ => None,
+        };
+    }
+    if let Some(rest) = seq.strip_prefix(b"?9002;")
+        && let Some(id_bytes) = rest.strip_suffix(b"h")
+    {
+        let id = std::str::from_utf8(id_bytes).ok()?.trim();
+        if !id.is_empty() {
+            return Some(TuiKey::HostToggleFold(id.to_string()));
+        }
+    }
+    match seq {
+        b"A" => Some(TuiKey::Up),
+        b"B" => Some(TuiKey::Down),
+        b"C" => Some(TuiKey::Right),
+        b"D" => Some(TuiKey::Left),
+        b"1;3D" | b"1;5D" => Some(TuiKey::WordLeft),
+        b"1;3C" | b"1;5C" => Some(TuiKey::WordRight),
+        b"H" | b"1~" => Some(TuiKey::Home),
+        b"F" | b"4~" => Some(TuiKey::End),
+        b"3~" => Some(TuiKey::Delete),
+        b"3;3~" => Some(TuiKey::DeleteWordRight),
+        b"5~" => Some(TuiKey::PageUp),
+        b"6~" => Some(TuiKey::PageDown),
+        b"Z" | b"9;2u" => Some(TuiKey::ShiftTab),
+        b"13;2u" | b"13;3u" => Some(TuiKey::Newline),
+        b"72;6u" | b"104;6u" => Some(TuiKey::ToggleThinking),
+        b"?9001h" => Some(TuiKey::HostSetThinking(true)),
+        b"?9001l" => Some(TuiKey::HostSetThinking(false)),
+        _ => None,
+    }
+}
+
 enum EscapeOutcome {
     Key(TuiKey, usize),
+    Ignore(usize),
     NeedMore,
     ConsumeEsc,
 }
