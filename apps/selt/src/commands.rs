@@ -2,10 +2,8 @@
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use selt_editor::model::EditorContent;
-use selt_runtime::github::{resolve_repo_for_root, spawn_github_intake};
 use selt_runtime::session_search::{SessionHit, resolve_session_resume_file};
 use selt_runtime::workspace::WorkspaceManager;
-use selt_shared::github_ref::parse_github_ref_or_url;
 use selt_shared::web_preview::PreviewEditAction;
 use selt_terminal::state::TerminalLayout;
 
@@ -110,6 +108,10 @@ impl AppState {
             "open-settings" => {
                 self.attention_open = false;
                 self.settings_open = !self.settings_open;
+                if self.settings_open {
+                    self.refresh_mcp_inventory();
+                    self.refresh_project_permissions();
+                }
             }
             "attention" => {
                 self.settings_open = false;
@@ -184,9 +186,7 @@ impl AppState {
             "session-search" => self.open_palette(PaletteMode::Sessions, tx),
             "command-palette" => self.open_palette(PaletteMode::All, tx),
             "import-github" => {
-                self.open_palette(PaletteMode::All, tx);
-                self.status_message =
-                    Some("Paste a GitHub issue/PR URL or owner/repo#123".to_string());
+                self.open_github_modal(None, tx);
             }
             "open-folder" => {
                 tx.open_folder(
@@ -347,29 +347,10 @@ impl AppState {
         tx.focus("palette-query", false);
     }
 
-    pub(crate) fn open_github_ref(&mut self, raw_ref: &str) {
-        let default_repo = self
-            .active_root()
-            .as_deref()
-            .and_then(resolve_repo_for_root);
-        match parse_github_ref_or_url(raw_ref, default_repo.as_ref()) {
-            Ok(parsed) => {
-                let label = parsed.short_label();
-                self.last_github_ref = Some(label.clone());
-                self.status_message = Some(format!("Fetching GitHub {label}…"));
-                self.github_intake_rx = Some(spawn_github_intake(parsed, self.bg_wake.clone()));
-            }
-            Err(err) => {
-                self.status_message = Some(err);
-            }
-        }
-    }
-
     pub(crate) fn activate_palette_item(&mut self, item: PaletteItem, tx: &mut Tx) {
         match item {
             PaletteItem::Github(gh) => {
-                self.palette.close();
-                self.open_github_ref(&gh.raw_ref);
+                self.open_github_modal(Some(&gh.raw_ref), tx);
             }
             PaletteItem::File(m) => {
                 self.active_pane = ActivePane::Editor;

@@ -97,6 +97,54 @@ impl AppState {
         }
     }
 
+    pub(crate) fn suggest_commit_for_worldline(
+        &mut self,
+        comparison_id: &str,
+        label: WorldlineLabel,
+    ) {
+        let Some(cmp) = self.worldlines.comparison(comparison_id).cloned() else {
+            return;
+        };
+        let cand = match label {
+            WorldlineLabel::A => &cmp.candidate_a,
+            WorldlineLabel::B => &cmp.candidate_b,
+        };
+        let files: Vec<selt_runtime::commit_message::CommitDiffFile> = cand
+            .changed_files
+            .iter()
+            .map(|f| {
+                let before = selt_runtime::workspace::WorkspaceManager::read_text_file(
+                    &cmp.primary_root,
+                    &f.rel_path,
+                )
+                .ok();
+                let after = selt_runtime::workspace::WorkspaceManager::read_text_file(
+                    &cand.root,
+                    &f.rel_path,
+                )
+                .ok();
+                let status = match f.status {
+                    WorldlineFileStatus::Created => {
+                        selt_runtime::commit_message::CommitFileStatus::Created
+                    }
+                    WorldlineFileStatus::Modified => {
+                        selt_runtime::commit_message::CommitFileStatus::Modified
+                    }
+                    WorldlineFileStatus::Deleted => {
+                        selt_runtime::commit_message::CommitFileStatus::Deleted
+                    }
+                };
+                selt_runtime::commit_message::CommitDiffFile {
+                    rel_path: f.rel_path.clone(),
+                    before,
+                    after,
+                    status,
+                }
+            })
+            .collect();
+        self.open_commit_modal_for_files(format!("Candidate {}", label.as_str()), files);
+    }
+
     pub(crate) fn export_worldline_patch(&mut self, cmp_id: &str, label: WorldlineLabel) {
         match self.worldlines.export_patch(cmp_id, label) {
             Ok(patch) => {
@@ -234,6 +282,7 @@ fn candidate_card(
     let id_open = cmp_id.to_string();
     let id_prom = cmp_id.to_string();
     let id_exp = cmp_id.to_string();
+    let id_commit = cmp_id.to_string();
 
     let mut card = col()
         .key(format!("worldline-cand-{tag}-{idx}"))
@@ -290,6 +339,13 @@ fn candidate_card(
                     p.text_dim,
                     p.bg_panel,
                     move |s| s.export_worldline_patch(&id_exp, label),
+                ))
+                .child(pill(
+                    format!("worldline-commit-{tag}-{idx}"),
+                    "Commit Msg",
+                    p.accent,
+                    p.bg_panel,
+                    move |s| s.suggest_commit_for_worldline(&id_commit, label),
                 )),
         );
 

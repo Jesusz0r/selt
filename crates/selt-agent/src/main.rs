@@ -55,6 +55,9 @@ fn print_help() {
     println!("    --cwd <dir>                           Project working directory");
     println!("    --effort <level>                      off|minimal|low|medium|high|xhigh|max");
     println!("    --permissions <mode>                  ask|dangerous|always");
+    println!(
+        "  selt-agent --complete [prompt]          Single-turn summary completion (reads stdin if omitted)"
+    );
     println!("  selt-agent --version                    Print binary version");
 }
 
@@ -586,11 +589,121 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
     }
 }
 
+fn run_complete(args: &[String]) -> ExitCode {
+    let mut prompt = args
+        .iter()
+        .position(|a| a == "--complete")
+        .and_then(|pos| args.get(pos + 1))
+        .filter(|s| !s.starts_with('-'))
+        .cloned()
+        .unwrap_or_default();
+    if prompt.trim().is_empty() {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        let _ = std::io::stdin().take(64 * 1024).read_to_string(&mut buf);
+        prompt = buf;
+    }
+    if prompt.trim().is_empty() {
+        eprintln!("error: --complete requires a prompt argument or stdin");
+        return ExitCode::from(2);
+    }
+    let Some(auth_path) = default_auth_path() else {
+        eprintln!("error: HOME not set");
+        return ExitCode::from(1);
+    };
+    let store = AuthStore::new(auth_path);
+    let env_lookup = |k: &str| env::var(k).ok();
+    let Some(provider) = store.first_authenticated_provider(env_lookup) else {
+        eprintln!("error: no authenticated provider");
+        return ExitCode::from(1);
+    };
+    let Ok(auth) = store.resolve_or_refresh_credential(provider, env_lookup, false) else {
+        eprintln!("error: could not resolve provider credential");
+        return ExitCode::from(1);
+    };
+    let def = provider_definition(provider);
+    let model = def.default_models.summary.to_string();
+    let protocol = provider_protocol(provider, &model, None);
+    let session_id = format!("complete-{}", uuid::Uuid::new_v4());
+    let cache_key = cache_identity_for(
+        &cache_session_seed(Some(&session_id)),
+        CacheRole::Summary,
+        provider,
+        protocol,
+        &auth.base_url,
+    )
+    .map(|id| id.key);
+    let headers = provider_headers(
+        provider,
+        &auth.token,
+        &HeaderOptions {
+            env_name: auth.env_name.clone(),
+            account_id: auth.account_id.clone(),
+            session_id: cache_key.clone(),
+            protocol: Some(protocol),
+            codex_turn_state: None,
+        },
+    );
+    let client = UreqProviderClient::new(provider, auth.base_url, headers).with_auth_refresh(
+        store,
+        auth.env_name,
+        cache_key,
+        protocol,
+        auth.account_id,
+        auth.expires_at,
+    );
+    let bundle_dir = env::temp_dir().join(format!("selt-agent-complete-{session_id}"));
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider,
+            model,
+            cwd,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id,
+            session_bundle: SessionBundle::new(&bundle_dir),
+            sidecar: SidecarWriter::noop(),
+            effort: EffortLevel::Low,
+            max_tokens: 512,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Ask,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: true,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        client,
+    );
+    let res = engine.run_prompt(&prompt, None, &mut |_| {});
+    let _ = std::fs::remove_dir_all(&bundle_dir);
+    match res {
+        Ok(sum) => {
+            println!("{}", sum.final_text.trim());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == "--subagent-task") {
         let path = args.get(pos + 1).map(String::as_str).unwrap_or("");
         return run_subagent_task(path);
+    }
+    if args.iter().any(|a| a == "--complete") {
+        return run_complete(&args);
     }
     if args.iter().any(|a| a == "-p" || a == "--print") {
         return run_print_prompt(&args);

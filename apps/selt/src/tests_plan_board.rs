@@ -96,9 +96,9 @@ fn plan_board_loads_adds_toggles_dispatches_and_review_suggests_commit_message()
     assert!(rt.find("review-commit").is_some());
     rt.click("review-commit");
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("review-commit-box").is_some());
+    assert!(rt.find("commit-message-modal").is_some());
 
-    rt.click("review-commit-send");
+    rt.click("commit-modal-send");
     rt.frame(1.0 / 60.0);
     let sent = rt.state.last_preview_draft.as_deref().unwrap_or("");
     assert!(sent.starts_with("git commit -m '"));

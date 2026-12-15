@@ -5,11 +5,13 @@
 mod app;
 mod checks_panel;
 mod commands;
+mod commit_modal;
 mod context_menu;
 mod explorer;
 mod explorer_content;
 mod explorer_kbd;
 mod explorer_ops;
+mod github_modal;
 mod hooks;
 mod layout;
 mod menu;
@@ -22,6 +24,7 @@ mod preview_ops;
 mod review_panel;
 mod scenes;
 mod settings;
+mod settings_mcp;
 mod settings_tabs;
 mod shortcuts;
 mod terminal_chooser;
@@ -36,6 +39,8 @@ mod worldlines_panel;
 mod tests;
 #[cfg(test)]
 mod tests_block_a;
+#[cfg(test)]
+mod tests_block_b;
 #[cfg(test)]
 mod tests_checks;
 #[cfg(test)]
@@ -309,7 +314,16 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(notice) = &state.toast_notice {
         root = root.child(notification_toast(notice, state.window_span, p));
     }
+    if let Some(stack) = notifications::stacked_toasts_overlay(state, p) {
+        root = root.child(stack);
+    }
     if let Some(modal) = settings::settings_overlay(state, p) {
+        root = root.child(modal);
+    }
+    if let Some(modal) = github_modal::github_intake_overlay(state, p) {
+        root = root.child(modal);
+    }
+    if let Some(modal) = commit_modal::commit_message_overlay(state, p) {
         root = root.child(modal);
     }
     if let Some(overlay) =
@@ -332,6 +346,20 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.shortcut_recorder.command.is_some() {
         return shortcuts::handle_shortcut_record_key(state, event);
+    }
+    if state.github_modal.open {
+        if matches!(event.key, Key::Escape) {
+            state.close_github_modal();
+            return true;
+        }
+        return false;
+    }
+    if state.commit_modal.open {
+        if matches!(event.key, Key::Escape) {
+            state.commit_modal.open = false;
+            return true;
+        }
+        return false;
     }
     if state.pending_unsaved.is_some() {
         if matches!(event.key, Key::Escape) {

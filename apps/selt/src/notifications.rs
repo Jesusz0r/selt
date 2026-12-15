@@ -4,14 +4,34 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use rune::tok::{TextStyle, radius, type_};
+use rune::{El, col, el, row, text};
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::plan_board::PlanTaskState;
 use selt_runtime::verify::VerifyState;
 
-use crate::app::{AppState, ToastNotice};
+use crate::app::{ActivePane, AppState, ToastNotice};
+use crate::theme::SeltPalette;
 use crate::unsaved::GENERAL_WORKSPACE_KEY;
 
 const OS_NOTIFY_COOLDOWN: Duration = Duration::from_secs(15);
+const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(5);
+const MAX_STACKED_TOASTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToastTone {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StackedToast {
+    pub(crate) id: u64,
+    pub(crate) tone: ToastTone,
+    pub(crate) message: String,
+    pub(crate) created_at: Instant,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttentionKind {
@@ -303,4 +323,120 @@ impl AppState {
             });
         }
     }
+
+    pub(crate) fn push_toast(&mut self, tone: ToastTone, message: impl Into<String>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.stacked_toasts.push(StackedToast {
+            id: self.toast_seq,
+            tone,
+            message: message.into(),
+            created_at: Instant::now(),
+        });
+        while self.stacked_toasts.len() > MAX_STACKED_TOASTS {
+            self.stacked_toasts.remove(0);
+        }
+    }
+
+    pub(crate) fn push_info_toast(&mut self, message: impl Into<String>) {
+        self.push_toast(ToastTone::Info, message);
+    }
+
+    pub(crate) fn dismiss_stacked_toast(&mut self, id: u64) {
+        self.stacked_toasts.retain(|t| t.id != id);
+    }
+
+    pub(crate) fn expire_old_toasts(&mut self) -> bool {
+        let before = self.stacked_toasts.len();
+        let now = Instant::now();
+        self.stacked_toasts
+            .retain(|t| now.duration_since(t.created_at) < TOAST_AUTO_DISMISS);
+        self.stacked_toasts.len() != before
+    }
+
+    pub(crate) fn focus_attention_terminal(&mut self, terminal_id: &str) {
+        if let Some(proj_key) = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == terminal_id)
+            .map(|t| t.project_key.clone())
+        {
+            if let Some(idx) = self
+                .workspace
+                .projects()
+                .iter()
+                .position(|p| p.storage_key == proj_key)
+            {
+                self.workspace.set_active(idx);
+                self.swap_editor_for_active_project();
+                self.expanded_dirs.clear();
+                self.refresh_active_branch();
+                self.refresh_tree();
+                self.terminals.set_active_project(proj_key);
+            } else if proj_key == GENERAL_WORKSPACE_KEY {
+                self.select_general_workspace();
+            }
+        }
+        self.terminals.activate_by_id(terminal_id);
+        self.terminal_fullscreen = false;
+        self.show_terminal = true;
+        self.active_pane = ActivePane::Terminal;
+        self.attention_open = false;
+        self.toast_notice = None;
+    }
+}
+
+pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
+    if state.stacked_toasts.is_empty() {
+        return None;
+    }
+    let mut stack = col().key("stacked-toasts").w(320.0).gap(6.0);
+    for toast in &state.stacked_toasts {
+        let tid = toast.id;
+        let tint = match toast.tone {
+            ToastTone::Info => p.accent,
+            ToastTone::Warning => p.yellow,
+            ToastTone::Error => p.red,
+        };
+        stack = stack.child(
+            row()
+                .key(format!("stacked-toast-{tid}"))
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(p.bg_panel)
+                .border(1.0, tint.alpha(0.65))
+                .child(
+                    text(toast.message.clone())
+                        .font(type_::BODY)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key(format!("stacked-toast-dismiss-{tid}"))
+                        .role("button")
+                        .label("Dismiss notification")
+                        .focusable(true)
+                        .size(18.0, 18.0)
+                        .center()
+                        .radius(4.0)
+                        .hover(p.bg_hover)
+                        .on_press(move |s: &mut AppState| s.dismiss_stacked_toast(tid))
+                        .child(
+                            text("×")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(p.text_dim)
+                                .a11y_hidden(),
+                        ),
+                ),
+        );
+    }
+    let top = (state.window_span[1] - 42.0 - state.stacked_toasts.len() as f32 * 44.0).max(56.0);
+    let left = (state.window_span[0] - 336.0).max(16.0);
+    Some(stack.absolute(left, top))
 }

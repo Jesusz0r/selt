@@ -9,6 +9,7 @@ use rune::{ColorScheme, Pixels, TextEdit, Tx, Waker};
 use selt_editor::kit::{MediaKind, classify_media};
 use selt_editor::model::{EditorContent, EditorDiagnostic};
 use selt_editor::tabs::EditorState;
+use selt_runtime::commit_message::CommitMessageDraft;
 use selt_runtime::drafts::DraftStore;
 use selt_runtime::external_cli::server::HookServer;
 use selt_runtime::github::GithubIntakeResult;
@@ -22,19 +23,24 @@ use selt_runtime::watcher::ProjectWatcher;
 use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_rel_path};
 use selt_runtime::workspace_layout::{LayoutState, load_layout_state, save_layout_state};
 use selt_runtime::worldlines::WorldlineManager;
+use selt_shared::permissions::{PermissionRuleKind, ProjectPermissionRules};
 use selt_shared::preferences::{AppPreferences, default_app_preferences};
 use selt_terminal::state::{TerminalLayout, TerminalManager};
 
 use crate::checks_panel::ChecksUiState;
+use crate::commit_modal::CommitModalState;
 use crate::context_menu::ContextMenuState;
 use crate::explorer::NewEntryKind;
 use crate::explorer_content::ExplorerContentState;
 use crate::explorer_kbd::ExplorerKbdState;
 use crate::explorer_ops::{DeleteTarget, ExplorerClipboard, RenameTarget};
+use crate::github_modal::GithubModalState;
+use crate::notifications::StackedToast;
 use crate::palette::PaletteState;
 use crate::plan_board_panel::PlanBoardUiState;
 use crate::review_panel::ReviewUiState;
 use crate::settings::SettingsTab;
+use crate::settings_mcp::McpSettingsUiState;
 use crate::shortcuts::ShortcutRecorderState;
 use crate::terminal_chooser::TerminalChooserState;
 use crate::timeline_bar::TimelineUiState;
@@ -125,10 +131,19 @@ pub(crate) struct AppState {
     pub(crate) attention_open: bool,
     pub(crate) settings_open: bool,
     pub(crate) settings_tab: SettingsTab,
+    pub(crate) mcp_ui: McpSettingsUiState,
+    pub(crate) project_permissions: ProjectPermissionRules,
+    pub(crate) perm_rule_kind: PermissionRuleKind,
+    pub(crate) perm_rule_input: TextEdit,
+    pub(crate) github_modal: GithubModalState,
+    pub(crate) commit_modal: CommitModalState,
+    pub(crate) commit_draft_rx: Option<mpsc::Receiver<CommitMessageDraft>>,
     pub(crate) shortcut_recorder: ShortcutRecorderState,
     pub(crate) prefs_load_error: Option<String>,
     pub(crate) window_focused: bool,
     pub(crate) toast_notice: Option<ToastNotice>,
+    pub(crate) stacked_toasts: Vec<StackedToast>,
+    pub(crate) toast_seq: u64,
     pub(crate) seen_attention_keys: HashSet<String>,
     pub(crate) previously_working_terminals: HashSet<String>,
     pub(crate) os_notify_cooldowns: HashMap<String, Instant>,
@@ -216,10 +231,19 @@ impl AppState {
             attention_open: false,
             settings_open: false,
             settings_tab: SettingsTab::General,
+            mcp_ui: McpSettingsUiState::default(),
+            project_permissions: ProjectPermissionRules::default(),
+            perm_rule_kind: PermissionRuleKind::Bash,
+            perm_rule_input: TextEdit::new(""),
+            github_modal: GithubModalState::default(),
+            commit_modal: CommitModalState::default(),
+            commit_draft_rx: None,
             shortcut_recorder: ShortcutRecorderState::default(),
             prefs_load_error: None,
             window_focused: true,
             toast_notice: None,
+            stacked_toasts: Vec::new(),
+            toast_seq: 0,
             seen_attention_keys: HashSet::new(),
             previously_working_terminals: HashSet::new(),
             os_notify_cooldowns: HashMap::new(),
@@ -709,59 +733,38 @@ impl AppState {
         if self.step_timeline_replay() {
             changed = true;
         }
+        if let Some(rx) = &self.commit_draft_rx
+            && let Ok(draft) = rx.try_recv()
+        {
+            self.commit_draft_rx = None;
+            self.apply_async_commit_draft(draft);
+            changed = true;
+        }
+        if self.expire_old_toasts() {
+            changed = true;
+        }
         if let Some(rx) = &self.github_intake_rx
             && let Ok(res) = rx.try_recv()
         {
             self.github_intake_rx = None;
-            if self.bg_wake.is_some() && self.terminals.tabs.is_empty() {
-                let cwd = self.default_terminal_cwd();
-                let _ = self.terminals.spawn_shell(cwd);
-            }
-            self.last_preview_draft = Some(res.draft.clone());
-            self.terminals.send_paste(&res.draft);
-            self.terminal_fullscreen = false;
-            self.show_terminal = true;
-            self.active_pane = ActivePane::Terminal;
-            self.status_message = Some(if res.fetched_metadata {
-                format!("Sent GitHub {} to terminal", res.reference_label)
+            if self.github_modal.open {
+                self.apply_github_intake_result(res);
             } else {
-                format!("Sent GitHub {} link to terminal", res.reference_label)
-            });
+                if self.bg_wake.is_some() && self.terminals.tabs.is_empty() {
+                    let cwd = self.default_terminal_cwd();
+                    let _ = self.terminals.spawn_shell(cwd);
+                }
+                self.last_preview_draft = Some(res.draft.clone());
+                self.terminals.send_paste(&res.draft);
+                self.terminal_fullscreen = false;
+                self.show_terminal = true;
+                self.active_pane = ActivePane::Terminal;
+                self.status_message =
+                    Some(format!("Sent GitHub {} to terminal", res.reference_label));
+            }
             changed = true;
         }
         changed
-    }
-
-    pub(crate) fn focus_attention_terminal(&mut self, terminal_id: &str) {
-        if let Some(proj_key) = self
-            .terminals
-            .tabs
-            .iter()
-            .find(|t| t.id == terminal_id)
-            .map(|t| t.project_key.clone())
-        {
-            if let Some(idx) = self
-                .workspace
-                .projects()
-                .iter()
-                .position(|p| p.storage_key == proj_key)
-            {
-                self.workspace.set_active(idx);
-                self.swap_editor_for_active_project();
-                self.expanded_dirs.clear();
-                self.refresh_active_branch();
-                self.refresh_tree();
-                self.terminals.set_active_project(proj_key);
-            } else if proj_key == GENERAL_WORKSPACE_KEY {
-                self.select_general_workspace();
-            }
-        }
-        self.terminals.activate_by_id(terminal_id);
-        self.terminal_fullscreen = false;
-        self.show_terminal = true;
-        self.active_pane = ActivePane::Terminal;
-        self.attention_open = false;
-        self.toast_notice = None;
     }
 
     pub(crate) fn active_project_key(&self) -> String {

@@ -4,9 +4,18 @@
 //! model replies, provides a fast local heuristic draft from changed files, and
 //! formats a shell-safe `git commit -m ...` text command (never spawns `git`).
 
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use selt_shared::review_hunk::compute_review_hunks;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::terminal::sanitize_child_env;
 
 pub const MAX_COMMIT_DIFF_BYTES: usize = 24 * 1024;
 const TRUNCATED_DIFF_MARKER: &str = "... (truncated diff)\n";
@@ -295,6 +304,67 @@ pub fn format_git_commit_command(draft: &CommitMessageDraft) -> String {
             quote_posix_single(subj),
             quote_posix_single(body)
         )
+    }
+}
+
+/// Spawn an asynchronous commit-message draft via `selt-agent --complete`
+/// (15s timeout, sanitized env), falling back to `suggest_commit_draft` when
+/// offline, unauthenticated, or timed out.
+pub fn spawn_commit_message_draft(
+    files: Vec<CommitDiffFile>,
+    agent_bin: PathBuf,
+    cwd: PathBuf,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> mpsc::Receiver<CommitMessageDraft> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let fallback = suggest_commit_draft(&files);
+        let diff_ctx = build_commit_diff_context(&files, MAX_COMMIT_DIFF_BYTES);
+        let prompt = format!(
+            "Draft a concise Conventional Commit message for this diff. Return JSON {{\"subject\":\"...\",\"body\":\"...\"}} only (subject <= 72 chars).\n\n{diff_ctx}"
+        );
+        let draft = run_agent_complete(&agent_bin, &cwd, &prompt)
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| parse_commit_message_output(&raw))
+            .unwrap_or(fallback);
+        let _ = tx.send(draft);
+        if let Some(wake) = wake {
+            wake();
+        }
+    });
+    rx
+}
+
+fn run_agent_complete(agent_bin: &PathBuf, cwd: &PathBuf, prompt: &str) -> Option<String> {
+    let mut cmd = Command::new(agent_bin);
+    cmd.arg("--complete")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    cmd.env_clear();
+    for (k, v) in sanitize_child_env(&[]) {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            if !status.success() {
+                return None;
+            }
+            let out = child.wait_with_output().ok()?;
+            return String::from_utf8(out.stdout).ok();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

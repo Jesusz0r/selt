@@ -1,10 +1,10 @@
 //! Tab body builders for the Mineral Precision Settings modal.
 
-use rune::tok::TextStyle;
-use rune::{El, col, el, row, text};
+use rune::tok::{TextStyle, radius, type_};
+use rune::{Align, El, col, el, row, spacer, text, text_input};
 use selt_editor::kit::{SeltPalette, code_font_family};
 use selt_shared::commands::{COMMAND_DEFINITIONS, CommandCategory};
-use selt_shared::permissions::AgentPermissionMode;
+use selt_shared::permissions::{AgentPermissionMode, PermissionRuleKind};
 use selt_shared::preferences::{CODE_FONT_FAMILIES, ThemeId};
 use selt_terminal::state::TerminalLayout;
 
@@ -225,12 +225,192 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
         ))
     });
 
+    let mono = TextStyle::new(11.0, 500.0).mono();
+    let mut rules_box = col()
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(radius::MD)
+        .fill(p.bg)
+        .border(1.0, p.border);
+    let total_rules = state.project_permissions.bash_allow.len()
+        + state.project_permissions.mcp_allow.len()
+        + state.project_permissions.preview_origins.len();
+    rules_box = rules_box.child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(group_label("SAVED PROJECT ALLOW RULES", p))
+            .child(
+                el().key("perm-clear-all")
+                    .role("button")
+                    .label("Clear all project permission rules")
+                    .focusable(total_rules > 0)
+                    .h(22.0)
+                    .px(8.0)
+                    .center()
+                    .radius(radius::SM)
+                    .fill(p.bg_raised)
+                    .border(1.0, p.border)
+                    .on_press(|s: &mut AppState| s.clear_active_project_permissions())
+                    .child(
+                        text("Clear all")
+                            .font(type_::LABEL)
+                            .color(if total_rules > 0 { p.red } else { p.text_dim })
+                            .a11y_hidden(),
+                    ),
+            ),
+    );
+    let kind_pills = row()
+        .w_full()
+        .gap(6.0)
+        .child(choice_pill(
+            "perm-kind-bash".into(),
+            "Bash prefix",
+            TextStyle::new(11.0, 500.0),
+            state.perm_rule_kind == PermissionRuleKind::Bash,
+            p,
+            |s, _| s.perm_rule_kind = PermissionRuleKind::Bash,
+        ))
+        .child(choice_pill(
+            "perm-kind-mcp".into(),
+            "MCP tool",
+            TextStyle::new(11.0, 500.0),
+            state.perm_rule_kind == PermissionRuleKind::Mcp,
+            p,
+            |s, _| s.perm_rule_kind = PermissionRuleKind::Mcp,
+        ))
+        .child(choice_pill(
+            "perm-kind-preview".into(),
+            "Preview origin",
+            TextStyle::new(11.0, 500.0),
+            state.perm_rule_kind == PermissionRuleKind::Preview,
+            p,
+            |s, _| s.perm_rule_kind = PermissionRuleKind::Preview,
+        ));
+    let rule_ph = match state.perm_rule_kind {
+        PermissionRuleKind::Bash => "e.g. cargo test",
+        PermissionRuleKind::Mcp => "e.g. github/list_issues",
+        PermissionRuleKind::Preview => "e.g. https://staging.example.com",
+    };
+    rules_box = rules_box.child(kind_pills).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(
+                text_input(&state.perm_rule_input, mono)
+                    .key("perm-add-input")
+                    .label("New permission allow rule")
+                    .single_line()
+                    .align_y(Align::Center)
+                    .grow(1.0)
+                    .min_w(120.0)
+                    .h(26.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .fill(p.bg_raised)
+                    .border(1.0, p.border)
+                    .color(p.text)
+                    .placeholder(rule_ph, p.text_dim)
+                    .on_edit(|s: &mut AppState| &mut s.perm_rule_input)
+                    .on_submit(|s: &mut AppState, _| s.add_active_project_permission_rule()),
+            )
+            .child(
+                el().key("perm-add-btn")
+                    .role("button")
+                    .label("Add permission rule")
+                    .focusable(true)
+                    .h(26.0)
+                    .px(10.0)
+                    .center()
+                    .radius(radius::SM)
+                    .fill(p.accent.alpha(0.16))
+                    .border(1.0, p.accent)
+                    .on_press(|s: &mut AppState| s.add_active_project_permission_rule())
+                    .child(
+                        text("+ Add")
+                            .font(type_::LABEL)
+                            .color(p.accent)
+                            .a11y_hidden(),
+                    ),
+            ),
+    );
+    if total_rules == 0 {
+        rules_box = rules_box.child(
+            text("No saved allow rules for this project.")
+                .font(type_::BODY)
+                .color(p.text_dim),
+        );
+    } else {
+        let mut idx = 0usize;
+        for (kind, tag, items) in [
+            (
+                PermissionRuleKind::Bash,
+                "bash",
+                &state.project_permissions.bash_allow,
+            ),
+            (
+                PermissionRuleKind::Mcp,
+                "mcp",
+                &state.project_permissions.mcp_allow,
+            ),
+            (
+                PermissionRuleKind::Preview,
+                "preview",
+                &state.project_permissions.preview_origins,
+            ),
+        ] {
+            for rule in items {
+                let rule_val = rule.clone();
+                let display = if kind == PermissionRuleKind::Bash {
+                    format!("{rule} *")
+                } else {
+                    rule.clone()
+                };
+                rules_box = rules_box.child(
+                    row()
+                        .key(format!("perm-rule-{idx}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(4.0)
+                        .center_y()
+                        .gap(8.0)
+                        .radius(radius::SM)
+                        .fill(p.bg_raised)
+                        .child(text(tag).font(mono).color(p.accent))
+                        .child(text(display).font(mono).color(p.text).truncate())
+                        .child(spacer())
+                        .child(
+                            el().key(format!("perm-remove-{idx}"))
+                                .role("button")
+                                .label(format!("Remove rule {rule}"))
+                                .focusable(true)
+                                .h(20.0)
+                                .px(6.0)
+                                .center()
+                                .radius(4.0)
+                                .hover(p.bg_hover)
+                                .on_press(move |s: &mut AppState| {
+                                    s.remove_active_project_permission_rule(kind, &rule_val);
+                                })
+                                .child(
+                                    text("Remove").font(type_::LABEL).color(p.red).a11y_hidden(),
+                                ),
+                        ),
+                );
+                idx += 1;
+            }
+        }
+    }
+
     col()
         .w_full()
         .gap(16.0)
         .child(section_heading(
             "Agent & Alerts",
-            "Default permission mode, timeline display, and toast triggers.",
+            "Default permission mode, per-project allow rules, and notification triggers.",
             p,
         ))
         .child(
@@ -240,6 +420,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                 .child(group_label("DEFAULT PERMISSIONS", p))
                 .child(perm_pills),
         )
+        .child(rules_box)
         .child(
             col()
                 .w_full()

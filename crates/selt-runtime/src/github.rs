@@ -16,8 +16,35 @@ use crate::terminal::sanitize_child_env;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GithubIntakeResult {
     pub reference_label: String,
+    pub kind_label: String,
+    pub title: String,
+    pub body_preview: String,
+    pub checklist_items: Vec<String>,
     pub draft: String,
     pub fetched_metadata: bool,
+}
+
+/// Extract unchecked/checked Markdown checklist items (`- [ ] ...`, `* [ ] ...`)
+/// from an issue or PR body for one-click Plan Board import.
+pub fn extract_github_checklist_items(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("- [ ]")
+            .or_else(|| trimmed.strip_prefix("* [ ]"))
+            .or_else(|| trimmed.strip_prefix("+ [ ]"))
+            .map(str::trim);
+        if let Some(item) = rest
+            && !item.is_empty()
+        {
+            out.push(item.chars().take(240).collect());
+            if out.len() >= 20 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Resolve the default GitHub `owner/repo` from configured remotes via `selt-core`.
@@ -96,14 +123,30 @@ pub fn spawn_github_intake(
     thread::spawn(move || {
         let fetched = fetch_with_gh(&mut parsed);
         let fetched_metadata = fetched.is_some();
-        let draft = match fetched {
+        let kind_label = match parsed.hint_kind {
+            Some(GithubIntakeKind::Pr) => "PR".to_string(),
+            _ => "Issue".to_string(),
+        };
+        let (title, body_preview, checklist_items, draft) = match fetched {
             Some((title, body)) => {
-                format_github_terminal_draft(&parsed, Some(&title), Some(&body), None)
+                let checklist = extract_github_checklist_items(&body);
+                let preview: String = body.chars().take(4_000).collect();
+                let draft = format_github_terminal_draft(&parsed, Some(&title), Some(&body), None);
+                (title, preview, checklist, draft)
             }
-            None => format_github_terminal_draft(&parsed, None, None, None),
+            None => (
+                parsed.short_label(),
+                String::new(),
+                Vec::new(),
+                format_github_terminal_draft(&parsed, None, None, None),
+            ),
         };
         let _ = tx.send(GithubIntakeResult {
             reference_label: parsed.short_label(),
+            kind_label,
+            title,
+            body_preview,
+            checklist_items,
             draft,
             fetched_metadata,
         });

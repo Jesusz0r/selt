@@ -3707,6 +3707,7 @@ version = "0.2.0"
 dependencies = [
  "rune",
  "rune-kit-core",
+ "selt-agent",
  "selt-editor",
  "selt-runtime",
  "selt-shared",

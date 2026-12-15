@@ -382,6 +382,10 @@ fn omnibar_content_search_regex_jumps_to_line_and_github_ref_detects() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(rt.state.github_intake_rx.is_none());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("github-intake-modal").is_some());
+    rt.click("github-send-btn");
+    rt.frame(1.0 / 60.0);
     let draft = rt.state.last_preview_draft.as_deref().unwrap();
     assert!(draft.contains("https://github.com/anomalyco/rune/issues/42"));
 

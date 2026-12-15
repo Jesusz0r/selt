@@ -6,6 +6,7 @@ use selt_editor::kit::{SeltPalette, palette};
 use selt_shared::preferences::ThemeId;
 
 use crate::app::AppState;
+use crate::settings_mcp::mcp_tab;
 use crate::settings_tabs::{agent_alerts_tab, editor_terminal_tab, general_tab, shortcuts_tab};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,11 +15,12 @@ pub(crate) enum SettingsTab {
     General,
     EditorTerminal,
     AgentAlerts,
+    Mcp,
     Shortcuts,
 }
 
 impl SettingsTab {
-    const ALL: [(Self, &'static str, &'static str); 4] = [
+    const ALL: [(Self, &'static str, &'static str); 5] = [
         (Self::General, "settings-tab-general", "General"),
         (
             Self::EditorTerminal,
@@ -26,6 +28,7 @@ impl SettingsTab {
             "Editor & Terminal",
         ),
         (Self::AgentAlerts, "settings-tab-agent", "Agent & Alerts"),
+        (Self::Mcp, "settings-tab-mcp", "MCP Servers"),
         (Self::Shortcuts, "settings-tab-shortcuts", "Shortcuts"),
     ];
 }
@@ -90,7 +93,14 @@ fn nav_item(
         })
         .hover(p.bg_hover)
         .border(1.0, if active { p.border } else { Color::TRANSPARENT })
-        .on_press(move |s: &mut AppState| s.settings_tab = tab);
+        .on_press(move |s: &mut AppState| {
+            s.settings_tab = tab;
+            match tab {
+                SettingsTab::Mcp => s.refresh_mcp_inventory(),
+                SettingsTab::AgentAlerts => s.refresh_project_permissions(),
+                _ => {}
+            }
+        });
     if active {
         item = item.child(el().size(3.0, 14.0).radius(1.5).fill(p.accent));
     }
@@ -421,6 +431,7 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
             SettingsTab::General => general_tab(state, p),
             SettingsTab::EditorTerminal => editor_terminal_tab(state, p),
             SettingsTab::AgentAlerts => agent_alerts_tab(state, p),
+            SettingsTab::Mcp => mcp_tab(state, p),
             SettingsTab::Shortcuts => shortcuts_tab(state, p),
         }
     };
@@ -528,6 +539,72 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
 }
 
 impl AppState {
+    pub(crate) fn refresh_project_permissions(&mut self) {
+        let key = self.active_project_key();
+        self.project_permissions = selt_runtime::permissions_store::load_project_permissions(
+            self.workspace.data_dir(),
+            &key,
+        );
+    }
+
+    pub(crate) fn add_active_project_permission_rule(&mut self) {
+        let raw = self.perm_rule_input.text.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let key = self.active_project_key();
+        match selt_runtime::permissions_store::add_project_permission_rule(
+            self.workspace.data_dir(),
+            &key,
+            self.perm_rule_kind,
+            &raw,
+        ) {
+            Ok(rules) => {
+                self.project_permissions = rules;
+                self.perm_rule_input = rune::TextEdit::new("");
+                self.status_message = Some("Added project permission rule".into());
+            }
+            Err(err) => {
+                self.push_toast(crate::notifications::ToastTone::Warning, err.clone());
+                self.status_message = Some(err);
+            }
+        }
+    }
+
+    pub(crate) fn remove_active_project_permission_rule(
+        &mut self,
+        kind: selt_shared::permissions::PermissionRuleKind,
+        rule: &str,
+    ) {
+        let key = self.active_project_key();
+        match selt_runtime::permissions_store::remove_project_permission_rule(
+            self.workspace.data_dir(),
+            &key,
+            kind,
+            rule,
+        ) {
+            Ok(rules) => {
+                self.project_permissions = rules;
+                self.status_message = Some("Removed permission rule".into());
+            }
+            Err(err) => self.status_message = Some(err),
+        }
+    }
+
+    pub(crate) fn clear_active_project_permissions(&mut self) {
+        let key = self.active_project_key();
+        match selt_runtime::permissions_store::clear_project_permissions(
+            self.workspace.data_dir(),
+            &key,
+        ) {
+            Ok(rules) => {
+                self.project_permissions = rules;
+                self.status_message = Some("Cleared project permission rules".into());
+            }
+            Err(err) => self.status_message = Some(err),
+        }
+    }
+
     pub(crate) fn install_cli_command(&mut self) {
         let Ok(exe) = std::env::current_exe() else {
             self.status_message = Some("Could not locate running selt binary".to_string());
@@ -538,8 +615,16 @@ impl AppState {
             return;
         };
         match selt_runtime::cli_install::install_cli_symlink(&exe, &target) {
-            Ok(path) => self.status_message = Some(format!("Installed CLI at {}", path.display())),
-            Err(err) => self.status_message = Some(format!("CLI install failed: {err}")),
+            Ok(path) => {
+                let msg = format!("Installed CLI at {}", path.display());
+                self.push_info_toast(msg.clone());
+                self.status_message = Some(msg);
+            }
+            Err(err) => {
+                let msg = format!("CLI install failed: {err}");
+                self.push_toast(crate::notifications::ToastTone::Error, msg.clone());
+                self.status_message = Some(msg);
+            }
         }
     }
 

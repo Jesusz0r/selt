@@ -723,13 +723,23 @@ impl AppState {
                     PathBuf::from(home)
                         .join(".selt")
                         .join("agent-sessions")
-                        .join(proj_key)
+                        .join(&proj_key)
                         .join(&session_id)
                         .join("current")
                         .join("session.jsonl")
                 })
         });
-        let mut extra_env = vec![("SELT_CORE_SESSION_ID".to_string(), session_id.clone())];
+        let perms_file = selt_runtime::permissions_store::permissions_file_path(
+            self.workspace.data_dir(),
+            &proj_key,
+        );
+        let mut extra_env = vec![
+            ("SELT_CORE_SESSION_ID".to_string(), session_id.clone()),
+            (
+                "SELT_PERMISSIONS_FILE".to_string(),
+                perms_file.to_string_lossy().into_owned(),
+            ),
+        ];
         if let Some(ref file) = session_file {
             extra_env.push((
                 "SELT_CORE_SESSION_FILE".to_string(),

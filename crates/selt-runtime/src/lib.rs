@@ -11,6 +11,7 @@ pub mod external_cli;
 pub mod github;
 pub mod leases;
 pub mod lsp;
+pub mod permissions_store;
 pub mod plan_board;
 pub mod preview;
 pub mod roster;

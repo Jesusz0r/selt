@@ -212,9 +212,9 @@ pub(crate) fn palette_hooks() -> PaletteHooks<AppState> {
             s.palette.close();
             s.select_project_index(idx);
         }),
-        on_open_github: Rc::new(|s, raw_ref, _| {
+        on_open_github: Rc::new(|s, raw_ref, tx| {
             s.palette.close();
-            s.open_github_ref(&raw_ref);
+            s.open_github_modal(Some(&raw_ref), tx);
         }),
         on_open_session: Rc::new(|s, hit, _| {
             s.open_session_hit(hit);
