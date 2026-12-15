@@ -12,12 +12,14 @@ use crate::catalog::{ModelInfo, find_catalog_model, load_provider_models};
 use crate::engine::{AgentConfig, AgentEngine, EngineEvent};
 use crate::mcp::client::{McpServerReport, McpSession};
 use crate::mcp::config::{allow_loopback_mcp, load_mcp_configs};
+use crate::mcp::oauth::authenticate_mcp_server;
 use crate::protocol::client::UreqProviderClient;
 use crate::providers::{HeaderOptions, LoginMode, ProviderId, provider_headers, provider_protocol};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
 use crate::tui::InteractiveLaunchOpts;
 use crate::tui::auth_flow;
+use crate::tui::mcp_ops;
 use crate::tui::ops;
 use crate::tui::state::TuiApp;
 
@@ -53,6 +55,11 @@ pub(super) enum BgWorkerMsg {
     McpConnected {
         reports: Vec<McpServerReport>,
         notes: Vec<String>,
+    },
+    McpAuthStatus(String),
+    McpAuthFinished {
+        name: String,
+        result: Result<(), String>,
     },
 }
 
@@ -103,6 +110,9 @@ pub(super) fn spawn_turn_worker(
     let generation = opts.generation;
     let user_agents_path = opts.user_agents_path.clone();
     let user_skill_dir = opts.user_skill_dir.clone();
+    let mcp_config_path = Some(mcp_ops::mcp_config_file_for(auth_store));
+    let mcp_auth_path = Some(mcp_ops::mcp_auth_file_for(auth_store));
+    let allow_loopback = allow_loopback_mcp();
     let tx = bg_tx.clone();
 
     let req_seq = std::sync::atomic::AtomicU64::new(1);
@@ -159,6 +169,9 @@ pub(super) fn spawn_turn_worker(
                 plan_mode,
                 read_only: false,
                 worldline_candidate: false,
+                mcp_config_path,
+                mcp_auth_path,
+                allow_loopback_mcp: allow_loopback,
                 approve_bash: Some(approve_bash),
                 cancel,
             },
@@ -278,17 +291,60 @@ pub(super) fn spawn_mcp_connect_bg(
     bg_tx: &mpsc::Sender<BgWorkerMsg>,
 ) {
     app.busy = true;
-    let user_file = ops::mcp_config_file_for(auth_store);
+    let user_file = mcp_ops::mcp_config_file_for(auth_store);
+    let auth_file = mcp_ops::mcp_auth_file_for(auth_store);
     let root = project_root.to_path_buf();
     let tx_mcp = bg_tx.clone();
     std::thread::spawn(move || {
         let allow_loopback = allow_loopback_mcp();
-        let configs = load_mcp_configs(&user_file, allow_loopback);
+        let mut configs = load_mcp_configs(&user_file, allow_loopback);
+        let mut seen: std::collections::BTreeSet<String> =
+            configs.iter().map(|c| c.name.clone()).collect();
+        for c in load_mcp_configs(&root.join(".mcp.json"), allow_loopback) {
+            if seen.insert(c.name.clone()) {
+                configs.push(c);
+            }
+        }
         let mut session = McpSession::new();
-        session.connect(&configs, &root, allow_loopback);
+        session.connect_with_auth(&configs, &root, allow_loopback, Some(&auth_file));
         let reports = session.servers.clone();
         let notes = session.notes.clone();
         session.shutdown();
         let _ = tx_mcp.send(BgWorkerMsg::McpConnected { reports, notes });
+    });
+}
+
+pub(super) fn spawn_mcp_auth_bg(
+    app: &mut TuiApp,
+    auth_store: &AuthStore,
+    name: String,
+    url: String,
+    bg_tx: &mpsc::Sender<BgWorkerMsg>,
+    active_cancel: &mut Option<Arc<AtomicBool>>,
+) {
+    app.busy = true;
+    let cancel = Arc::new(AtomicBool::new(false));
+    *active_cancel = Some(Arc::clone(&cancel));
+    let auth_file = mcp_ops::mcp_auth_file_for(auth_store);
+    let tx_auth = bg_tx.clone();
+    std::thread::spawn(move || {
+        let allow_loopback = allow_loopback_mcp();
+        let tx_status = tx_auth.clone();
+        let name_status = name.clone();
+        let result = authenticate_mcp_server(
+            &auth_file,
+            &url,
+            allow_loopback,
+            |auth_url| {
+                let _ = tx_status.send(BgWorkerMsg::McpAuthStatus(format!(
+                    "Open to authorize MCP '{name_status}': {auth_url}"
+                )));
+                auth_flow::spawn_browser(auth_url);
+                Ok(())
+            },
+            &cancel,
+            None,
+        );
+        let _ = tx_auth.send(BgWorkerMsg::McpAuthFinished { name, result });
     });
 }

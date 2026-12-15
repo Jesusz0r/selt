@@ -2,6 +2,7 @@
 
 pub mod auth_flow;
 pub mod commands;
+pub mod mcp_ops;
 pub mod ops;
 mod pickers;
 pub mod render;
@@ -30,7 +31,7 @@ use crate::providers::{ProviderId, provider_definition};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
 use workers::{
-    BgWorkerMsg, spawn_bang_bg, spawn_mcp_connect_bg, spawn_oauth_login_bg,
+    BgWorkerMsg, spawn_bang_bg, spawn_mcp_auth_bg, spawn_mcp_connect_bg, spawn_oauth_login_bg,
     spawn_provider_catalog_fetch, spawn_turn_worker, submit_or_queue_prompt,
 };
 
@@ -321,13 +322,35 @@ fn run_tui_loop(
                     for note in notes {
                         app.push_system(format!("({note})"), true);
                     }
-                    let user_file = ops::mcp_config_file_for(auth_store);
-                    if let Ok(entries) = ops::inspect_effective_mcp_entries(&user_file, &opts.cwd) {
+                    let user_file = mcp_ops::mcp_config_file_for(auth_store);
+                    let auth_file = mcp_ops::mcp_auth_file_for(auth_store);
+                    if let Ok(entries) =
+                        mcp_ops::inspect_effective_mcp_entries(&user_file, &auth_file, &opts.cwd)
+                    {
                         let status = crate::mcp::command::format_mcp_status(
                             &entries,
                             Some(&app.mcp_reports),
                         );
                         app.push_system(status, false);
+                    }
+                }
+                BgWorkerMsg::McpAuthStatus(msg) => {
+                    app.push_system(msg, false);
+                }
+                BgWorkerMsg::McpAuthFinished { name, result } => {
+                    app.busy = false;
+                    active_cancel = None;
+                    match result {
+                        Ok(()) => {
+                            app.push_system(
+                                format!("Authorized MCP '{name}'. Reconnecting..."),
+                                false,
+                            );
+                            spawn_mcp_connect_bg(app, auth_store, &opts.cwd, &bg_tx);
+                        }
+                        Err(e) => {
+                            app.push_system(format!("(MCP OAuth failed for '{name}': {e})"), true);
+                        }
                     }
                 }
                 BgWorkerMsg::CatalogLoaded {
@@ -503,6 +526,16 @@ fn run_tui_loop(
                         SlashOutcome::Quit => return Ok(()),
                         SlashOutcome::McpReconnect => {
                             spawn_mcp_connect_bg(app, auth_store, &opts.cwd, &bg_tx);
+                        }
+                        SlashOutcome::McpAuth { name, url } => {
+                            spawn_mcp_auth_bg(
+                                app,
+                                auth_store,
+                                name,
+                                url,
+                                &bg_tx,
+                                &mut active_cancel,
+                            );
                         }
                         SlashOutcome::StartOauthLogin { provider, mode } => {
                             spawn_oauth_login_bg(

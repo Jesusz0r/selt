@@ -322,7 +322,7 @@ pub fn run_logout(auth_store: &AuthStore, provider: ProviderId) -> Result<String
     }
 }
 
-fn spawn_browser(url: &str) {
+pub fn spawn_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = Command::new("open")
         .arg(url)

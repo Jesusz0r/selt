@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use selt_shared::permissions::{AgentPermissionMode, normalize_mcp_rule};
 use serde_json::{Map, Value, json};
 
 use crate::mcp::config::{
@@ -39,6 +40,40 @@ pub struct McpClientTool {
     pub server: String,
     pub original: String,
     pub annotations: Option<McpToolAnnotations>,
+}
+
+impl McpClientTool {
+    pub fn is_read_only(&self) -> bool {
+        self.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true)
+    }
+
+    pub fn wire_definition(&self) -> Value {
+        json!({
+            "name": self.name,
+            "description": self.description,
+            "input_schema": self.input_schema,
+        })
+    }
+}
+
+pub fn mcp_tool_target(tool: &McpClientTool) -> String {
+    format!("{}/{}", tool.server, tool.original)
+}
+
+pub fn mcp_tool_needs_approval(
+    tool: &McpClientTool,
+    mode: AgentPermissionMode,
+    mcp_allow: &[String],
+) -> bool {
+    if tool.is_read_only() || mode == AgentPermissionMode::Always {
+        return false;
+    }
+    let Some(target) = normalize_mcp_rule(&mcp_tool_target(tool)) else {
+        return true;
+    };
+    !mcp_allow
+        .iter()
+        .any(|r| normalize_mcp_rule(r).as_deref() == Some(target.as_str()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

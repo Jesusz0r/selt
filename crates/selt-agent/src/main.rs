@@ -15,6 +15,7 @@ use serde_json::Value;
 use selt_agent::auth::{AuthStore, default_auth_path};
 use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent};
 use selt_agent::front_matter::{FrontMatterOpts, build_frozen_system};
+use selt_agent::mcp::config::allow_loopback_mcp;
 use selt_agent::models::EffortLevel;
 use selt_agent::protocol::client::UreqProviderClient;
 use selt_agent::providers::{
@@ -213,6 +214,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
     let is_temp_bundle = explicit_bundle.is_none();
     let bundle_dir = explicit_bundle
         .unwrap_or_else(|| env::temp_dir().join(format!("selt-agent-print-{session_id}")));
+    let agent_home_dir = default_auth_path().and_then(|p| p.parent().map(Path::to_path_buf));
     let mut engine = AgentEngine::new(
         AgentConfig {
             provider,
@@ -231,6 +233,9 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
             plan_mode: false,
             read_only: false,
             worldline_candidate: false,
+            mcp_config_path: agent_home_dir.as_ref().map(|d| d.join("mcp.json")),
+            mcp_auth_path: agent_home_dir.as_ref().map(|d| d.join("mcp-auth.json")),
+            allow_loopback_mcp: allow_loopback_mcp(),
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },

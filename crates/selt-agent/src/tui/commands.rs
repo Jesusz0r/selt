@@ -15,9 +15,10 @@ use crate::providers::{LoginMode, ProviderId, SUPPORTED_PROVIDERS, provider_prot
 use crate::session::SessionBundle;
 use crate::skills::SkillIndexSkill;
 use crate::tui::auth_flow::{ParsedAuthCmd, login_picker_items, parse_auth_command, run_logout};
+use crate::tui::mcp_ops::execute_mcp_command;
 pub use crate::tui::ops::{apply_list_models, apply_model_switch};
 use crate::tui::ops::{
-    clear_project_permission_rules, execute_mcp_command, format_doctor, format_permissions_status,
+    clear_project_permission_rules, format_doctor, format_permissions_status,
     load_project_permission_rules, persist_route_settings,
 };
 use crate::tui::state::{ChoiceItem, ChoiceKind, ChoiceOverlay, TuiApp};
@@ -191,6 +192,10 @@ pub enum SlashOutcome {
     },
     SwitchModel(String),
     McpReconnect,
+    McpAuth {
+        name: String,
+        url: String,
+    },
     CompactNow,
     ClearSession,
     ResumeSession,

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use crate::mcp::config::{
     MAX_MCP_TOOLS, MCP_CALL_MS, MCP_HANDSHAKE_MS, MCP_HTTP_BODY_BYTES, MCP_PROTOCOL,
     McpServerConfig, jail_mcp_cwd, mcp_http_url_error, parse_header_map,
 };
+use crate::mcp::oauth::mcp_oauth_token_for_request;
 use crate::mcp::tools::{
     McpCallResult, McpClientTool, normalize_mcp_call_result, normalize_mcp_discovery,
 };
@@ -164,6 +165,7 @@ struct McpHttpConn {
     url: String,
     extra_headers: BTreeMap<String, String>,
     allow_loopback: bool,
+    auth_path: Option<PathBuf>,
     session_id: String,
     protocol_version: String,
     next_id: u64,
@@ -191,7 +193,11 @@ fn parse_sse_rpc(text: &str, id: u64) -> Result<Value, String> {
 }
 
 impl McpHttpConn {
-    fn new(cfg: &McpServerConfig, allow_loopback: bool) -> Result<Self, String> {
+    fn new(
+        cfg: &McpServerConfig,
+        allow_loopback: bool,
+        auth_path: Option<&Path>,
+    ) -> Result<Self, String> {
         let Some(url) = cfg.url.as_deref() else {
             return Err("MCP_INVALID_URL".to_string());
         };
@@ -212,24 +218,25 @@ impl McpHttpConn {
             url: url.to_string(),
             extra_headers: parse_header_map(Some(&json!(cfg.headers))),
             allow_loopback,
+            auth_path: auth_path.map(Path::to_path_buf),
             session_id: String::new(),
             protocol_version: String::new(),
             next_id: 1,
         })
     }
 
-    fn post_rpc(
+    fn has_explicit_auth_header(&self) -> bool {
+        self.extra_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization"))
+    }
+
+    fn send_once(
         &mut self,
-        payload: &Value,
+        body_bytes: &[u8],
+        oauth_token: Option<&str>,
         timeout_ms: u64,
-        expected_id: Option<u64>,
-    ) -> Result<(u16, Value), String> {
-        if let Ok(parsed) = Url::parse(&self.url)
-            && let (Some(h), Some(p)) = (parsed.host_str(), parsed.port_or_known_default())
-            && resolved_host_error(h, p, self.allow_loopback).is_some()
-        {
-            return Err("MCP_HOST_UNAVAILABLE".to_string());
-        }
+    ) -> Result<(u16, String, Vec<u8>), String> {
         let agent: Agent = Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -238,13 +245,17 @@ impl McpHttpConn {
             .build()
             .new_agent();
 
-        let body_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
         let mut req = agent
             .post(&self.url)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream");
         for (k, v) in &self.extra_headers {
             req = req.header(k.as_str(), v.as_str());
+        }
+        if !self.has_explicit_auth_header()
+            && let Some(tok) = oauth_token
+        {
+            req = req.header("authorization", &format!("Bearer {tok}"));
         }
         if !self.protocol_version.is_empty() {
             req = req.header("mcp-protocol-version", &self.protocol_version);
@@ -254,7 +265,7 @@ impl McpHttpConn {
         }
 
         let resp = req
-            .send(&body_bytes[..])
+            .send(body_bytes)
             .map_err(|e| format!("MCP_CONNECT_FAILED:{e}"))?;
         let status = resp.status().as_u16();
         if let Some(sid) = resp
@@ -284,6 +295,40 @@ impl McpHttpConn {
         if buf.len() > MCP_HTTP_BODY_BYTES {
             return Err("MCP_RESPONSE_TOO_LARGE".to_string());
         }
+        Ok((status, ctype, buf))
+    }
+
+    fn post_rpc(
+        &mut self,
+        payload: &Value,
+        timeout_ms: u64,
+        expected_id: Option<u64>,
+    ) -> Result<(u16, Value), String> {
+        if let Ok(parsed) = Url::parse(&self.url)
+            && let (Some(h), Some(p)) = (parsed.host_str(), parsed.port_or_known_default())
+            && resolved_host_error(h, p, self.allow_loopback).is_some()
+        {
+            return Err("MCP_HOST_UNAVAILABLE".to_string());
+        }
+        let body_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        let oauth_tok = (!self.has_explicit_auth_header())
+            .then_some(self.auth_path.as_deref())
+            .flatten()
+            .and_then(|p| mcp_oauth_token_for_request(p, &self.url, self.allow_loopback, false));
+
+        let (mut status, mut ctype, mut buf) =
+            self.send_once(&body_bytes, oauth_tok.as_deref(), timeout_ms)?;
+
+        if status == 401
+            && oauth_tok.is_some()
+            && let Some(ref auth_path) = self.auth_path
+            && let Some(refreshed) =
+                mcp_oauth_token_for_request(auth_path, &self.url, self.allow_loopback, true)
+            && Some(&refreshed) != oauth_tok.as_ref()
+        {
+            (status, ctype, buf) = self.send_once(&body_bytes, Some(&refreshed), timeout_ms)?;
+        }
+
         if status == 401 || status == 403 {
             return Err(format!("HTTP_{status}"));
         }
@@ -380,12 +425,22 @@ impl McpSession {
         project_root: &Path,
         allow_loopback: bool,
     ) {
+        self.connect_with_auth(configs, project_root, allow_loopback, None);
+    }
+
+    pub fn connect_with_auth(
+        &mut self,
+        configs: &[McpServerConfig],
+        project_root: &Path,
+        allow_loopback: bool,
+        auth_path: Option<&Path>,
+    ) {
         for cfg in configs {
             if self.conns.contains_key(&cfg.name) {
                 continue;
             }
             let conn_res = if cfg.url.is_some() {
-                McpHttpConn::new(cfg, allow_loopback).map(McpConn::Http)
+                McpHttpConn::new(cfg, allow_loopback, auth_path).map(McpConn::Http)
             } else {
                 McpStdioConn::spawn(cfg, project_root).map(McpConn::Stdio)
             };

@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 use crate::cache::CacheUsageTracker;
 use crate::compaction::PROTECT_TURNS;
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
+use crate::mcp::client::McpSession;
+use crate::mcp::command::mcp_servers_named_in;
+use crate::mcp::config::load_mcp_configs;
+use crate::mcp::tools::{McpClientTool, mcp_tool_needs_approval, mcp_tool_target};
 use crate::models::{EffortLevel, clamp_effort, fallback_context_window, supported_effort_levels};
 use crate::projection::{
     AnchoredOverlay, DEFAULT_OVERLAY_BYTES, build_request_overlay, project_request_messages,
@@ -114,6 +118,9 @@ pub struct AgentConfig {
     pub plan_mode: bool,
     pub read_only: bool,
     pub worldline_candidate: bool,
+    pub mcp_config_path: Option<PathBuf>,
+    pub mcp_auth_path: Option<PathBuf>,
+    pub allow_loopback_mcp: bool,
     pub approve_bash: Option<BashApprovalHook>,
     pub cancel: Arc<AtomicBool>,
 }
@@ -125,6 +132,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     allow_paths: BTreeSet<PathBuf>,
     skills: Vec<crate::skills::SkillIndexSkill>,
     builtin_defs: Vec<BuiltinToolDef>,
+    mcp_session: McpSession,
     history: Vec<ReplayMessage>,
     overlays: Vec<AnchoredOverlay>,
     next_seq: u64,
@@ -158,6 +166,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             allow_paths: frozen.allow_paths,
             skills: frozen.skills,
             builtin_defs,
+            mcp_session: McpSession::new(),
             history: Vec::new(),
             overlays: Vec::new(),
             next_seq: 1,
@@ -225,6 +234,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.config.sidecar.emit_agent_start(&run_id);
         let expanded = crate::tools::expand_file_tags(&self.config.cwd, prompt);
         self.append_user_prompt(&expanded, host_context)?;
+        self.connect_prompt_mcp_servers(&expanded);
 
         let protocol = provider_protocol(self.config.provider, &self.config.model, None);
         let include_anthropic_web_search = self.config.provider == ProviderId::Anthropic
@@ -237,11 +247,17 @@ impl<T: ProviderTransport> AgentEngine<T> {
             .context_window
             .unwrap_or_else(|| fallback_context_window(self.config.provider, &self.config.model));
 
-        let wire_tools: Vec<Value> = self
+        let mut wire_tools: Vec<Value> = self
             .builtin_defs
             .iter()
             .map(|d| d.wire_definition.clone())
             .collect();
+        wire_tools.extend(
+            self.mcp_session
+                .tools
+                .iter()
+                .map(McpClientTool::wire_definition),
+        );
         let schema_by_name: BTreeMap<String, ToolSchema> = self
             .builtin_defs
             .iter()
@@ -430,7 +446,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 }
 
                 // First handle duplicates or upfront validation/plan refusals in this wave.
-                let mut runnable_indices = Vec::new();
+                let mut runnable_builtins = Vec::new();
+                let mut runnable_mcp = Vec::new();
                 for entry in wave {
                     let (_, name, raw_input) = &tool_uses[entry.index];
                     if let Some(orig_idx) = entry.duplicate_of {
@@ -445,6 +462,61 @@ impl<T: ProviderTransport> AgentEngine<T> {
                             ));
                             continue;
                         }
+                    }
+
+                    if let Some(mcp_tool) = self
+                        .mcp_session
+                        .tools
+                        .iter()
+                        .find(|t| t.name == *name)
+                        .cloned()
+                    {
+                        if self.config.plan_mode && !mcp_tool.is_read_only() {
+                            exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                                "error: /plan mode permits read-only tools only; '{name}' was refused"
+                            )));
+                            continue;
+                        }
+                        if self.config.read_only && !mcp_tool.is_read_only() {
+                            exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                                "error: read-only mode refuses '{name}'"
+                            )));
+                            continue;
+                        }
+                        if mcp_tool_needs_approval(
+                            &mcp_tool,
+                            self.config.permission_mode,
+                            &self.config.permission_rules.mcp_allow,
+                        ) {
+                            let target = mcp_tool_target(&mcp_tool);
+                            let approved = match self.config.approve_bash.as_ref() {
+                                Some(hook) => {
+                                    hook(&format!("MCP {target}"), "non-read-only MCP tool")
+                                }
+                                None => {
+                                    exec_results[entry.index] =
+                                        Some(ToolExecResult::refused(format!(
+                                            "error: MCP tool {target} requires interactive approval"
+                                        )));
+                                    continue;
+                                }
+                            };
+                            if !approved {
+                                exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                                    "error: MCP tool {target} denied"
+                                )));
+                                continue;
+                            }
+                        }
+                        let input_obj = match decode_tool_call_arguments(raw_input, false, true) {
+                            Ok(map) => Value::Object(map),
+                            Err(err) => {
+                                exec_results[entry.index] = Some(ToolExecResult::refused(err));
+                                continue;
+                            }
+                        };
+                        runnable_mcp.push((entry.index, name.clone(), input_obj));
+                        continue;
                     }
 
                     if self.config.plan_mode && plan_turn_rejects_tool(name) {
@@ -474,10 +546,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         exec_results[entry.index] = Some(ToolExecResult::refused(err));
                         continue;
                     }
-                    runnable_indices.push((entry.index, name.clone(), input_obj));
+                    runnable_builtins.push((entry.index, name.clone(), input_obj));
                 }
 
-                for (_, name, inp) in &runnable_indices {
+                for (_, name, inp) in runnable_builtins.iter().chain(runnable_mcp.iter()) {
                     let path_hint = inp
                         .get("path")
                         .and_then(Value::as_str)
@@ -491,9 +563,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     });
                 }
 
-                if runnable_indices.len() > 1 {
+                if runnable_builtins.len() > 1 {
                     let batch: Vec<(usize, ToolExecResult)> = std::thread::scope(|scope| {
-                        let handles: Vec<(usize, _)> = runnable_indices
+                        let handles: Vec<(usize, _)> = runnable_builtins
                             .iter()
                             .map(|(idx, name, inp)| {
                                 let ctx_ref = &tool_ctx;
@@ -519,8 +591,20 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     for (idx, res) in batch {
                         exec_results[idx] = Some(res);
                     }
-                } else if let Some((idx, name, inp)) = runnable_indices.into_iter().next() {
+                } else if let Some((idx, name, inp)) = runnable_builtins.into_iter().next() {
                     exec_results[idx] = Some(execute_builtin_tool(&tool_ctx, &name, &inp));
+                }
+
+                for (idx, name, inp) in runnable_mcp {
+                    let res = self.mcp_session.call(&name, &inp);
+                    exec_results[idx] = Some(ToolExecResult {
+                        content: res.content,
+                        is_error: res.is_error,
+                        executed: true,
+                        exit_code: None,
+                        touched_path: None,
+                        repro: None,
+                    });
                 }
 
                 if !self.steering.is_empty() && wave_idx + 1 < waves.len() {
@@ -628,6 +712,44 @@ impl<T: ProviderTransport> AgentEngine<T> {
         }
     }
 
+    fn connect_prompt_mcp_servers(&mut self, prompt: &str) {
+        let mut configs = self
+            .config
+            .mcp_config_path
+            .as_deref()
+            .map(|p| load_mcp_configs(p, self.config.allow_loopback_mcp))
+            .unwrap_or_default();
+        let mut seen: BTreeSet<String> = configs.iter().map(|c| c.name.clone()).collect();
+        for c in load_mcp_configs(
+            &self.config.cwd.join(".mcp.json"),
+            self.config.allow_loopback_mcp,
+        ) {
+            if seen.insert(c.name.clone()) {
+                configs.push(c);
+            }
+        }
+        if configs.is_empty() {
+            return;
+        }
+        let all_names: Vec<String> = configs.iter().map(|c| c.name.clone()).collect();
+        let mentioned = mcp_servers_named_in(prompt, &all_names);
+        if mentioned.is_empty() {
+            return;
+        }
+        let selected: Vec<_> = configs
+            .into_iter()
+            .filter(|c| mentioned.iter().any(|m| m.eq_ignore_ascii_case(&c.name)))
+            .collect();
+        if !selected.is_empty() {
+            self.mcp_session.connect_with_auth(
+                &selected,
+                &self.config.cwd,
+                self.config.allow_loopback_mcp,
+                self.config.mcp_auth_path.as_deref(),
+            );
+        }
+    }
+
     fn finish_settled(
         &self,
         status: &str,
@@ -648,6 +770,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
             total_output_tokens: self.usage_tracker.main_output_total,
             cache_share: self.usage_tracker.session_share(),
         })
+    }
+}
+
+impl<T: ProviderTransport> Drop for AgentEngine<T> {
+    fn drop(&mut self) {
+        self.mcp_session.shutdown();
     }
 }
 

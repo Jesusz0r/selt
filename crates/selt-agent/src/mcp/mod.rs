@@ -3,4 +3,6 @@
 pub mod client;
 pub mod command;
 pub mod config;
+pub mod oauth;
+mod oauth_store;
 pub mod tools;

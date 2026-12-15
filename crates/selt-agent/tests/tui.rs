@@ -845,6 +845,30 @@ fn tui_full_command_parity_oauth_effort_resume_compact_queue_and_permissions() {
     assert_eq!(
         execute_slash_command(
             &mut fresh,
+            "/mcp auth vercel",
+            &auth_store,
+            &bundle,
+            dir.path()
+        ),
+        SlashOutcome::McpAuth {
+            name: "vercel".into(),
+            url: "https://mcp.vercel.com".into()
+        }
+    );
+    execute_slash_command(
+        &mut fresh,
+        "/mcp logout vercel",
+        &auth_store,
+        &bundle,
+        dir.path(),
+    );
+    assert!(matches!(
+        fresh.entries.last(),
+        Some(TranscriptEntry::System { text, .. }) if text.contains("No stored OAuth token for 'vercel'")
+    ));
+    assert_eq!(
+        execute_slash_command(
+            &mut fresh,
             "/mcp remove vercel",
             &auth_store,
             &bundle,
