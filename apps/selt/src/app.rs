@@ -9,12 +9,12 @@ use selt_editor::kit::{MediaKind, classify_media};
 use selt_editor::model::{EditorContent, EditorDiagnostic};
 use selt_editor::tabs::EditorState;
 use selt_runtime::drafts::DraftStore;
+use selt_runtime::external_cli::server::HookServer;
 use selt_runtime::github::GithubIntakeResult;
 use selt_runtime::leases::LeaseManager;
 use selt_runtime::lsp::{LspDiagnosticSeverity, LspManager};
 use selt_runtime::preview::WebPreviewManager;
 use selt_runtime::roster::TerminalRosterStore;
-use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 use selt_runtime::watcher::ProjectWatcher;
 use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_rel_path};
 use selt_shared::preferences::{AppPreferences, default_app_preferences};
@@ -22,6 +22,7 @@ use selt_terminal::state::TerminalManager;
 
 use crate::context_menu::ContextMenuState;
 use crate::explorer::NewEntryKind;
+use crate::explorer_content::ExplorerContentState;
 use crate::explorer_kbd::ExplorerKbdState;
 use crate::explorer_ops::{DeleteTarget, ExplorerClipboard, RenameTarget};
 use crate::palette::PaletteState;
@@ -66,6 +67,7 @@ pub(crate) struct AppState {
     pub(crate) explorer_filter: TextEdit,
     pub(crate) expanded_dirs: HashSet<String>,
     pub(crate) explorer_kbd: ExplorerKbdState,
+    pub(crate) explorer_content: ExplorerContentState,
     pub(crate) terminal_drop_hover: bool,
     pub(crate) new_entry_kind: Option<NewEntryKind>,
     pub(crate) new_entry_input: TextEdit,
@@ -100,6 +102,7 @@ pub(crate) struct AppState {
     pub(crate) toast_notice: Option<ToastNotice>,
     seen_attention_keys: HashSet<String>,
     pub(crate) bg_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) hook_server: Option<HookServer>,
     pub(crate) github_intake_rx: Option<mpsc::Receiver<GithubIntakeResult>>,
     pub(crate) last_github_ref: Option<String>,
     pub(crate) active_pane: ActivePane,
@@ -138,6 +141,7 @@ impl AppState {
             explorer_filter: TextEdit::new(""),
             expanded_dirs: HashSet::new(),
             explorer_kbd: ExplorerKbdState::default(),
+            explorer_content: ExplorerContentState::default(),
             terminal_drop_hover: false,
             new_entry_kind: None,
             new_entry_input: TextEdit::new(""),
@@ -172,6 +176,7 @@ impl AppState {
             toast_notice: None,
             seen_attention_keys: HashSet::new(),
             bg_wake: None,
+            hook_server: None,
             github_intake_rx: None,
             last_github_ref: None,
             active_pane: ActivePane::Terminal,
@@ -230,8 +235,11 @@ impl AppState {
         self.sync_watcher_roots();
 
         let is_headless_scene = std::env::args().any(|a| a == "--snap" || a == "--scene");
-        if !is_headless_scene && self.terminals.tabs.is_empty() {
-            crate::terminal_chooser::sync_terminals_for_active_project(self);
+        if !is_headless_scene {
+            crate::terminal_chooser::init_external_hooks(self, self.bg_wake.clone());
+            if self.terminals.tabs.is_empty() {
+                crate::terminal_chooser::sync_terminals_for_active_project(self);
+            }
         }
     }
 
@@ -312,6 +320,7 @@ impl AppState {
         self.workspace.set_active(idx);
         self.expanded_dirs.clear();
         self.explorer_kbd.reset();
+        self.explorer_content.clear();
         self.sync_watcher_roots();
         self.refresh_active_branch();
         self.refresh_tree();
@@ -518,6 +527,10 @@ impl AppState {
         if self.sync_preview_pixels() {
             changed = true;
         }
+        if crate::terminal_chooser::poll_external_hooks(self) {
+            self.sync_attention_notifications();
+            changed = true;
+        }
         if self.terminals.poll() {
             self.apply_agent_edited_paths();
             self.sync_attention_notifications();
@@ -713,83 +726,5 @@ impl AppState {
         self.preview_errors_note_input = TextEdit::new("");
         self.preview_errors_open = false;
         self.status_message = Some("Sent preview errors to terminal".to_string());
-    }
-
-    pub(crate) fn seed_preview_scene(&mut self) {
-        self.seed_workspace_scene();
-        self.previews.seed_demo_preview(
-            "selt-demo",
-            "http://localhost:3000/dashboard",
-            "Selt Demo Preview",
-        );
-        self.show_preview = true;
-        let _ = self.sync_preview_pixels();
-    }
-
-    pub(crate) fn seed_workspace_scene(&mut self) {
-        self.show_explorer = true;
-        self.show_editor = true;
-        self.workspace
-            .seed_demo_project("selt-demo", PathBuf::from("~/projects/selt-demo"));
-        let key = crate::terminal_chooser::active_roster_key(self);
-        self.terminals.set_active_project(key);
-        self.active_branch = Some("main".to_string());
-        self.expanded_dirs.insert("src".to_string());
-        if self.terminals.tabs.is_empty() {
-            let term_id = self.terminals.seed_demo_tab(
-                "Agent (core) · term-1",
-                b"\x1b[33mselt\x1b[0m ~/pi-editor $ cargo test -p selt-terminal\r\n\
-                  \x1b[32m    Finished\x1b[0m `test` profile in 0.04s\r\n\
-                  test emulator::ansi_and_alt_screen ... \x1b[32mok\x1b[0m\r\n\
-                  test pty_session::spawn_and_exit   ... \x1b[32mok\x1b[0m\r\n\
-                  \r\n\
-                  \x1b[33m>\x1b[0m Ready for prompt ",
-            );
-            self.terminals.activity.apply_sidecar_event(&SidecarEvent {
-                terminal_id: term_id,
-                generation: 1,
-                kind: SidecarEventKind::AgentSettled {
-                    outcome: Some("ok".to_string()),
-                },
-            });
-        }
-        self.cached_tree = vec![
-            TreeNode {
-                rel_path: "src".into(),
-                name: "src".into(),
-                is_dir: true,
-                depth: 0,
-                is_mine: false,
-            },
-            TreeNode {
-                rel_path: "src/main.rs".into(),
-                name: "main.rs".into(),
-                is_dir: false,
-                depth: 1,
-                is_mine: true,
-            },
-            TreeNode {
-                rel_path: "Cargo.toml".into(),
-                name: "Cargo.toml".into(),
-                is_dir: false,
-                depth: 0,
-                is_mine: false,
-            },
-        ];
-        self.editor.open_text(
-            "src/main.rs",
-            "fn main() {\n    let greeting = \"Selt + Rune\";\n    println!(\"{greeting}\");\n}\n",
-            false,
-        );
-        self.editor.set_diagnostics(
-            "src/main.rs",
-            vec![EditorDiagnostic {
-                line: 1,
-                col: 8,
-                is_error: false,
-                message: "example diagnostic from rust-analyzer".into(),
-                source: Some("rust-analyzer".into()),
-            }],
-        );
     }
 }

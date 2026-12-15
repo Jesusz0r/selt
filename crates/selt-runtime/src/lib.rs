@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod drafts;
+pub mod external_cli;
 pub mod github;
 pub mod leases;
 pub mod lsp;

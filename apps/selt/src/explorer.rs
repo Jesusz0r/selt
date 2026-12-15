@@ -391,6 +391,7 @@ pub fn project_rail<S: 'static>(
 
 pub fn files_panel<S: 'static>(
     props: &ExplorerProps<'_>,
+    content_section: Option<El>,
     width: f32,
     p: SeltPalette,
     hooks: &ExplorerHooks<S>,
@@ -784,6 +785,9 @@ pub fn files_panel<S: 'static>(
         }
     }
 
+    if let Some(section) = content_section {
+        body = body.child(section);
+    }
     body = body.child(tree_list);
     panel = panel.child(body);
     panel

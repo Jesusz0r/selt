@@ -1,0 +1,499 @@
+//! Model-facing `preview` tool over Selt's live Web Preview IPC control socket.
+//!
+//! 1:1 port of `v0.1.80:agent-core/main/preview.ts` and `shared/cli-transport.ts`.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use selt_shared::web_preview::{
+    PREVIEW_PASTE_CHORD_ERROR, is_preview_paste_chord, normalize_preview_url, sanitize_preview_text,
+};
+use serde_json::{Map, Value, json};
+
+use crate::tools::{ToolContext, ToolExecResult};
+
+pub const PREVIEW_TOOL_NAME: &str = "preview";
+pub const PREVIEW_OUTPUT_BYTES: usize = 32 * 1024;
+pub const MAX_CLI_MESSAGE_BYTES: usize = 1024 * 1024;
+
+const PREVIEW_REQUEST_TIMEOUT: Duration = Duration::from_millis(25_000);
+const MAX_PREVIEW_ID_CHARS: usize = 128;
+const MAX_SELECTOR_CHARS: usize = 2_000;
+const MAX_TEXT_CHARS: usize = 10_000;
+const MAX_KEY_CHARS: usize = 80;
+const MAX_REASON_CHARS: usize = 400;
+const MAX_WAIT_MS: u64 = 20_000;
+const MAX_SCROLL_AMOUNT: i64 = 10_000;
+
+const ACTIONS: &[&str] = &[
+    "open",
+    "reload",
+    "status",
+    "screenshot",
+    "viewport",
+    "close",
+    "snapshot",
+    "click",
+    "fill",
+    "type",
+    "press",
+    "wait",
+    "get",
+    "scroll",
+    "hover",
+    "back",
+    "forward",
+    "logs",
+    "handoff",
+];
+
+const VIEWPORTS: &[&str] = &["desktop", "tablet", "mobile"];
+const GET_PROPERTIES: &[&str] = &["text", "html", "value", "title", "url"];
+const SCROLL_DIRECTIONS: &[&str] = &["up", "down", "left", "right", "top", "bottom"];
+const LOG_KINDS: &[&str] = &["all", "console", "network", "errors"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliDiscoveryTarget {
+    pub socket_path: PathBuf,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CliResponseEnvelope {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub message: Option<String>,
+    pub error: Option<String>,
+    pub data: Option<Value>,
+}
+
+pub fn discover_cli_target() -> Option<CliDiscoveryTarget> {
+    let sock = std::env::var("SELT_CLI_SOCK").ok()?;
+    let tok = std::env::var("SELT_CLI_TOKEN").ok()?;
+    let sock = sock.trim();
+    let tok = tok.trim();
+    if sock.is_empty() || tok.is_empty() {
+        return None;
+    }
+    Some(CliDiscoveryTarget {
+        socket_path: PathBuf::from(sock),
+        token: tok.to_string(),
+    })
+}
+
+fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
+    match action {
+        "open" => Some(&["action", "url", "preview_id", "clear_errors"]),
+        "reload" | "status" => Some(&["action", "preview_id", "clear_errors"]),
+        "screenshot" | "hover" | "click" => Some(&["action", "selector", "preview_id"]),
+        "viewport" => Some(&["action", "viewport", "preview_id"]),
+        "close" | "back" | "forward" => Some(&["action", "preview_id"]),
+        "snapshot" => Some(&[
+            "action",
+            "interactive",
+            "compact",
+            "urls",
+            "selector",
+            "preview_id",
+        ]),
+        "fill" | "type" => Some(&["action", "selector", "text", "preview_id"]),
+        "press" => Some(&["action", "key", "selector", "preview_id"]),
+        "wait" => Some(&["action", "ms", "selector", "text", "preview_id"]),
+        "get" => Some(&["action", "property", "selector", "preview_id"]),
+        "scroll" => Some(&["action", "direction", "amount", "selector", "preview_id"]),
+        "logs" => Some(&["action", "kind", "clear", "preview_id"]),
+        "handoff" => Some(&["action", "reason", "preview_id"]),
+        _ => None,
+    }
+}
+
+fn has_control_char(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+fn optional_bounded_string(
+    obj: &Map<String, Value>,
+    key: &str,
+    max_chars: usize,
+) -> Result<Option<String>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(format!("{key} must be a string"));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{key} must be a non-empty string"));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(format!("{key} must be <= {max_chars} chars"));
+    }
+    if has_control_char(trimmed) {
+        return Err(format!("{key} cannot contain control characters"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn required_bounded_string(
+    obj: &Map<String, Value>,
+    key: &str,
+    max_chars: usize,
+) -> Result<String, String> {
+    optional_bounded_string(obj, key, max_chars)?
+        .ok_or_else(|| format!("{key} is required for action"))
+}
+
+fn optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+fn optional_int(
+    obj: &Map<String, Value>,
+    key: &str,
+    min: i64,
+    max: i64,
+) -> Result<Option<i64>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| format!("{key} must be an integer from {min} to {max}"))?;
+            if n < min || n > max {
+                return Err(format!("{key} must be an integer from {min} to {max}"));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+fn insert_opt_str(map: &mut Map<String, Value>, key: &str, val: Option<String>) {
+    if let Some(v) = val {
+        map.insert(key.to_string(), Value::String(v));
+    }
+}
+
+/// Validate raw model `preview` arguments and return canonical CLI IPC command JSON.
+pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| "preview arguments must be an object".to_string())?;
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|a| ACTIONS.contains(a))
+        .ok_or_else(|| format!("action must be one of: {}", ACTIONS.join(", ")))?;
+
+    let allowed = allowed_keys_for(action).unwrap_or(&[]);
+    for (k, v) in obj {
+        if !v.is_null() && !allowed.contains(&k.as_str()) {
+            return Err(format!("{k} is not supported for action={action}"));
+        }
+    }
+
+    let preview_id = optional_bounded_string(obj, "preview_id", MAX_PREVIEW_ID_CHARS)?;
+    let mut cmd = Map::new();
+    cmd.insert("type".into(), json!("preview"));
+    cmd.insert("action".into(), json!(action));
+    insert_opt_str(&mut cmd, "previewId", preview_id);
+
+    match action {
+        "open" => {
+            let raw_url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "url is required for action=open".to_string())?;
+            let norm = normalize_preview_url(raw_url)?;
+            cmd.insert("url".into(), json!(norm.url));
+            if let Some(ce) = optional_bool(obj, "clear_errors")? {
+                cmd.insert("clearErrors".into(), json!(ce));
+            }
+        }
+        "reload" | "status" => {
+            if let Some(ce) = optional_bool(obj, "clear_errors")? {
+                cmd.insert("clearErrors".into(), json!(ce));
+            }
+        }
+        "viewport" => {
+            let vp = obj
+                .get("viewport")
+                .and_then(Value::as_str)
+                .filter(|v| VIEWPORTS.contains(v))
+                .ok_or_else(|| {
+                    "viewport must be desktop, tablet, or mobile for action=viewport".to_string()
+                })?;
+            cmd.insert("viewport".into(), json!(vp));
+        }
+        "screenshot" => {
+            insert_opt_str(
+                &mut cmd,
+                "selector",
+                optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
+            );
+        }
+        "close" | "back" | "forward" => {}
+        "snapshot" => {
+            let interactive = optional_bool(obj, "interactive")?.unwrap_or(true);
+            let compact = optional_bool(obj, "compact")?.unwrap_or(true);
+            let urls = optional_bool(obj, "urls")?.unwrap_or(false);
+            cmd.insert("interactive".into(), json!(interactive));
+            cmd.insert("compact".into(), json!(compact));
+            cmd.insert("urls".into(), json!(urls));
+            insert_opt_str(
+                &mut cmd,
+                "selector",
+                optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
+            );
+        }
+        "click" | "hover" => {
+            let sel = required_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            cmd.insert("selector".into(), json!(sel));
+        }
+        "fill" | "type" => {
+            let sel = required_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let text = required_bounded_string(obj, "text", MAX_TEXT_CHARS)?;
+            cmd.insert("selector".into(), json!(sel));
+            cmd.insert("text".into(), json!(text));
+        }
+        "press" => {
+            let key = required_bounded_string(obj, "key", MAX_KEY_CHARS)?;
+            if is_preview_paste_chord(&key) {
+                return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
+            }
+            cmd.insert("key".into(), json!(key));
+            insert_opt_str(
+                &mut cmd,
+                "selector",
+                optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
+            );
+        }
+        "wait" => {
+            let ms = optional_int(obj, "ms", 1, MAX_WAIT_MS as i64)?;
+            let selector = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let text = optional_bounded_string(obj, "text", MAX_TEXT_CHARS)?;
+            if ms.is_none() && selector.is_none() && text.is_none() {
+                return Err("wait requires ms, selector, or text".to_string());
+            }
+            if let Some(ms) = ms {
+                cmd.insert("ms".into(), json!(ms));
+            }
+            insert_opt_str(&mut cmd, "selector", selector);
+            insert_opt_str(&mut cmd, "text", text);
+        }
+        "get" => {
+            let prop = obj
+                .get("property")
+                .and_then(Value::as_str)
+                .filter(|p| GET_PROPERTIES.contains(p))
+                .ok_or_else(|| format!("property must be one of: {}", GET_PROPERTIES.join(", ")))?;
+            cmd.insert("property".into(), json!(prop));
+            insert_opt_str(
+                &mut cmd,
+                "selector",
+                optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
+            );
+        }
+        "scroll" => {
+            let direction = match obj.get("direction") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .filter(|d| SCROLL_DIRECTIONS.contains(d))
+                        .ok_or_else(|| {
+                            format!("direction must be one of: {}", SCROLL_DIRECTIONS.join(", "))
+                        })?,
+                ),
+            };
+            let amount = optional_int(obj, "amount", 1, MAX_SCROLL_AMOUNT)?;
+            let selector = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            if direction.is_none() && selector.is_none() {
+                return Err("scroll requires direction or selector".to_string());
+            }
+            if let Some(d) = direction {
+                cmd.insert("direction".into(), json!(d));
+            }
+            if let Some(a) = amount {
+                cmd.insert("amount".into(), json!(a));
+            }
+            insert_opt_str(&mut cmd, "selector", selector);
+        }
+        "logs" => {
+            let kind = match obj.get("kind") {
+                None => "all",
+                Some(v) => v
+                    .as_str()
+                    .filter(|k| LOG_KINDS.contains(k))
+                    .ok_or_else(|| format!("kind must be one of: {}", LOG_KINDS.join(", ")))?,
+            };
+            let clear = optional_bool(obj, "clear")?.unwrap_or(false);
+            cmd.insert("kind".into(), json!(kind));
+            cmd.insert("clear".into(), json!(clear));
+        }
+        "handoff" => {
+            let reason = required_bounded_string(obj, "reason", MAX_REASON_CHARS)?;
+            cmd.insert("reason".into(), json!(reason));
+        }
+        _ => {}
+    }
+
+    Ok(Value::Object(cmd))
+}
+
+pub fn parse_cli_response(raw: &str) -> Result<CliResponseEnvelope, String> {
+    let val: Value = serde_json::from_str(raw).map_err(|_| "Invalid response from Selt")?;
+    let obj = val.as_object().ok_or("Invalid response from Selt")?;
+    let ok = obj
+        .get("ok")
+        .and_then(Value::as_bool)
+        .ok_or("Invalid response from Selt")?;
+    let exit_code = obj
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or("Invalid response from Selt")?;
+    Ok(CliResponseEnvelope {
+        ok,
+        exit_code,
+        message: obj.get("message").and_then(Value::as_str).map(String::from),
+        error: obj.get("error").and_then(Value::as_str).map(String::from),
+        data: obj.get("data").cloned(),
+    })
+}
+
+#[cfg(unix)]
+pub fn send_cli_request(
+    target: &CliDiscoveryTarget,
+    command: &Value,
+    timeout: Duration,
+) -> Result<CliResponseEnvelope, String> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream =
+        UnixStream::connect(&target.socket_path).map_err(|e| format!("CLI connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let body = serde_json::to_string(&json!({
+        "token": target.token,
+        "command": command,
+    }))
+    .map_err(|e| e.to_string())?;
+    stream
+        .write_all(format!("{body}\n").as_bytes())
+        .map_err(|e| format!("CLI write failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("CLI flush failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("CLI read failed: {e}"))?;
+    if n == 0 {
+        return Err("Selt closed the connection without a response".to_string());
+    }
+    if line.len() > MAX_CLI_MESSAGE_BYTES {
+        return Err("Response too large".to_string());
+    }
+    parse_cli_response(line.trim_end_matches(['\r', '\n']))
+}
+
+#[cfg(not(unix))]
+pub fn send_cli_request(
+    _target: &CliDiscoveryTarget,
+    _command: &Value,
+    _timeout: Duration,
+) -> Result<CliResponseEnvelope, String> {
+    Err("Web Preview IPC requires Unix domain sockets".to_string())
+}
+
+fn bound_preview_output(raw: &str) -> String {
+    let clean = sanitize_preview_text(raw, PREVIEW_OUTPUT_BYTES);
+    if clean.len() <= PREVIEW_OUTPUT_BYTES {
+        return clean;
+    }
+    let mut end = PREVIEW_OUTPUT_BYTES;
+    while end > 0 && !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[truncated preview output]", &clean[..end])
+}
+
+pub fn run_preview(_ctx: &ToolContext, input: &Value) -> ToolExecResult {
+    let cmd = match parse_preview_request(input) {
+        Ok(c) => c,
+        Err(err) => return ToolExecResult::refused(format!("error: {err}")),
+    };
+    let Some(target) = discover_cli_target() else {
+        return ToolExecResult::err("error: Web Preview is unavailable outside Selt desktop");
+    };
+    match send_cli_request(&target, &cmd, PREVIEW_REQUEST_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let text = resp
+                .message
+                .or_else(|| {
+                    resp.data
+                        .map(|d| serde_json::to_string_pretty(&d).unwrap_or_default())
+                })
+                .unwrap_or_else(|| "ok".to_string());
+            ToolExecResult::ok(bound_preview_output(&text))
+        }
+        Ok(resp) => {
+            let msg = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("preview failed (exit {})", resp.exit_code));
+            ToolExecResult::err(bound_preview_output(&msg))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_preview_request_validates_actions_bounds_and_paste_chords() {
+        let open = parse_preview_request(&json!({
+            "action": "open",
+            "url": "http://localhost:3000/app",
+            "clear_errors": true
+        }))
+        .unwrap();
+        assert_eq!(open["type"], "preview");
+        assert_eq!(open["action"], "open");
+        assert_eq!(open["clearErrors"], true);
+
+        let snap = parse_preview_request(&json!({ "action": "snapshot" })).unwrap();
+        assert_eq!(snap["interactive"], true);
+        assert_eq!(snap["compact"], true);
+        assert_eq!(snap["urls"], false);
+
+        assert!(parse_preview_request(&json!({ "action": "open", "selector": "a" })).is_err());
+        assert_eq!(
+            parse_preview_request(&json!({ "action": "press", "key": "Cmd+V" })).unwrap_err(),
+            PREVIEW_PASTE_CHORD_ERROR
+        );
+        assert!(parse_preview_request(&json!({ "action": "scroll" })).is_err());
+        assert!(parse_preview_request(&json!({ "action": "wait" })).is_err());
+    }
+
+    #[test]
+    fn parse_cli_response_and_output_bounding_work() {
+        let env = parse_cli_response(r#"{"ok":true,"exitCode":0,"message":"loaded"}"#).unwrap();
+        assert!(env.ok);
+        assert_eq!(env.message.as_deref(), Some("loaded"));
+        assert!(parse_cli_response("{bad").is_err());
+
+        let big = "a".repeat(PREVIEW_OUTPUT_BYTES + 200);
+        assert!(bound_preview_output(&big).len() <= PREVIEW_OUTPUT_BYTES + 40);
+    }
+}

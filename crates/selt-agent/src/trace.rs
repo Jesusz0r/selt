@@ -1,0 +1,215 @@
+//! Structured Trace v2 turn records, manifest index, and retention pruning.
+//!
+//! 1:1 port of `v0.1.80:agent-core/trace/{schema.ts, records.ts, runtime.ts}`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use selt_shared::durable_write::durable_atomic_write;
+use serde::{Deserialize, Serialize};
+
+use crate::rates::TraceCostResult;
+
+pub const TRACE_SCHEMA_VERSION: u32 = 2;
+pub const DEFAULT_TRACE_RETENTION_CAP: usize = 64;
+pub const DEFAULT_TRACE_MAX_RECORD_BYTES: usize = 256 * 1024;
+pub const MANIFEST_FILE: &str = "trace-manifest.json";
+pub const MAX_STRING_CHARS: usize = 16_384;
+pub const MAX_TOOL_OUTCOMES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceToolOutcome {
+    pub name: String,
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub output_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceRecord {
+    pub schema_version: u32,
+    pub turn: u64,
+    pub session_id: String,
+    pub provider: String,
+    pub model: String,
+    pub settled: bool,
+    pub disposition: String,
+    pub finish_reason: Option<String>,
+    pub prompt_preview: String,
+    pub response_preview: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost: Option<TraceCostResult>,
+    pub tools: Vec<TraceToolOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceManifestEntry {
+    pub turn: u64,
+    pub file: String,
+    pub model: String,
+    pub settled: bool,
+    pub disposition: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceManifest {
+    pub schema_version: u32,
+    pub retention_cap: usize,
+    pub entries: Vec<TraceManifestEntry>,
+}
+
+fn clamp_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let end = s
+        .char_indices()
+        .nth(max_chars)
+        .map_or(s.len(), |(idx, _)| idx);
+    format!("{}…", &s[..end])
+}
+
+fn normalize_record(record: &TraceRecord, max_str: usize) -> TraceRecord {
+    let mut out = record.clone();
+    out.schema_version = TRACE_SCHEMA_VERSION;
+    out.prompt_preview = clamp_chars(&out.prompt_preview, max_str);
+    out.response_preview = clamp_chars(&out.response_preview, max_str);
+    out.tools.truncate(MAX_TOOL_OUTCOMES);
+    for t in &mut out.tools {
+        t.output_preview = clamp_chars(&t.output_preview, max_str.min(4_096));
+    }
+    out
+}
+
+pub struct TraceWriter {
+    dir: PathBuf,
+    retention_cap: usize,
+}
+
+impl TraceWriter {
+    pub fn new(dir: PathBuf, retention_cap: usize) -> Self {
+        Self {
+            dir,
+            retention_cap: retention_cap.max(1),
+        }
+    }
+
+    pub fn load_manifest(dir: &Path) -> Result<Option<TraceManifest>, String> {
+        let path = dir.join(MANIFEST_FILE);
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("read trace manifest: {e}")),
+        };
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("parse trace manifest: {e}"))
+    }
+
+    pub fn write_turn(&mut self, record: &TraceRecord) -> Result<PathBuf, String> {
+        fs::create_dir_all(&self.dir).map_err(|e| format!("create trace dir: {e}"))?;
+
+        let mut normalized = normalize_record(record, MAX_STRING_CHARS);
+        let mut bytes = serde_json::to_vec_pretty(&normalized)
+            .map_err(|e| format!("serialize trace record: {e}"))?;
+        if bytes.len() > DEFAULT_TRACE_MAX_RECORD_BYTES {
+            normalized = normalize_record(&normalized, 1_024);
+            bytes = serde_json::to_vec_pretty(&normalized)
+                .map_err(|e| format!("serialize bounded trace record: {e}"))?;
+        }
+        if bytes.len() > DEFAULT_TRACE_MAX_RECORD_BYTES {
+            return Err("trace record exceeded max record byte cap".to_string());
+        }
+
+        let file_name = format!("turn-{:04}.json", normalized.turn);
+        let turn_path = self.dir.join(&file_name);
+        durable_atomic_write(&turn_path, &bytes).map_err(|e| format!("write trace turn: {e}"))?;
+
+        let mut manifest = Self::load_manifest(&self.dir)?.unwrap_or(TraceManifest {
+            schema_version: TRACE_SCHEMA_VERSION,
+            retention_cap: self.retention_cap,
+            entries: Vec::new(),
+        });
+        manifest.retention_cap = self.retention_cap;
+        manifest.entries.retain(|e| e.turn != normalized.turn);
+        manifest.entries.push(TraceManifestEntry {
+            turn: normalized.turn,
+            file: file_name,
+            model: normalized.model.clone(),
+            settled: normalized.settled,
+            disposition: normalized.disposition.clone(),
+        });
+        manifest.entries.sort_by_key(|e| e.turn);
+
+        while manifest.entries.len() > self.retention_cap {
+            let evicted = manifest.entries.remove(0);
+            let _ = fs::remove_file(self.dir.join(evicted.file));
+        }
+
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| format!("serialize trace manifest: {e}"))?;
+        durable_atomic_write(&self.dir.join(MANIFEST_FILE), &manifest_bytes)
+            .map_err(|e| format!("write trace manifest: {e}"))?;
+        Ok(turn_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn sample_record(turn: u64, prompt: String) -> TraceRecord {
+        TraceRecord {
+            schema_version: TRACE_SCHEMA_VERSION,
+            turn,
+            session_id: "sess-1".into(),
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            settled: true,
+            disposition: "settled".into(),
+            finish_reason: Some("end_turn".into()),
+            prompt_preview: prompt,
+            response_preview: "done".into(),
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost: None,
+            tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn clamps_oversized_fields_and_enforces_retention_cap() {
+        let dir = std::env::temp_dir().join(format!("selt-trace-{}", Uuid::new_v4()));
+        let mut writer = TraceWriter::new(dir.clone(), 3);
+
+        let huge_prompt = "x".repeat(MAX_STRING_CHARS + 500);
+        for turn in 1..=5 {
+            writer
+                .write_turn(&sample_record(turn, huge_prompt.clone()))
+                .unwrap();
+        }
+
+        let manifest = TraceWriter::load_manifest(&dir).unwrap().unwrap();
+        let turns: Vec<u64> = manifest.entries.iter().map(|e| e.turn).collect();
+        assert_eq!(turns, vec![3, 4, 5]);
+        assert!(!dir.join("turn-0001.json").exists());
+        assert!(!dir.join("turn-0002.json").exists());
+        assert!(dir.join("turn-0005.json").exists());
+
+        let saved: TraceRecord =
+            serde_json::from_str(&fs::read_to_string(dir.join("turn-0005.json")).unwrap()).unwrap();
+        assert!(saved.prompt_preview.chars().count() <= MAX_STRING_CHARS + 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

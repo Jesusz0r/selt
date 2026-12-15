@@ -1,9 +1,10 @@
 //! Built-in tool schemas, execution context, and dispatcher (`read_file`,
-//! `read_files`, `edit`, `write_file`, `grep`, `glob`, `bash`, `fetch`).
+//! `read_files`, `edit`, `write_file`, `grep`, `glob`, `bash`, `fetch`, `preview`).
 
 pub mod bash;
 pub mod fs_tools;
 pub mod net;
+pub mod preview;
 
 pub use fs_tools::{FILE_TAG_ATTACH_CAP, expand_file_tags, parse_file_tags};
 
@@ -338,6 +339,45 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             }),
             schema: obj_schema(vec!["url"], vec![("url", str_prop(Some(8)))]),
         },
+        BuiltinToolDef {
+            name: preview::PREVIEW_TOOL_NAME,
+            wire_definition: json!({
+                "name": preview::PREVIEW_TOOL_NAME,
+                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, get, scroll, hover, back, forward, logs, handoff, close).",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "minLength": 1 },
+                        "url": { "type": "string" },
+                        "viewport": { "type": "string" },
+                        "selector": { "type": "string" },
+                        "text": { "type": "string" },
+                        "key": { "type": "string" },
+                        "property": { "type": "string" },
+                        "direction": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "reason": { "type": "string" },
+                        "preview_id": { "type": "string" },
+                        "ms": { "type": "integer", "minimum": 1, "maximum": 20000 },
+                        "amount": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                        "interactive": { "type": "boolean" },
+                        "compact": { "type": "boolean" },
+                        "urls": { "type": "boolean" },
+                        "clear": { "type": "boolean" },
+                        "clear_errors": { "type": "boolean" }
+                    }
+                }
+            }),
+            schema: ToolSchema {
+                kind: SchemaType::Object,
+                additional_properties: Some(true),
+                required: vec!["action".to_string()],
+                properties: BTreeMap::from([("action".to_string(), str_prop(Some(1)))]),
+                ..Default::default()
+            },
+        },
     ]
 }
 
@@ -352,6 +392,7 @@ pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> Too
         "glob" => fs_tools::run_glob(ctx, input),
         "bash" => bash::run_bash(ctx, input),
         "fetch" => net::run_fetch(ctx, input),
+        "preview" => preview::run_preview(ctx, input),
         other => ToolExecResult::refused(format!("error: unknown tool '{other}'")),
     }
 }

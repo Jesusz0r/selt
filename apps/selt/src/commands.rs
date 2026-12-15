@@ -77,6 +77,7 @@ impl AppState {
         if self.workspace.set_active(idx) {
             self.expanded_dirs.clear();
             self.explorer_kbd.reset();
+            self.explorer_content.clear();
             self.refresh_active_branch();
             self.refresh_tree();
             crate::terminal_chooser::sync_terminals_for_active_project(self);
@@ -315,12 +316,27 @@ impl AppState {
                 self.select_project_index(index);
             }
             PaletteItem::Content(hit) => {
-                self.active_pane = ActivePane::Editor;
-                self.palette.close();
-                self.open_file(&hit.rel_path, false);
-                self.editor.goto_line_col(hit.line, hit.col);
+                self.open_content_search_hit(hit.rel_path, hit.line, hit.col);
             }
         }
+    }
+
+    pub(crate) fn open_content_search_hit(&mut self, rel: String, line: usize, col: usize) {
+        self.active_pane = ActivePane::Editor;
+        let query = self.palette.query.text.trim().to_string();
+        if !query.is_empty() {
+            let hits = self.palette.content_matches.clone();
+            let truncated = self.palette.content_truncated;
+            self.explorer_content
+                .show(query, true, hits, truncated, None);
+            if truncated && let Some(root) = self.active_root() {
+                self.explorer_content.rerun(&root);
+            }
+            self.show_explorer = true;
+        }
+        self.palette.close();
+        self.open_file(&rel, false);
+        self.editor.goto_line_col(line, col);
     }
 
     pub(crate) fn close_editor_tab(&mut self, idx: usize) {

@@ -14,6 +14,7 @@ use crate::context_menu::{
     explorer_root_context_menu, preview_context_menu, terminal_context_menu,
 };
 use crate::explorer::ExplorerHooks;
+use crate::explorer_content::ExplorerContentHooks;
 use crate::palette::PaletteHooks;
 use crate::preview::PreviewHooks;
 use crate::topbar::TopbarHooks;
@@ -34,6 +35,8 @@ pub(crate) fn explorer_hooks() -> ExplorerHooks<AppState> {
                 s.terminals.close_project_tabs(&proj.storage_key);
             }
             s.workspace.close_project(idx);
+            s.explorer_kbd.reset();
+            s.explorer_content.clear();
             s.sync_watcher_roots();
             s.refresh_active_branch();
             s.refresh_tree();
@@ -210,10 +213,7 @@ pub(crate) fn palette_hooks() -> PaletteHooks<AppState> {
             s.open_file(&rel, false);
         }),
         on_open_content_hit: Rc::new(|s, rel, line, col, _| {
-            s.active_pane = ActivePane::Editor;
-            s.palette.close();
-            s.open_file(&rel, false);
-            s.editor.goto_line_col(line, col);
+            s.open_content_search_hit(rel, line, col);
         }),
         on_select_project: Rc::new(|s, idx, _| {
             s.palette.close();
@@ -509,6 +509,36 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             {
                 s.previews.clear_errors(&id);
             }
+        }),
+    }
+}
+
+pub(crate) fn explorer_content_hooks() -> ExplorerContentHooks<AppState> {
+    ExplorerContentHooks {
+        on_open_hit: Rc::new(|s, rel, line, col, _| {
+            s.active_pane = ActivePane::Editor;
+            s.open_file(&rel, false);
+            s.editor.goto_line_col(line, col);
+        }),
+        on_rerun: Rc::new(|s, _| {
+            if let Some(root) = s.active_root() {
+                s.explorer_content.rerun(&root);
+            }
+        }),
+        on_clear: Rc::new(|s, _| s.explorer_content.clear()),
+        on_key: Rc::new(|s, ev, tx| match s.explorer_content.handle_key(ev) {
+            Some(Some((rel, line, col))) => {
+                s.active_pane = ActivePane::Editor;
+                s.open_file(&rel, false);
+                s.editor.goto_line_col(line, col);
+                true
+            }
+            Some(None) => {
+                let key = format!("explorer-content-hit-{}", s.explorer_content.selected_hit);
+                tx.scroll_into_view_in("explorer-content-results", key);
+                true
+            }
+            None => false,
         }),
     }
 }

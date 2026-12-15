@@ -48,6 +48,7 @@ pub enum TerminalTabKind {
         id: String,
         label: String,
         program: String,
+        session_id: Option<String>,
     },
     Shell {
         program: String,
@@ -131,6 +132,10 @@ impl TerminalManager {
 
     pub fn active_tab_mut(&mut self) -> Option<&mut TerminalTab> {
         self.active.and_then(|idx| self.tabs.get_mut(idx))
+    }
+
+    pub fn next_tab_meta(&self) -> (String, u64) {
+        (format!("term-{}", self.next_seq), self.next_seq)
     }
 
     fn alloc_tab_meta(&mut self) -> (String, u64) {
@@ -237,27 +242,26 @@ impl TerminalManager {
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_external_cli(
         &mut self,
         cwd: PathBuf,
         cli_id: &str,
         label: &str,
         program: String,
+        args: Vec<String>,
         extra_env: Vec<(String, String)>,
+        session_id: Option<String>,
     ) -> Result<String, String> {
-        let id = self.spawn_command_with_env(
-            label.to_string(),
-            program.clone(),
-            Vec::new(),
-            cwd,
-            extra_env,
-        )?;
+        let id =
+            self.spawn_command_with_env(label.to_string(), program.clone(), args, cwd, extra_env)?;
         if let Some(tab) = self.tabs.last_mut() {
             tab.title = format!("{label} · {}", tab.id);
             tab.kind = TerminalTabKind::ExternalCli {
                 id: cli_id.to_string(),
                 label: label.to_string(),
                 program,
+                session_id,
             };
         }
         Ok(id)
@@ -348,7 +352,9 @@ impl TerminalManager {
                             .as_ref()
                             .map(|p| p.to_string_lossy().into_owned()),
                     ),
-                    TerminalTabKind::ExternalCli { id, .. } => (None, Some(id.clone()), None, None),
+                    TerminalTabKind::ExternalCli { id, session_id, .. } => {
+                        (None, Some(id.clone()), session_id.clone(), None)
+                    }
                     TerminalTabKind::Shell { program } => (
                         (!program.is_empty()).then(|| program.clone()),
                         None,
@@ -708,12 +714,9 @@ mod tests {
         let mut mgr = TerminalManager::new(None);
         let id = mgr
             .spawn_command(
-                "echo".to_string(),
-                "/bin/sh".to_string(),
-                vec![
-                    "-c".to_string(),
-                    "printf 'phase2-mgr-ok\\n'; exit 0".to_string(),
-                ],
+                "echo".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), "printf 'phase2-mgr-ok\\n'; exit 0".into()],
                 std::env::temp_dir(),
             )
             .expect("spawn command");
@@ -739,15 +742,11 @@ mod tests {
         let mut mgr = TerminalManager::new(None);
         mgr.seed_demo_tab("term", b"hello\r\n");
         assert!(mgr.resize_active_to_pixels(648.0, 384.0));
-        let (cols_13, rows_13) = {
-            let tab = mgr.active_tab().unwrap();
-            (tab.cols, tab.rows)
-        };
+        let (cols_13, rows_13) = (mgr.tabs[0].cols, mgr.tabs[0].rows);
         mgr.set_font_size(18);
         let tab = mgr.active_tab().unwrap();
         assert_eq!(mgr.font_size, 18);
-        assert!(tab.cols < cols_13);
-        assert!(tab.rows < rows_13);
+        assert!(tab.cols < cols_13 && tab.rows < rows_13);
     }
 
     #[test]
@@ -757,18 +756,14 @@ mod tests {
         assert!(mgr.resize_active_to_pixels(640.0, 800.0));
         let expected = mgr.grid_size_for_pixels(640.0, 800.0);
         assert!(expected.1 >= 40, "expected >= 40 rows, got {}", expected.1);
-
-        mgr.spawn_shell_path(std::env::temp_dir(), "/bin/sh".to_string())
-            .expect("spawn shell");
-        let spawned = mgr.active_tab().unwrap();
-        assert_eq!((spawned.cols, spawned.rows), expected);
-
+        mgr.spawn_shell_path(std::env::temp_dir(), "/bin/sh".into())
+            .unwrap();
+        assert_eq!((mgr.tabs[1].cols, mgr.tabs[1].rows), expected);
         mgr.tabs[0].cols = 80;
         mgr.tabs[0].rows = 24;
         mgr.next_tab();
         assert_eq!(mgr.active, Some(0));
-        let switched = mgr.active_tab().unwrap();
-        assert_eq!((switched.cols, switched.rows), expected);
+        assert_eq!((mgr.tabs[0].cols, mgr.tabs[0].rows), expected);
     }
 
     #[test]

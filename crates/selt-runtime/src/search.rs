@@ -70,6 +70,7 @@ pub fn list_project_files(root: &Path, max_files: usize) -> Vec<String> {
         .git_global(true)
         .git_exclude(true)
         .filter_entry(|e| e.file_name() != ".git")
+        .sort_by_file_path(|a, b| a.cmp(b))
         .build();
 
     let mut files = Vec::new();
@@ -179,6 +180,7 @@ pub fn content_search(
         .git_global(true)
         .git_exclude(true)
         .filter_entry(|e| e.file_name() != ".git")
+        .sort_by_file_path(|a, b| a.cmp(b))
         .build();
 
     let mut out = Vec::new();

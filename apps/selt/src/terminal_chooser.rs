@@ -3,10 +3,20 @@
 //! Lists Selt's native `Agent (core)` (`selt-agent`), detected external CLIs
 //! (`codex`, `claude`, `grok`, `agy`/Gemini, `muse`), and available interactive shells.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rune::tok::{TextStyle, radius, space};
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use selt_runtime::external_cli::ExternalCli;
+use selt_runtime::external_cli::activity::{
+    hook_facts, hook_facts_to_sidecar_events, parse_hook_payload,
+};
+use selt_runtime::external_cli::config::{
+    HOOK_SCRIPT_NAME, hook_command, prepare_external_cli, resolve_hook_node, write_hook_script,
+};
+use selt_runtime::external_cli::server::{HookMessage, HookServer, hook_socket_path};
+use selt_runtime::external_cli::session::{external_cli_resume_args, hook_session_id};
 use selt_runtime::roster::RosterTerminalType;
 use selt_runtime::terminal::{
     available_shells, default_shell, external_cli_options, resolve_external_cli,
@@ -143,22 +153,7 @@ pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoic
                 return;
             };
             let cwd = state.default_terminal_cwd();
-            let env = vec![("SELT_EXTERNAL_CLI".to_string(), id.to_string())];
-            match state
-                .terminals
-                .spawn_external_cli(cwd, id, label, path, env)
-            {
-                Ok(term_id) => {
-                    state.show_terminal = true;
-                    state.active_pane = ActivePane::Terminal;
-                    state.terminal_fullscreen = false;
-                    state.status_message = Some(format!("Opened {label} · {term_id}"));
-                    save_active_roster(state);
-                }
-                Err(err) => {
-                    state.status_message = Some(format!("{label} failed: {err}"));
-                }
-            }
+            spawn_external_cli_tab(state, cwd, id, label, path, None, true);
         }
         TerminalChoiceKind::Shell { name, path } => {
             let cwd = state.default_terminal_cwd();
@@ -226,14 +221,15 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
                             .clone()
                             .or_else(|| resolve_external_cli(spec.binary))
                     {
-                        let env = vec![("SELT_EXTERNAL_CLI".to_string(), cli_id.to_string())];
-                        if state
-                            .terminals
-                            .spawn_external_cli(cwd, cli_id, spec.label, path, env)
-                            .is_ok()
-                        {
-                            state.show_terminal = true;
-                        }
+                        spawn_external_cli_tab(
+                            state,
+                            cwd,
+                            spec.id,
+                            spec.label,
+                            path,
+                            entry.session_id,
+                            false,
+                        );
                     }
                     continue;
                 }
@@ -294,6 +290,143 @@ pub(crate) fn open_terminal_link(state: &mut AppState, target: TerminalLinkTarge
             }
         }
     }
+}
+
+pub(crate) fn init_external_hooks(
+    state: &mut AppState,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    if state.hook_server.is_some() {
+        return;
+    }
+    let data_dir = state.workspace.data_dir().to_path_buf();
+    let script_path = data_dir.join(HOOK_SCRIPT_NAME);
+    let _ = write_hook_script(&script_path);
+    let sock_path = hook_socket_path(&data_dir, std::process::id());
+    if let Ok(srv) = HookServer::start(sock_path, waker) {
+        state.hook_server = Some(srv);
+    }
+}
+
+fn spawn_external_cli_tab(
+    state: &mut AppState,
+    cwd: PathBuf,
+    cli_id: &str,
+    label: &str,
+    program: String,
+    session_id: Option<String>,
+    announce: bool,
+) {
+    let mut env = vec![("SELT_EXTERNAL_CLI".to_string(), cli_id.to_string())];
+    let (next_id, next_gen) = state.terminals.next_tab_meta();
+    let cli_kind = ExternalCli::from_id(cli_id);
+    if let Some(cli) = cli_kind
+        && let Some(srv) = &state.hook_server
+    {
+        if let Some(node) = resolve_hook_node(Path::new(&program))
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        {
+            let script_path = state.workspace.data_dir().join(HOOK_SCRIPT_NAME);
+            let cmd = hook_command(&node, &script_path);
+            let _ = prepare_external_cli(cli, &cmd, &home);
+        }
+        let token = srv.issue(&next_id, next_gen);
+        env.push((
+            "SELT_EXTERNAL_HOOK_SOCKET".to_string(),
+            srv.socket_path().to_string_lossy().into_owned(),
+        ));
+        env.push(("SELT_EXTERNAL_HOOK_TOKEN".to_string(), token));
+        env.push(("SELT_TERMINAL_GENERATION".to_string(), next_gen.to_string()));
+    }
+    let args = cli_kind
+        .map(|cli| external_cli_resume_args(cli, session_id.as_deref()))
+        .unwrap_or_default();
+
+    match state
+        .terminals
+        .spawn_external_cli(cwd, cli_id, label, program, args, env, session_id)
+    {
+        Ok(term_id) => {
+            state.show_terminal = true;
+            if announce {
+                state.active_pane = ActivePane::Terminal;
+                state.terminal_fullscreen = false;
+                state.status_message = Some(format!("Opened {label} · {term_id}"));
+                save_active_roster(state);
+            }
+        }
+        Err(err) => {
+            if let Some(srv) = &state.hook_server {
+                srv.revoke(&next_id);
+            }
+            if announce {
+                state.status_message = Some(format!("{label} failed: {err}"));
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessage) -> bool {
+    let cli = msg.cli.or_else(|| {
+        state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == msg.terminal_id)
+            .and_then(|t| match &t.kind {
+                TerminalTabKind::ExternalCli { id, .. } => ExternalCli::from_id(id),
+                _ => None,
+            })
+    });
+    let Some(cli) = cli else {
+        return false;
+    };
+    let Some(payload) = parse_hook_payload(
+        msg.payload.as_deref(),
+        msg.head.as_deref(),
+        msg.tail.as_deref(),
+    ) else {
+        return false;
+    };
+
+    let mut changed = false;
+    if let Some(sess_id) = hook_session_id(cli, &payload)
+        && let Some(tab) = state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+        && let TerminalTabKind::ExternalCli { session_id, .. } = &mut tab.kind
+        && session_id.as_deref() != Some(sess_id.as_str())
+    {
+        *session_id = Some(sess_id);
+        save_active_roster(state);
+        changed = true;
+    }
+
+    let facts = hook_facts(cli, &payload);
+    let events = hook_facts_to_sidecar_events(&msg.terminal_id, msg.generation, &facts);
+    for ev in &events {
+        state.terminals.activity.apply_sidecar_event(ev);
+        changed = true;
+    }
+    changed
+}
+
+pub(crate) fn poll_external_hooks(state: &mut AppState) -> bool {
+    let msgs = state
+        .hook_server
+        .as_ref()
+        .map(HookServer::drain)
+        .unwrap_or_default();
+    if msgs.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for msg in &msgs {
+        changed |= apply_external_hook_message(state, msg);
+    }
+    changed
 }
 
 pub(crate) fn drop_files_into_terminal(state: &mut AppState, paths: Vec<PathBuf>) {

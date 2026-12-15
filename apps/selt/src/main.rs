@@ -6,6 +6,7 @@ mod app;
 mod commands;
 mod context_menu;
 mod explorer;
+mod explorer_content;
 mod explorer_kbd;
 mod explorer_ops;
 mod hooks;
@@ -14,6 +15,7 @@ mod menu;
 mod palette;
 mod palette_view;
 mod preview;
+mod scenes;
 mod settings;
 mod settings_tabs;
 mod terminal_chooser;
@@ -22,6 +24,8 @@ mod topbar;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_p2c;
 #[cfg(test)]
 mod tests_parity;
 
@@ -34,8 +38,10 @@ use selt_terminal::view::terminal_pane;
 use app::AppState;
 use context_menu::context_menu_overlay;
 use explorer::{ExplorerProps, files_panel, project_rail};
+use explorer_content::explorer_content_section;
 use hooks::{
-    editor_hooks, explorer_hooks, palette_hooks, preview_hooks, terminal_hooks, topbar_hooks,
+    editor_hooks, explorer_content_hooks, explorer_hooks, palette_hooks, preview_hooks,
+    terminal_hooks, topbar_hooks,
 };
 use layout::{
     explorer_divider, main_split_divider, notification_toast, status_bar, wrap_split_pane,
@@ -100,8 +106,16 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         let ex_hooks = explorer_hooks();
         workspace = workspace.child(project_rail(&ex_props, p, &ex_hooks));
         if state.show_explorer {
+            let content_section =
+                explorer_content_section(&state.explorer_content, p, &explorer_content_hooks());
             workspace = workspace
-                .child(files_panel(&ex_props, state.explorer_width, p, &ex_hooks))
+                .child(files_panel(
+                    &ex_props,
+                    content_section,
+                    state.explorer_width,
+                    p,
+                    &ex_hooks,
+                ))
                 .child(explorer_divider(p));
         }
     }
