@@ -11,11 +11,13 @@ use serde_json::{Value, json};
 
 use crate::cache::CacheUsageTracker;
 use crate::compaction::PROTECT_TURNS;
+use crate::engine_subagents::{
+    connect_prompt_mcp_servers, drain_child_inbox_turns, execute_message_subagent,
+    execute_spawn_subagent, prepare_mcp_tool_call, record_child_outbox_turn,
+};
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
 use crate::mcp::client::McpSession;
-use crate::mcp::command::mcp_servers_named_in;
-use crate::mcp::config::load_mcp_configs;
-use crate::mcp::tools::{McpClientTool, mcp_tool_needs_approval, mcp_tool_target};
+use crate::mcp::tools::McpClientTool;
 use crate::models::{EffortLevel, clamp_effort, fallback_context_window, supported_effort_levels};
 use crate::projection::{
     AnchoredOverlay, DEFAULT_OVERLAY_BYTES, build_request_overlay, project_request_messages,
@@ -31,6 +33,7 @@ use crate::session::{
 };
 use crate::sidecar::SidecarWriter;
 use crate::stall::{StallMonitor, StallVerdict, ToolTurnCall};
+use crate::subagents::{SubagentRegistry, visible_subagent_tools};
 use crate::tool_dispatch::{
     ToolDispatchCall, ToolSchema, decode_tool_call_arguments, plan_tool_waves,
     provider_tool_admission_error, validate_builtin_input,
@@ -101,6 +104,15 @@ pub struct RunSummary {
     pub cache_share: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SubagentRuntimeConfig {
+    pub depth: u32,
+    pub events_dir: Option<PathBuf>,
+    pub terminal_id: Option<String>,
+    pub active_run_id: Option<String>,
+    pub admission_timeout_ms: Option<u64>,
+}
+
 pub struct AgentConfig {
     pub provider: ProviderId,
     pub model: String,
@@ -121,6 +133,7 @@ pub struct AgentConfig {
     pub mcp_config_path: Option<PathBuf>,
     pub mcp_auth_path: Option<PathBuf>,
     pub allow_loopback_mcp: bool,
+    pub subagent: SubagentRuntimeConfig,
     pub approve_bash: Option<BashApprovalHook>,
     pub cancel: Arc<AtomicBool>,
 }
@@ -133,6 +146,8 @@ pub struct AgentEngine<T: ProviderTransport> {
     skills: Vec<crate::skills::SkillIndexSkill>,
     builtin_defs: Vec<BuiltinToolDef>,
     mcp_session: McpSession,
+    subagent_registry: SubagentRegistry,
+    child_inbox_seq: u64,
     history: Vec<ReplayMessage>,
     overlays: Vec<AnchoredOverlay>,
     next_seq: u64,
@@ -167,6 +182,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
             skills: frozen.skills,
             builtin_defs,
             mcp_session: McpSession::new(),
+            subagent_registry: SubagentRegistry::new(),
+            child_inbox_seq: 0,
             history: Vec::new(),
             overlays: Vec::new(),
             next_seq: 1,
@@ -234,7 +251,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.config.sidecar.emit_agent_start(&run_id);
         let expanded = crate::tools::expand_file_tags(&self.config.cwd, prompt);
         self.append_user_prompt(&expanded, host_context)?;
-        self.connect_prompt_mcp_servers(&expanded);
+        connect_prompt_mcp_servers(&self.config, &mut self.mcp_session, &expanded);
 
         let protocol = provider_protocol(self.config.provider, &self.config.model, None);
         let include_anthropic_web_search = self.config.provider == ProviderId::Anthropic
@@ -258,6 +275,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 .iter()
                 .map(McpClientTool::wire_definition),
         );
+        wire_tools.extend(visible_subagent_tools(
+            self.config.subagent.depth,
+            self.config.read_only,
+            self.config.worldline_candidate,
+        ));
         let schema_by_name: BTreeMap<String, ToolSchema> = self
             .builtin_defs
             .iter()
@@ -274,6 +296,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
             if self.config.cancel.load(Ordering::Relaxed) {
                 return self.finish_settled("failure", None, String::new(), turns, on_event);
             }
+            let _ = drain_child_inbox_turns(
+                &self.config,
+                &mut self.child_inbox_seq,
+                &mut self.next_seq,
+                &mut self.history,
+            )?;
 
             // Reclaim stale outputs before projecting if pressure crosses 80% -> 60%.
             let picks = plan_reclamation(
@@ -385,6 +413,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     continue;
                 }
                 let final_text = extract_assistant_text(&response.blocks);
+                record_child_outbox_turn(&self.config, &final_text);
+                if drain_child_inbox_turns(
+                    &self.config,
+                    &mut self.child_inbox_seq,
+                    &mut self.next_seq,
+                    &mut self.history,
+                )? {
+                    continue;
+                }
                 let settled = apply_no_quiet_wins("success", Some(&outcomes));
                 return self.finish_settled(
                     &settled.status,
@@ -428,6 +465,19 @@ impl<T: ProviderTransport> AgentEngine<T> {
             } else {
                 vec![None; tool_uses.len()]
             };
+            let subagent_claims_ctx = self
+                .config
+                .subagent
+                .events_dir
+                .as_ref()
+                .zip(self.config.subagent.terminal_id.as_ref())
+                .map(|(dir, tid)| {
+                    (
+                        dir.clone(),
+                        tid.clone(),
+                        self.config.subagent.active_run_id.clone(),
+                    )
+                });
             let tool_ctx = ToolContext {
                 cwd: self.config.cwd.clone(),
                 allow_paths: self.allow_paths.clone(),
@@ -436,6 +486,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 permission_rules: self.config.permission_rules.clone(),
                 cancel: Arc::clone(&self.config.cancel),
                 approve_bash: self.config.approve_bash.clone(),
+                subagent_claims_ctx: subagent_claims_ctx.clone(),
             };
 
             let mut steered_now: Vec<String> = Vec::new();
@@ -448,6 +499,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 // First handle duplicates or upfront validation/plan refusals in this wave.
                 let mut runnable_builtins = Vec::new();
                 let mut runnable_mcp = Vec::new();
+                let mut runnable_subagents = Vec::new();
                 for entry in wave {
                     let (_, name, raw_input) = &tool_uses[entry.index];
                     if let Some(orig_idx) = entry.duplicate_of {
@@ -464,50 +516,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         }
                     }
 
-                    if let Some(mcp_tool) = self
-                        .mcp_session
-                        .tools
-                        .iter()
-                        .find(|t| t.name == *name)
-                        .cloned()
-                    {
-                        if self.config.plan_mode && !mcp_tool.is_read_only() {
-                            exec_results[entry.index] = Some(ToolExecResult::refused(format!(
-                                "error: /plan mode permits read-only tools only; '{name}' was refused"
-                            )));
-                            continue;
-                        }
-                        if self.config.read_only && !mcp_tool.is_read_only() {
-                            exec_results[entry.index] = Some(ToolExecResult::refused(format!(
-                                "error: read-only mode refuses '{name}'"
-                            )));
-                            continue;
-                        }
-                        if mcp_tool_needs_approval(
-                            &mcp_tool,
-                            self.config.permission_mode,
-                            &self.config.permission_rules.mcp_allow,
-                        ) {
-                            let target = mcp_tool_target(&mcp_tool);
-                            let approved = match self.config.approve_bash.as_ref() {
-                                Some(hook) => {
-                                    hook(&format!("MCP {target}"), "non-read-only MCP tool")
-                                }
-                                None => {
-                                    exec_results[entry.index] =
-                                        Some(ToolExecResult::refused(format!(
-                                            "error: MCP tool {target} requires interactive approval"
-                                        )));
-                                    continue;
-                                }
-                            };
-                            if !approved {
-                                exec_results[entry.index] = Some(ToolExecResult::refused(format!(
-                                    "error: MCP tool {target} denied"
-                                )));
-                                continue;
-                            }
-                        }
+                    if name == "spawn_subagent" || name == "message_subagent" {
                         let input_obj = match decode_tool_call_arguments(raw_input, false, true) {
                             Ok(map) => Value::Object(map),
                             Err(err) => {
@@ -515,7 +524,23 @@ impl<T: ProviderTransport> AgentEngine<T> {
                                 continue;
                             }
                         };
-                        runnable_mcp.push((entry.index, name.clone(), input_obj));
+                        runnable_subagents.push((entry.index, name.clone(), input_obj));
+                        continue;
+                    }
+
+                    if let Some(mcp_tool) = self.mcp_session.tools.iter().find(|t| t.name == *name)
+                    {
+                        match prepare_mcp_tool_call(
+                            &self.config,
+                            mcp_tool,
+                            subagent_claims_ctx.as_ref(),
+                            raw_input,
+                        ) {
+                            Ok(input_obj) => {
+                                runnable_mcp.push((entry.index, name.clone(), input_obj))
+                            }
+                            Err(refused) => exec_results[entry.index] = Some(refused),
+                        }
                         continue;
                     }
 
@@ -549,7 +574,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     runnable_builtins.push((entry.index, name.clone(), input_obj));
                 }
 
-                for (_, name, inp) in runnable_builtins.iter().chain(runnable_mcp.iter()) {
+                for (_, name, inp) in runnable_builtins
+                    .iter()
+                    .chain(runnable_mcp.iter())
+                    .chain(runnable_subagents.iter())
+                {
                     let path_hint = inp
                         .get("path")
                         .and_then(Value::as_str)
@@ -605,6 +634,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         touched_path: None,
                         repro: None,
                     });
+                }
+
+                for (idx, name, inp) in runnable_subagents {
+                    let res = if name == "spawn_subagent" {
+                        execute_spawn_subagent(&self.config, &mut self.subagent_registry, &inp)
+                    } else {
+                        execute_message_subagent(&self.config, &mut self.subagent_registry, &inp)
+                    };
+                    exec_results[idx] = Some(res);
                 }
 
                 if !self.steering.is_empty() && wave_idx + 1 < waves.len() {
@@ -709,44 +747,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
             if let StallVerdict::Stop(reason) = stall_verdict {
                 return self.finish_settled("failure", None, reason, turns, on_event);
             }
-        }
-    }
-
-    fn connect_prompt_mcp_servers(&mut self, prompt: &str) {
-        let mut configs = self
-            .config
-            .mcp_config_path
-            .as_deref()
-            .map(|p| load_mcp_configs(p, self.config.allow_loopback_mcp))
-            .unwrap_or_default();
-        let mut seen: BTreeSet<String> = configs.iter().map(|c| c.name.clone()).collect();
-        for c in load_mcp_configs(
-            &self.config.cwd.join(".mcp.json"),
-            self.config.allow_loopback_mcp,
-        ) {
-            if seen.insert(c.name.clone()) {
-                configs.push(c);
-            }
-        }
-        if configs.is_empty() {
-            return;
-        }
-        let all_names: Vec<String> = configs.iter().map(|c| c.name.clone()).collect();
-        let mentioned = mcp_servers_named_in(prompt, &all_names);
-        if mentioned.is_empty() {
-            return;
-        }
-        let selected: Vec<_> = configs
-            .into_iter()
-            .filter(|c| mentioned.iter().any(|m| m.eq_ignore_ascii_case(&c.name)))
-            .collect();
-        if !selected.is_empty() {
-            self.mcp_session.connect_with_auth(
-                &selected,
-                &self.config.cwd,
-                self.config.allow_loopback_mcp,
-                self.config.mcp_auth_path.as_deref(),
-            );
         }
     }
 

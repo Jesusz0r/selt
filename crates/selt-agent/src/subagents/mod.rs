@@ -1,0 +1,601 @@
+//! Background subagent registry, validation, brief composition, permission mode
+//! resolution, and host handoff reconciliation (`v0.1.80:agent-core/subagents.ts`).
+
+pub mod claims;
+pub mod protocol;
+
+use std::collections::{BTreeSet, VecDeque};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use selt_shared::permissions::AgentPermissionMode;
+pub use selt_shared::subagent_wire::{
+    MAX_SETTLED_SUBAGENT_RUNS, MAX_SUBAGENT_BRIEF_CHARS, MAX_SUBAGENT_CLAIM_PATHS,
+    MAX_SUBAGENT_DEPTH, MAX_SUBAGENT_ERROR_CHARS, MAX_SUBAGENT_FILE_BYTES, MAX_SUBAGENT_INBOX_MSGS,
+    MAX_SUBAGENT_MESSAGE_CHARS, MAX_SUBAGENT_RESULT_CHARS, MAX_SUBAGENT_RUNS,
+    MAX_SUBAGENT_TASK_CHARS, MAX_SUBAGENT_TOUCHED, SUBAGENT_CANCEL_RECORD, SUBAGENT_RESULT_PREFIX,
+    SUBAGENT_SPAWN_RECORD, SubagentDecisionRead, SubagentOutcome, SubagentResultFile,
+    SubagentResultFrame, SubagentScan, SubagentTaskFile, format_subagent_result_frame,
+    is_valid_run_id, is_valid_terminal_id, normalize_claim_path, parse_subagent_result_frame,
+    read_subagent_decision_file, read_subagent_result_file, read_subagent_task_file,
+    remove_subagent_marker, scan_subagent_output, subagent_cancel_file_name, subagent_child_tid,
+    subagent_commit_lock_name, subagent_decision_file_name, subagent_inbox_file_name,
+    subagent_live_file_name, subagent_marker_exists, subagent_outbox_file_name,
+    subagent_paths_overlap, subagent_result_file_name, subagent_settling_file_name,
+    subagent_task_file_name, truncate_utf8, write_subagent_marker, write_subagent_task_file,
+};
+use serde_json::{Value, json};
+
+use crate::catalog::parse_model_ref;
+use crate::models::{EffortLevel, clamp_effort, supported_effort_levels};
+use crate::providers::{ProviderId, ProviderProtocol, provider_protocol};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn subagent_tool_defs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "spawn_subagent",
+            "description": "Spawn a background subagent for one independent subtask. Set read_only for research: only local reads and search are allowed; edits, bash, browsing, MCP, and nested spawn are refused. Resume preserves this restriction. One child is enough; spawn more in the same turn only when the work is actually parallel. The brief must be complete (goal, file paths, decisions, done-criteria): children start context-fresh. Returns a run id only after the host admits the child; a rejection is an error, not a run id. At most 4 runs at once; this tool cannot raise that cap. This run stays open while children are active. Use message_subagent to redirect a live run. Intermediate tool traces are not injected. When the child settles, the result is delivered into this session. Summarize that result and never poll the finished run. Siblings never share a subtask; pass paths to reserve them. Writes to a sibling claim are refused. Pass resume with a settled sibling run id to continue it: the child replays that run's session and treats the brief as a follow-up.",
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "task": { "type": "string" },
+                    "read_only": { "type": "boolean" },
+                    "model": { "type": "string" },
+                    "effort": { "type": "string" },
+                    "resume": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["task"]
+            }
+        }),
+        json!({
+            "name": "message_subagent",
+            "description": "Push text into a live subagent (answers, redirects, cancellation reason). Success means the message was committed to a live run. Unknown, not-yet-admitted, or finished run ids are errors, not silent drops.",
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["run_id", "text"]
+            }
+        }),
+    ]
+}
+
+/// Children never receive `spawn_subagent` (max depth 1); worldline candidates omit `spawn_subagent`.
+pub fn visible_subagent_tools(
+    depth: u32,
+    read_only: bool,
+    worldline_candidate: bool,
+) -> Vec<Value> {
+    if depth >= MAX_SUBAGENT_DEPTH || read_only {
+        return Vec::new();
+    }
+    let defs = subagent_tool_defs();
+    if worldline_candidate {
+        defs.into_iter()
+            .filter(|t| t.get("name").and_then(Value::as_str) != Some("spawn_subagent"))
+            .collect()
+    } else {
+        defs
+    }
+}
+
+pub fn resolve_subagent_permission_mode(
+    task_mode: AgentPermissionMode,
+    approve_env: Option<&str>,
+) -> AgentPermissionMode {
+    if task_mode == AgentPermissionMode::Always {
+        if approve_env == Some("all") {
+            AgentPermissionMode::Always
+        } else {
+            AgentPermissionMode::Ask
+        }
+    } else {
+        task_mode
+    }
+}
+
+pub fn permission_mode_str(mode: AgentPermissionMode) -> &'static str {
+    match mode {
+        AgentPermissionMode::Ask => "ask",
+        AgentPermissionMode::Dangerous => "dangerous",
+        AgentPermissionMode::Always => "always",
+    }
+}
+
+pub fn parse_permission_mode(raw: &str) -> Option<AgentPermissionMode> {
+    match raw.trim() {
+        "ask" => Some(AgentPermissionMode::Ask),
+        "dangerous" => Some(AgentPermissionMode::Dangerous),
+        "always" => Some(AgentPermissionMode::Always),
+        _ => None,
+    }
+}
+
+pub fn protocol_str(protocol: ProviderProtocol) -> &'static str {
+    match protocol {
+        ProviderProtocol::AnthropicMessages => "anthropic-messages",
+        ProviderProtocol::OpenAiCompletions => "openai-completions",
+        ProviderProtocol::OpenAiCodexResponses => "openai-codex-responses",
+        ProviderProtocol::OpenAiResponses => "openai-responses",
+        ProviderProtocol::GoogleGenerate => "google-generate",
+    }
+}
+
+pub fn format_subagent_brief(task: &str, sibling_paths: &[String]) -> String {
+    if task.len() >= MAX_SUBAGENT_BRIEF_CHARS {
+        return task.to_string();
+    }
+    let unique: BTreeSet<String> = sibling_paths
+        .iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if unique.is_empty() {
+        return task.to_string();
+    }
+    let all: Vec<String> = unique.into_iter().collect();
+    let header = "Sibling path claims (do not edit these files; a sibling run owns them):";
+    let mut shown = all.len().min(20);
+    loop {
+        let mut lines = vec![String::new(), header.to_string()];
+        for p in &all[..shown] {
+            lines.push(format!("- `{p}`"));
+        }
+        let hidden = all.len().saturating_sub(shown);
+        if hidden > 0 {
+            lines.push(format!("- (+{hidden} more)"));
+        }
+        let candidate = format!("{task}\n{}", lines.join("\n"));
+        if candidate.len() <= MAX_SUBAGENT_BRIEF_CHARS || shown == 0 {
+            return if candidate.len() <= MAX_SUBAGENT_BRIEF_CHARS {
+                candidate
+            } else {
+                task.to_string()
+            };
+        }
+        shown -= 1;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentRunState {
+    Active,
+    Settled,
+    Failed,
+    Killed,
+}
+
+impl SubagentRunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Settled => "settled",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SubagentParent {
+    pub provider: ProviderId,
+    pub model: String,
+    pub protocol: ProviderProtocol,
+    pub permission_mode: AgentPermissionMode,
+    pub depth: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubagentSpawnRequest {
+    pub task: String,
+    pub read_only: Option<Value>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub paths: Option<Value>,
+    pub resume: Option<Value>,
+    pub user_requested: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubagentRun {
+    pub id: String,
+    pub task: String,
+    pub resume_run_id: Option<String>,
+    pub user_requested: bool,
+    pub provider: ProviderId,
+    pub model: String,
+    pub protocol: ProviderProtocol,
+    pub effort: EffortLevel,
+    pub permission_mode: AgentPermissionMode,
+    pub read_only: bool,
+    pub depth: u32,
+    pub paths: Vec<String>,
+    pub state: SubagentRunState,
+    pub inbox: Vec<String>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub flags: Vec<String>,
+    pub result_delivered: bool,
+    pub created_at: u64,
+}
+
+pub struct SubagentRegistry {
+    runs: Vec<SubagentRun>,
+    next_id: u64,
+}
+
+impl Default for SubagentRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubagentRegistry {
+    pub fn new() -> Self {
+        Self {
+            runs: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn active_runs(&self) -> Vec<&SubagentRun> {
+        self.runs
+            .iter()
+            .filter(|r| r.state == SubagentRunState::Active)
+            .collect()
+    }
+
+    pub fn get(&self, run_id: &str) -> Option<&SubagentRun> {
+        self.runs.iter().find(|r| r.id == run_id)
+    }
+
+    pub fn spawn<F>(
+        &mut self,
+        req: SubagentSpawnRequest,
+        parent: &SubagentParent,
+        auth_check: F,
+    ) -> Result<SubagentRun, String>
+    where
+        F: FnOnce(ProviderId) -> Result<(), String>,
+    {
+        if parent.depth >= MAX_SUBAGENT_DEPTH {
+            return Err("nested subagents are disabled (max depth 1)".to_string());
+        }
+        let task = req.task.trim().to_string();
+        if task.is_empty() {
+            return Err("spawn_subagent task must not be empty".to_string());
+        }
+        if task.chars().count() > MAX_SUBAGENT_TASK_CHARS {
+            return Err(format!(
+                "spawn_subagent task exceeds {MAX_SUBAGENT_TASK_CHARS} chars"
+            ));
+        }
+
+        let user_requested = match req.user_requested {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => b,
+            Some(_) => return Err("spawn_subagent user_requested must be a boolean".to_string()),
+        };
+
+        let mut read_only = match req.read_only {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => b,
+            Some(_) => return Err("spawn_subagent read_only must be a boolean".to_string()),
+        };
+
+        let resume_run_id = match req.resume {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let r = s.trim().to_string();
+                if !is_valid_run_id(&r) {
+                    return Err("spawn_subagent resume must be a run id".to_string());
+                }
+                let prev = self
+                    .get(&r)
+                    .ok_or_else(|| format!("unknown subagent run for resume: {r}"))?;
+                if prev.state != SubagentRunState::Settled {
+                    return Err(format!(
+                        "cannot resume subagent run {r} (state: {})",
+                        prev.state.as_str()
+                    ));
+                }
+                if prev.read_only {
+                    read_only = true;
+                }
+                Some(r)
+            }
+            Some(_) => return Err("spawn_subagent resume must be a run id".to_string()),
+        };
+
+        let paths = match req.paths {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                if arr.len() > MAX_SUBAGENT_CLAIM_PATHS {
+                    return Err(format!(
+                        "spawn_subagent claims at most {MAX_SUBAGENT_CLAIM_PATHS} paths"
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return Err("spawn_subagent paths must be strings".to_string());
+                    };
+                    out.push(normalize_claim_path(s)?);
+                }
+                out
+            }
+            Some(_) => return Err("spawn_subagent paths must be an array".to_string()),
+        };
+
+        let (provider, model) = match req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => (parent.provider, parent.model.clone()),
+            Some(raw) => {
+                if raw.starts_with('/') {
+                    return Err("spawn_subagent model must be provider/id or a bare id".to_string());
+                }
+                if let Some((prov_part, _)) = raw.split_once('/')
+                    && ProviderId::from_id(prov_part).is_none()
+                {
+                    return Err(format!("unsupported provider: {prov_part}"));
+                }
+                let has_slash = raw.contains('/');
+                let parsed = if has_slash {
+                    parse_model_ref(raw, None)
+                } else {
+                    parse_model_ref(raw, Some(parent.provider))
+                };
+                parsed.ok_or_else(|| format!("unknown model: {raw}"))?
+            }
+        };
+
+        let protocol = if provider == parent.provider && model == parent.model {
+            parent.protocol
+        } else {
+            provider_protocol(provider, &model, None)
+        };
+
+        auth_check(provider)?;
+
+        let supported = supported_effort_levels(provider, &model, protocol, None);
+        let effort = match req
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => supported.first().copied().unwrap_or(EffortLevel::Off),
+            Some(raw) => {
+                let parsed =
+                    EffortLevel::parse(raw).ok_or_else(|| format!("unsupported effort: {raw}"))?;
+                clamp_effort(parsed, &supported).0
+            }
+        };
+
+        let active = self.active_runs();
+        if active.len() >= MAX_SUBAGENT_RUNS {
+            return Err(format!("at most {MAX_SUBAGENT_RUNS} subagent runs at once"));
+        }
+        for other in active {
+            for p in &paths {
+                if let Some(hit) = other.paths.iter().find(|q| subagent_paths_overlap(p, q)) {
+                    return Err(format!(
+                        "paths overlap running subagent {} ({hit})",
+                        other.id
+                    ));
+                }
+            }
+        }
+
+        let run = SubagentRun {
+            id: format!("bg-{}", self.next_id),
+            task,
+            resume_run_id,
+            user_requested,
+            provider,
+            model,
+            protocol,
+            effort,
+            permission_mode: parent.permission_mode,
+            read_only,
+            depth: parent.depth + 1,
+            paths,
+            state: SubagentRunState::Active,
+            inbox: Vec::new(),
+            result: None,
+            error: None,
+            flags: Vec::new(),
+            result_delivered: false,
+            created_at: now_ms(),
+        };
+        self.next_id += 1;
+        self.runs.push(run.clone());
+        Ok(run)
+    }
+
+    pub fn settle_run(
+        &mut self,
+        run_id: &str,
+        result: &str,
+        outcome: SubagentOutcome,
+        error: Option<&str>,
+    ) -> Result<SubagentRun, String> {
+        if result.len() > MAX_SUBAGENT_RESULT_CHARS {
+            return Err(format!(
+                "subagent result exceeds {MAX_SUBAGENT_RESULT_CHARS} chars"
+            ));
+        }
+        let pos = self
+            .runs
+            .iter()
+            .position(|r| r.id == run_id)
+            .ok_or_else(|| format!("unknown subagent run: {run_id}"))?;
+        if self.runs[pos].state != SubagentRunState::Active {
+            return Err(format!(
+                "subagent run {run_id} is already {}",
+                self.runs[pos].state.as_str()
+            ));
+        }
+
+        let mut run = self.runs.remove(pos);
+        let scanned = scan_subagent_output(result);
+        run.state = match outcome {
+            SubagentOutcome::Settled => SubagentRunState::Settled,
+            SubagentOutcome::Failed => SubagentRunState::Failed,
+            SubagentOutcome::Killed => SubagentRunState::Killed,
+        };
+        run.result = Some(scanned.text);
+        run.flags = scanned.flags;
+        run.error = if outcome == SubagentOutcome::Settled {
+            None
+        } else {
+            error
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_utf8(s, MAX_SUBAGENT_ERROR_CHARS))
+        };
+        run.result_delivered = false;
+        self.runs.push(run.clone());
+        self.evict_settled_runs();
+        Ok(run)
+    }
+
+    fn evict_settled_runs(&mut self) {
+        let mut settled_indices: VecDeque<usize> = self
+            .runs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| (r.state != SubagentRunState::Active).then_some(idx))
+            .collect();
+        let mut to_remove = Vec::new();
+        while settled_indices.len() > MAX_SETTLED_SUBAGENT_RUNS {
+            if let Some(idx) = settled_indices.pop_front() {
+                to_remove.push(idx);
+            }
+        }
+        for idx in to_remove.into_iter().rev() {
+            self.runs.remove(idx);
+        }
+    }
+
+    pub fn validate_message(&self, run_id: &str, text: &str) -> Result<String, String> {
+        let run = self
+            .get(run_id)
+            .ok_or_else(|| format!("unknown subagent run: {run_id}"))?;
+        if run.state != SubagentRunState::Active {
+            return Err(finished_message_error(run));
+        }
+        let clean = text.trim();
+        if clean.is_empty() {
+            return Err("message_subagent text must not be empty".to_string());
+        }
+        if clean.chars().count() > MAX_SUBAGENT_MESSAGE_CHARS {
+            return Err(format!(
+                "message_subagent text exceeds {MAX_SUBAGENT_MESSAGE_CHARS} chars"
+            ));
+        }
+        if run.inbox.len() >= MAX_SUBAGENT_INBOX_MSGS {
+            return Err(format!(
+                "subagent run {run_id} inbox is full ({MAX_SUBAGENT_INBOX_MSGS} messages)"
+            ));
+        }
+        Ok(clean.to_string())
+    }
+
+    pub fn record_message(&mut self, run_id: &str, text: &str) -> Result<(), String> {
+        let clean = self.validate_message(run_id, text)?;
+        let run = self
+            .runs
+            .iter_mut()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| format!("unknown subagent run: {run_id}"))?;
+        run.inbox.push(clean);
+        Ok(())
+    }
+
+    pub fn mark_result_delivered(&mut self, run_id: &str) {
+        if let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) {
+            run.result_delivered = true;
+        }
+    }
+}
+
+fn finished_message_error(run: &SubagentRun) -> String {
+    let outcome = format!("subagent run {} is already {}", run.id, run.state.as_str());
+    if let Some(excerpt) = run
+        .result
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let short: String = excerpt.chars().take(300).collect();
+        return format!("{outcome} with result: {short}");
+    }
+    if let Some(err) = run
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let short: String = err.chars().take(300).collect();
+        return format!("{outcome} with error: {short}");
+    }
+    format!("{outcome} with an empty result")
+}
+
+pub fn reconcile_subagent_runs(
+    events_dir: &Path,
+    parent_tid: &str,
+    registry: &mut SubagentRegistry,
+) -> Vec<SubagentRun> {
+    let active_ids: Vec<String> = registry
+        .active_runs()
+        .iter()
+        .map(|r| r.id.clone())
+        .collect();
+    let mut settled = Vec::new();
+    for run_id in active_ids {
+        let Ok(Some(file)) = read_subagent_result_file(events_dir, parent_tid, &run_id) else {
+            continue;
+        };
+        if let Ok(done) =
+            registry.settle_run(&run_id, &file.result, file.outcome, file.error.as_deref())
+        {
+            settled.push(done);
+        }
+    }
+    settled
+}
+
+pub fn consume_subagent_result_file(events_dir: &Path, parent_tid: &str, run_id: &str) {
+    if let Some(name) = subagent_result_file_name(parent_tid, run_id) {
+        let _ = std::fs::remove_file(events_dir.join(name));
+    }
+    for marker in [
+        subagent_inbox_file_name(parent_tid, run_id),
+        subagent_outbox_file_name(parent_tid, run_id),
+        subagent_decision_file_name(parent_tid, run_id),
+        subagent_live_file_name(parent_tid, run_id),
+        subagent_cancel_file_name(parent_tid, run_id),
+        subagent_settling_file_name(parent_tid, run_id),
+        subagent_commit_lock_name(parent_tid, run_id),
+    ] {
+        remove_subagent_marker(events_dir, marker.as_deref());
+    }
+}

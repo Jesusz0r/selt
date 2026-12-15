@@ -6,6 +6,8 @@ pub mod durable_write;
 pub mod fsync;
 pub mod github_ref;
 pub mod permissions;
+pub mod plan_task;
 pub mod preferences;
 pub mod project_keys;
+pub mod subagent_wire;
 pub mod web_preview;

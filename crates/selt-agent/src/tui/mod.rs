@@ -361,6 +361,13 @@ fn run_tui_loop(
                 } => {
                     if let Some(query) = list_query {
                         apply_list_models(app, &query, catalogs, errors);
+                        if !app.all_catalog_models().is_empty()
+                            && app.composer.is_empty()
+                            && app.choice.is_none()
+                            && app.secret_prompt_for.is_none()
+                        {
+                            app.open_model_picker(&query);
+                        }
                     } else {
                         for (prov, list) in catalogs {
                             app.catalogs.insert(prov, list);

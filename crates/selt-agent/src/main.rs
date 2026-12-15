@@ -13,7 +13,7 @@ use selt_shared::permissions::{
 use serde_json::Value;
 
 use selt_agent::auth::{AuthStore, default_auth_path};
-use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent};
+use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
 use selt_agent::front_matter::{FrontMatterOpts, build_frozen_system};
 use selt_agent::mcp::config::allow_loopback_mcp;
 use selt_agent::models::EffortLevel;
@@ -23,6 +23,11 @@ use selt_agent::providers::{
 };
 use selt_agent::session::SessionBundle;
 use selt_agent::sidecar::SidecarWriter;
+use selt_agent::subagents::{
+    MAX_SUBAGENT_RESULT_CHARS, SubagentResultFrame, format_subagent_result_frame,
+    parse_permission_mode, read_subagent_task_file, resolve_subagent_permission_mode,
+    truncate_utf8,
+};
 
 fn default_user_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty()) else {
@@ -236,6 +241,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
             mcp_config_path: agent_home_dir.as_ref().map(|d| d.join("mcp.json")),
             mcp_auth_path: agent_home_dir.as_ref().map(|d| d.join("mcp-auth.json")),
             allow_loopback_mcp: allow_loopback_mcp(),
+            subagent: SubagentRuntimeConfig::default(),
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },
@@ -376,8 +382,172 @@ fn run_interactive(args: &[String]) -> ExitCode {
     }
 }
 
+fn emit_subagent_frame(frame: SubagentResultFrame) -> ExitCode {
+    println!();
+    println!("{}", format_subagent_frame_safe(frame.clone()));
+    if frame.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn format_subagent_frame_safe(frame: SubagentResultFrame) -> String {
+    format_subagent_result_frame(&frame)
+}
+
+fn run_subagent_task(task_path_raw: &str) -> ExitCode {
+    let task_path = PathBuf::from(task_path_raw);
+    let task = match read_subagent_task_file(&task_path) {
+        Ok(t) => t,
+        Err(err) => {
+            return emit_subagent_frame(SubagentResultFrame {
+                ok: false,
+                result: None,
+                error: Some(err),
+            });
+        }
+    };
+    let Some(provider) = ProviderId::from_id(&task.provider) else {
+        return emit_subagent_frame(SubagentResultFrame {
+            ok: false,
+            result: None,
+            error: Some(format!("unsupported provider '{}'", task.provider)),
+        });
+    };
+    let Some(auth_path) = default_auth_path() else {
+        return emit_subagent_frame(SubagentResultFrame {
+            ok: false,
+            result: None,
+            error: Some("HOME not set; cannot locate auth store".into()),
+        });
+    };
+    let store = AuthStore::new(auth_path);
+    let env_lookup = |k: &str| env::var(k).ok();
+    let auth = match store.resolve_credential(provider, env_lookup) {
+        Ok(a) => a,
+        Err(e) => {
+            return emit_subagent_frame(SubagentResultFrame {
+                ok: false,
+                result: None,
+                error: Some(e),
+            });
+        }
+    };
+    let protocol = provider_protocol(provider, &task.model, None);
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let headers = provider_headers(
+        provider,
+        &auth.token,
+        &HeaderOptions {
+            env_name: auth.env_name,
+            account_id: None,
+            session_id: Some(session_id.clone()),
+            protocol: Some(protocol),
+        },
+    );
+    let (user_agents_path, user_skill_dir) = default_user_paths();
+    let explicit_bundle = session_bundle_dir_from_env();
+    let is_temp_bundle = explicit_bundle.is_none();
+    let bundle_dir = explicit_bundle
+        .unwrap_or_else(|| env::temp_dir().join(format!("selt-agent-sub-{session_id}")));
+    let agent_home_dir = default_auth_path().and_then(|p| p.parent().map(Path::to_path_buf));
+    let events_dir = env::var_os("SELT_EVENTS_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let parsed_mode =
+        parse_permission_mode(&task.permission_mode).unwrap_or(AgentPermissionMode::Ask);
+    let perm_mode = resolve_subagent_permission_mode(
+        parsed_mode,
+        env::var("SELT_CORE_APPROVE").ok().as_deref(),
+    );
+    let effort = EffortLevel::parse(&task.effort).unwrap_or(EffortLevel::Off);
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider,
+            model: task.model.clone(),
+            cwd: PathBuf::from(&task.cwd),
+            user_agents_path,
+            user_skill_dir,
+            session_id,
+            session_bundle: SessionBundle::new(&bundle_dir),
+            sidecar: SidecarWriter::new(
+                events_dir.clone(),
+                env::var("SELT_TERMINAL_ID").ok().filter(|s| !s.is_empty()),
+                1,
+            ),
+            effort,
+            max_tokens: 8192,
+            context_window: None,
+            permission_mode: perm_mode,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: task.read_only,
+            worldline_candidate: false,
+            mcp_config_path: agent_home_dir.as_ref().map(|d| d.join("mcp.json")),
+            mcp_auth_path: agent_home_dir.as_ref().map(|d| d.join("mcp-auth.json")),
+            allow_loopback_mcp: allow_loopback_mcp(),
+            subagent: SubagentRuntimeConfig {
+                depth: task.depth,
+                events_dir,
+                terminal_id: Some(task.parent_terminal_id.clone()),
+                active_run_id: Some(task.run_id.clone()),
+                admission_timeout_ms: None,
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        UreqProviderClient::new(provider, auth.base_url, headers),
+    );
+    if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
+        let _ = engine.replay_existing();
+    }
+
+    let role_line = if task.read_only {
+        "Read-only research subagent: edits, bash, and network mutations are disabled."
+    } else {
+        "Background subagent for an independent subtask."
+    };
+    let child_prompt = format!(
+        "[Subagent {}: {role_line} Parent messages arrive as \"Parent message (seq N): ...\" user turns — follow redirections, answer questions in your result.]\n\n{}",
+        task.run_id, task.brief
+    );
+
+    let outcome = engine.run_prompt(&child_prompt, None, &mut |ev| {
+        if let EngineEvent::TextDelta(t) = ev {
+            print!("{t}");
+        }
+    });
+    if is_temp_bundle {
+        let _ = std::fs::remove_dir_all(&bundle_dir);
+    }
+
+    match outcome {
+        Ok(sum) if sum.status == "success" => emit_subagent_frame(SubagentResultFrame {
+            ok: true,
+            result: Some(truncate_utf8(&sum.final_text, MAX_SUBAGENT_RESULT_CHARS)),
+            error: None,
+        }),
+        Ok(sum) => emit_subagent_frame(SubagentResultFrame {
+            ok: false,
+            result: None,
+            error: Some(format!("settled: {}", sum.status)),
+        }),
+        Err(err) => emit_subagent_frame(SubagentResultFrame {
+            ok: false,
+            result: None,
+            error: Some(err),
+        }),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--subagent-task") {
+        let path = args.get(pos + 1).map(String::as_str).unwrap_or("");
+        return run_subagent_task(path);
+    }
     if args.iter().any(|a| a == "-p" || a == "--print") {
         return run_print_prompt(&args);
     }

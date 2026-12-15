@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::permissions::is_sensitive_path;
 use crate::skills::{is_under_root, is_valid_path_rule, match_path_rules};
 use crate::stall::GREP_NO_MATCHES_PREFIX;
+use crate::subagents::claims::subagent_mutation_block;
 use crate::tools::{ToolContext, ToolExecResult};
 
 pub const READ_CAP_BYTES: usize = 32 * 1024;
@@ -94,6 +95,11 @@ fn confine_write_path(ctx: &ToolContext, raw: &str) -> Result<(PathBuf, PathBuf)
                 "error: write path '{raw}' escapes project root via symlink"
             ));
         }
+    }
+    if let Some((ref dir, ref tid, ref self_id)) = ctx.subagent_claims_ctx
+        && let Some(err) = subagent_mutation_block(dir, tid, self_id.as_deref(), &ctx.cwd, &norm)
+    {
+        return Err(err);
     }
     Ok((root, norm))
 }

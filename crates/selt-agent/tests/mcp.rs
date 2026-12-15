@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use selt_agent::engine::{AgentConfig, AgentEngine};
+use selt_agent::engine::{AgentConfig, AgentEngine, SubagentRuntimeConfig};
 use selt_agent::mcp::client::{McpServerState, McpSession};
 use selt_agent::mcp::command::{McpSlash, format_mcp_presets, format_mcp_status, parse_mcp_slash};
 use selt_agent::mcp::config::{
@@ -762,6 +762,7 @@ fn agent_engine_mcp_auto_connect_and_approval_e2e() {
             mcp_config_path: Some(mcp_cfg.clone()),
             mcp_auth_path: None,
             allow_loopback_mcp: true,
+            subagent: SubagentRuntimeConfig::default(),
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },
@@ -812,6 +813,7 @@ fn agent_engine_mcp_auto_connect_and_approval_e2e() {
             mcp_config_path: Some(mcp_cfg.clone()),
             mcp_auth_path: None,
             allow_loopback_mcp: true,
+            subagent: SubagentRuntimeConfig::default(),
             approve_bash: Some(Arc::new(|target, _| {
                 assert_eq!(target, "MCP httpdemo/mutate");
                 false
@@ -863,6 +865,7 @@ fn agent_engine_mcp_auto_connect_and_approval_e2e() {
             mcp_config_path: Some(mcp_cfg),
             mcp_auth_path: None,
             allow_loopback_mcp: true,
+            subagent: SubagentRuntimeConfig::default(),
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },

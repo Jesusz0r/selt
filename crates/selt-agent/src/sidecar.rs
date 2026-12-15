@@ -133,4 +133,20 @@ impl SidecarWriter {
         obj.insert("requestId".into(), json!(request_id));
         self.emit(obj);
     }
+
+    pub fn emit_subagent_spawn(&self, run_id: &str, task_file: &str, user_requested: bool) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("subagent_spawn"));
+        obj.insert("runId".into(), json!(run_id));
+        obj.insert("taskFile".into(), json!(task_file));
+        obj.insert("userRequested".into(), json!(user_requested));
+        self.emit(obj);
+    }
+
+    pub fn emit_subagent_cancel(&self, run_id: &str) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("subagent_cancel"));
+        obj.insert("runId".into(), json!(run_id));
+        self.emit(obj);
+    }
 }

@@ -30,6 +30,7 @@ pub struct ToolContext {
     pub permission_rules: ProjectPermissionRules,
     pub cancel: Arc<AtomicBool>,
     pub approve_bash: Option<BashApprovalHook>,
+    pub subagent_claims_ctx: Option<(PathBuf, String, Option<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

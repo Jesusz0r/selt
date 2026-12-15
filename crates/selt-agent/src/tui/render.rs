@@ -91,8 +91,15 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
     } else {
         let matches = app.matching_slash();
         if !matches.is_empty() {
-            let max_rows = 8usize;
+            let max_rows = h.saturating_sub(8).clamp(3, 10);
             let sel = app.slash_index.min(matches.len() - 1);
+            if matches.len() > 1 {
+                overlay_lines.push(format!(
+                    "{DIM} {}/{} · ↑↓ navigate · Enter select · Esc close{RESET}",
+                    sel + 1,
+                    matches.len()
+                ));
+            }
             let start = sel
                 .saturating_sub(max_rows / 2)
                 .min(matches.len().saturating_sub(max_rows));

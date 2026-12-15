@@ -143,6 +143,7 @@ pub struct TuiApp {
     pub history_idx: Option<usize>,
     pub draft_backup: String,
     pub slash_index: usize,
+    pub picker_suppressed: bool,
 
     pub secret_prompt_for: Option<ProviderId>,
     pub choice: Option<ChoiceOverlay>,
@@ -181,6 +182,7 @@ impl TuiApp {
             history_idx: None,
             draft_backup: String::new(),
             slash_index: 0,
+            picker_suppressed: false,
             secret_prompt_for: None,
             choice: None,
             catalogs: BTreeMap::new(),
@@ -215,22 +217,53 @@ impl TuiApp {
         all_catalog_models(&self.catalogs)
     }
 
-    pub fn model_picker_rows(&self) -> Vec<SlashPickerItem> {
-        self.all_catalog_models()
+    fn catalog_model_rows(&self, models: Vec<CatalogModel>) -> Vec<SlashPickerItem> {
+        let active = self
+            .provider
+            .map(|p| format!("{}/{}", p.as_str(), self.model));
+        models
             .into_iter()
             .map(|m| {
                 let full = format!("{}/{}", m.provider.as_str(), m.id);
-                let hint = match m.name {
+                let base = match m.name {
                     Some(name) if name != m.id => name,
                     _ => m.provider.as_str().to_string(),
+                };
+                let description = if active.as_deref() == Some(full.as_str()) {
+                    format!("{base} (active)")
+                } else {
+                    base
                 };
                 SlashPickerItem {
                     submit: format!("/model {full}"),
                     name: full,
-                    description: hint,
+                    description,
                 }
             })
             .collect()
+    }
+
+    pub fn model_picker_rows(&self) -> Vec<SlashPickerItem> {
+        self.catalog_model_rows(self.all_catalog_models())
+    }
+
+    pub fn open_model_picker(&mut self, query: &str) {
+        let q = query.trim();
+        self.composer = if q.is_empty() {
+            "/models ".to_string()
+        } else {
+            format!("/models {q}")
+        };
+        self.cursor_chars = self.composer.chars().count();
+        self.picker_suppressed = false;
+        let rows = self.matching_slash();
+        let active = self
+            .provider
+            .map(|p| format!("{}/{}", p.as_str(), self.model));
+        self.slash_index = active
+            .as_deref()
+            .and_then(|cur| rows.iter().position(|r| r.name == cur))
+            .unwrap_or(0);
     }
 
     pub fn enqueue_prompt(&mut self, prompt: String) -> Result<usize, &'static str> {
@@ -250,36 +283,34 @@ impl TuiApp {
     }
 
     pub fn matching_slash(&self) -> Vec<SlashPickerItem> {
-        if self.secret_prompt_for.is_some() || self.choice.is_some() {
+        if self.secret_prompt_for.is_some() || self.choice.is_some() || self.picker_suppressed {
             return Vec::new();
         }
         let trimmed = self.composer.trim_start();
         if !trimmed.starts_with('/') {
             return Vec::new();
         }
-        if let Some(after) = trimmed.strip_prefix("/model ") {
-            let model_rows = self.model_picker_rows();
-            if !model_rows.is_empty() {
-                let rest = after.trim();
-                if rest.is_empty() {
-                    return model_rows;
-                }
-                let catalog = self.all_catalog_models();
-                return filter_catalog_models(&catalog, rest)
-                    .into_iter()
-                    .map(|m| {
-                        let full = format!("{}/{}", m.provider.as_str(), m.id);
-                        let hint = match m.name {
-                            Some(name) if name != m.id => name,
-                            _ => m.provider.as_str().to_string(),
-                        };
-                        SlashPickerItem {
-                            submit: format!("/model {full}"),
-                            name: full,
-                            description: hint,
-                        }
-                    })
-                    .collect();
+        let model_query = if trimmed == "/model" || trimmed == "/models" {
+            Some("")
+        } else if let Some(after) = trimmed.strip_prefix("/models ") {
+            let rest = after.trim();
+            let first = rest.split_whitespace().next().unwrap_or("");
+            if matches!(first, "refresh" | "reload") {
+                return Vec::new();
+            }
+            Some(rest)
+        } else {
+            trimmed.strip_prefix("/model ").map(str::trim)
+        };
+        if let Some(rest) = model_query {
+            let catalog = self.all_catalog_models();
+            if !catalog.is_empty() {
+                let models = if rest.is_empty() {
+                    catalog
+                } else {
+                    filter_catalog_models(&catalog, rest)
+                };
+                return self.catalog_model_rows(models);
             }
         }
         if let Some(after) = trimmed
@@ -454,6 +485,7 @@ impl TuiApp {
                 if !self.composer.is_empty() {
                     self.composer.clear();
                     self.cursor_chars = 0;
+                    self.picker_suppressed = false;
                     return TuiAction::None;
                 }
                 return TuiAction::Exit;
@@ -498,6 +530,7 @@ impl TuiApp {
                 }
                 self.composer = "/model ".to_string();
                 self.cursor_chars = self.composer.chars().count();
+                self.picker_suppressed = false;
                 let current_name = self
                     .provider
                     .map(|p| format!("{}/{}", p.as_str(), self.model));
@@ -569,6 +602,9 @@ impl TuiApp {
                     self.secret_prompt_for = None;
                     self.composer.clear();
                     self.cursor_chars = 0;
+                    self.picker_suppressed = false;
+                } else if !slash_matches.is_empty() {
+                    self.picker_suppressed = true;
                 }
             }
             TuiKey::Left => {
@@ -587,6 +623,7 @@ impl TuiApp {
                     self.composer.drain(byte_start..byte_end);
                     self.cursor_chars -= 1;
                     self.slash_index = 0;
+                    self.picker_suppressed = false;
                 }
             }
             TuiKey::Delete => {
@@ -596,6 +633,7 @@ impl TuiApp {
                     let byte_end = char_to_byte(&self.composer, self.cursor_chars + 1);
                     self.composer.drain(byte_start..byte_end);
                     self.slash_index = 0;
+                    self.picker_suppressed = false;
                 }
             }
             TuiKey::Char(ch) => self.insert_str(&ch.to_string()),
@@ -620,12 +658,20 @@ impl TuiApp {
                     let selected = slash_matches
                         .get(self.slash_index)
                         .unwrap_or(&slash_matches[0]);
-                    let picking_sub = selected.submit.contains(' ') && trimmed.contains(' ');
+                    if matches!(selected.submit.as_str(), "/models" | "/model")
+                        && trimmed != selected.name
+                        && !self.all_catalog_models().is_empty()
+                    {
+                        self.open_model_picker("");
+                        return TuiAction::None;
+                    }
+                    let picking_sub = selected.submit != selected.name;
                     if picking_sub || (!trimmed.contains(' ') && trimmed != selected.name) {
                         let cmd = selected.submit.clone();
                         self.composer.clear();
                         self.cursor_chars = 0;
                         self.slash_index = 0;
+                        self.picker_suppressed = false;
                         return TuiAction::RunSlash(cmd);
                     }
                 }
@@ -700,6 +746,7 @@ impl TuiApp {
         self.composer.insert_str(byte_idx, text);
         self.cursor_chars += text.chars().count();
         self.slash_index = 0;
+        self.picker_suppressed = false;
     }
 }
 

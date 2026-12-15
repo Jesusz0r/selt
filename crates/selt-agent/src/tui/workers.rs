@@ -9,7 +9,7 @@ use std::sync::mpsc;
 
 use crate::auth::AuthStore;
 use crate::catalog::{ModelInfo, find_catalog_model, load_provider_models};
-use crate::engine::{AgentConfig, AgentEngine, EngineEvent};
+use crate::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
 use crate::mcp::client::{McpServerReport, McpSession};
 use crate::mcp::config::{allow_loopback_mcp, load_mcp_configs};
 use crate::mcp::oauth::authenticate_mcp_server;
@@ -113,6 +113,13 @@ pub(super) fn spawn_turn_worker(
     let mcp_config_path = Some(mcp_ops::mcp_config_file_for(auth_store));
     let mcp_auth_path = Some(mcp_ops::mcp_auth_file_for(auth_store));
     let allow_loopback = allow_loopback_mcp();
+    let subagent = SubagentRuntimeConfig {
+        depth: 0,
+        events_dir: sidecar_dir.clone(),
+        terminal_id: terminal_id.clone(),
+        active_run_id: None,
+        admission_timeout_ms: None,
+    };
     let tx = bg_tx.clone();
 
     let req_seq = std::sync::atomic::AtomicU64::new(1);
@@ -172,6 +179,7 @@ pub(super) fn spawn_turn_worker(
                 mcp_config_path,
                 mcp_auth_path,
                 allow_loopback_mcp: allow_loopback,
+                subagent,
                 approve_bash: Some(approve_bash),
                 cancel,
             },

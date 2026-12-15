@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::{Value, json};
 
-use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent};
+use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
 use selt_agent::models::EffortLevel;
 use selt_agent::permissions::{PermissionDecision, evaluate_bash_permission};
 use selt_agent::projection::{
@@ -180,6 +180,7 @@ fn anthropic_messages_sse_e2e_verifies_edit_bash_sidecar_prefix_and_replay() {
             mcp_config_path: None,
             mcp_auth_path: None,
             allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },
@@ -298,6 +299,7 @@ fn openai_responses_e2e_triggers_no_quiet_wins_without_bash_check() {
             mcp_config_path: None,
             mcp_auth_path: None,
             allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },
@@ -341,6 +343,7 @@ fn tools_permissions_retry_and_anchored_projection_work_cleanly() {
         },
         cancel: Arc::new(AtomicBool::new(false)),
         approve_bash: None,
+        subagent_claims_ctx: None,
     };
 
     assert!(!execute_builtin_tool(&ctx, "read_file", &json!({ "path": "src/a.rs" })).is_error);
@@ -492,6 +495,7 @@ fn sse_trailing_comma_repair_max_tokens_refusal_and_utf8_overlay_bounds() {
             mcp_config_path: None,
             mcp_auth_path: None,
             allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },

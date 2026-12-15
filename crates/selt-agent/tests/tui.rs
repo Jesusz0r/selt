@@ -544,6 +544,63 @@ fn tui_model_and_models_live_catalog_parity() {
         TuiAction::RunSlash("/model openai/gpt-6.2-sol".into())
     );
 
+    // Bare `/models` opens navigable model rows; Down + Enter selects the next model.
+    app.composer.clear();
+    app.cursor_chars = 0;
+    for ch in "/models".chars() {
+        app.handle_key(TuiKey::Char(ch));
+    }
+    let bare_rows = app.matching_slash();
+    assert_eq!(bare_rows.len(), 2);
+    assert_eq!(bare_rows[0].name, "anthropic/claude-sonnet-5-5");
+    assert!(bare_rows[0].description.contains("(active)"));
+    assert_eq!(app.slash_index, 0);
+    app.handle_key(TuiKey::Down);
+    assert_eq!(app.slash_index, 1);
+    assert_eq!(
+        app.handle_key(TuiKey::Enter),
+        TuiAction::RunSlash("/model openai/gpt-6.2-sol".into())
+    );
+    assert!(app.composer.is_empty());
+
+    // Typing `/mod` shows `/model` and `/models` commands; selecting `/models` + Enter opens picker.
+    for ch in "/mod".chars() {
+        app.handle_key(TuiKey::Char(ch));
+    }
+    let cmd_rows = app.matching_slash();
+    let models_idx = cmd_rows
+        .iter()
+        .position(|r| r.name == "/models")
+        .expect("/models command should match /mod");
+    app.slash_index = models_idx;
+    assert_eq!(app.handle_key(TuiKey::Enter), TuiAction::None);
+    assert_eq!(app.composer, "/models ");
+    assert!(!app.matching_slash().is_empty());
+
+    // Filtering via `/models sol` narrows to `openai/gpt-6.2-sol`.
+    for ch in "sol".chars() {
+        app.handle_key(TuiKey::Char(ch));
+    }
+    assert_eq!(app.matching_slash()[0].name, "openai/gpt-6.2-sol");
+
+    // Esc suppresses picker until composer is edited.
+    assert_eq!(app.handle_key(TuiKey::Esc), TuiAction::None);
+    assert!(app.matching_slash().is_empty());
+    app.handle_key(TuiKey::Backspace);
+    assert!(!app.matching_slash().is_empty());
+
+    // `/models refresh` bypasses picker and submits directly on Enter.
+    app.composer.clear();
+    app.cursor_chars = 0;
+    for ch in "/models refresh".chars() {
+        app.handle_key(TuiKey::Char(ch));
+    }
+    assert!(app.matching_slash().is_empty());
+    assert_eq!(
+        app.handle_key(TuiKey::Enter),
+        TuiAction::RunSlash("/models refresh".into())
+    );
+
     // Switching updates provider, model, context_window, and clamps `Max` -> `High` per catalog.
     app.effort = EffortLevel::Max;
     assert_eq!(
