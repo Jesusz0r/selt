@@ -13,6 +13,7 @@ use selt_shared::permissions::{
 use serde_json::Value;
 
 use selt_agent::auth::{AuthStore, default_auth_path};
+use selt_agent::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
 use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
 use selt_agent::front_matter::{FrontMatterOpts, build_frozen_system};
 use selt_agent::mcp::config::allow_loopback_mcp;
@@ -203,15 +204,32 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
     let model = model_opt.unwrap_or_else(|| def.default_models.main.to_string());
     let protocol = provider_protocol(provider, &model, None);
     let session_id = uuid::Uuid::new_v4().to_string();
+    let cache_key = cache_identity_for(
+        &cache_session_seed(Some(&session_id)),
+        CacheRole::Main,
+        provider,
+        protocol,
+        &auth.base_url,
+    )
+    .map(|id| id.key);
     let headers = provider_headers(
         provider,
         &auth.token,
         &HeaderOptions {
-            env_name: auth.env_name,
-            account_id: None,
-            session_id: Some(session_id.clone()),
+            env_name: auth.env_name.clone(),
+            account_id: auth.account_id.clone(),
+            session_id: cache_key.clone(),
             protocol: Some(protocol),
+            codex_turn_state: None,
         },
+    );
+    let client = UreqProviderClient::new(provider, auth.base_url, headers).with_auth_refresh(
+        store,
+        auth.env_name,
+        cache_key,
+        protocol,
+        auth.account_id,
+        auth.expires_at,
     );
 
     let (user_agents_path, user_skill_dir) = default_user_paths();
@@ -245,7 +263,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },
-        UreqProviderClient::new(provider, auth.base_url, headers),
+        client,
     );
 
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
@@ -436,15 +454,32 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
     };
     let protocol = provider_protocol(provider, &task.model, None);
     let session_id = uuid::Uuid::new_v4().to_string();
+    let cache_key = cache_identity_for(
+        &cache_session_seed(Some(&session_id)),
+        CacheRole::Main,
+        provider,
+        protocol,
+        &auth.base_url,
+    )
+    .map(|id| id.key);
     let headers = provider_headers(
         provider,
         &auth.token,
         &HeaderOptions {
-            env_name: auth.env_name,
-            account_id: None,
-            session_id: Some(session_id.clone()),
+            env_name: auth.env_name.clone(),
+            account_id: auth.account_id.clone(),
+            session_id: cache_key.clone(),
             protocol: Some(protocol),
+            codex_turn_state: None,
         },
+    );
+    let client = UreqProviderClient::new(provider, auth.base_url, headers).with_auth_refresh(
+        store,
+        auth.env_name,
+        cache_key,
+        protocol,
+        auth.account_id,
+        auth.expires_at,
     );
     let (user_agents_path, user_skill_dir) = default_user_paths();
     let explicit_bundle = session_bundle_dir_from_env();
@@ -498,7 +533,7 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },
-        UreqProviderClient::new(provider, auth.base_url, headers),
+        client,
     );
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
         let _ = engine.replay_existing();

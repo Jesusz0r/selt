@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::providers::{
-    HeaderOptions, ProviderId, SUPPORTED_PROVIDERS, provider_definition, provider_headers,
+    AUTH_PROVIDER_ORDER, HeaderOptions, ProviderId, provider_definition, provider_headers,
 };
 
 pub const ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED: &str = "anthropic subscription login is not supported — run /login anthropic key or set ANTHROPIC_API_KEY";
+pub const OAUTH_EXPIRE_MARGIN_MS: u64 = 300_000;
 
 /// Stored credential shape matching `~/.selt/agent/auth.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,9 +29,19 @@ pub enum StoredCredential {
     Oauth {
         access: String,
         refresh: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "expires",
+            alias = "expires_at",
+            skip_serializing_if = "Option::is_none"
+        )]
         expires_at: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "accountId",
+            alias = "account_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         account_id: Option<String>,
         #[serde(flatten)]
         extra: BTreeMap<String, Value>,
@@ -59,16 +70,28 @@ impl StoredCredential {
                 if access.is_empty() || refresh.is_empty() {
                     return None;
                 }
-                let expires_at = obj.get("expires_at").and_then(Value::as_u64);
+                let expires_at = obj
+                    .get("expires")
+                    .or_else(|| obj.get("expires_at"))
+                    .and_then(Value::as_u64);
                 let account_id = obj
-                    .get("account_id")
+                    .get("accountId")
+                    .or_else(|| obj.get("account_id"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 let extra = extra_fields(
                     obj,
-                    &["type", "access", "refresh", "expires_at", "account_id"],
+                    &[
+                        "type",
+                        "access",
+                        "refresh",
+                        "expires",
+                        "expires_at",
+                        "accountId",
+                        "account_id",
+                    ],
                 );
                 Some(Self::Oauth {
                     access: access.to_string(),
@@ -110,12 +133,20 @@ pub struct ResolvedAuth {
     pub token: String,
     pub source: CredentialSource,
     pub env_name: Option<String>,
+    pub account_id: Option<String>,
+    pub expires_at: Option<u64>,
     pub base_url: String,
     pub headers: BTreeMap<String, String>,
 }
 
-/// Resolve the default host auth store path (`~/.selt/agent/auth.json`).
+/// Resolve the default host auth store path (`SELT_AUTH_PATH` or `~/.selt/agent/auth.json`).
 pub fn default_auth_path() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("SELT_AUTH_PATH") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
     let home = std::env::var_os("HOME")?;
     if home.is_empty() {
         return None;
@@ -236,21 +267,33 @@ impl AuthStore {
                         CredentialSource::ApiKey,
                         None,
                         None,
+                        None,
+                        None,
                         &env_lookup,
                     ));
                 }
                 StoredCredential::Oauth {
-                    access, account_id, ..
+                    access,
+                    expires_at,
+                    account_id,
+                    extra,
+                    ..
                 } => {
                     if provider == ProviderId::Anthropic {
                         subscription_rejected = true;
                     } else {
+                        let stored_api_url = extra
+                            .get("apiUrl")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
                         return Ok(build_resolved(
                             provider,
                             access,
                             CredentialSource::Oauth,
                             None,
                             account_id,
+                            expires_at,
+                            stored_api_url,
                             &env_lookup,
                         ));
                     }
@@ -268,6 +311,8 @@ impl AuthStore {
                         CredentialSource::Env,
                         Some((*env_key).to_string()),
                         None,
+                        None,
+                        None,
                         &env_lookup,
                     ));
                 }
@@ -283,13 +328,49 @@ impl AuthStore {
         ))
     }
 
+    /// Resolve credentials, refreshing an OAuth token proactively when expired (or when `force_refresh`
+    /// is set after HTTP 401) under a cross-process lock file (`v0.1.80:auth/oauth.ts`).
+    pub fn resolve_or_refresh_credential<F>(
+        &self,
+        provider: ProviderId,
+        env_lookup: F,
+        force_refresh: bool,
+    ) -> Result<ResolvedAuth, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let resolved = self.resolve_credential(provider, &env_lookup)?;
+        if resolved.source != CredentialSource::Oauth {
+            return Ok(resolved);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let expired = resolved.expires_at.is_some_and(|exp| now >= exp);
+        if !force_refresh && !expired {
+            return Ok(resolved);
+        }
+        let _lock = AuthFileLock::acquire(&self.path);
+        // Re-read under lock in case another process already refreshed it.
+        if !force_refresh
+            && let Ok(rechecked) = self.resolve_credential(provider, &env_lookup)
+            && rechecked.source == CredentialSource::Oauth
+            && rechecked.expires_at.is_none_or(|exp| now < exp)
+        {
+            return Ok(rechecked);
+        }
+        crate::oauth::refresh_oauth_token(&self.path, provider)?;
+        self.resolve_credential(provider, &env_lookup)
+    }
+
     pub fn first_authenticated_provider<F>(&self, env_lookup: F) -> Option<ProviderId>
     where
         F: Fn(&str) -> Option<String>,
     {
         // Stored credentials win globally over ambient env so a leftover env key never masks login.
         if let AuthReadResult::Ok(map) = self.read() {
-            for id in SUPPORTED_PROVIDERS {
+            for id in AUTH_PROVIDER_ORDER {
                 if let Some(entry) = map.get(id.as_str())
                     && let Some(cred) = StoredCredential::parse(entry)
                     && !(id == ProviderId::Anthropic
@@ -299,7 +380,7 @@ impl AuthStore {
                 }
             }
         }
-        for id in SUPPORTED_PROVIDERS {
+        for id in AUTH_PROVIDER_ORDER {
             let def = provider_definition(id);
             if def
                 .env_keys
@@ -313,12 +394,68 @@ impl AuthStore {
     }
 }
 
+struct AuthFileLock {
+    lock_path: PathBuf,
+}
+
+impl AuthFileLock {
+    fn acquire(auth_path: &Path) -> Option<Self> {
+        let lock_path = PathBuf::from(format!("{}.lock", auth_path.display()));
+        if let Some(parent) = lock_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        for _ in 0..40 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Some(Self { lock_path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Break stale lock older than 15 seconds.
+                    if let Ok(meta) = fs::metadata(&lock_path)
+                        && let Ok(mod_t) = meta.modified()
+                        && mod_t.elapsed().is_ok_and(|d| d.as_secs() >= 15)
+                    {
+                        let _ = fs::remove_file(&lock_path);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for AuthFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn validated_copilot_api_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "githubcopilot.com" || host.ends_with(".githubcopilot.com") {
+        Some(raw.trim().trim_end_matches('/').to_string())
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_resolved<F>(
     provider: ProviderId,
     token: String,
     source: CredentialSource,
     env_name: Option<String>,
     account_id: Option<String>,
+    expires_at: Option<u64>,
+    stored_api_url: Option<String>,
     env_lookup: &F,
 ) -> ResolvedAuth
 where
@@ -330,12 +467,22 @@ where
         .and_then(env_lookup)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if provider == ProviderId::GithubCopilot {
+                stored_api_url
+                    .as_deref()
+                    .and_then(validated_copilot_api_url)
+            } else {
+                None
+            }
+        })
         .unwrap_or_else(|| def.base_url.to_string());
     let opts = HeaderOptions {
         env_name: env_name.clone(),
-        account_id,
+        account_id: account_id.clone(),
         session_id: None,
         protocol: None,
+        codex_turn_state: None,
     };
     let headers = provider_headers(provider, &token, &opts);
     ResolvedAuth {
@@ -343,6 +490,8 @@ where
         token,
         source,
         env_name,
+        account_id,
+        expires_at,
         base_url,
         headers,
     }

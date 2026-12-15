@@ -60,6 +60,19 @@ pub const SUPPORTED_PROVIDERS: [ProviderId; 9] = [
     ProviderId::OpenCodeZen,
 ];
 
+/// Canonical authentication discovery order (`v0.1.80:auth/providers/index.ts`).
+pub const AUTH_PROVIDER_ORDER: [ProviderId; 9] = [
+    ProviderId::Anthropic,
+    ProviderId::OpenAiCodex,
+    ProviderId::GithubCopilot,
+    ProviderId::OpenAi,
+    ProviderId::Xai,
+    ProviderId::Google,
+    ProviderId::OpenRouter,
+    ProviderId::OpenCodeGo,
+    ProviderId::OpenCodeZen,
+];
+
 impl ProviderId {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -137,6 +150,7 @@ pub struct HeaderOptions {
     pub account_id: Option<String>,
     pub session_id: Option<String>,
     pub protocol: Option<ProviderProtocol>,
+    pub codex_turn_state: Option<String>,
 }
 
 /// Strip optional `provider/` prefix to recover the bare model leaf.
@@ -226,7 +240,7 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
         },
         ProviderId::GithubCopilot => ProviderDefinition {
             id,
-            base_url: "https://api.githubcopilot.com",
+            base_url: "https://api.individual.githubcopilot.com",
             base_env: None,
             env_keys: &[],
             default_models: DefaultModels {
@@ -356,13 +370,7 @@ pub fn provider_protocol(
             Some(eps) if eps.contains(&"/v1/messages") => ProviderProtocol::AnthropicMessages,
             _ => ProviderProtocol::OpenAiCompletions,
         },
-        ProviderId::Google => {
-            if supported_endpoints.is_some_and(|eps| eps.contains(&"/generateContent")) {
-                ProviderProtocol::GoogleGenerate
-            } else {
-                ProviderProtocol::OpenAiCompletions
-            }
-        }
+        ProviderId::Google => ProviderProtocol::OpenAiCompletions,
         ProviderId::OpenCodeGo => opencode_endpoint_protocol(supported_endpoints.unwrap_or(&[]))
             .unwrap_or_else(|| {
                 if model_leaf(model).starts_with("minimax-") {
@@ -491,10 +499,16 @@ pub fn provider_headers(
             {
                 headers.insert("chatgpt-account-id".to_string(), account);
             }
+            if let Some(session_id) = opts.session_id.as_deref().filter(|s| !s.is_empty()) {
+                headers.insert("session-id".to_string(), session_id.to_string());
+                headers.insert("x-client-request-id".to_string(), session_id.to_string());
+            }
+            if let Some(turn_state) = opts.codex_turn_state.as_deref().filter(|s| !s.is_empty()) {
+                headers.insert("x-codex-turn-state".to_string(), turn_state.to_string());
+            }
         }
         ProviderId::GithubCopilot => {
             headers.insert("authorization".to_string(), format!("Bearer {token}"));
-            headers.insert("accept".to_string(), "application/json".to_string());
             headers.insert(
                 "user-agent".to_string(),
                 "GitHubCopilotChat/0.35.0".to_string(),
@@ -508,11 +522,19 @@ pub fn provider_headers(
                 "copilot-integration-id".to_string(),
                 "vscode-chat".to_string(),
             );
+            if opts.protocol == Some(ProviderProtocol::AnthropicMessages) {
+                headers.insert(
+                    "anthropic-version".to_string(),
+                    ANTHROPIC_VERSION.to_string(),
+                );
+            }
         }
         ProviderId::Xai => {
             headers.insert("authorization".to_string(), format!("Bearer {token}"));
             headers.insert("user-agent".to_string(), "selt-agent-core/1".to_string());
-            if let Some(conv) = opts.session_id.as_deref().filter(|s| !s.is_empty()) {
+            if opts.protocol == Some(ProviderProtocol::OpenAiCompletions)
+                && let Some(conv) = opts.session_id.as_deref().filter(|s| !s.is_empty())
+            {
                 headers.insert("x-grok-conv-id".to_string(), conv.to_string());
             }
         }
@@ -549,6 +571,12 @@ pub fn provider_headers(
             headers.insert("authorization".to_string(), format!("Bearer {token}"));
             headers.insert("user-agent".to_string(), "selt-agent-core/1".to_string());
         }
+    }
+    if opts.protocol == Some(ProviderProtocol::GoogleGenerate) {
+        headers.remove("authorization");
+        headers.remove("x-api-key");
+        headers.remove("anthropic-version");
+        headers.insert("x-goog-api-key".to_string(), token.to_string());
     }
     headers
 }

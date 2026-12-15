@@ -115,8 +115,11 @@ pub fn generate_pkce() -> PkcePair {
     }
 }
 
-/// Allow test loopback URL overrides ONLY when targeting localhost/127.0.0.1/::1 over HTTP.
+/// Allow test loopback URL overrides ONLY when `SELT_CORE_TEST=1` and targeting loopback HTTP.
 pub fn test_loopback_override(env_name: &str) -> Option<String> {
+    if std::env::var("SELT_CORE_TEST").as_deref() != Ok("1") {
+        return None;
+    }
     let raw = std::env::var(env_name).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -169,10 +172,11 @@ pub fn token_url(provider: ProviderId) -> String {
     }
 }
 
-pub fn parse_oauth_token(
+pub fn parse_oauth_token_with_fallback(
     payload: &Value,
     current_ms: u64,
     require_refresh: bool,
+    previous_refresh: Option<&str>,
 ) -> Result<ParsedOauthToken, String> {
     let obj = payload
         .as_object()
@@ -193,18 +197,33 @@ pub fn parse_oauth_token(
     let refresh = match refresh {
         Some(r) => r,
         None if require_refresh => return Err("token response missing refresh_token".to_string()),
-        None => access.clone(),
+        None => previous_refresh
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| access.clone()),
     };
     let expires_in_secs = obj
         .get("expires_in")
         .and_then(Value::as_u64)
         .filter(|&s| s > 0)
         .unwrap_or(3600);
+    let raw_expires = current_ms.saturating_add(expires_in_secs.saturating_mul(1_000));
+    let expires_at = raw_expires
+        .saturating_sub(crate::auth::OAUTH_EXPIRE_MARGIN_MS)
+        .max(current_ms);
     Ok(ParsedOauthToken {
         access,
         refresh,
-        expires_at: current_ms.saturating_add(expires_in_secs.saturating_mul(1_000)),
+        expires_at,
     })
+}
+
+pub fn parse_oauth_token(
+    payload: &Value,
+    current_ms: u64,
+    require_refresh: bool,
+) -> Result<ParsedOauthToken, String> {
+    parse_oauth_token_with_fallback(payload, current_ms, require_refresh, None)
 }
 
 pub fn parse_device_code(payload: &Value) -> Result<ParsedDeviceCode, String> {
@@ -270,11 +289,22 @@ pub fn parse_copilot_session(payload: &Value) -> Option<ParsedCopilotSession> {
         .map(str::trim)
         .filter(|s| !s.is_empty())?
         .to_string();
+    let now = now_ms();
     let expires_at = obj
-        .get("expires_at")
+        .get("refresh_in")
         .and_then(Value::as_u64)
-        .map(|s| if s < 1_000_000_000_000 { s * 1_000 } else { s })
-        .unwrap_or_else(|| now_ms().saturating_add(1_800_000));
+        .filter(|&s| s > 0)
+        .map(|s| now.saturating_add(s.saturating_mul(1_000)))
+        .or_else(|| {
+            obj.get("expires_at")
+                .and_then(Value::as_u64)
+                .map(|s| if s < 1_000_000_000_000 { s * 1_000 } else { s })
+                .map(|ms| {
+                    ms.saturating_sub(crate::auth::OAUTH_EXPIRE_MARGIN_MS)
+                        .max(now)
+                })
+        })
+        .unwrap_or_else(|| now.saturating_add(25 * 60 * 1_000));
     let api_url = obj
         .get("endpoints")
         .and_then(Value::as_object)
@@ -301,11 +331,18 @@ pub fn persist_oauth(
         return Err(ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED.to_string());
     }
     let account_id = if provider == ProviderId::OpenAiCodex {
-        extract_codex_account_id(&parsed.access).or_else(|| {
-            extra
-                .remove("accountId")
-                .and_then(|v| v.as_str().map(String::from))
-        })
+        extract_codex_account_id(&parsed.access)
+            .or_else(|| {
+                extra
+                    .get("idToken")
+                    .and_then(Value::as_str)
+                    .and_then(extract_codex_account_id)
+            })
+            .or_else(|| {
+                extra
+                    .remove("accountId")
+                    .and_then(|v| v.as_str().map(String::from))
+            })
     } else {
         None
     };
@@ -498,7 +535,10 @@ pub fn refresh_oauth_token(auth_path: &Path, provider: ProviderId) -> Result<(),
             if !(200..300).contains(&status) {
                 return Err(format!("OpenAI Codex refresh failed (HTTP {status})"));
             }
-            parse_oauth_token(&val, now_ms(), true)?
+            if let Some(id_tok) = val.get("id_token").and_then(Value::as_str) {
+                extra.insert("idToken".into(), Value::String(id_tok.to_string()));
+            }
+            parse_oauth_token_with_fallback(&val, now_ms(), true, Some(&refresh))?
         }
         ProviderId::Xai => {
             let (status, val) = post_form_json(
@@ -512,7 +552,7 @@ pub fn refresh_oauth_token(auth_path: &Path, provider: ProviderId) -> Result<(),
             if !(200..300).contains(&status) {
                 return Err(format!("xAI refresh failed (HTTP {status})"));
             }
-            parse_oauth_token(&val, now_ms(), false)?
+            parse_oauth_token_with_fallback(&val, now_ms(), false, Some(&refresh))?
         }
         ProviderId::GithubCopilot => {
             let session = exchange_github_copilot_token(&refresh)?;
@@ -546,14 +586,27 @@ mod tests {
         assert_ne!(pkce.verifier, pkce.challenge);
 
         let tok = parse_oauth_token(
-            &json!({"access_token":"at","refresh_token":"rt","expires_in":120}),
+            &json!({"access_token":"at","refresh_token":"rt","expires_in":600}),
             1_000,
             true,
         )
         .unwrap();
         assert_eq!(tok.access, "at");
         assert_eq!(tok.refresh, "rt");
-        assert_eq!(tok.expires_at, 121_000);
+        assert_eq!(
+            tok.expires_at,
+            1_000 + 600_000 - crate::auth::OAUTH_EXPIRE_MARGIN_MS
+        );
+
+        // Omitting refresh_token on xAI refresh retains previous_refresh instead of clobbering.
+        let xai_refreshed = parse_oauth_token_with_fallback(
+            &json!({"access_token":"new-at","expires_in":600}),
+            1_000,
+            false,
+            Some("keep-refresh"),
+        )
+        .unwrap();
+        assert_eq!(xai_refreshed.refresh, "keep-refresh");
 
         assert!(parse_oauth_token(&json!({"access_token":"at"}), 1_000, true).is_err());
         let dev = parse_device_code(&json!({

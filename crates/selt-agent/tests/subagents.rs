@@ -399,7 +399,7 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
                 })],
                 stop_reason: StopReason::ToolUse,
                 usage: ResponseUsage {
-                    input_tokens: Some(100),
+                    uncached_input_tokens: Some(100),
                     output_tokens: 10,
                     ..Default::default()
                 },
@@ -413,7 +413,7 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
                 })],
                 stop_reason: StopReason::ToolUse,
                 usage: ResponseUsage {
-                    input_tokens: Some(120),
+                    uncached_input_tokens: Some(120),
                     output_tokens: 10,
                     ..Default::default()
                 },
@@ -422,7 +422,7 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
                 blocks: vec![json!({"type": "text", "text": "Spawned and messaged bg-1."})],
                 stop_reason: StopReason::EndTurn,
                 usage: ResponseUsage {
-                    input_tokens: Some(140),
+                    uncached_input_tokens: Some(140),
                     output_tokens: 10,
                     ..Default::default()
                 },

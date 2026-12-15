@@ -101,8 +101,15 @@ pub fn context_catalog_key(provider: ProviderId, model: &str) -> String {
 
 fn catalog_provider_id(provider: ProviderId) -> &'static str {
     match provider {
-        ProviderId::OpenAiCodex => "openai",
+        ProviderId::OpenAiCodex | ProviderId::GithubCopilot => "openai",
         other => other.as_str(),
+    }
+}
+
+fn context_catalog_provider_id(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::OpenCodeGo | ProviderId::OpenCodeZen => "opencode",
+        other => catalog_provider_id(other),
     }
 }
 
@@ -134,11 +141,36 @@ pub fn parse_models_dev_catalog(db: &Value, looked_up_at: &str) -> RateCatalog {
 
     let mut out = RateCatalog::default();
     for provider in SUPPORTED_PROVIDERS {
-        let Some(models_obj) = root
+        let context_models = root
+            .get(context_catalog_provider_id(provider))
+            .and_then(|c| c.get("models"))
+            .and_then(Value::as_object);
+        let rate_models = root
             .get(catalog_provider_id(provider))
             .and_then(|c| c.get("models"))
-            .and_then(Value::as_object)
-        else {
+            .and_then(Value::as_object);
+        if let Some(ctx_obj) = context_models {
+            for (model, entry) in ctx_obj {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                if let Some(ctx) = obj
+                    .get("limit")
+                    .and_then(|l| l.get("context"))
+                    .and_then(Value::as_u64)
+                    .and_then(|c| u32::try_from(c).ok())
+                    .filter(|&c| c > 0 && c <= 10_000_000)
+                {
+                    out.contexts
+                        .insert(context_catalog_key(provider, model), ctx);
+                }
+                if let Some(reasoning) = obj.get("reasoning").and_then(Value::as_bool) {
+                    out.reasoning
+                        .insert(context_catalog_key(provider, model), reasoning);
+                }
+            }
+        }
+        let Some(models_obj) = rate_models else {
             continue;
         };
         for (model, entry) in models_obj {
@@ -153,11 +185,13 @@ pub fn parse_models_dev_catalog(db: &Value, looked_up_at: &str) -> RateCatalog {
                 .filter(|&c| c > 0 && c <= 10_000_000)
             {
                 out.contexts
-                    .insert(context_catalog_key(provider, model), ctx);
+                    .entry(context_catalog_key(provider, model))
+                    .or_insert(ctx);
             }
             if let Some(reasoning) = obj.get("reasoning").and_then(Value::as_bool) {
                 out.reasoning
-                    .insert(context_catalog_key(provider, model), reasoning);
+                    .entry(context_catalog_key(provider, model))
+                    .or_insert(reasoning);
             }
             let Some(cost) = obj.get("cost").and_then(Value::as_object) else {
                 continue;

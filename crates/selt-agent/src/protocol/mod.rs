@@ -4,3 +4,4 @@ pub mod client;
 pub mod request;
 pub mod sse;
 pub mod wire;
+mod wire_compat;

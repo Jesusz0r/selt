@@ -241,7 +241,7 @@ fn providers_endpoints_codex_jwt_and_model_efforts() {
     );
     assert_eq!(
         fallback_context_window(ProviderId::Anthropic, "claude-haiku-5-5"),
-        ANTHROPIC_DEFAULT_CONTEXT_WINDOW
+        ANTHROPIC_HAIKU_CONTEXT_WINDOW
     );
     assert_eq!(
         fallback_context_window(ProviderId::Anthropic, "claude-haiku-4-5"),

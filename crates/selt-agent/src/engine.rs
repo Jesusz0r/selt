@@ -1,7 +1,7 @@
 //! Core agent turn loop (`v0.1.80:agent-core/main.ts`), steering queue,
 //! bounded concurrent wave execution, `[meter]` accounting, and settle gates.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,9 @@ use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::{Value, json};
 
 use crate::cache::CacheUsageTracker;
+use crate::cache_policy::{
+    CacheRole, cache_identity_for, cache_session_seed, resolve_route_cache_flags,
+};
 use crate::compaction::PROTECT_TURNS;
 use crate::engine_subagents::{
     connect_prompt_mcp_servers, drain_child_inbox_turns, execute_message_subagent,
@@ -24,7 +27,7 @@ use crate::projection::{
 };
 use crate::protocol::client::ProviderTransport;
 use crate::protocol::wire::{StopReason, StreamDelta, TurnRequestParams};
-use crate::providers::{ProviderId, ProviderProtocol, provider_protocol};
+use crate::providers::{ProviderId, ProviderProtocol, provider_definition, provider_protocol};
 use crate::quiet_wins::{PauseTurnTracker, ToolOutcomeRecord, apply_no_quiet_wins};
 use crate::reclaim::{ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
 use crate::session::{
@@ -46,35 +49,7 @@ use crate::tools::{
     execute_builtin_tool,
 };
 
-pub const MAX_STEERING_QUEUE: usize = 16;
-
-/// FIFO steering queue capped at 16 queued prompts (`v0.1.80` contract).
-#[derive(Debug, Default, Clone)]
-pub struct SteeringQueue {
-    items: VecDeque<String>,
-}
-
-impl SteeringQueue {
-    pub fn push(&mut self, msg: String) -> Result<(), String> {
-        if self.items.len() >= MAX_STEERING_QUEUE {
-            return Err("steering queue is full (max 16)".to_string());
-        }
-        self.items.push_back(msg);
-        Ok(())
-    }
-
-    pub fn drain_all(&mut self) -> Vec<String> {
-        self.items.drain(..).collect()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-}
+pub use crate::engine_subagents::{MAX_STEERING_QUEUE, SteeringQueue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
@@ -286,6 +261,19 @@ impl<T: ProviderTransport> AgentEngine<T> {
             .map(|d| (d.name.to_string(), d.schema.clone()))
             .collect();
 
+        let cache_seed = cache_session_seed(Some(&self.config.session_id));
+        let route_url = self
+            .transport
+            .base_url()
+            .unwrap_or_else(|| provider_definition(self.config.provider).base_url)
+            .to_string();
+        let cache_identity = cache_identity_for(
+            &cache_seed,
+            CacheRole::Main,
+            self.config.provider,
+            protocol,
+            &route_url,
+        );
         let mut stall = StallMonitor::new();
         let mut pause_tracker = PauseTurnTracker::new();
         let mut outcomes: Vec<ToolOutcomeRecord> = Vec::new();
@@ -338,7 +326,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
 
             let projected = project_request_messages(&self.history, &self.overlays);
+            let cache_flags = resolve_route_cache_flags(
+                self.transport.cache_gate(),
+                self.config.provider,
+                protocol,
+                &route_url,
+                &self.config.model,
+            );
             let params = TurnRequestParams {
+                provider: self.config.provider,
                 protocol,
                 model: &self.config.model,
                 system: &self.system,
@@ -349,6 +345,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 effort_control,
                 session_id: &self.config.session_id,
                 include_anthropic_web_search,
+                read_only: self.config.read_only,
+                cache_identity: cache_identity.as_ref(),
+                anthropic_cache_markers: cache_flags.anthropic_cache_markers,
+                prompt_cache_key: cache_flags.prompt_cache_key,
+                prompt_cache_options: cache_flags.prompt_cache_options,
+                prompt_cache_breakpoints: cache_flags.prompt_cache_breakpoints,
             };
 
             let response = self.transport.stream_turn(
@@ -361,10 +363,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 },
             )?;
             turns += 1;
-            last_billed = response.usage.input_tokens;
+            let total_in = response.usage.total_input_tokens();
+            last_billed = total_in;
             self.usage_tracker.record_main(
                 &self.config.model,
-                response.usage.input_tokens,
+                total_in,
                 response.usage.output_tokens,
                 response.usage.cache_read_tokens,
             );
@@ -667,7 +670,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 .unwrap_or_else(|| "--".to_string());
             let meter = format!(
                 "[meter] turn {turns} · in={} out={} · cache {share_str}",
-                response.usage.input_tokens.unwrap_or(0),
+                response.usage.total_input_tokens().unwrap_or(0),
                 response.usage.output_tokens,
             );
             on_event(EngineEvent::Meter(meter.clone()));

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use crate::auth::AuthStore;
+use crate::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
 use crate::catalog::{ModelInfo, find_catalog_model, load_provider_models};
 use crate::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
 use crate::mcp::client::{McpServerReport, McpSession};
@@ -141,6 +142,7 @@ pub(super) fn spawn_turn_worker(
         r_rx.recv().unwrap_or(false)
     });
 
+    let auth_store_bg = auth_store.clone();
     *worker_handle = Some(std::thread::spawn(move || {
         let endpoint_refs: Vec<&str> = cached_endpoints.iter().map(String::as_str).collect();
         let proto = provider_protocol(
@@ -148,15 +150,32 @@ pub(super) fn spawn_turn_worker(
             &model,
             (!endpoint_refs.is_empty()).then_some(endpoint_refs.as_slice()),
         );
+        let cache_key = cache_identity_for(
+            &cache_session_seed(Some(&session_id)),
+            CacheRole::Main,
+            provider,
+            proto,
+            &auth.base_url,
+        )
+        .map(|id| id.key);
         let headers = provider_headers(
             provider,
             &auth.token,
             &HeaderOptions {
-                env_name: auth.env_name,
-                account_id: None,
-                session_id: Some(session_id.clone()),
+                env_name: auth.env_name.clone(),
+                account_id: auth.account_id.clone(),
+                session_id: cache_key.clone(),
                 protocol: Some(proto),
+                codex_turn_state: None,
             },
+        );
+        let client = UreqProviderClient::new(provider, auth.base_url, headers).with_auth_refresh(
+            auth_store_bg,
+            auth.env_name,
+            cache_key,
+            proto,
+            auth.account_id,
+            auth.expires_at,
         );
         let mut engine = AgentEngine::new(
             AgentConfig {
@@ -183,7 +202,7 @@ pub(super) fn spawn_turn_worker(
                 approve_bash: Some(approve_bash),
                 cancel,
             },
-            UreqProviderClient::new(provider, auth.base_url, headers),
+            client,
         );
         let _ = engine.replay_existing();
         let res = engine

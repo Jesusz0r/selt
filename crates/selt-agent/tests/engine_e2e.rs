@@ -318,7 +318,10 @@ fn openai_responses_e2e_triggers_no_quiet_wins_without_bash_check() {
 
     let reqs = captured.lock().unwrap();
     assert_eq!(reqs[0]["input"][0]["role"], "developer");
-    assert_eq!(reqs[0]["prompt_cache_key"], "sess-openai-1");
+    assert_eq!(reqs[0]["store"], false);
+    assert_eq!(reqs[0]["include"], json!(["reasoning.encrypted_content"]));
+    // Custom/loopback OpenAI base URL does not claim direct api.openai.com cache policy.
+    assert!(reqs[0].get("prompt_cache_key").is_none());
 }
 
 #[test]

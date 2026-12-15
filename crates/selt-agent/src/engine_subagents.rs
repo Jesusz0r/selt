@@ -403,3 +403,33 @@ pub(crate) fn prepare_mcp_tool_call(
         Err(err) => Err(ToolExecResult::refused(err)),
     }
 }
+
+pub const MAX_STEERING_QUEUE: usize = 16;
+
+/// FIFO steering queue capped at 16 queued prompts (`v0.1.80` contract).
+#[derive(Debug, Default, Clone)]
+pub struct SteeringQueue {
+    items: std::collections::VecDeque<String>,
+}
+
+impl SteeringQueue {
+    pub fn push(&mut self, msg: String) -> Result<(), String> {
+        if self.items.len() >= MAX_STEERING_QUEUE {
+            return Err("steering queue is full (max 16)".to_string());
+        }
+        self.items.push_back(msg);
+        Ok(())
+    }
+
+    pub fn drain_all(&mut self) -> Vec<String> {
+        self.items.drain(..).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+}

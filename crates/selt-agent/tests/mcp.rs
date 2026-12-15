@@ -667,7 +667,7 @@ fn tool_use_resp(calls: Vec<(&str, &str, Value)>) -> ModelResponse {
             .collect(),
         stop_reason: StopReason::ToolUse,
         usage: ResponseUsage {
-            input_tokens: Some(100),
+            uncached_input_tokens: Some(100),
             output_tokens: 20,
             ..Default::default()
         },
@@ -679,7 +679,7 @@ fn text_resp(text: &str) -> ModelResponse {
         blocks: vec![json!({"type": "text", "text": text})],
         stop_reason: StopReason::EndTurn,
         usage: ResponseUsage {
-            input_tokens: Some(120),
+            uncached_input_tokens: Some(120),
             output_tokens: 10,
             ..Default::default()
         },

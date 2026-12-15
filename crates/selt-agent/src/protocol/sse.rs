@@ -3,6 +3,8 @@
 use std::io::BufRead;
 
 pub const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SSE_EVENT_COUNT: usize = 32_768;
+pub const MAX_SSE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseFrame {
@@ -10,12 +12,15 @@ pub struct SseFrame {
     pub data: String,
 }
 
-/// Read SSE frames from a buffered reader, enforcing a 4 MiB event size bound.
+/// Read SSE frames from a buffered reader, enforcing event size, event count, and total payload bounds.
 pub struct SseReader<R> {
     reader: R,
     line_buf: String,
     event_name: Option<String>,
     data_buf: String,
+    event_count: usize,
+    total_payload_bytes: usize,
+    saw_done: bool,
 }
 
 impl<R: BufRead> SseReader<R> {
@@ -25,7 +30,37 @@ impl<R: BufRead> SseReader<R> {
             line_buf: String::new(),
             event_name: None,
             data_buf: String::new(),
+            event_count: 0,
+            total_payload_bytes: 0,
+            saw_done: false,
         }
+    }
+
+    pub fn saw_done(&self) -> bool {
+        self.saw_done
+    }
+
+    fn emit_frame(
+        &mut self,
+        event: Option<String>,
+        data: String,
+    ) -> Result<Option<SseFrame>, String> {
+        if data.trim() == "[DONE]" {
+            self.saw_done = true;
+            return Ok(None);
+        }
+        self.event_count = self.event_count.saturating_add(1);
+        if self.event_count > MAX_SSE_EVENT_COUNT {
+            return Err(format!(
+                "SSE stream exceeded {} event limit",
+                MAX_SSE_EVENT_COUNT
+            ));
+        }
+        self.total_payload_bytes = self.total_payload_bytes.saturating_add(data.len());
+        if self.total_payload_bytes > MAX_SSE_PAYLOAD_BYTES {
+            return Err("SSE stream exceeded 32 MiB payload limit".to_string());
+        }
+        Ok(Some(SseFrame { event, data }))
     }
 
     pub fn next_frame(&mut self) -> Result<Option<SseFrame>, String> {
@@ -41,10 +76,7 @@ impl<R: BufRead> SseReader<R> {
                 }
                 let data = std::mem::take(&mut self.data_buf);
                 let event = self.event_name.take();
-                if data.trim() == "[DONE]" {
-                    return Ok(None);
-                }
-                return Ok(Some(SseFrame { event, data }));
+                return self.emit_frame(event, data);
             }
 
             let line = self.line_buf.trim_end_matches(['\r', '\n']);
@@ -52,10 +84,7 @@ impl<R: BufRead> SseReader<R> {
                 if !self.data_buf.is_empty() {
                     let data = std::mem::take(&mut self.data_buf);
                     let event = self.event_name.take();
-                    if data.trim() == "[DONE]" {
-                        return Ok(None);
-                    }
-                    return Ok(Some(SseFrame { event, data }));
+                    return self.emit_frame(event, data);
                 }
                 self.event_name = None;
                 continue;

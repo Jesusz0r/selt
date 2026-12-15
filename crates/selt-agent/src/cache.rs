@@ -152,6 +152,139 @@ fn strip_blocks(blocks: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Count Anthropic `cache_control` breakpoints across `system`, `tools`, and `messages`.
+pub fn count_anthropic_cache_markers(
+    system: &[Value],
+    tools: &[Value],
+    messages: &[Value],
+) -> usize {
+    let mut count = 0usize;
+    for b in system {
+        if b.get("cache_control").is_some() {
+            count += 1;
+        }
+    }
+    for t in tools {
+        if t.get("cache_control").is_some() {
+            count += 1;
+        }
+    }
+    for m in messages {
+        if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("cache_control").is_some() {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Stamp explicit `prompt_cache_breakpoint: { mode: "explicit" }` onto the first developer/prefix
+/// `input_text` and up to `max_breakpoints - 1` newest `input_text` items in a Responses `input`
+/// array (`v0.1.80:openai-compat/responses.ts:markPrefixThenTail`).
+pub fn stamp_responses_cache_breakpoints(input: &mut [Value], max_breakpoints: usize) -> usize {
+    if max_breakpoints == 0 || input.is_empty() {
+        return 0;
+    }
+    let mut locations: Vec<(usize, usize)> = Vec::new();
+    for (msg_idx, item) in input.iter().enumerate() {
+        let Some(parts) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for (part_idx, part) in parts.iter().enumerate() {
+            if part.get("type").and_then(Value::as_str) == Some("input_text")
+                && part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.is_empty())
+            {
+                locations.push((msg_idx, part_idx));
+            }
+        }
+    }
+    if locations.is_empty() {
+        return 0;
+    }
+    let mut chosen: Vec<(usize, usize)> = Vec::new();
+    chosen.push(locations[0]);
+    if max_breakpoints > 1 && locations.len() > 1 {
+        let tail_count = (max_breakpoints - 1).min(locations.len() - 1);
+        let start = locations.len() - tail_count;
+        for &loc in &locations[start..] {
+            if !chosen.contains(&loc) {
+                chosen.push(loc);
+            }
+        }
+    }
+    let bp = json!({ "mode": "explicit" });
+    let mut stamped = 0usize;
+    for (msg_idx, part_idx) in chosen {
+        if let Some(parts) = input[msg_idx]
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+            && let Some(part_obj) = parts.get_mut(part_idx).and_then(Value::as_object_mut)
+        {
+            part_obj.insert("prompt_cache_breakpoint".to_string(), bp.clone());
+            stamped += 1;
+        }
+    }
+    stamped
+}
+
+/// Remove rejected OpenAI/OpenRouter Responses cache fields for HTTP 400 fallback.
+pub fn strip_responses_cache_fields(
+    body: &Value,
+    strip_options: bool,
+    strip_breakpoints: bool,
+    strip_key: bool,
+) -> Value {
+    let Some(obj) = body.as_object() else {
+        return body.clone();
+    };
+    let mut next = obj.clone();
+    if strip_options {
+        next.remove("prompt_cache_options");
+    }
+    if strip_key {
+        next.remove("prompt_cache_key");
+    }
+    if strip_breakpoints && let Some(Value::Array(items)) = obj.get("input") {
+        let updated: Vec<Value> = items
+            .iter()
+            .map(|item| {
+                let Some(m) = item.as_object() else {
+                    return item.clone();
+                };
+                if let Some(Value::Array(parts)) = m.get("content") {
+                    let stripped_parts: Vec<Value> = parts
+                        .iter()
+                        .map(|p| {
+                            let Some(po) = p.as_object() else {
+                                return p.clone();
+                            };
+                            if !po.contains_key("prompt_cache_breakpoint") {
+                                return p.clone();
+                            }
+                            let mut c = po.clone();
+                            c.remove("prompt_cache_breakpoint");
+                            Value::Object(c)
+                        })
+                        .collect();
+                    let mut cloned = m.clone();
+                    cloned.insert("content".to_string(), Value::Array(stripped_parts));
+                    Value::Object(cloned)
+                } else {
+                    item.clone()
+                }
+            })
+            .collect();
+        next.insert("input".to_string(), Value::Array(updated));
+    }
+    Value::Object(next)
+}
+
 /// Remove `cache_control` markers from `system`, `tools`, and `messages` content blocks.
 pub fn strip_anthropic_cache_markers(body: &Value) -> Value {
     let Some(obj) = body.as_object() else {
@@ -189,15 +322,85 @@ pub fn strip_anthropic_cache_markers(body: &Value) -> Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MissCause {
+    CachePolicyFallback,
+    CacheKeyChanged,
+    ModelSettingsChanged,
+    ToolSchemaChanged,
+    StablePrefixChanged,
+    MessagePrefixChanged,
+    WorkingSetChanged,
     PostRevision,
     IdleExpired,
+    PossibleIdleExpiry,
+    CachePolicyChanged,
+    BackendOrUnknown,
+    Unknown,
     Unexplained,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheMissContext {
+    pub policy_fallback: bool,
+    pub cache_key_changed: bool,
+    pub model_settings_changed: bool,
+    pub tool_schema_changed: bool,
+    pub stable_prefix_changed: bool,
+    pub message_prefix_changed: bool,
+    pub working_set_changed: bool,
+    pub post_revision: bool,
+    pub idle_expired: bool,
+    pub possible_idle_expiry: bool,
+    pub cache_policy_changed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheMissAttribution {
     pub missed_tokens: u64,
     pub cause: MissCause,
+}
+
+/// Full 13-cause cache miss classifier (`v0.1.80:cache.ts:classifyCacheMiss`).
+pub fn classify_cache_miss(
+    prev_total_input: Option<u64>,
+    current_total_input: u64,
+    cached_read: u64,
+    ctx: CacheMissContext,
+) -> Option<CacheMissAttribution> {
+    let prev = prev_total_input?;
+    let expected = prev.min(current_total_input);
+    let missed = expected.saturating_sub(cached_read);
+    if missed <= CACHE_MISS_NOISE_FLOOR {
+        return None;
+    }
+    let cause = if ctx.policy_fallback {
+        MissCause::CachePolicyFallback
+    } else if ctx.cache_key_changed {
+        MissCause::CacheKeyChanged
+    } else if ctx.model_settings_changed {
+        MissCause::ModelSettingsChanged
+    } else if ctx.tool_schema_changed {
+        MissCause::ToolSchemaChanged
+    } else if ctx.stable_prefix_changed {
+        MissCause::StablePrefixChanged
+    } else if ctx.message_prefix_changed {
+        MissCause::MessagePrefixChanged
+    } else if ctx.working_set_changed {
+        MissCause::WorkingSetChanged
+    } else if ctx.post_revision {
+        MissCause::PostRevision
+    } else if ctx.idle_expired {
+        MissCause::IdleExpired
+    } else if ctx.possible_idle_expiry {
+        MissCause::PossibleIdleExpiry
+    } else if ctx.cache_policy_changed {
+        MissCause::CachePolicyChanged
+    } else {
+        MissCause::Unexplained
+    };
+    Some(CacheMissAttribution {
+        missed_tokens: missed,
+        cause,
+    })
 }
 
 /// Attribute cache waste (`min(prev_total, current_total) - cached_read`) when above noise floor.
@@ -208,23 +411,52 @@ pub fn attribute_cache_miss(
     post_revision: bool,
     idle_expired: bool,
 ) -> Option<CacheMissAttribution> {
-    let prev = prev_total_input?;
-    let expected = prev.min(current_total_input);
-    let missed = expected.saturating_sub(cached_read);
-    if missed <= CACHE_MISS_NOISE_FLOOR {
-        return None;
+    classify_cache_miss(
+        prev_total_input,
+        current_total_input,
+        cached_read,
+        CacheMissContext {
+            post_revision,
+            idle_expired,
+            ..CacheMissContext::default()
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheFlipTally {
+    pub expected_hits: u64,
+    pub unexpected_flips: u64,
+}
+
+impl CacheFlipTally {
+    pub fn record(&mut self, miss: Option<&CacheMissAttribution>) {
+        match miss {
+            None => self.expected_hits = self.expected_hits.saturating_add(1),
+            Some(m)
+                if matches!(
+                    m.cause,
+                    MissCause::PostRevision
+                        | MissCause::IdleExpired
+                        | MissCause::PossibleIdleExpiry
+                ) => {}
+            Some(_) => self.unexpected_flips = self.unexpected_flips.saturating_add(1),
+        }
     }
-    let cause = if post_revision {
-        MissCause::PostRevision
-    } else if idle_expired {
-        MissCause::IdleExpired
-    } else {
-        MissCause::Unexplained
-    };
-    Some(CacheMissAttribution {
-        missed_tokens: missed,
-        cause,
-    })
+}
+
+/// Total input tokens across disjoint `(uncached_input, cache_read, cache_write)` counters
+/// (`v0.1.80:cache.ts:cacheInputTokens`).
+pub fn cache_input_tokens(
+    uncached_input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+) -> Option<u64> {
+    let base = uncached_input?;
+    Some(
+        base.saturating_add(cache_read.unwrap_or(0))
+            .saturating_add(cache_write.unwrap_or(0)),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
