@@ -405,3 +405,120 @@ fn agent_settings_sidecar_remembers_recent_model_and_default_effort() {
     assert_eq!(reloaded.default_effort.as_deref(), Some("high"));
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn preview_and_files_panels_isolate_per_project_and_project_switch_focuses_terminal() {
+    let data_dir = temp_dir("proj-iso-focus-data");
+    let proj_a = temp_dir("proj-iso-focus-a");
+    let proj_b = temp_dir("proj-iso-focus-b");
+    fs::create_dir_all(proj_a.join("src")).unwrap();
+    fs::write(proj_a.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+    fs::create_dir_all(proj_b.join("lib")).unwrap();
+    fs::write(proj_b.join("lib/b.rs"), "pub fn b() {}\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_a).unwrap();
+    let key_a = state.active_project_key();
+    state.terminals.seed_demo_tab("agent-a", b"> ");
+    state.show_explorer = true;
+    state.expanded_dirs.insert("src".into());
+    state.explorer_filter.text = "a.rs".into();
+    state.refresh_tree();
+    state
+        .previews
+        .seed_demo_preview(&key_a, "http://localhost:3001", "App A");
+    state.show_preview = true;
+    let _ = state.sync_preview_pixels();
+
+    // Opening Project B starts with isolated Files & Preview panels (hidden + no leaked tabs/filter).
+    state.open_project_dir(&proj_b).unwrap();
+    state.terminals.seed_demo_tab("agent-b", b"> ");
+    assert!(!state.show_explorer);
+    assert!(!state.show_preview);
+    assert!(state.explorer_filter.text.is_empty());
+    assert!(state.expanded_dirs.is_empty());
+    assert!(state.previews.visible_session_indices().is_empty());
+    assert!(state.previews.active_session().is_none());
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("files-panel").is_none());
+    assert!(rt.find("web-preview-pane").is_none());
+
+    // Clicking Project A in the rail restores A's Files + Preview state AND focuses terminal-viewport.
+    rt.click("project-tab-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.show_explorer);
+    assert!(rt.state.show_preview);
+    assert_eq!(rt.state.explorer_filter.text, "a.rs");
+    assert!(rt.state.expanded_dirs.contains("src"));
+    assert_eq!(rt.state.previews.visible_session_indices().len(), 1);
+    assert_eq!(
+        rt.state
+            .previews
+            .active_session()
+            .map(|s| s.state.url.as_str()),
+        Some("http://localhost:3001")
+    );
+    assert!(rt.presented("files-panel").is_some());
+    assert!(rt.presented("web-preview-pane").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("terminal-viewport"));
+
+    // Clicking Project B switches back to B's clean isolated panels AND keeps focus on terminal-viewport.
+    rt.click("project-tab-1");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.show_explorer);
+    assert!(!rt.state.show_preview);
+    assert!(rt.state.previews.visible_session_indices().is_empty());
+    assert_eq!(rt.presented_focus_key(), Some("terminal-viewport"));
+
+    // Clicking General hides Files & Preview cleanly.
+    rt.click("project-general");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.show_explorer);
+    assert!(!rt.state.show_preview);
+    assert!(rt.state.previews.visible_session_indices().is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_a);
+    let _ = fs::remove_dir_all(&proj_b);
+}
+
+#[test]
+fn agent_preview_close_hides_preview_panel_when_last_tab_closes() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("agent-preview-close");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.seed_preview_scene();
+    assert!(state.show_preview);
+    let pid = state
+        .previews
+        .active_session()
+        .unwrap()
+        .state
+        .preview_id
+        .clone();
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "preview",
+            "action": "close",
+            "previewId": pid,
+        }),
+        reply_tx: tx,
+    });
+
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "close command must succeed: {:?}", resp.error);
+    assert!(
+        !state.show_preview,
+        "closing the last visible preview via agent must hide the preview pane"
+    );
+    assert!(state.previews.visible_session_indices().is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+}

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use selt_shared::preview_shm::{MappedFrameReader, copy_rgba_rects};
+use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
 use selt_shared::web_preview::{
     BrowserEngineCommand, BrowserEngineEvent, HandoffDecision, MAX_OPEN_PREVIEWS,
     MAX_PREVIEW_CONSOLE_LOGS, MAX_PREVIEW_ERRORS, MAX_PREVIEW_NETWORK_LOGS, PickKind,
@@ -76,6 +77,8 @@ pub struct ScreenshotOutput {
 pub struct WebPreviewManager {
     sessions: Vec<PreviewSession>,
     active: Option<usize>,
+    active_project_key: String,
+    last_active_by_project: HashMap<String, String>,
     process: Option<BrowserEngineProcess>,
     waker: Option<WakeCallback>,
     pending_dom: HashMap<String, (bool, Option<serde_json::Value>, Option<String>)>,
@@ -114,6 +117,8 @@ impl WebPreviewManager {
         Self {
             sessions: Vec::new(),
             active: None,
+            active_project_key: GENERAL_WORKSPACE_KEY.to_string(),
+            last_active_by_project: HashMap::new(),
             process: None,
             waker: None,
             pending_dom: HashMap::new(),
@@ -194,12 +199,64 @@ impl WebPreviewManager {
         &self.sessions
     }
 
+    pub fn active_project_key(&self) -> &str {
+        &self.active_project_key
+    }
+
+    pub fn visible_session_indices(&self) -> Vec<usize> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.state.project_id == self.active_project_key).then_some(i))
+            .collect()
+    }
+
+    pub fn set_active_project(&mut self, project_key: impl Into<String>) {
+        let next = project_key.into();
+        if self.active_project_key == next {
+            return;
+        }
+        if let Some(cur) = self.active_session() {
+            self.last_active_by_project.insert(
+                self.active_project_key.clone(),
+                cur.state.preview_id.clone(),
+            );
+        }
+        self.active_project_key = next;
+        let remembered = self
+            .last_active_by_project
+            .get(&self.active_project_key)
+            .and_then(|id| {
+                self.sessions.iter().position(|s| {
+                    s.state.preview_id == *id && s.state.project_id == self.active_project_key
+                })
+            });
+        self.active = remembered.or_else(|| self.visible_session_indices().last().copied());
+    }
+
+    pub fn close_project_sessions(&mut self, project_key: &str) {
+        self.last_active_by_project.remove(project_key);
+        let indices: Vec<usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.state.project_id == project_key).then_some(i))
+            .collect();
+        for idx in indices.into_iter().rev() {
+            self.close_preview(idx);
+        }
+    }
+
     pub fn active_index(&self) -> Option<usize> {
-        self.active
+        self.active.filter(|&i| {
+            self.sessions
+                .get(i)
+                .is_some_and(|s| s.state.project_id == self.active_project_key)
+        })
     }
 
     pub fn active_session(&self) -> Option<&PreviewSession> {
-        self.active.and_then(|i| self.sessions.get(i))
+        self.active_index().and_then(|i| self.sessions.get(i))
     }
 
     pub fn session_by_id(&self, preview_id: &str) -> Option<&PreviewSession> {
@@ -225,8 +282,14 @@ impl WebPreviewManager {
     }
 
     pub fn activate_tab(&mut self, idx: usize) {
-        if idx < self.sessions.len() {
+        if let Some(sess) = self.sessions.get(idx)
+            && sess.state.project_id == self.active_project_key
+        {
             self.active = Some(idx);
+            self.last_active_by_project.insert(
+                self.active_project_key.clone(),
+                sess.state.preview_id.clone(),
+            );
         }
     }
 
@@ -293,7 +356,10 @@ impl WebPreviewManager {
             frame_generation: 0,
             awaiting_nav_frame: true,
         });
+        self.active_project_key = project_id.to_string();
         self.active = Some(self.sessions.len() - 1);
+        self.last_active_by_project
+            .insert(project_id.to_string(), preview_id.clone());
         Ok(preview_id)
     }
 
@@ -616,11 +682,29 @@ impl WebPreviewManager {
             self.mapped_readers.clear();
             // Tear down sidecar cleanly when no preview remains open.
             self.process.take();
-        } else if let Some(active) = self.active {
-            if active >= self.sessions.len() {
-                self.active = Some(self.sessions.len() - 1);
-            } else if active > idx {
-                self.active = Some(active - 1);
+        } else {
+            let vis = self.visible_session_indices();
+            self.active = if vis.is_empty() {
+                None
+            } else {
+                match self.active {
+                    Some(a) if a == idx => Some(
+                        *vis.iter()
+                            .find(|&&i| i >= idx)
+                            .unwrap_or(&vis[vis.len() - 1]),
+                    ),
+                    Some(a) if a > idx && vis.contains(&(a - 1)) => Some(a - 1),
+                    Some(a) if vis.contains(&a) => Some(a),
+                    _ => vis.last().copied(),
+                }
+            };
+            if let Some(cur) = self.active_session() {
+                self.last_active_by_project.insert(
+                    self.active_project_key.clone(),
+                    cur.state.preview_id.clone(),
+                );
+            } else {
+                self.last_active_by_project.remove(&self.active_project_key);
             }
         }
     }
@@ -1203,7 +1287,7 @@ impl WebPreviewManager {
     /// Seeds an in-memory Web Preview session for headless UI tests and `--scene preview`
     /// without spawning `selt-browser-engine` or touching disk.
     pub fn seed_demo_preview(&mut self, project_id: &str, url: &str, title: &str) -> String {
-        let preview_id = "preview-demo".to_string();
+        let preview_id = format!("preview-demo-{project_id}");
         let (w, h) = (960u32, 600u32);
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         for y in 0..h {
@@ -1269,7 +1353,10 @@ impl WebPreviewManager {
         };
         self.sessions.retain(|s| s.state.preview_id != preview_id);
         self.sessions.push(session);
+        self.active_project_key = project_id.to_string();
         self.active = Some(self.sessions.len() - 1);
+        self.last_active_by_project
+            .insert(project_id.to_string(), preview_id.clone());
         preview_id
     }
 

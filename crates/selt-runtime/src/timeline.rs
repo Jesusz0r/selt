@@ -22,6 +22,8 @@ use crate::workspace::validate_rel_path;
 
 pub const MAX_TIMELINE_EVENTS: usize = 400;
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
+const TOOL_CHANGE_DEDUP_MS: u64 = 1500;
+const CHANGE_BURST_MS: u64 = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineEventKind {
@@ -105,6 +107,10 @@ struct TerminalTimelineState {
     /// `rel_path -> Some(pre_run_text)` or `None` if file did not exist pre-run.
     baselines: BTreeMap<String, Option<String>>,
     modified: BTreeMap<String, ReviewedFile>,
+    /// Timestamp of the last mutating tool call per `rel_path` (`TOOL_CHANGE_DEDUP_MS`).
+    last_tool_at: BTreeMap<String, u64>,
+    /// Last recorded snapshot content per `rel_path` to suppress duplicate/no-op watcher echoes.
+    last_snapshot_by_path: BTreeMap<String, Option<String>>,
 }
 
 impl TerminalTimelineState {
@@ -289,6 +295,9 @@ impl TimelineReviewStore {
                 }
             }
             SidecarEventKind::ToolEnd { name, ok, path } => {
+                if !is_mutating_tool(name) {
+                    return;
+                }
                 let rel_path = path
                     .as_deref()
                     .and_then(|p| project_root.and_then(|r| normalize_project_rel(r, p)));
@@ -300,10 +309,12 @@ impl TimelineReviewStore {
                     .by_terminal
                     .entry(event.terminal_id.clone())
                     .or_default();
-                if *ok
-                    && is_mutating_tool(name)
-                    && let Some(rel) = rel_path.as_deref()
-                {
+                if let Some(rel) = rel_path.as_deref() {
+                    st.last_tool_at.insert(rel.to_string(), now);
+                    st.last_snapshot_by_path
+                        .insert(rel.to_string(), snapshot.clone());
+                }
+                if *ok && let Some(rel) = rel_path.as_deref() {
                     let baseline = st.baselines.entry(rel.to_string()).or_insert(None).clone();
                     let status = match (&baseline, &snapshot) {
                         (None, Some(_)) => ReviewFileStatus::Created,
@@ -362,7 +373,11 @@ impl TimelineReviewStore {
         let Some(norm) = normalize_project_rel(project_root, rel_path) else {
             return;
         };
-        let snapshot = read_bounded_utf8(&project_root.join(&norm));
+        let full = project_root.join(&norm);
+        if full.is_dir() {
+            return;
+        }
+        let snapshot = read_bounded_utf8(&full);
         let now = now_ms();
         let st = self.by_terminal.entry(terminal_id.to_string()).or_default();
         if let Some(existing) = st.baselines.get(&norm).cloned() {
@@ -384,6 +399,45 @@ impl TimelineReviewStore {
                     },
                 );
             }
+        }
+        // Ignore duplicate/no-op watcher echoes (e.g. FSEvents firing after a tool edit with
+        // identical content, or metadata-only notifications).
+        if st.last_snapshot_by_path.get(&norm) == Some(&snapshot) {
+            return;
+        }
+        // Attribute watcher arrival to a recent mutating tool call when its snapshot was pending.
+        if st
+            .last_tool_at
+            .get(&norm)
+            .is_some_and(|&at| now.saturating_sub(at) < TOOL_CHANGE_DEDUP_MS)
+            && let Some(last) = st.events.back_mut()
+            && matches!(
+                &last.kind,
+                TimelineEventKind::Tool {
+                    rel_path: Some(p),
+                    ..
+                } if p == &norm
+            )
+            && last.snapshot_content.is_none()
+        {
+            last.snapshot_content = snapshot.clone();
+            last.state_id = Some(compute_event_state_id(last));
+            st.last_snapshot_by_path.insert(norm, snapshot);
+            return;
+        }
+        st.last_snapshot_by_path
+            .insert(norm.clone(), snapshot.clone());
+        // Burst coalescing (`v0.1.80:CHANGE_BURST_MS`): a build or install writing many files
+        // refreshes the latest disk-change dot instead of spraying hundreds of timeline items.
+        if let Some(last) = st.events.back_mut()
+            && matches!(last.kind, TimelineEventKind::DiskChange { .. })
+            && now.saturating_sub(last.timestamp_ms) < CHANGE_BURST_MS
+        {
+            last.timestamp_ms = now;
+            last.kind = TimelineEventKind::DiskChange { rel_path: norm };
+            last.snapshot_content = snapshot;
+            last.state_id = Some(compute_event_state_id(last));
+            return;
         }
         st.push_event(TimelineEvent {
             seq: 0,
@@ -633,7 +687,14 @@ impl TimelineReviewStore {
 fn is_mutating_tool(name: &str) -> bool {
     matches!(
         name,
-        "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+        "edit"
+            | "edit_file"
+            | "write"
+            | "write_file"
+            | "create_file"
+            | "apply_patch"
+            | "delete_file"
+            | "rename_file"
     )
 }
 

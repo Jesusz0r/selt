@@ -140,6 +140,7 @@ impl AppState {
             && (1..=9).contains(&n)
         {
             self.select_project_index(n - 1);
+            self.focus_terminal_if_visible(tx);
             return;
         }
         match cmd {
@@ -210,8 +211,14 @@ impl AppState {
             }
             "new-file" => self.start_new_entry_in(NewEntryKind::File, None, tx),
             "new-folder" => self.start_new_entry_in(NewEntryKind::Folder, None, tx),
-            "next-project" => self.cycle_project(1),
-            "previous-project" => self.cycle_project(-1),
+            "next-project" => {
+                self.cycle_project(1);
+                self.focus_terminal_if_visible(tx);
+            }
+            "previous-project" => {
+                self.cycle_project(-1);
+                self.focus_terminal_if_visible(tx);
+            }
             "quick-open" => self.open_palette(PaletteMode::QuickOpen, tx),
             "content-search" => self.open_palette(PaletteMode::ContentSearch, tx),
             "session-search" => self.open_palette(PaletteMode::Sessions, tx),
@@ -225,11 +232,12 @@ impl AppState {
                         title: "Open project folder".into(),
                         ..Default::default()
                     },
-                    |state: &mut AppState, result, _tx| {
+                    |state: &mut AppState, result, tx| {
                         if let Ok(Some(path)) = result
                             && state.open_project_dir(&path).is_ok()
                         {
                             crate::terminal_chooser::sync_terminals_for_active_project(state);
+                            state.focus_terminal_if_visible(tx);
                         }
                     },
                 );
@@ -382,6 +390,7 @@ impl AppState {
             PaletteItem::Project { index, .. } => {
                 self.palette.close();
                 self.select_project_index(index);
+                self.focus_terminal_if_visible(tx);
             }
             PaletteItem::Content(hit) => {
                 self.open_content_search_hit(hit.rel_path, hit.line, hit.col);

@@ -6,8 +6,8 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{
-    Color, Cursor, El, Icon, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent, col, el,
-    icon, row, text,
+    Color, Cursor, El, Icon, ImePurpose, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent,
+    col, el, icon, row, text,
 };
 use selt_editor::kit::{SeltPalette, code_font_family, palette};
 use selt_runtime::activity::ActivityStatus;
@@ -50,6 +50,7 @@ pub struct TerminalHooks<S: 'static> {
     pub on_select_all: TerminalTxHook<S>,
     pub on_open_link: TerminalArgHook<S, TerminalLinkTarget>,
     pub on_transcript_fold: TerminalArgHook<S, u64>,
+    pub is_ime_active: Rc<dyn Fn(&S) -> bool>,
     pub is_drop_hover: Rc<dyn Fn(&S) -> bool>,
     pub on_drop_hover: TerminalArgHook<S, bool>,
     pub on_drop_files: TerminalArgHook<S, Vec<std::path::PathBuf>>,
@@ -470,6 +471,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
     let on_select_all = hooks.on_select_all.clone();
     let on_open_link = hooks.on_open_link.clone();
     let on_transcript_fold = hooks.on_transcript_fold.clone();
+    let ime_active = (hooks.is_ime_active)(s);
     let drop_hover = (hooks.is_drop_hover)(s);
     let on_drop_hover = hooks.on_drop_hover.clone();
     let on_drop_files = hooks.on_drop_files.clone();
@@ -626,10 +628,10 @@ pub fn terminal_pane_with_footer<S: 'static>(
         );
     }
 
-    if let Some(cursor) = snap.cursor {
+    let preedit_anchor = if let Some(cursor) = snap.cursor {
         let cx = 12.0 + (cursor.col as f32) * cell_w;
         let cy = 10.0 + (cursor.row as f32) * line_h;
-        let cursor_el = match cursor.shape {
+        let mut cursor_el = match cursor.shape {
             CursorShape::Block => el()
                 .key("terminal-cursor")
                 .absolute(cx, cy)
@@ -651,7 +653,37 @@ pub fn terminal_pane_with_footer<S: 'static>(
                 .size(2.0, (line_h - 2.0).max(4.0))
                 .fill(term_theme.cursor),
         };
+        if ime_active {
+            cursor_el = cursor_el.ime_cursor().ime_purpose(ImePurpose::Terminal);
+        }
         viewport = viewport.child(cursor_el);
+        Some((cx, cy))
+    } else if ime_active {
+        viewport = viewport.child(
+            el().key("terminal-ime-anchor")
+                .absolute(12.0, 10.0)
+                .size(1.0, line_h)
+                .ime_cursor()
+                .ime_purpose(ImePurpose::Terminal)
+                .a11y_hidden(),
+        );
+        Some((12.0, 10.0))
+    } else {
+        None
+    };
+
+    if let Some((px, py)) = preedit_anchor
+        && let Some(preedit) = mgr.ime_preedit.as_deref().filter(|t| !t.is_empty())
+    {
+        viewport = viewport.child(
+            el().key("terminal-ime-preedit")
+                .absolute(px, py)
+                .h(line_h)
+                .fill(term_theme.bg)
+                .border_sides([0.0, 0.0, 1.5, 0.0], term_theme.cursor)
+                .child(text(preedit).font(mono).color(term_theme.fg))
+                .a11y_hidden(),
+        );
     }
 
     if snap.display_offset > 0 {
@@ -755,6 +787,7 @@ mod tests {
             on_select_all: Rc::new(|s, _| s.mgr.select_all()),
             on_open_link: Rc::new(|_, _, _| {}),
             on_transcript_fold: Rc::new(|s, id, _| s.mgr.send_transcript_fold(id)),
+            is_ime_active: Rc::new(|_| true),
             is_drop_hover: Rc::new(|_| false),
             on_drop_hover: Rc::new(|_, _, _| {}),
             on_drop_files: Rc::new(|_, _, _| {}),

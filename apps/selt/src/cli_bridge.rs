@@ -383,7 +383,7 @@ impl AppState {
         true
     }
 
-    fn handle_cli_command(&mut self, pending: PendingCliCommand) {
+    pub(crate) fn handle_cli_command(&mut self, pending: PendingCliCommand) {
         let kind = pending
             .command
             .get("type")
@@ -535,6 +535,7 @@ impl AppState {
                     }
                 };
                 let is_handoff = matches!(req, PreviewAgentRequest::Handoff { .. });
+                let is_close = matches!(req, PreviewAgentRequest::Close { .. });
                 let expected_origin = pending
                     .command
                     .get("expectedOrigin")
@@ -544,7 +545,16 @@ impl AppState {
                     .previews
                     .handle_agent_request_with_origin(req, expected_origin);
                 if resp.ok {
-                    self.show_preview = true;
+                    if is_close {
+                        if self.previews.visible_session_indices().is_empty() {
+                            self.show_preview = false;
+                            if !self.show_terminal && !self.show_editor {
+                                self.show_terminal = true;
+                            }
+                        }
+                    } else {
+                        self.show_preview = true;
+                    }
                     let _ = self.sync_preview_pixels();
                     if is_handoff && let Some(pid) = resp.preview_id.clone() {
                         self.pending_cli_handoffs

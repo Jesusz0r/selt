@@ -78,6 +78,7 @@ pub struct TerminalManager {
     pub font_size: u8,
     pub font_family: String,
     pub find: TerminalFindState,
+    pub ime_preedit: Option<String>,
     pub sidecar: SidecarTailer,
     pub activity: ActivityReducer,
     last_active_by_project: HashMap<String, String>,
@@ -110,6 +111,7 @@ impl TerminalManager {
             font_size: 13,
             font_family: String::new(),
             find: TerminalFindState::default(),
+            ime_preedit: None,
             sidecar: SidecarTailer::new(events_dir.clone()),
             activity: ActivityReducer::new(),
             last_active_by_project: HashMap::new(),
@@ -449,6 +451,9 @@ impl TerminalManager {
 
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
+            if self.active != Some(index) {
+                self.ime_preedit = None;
+            }
             self.active = Some(index);
             if let Some((w, h)) = self.last_viewport_px {
                 self.apply_resize_now(w, h);
@@ -512,6 +517,7 @@ impl TerminalManager {
         if index >= self.tabs.len() {
             return;
         }
+        self.ime_preedit = None;
         let removed = self.tabs.remove(index);
         self.unregister_tab(&removed.id);
         let vis = self.visible_tab_indices();

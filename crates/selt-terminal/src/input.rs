@@ -232,6 +232,12 @@ pub fn encode_key_event_for_platform(
                 return KeyEncodeResult::Bytes(vec![ctrl_byte]);
             }
             if event.mods.alt {
+                // Non-ASCII characters (Option/AltGr/dead-key composed like á, ñ, €, ´) and
+                // macOS Option-produced symbols (@, #, ~, [, ], {, }, \, |) must pass through
+                // verbatim instead of getting an ESC (0x1b) prefix.
+                if !s.is_ascii() || (is_mac && !s.chars().all(|c| c.is_ascii_alphanumeric())) {
+                    return KeyEncodeResult::Bytes(s.as_bytes().to_vec());
+                }
                 let mut out = Vec::with_capacity(1 + s.len());
                 out.push(0x1b);
                 out.extend_from_slice(s.as_bytes());
@@ -386,6 +392,57 @@ mod tests {
         assert_eq!(
             encode_paste("echo ok\x1b[201~!", true),
             b"\x1b[200~echo ok!\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn preserves_composed_accents_and_macos_option_symbols_without_esc_prefix() {
+        let mut alt = Mods::NONE;
+        alt.alt = true;
+
+        // Composed non-ASCII characters (accents, dead-key symbols, Euro) pass verbatim.
+        for ch in ["á", "é", "ñ", "ü", "´", "€"] {
+            assert_eq!(
+                encode_key_event_for_platform(
+                    &ev(Key::Text(ch.into()), alt),
+                    ctx(false, false),
+                    true
+                ),
+                KeyEncodeResult::Bytes(ch.as_bytes().to_vec()),
+                "macOS Option-composed {ch:?} must not gain an ESC prefix"
+            );
+            assert_eq!(
+                encode_key_event_for_platform(
+                    &ev(Key::Text(ch.into()), alt),
+                    ctx(false, false),
+                    false
+                ),
+                KeyEncodeResult::Bytes(ch.as_bytes().to_vec()),
+                "AltGr-composed {ch:?} must not gain an ESC prefix"
+            );
+        }
+
+        // macOS Spanish/European Option-produced ASCII symbols (@, #, ~, [, ], |) pass verbatim.
+        for sym in ["@", "#", "~", "[", "]", "{", "}", "\\", "|"] {
+            assert_eq!(
+                encode_key_event_for_platform(
+                    &ev(Key::Text(sym.into()), alt),
+                    ctx(false, false),
+                    true
+                ),
+                KeyEncodeResult::Bytes(sym.as_bytes().to_vec()),
+                "macOS Option symbol {sym:?} must not gain an ESC prefix"
+            );
+        }
+
+        // Non-macOS Alt+b still sends ESC b for readline backward-word.
+        assert_eq!(
+            encode_key_event_for_platform(
+                &ev(Key::Text("b".into()), alt),
+                ctx(false, false),
+                false
+            ),
+            KeyEncodeResult::Bytes(b"\x1bb".to_vec())
         );
     }
 }

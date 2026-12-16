@@ -21,19 +21,26 @@ use crate::topbar::TopbarHooks;
 
 pub(crate) fn explorer_hooks() -> ExplorerHooks<AppState> {
     ExplorerHooks {
-        on_open_folder_picked: Rc::new(|s, path, _| {
+        on_open_folder_picked: Rc::new(|s, path, tx| {
             if let Err(err) = s.open_project_dir(&path) {
                 s.status_message = Some(err);
             } else {
                 crate::terminal_chooser::sync_terminals_for_active_project(s);
+                s.focus_terminal_if_visible(tx);
             }
         }),
         on_hide_explorer: Rc::new(|s, _| {
             s.show_explorer = false;
             s.save_layout_prefs();
         }),
-        on_select_project: Rc::new(|s, idx, _| s.select_project_index(idx)),
-        on_select_general: Rc::new(|s, _| s.select_general_workspace()),
+        on_select_project: Rc::new(|s, idx, tx| {
+            s.select_project_index(idx);
+            s.focus_terminal_if_visible(tx);
+        }),
+        on_select_general: Rc::new(|s, tx| {
+            s.select_general_workspace();
+            s.focus_terminal_if_visible(tx);
+        }),
         on_close_project: Rc::new(|s, idx, _| s.request_close_project(idx)),
         get_filter_mut: Rc::new(|s| &mut s.explorer_filter),
         on_filter_change: Rc::new(|s, _| s.refresh_tree()),
@@ -88,7 +95,10 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
             s.run_command("command-palette", tx);
         }),
         on_toggle_attention: Rc::new(|s, tx| s.run_command("attention", tx)),
-        on_focus_attention_terminal: Rc::new(|s, tid, _| s.focus_attention_terminal(&tid)),
+        on_focus_attention_terminal: Rc::new(|s, tid, tx| {
+            s.focus_attention_terminal(&tid);
+            s.focus_terminal_if_visible(tx);
+        }),
         on_toggle_preview: Rc::new(|s, tx| {
             if s.show_preview {
                 s.show_preview = false;
@@ -210,9 +220,10 @@ pub(crate) fn palette_hooks() -> PaletteHooks<AppState> {
         on_open_content_hit: Rc::new(|s, rel, line, col, _| {
             s.open_content_search_hit(rel, line, col);
         }),
-        on_select_project: Rc::new(|s, idx, _| {
+        on_select_project: Rc::new(|s, idx, tx| {
             s.palette.close();
             s.select_project_index(idx);
+            s.focus_terminal_if_visible(tx);
         }),
         on_open_github: Rc::new(|s, raw_ref, tx| {
             s.palette.close();
@@ -239,21 +250,24 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
                 tx.focus("terminal-chooser", false);
             }
         }),
-        on_new_agent: Rc::new(|s, _| {
+        on_new_agent: Rc::new(|s, tx| {
             s.terminal_chooser.close();
             s.spawn_core_agent();
+            s.focus_terminal_if_visible(tx);
         }),
-        on_new_shell: Rc::new(|s, _| {
+        on_new_shell: Rc::new(|s, tx| {
             s.terminal_chooser.close();
             s.spawn_default_shell();
+            s.focus_terminal_if_visible(tx);
         }),
         on_open_folder: Rc::new(|s, tx| {
             s.terminal_chooser.close();
             s.run_command("open-folder", tx);
         }),
-        on_activate_tab: Rc::new(|s, idx, _| {
+        on_activate_tab: Rc::new(|s, idx, tx| {
             s.active_pane = ActivePane::Terminal;
             s.terminals.activate_tab(idx);
+            s.focus_terminal_if_visible(tx);
         }),
         on_close_tab: Rc::new(|s, idx, _| s.close_terminal_tab_by_index(idx)),
         on_move_tab: Rc::new(|s, from, to, _| {
@@ -319,6 +333,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_transcript_fold: Rc::new(|s, id, _| {
             s.terminals.send_transcript_fold(id);
         }),
+        is_ime_active: Rc::new(terminal_accepts_ime),
         is_drop_hover: Rc::new(|s| s.terminal_drop_hover),
         on_drop_hover: Rc::new(|s, over, _| {
             s.terminal_drop_hover = over;
@@ -343,6 +358,22 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_toggle_fullscreen: Rc::new(|s, _| s.toggle_terminal_fullscreen()),
         on_minimize: Rc::new(|s, _| s.minimize_terminal()),
     }
+}
+
+pub(crate) fn terminal_accepts_ime(s: &AppState) -> bool {
+    s.show_terminal
+        && s.active_pane == ActivePane::Terminal
+        && s.terminals.active_tab().is_some()
+        && !s.palette.open
+        && !s.settings_open
+        && !s.terminal_chooser.open
+        && !s.github_modal.open
+        && !s.commit_modal.open
+        && !s.terminals.find.open
+        && s.pending_unsaved.is_none()
+        && s.pending_delete.is_none()
+        && s.new_entry_kind.is_none()
+        && s.rename_target.is_none()
 }
 
 pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {

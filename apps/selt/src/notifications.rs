@@ -387,12 +387,7 @@ impl AppState {
                 .iter()
                 .position(|p| p.storage_key == proj_key)
             {
-                self.workspace.set_active(idx);
-                self.swap_editor_for_active_project();
-                self.expanded_dirs.clear();
-                self.refresh_active_branch();
-                self.refresh_tree();
-                self.terminals.set_active_project(proj_key);
+                self.select_project_index(idx);
             } else if proj_key == GENERAL_WORKSPACE_KEY {
                 self.select_general_workspace();
             }

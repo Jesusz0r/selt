@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,17 +33,46 @@ fn is_ignored_watch_component(comp: &std::ffi::OsStr) -> bool {
         comp.to_str(),
         Some(
             ".git"
+                | ".selt"
                 | "target"
                 | "node_modules"
                 | "dist"
                 | "build"
                 | ".next"
+                | ".nuxt"
+                | ".astro"
+                | ".svelte-kit"
+                | ".output"
+                | ".vercel"
+                | ".vite"
                 | ".turbo"
                 | "__pycache__"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+                | "coverage"
                 | ".venv"
                 | ".cache"
+                | ".DS_Store"
         )
     )
+}
+
+fn is_ignored_watch_path(path: &Path, kind: FsEventKind) -> bool {
+    if path
+        .components()
+        .any(|c| is_ignored_watch_component(c.as_os_str()))
+    {
+        return true;
+    }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".tmp"))
+    {
+        return true;
+    }
+    kind != FsEventKind::Removed && path.is_dir()
 }
 
 pub struct ProjectWatcher {
@@ -60,16 +90,14 @@ impl ProjectWatcher {
             };
             let kind = match event.kind {
                 EventKind::Create(_) => FsEventKind::Created,
+                EventKind::Modify(ModifyKind::Metadata(_)) => return,
                 EventKind::Modify(_) => FsEventKind::Modified,
                 EventKind::Remove(_) => FsEventKind::Removed,
                 _ => return,
             };
             let mut sent = false;
             for path in event.paths {
-                if path
-                    .components()
-                    .any(|c| is_ignored_watch_component(c.as_os_str()))
-                {
+                if is_ignored_watch_path(&path, kind) {
                     continue;
                 }
                 if tx.send((path, kind)).is_ok() {

@@ -363,7 +363,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: preview::PREVIEW_TOOL_NAME,
             wire_definition: json!({
                 "name": preview::PREVIEW_TOOL_NAME,
-                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, get, scroll, hover, back, forward, logs, handoff, close).",
+                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, get, scroll, hover, back, forward, logs, handoff, close). Close the preview (action: \"close\") once your inspection or verification is finished unless keeping it open is useful for the user (e.g., to review a visual change, test the page, or complete a handoff).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": true,

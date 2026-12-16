@@ -69,6 +69,7 @@ impl AppState {
             }
         } else if self.preview_synced_url.is_some() {
             self.preview_synced_url = None;
+            self.preview_url_input.text = "http://localhost:3000".to_string();
             need_rebuild = true;
         }
         need_rebuild

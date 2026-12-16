@@ -187,7 +187,8 @@ pub fn web_preview_pane<S: 'static>(
     // 1. Tab header (38px, matching editor-tabs & terminal-tabs)
     let mut tabs_row = row().center_y().gap(4.0);
 
-    for (idx, session) in props.previews.sessions().iter().enumerate() {
+    for idx in props.previews.visible_session_indices() {
+        let session = &props.previews.sessions()[idx];
         let is_active = active_idx == Some(idx);
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();

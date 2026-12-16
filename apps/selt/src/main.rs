@@ -74,7 +74,7 @@ mod tests_sessions;
 #[cfg(test)]
 mod tests_worldlines;
 
-use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, row};
+use rune::{App, AppSpec, Cx, El, Ime, Key, KeyEvent, Titlebar, Tx, Waker, col, row};
 use selt_editor::view::editor_pane;
 use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
@@ -514,6 +514,13 @@ fn poll_app(state: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
     state.poll_background()
 }
 
+fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
+    if state.terminals.ime_preedit.is_some() || hooks::terminal_accepts_ime(state) {
+        return state.terminals.handle_ime(ime);
+    }
+    false
+}
+
 fn main() {
     if let Some(code) = cli_bridge::maybe_run_cli_subcommand() {
         std::process::exit(code);
@@ -560,6 +567,7 @@ fn main() {
         ..AppSpec::new("Selt", (1440.0, 900.0), AppState::from_cli_args, view)
     };
     attach_native_menus(App::new(spec))
+        .on_ime(handle_ime)
         .titlebar(Titlebar::new(TOPBAR_HEIGHT))
         .run();
 }

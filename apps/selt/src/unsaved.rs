@@ -1,21 +1,55 @@
 //! Per-project editor tab isolation, debounced draft writes, and unsaved
 //! changes confirmation modal (`v0.1.80:shared/unsaved-close.ts`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{El, Tx, col, el, row, spacer, text};
+use rune::{El, TextEdit, Tx, col, el, row, spacer, text};
 use selt_editor::model::EditorContent;
 use selt_editor::tabs::EditorState;
 use selt_runtime::workspace::WorkspaceManager;
 
-use crate::app::AppState;
+use crate::app::{ActivePane, AppState};
+use crate::explorer_content::ExplorerContentState;
+use crate::explorer_kbd::ExplorerKbdState;
 use crate::theme::SeltPalette;
 
 pub(crate) use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
 const DRAFT_DEBOUNCE_MS: u64 = 300;
+
+pub(crate) struct ProjectUiState {
+    pub(crate) show_explorer: bool,
+    pub(crate) show_editor: bool,
+    pub(crate) show_preview: bool,
+    pub(crate) expanded_dirs: HashSet<String>,
+    pub(crate) explorer_filter: TextEdit,
+    pub(crate) explorer_kbd: ExplorerKbdState,
+    pub(crate) explorer_content: ExplorerContentState,
+    pub(crate) preview_url_input: TextEdit,
+    pub(crate) preview_note_input: TextEdit,
+    pub(crate) preview_errors_note_input: TextEdit,
+    pub(crate) preview_errors_open: bool,
+}
+
+impl Default for ProjectUiState {
+    fn default() -> Self {
+        Self {
+            show_explorer: false,
+            show_editor: false,
+            show_preview: false,
+            expanded_dirs: HashSet::new(),
+            explorer_filter: TextEdit::new(""),
+            explorer_kbd: ExplorerKbdState::default(),
+            explorer_content: ExplorerContentState::default(),
+            preview_url_input: TextEdit::new("http://localhost:3000"),
+            preview_note_input: TextEdit::new(""),
+            preview_errors_note_input: TextEdit::new(""),
+            preview_errors_open: false,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PendingUnsavedAction {
@@ -51,14 +85,11 @@ impl AppState {
             .unwrap_or_else(|| GENERAL_WORKSPACE_KEY.to_string())
     }
 
-    /// Swap `self.editor` with the `EditorState` owned by the newly active project
-    /// so tabs from one project never leak into another.
+    /// Swap `self.editor` and per-project Files/Preview UI state with the newly active project
+    /// so tabs, explorer filter/folders, and web previews never leak across projects.
     pub(crate) fn select_project_index(&mut self, idx: usize) {
         if self.workspace.set_active(idx) {
             self.swap_editor_for_active_project();
-            self.expanded_dirs.clear();
-            self.explorer_kbd.reset();
-            self.explorer_content.clear();
             self.close_review_pane();
             self.plan_board_ui.tasks.clear();
             self.refresh_detected_verify_command();
@@ -72,15 +103,22 @@ impl AppState {
     pub(crate) fn select_general_workspace(&mut self) {
         self.workspace.clear_active();
         self.swap_editor_for_active_project();
-        self.expanded_dirs.clear();
-        self.explorer_kbd.reset();
-        self.explorer_content.clear();
+        self.show_explorer = false;
         self.close_review_pane();
         self.plan_board_ui.tasks.clear();
         self.active_branch = None;
         self.cached_tree.clear();
         self.terminals.set_active_project(GENERAL_WORKSPACE_KEY);
         self.persist_preferences_if_healthy();
+    }
+
+    /// Focus the terminal viewport immediately when switching projects/tabs so the user can type
+    /// without an extra click inside the terminal pane.
+    pub(crate) fn focus_terminal_if_visible(&mut self, tx: &mut Tx) {
+        if self.show_terminal && self.terminals.active_tab().is_some() {
+            self.active_pane = ActivePane::Terminal;
+            tx.focus("terminal-viewport", false);
+        }
     }
 
     pub(crate) fn move_active_project(&mut self, delta: isize) {
@@ -110,6 +148,7 @@ impl AppState {
     pub(crate) fn swap_editor_for_active_project(&mut self) {
         let next_key = self.active_editor_key();
         if self.editor_project_key == next_key {
+            self.previews.set_active_project(next_key);
             return;
         }
         let prev_key = std::mem::replace(&mut self.editor_project_key, next_key.clone());
@@ -118,7 +157,45 @@ impl AppState {
             next_editor.set_waker(wake);
         }
         let prev_editor = std::mem::replace(&mut self.editor, next_editor);
-        self.project_editors.insert(prev_key, prev_editor);
+        self.project_editors.insert(prev_key.clone(), prev_editor);
+
+        let next_ui = self.project_ui.remove(&next_key).unwrap_or_default();
+        let prev_ui = ProjectUiState {
+            show_explorer: std::mem::replace(&mut self.show_explorer, next_ui.show_explorer),
+            show_editor: std::mem::replace(&mut self.show_editor, next_ui.show_editor),
+            show_preview: std::mem::replace(&mut self.show_preview, next_ui.show_preview),
+            expanded_dirs: std::mem::replace(&mut self.expanded_dirs, next_ui.expanded_dirs),
+            explorer_filter: std::mem::replace(&mut self.explorer_filter, next_ui.explorer_filter),
+            explorer_kbd: std::mem::replace(&mut self.explorer_kbd, next_ui.explorer_kbd),
+            explorer_content: std::mem::replace(
+                &mut self.explorer_content,
+                next_ui.explorer_content,
+            ),
+            preview_url_input: std::mem::replace(
+                &mut self.preview_url_input,
+                next_ui.preview_url_input,
+            ),
+            preview_note_input: std::mem::replace(
+                &mut self.preview_note_input,
+                next_ui.preview_note_input,
+            ),
+            preview_errors_note_input: std::mem::replace(
+                &mut self.preview_errors_note_input,
+                next_ui.preview_errors_note_input,
+            ),
+            preview_errors_open: std::mem::replace(
+                &mut self.preview_errors_open,
+                next_ui.preview_errors_open,
+            ),
+        };
+        self.project_ui.insert(prev_key, prev_ui);
+        self.new_entry_kind = None;
+        self.rename_target = None;
+        self.pending_delete = None;
+        self.preview_inspect_drag = None;
+        self.preview_synced_url = None;
+        self.previews.set_active_project(next_key);
+        let _ = self.sync_preview_pixels();
         self.apply_prefs_to_components();
     }
 
@@ -500,8 +577,21 @@ impl AppState {
                 let _ = self.drafts.clear_draft(&key, &rel);
             }
             self.terminals.close_project_tabs(&key);
+            self.previews.close_project_sessions(&key);
+            self.project_ui.remove(&key);
             if self.editor_project_key == key {
                 self.editor = EditorState::default();
+                self.show_explorer = false;
+                self.show_editor = false;
+                self.show_preview = false;
+                self.expanded_dirs.clear();
+                self.explorer_filter = TextEdit::new("");
+                self.explorer_kbd.reset();
+                self.explorer_content.clear();
+                self.preview_url_input = TextEdit::new("http://localhost:3000");
+                self.preview_note_input = TextEdit::new("");
+                self.preview_errors_note_input = TextEdit::new("");
+                self.preview_errors_open = false;
             } else {
                 self.project_editors.remove(&key);
             }
@@ -510,8 +600,6 @@ impl AppState {
         }
         self.workspace.close_project(idx);
         self.swap_editor_for_active_project();
-        self.explorer_kbd.reset();
-        self.explorer_content.clear();
         self.sync_watcher_roots();
         self.refresh_active_branch();
         self.refresh_tree();

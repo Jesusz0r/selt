@@ -242,9 +242,9 @@ fn timeline_evicts_oldest_past_400_cap_and_steps_clamped() {
                 terminal_id: "term-1".into(),
                 generation: 1,
                 kind: SidecarEventKind::ToolEnd {
-                    name: format!("tool-{i}"),
+                    name: "edit_file".into(),
                     ok: true,
-                    path: None,
+                    path: Some(format!("src/f{i}.rs")),
                 },
             },
         );
@@ -256,4 +256,64 @@ fn timeline_evicts_oldest_past_400_cap_and_steps_clamped() {
     assert_eq!(step_timeline_index(3, 0, -1), None);
     assert_eq!(step_timeline_index(3, 0, 1), Some(1));
     assert_eq!(step_timeline_index(3, 2, 1), None);
+}
+
+#[test]
+fn timeline_filters_readonly_tools_dedups_watcher_echoes_and_coalesces_bursts() {
+    let root = temp_root("burst");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/app.rs"), "v0\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    for tool in ["read_file", "grep", "glob", "list_files", "bash"] {
+        store.record_sidecar_event(
+            Some(&root),
+            &SidecarEvent {
+                terminal_id: "term-1".into(),
+                generation: 1,
+                kind: SidecarEventKind::ToolEnd {
+                    name: tool.into(),
+                    ok: true,
+                    path: Some("src/app.rs".into()),
+                },
+            },
+        );
+    }
+    assert!(
+        store.events_for("term-1").is_empty(),
+        "read-only and bash tools must not spam timeline dots"
+    );
+
+    // Mutating edit creates 1 dot; identical watcher echo creates 0 extra dots.
+    store.capture_baseline_if_missing("term-1", &root, "src/app.rs");
+    fs::write(root.join("src/app.rs"), "v1\n").unwrap();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/app.rs".into()),
+            },
+        },
+    );
+    store.record_disk_change("term-1", &root, "src/app.rs");
+    store.record_disk_change("term-1", &root, "src");
+    assert_eq!(store.events_for("term-1").len(), 1);
+
+    // Burst of 50 file writes during a build coalesces into a single DiskChange dot.
+    for i in 0..50 {
+        let rel = format!("src/gen_{i}.rs");
+        fs::write(root.join(&rel), format!("pub const N: usize = {i};\n")).unwrap();
+        store.record_disk_change("term-1", &root, &rel);
+    }
+    assert_eq!(
+        store.events_for("term-1").len(),
+        2,
+        "burst writes must coalesce into one DiskChange dot"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

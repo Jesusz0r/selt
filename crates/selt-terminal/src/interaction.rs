@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use alacritty_terminal::term::TermMode;
-use rune::{KeyEvent, Phase};
+use rune::{Ime, KeyEvent, Phase};
 
 use crate::input::{
     KeyEncodeResult, KeyboardEncodeContext, encode_key_event, encode_paste, encode_sgr_mouse,
@@ -43,6 +43,34 @@ impl TerminalManager {
                     false
                 }
             }
+        }
+    }
+
+    pub fn handle_ime(&mut self, ime: &Ime) -> bool {
+        match ime {
+            Ime::Preedit(text, _, _) => {
+                self.ime_preedit = (!text.is_empty()).then(|| text.clone());
+                true
+            }
+            Ime::Commit(text) => {
+                self.ime_preedit = None;
+                if text.is_empty() {
+                    return true;
+                }
+                if let Some(tab) = self.active_tab_mut()
+                    && let Some(pty) = tab.pty.as_mut()
+                    && pty.write_bytes(text.as_bytes()).is_ok()
+                {
+                    tab.emulator.clear_selection();
+                    tab.emulator.scroll_to_bottom();
+                }
+                true
+            }
+            Ime::Disabled => {
+                self.ime_preedit = None;
+                true
+            }
+            Ime::Enabled | Ime::Select(_) => true,
         }
     }
 

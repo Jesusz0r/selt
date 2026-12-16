@@ -47,7 +47,8 @@ use crate::shortcuts::ShortcutRecorderState;
 use crate::terminal_chooser::TerminalChooserState;
 use crate::timeline_bar::TimelineUiState;
 use crate::unsaved::{
-    GENERAL_WORKSPACE_KEY, PendingDraftWrite, PendingUnsavedPrompt, empty_project_editors,
+    GENERAL_WORKSPACE_KEY, PendingDraftWrite, PendingUnsavedPrompt, ProjectUiState,
+    empty_project_editors,
 };
 use crate::worldlines_panel::WorldlinesUiState;
 
@@ -84,6 +85,7 @@ pub(crate) struct AppState {
     pub(crate) lsp: LspManager,
     pub(crate) editor: EditorState,
     pub(crate) project_editors: HashMap<String, EditorState>,
+    pub(crate) project_ui: HashMap<String, ProjectUiState>,
     pub(crate) editor_project_key: String,
     pub(crate) pending_unsaved: Option<PendingUnsavedPrompt>,
     pub(crate) pending_draft_writes: HashMap<String, PendingDraftWrite>,
@@ -188,6 +190,7 @@ impl AppState {
             lsp: LspManager::new(None),
             editor: EditorState::default(),
             project_editors: empty_project_editors(),
+            project_ui: HashMap::new(),
             editor_project_key: GENERAL_WORKSPACE_KEY.to_string(),
             pending_unsaved: None,
             pending_draft_writes: HashMap::new(),
@@ -282,9 +285,8 @@ impl AppState {
                 state.status_message = Some(err);
             }
         }
-        if let Some(layout) = load_layout_state(state.workspace.data_dir()) {
-            state.show_explorer = layout.show_explorer;
-            state.show_editor = layout.show_editor;
+        let saved_layout = load_layout_state(state.workspace.data_dir());
+        if let Some(layout) = &saved_layout {
             state.explorer_width = layout.explorer_width;
             state.split_ratio = layout.split_ratio;
             state.terminals.layout = match layout.terminal_layout.as_str() {
@@ -315,6 +317,12 @@ impl AppState {
             state.swap_editor_for_active_project();
             state.refresh_tree();
             state.refresh_active_branch();
+        }
+        if let Some(layout) = &saved_layout
+            && state.workspace.active_project().is_some()
+        {
+            state.show_explorer = layout.show_explorer;
+            state.show_editor = layout.show_editor;
         }
 
         let mut args = std::env::args().skip(1);
@@ -454,15 +462,21 @@ impl AppState {
     }
 
     pub(crate) fn open_project_dir(&mut self, dir: &Path) -> Result<(), String> {
+        let carry_explorer = self.workspace.projects().is_empty()
+            && self.editor_project_key == GENERAL_WORKSPACE_KEY
+            && self.show_explorer;
         let idx = self
             .workspace
             .open_project(dir)
             .map_err(|e| e.to_string())?;
         self.workspace.set_active(idx);
         self.swap_editor_for_active_project();
-        self.expanded_dirs.clear();
-        self.explorer_kbd.reset();
-        self.explorer_content.clear();
+        if carry_explorer {
+            self.show_explorer = true;
+            if let Some(gen_ui) = self.project_ui.get_mut(GENERAL_WORKSPACE_KEY) {
+                gen_ui.show_explorer = false;
+            }
+        }
         self.sync_watcher_roots();
         self.refresh_active_branch();
         self.refresh_tree();
@@ -645,13 +659,6 @@ impl AppState {
             .unwrap_or_default();
         if !fs_events.is_empty() {
             let active = self.active_root();
-            let active_run_tid = self.terminals.active_tab().and_then(|t| {
-                self.terminals
-                    .activity
-                    .activity_for(&t.id)
-                    .is_some_and(|a| a.run_active)
-                    .then(|| t.id.clone())
-            });
             let mut affected_roots: Vec<PathBuf> = Vec::new();
             for ev in fs_events {
                 if !affected_roots.contains(&ev.project_root) {
@@ -665,9 +672,31 @@ impl AppState {
                     } else if !ev.project_root.join(&ev.rel_path).exists() {
                         self.editor.apply_disk_deleted(&ev.rel_path);
                     }
-                    if let Some(tid) = active_run_tid.as_deref() {
+                }
+                let proj_key = self
+                    .workspace
+                    .projects()
+                    .iter()
+                    .find(|p| p.root == ev.project_root)
+                    .map(|p| p.storage_key.as_str());
+                if let Some(key) = proj_key {
+                    let busy_tids: Vec<String> = self
+                        .terminals
+                        .tabs
+                        .iter()
+                        .filter(|t| {
+                            t.project_key == key
+                                && self
+                                    .terminals
+                                    .activity
+                                    .activity_for(&t.id)
+                                    .is_some_and(|a| a.run_active)
+                        })
+                        .map(|t| t.id.clone())
+                        .collect();
+                    for tid in busy_tids {
                         self.timeline
-                            .record_disk_change(tid, &ev.project_root, &ev.rel_path);
+                            .record_disk_change(&tid, &ev.project_root, &ev.rel_path);
                     }
                 }
             }
@@ -730,8 +759,21 @@ impl AppState {
                 ) {
                     mutated = true;
                 }
-                self.timeline
-                    .record_sidecar_event(active_root.as_deref(), ev);
+                let term_root = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == ev.terminal_id)
+                    .and_then(|tab| {
+                        self.workspace
+                            .projects()
+                            .iter()
+                            .find(|p| p.storage_key == tab.project_key)
+                            .map(|p| p.root.clone())
+                            .or_else(|| (!tab.cwd.as_os_str().is_empty()).then(|| tab.cwd.clone()))
+                    })
+                    .or_else(|| active_root.clone());
+                self.timeline.record_sidecar_event(term_root.as_deref(), ev);
                 self.handle_sidecar_workflow_event(ev);
             }
             if mutated {

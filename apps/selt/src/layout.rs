@@ -1,7 +1,7 @@
 //! Resizable workbench dividers, split wrappers, and statusbar restore pills.
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Cursor, El, Phase, col, el, row, text};
+use rune::{Cursor, El, Phase, Tx, col, el, row, text};
 use selt_runtime::verify::VerifyState;
 use selt_terminal::state::TerminalTabKind;
 
@@ -292,7 +292,10 @@ pub(crate) fn notification_toast(
                     .center()
                     .radius(radius::SM)
                     .fill(p.accent)
-                    .on_press(move |s: &mut AppState| s.focus_attention_terminal(&tid))
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.focus_attention_terminal(&tid);
+                        s.focus_terminal_if_visible(tx);
+                    })
                     .child(
                         text("Jump to terminal")
                             .font(type_::LABEL)
