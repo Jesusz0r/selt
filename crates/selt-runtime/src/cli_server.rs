@@ -199,6 +199,40 @@ pub fn send_cli_command(
     Err("CLI control IPC requires Unix domain sockets".to_string())
 }
 
+#[cfg(unix)]
+pub(crate) fn reap_stale_unix_sockets(dir: &Path, prefix: &str) {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(prefix) || !name_str.ends_with(".sock") {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_socket() {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(err) = UnixStream::connect(&path)
+            && matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            )
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 pub struct CliControlServer {
     socket_path: PathBuf,
     discovery_path: Option<PathBuf>,
@@ -218,6 +252,7 @@ impl CliControlServer {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create CLI socket dir: {e}"))?;
+            reap_stale_unix_sockets(parent, "selt-cli-");
         }
         let _ = fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)

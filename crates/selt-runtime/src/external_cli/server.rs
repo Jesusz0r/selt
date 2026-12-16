@@ -123,6 +123,7 @@ impl HookServer {
 
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create hook socket dir: {e}"))?;
+            crate::cli_server::reap_stale_unix_sockets(parent, "external-hook-");
         }
         let _ = fs::remove_file(&socket_path);
         let listener =

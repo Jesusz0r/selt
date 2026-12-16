@@ -59,6 +59,9 @@ pub enum SidecarEventKind {
         thinking_level: Option<String>,
         usage: Option<String>,
     },
+    SessionReady {
+        session_id: Option<String>,
+    },
     Unknown(String),
 }
 
@@ -91,6 +94,15 @@ impl SidecarTailer {
 
     pub fn events_dir(&self) -> Option<&PathBuf> {
         self.events_dir.as_ref()
+    }
+
+    /// Remove any leftover `<terminal_id>.jsonl` from a prior app run before spawning a new PTY
+    /// so stale un-settled `agent_start`/`tool_start` lines can never replay as `Working`.
+    pub fn prepare_terminal_file(&self, terminal_id: &str) {
+        if let Some(dir) = &self.events_dir {
+            let path = dir.join(format!("{terminal_id}.jsonl"));
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     pub fn register_terminal(&mut self, terminal_id: &str, generation: u64) {
@@ -253,6 +265,9 @@ fn parse_line(terminal_id: &str, expected_generation: u64, line: &str) -> Option
             thinking_level: str_field("thinkingLevel").or_else(|| str_field("thinking_level")),
             usage: str_field("usage"),
         },
+        "session_ready" => SidecarEventKind::SessionReady {
+            session_id: str_field("sessionId").or_else(|| str_field("session_id")),
+        },
         other => SidecarEventKind::Unknown(other.to_string()),
     };
 
@@ -393,6 +408,63 @@ mod tests {
                 text: "## Plan\n- Fix src/lib.rs".into(),
             }
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_terminal_file_clears_stale_working_events_and_session_ready_resets_idle() {
+        use crate::activity::{ActivityReducer, ActivityStatus};
+
+        let dir = std::env::temp_dir().join(format!(
+            "selt-sidecar-stale-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("term-1.jsonl");
+        fs::write(
+            &file_path,
+            "{\"type\":\"agent_start\",\"generation\":1}\n{\"type\":\"tool_start\",\"name\":\"bash\",\"generation\":1}\n",
+        )
+        .unwrap();
+
+        let mut tailer = SidecarTailer::new(Some(dir.clone()));
+        tailer.prepare_terminal_file("term-1");
+        assert!(!file_path.exists());
+        tailer.register_terminal("term-1", 1);
+        assert!(tailer.poll().is_empty());
+
+        // Even if a reducer was Working, a fresh SessionReady resets it cleanly to Idle.
+        let mut reducer = ActivityReducer::new();
+        reducer.apply_sidecar_event(&SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::AgentStart { run_id: None },
+        });
+        assert_eq!(
+            reducer.activity_for("term-1").unwrap().status,
+            ActivityStatus::Working
+        );
+
+        fs::write(
+            &file_path,
+            "{\"type\":\"session_ready\",\"sessionId\":\"core-1\",\"generation\":1}\n",
+        )
+        .unwrap();
+        let events = tailer.poll();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].kind,
+            SidecarEventKind::SessionReady {
+                session_id: Some("core-1".into()),
+            }
+        );
+        reducer.apply_sidecar_event(&events[0]);
+        let act = reducer.activity_for("term-1").unwrap();
+        assert_eq!(act.status, ActivityStatus::Idle);
+        assert!(!act.run_active);
+        assert!(act.active_tool.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

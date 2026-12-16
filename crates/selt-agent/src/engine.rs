@@ -165,6 +165,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             .filter(|def| !session_omits_tool(def.name, scope))
             .collect();
         let trace_dir = config.session_bundle.bundle_dir().join("traces");
+        let trace_turn_seq = TraceWriter::last_recorded_turn(&trace_dir);
 
         Self {
             config,
@@ -185,7 +186,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             flip_tally: CacheFlipTally::default(),
             rate_catalog: None,
             trace_writer: TraceWriter::new(trace_dir, DEFAULT_TRACE_RETENTION_CAP),
-            trace_turn_seq: 0,
+            trace_turn_seq,
             last_turn_cost_usd: None,
             last_billed_input: None,
             steering: SteeringQueue::default(),
@@ -212,6 +213,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
         }
         self.history = replayed.messages;
         self.next_seq = replayed.last_seq + 1;
+        let trace_dir = self.config.session_bundle.bundle_dir().join("traces");
+        self.trace_turn_seq = self
+            .trace_turn_seq
+            .max(TraceWriter::last_recorded_turn(&trace_dir));
         Ok(replayed.recovered_orphan_tool_calls)
     }
 

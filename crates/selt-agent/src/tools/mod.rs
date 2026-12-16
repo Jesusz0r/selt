@@ -158,7 +158,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "read_files",
             wire_definition: json!({
                 "name": "read_files",
-                "description": "Read 1-10 whole files or list directories without offsets or line ranges.",
+                "description": "Read 1-10 whole files or list directories in one parallel batch call (prefer over repeated read_file or shell cat/ls).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -324,7 +324,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "bash",
             wire_definition: json!({
                 "name": "bash",
-                "description": "Execute a shell command inside the project working directory.",
+                "description": "Execute a shell command inside the project working directory. Prefer dedicated read_file/read_files, grep, glob, edit, and write_file tools over cat/sed/grep/find in bash; reserve bash for builds, tests, git, and CLI commands.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,

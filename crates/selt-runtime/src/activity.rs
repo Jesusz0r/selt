@@ -132,7 +132,7 @@ impl ActivityReducer {
                     };
                 }
             }
-            SidecarEventKind::AgentSettled { .. } => {
+            SidecarEventKind::AgentSettled { .. } | SidecarEventKind::SessionReady { .. } => {
                 entry.status = ActivityStatus::Idle;
                 entry.run_active = false;
                 entry.active_tool = None;

@@ -114,6 +114,29 @@ impl TraceWriter {
             .map_err(|e| format!("parse trace manifest: {e}"))
     }
 
+    /// Return the highest recorded trace turn number in `dir`, or `0` if none exist,
+    /// so resumed sessions continue numbering monotonically instead of overwriting `turn-0001.json`.
+    pub fn last_recorded_turn(dir: &Path) -> u64 {
+        if let Ok(Some(manifest)) = Self::load_manifest(dir)
+            && let Some(max_turn) = manifest.entries.iter().map(|e| e.turn).max()
+        {
+            return max_turn;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let s = name.to_str()?;
+                let digits = s.strip_prefix("turn-")?.strip_suffix(".json")?;
+                digits.parse::<u64>().ok()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn write_turn(&mut self, record: &TraceRecord) -> Result<PathBuf, String> {
         fs::create_dir_all(&self.dir).map_err(|e| format!("create trace dir: {e}"))?;
 
@@ -221,6 +244,7 @@ mod tests {
         let saved: TraceRecord =
             serde_json::from_str(&fs::read_to_string(dir.join("turn-0005.json")).unwrap()).unwrap();
         assert!(saved.prompt_preview.chars().count() <= MAX_STRING_CHARS + 1);
+        assert_eq!(TraceWriter::last_recorded_turn(&dir), 5);
 
         let _ = fs::remove_dir_all(&dir);
     }

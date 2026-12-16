@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use selt_runtime::activity::ActivityReducer;
 use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
@@ -91,6 +91,7 @@ pub struct TerminalManager {
     pub(crate) wheel_accum_px: f32,
     pub(crate) wheel_last_at: Option<Instant>,
     next_seq: u64,
+    generation_base: u64,
     events_dir: Option<PathBuf>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -124,6 +125,10 @@ impl TerminalManager {
             wheel_accum_px: 0.0,
             wheel_last_at: None,
             next_seq: 1,
+            generation_base: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| (d.as_secs() & 0xFFFF_FFFF) << 16)
+                .unwrap_or(0),
             events_dir,
             waker: None,
         }
@@ -146,13 +151,16 @@ impl TerminalManager {
     }
 
     pub fn next_tab_meta(&self) -> (String, u64) {
-        (format!("term-{}", self.next_seq), self.next_seq)
+        (
+            format!("term-{}", self.next_seq),
+            self.generation_base + self.next_seq,
+        )
     }
 
     fn alloc_tab_meta(&mut self) -> (String, u64) {
         let seq = self.next_seq;
         self.next_seq += 1;
-        (format!("term-{seq}"), seq)
+        (format!("term-{seq}"), self.generation_base + seq)
     }
 
     pub fn spawn_command(
@@ -175,6 +183,7 @@ impl TerminalManager {
     ) -> Result<String, String> {
         let (id, generation) = self.alloc_tab_meta();
         let (cols, rows) = self.initial_grid_size();
+        self.sidecar.prepare_terminal_file(&id);
 
         let pty = PtySession::spawn(
             PtySpawnSpec {

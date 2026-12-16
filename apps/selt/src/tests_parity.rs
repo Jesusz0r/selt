@@ -450,11 +450,12 @@ fn terminal_new_agent_command_exists_and_sidecar_edit_opens_without_clobbering_d
     let mut rt = test_runtime_with(state);
     rt.update(|s, _| {
         let term_id = s.terminals.seed_demo_tab("Agent (core) · term-1", b"ready");
+        let generation = s.terminals.active_tab().unwrap().generation;
         let log_path = events_dir.join(format!("{term_id}.jsonl"));
         fs::write(
             &log_path,
             format!(
-                "{{\"type\":\"tool_end\",\"name\":\"edit\",\"ok\":true,\"path\":\"{}\",\"generation\":1}}\n{{\"type\":\"tool_end\",\"name\":\"edit\",\"ok\":true,\"path\":\"{}\",\"generation\":1}}\n",
+                "{{\"type\":\"tool_end\",\"name\":\"edit\",\"ok\":true,\"path\":\"{}\",\"generation\":{generation}}}\n{{\"type\":\"tool_end\",\"name\":\"edit\",\"ok\":true,\"path\":\"{}\",\"generation\":{generation}}}\n",
                 proj.join("auto.rs").display(),
                 proj.join("dirty.rs").display()
             ),
