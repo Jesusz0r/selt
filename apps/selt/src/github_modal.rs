@@ -135,10 +135,22 @@ impl AppState {
         let md = format!("## Plan\n{}", lines.join("\n"));
         let root = self.active_root();
         let mut parsed = parse_plan_tasks(&md, root.as_deref());
+        let kind_path = if res.kind_label.eq_ignore_ascii_case("pr")
+            || res.kind_label.eq_ignore_ascii_case("pull")
+            || res.kind_label.eq_ignore_ascii_case("pull request")
+        {
+            "pull"
+        } else {
+            "issues"
+        };
+        let url = match res.reference_label.split_once('#') {
+            Some((repo, num)) => format!("https://github.com/{repo}/{kind_path}/{num}"),
+            None => format!("https://github.com/{}", res.reference_label),
+        };
         let src = PlanTaskSource {
             kind: res.kind_label.to_ascii_lowercase(),
             ref_id: res.reference_label.clone(),
-            url: format!("https://github.com/{}", res.reference_label),
+            url,
         };
         for task in &mut parsed {
             task.source = Some(src.clone());

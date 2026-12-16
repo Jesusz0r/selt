@@ -538,7 +538,7 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
             .h_full()
             .pt(48.0)
             .items_center()
-            .fill(Color::BLACK.alpha(0.45))
+            .fill(p.bg.alpha(0.65))
             .child(modal),
     )
 }
@@ -650,15 +650,28 @@ impl AppState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let rep = selt_runtime::session_retention::prune_old_sessions(
-            &sessions_root,
-            &active,
-            &selt_runtime::session_retention::RetentionPolicy::default(),
-            now_ms,
-        );
-        self.status_message = Some(format!(
-            "Sessions pruned: {} removed, {} kept ({} bytes reclaimed)",
-            rep.pruned, rep.kept, rep.reclaimed_bytes
-        ));
+        let policy = selt_runtime::session_retention::RetentionPolicy::default();
+        if self.bg_wake.is_some() {
+            let rx = crate::bg_ops::AsyncSearchHub::dispatch_retention_prune(
+                sessions_root,
+                active,
+                policy,
+                now_ms,
+                self.bg_wake.clone(),
+            );
+            self.worldlines_ui.bg_retention_rx = Some(rx);
+            self.status_message = Some("Pruning old sessions in background…".to_string());
+        } else {
+            let rep = selt_runtime::session_retention::prune_old_sessions(
+                &sessions_root,
+                &active,
+                &policy,
+                now_ms,
+            );
+            self.status_message = Some(format!(
+                "Sessions pruned: {} removed, {} kept ({} bytes reclaimed)",
+                rep.pruned, rep.kept, rep.reclaimed_bytes
+            ));
+        }
     }
 }

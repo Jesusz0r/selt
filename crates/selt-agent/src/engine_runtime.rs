@@ -119,7 +119,8 @@ pub(crate) fn summarize_evicted_with_transport<T: ProviderTransport>(
         return None;
     }
     let summary_model = provider_definition(provider).default_models.summary;
-    let protocol = catalog_hints.resolve_protocol(provider, summary_model);
+    let _ = catalog_hints;
+    let protocol = crate::providers::provider_protocol(provider, summary_model, None);
     let prompt_msg = WireMessage {
         role: MessageRole::User,
         content: Value::String(format!(
@@ -494,7 +495,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 }
                 if matches!(
                     name.as_str(),
-                    "write_file" | "edit_file" | "delete_file" | "rename_file"
+                    "edit" | "write_file" | "edit_file" | "delete_file" | "rename_file"
                 ) && let Some(target_path) = input_obj.get("path").and_then(Value::as_str)
                     && let Err(err) = admit_host_mutation(
                         self.config.subagent.events_dir.as_deref(),
@@ -549,6 +550,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 let res = self.mcp_session.call(&name, &inp);
                 exec_results[idx] = Some(ToolExecResult {
                     content: res.content,
+                    images: Vec::new(),
                     is_error: res.is_error,
                     executed: true,
                     exit_code: None,

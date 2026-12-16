@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Align, Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::plan_board::{
     PlanTask, PlanTaskState, is_review_task, mark_plan_progress, parse_plan_tasks,
     parse_schedule_marker,
@@ -33,6 +34,7 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) subagent_host: SubagentHost,
     pub(crate) scheduler: ScheduleRunner,
     pub(crate) workers: BTreeMap<String, DispatchedWorker>,
+    pub(crate) agent_leases: BTreeMap<String, WriteLeaseId>,
     pub(crate) terminal_tool_outcomes: BTreeMap<String, BTreeMap<String, bool>>,
     pub(crate) pending_approvals: Vec<SubagentApprovalRequest>,
     pub(crate) next_worker_seq: u64,
@@ -51,6 +53,7 @@ impl Default for PlanBoardUiState {
             subagent_host: default_subagent_host(),
             scheduler: ScheduleRunner::new(),
             workers: BTreeMap::new(),
+            agent_leases: BTreeMap::new(),
             terminal_tool_outcomes: BTreeMap::new(),
             pending_approvals: Vec::new(),
             next_worker_seq: 0,
@@ -104,6 +107,29 @@ impl AppState {
         self.plan_board_ui.open = false;
     }
 
+    fn persist_plan_file(&self) {
+        let Some(src) = self.plan_board_ui.source_file.as_deref() else {
+            return;
+        };
+        if src.is_empty() || src.starts_with('/') {
+            return;
+        }
+        let Some(root) = self.active_root() else {
+            return;
+        };
+        let path = root.join(src);
+        let mut md = String::from("## Plan\n");
+        for task in &self.plan_board_ui.tasks {
+            let box_ch = if task.state == PlanTaskState::Done {
+                "x"
+            } else {
+                " "
+            };
+            md.push_str(&format!("- [{box_ch}] {}\n", task.text));
+        }
+        let _ = selt_shared::durable_write::durable_atomic_write(&path, md.as_bytes());
+    }
+
     pub(crate) fn add_plan_board_task(&mut self) {
         let raw = self.plan_board_ui.new_task_input.text.trim().to_string();
         if raw.is_empty() {
@@ -119,6 +145,7 @@ impl AppState {
         if let Some(task) = parsed.into_iter().next() {
             self.plan_board_ui.tasks.push(task);
             self.sync_plan_scheduler();
+            self.persist_plan_file();
         }
         self.plan_board_ui.new_task_input = TextEdit::new("");
     }
@@ -131,6 +158,7 @@ impl AppState {
             };
         }
         self.sync_plan_scheduler();
+        self.persist_plan_file();
     }
 
     pub(crate) fn dispatch_plan_task(&mut self, idx: usize) {

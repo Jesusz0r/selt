@@ -144,6 +144,16 @@ fn extract_base64_image(block: &Value) -> Option<(&str, &str)> {
     Some((media_type, data))
 }
 
+fn extract_tool_result_images(block: &Value) -> Vec<(&str, &str)> {
+    let Some(arr) = block.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+        .filter_map(extract_base64_image)
+        .collect()
+}
+
 fn flush_responses_texts(input: &mut Vec<Value>, role: &str, pending: &mut Vec<Value>) {
     if !pending.is_empty() {
         let content = std::mem::take(pending);
@@ -249,6 +259,12 @@ fn build_responses_body(params: &TurnRequestParams<'_>) -> Value {
                                 "call_id": id,
                                 "output": tool_result_string(block),
                             }));
+                            for (media_type, data) in extract_tool_result_images(block) {
+                                pending_texts.push(json!({
+                                    "type": "input_image",
+                                    "image_url": format!("data:{media_type};base64,{data}"),
+                                }));
+                            }
                         }
                         _ => {}
                     }
@@ -399,6 +415,14 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
                                 "tool_call_id": id,
                                 "content": tool_result_string(block),
                             }));
+                            for (media_type, data) in extract_tool_result_images(block) {
+                                image_parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": format!("data:{media_type};base64,{data}"),
+                                    },
+                                }));
+                            }
                         }
                         _ => {}
                     }
@@ -580,6 +604,14 @@ fn build_google_body(params: &TurnRequestParams<'_>) -> Value {
                                 fr["id"] = json!(id);
                             }
                             parts.push(json!({ "functionResponse": fr }));
+                            for (media_type, data) in extract_tool_result_images(b) {
+                                parts.push(json!({
+                                    "inlineData": {
+                                        "mimeType": media_type,
+                                        "data": data,
+                                    }
+                                }));
+                            }
                         }
                         _ => {}
                     }

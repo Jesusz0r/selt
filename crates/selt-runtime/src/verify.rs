@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -375,6 +377,7 @@ struct VerifyFinishedMsg {
 #[derive(Default)]
 struct TerminalVerifyEntry {
     generation: u64,
+    cwd: Option<PathBuf>,
     info: VerifyInfo,
     output: String,
     cancel: Option<Arc<AtomicBool>>,
@@ -448,6 +451,22 @@ impl VerifyManager {
         }
     }
 
+    pub fn invalidate_for_roots(&mut self, roots: &[PathBuf], reason: &str) {
+        if roots.is_empty() {
+            return;
+        }
+        for entry in self.by_terminal.values_mut() {
+            let affected = entry.cwd.as_ref().is_none_or(|cwd| {
+                roots
+                    .iter()
+                    .any(|r| cwd == r || cwd.starts_with(r) || r.starts_with(cwd))
+            });
+            if affected {
+                entry.info = invalidate_verify(&entry.info, reason);
+            }
+        }
+    }
+
     pub fn cancel_verify(&mut self, terminal_id: &str) {
         if let Some(entry) = self.by_terminal.get_mut(terminal_id)
             && let Some(cancel) = entry.cancel.take()
@@ -483,8 +502,10 @@ impl VerifyManager {
         self.next_run_seq += 1;
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let canonical_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
         let entry = self.by_terminal.entry(terminal_id.to_string()).or_default();
         entry.generation = generation;
+        entry.cwd = Some(canonical_cwd.clone());
         entry.cancel = Some(Arc::clone(&cancel));
         entry.output.clear();
         entry.info = VerifyInfo {
@@ -492,7 +513,14 @@ impl VerifyManager {
             state: VerifyState::Running,
             command: Some(cmd.label.clone()),
             summary: Some(format!("running {}", cmd.label)),
-            source: None,
+            source: Some(VerifySource {
+                root: canonical_cwd.to_string_lossy().into_owned(),
+                workspace_id: terminal_id.to_string(),
+                tree: "workspace".to_string(),
+                revision: self.next_run_seq.saturating_sub(1),
+                observation_epoch: now_ms(),
+                generation,
+            }),
             result: None,
             stale_reason: None,
         };
@@ -586,6 +614,26 @@ fn run_verify_blocking(
             .arg(&cmd.command)
             .args(&cmd.args);
         c
+    } else if sandbox_offline {
+        #[cfg(target_os = "linux")]
+        let linux_unshare = Path::new("/usr/bin/unshare").is_file();
+        #[cfg(not(target_os = "linux"))]
+        let linux_unshare = false;
+        if linux_unshare {
+            let mut c = Command::new("/usr/bin/unshare");
+            c.args(["-r", "-n", "--"]).arg(&cmd.command).args(&cmd.args);
+            c
+        } else {
+            return (
+                VerifyResult {
+                    state: VerifyState::Fail,
+                    exit_code: None,
+                    started_at_ms,
+                    finished_at_ms: now_ms(),
+                },
+                "Offline sandbox requested for Verify, but no sandbox binary (sandbox-exec/unshare) is available.".to_string(),
+            );
+        }
     } else {
         let mut c = Command::new(&cmd.command);
         c.args(&cmd.args);
@@ -597,11 +645,11 @@ fn run_verify_blocking(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear();
-    for (k, v) in std::env::vars() {
-        if !k.starts_with("PI_") {
-            builder.env(k, v);
-        }
+    for (k, v) in crate::terminal::sanitize_child_env(&[]) {
+        builder.env(k, v);
     }
+    #[cfg(unix)]
+    builder.process_group(0);
 
     let mut child = match builder.spawn() {
         Ok(c) => c,
@@ -638,14 +686,12 @@ fn run_verify_blocking(
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_process_group(&mut child);
             break None;
         }
         if started.elapsed() >= timeout {
             timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_process_group(&mut child);
             break None;
         }
         match child.try_wait() {
@@ -694,6 +740,16 @@ fn run_verify_blocking(
         },
         combined,
     )
+}
+
+fn terminate_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("/bin/kill").args(["-KILL", &pgid]).status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn now_ms() -> u64 {

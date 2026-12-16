@@ -289,6 +289,7 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             } else {
                 format!("{text}\n[command cancelled]")
             },
+            images: Vec::new(),
             is_error: true,
             executed: true,
             exit_code,
@@ -298,6 +299,7 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     } else if timed_out {
         ToolExecResult {
             content: format!("{text}\n[command timed out after {}s]", timeout.as_secs()),
+            images: Vec::new(),
             is_error: true,
             executed: true,
             exit_code,
@@ -319,6 +321,7 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         };
         ToolExecResult {
             content: body,
+            images: Vec::new(),
             is_error: !ok,
             executed: true,
             exit_code,

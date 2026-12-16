@@ -100,11 +100,7 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
             }
         }),
         on_toggle_editor: Rc::new(|s, tx| s.run_command("toggle-editor", tx)),
-        on_toggle_settings: Rc::new(|s, _| {
-            s.attention_open = false;
-            s.terminal_chooser.close();
-            s.settings_open = !s.settings_open;
-        }),
+        on_toggle_settings: Rc::new(|s, _| s.toggle_settings_modal()),
         on_close_popovers: Rc::new(|s, _| {
             s.attention_open = false;
             s.settings_open = false;
@@ -189,7 +185,8 @@ pub(crate) fn palette_hooks() -> PaletteHooks<AppState> {
         }),
         on_switch_mode: Rc::new(|s, mode, tx| {
             let root = s.active_root();
-            s.palette.switch_mode(mode, root.as_deref());
+            s.palette
+                .switch_mode(mode, root.as_deref(), s.bg_wake.clone());
             tx.focus("palette-query", false);
         }),
         on_navigate: Rc::new(|s, nav, tx| {
@@ -258,18 +255,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.active_pane = ActivePane::Terminal;
             s.terminals.activate_tab(idx);
         }),
-        on_close_tab: Rc::new(|s, idx, _| {
-            if let Some(tid) = s.terminals.tabs.get(idx).map(|t| t.id.clone()) {
-                if let Some(srv) = &s.hook_server {
-                    srv.revoke(&tid);
-                }
-                s.plan_board_ui
-                    .subagent_host
-                    .kill_owner_runs(&tid, "parent terminal closed");
-            }
-            s.terminals.close_tab(idx);
-            crate::terminal_chooser::save_active_roster(s);
-        }),
+        on_close_tab: Rc::new(|s, idx, _| s.close_terminal_tab_by_index(idx)),
         on_move_tab: Rc::new(|s, from, to, _| {
             s.active_pane = ActivePane::Terminal;
             s.terminals.move_tab(from, to);
@@ -447,6 +433,15 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                 .map(|p| (p.state.preview_id.clone(), !p.state.persistent))
             {
                 let _ = s.previews.set_persistent(&id, next);
+                let proj_key = s.active_project_key();
+                if next {
+                    if !s.prefs.preview_persist_projects.contains(&proj_key) {
+                        s.prefs.preview_persist_projects.push(proj_key);
+                    }
+                } else {
+                    s.prefs.preview_persist_projects.retain(|k| k != &proj_key);
+                }
+                let _ = s.workspace.save_preferences(&s.prefs);
             }
         }),
         on_resolve_handoff: Rc::new(|s, decision: HandoffDecision, _| {

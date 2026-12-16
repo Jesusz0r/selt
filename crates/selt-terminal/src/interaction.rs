@@ -145,8 +145,10 @@ impl TerminalManager {
         if let Some(tab) = self.tabs.get_mut(idx) {
             if dir < 0 {
                 self.find.find_prev(&mut tab.emulator);
-            } else {
+            } else if dir > 0 {
                 self.find.find_next(&mut tab.emulator);
+            } else if let Some(m) = self.find.active_match() {
+                tab.emulator.scroll_to_grid_line(m.grid_line);
             }
         }
     }

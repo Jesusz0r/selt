@@ -153,13 +153,18 @@ impl PaletteState {
         self.refresh_results(project_root);
     }
 
-    pub fn switch_mode(&mut self, mode: PaletteMode, project_root: Option<&Path>) {
+    pub fn switch_mode(
+        &mut self,
+        mode: PaletteMode,
+        project_root: Option<&Path>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         if self.mode == mode {
             return;
         }
         self.mode = mode;
         self.selected = 0;
-        self.refresh_results(project_root);
+        self.refresh_results_with_waker(project_root, wake);
     }
 
     pub fn close(&mut self) {

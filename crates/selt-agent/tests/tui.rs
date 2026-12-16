@@ -939,3 +939,66 @@ fn tui_full_command_parity_oauth_effort_resume_compact_queue_and_permissions() {
         SlashOutcome::McpReconnect
     );
 }
+
+#[test]
+fn default_model_picks_live_catalog_and_sidecar_emits_agent_settings() {
+    use selt_agent::catalog::{ModelInfo, pick_latest_or_preferred_model};
+    use selt_agent::providers::{ProviderId, provider_definition};
+    use selt_agent::sidecar::SidecarWriter;
+
+    assert_eq!(
+        provider_definition(ProviderId::OpenAi).default_models.main,
+        "gpt-6.3-astra"
+    );
+    assert_eq!(
+        provider_definition(ProviderId::OpenAiCodex)
+            .default_models
+            .main,
+        "gpt-6.3-astra"
+    );
+
+    let live = vec![
+        ModelInfo {
+            id: "gpt-6.4-nova".into(),
+            name: Some("GPT-6.4 Nova".into()),
+            context: Some(400_000),
+            context_ceiling: None,
+            output_limit: None,
+            supported_endpoints: Vec::new(),
+            reasoning_levels: Vec::new(),
+            aliases: Vec::new(),
+            supported_parameters: vec!["tools".into()],
+            reasoning_supported: Some(true),
+        },
+        ModelInfo {
+            id: "gpt-6.2-sol".into(),
+            name: None,
+            context: Some(400_000),
+            context_ceiling: None,
+            output_limit: None,
+            supported_endpoints: Vec::new(),
+            reasoning_levels: Vec::new(),
+            aliases: Vec::new(),
+            supported_parameters: vec!["tools".into()],
+            reasoning_supported: Some(true),
+        },
+    ];
+    // Preferred absent from live catalog falls back to first tool-capable live model.
+    assert_eq!(
+        pick_latest_or_preferred_model(&live, "gpt-6.3-astra").as_deref(),
+        Some("gpt-6.4-nova")
+    );
+    // Exact preferred match is honored.
+    assert_eq!(
+        pick_latest_or_preferred_model(&live, "gpt-6.2-sol").as_deref(),
+        Some("gpt-6.2-sol")
+    );
+
+    let dir = TempDir::new("sidecar-settings");
+    let writer = SidecarWriter::new(Some(dir.path().to_path_buf()), Some("term-1".into()), 1);
+    writer.emit_agent_settings(Some("openai-codex/gpt-6.3-astra"), Some("high"), None, None);
+    let raw = fs::read_to_string(dir.path().join("term-1.jsonl")).unwrap();
+    assert!(raw.contains("\"type\":\"agent_settings\""));
+    assert!(raw.contains("\"model\":\"openai-codex/gpt-6.3-astra\""));
+    assert!(raw.contains("\"thinkingLevel\":\"high\""));
+}

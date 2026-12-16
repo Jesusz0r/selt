@@ -202,11 +202,14 @@ impl CompanionServer {
     }
 
     pub fn update_attention(&self, payload: CompanionAttentionPayload) {
-        if let Ok(mut g) = self.shared.lock()
-            && g.attention != payload
-        {
-            g.attention = payload;
-            g.attention_seq = g.attention_seq.wrapping_add(1);
+        if let Ok(mut g) = self.shared.lock() {
+            let content_changed = g.attention.projects != payload.projects
+                || g.attention.terminals != payload.terminals
+                || g.attention.approvals != payload.approvals;
+            if content_changed {
+                g.attention = payload;
+                g.attention_seq = g.attention_seq.wrapping_add(1);
+            }
         }
     }
 
@@ -363,9 +366,19 @@ fn extract_cookie(headers: &BTreeMap<String, String>) -> Option<String> {
 
 fn is_valid_post_origin(headers: &BTreeMap<String, String>, expected_url: &str) -> bool {
     let Some(origin) = headers.get("origin") else {
-        return true;
+        return false;
     };
-    origin.trim_end_matches('/') == expected_url.trim_end_matches('/')
+    let clean_origin = origin.trim_end_matches('/');
+    let clean_expected = expected_url.trim_end_matches('/');
+    if clean_origin == clean_expected {
+        return true;
+    }
+    if let Some(port) = clean_expected.strip_prefix("http://127.0.0.1:")
+        && clean_origin == format!("http://localhost:{port}")
+    {
+        return true;
+    }
+    false
 }
 
 fn is_authenticated(shared: &CompanionShared, headers: &BTreeMap<String, String>) -> bool {
@@ -387,7 +400,7 @@ fn write_response(
     body: &[u8],
 ) {
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'\r\nConnection: close\r\n",
         body.len()
     );
     for (k, v) in extra_headers {
@@ -455,6 +468,16 @@ fn handle_connection(
                 COMPANION_INDEX_HTML.as_bytes(),
             );
         }
+        ("GET", "/app.js") => {
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/javascript; charset=utf-8",
+                &[],
+                COMPANION_APP_JS.as_bytes(),
+            );
+        }
         ("POST", "/api/pair") => handle_pair(&mut stream, &shared, &req.body),
         ("POST", "/api/logout") => {
             if let Some(tok) = extract_cookie(&req.headers)
@@ -491,6 +514,7 @@ fn handle_connection(
             write_json(&mut stream, 200, "OK", &[], &payload);
         }
         ("GET", "/api/events") => {
+            let token = extract_cookie(&req.headers);
             let authed = shared
                 .lock()
                 .map(|g| is_authenticated(&g, &req.headers))
@@ -505,7 +529,7 @@ fn handle_connection(
                 );
                 return;
             }
-            handle_sse(&mut stream, &shared, &stop);
+            handle_sse(&mut stream, &shared, &stop, token.as_deref().unwrap_or(""));
         }
         ("POST", "/api/prompt") => {
             let authed = shared
@@ -701,6 +725,7 @@ fn handle_sse(
     stream: &mut TcpStream,
     shared: &Arc<Mutex<CompanionShared>>,
     stop: &Arc<AtomicBool>,
+    session_token: &str,
 ) {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Frame-Options: DENY\r\nConnection: keep-alive\r\n\r\n";
     let initial = shared.lock().ok().and_then(|g| {
@@ -718,24 +743,45 @@ fn handle_sse(
     if stream.write_all(first_packet.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
-    for _ in 0..120 {
+    let mut idle_ticks = 0u32;
+    loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let maybe_frame = shared.lock().ok().and_then(|g| {
+        let check = shared.lock().ok().map(|g| {
+            let valid = g
+                .sessions
+                .iter()
+                .any(|s| constant_time_eq(s.as_bytes(), session_token.as_bytes()));
+            if !valid {
+                return (false, None);
+            }
             if Some(g.attention_seq) != last_seq {
                 let seq = g.attention_seq;
-                let data = serde_json::to_string(&g.attention).ok()?;
-                Some((seq, data))
+                let data = serde_json::to_string(&g.attention).ok();
+                (true, data.map(|d| (seq, d)))
             } else {
-                None
+                (true, None)
             }
         });
-        if let Some((seq, data)) = maybe_frame {
-            last_seq = Some(seq);
-            let frame = format!("event: attention\ndata: {data}\n\n");
-            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                break;
+        match check {
+            Some((false, _)) | None => break,
+            Some((true, Some((seq, data)))) => {
+                last_seq = Some(seq);
+                idle_ticks = 0;
+                let frame = format!("event: attention\ndata: {data}\n\n");
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Some((true, None)) => {
+                idle_ticks = idle_ticks.saturating_add(1);
+                if idle_ticks >= 60 {
+                    idle_ticks = 0;
+                    if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -750,11 +796,20 @@ const COMPANION_INDEX_HTML: &str = r#"<!doctype html>
 input,button{padding:8px 10px;border-radius:6px;border:1px solid #383e4c;background:#141518;color:#e6e8ec}
 button{background:#3b82f6;border-color:#3b82f6;color:#fff;cursor:pointer}</style></head>
 <body><h2>Selt Remote Companion</h2>
-<div id="pair" class="card"><input id="code" placeholder="XXXX-XXXX"><button onclick="pair()">Pair</button><span id="msg"></span></div>
+<div id="pair" class="card"><input id="code" placeholder="XXXX-XXXX"><button id="pair-btn">Pair</button><span id="msg"></span></div>
 <div id="feed"></div>
-<script>
-async function pair(){const r=await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:document.getElementById('code').value})});
-document.getElementById('msg').textContent=r.ok?' Paired!':' Failed';if(r.ok)start();}
-function start(){const es=new EventSource('/api/events');es.addEventListener('attention',e=>{const d=JSON.parse(e.data);
-document.getElementById('feed').innerHTML=d.terminals.map(t=>`<div class="card"><b>${t.terminalId}</b> (${t.projectName}) · ${t.state}</div>`).join('')||'<div class="card">No active terminals</div>';});}
-</script></body></html>"#;
+<script src="/app.js"></script></body></html>"#;
+
+const COMPANION_APP_JS: &str = r#"async function pair(){
+const code=document.getElementById('code').value;
+const r=await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+document.getElementById('msg').textContent=r.ok?' Paired!':' Failed';
+if(r.ok)start();}
+function renderFeed(d){
+const feed=document.getElementById('feed');feed.replaceChildren();
+const list=Array.isArray(d.terminals)?d.terminals:[];
+if(!list.length){const c=document.createElement('div');c.className='card';c.textContent='No active terminals';feed.appendChild(c);return;}
+for(const t of list){const c=document.createElement('div');c.className='card';const b=document.createElement('b');b.textContent=String(t.terminalId||'');c.appendChild(b);
+c.appendChild(document.createTextNode(' ('+String(t.projectName||'')+') \u00b7 '+String(t.state||'')));feed.appendChild(c);}}
+function start(){const es=new EventSource('/api/events');es.addEventListener('attention',e=>{try{renderFeed(JSON.parse(e.data));}catch(_){}});}
+document.getElementById('pair-btn').addEventListener('click',pair);"#;

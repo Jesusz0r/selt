@@ -95,6 +95,44 @@ impl AppState {
         self.save_layout_prefs();
     }
 
+    pub(crate) fn clear_right_pane_overlays(&mut self) {
+        self.show_preview = false;
+        self.plan_board_ui.open = false;
+        self.worldlines_ui.open = false;
+        self.checks_ui.open = false;
+        self.review_ui.open = false;
+    }
+
+    pub(crate) fn toggle_settings_modal(&mut self) {
+        self.attention_open = false;
+        self.terminal_chooser.close();
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.refresh_mcp_inventory();
+            self.refresh_project_permissions();
+            self.refresh_companion_status();
+        }
+    }
+
+    pub(crate) fn close_terminal_tab_by_index(&mut self, idx: usize) {
+        if let Some(tid) = self.terminals.tabs.get(idx).map(|t| t.id.clone()) {
+            if let Some(srv) = &self.hook_server {
+                srv.revoke(&tid);
+            }
+            self.plan_board_ui
+                .subagent_host
+                .kill_owner_runs(&tid, "parent terminal closed");
+            self.release_agent_lease(&tid);
+            self.timeline.remove_terminal(&tid);
+            self.verify.remove_terminal(&tid);
+            if self.review_ui.terminal_id.as_deref() == Some(tid.as_str()) {
+                self.close_review_pane();
+            }
+        }
+        self.terminals.close_tab(idx);
+        crate::terminal_chooser::save_active_roster(self);
+    }
+
     pub(crate) fn run_command(&mut self, cmd: &str, tx: &mut Tx) {
         self.palette.close();
         if let Some(num) = cmd.strip_prefix("project-")
@@ -105,14 +143,7 @@ impl AppState {
             return;
         }
         match cmd {
-            "open-settings" => {
-                self.attention_open = false;
-                self.settings_open = !self.settings_open;
-                if self.settings_open {
-                    self.refresh_mcp_inventory();
-                    self.refresh_project_permissions();
-                }
-            }
+            "open-settings" => self.toggle_settings_modal(),
             "attention" => {
                 self.settings_open = false;
                 self.attention_open = !self.attention_open;
@@ -218,19 +249,7 @@ impl AppState {
             }
             "close-terminal" => {
                 if let Some(idx) = self.terminals.active {
-                    if let Some(tab) = self.terminals.tabs.get(idx) {
-                        let tid = tab.id.clone();
-                        if let Some(srv) = &self.hook_server {
-                            srv.revoke(&tid);
-                        }
-                        self.timeline.remove_terminal(&tid);
-                        self.verify.remove_terminal(&tid);
-                        if self.review_ui.terminal_id.as_deref() == Some(tid.as_str()) {
-                            self.close_review_pane();
-                        }
-                    }
-                    self.terminals.close_tab(idx);
-                    crate::terminal_chooser::save_active_roster(self);
+                    self.close_terminal_tab_by_index(idx);
                 }
             }
             "next-terminal" => self.terminals.next_tab(),
@@ -255,9 +274,7 @@ impl AppState {
             "layout-terminal-bottom" => self.set_terminal_layout(TerminalLayout::Bottom),
             "open-web-preview" => {
                 self.terminal_fullscreen = false;
-                self.review_ui.open = false;
-                self.checks_ui.open = false;
-                self.worldlines_ui.open = false;
+                self.clear_right_pane_overlays();
                 self.show_preview = true;
                 self.active_pane = ActivePane::Preview;
                 if self.previews.active_session().is_none()
@@ -267,8 +284,7 @@ impl AppState {
                 }
             }
             "open-review" => {
-                self.checks_ui.open = false;
-                self.worldlines_ui.open = false;
+                self.clear_right_pane_overlays();
                 self.open_review_for_active_terminal();
             }
             "timeline-replay" => self.toggle_timeline_replay(),
@@ -428,38 +444,42 @@ impl AppState {
         }
     }
 
-    fn focused_text_edit_mut(&mut self) -> Option<(&mut TextEdit, bool)> {
-        if self.palette.query.focused {
-            return Some((&mut self.palette.query, false));
-        }
-        if self.explorer_filter.focused {
-            return Some((&mut self.explorer_filter, false));
-        }
-        if self.new_entry_input.focused {
-            return Some((&mut self.new_entry_input, false));
-        }
-        if self.rename_input.focused {
-            return Some((&mut self.rename_input, false));
-        }
-        if self.preview_url_input.focused {
-            return Some((&mut self.preview_url_input, false));
-        }
-        if self.preview_note_input.focused {
-            return Some((&mut self.preview_note_input, false));
-        }
-        if self.preview_errors_note_input.focused {
-            return Some((&mut self.preview_errors_note_input, false));
-        }
-        if self.terminals.find.query.focused {
-            return Some((&mut self.terminals.find.query, false));
-        }
+    fn focused_text_edit_mut(&mut self) -> Option<(&mut TextEdit, bool, bool)> {
         if self.editor.find_input.focused {
-            return Some((&mut self.editor.find_input, false));
+            return Some((&mut self.editor.find_input, false, false));
         }
-        if let Some(edit) = self.editor.active_text_edit_mut()
+        let modal_inputs: [&mut TextEdit; 20] = [
+            &mut self.palette.query,
+            &mut self.explorer_filter,
+            &mut self.new_entry_input,
+            &mut self.rename_input,
+            &mut self.preview_url_input,
+            &mut self.preview_note_input,
+            &mut self.preview_errors_note_input,
+            &mut self.terminals.find.query,
+            &mut self.github_modal.ref_input,
+            &mut self.github_modal.note_input,
+            &mut self.commit_modal.subject_input,
+            &mut self.commit_modal.body_input,
+            &mut self.perm_rule_input,
+            &mut self.mcp_ui.name_input,
+            &mut self.mcp_ui.target_input,
+            &mut self.mcp_ui.extra_input,
+            &mut self.mcp_ui.companion.port_input,
+            &mut self.checks_ui.custom_command,
+            &mut self.plan_board_ui.new_task_input,
+            &mut self.worldlines_ui.challenge_input,
+        ];
+        for edit in modal_inputs {
+            if edit.focused {
+                return Some((edit, false, false));
+            }
+        }
+        let read_only = self.editor.active_tab().is_some_and(|t| t.read_only);
+        if let Some(edit) = self.editor.active_text_edit_any_mut()
             && edit.focused
         {
-            return Some((edit, true));
+            return Some((edit, true, read_only));
         }
         None
     }
@@ -512,7 +532,12 @@ impl AppState {
             });
             return;
         }
-        let Some(edit) = self.editor.active_text_edit_mut() else {
+        let edit = if matches!(cmd, "copy" | "select-all") {
+            self.editor.active_text_edit_any_mut()
+        } else {
+            self.editor.active_text_edit_mut()
+        };
+        let Some(edit) = edit else {
             return;
         };
         if Self::apply_text_edit_action(edit, cmd, tx) {
@@ -524,7 +549,7 @@ impl AppState {
         if cmd == "find" {
             let editor_focused = self
                 .editor
-                .active_text_edit_mut()
+                .active_text_edit_any_mut()
                 .is_some_and(|e| e.focused)
                 || self.editor.find_input.focused;
             if (editor_focused || self.active_pane == ActivePane::Editor)
@@ -544,12 +569,16 @@ impl AppState {
             return;
         }
 
-        if let Some((edit, is_code)) = self.focused_text_edit_mut() {
+        if let Some((edit, is_code, read_only)) = self.focused_text_edit_mut() {
+            if read_only && !matches!(cmd, "copy" | "select-all") {
+                return;
+            }
             if cmd == "paste" {
                 tx.read_clipboard(move |s: &mut AppState, content, _| {
                     let txt = content.text();
                     if !txt.is_empty()
-                        && let Some((ed, code)) = s.focused_text_edit_mut()
+                        && let Some((ed, code, ro)) = s.focused_text_edit_mut()
+                        && !ro
                     {
                         ed.insert(txt);
                         if code {

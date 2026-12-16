@@ -49,6 +49,7 @@ pub struct ModelInfo {
 pub struct CatalogRouteHints {
     pub supported_endpoints: Vec<String>,
     pub effort_levels: Vec<EffortLevel>,
+    pub protocol_override: Option<ProviderProtocol>,
 }
 
 impl CatalogRouteHints {
@@ -61,10 +62,14 @@ impl CatalogRouteHints {
         Self {
             supported_endpoints: info.supported_endpoints.clone(),
             effort_levels,
+            protocol_override: None,
         }
     }
 
     pub fn resolve_protocol(&self, provider: ProviderId, model: &str) -> ProviderProtocol {
+        if let Some(proto) = self.protocol_override {
+            return proto;
+        }
         let refs: Vec<&str> = self
             .supported_endpoints
             .iter()
@@ -503,6 +508,18 @@ pub fn pick_default_model(models: &[ModelInfo], preferred: &str) -> Option<Strin
         .iter()
         .find(|m| m.id.starts_with(&prefix))
         .map(|m| m.id.clone())
+}
+
+/// Resolve `preferred` against the live catalog, falling back to the first tool-capable
+/// model in the catalog when `preferred` is absent/deprecated on this provider.
+pub fn pick_latest_or_preferred_model(models: &[ModelInfo], preferred: &str) -> Option<String> {
+    pick_default_model(models, preferred).or_else(|| {
+        models
+            .iter()
+            .find(|m| catalog_supports_tools(m) != Some(false))
+            .or_else(|| models.first())
+            .map(|m| m.id.clone())
+    })
 }
 
 pub fn to_selectable_catalog(provider: ProviderId, models: &[ModelInfo]) -> Vec<CatalogModel> {

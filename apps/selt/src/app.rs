@@ -503,7 +503,7 @@ impl AppState {
             MediaKind::Image => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_image(rel_path, bytes);
-                    self.show_preview = false;
+                    self.clear_right_pane_overlays();
                     self.show_editor = true;
                 }
                 Err(err) => self.status_message = Some(format!("Open image failed: {err}")),
@@ -511,7 +511,7 @@ impl AppState {
             MediaKind::Pdf => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_pdf(rel_path, bytes);
-                    self.show_preview = false;
+                    self.clear_right_pane_overlays();
                     self.show_editor = true;
                 }
                 Err(err) => self.status_message = Some(format!("Open PDF failed: {err}")),
@@ -519,7 +519,7 @@ impl AppState {
             MediaKind::Text => match WorkspaceManager::read_text_file(&root, rel_path) {
                 Ok(text) => {
                     let idx = self.editor.open_text(rel_path, &text, preview);
-                    self.show_preview = false;
+                    self.clear_right_pane_overlays();
                     self.show_editor = true;
                     if let Some(tab) = self.editor.tabs.get(idx)
                         && let EditorContent::Code {
@@ -652,7 +652,11 @@ impl AppState {
                     .is_some_and(|a| a.run_active)
                     .then(|| t.id.clone())
             });
+            let mut affected_roots: Vec<PathBuf> = Vec::new();
             for ev in fs_events {
+                if !affected_roots.contains(&ev.project_root) {
+                    affected_roots.push(ev.project_root.clone());
+                }
                 if active.as_ref() == Some(&ev.project_root) {
                     if let Ok(text) =
                         WorkspaceManager::read_text_file(&ev.project_root, &ev.rel_path)
@@ -669,8 +673,10 @@ impl AppState {
             }
             self.refresh_tree();
             self.refresh_review_hunks();
-            self.verify
-                .invalidate_all("Workspace files changed after the last verify run.");
+            self.verify.invalidate_for_roots(
+                &affected_roots,
+                "Workspace files changed after the last verify run.",
+            );
             changed = true;
         }
 
@@ -747,15 +753,9 @@ impl AppState {
             }
             changed = true;
         }
-        if self.poll_block_f_workflows() {
-            changed = true;
-        }
-        if self.flush_pending_drafts(false) {
-            changed = true;
-        }
-        if self.step_timeline_replay() {
-            changed = true;
-        }
+        changed |= self.poll_block_f_workflows();
+        changed |= self.flush_pending_drafts(false);
+        changed |= self.step_timeline_replay();
         if let Some(rx) = &self.commit_draft_rx
             && let Ok(draft) = rx.try_recv()
         {
@@ -763,9 +763,7 @@ impl AppState {
             self.apply_async_commit_draft(draft);
             changed = true;
         }
-        if self.expire_old_toasts() {
-            changed = true;
-        }
+        changed |= self.expire_old_toasts();
         if let Some(rx) = &self.github_intake_rx
             && let Ok(res) = rx.try_recv()
         {

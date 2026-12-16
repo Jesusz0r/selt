@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use selt_shared::durable_write::durable_atomic_write;
@@ -261,14 +261,32 @@ fn run_verify_adapter(cand_root: &Path, opts: &EvidenceEvalOptions) -> VerifyEvi
     let started = Instant::now();
     let mut passes = 0u32;
     let total = opts.verify_runs.clamp(1, 5);
+    let run_timeout = std::time::Duration::from_secs(120);
     for _ in 0..total {
         let mut cmd =
             sandboxed_candidate_command(cand_root, &program, &args, !opts.sandbox_offline);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if cmd.status().is_ok_and(|s| s.success()) {
-            passes += 1;
+        if let Ok(mut child) = cmd.spawn() {
+            let deadline = Instant::now() + run_timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        if st.success() {
+                            passes += 1;
+                        }
+                        break;
+                    }
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
         }
     }
     VerifyEvidence {
@@ -287,19 +305,48 @@ fn run_benchmark_adapter(
 ) -> Option<BenchmarkEvidence> {
     let (program, args) = cfg.command.split_first()?;
     let mut samples = Vec::new();
+    let sample_timeout = std::time::Duration::from_secs(30);
     for _ in 0..cfg.samples.clamp(1, 7) {
         let mut cmd = if sandbox_offline {
             sandboxed_candidate_command(cand_root, program, args, false)
         } else {
-            let mut c = Command::new(program);
-            c.args(args).current_dir(cand_root);
-            c
+            sandboxed_candidate_command(cand_root, program, args, true)
         };
-        let out = cmd.output().ok()?;
-        if !out.status.success() {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let stdout_pipe = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout_pipe {
+                let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = Instant::now() + sample_timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(_) => {
+                    let _ = reader.join();
+                    return None;
+                }
+            }
+        };
+        let stdout_bytes = reader.join().ok()?;
+        if !status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = String::from_utf8_lossy(&stdout_bytes);
         let num = text
             .split_whitespace()
             .rev()

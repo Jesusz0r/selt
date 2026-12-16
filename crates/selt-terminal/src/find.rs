@@ -148,6 +148,7 @@ pub fn find_overlay<S: 'static>(
     }
     let status = find.status_label();
     let on_enter_step = on_step.clone();
+    let on_change = on_step.clone();
     let on_prev = on_step.clone();
     let on_next = on_step;
     let on_key_close = on_close.clone();
@@ -192,7 +193,8 @@ pub fn find_overlay<S: 'static>(
                     .border(1.0, p.border)
                     .color(p.text)
                     .placeholder("Find…", p.text_dim)
-                    .on_edit(move |s: &mut S| get_find_mut(s)),
+                    .on_edit(move |s: &mut S| get_find_mut(s))
+                    .on_input_change(move |s: &mut S, tx: &mut Tx| on_change(s, 0, tx)),
             )
             .child(
                 text(status)

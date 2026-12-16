@@ -38,6 +38,7 @@ pub fn copy_rgba_rects(dst: &mut [u8], src: &[u8], width: u32, height: u32, rect
 #[cfg(unix)]
 mod unix_mmap {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt as _;
 
     use super::*;
 
@@ -63,6 +64,7 @@ mod unix_mmap {
                 .write(true)
                 .create(true)
                 .truncate(false)
+                .mode(0o600)
                 .open(&path)?;
             let mut this = Self {
                 path,

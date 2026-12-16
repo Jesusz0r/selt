@@ -299,6 +299,41 @@ fn project_rail_per_project_counts_reorder_and_corrupt_prefs_guard() {
 }
 
 #[test]
+fn general_workspace_uses_canonical_key_and_window_focus_gates_notifications() {
+    let data_dir = temp_dir("blocka-general-focus-data");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    assert_eq!(
+        state.terminals.active_project_key,
+        crate::unsaved::GENERAL_WORKSPACE_KEY
+    );
+    assert_eq!(
+        crate::terminal_chooser::active_roster_key(&state),
+        crate::unsaved::GENERAL_WORKSPACE_KEY
+    );
+
+    let tid = state.terminals.seed_demo_tab("general-agent", b"ready\r\n");
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentStart { run_id: None },
+    });
+    let entries = collect_attention_entries(&state);
+    assert_eq!(
+        project_work_counts(&state, crate::unsaved::GENERAL_WORKSPACE_KEY, &entries),
+        (1, 0)
+    );
+
+    // Selecting General keeps the terminal visible and reports focused only when window_focused.
+    state.select_general_workspace();
+    assert_eq!(state.terminals.visible_tab_indices().len(), 1);
+    assert!(state.is_terminal_focused(&tid));
+    state.window_focused = false;
+    assert!(!state.is_terminal_focused(&tid));
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
 fn notifications_suppress_focused_terminal_and_auto_clear_on_focus() {
     let data_dir = temp_dir("blocka-notify-focus-data");
     let proj_dir = temp_dir("blocka-notify-focus-proj");
@@ -344,4 +379,29 @@ fn notifications_suppress_focused_terminal_and_auto_clear_on_focus() {
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn agent_settings_sidecar_remembers_recent_model_and_default_effort() {
+    let data_dir = temp_dir("agent-settings-reuse");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let ev = SidecarEvent {
+        terminal_id: "term-1".into(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettings {
+            model: Some("openai-codex/gpt-6.3-astra".into()),
+            thinking_level: Some("high".into()),
+            usage: None,
+        },
+    };
+    state.handle_sidecar_workflow_event(&ev);
+    assert_eq!(state.prefs.recent_models.len(), 1);
+    assert_eq!(state.prefs.recent_models[0].provider, "openai-codex");
+    assert_eq!(state.prefs.recent_models[0].model, "gpt-6.3-astra");
+    assert_eq!(state.prefs.default_effort.as_deref(), Some("high"));
+
+    let reloaded = state.workspace.load_preferences();
+    assert_eq!(reloaded.recent_models[0].model, "gpt-6.3-astra");
+    assert_eq!(reloaded.default_effort.as_deref(), Some("high"));
+    let _ = fs::remove_dir_all(&data_dir);
 }

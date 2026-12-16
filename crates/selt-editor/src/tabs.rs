@@ -85,6 +85,14 @@ impl EditorState {
         }
     }
 
+    /// Returns the active code `TextEdit` even when the tab is read-only (for Copy, Select All, Find).
+    pub fn active_text_edit_any_mut(&mut self) -> Option<&mut TextEdit> {
+        match &mut self.active_tab_mut()?.content {
+            EditorContent::Code { edit, .. } => Some(edit),
+            _ => None,
+        }
+    }
+
     pub fn active_diff_state_mut(&mut self) -> Option<&mut DiffState> {
         let tab = self.active_tab_mut()?;
         match &mut tab.content {
@@ -521,7 +529,7 @@ impl EditorState {
 
     pub fn open_find(&mut self) {
         self.find_open = true;
-        if let Some(edit) = self.active_text_edit_mut() {
+        if let Some(edit) = self.active_text_edit_any_mut() {
             let sel = edit.selected();
             if !sel.is_empty() && !sel.contains('\n') {
                 self.find_input = TextEdit::new(sel);
@@ -577,14 +585,14 @@ impl EditorState {
         let Some(&(start, end)) = self.find_matches.get(idx) else {
             return;
         };
-        if let Some(edit) = self.active_text_edit_mut() {
+        if let Some(edit) = self.active_text_edit_any_mut() {
             edit.set_selection(start, end);
         }
     }
 
     /// Place the active code editor caret at a 1-based line and column (clamped safely).
     pub fn goto_line_col(&mut self, line: usize, col: usize) {
-        let Some(edit) = self.active_text_edit_mut() else {
+        let Some(edit) = self.active_text_edit_any_mut() else {
             return;
         };
         let target_line = line.max(1);
@@ -633,9 +641,7 @@ fn find_case_insensitive(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
     while i < starts.len() {
         let mut h_idx = i;
         let mut matched = true;
-        let mut hay_lower = std::iter::empty::<char>();
         let mut pending: Vec<char> = Vec::new();
-        let _ = &mut hay_lower;
         for &nc in &needle_chars {
             if pending.is_empty() {
                 let Some((_, hc)) = starts.get(h_idx) else {
@@ -701,27 +707,18 @@ mod tests {
         let mut st = EditorState::default();
         st.open_text("a.rs", "v1\n", false);
         st.apply_disk_change("a.rs", "v2\n");
-        assert!(!st.tabs[0].dirty);
-        assert!(!st.tabs[0].disk_conflict);
-        if let EditorContent::Code { edit, .. } = &st.tabs[0].content {
-            assert_eq!(edit.text, "v2\n");
-        } else {
-            panic!("expected code tab");
-        }
+        assert!(!st.tabs[0].dirty && !st.tabs[0].disk_conflict);
+        assert_eq!(st.active_text_edit_mut().unwrap().text, "v2\n");
 
         // Dirty tab sets disk_conflict without discarding user text.
         st.active_text_edit_mut().unwrap().text = "local edit\n".into();
         st.sync_dirty_after_edit();
         st.apply_disk_change("a.rs", "v3\n");
-        assert!(st.tabs[0].dirty);
-        assert!(st.tabs[0].disk_conflict);
-        if let EditorContent::Code { edit, .. } = &st.tabs[0].content {
-            assert_eq!(edit.text, "local edit\n");
-        }
+        assert!(st.tabs[0].dirty && st.tabs[0].disk_conflict);
+        assert_eq!(st.active_text_edit_mut().unwrap().text, "local edit\n");
 
         st.mark_saved("a.rs", "local edit\n");
-        assert!(!st.tabs[0].dirty);
-        assert!(!st.tabs[0].disk_conflict);
+        assert!(!st.tabs[0].dirty && !st.tabs[0].disk_conflict);
     }
 
     #[test]

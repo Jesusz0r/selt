@@ -43,7 +43,7 @@ fn check_dns_rebinding_guard(host: &str, is_localhost: bool) -> Result<(), Strin
     }
     use std::net::ToSocketAddrs as _;
     let Ok(addrs) = (host, 443u16).to_socket_addrs() else {
-        return Ok(());
+        return Err(format!("Blocked navigation: DNS lookup failed for {host}"));
     };
     for addr in addrs {
         if is_private_or_loopback_ip(addr.ip()) {

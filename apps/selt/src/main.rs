@@ -93,7 +93,7 @@ use hooks::{
 use layout::{
     explorer_divider, main_split_divider, notification_toast, status_bar, wrap_split_pane,
 };
-use menu::{attach_native_menus, matches_chord};
+use menu::attach_native_menus;
 use palette::{PaletteMode, palette_overlay};
 use plan_board_panel::plan_board_pane;
 use preview::{PreviewProps, web_preview_pane};
@@ -300,6 +300,24 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .fill(p.chassis)
+        .on_window_focus(|s: &mut AppState, focused, tx| {
+            let prev = s.window_focused;
+            s.window_focused = focused;
+            let mut cleared_toast = false;
+            if focused
+                && let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone())
+                && s.is_terminal_focused(&tid)
+                && s.toast_notice
+                    .as_ref()
+                    .is_some_and(|n| n.terminal_id == tid)
+            {
+                s.toast_notice = None;
+                cleared_toast = true;
+            }
+            if prev == focused || !cleared_toast {
+                tx.live_only();
+            }
+        })
         .on_layout_tx(|s: &mut AppState, rect: [f32; 4], _| {
             s.window_span = [rect[2], rect[3]];
         })
@@ -485,17 +503,7 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         }
     }
 
-    if shortcuts::dispatch_custom_shortcuts(state, event, tx) {
-        return true;
-    }
-    for n in 1..=9 {
-        let chord = format!("ctrl+{n}");
-        if matches_chord(&chord, event, tx) {
-            state.select_project_index(n - 1);
-            return true;
-        }
-    }
-    false
+    shortcuts::dispatch_custom_shortcuts(state, event, tx)
 }
 
 fn setup_app(state: &mut AppState, waker: Waker) {

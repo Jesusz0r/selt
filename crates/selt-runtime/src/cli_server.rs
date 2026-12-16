@@ -92,6 +92,39 @@ struct CliRequestEnvelope {
     command: Value,
 }
 
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_file_line_col(raw: &str) -> (String, Option<usize>, Option<usize>) {
+    if Path::new(raw).exists() {
+        return (raw.to_string(), None, None);
+    }
+    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
+    if parts.len() == 3
+        && let (Ok(col), Ok(line)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>())
+        && !parts[2].is_empty()
+    {
+        return (parts[2].to_string(), Some(line), Some(col));
+    }
+    if parts.len() >= 2
+        && let Ok(line) = parts[0].parse::<usize>()
+    {
+        let prefix = raw.rsplit_once(':').map(|(p, _)| p).unwrap_or(raw);
+        if !prefix.is_empty() {
+            return (prefix.to_string(), Some(line), None);
+        }
+    }
+    (raw.to_string(), None, None)
+}
+
 pub fn cli_discovery_path(data_dir: &Path) -> PathBuf {
     data_dir.join("cli-control.json")
 }
@@ -338,7 +371,7 @@ fn handle_cli_client(
             return;
         }
     };
-    if env.token != expected_token {
+    if !constant_time_eq(env.token.as_bytes(), expected_token.as_bytes()) {
         write_response(
             &mut stream,
             &CliControlResponse::err("Unauthorized CLI control token"),
@@ -346,9 +379,11 @@ fn handle_cli_client(
         return;
     }
 
-    let is_handoff = env.command.get("type").and_then(Value::as_str) == Some("preview")
-        && env.command.get("action").and_then(Value::as_str) == Some("handoff");
-    let timeout = if is_handoff {
+    let is_long_wait = (env.command.get("type").and_then(Value::as_str) == Some("preview")
+        && env.command.get("action").and_then(Value::as_str) == Some("handoff"))
+        || (env.command.get("type").and_then(Value::as_str) == Some("verify")
+            && env.command.get("wait").and_then(Value::as_bool) == Some(true));
+    let timeout = if is_long_wait {
         HANDOFF_CLI_TIMEOUT
     } else {
         DEFAULT_CLI_TIMEOUT
@@ -384,36 +419,105 @@ pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
     let sub = args.first()?.as_str();
     match sub {
         "open" => {
-            let raw = args.get(1).map(String::as_str).unwrap_or(".");
-            let path = PathBuf::from(raw);
+            let mut raw = ".";
+            let mut no_focus = false;
+            for arg in args.iter().skip(1) {
+                if arg == "--no-focus" {
+                    no_focus = true;
+                } else if !arg.starts_with('-') && raw == "." {
+                    raw = arg.as_str();
+                }
+            }
+            let (raw_path, line, col) = parse_file_line_col(raw);
+            let path = PathBuf::from(&raw_path);
             let abs = if path.is_absolute() {
                 path
             } else {
                 std::env::current_dir()
                     .map(|d| d.join(path))
-                    .unwrap_or_else(|_| PathBuf::from(raw))
+                    .unwrap_or_else(|_| PathBuf::from(raw_path))
             };
-            Some(Ok(json!({
-                "type": "open",
-                "path": abs.to_string_lossy().to_string(),
-            })))
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("open"));
+            obj.insert("path".into(), json!(abs.to_string_lossy().to_string()));
+            if let Some(l) = line {
+                obj.insert("line".into(), json!(l));
+            }
+            if let Some(c) = col {
+                obj.insert("col".into(), json!(c));
+            }
+            if no_focus {
+                obj.insert("noFocus".into(), json!(true));
+            }
+            Some(Ok(Value::Object(obj)))
         }
-        "verify" => Some(Ok(json!({ "type": "verify" }))),
+        "verify" => {
+            let wait = args.iter().skip(1).any(|a| a == "--wait");
+            let json_out = args.iter().skip(1).any(|a| a == "--json");
+            Some(Ok(
+                json!({ "type": "verify", "wait": wait, "json": json_out }),
+            ))
+        }
         "attention" => Some(Ok(json!({ "type": "attention" }))),
         "preview" => {
-            let action = args.get(1).map(String::as_str).unwrap_or("status");
+            let first = args.get(1).map(String::as_str).unwrap_or("status");
             let mut cmd = serde_json::Map::new();
             cmd.insert("type".into(), json!("preview"));
+            // Shorthand `selt preview http://localhost:3000`
+            if first.starts_with("http://") || first.starts_with("https://") {
+                cmd.insert("action".into(), json!("open"));
+                cmd.insert("url".into(), json!(first));
+                return Some(Ok(Value::Object(cmd)));
+            }
+            let action = first;
             cmd.insert("action".into(), json!(action));
+            let mut pos: Vec<&str> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--preview-id" if i + 1 < args.len() => {
+                        cmd.insert("previewId".into(), json!(args[i + 1]));
+                        i += 2;
+                    }
+                    "--selector" if i + 1 < args.len() => {
+                        cmd.insert("selector".into(), json!(args[i + 1]));
+                        i += 2;
+                    }
+                    "--clear-errors" => {
+                        cmd.insert("clearErrors".into(), json!(true));
+                        i += 1;
+                    }
+                    "--clear" => {
+                        cmd.insert("clear".into(), json!(true));
+                        i += 1;
+                    }
+                    "--compact" => {
+                        cmd.insert("compact".into(), json!(true));
+                        i += 1;
+                    }
+                    "--interactive" => {
+                        cmd.insert("interactive".into(), json!(true));
+                        i += 1;
+                    }
+                    "--urls" => {
+                        cmd.insert("urls".into(), json!(true));
+                        i += 1;
+                    }
+                    other => {
+                        pos.push(other);
+                        i += 1;
+                    }
+                }
+            }
             match action {
                 "open" => {
-                    let Some(url) = args.get(2) else {
+                    let Some(url) = pos.first() else {
                         return Some(Err("Usage: selt preview open <url>".into()));
                     };
                     cmd.insert("url".into(), json!(url));
                 }
                 "viewport" => {
-                    let Some(vp) = args.get(2) else {
+                    let Some(vp) = pos.first() else {
                         return Some(Err(
                             "Usage: selt preview viewport <desktop|tablet|mobile>".into()
                         ));
@@ -421,13 +525,13 @@ pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
                     cmd.insert("viewport".into(), json!(vp));
                 }
                 "click" | "hover" => {
-                    let Some(sel) = args.get(2) else {
+                    let Some(sel) = pos.first() else {
                         return Some(Err(format!("Usage: selt preview {action} <selector>")));
                     };
                     cmd.insert("selector".into(), json!(sel));
                 }
                 "fill" | "type" => {
-                    let (Some(sel), Some(txt)) = (args.get(2), args.get(3)) else {
+                    let (Some(sel), Some(txt)) = (pos.first(), pos.get(1)) else {
                         return Some(Err(format!(
                             "Usage: selt preview {action} <selector> <text>"
                         )));
@@ -436,20 +540,58 @@ pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
                     cmd.insert("text".into(), json!(txt));
                 }
                 "press" => {
-                    let Some(key) = args.get(2) else {
+                    let Some(key) = pos.first() else {
                         return Some(Err("Usage: selt preview press <key>".into()));
                     };
                     cmd.insert("key".into(), json!(key));
+                    if let Some(sel) = pos.get(1) {
+                        cmd.insert("selector".into(), json!(sel));
+                    }
+                }
+                "get" => {
+                    let Some(prop) = pos.first() else {
+                        return Some(Err(
+                            "Usage: selt preview get <text|html|value|title|url> [selector]".into(),
+                        ));
+                    };
+                    cmd.insert("property".into(), json!(prop));
+                    if let Some(sel) = pos.get(1) {
+                        cmd.insert("selector".into(), json!(sel));
+                    }
+                }
+                "wait" => {
+                    if let Some(arg) = pos.first() {
+                        if let Ok(ms) = arg.parse::<u64>() {
+                            cmd.insert("ms".into(), json!(ms));
+                        } else {
+                            cmd.insert("selector".into(), json!(arg));
+                        }
+                    }
+                }
+                "scroll" => {
+                    if let Some(dir) = pos.first() {
+                        cmd.insert("direction".into(), json!(dir));
+                    }
+                    if let Some(amt) = pos.get(1).and_then(|s| s.parse::<i32>().ok()) {
+                        cmd.insert("amount".into(), json!(amt));
+                    }
+                }
+                "logs" => {
+                    if let Some(kind) = pos.first() {
+                        cmd.insert("kind".into(), json!(kind));
+                    }
                 }
                 "handoff" => {
-                    let reason = args[2..].join(" ");
+                    let reason = pos.join(" ");
                     if reason.trim().is_empty() {
                         return Some(Err("Usage: selt preview handoff <reason>".into()));
                     }
                     cmd.insert("reason".into(), json!(reason));
                 }
                 _ => {
-                    if let Some(sel) = args.get(2) {
+                    if let Some(sel) = pos.first()
+                        && !cmd.contains_key("selector")
+                    {
                         cmd.insert("selector".into(), json!(sel));
                     }
                 }

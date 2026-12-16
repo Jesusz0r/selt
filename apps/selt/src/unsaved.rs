@@ -14,7 +14,7 @@ use selt_runtime::workspace::WorkspaceManager;
 use crate::app::AppState;
 use crate::theme::SeltPalette;
 
-pub(crate) const GENERAL_WORKSPACE_KEY: &str = "__general__";
+pub(crate) use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
 const DRAFT_DEBOUNCE_MS: u64 = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

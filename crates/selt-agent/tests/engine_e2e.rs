@@ -558,6 +558,7 @@ fn opencode_go_catalog_hints_override_protocol_and_clamp_effort() {
             catalog_hints: CatalogRouteHints {
                 supported_endpoints: vec!["/chat/completions".to_string()],
                 effort_levels: vec![EffortLevel::Low, EffortLevel::High, EffortLevel::Max],
+                protocol_override: None,
             },
             permission_mode: AgentPermissionMode::Always,
             permission_rules: ProjectPermissionRules::default(),

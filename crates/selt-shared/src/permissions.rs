@@ -24,6 +24,15 @@ impl AgentPermissionMode {
             Self::Always => "always",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "ask" => Some(Self::Ask),
+            "dangerous" => Some(Self::Dangerous),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

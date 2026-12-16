@@ -155,6 +155,8 @@ pub struct WorkspaceManager {
 
 impl WorkspaceManager {
     pub fn new(data_dir: PathBuf) -> Self {
+        selt_shared::durable_write::reap_write_temps(&data_dir.join("prefs.json"));
+        selt_shared::durable_write::reap_write_temps(&data_dir.join("project-keys.json"));
         let key_registry = ProjectKeyRegistry::new(data_dir.join("project-keys.json"));
         Self {
             data_dir,

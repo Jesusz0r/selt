@@ -285,6 +285,7 @@ impl AppState {
         };
         let label = format_event_label(&ev);
         if let Some(content) = ev.snapshot_content {
+            self.clear_right_pane_overlays();
             self.review_ui.open = true;
             self.review_ui.terminal_id = Some(terminal_id.to_string());
             self.review_ui.snapshot_view = Some(SnapshotPreview {
@@ -295,7 +296,6 @@ impl AppState {
                 content,
                 state_id: ev.state_id,
             });
-            self.show_preview = false;
             self.show_editor = true;
             self.terminal_fullscreen = false;
             self.active_pane = ActivePane::Editor;
@@ -368,7 +368,7 @@ impl AppState {
             .and_then(|e| e.state_id.as_deref())
             .map(|s| format!(" (#{})", &s[..s.len().min(8)]))
             .unwrap_or_default();
-        self.fork_worldline_for_active_project();
+        self.fork_worldline_for_active_project_through(Some(seq));
         if let Some(msg) = self.status_message.as_mut()
             && msg.starts_with("Forked worldline")
         {

@@ -561,6 +561,14 @@ impl WorldlineManager {
             let step: Result<(), String> = (|| {
                 let rel = validate_rel_path(&item.rel_path).map_err(|e| e.to_string())?;
                 let dest = cmp.primary_root.join(&rel);
+                if let Ok(meta) = fs::symlink_metadata(&dest)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "refusing to promote over symlink destination: {}",
+                        item.rel_path
+                    ));
+                }
                 match item.status {
                     WorldlineFileStatus::Deleted => match fs::remove_file(&dest) {
                         Ok(()) => {}
@@ -585,6 +593,7 @@ impl WorldlineManager {
             }
             if let Some(ent) = journal.entries.get_mut(idx) {
                 ent.applied = true;
+                let _ = write_promotion_journal(&self.worlds_root, &journal);
             }
         }
         finalize_promotion_journal(&self.worlds_root, &mut journal)?;
@@ -598,6 +607,14 @@ impl WorldlineManager {
             label,
             merged_tree,
             applied_files: applied,
+        })
+    }
+
+    /// Returns `true` if `terminal_id` belongs to any active Worldline candidate.
+    pub fn is_candidate_terminal(&self, terminal_id: &str) -> bool {
+        self.comparisons.values().any(|cmp| {
+            cmp.candidate_a.terminal_id.as_deref() == Some(terminal_id)
+                || cmp.candidate_b.terminal_id.as_deref() == Some(terminal_id)
         })
     }
 
@@ -624,7 +641,22 @@ pub fn fork_session_bundle(
     dst_bundle_dir: &Path,
     through_seq: Option<u64>,
 ) -> Result<usize, String> {
-    let src_current = src_bundle_dir.join("current");
+    // Accept either the bundle directory (`<id>`) or a file path inside `<id>/current/session.jsonl`.
+    let resolved_src = if src_bundle_dir.is_file()
+        && src_bundle_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            == Some("current")
+    {
+        src_bundle_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(src_bundle_dir)
+    } else {
+        src_bundle_dir
+    };
+    let src_current = resolved_src.join("current");
     let dst_current = dst_bundle_dir.join("current");
     fs::create_dir_all(&dst_current).map_err(|e| format!("create forked session dir: {e}"))?;
     if !src_current.is_dir() {
@@ -636,7 +668,12 @@ pub fn fork_session_bundle(
         .filter_map(|e| e.ok().map(|ent| ent.path()))
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
         .collect();
-    segs.sort();
+    // Sort `part-NNNNNN.jsonl` segments before `session.jsonl` (active segment last).
+    segs.sort_by(|a, b| {
+        let a_active = a.file_name().and_then(|s| s.to_str()) == Some("session.jsonl");
+        let b_active = b.file_name().and_then(|s| s.to_str()) == Some("session.jsonl");
+        a_active.cmp(&b_active).then_with(|| a.cmp(b))
+    });
 
     let mut kept_lines = Vec::new();
     for seg in segs {
@@ -661,8 +698,25 @@ pub fn fork_session_bundle(
     if !kept_lines.is_empty() {
         let mut body = kept_lines.join("\n");
         body.push('\n');
-        durable_atomic_write(&dst_current.join("000001.jsonl"), body.as_bytes())
+        // Write canonical `session.jsonl` so `selt-agent::SessionBundle::list_segments` replays it.
+        durable_atomic_write(&dst_current.join("session.jsonl"), body.as_bytes())
             .map_err(|e| format!("write forked session segment: {e}"))?;
+    }
+    let src_images = resolved_src.join("images");
+    if src_images.is_dir() {
+        let dst_images = dst_bundle_dir.join("images");
+        if fs::create_dir_all(&dst_images).is_ok()
+            && let Ok(rd) = fs::read_dir(&src_images)
+        {
+            for ent in rd.flatten() {
+                let path = ent.path();
+                if path.is_file()
+                    && let Some(name) = path.file_name()
+                {
+                    let _ = fs::copy(&path, dst_images.join(name));
+                }
+            }
+        }
     }
     Ok(count)
 }

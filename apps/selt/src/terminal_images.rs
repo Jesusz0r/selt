@@ -57,7 +57,8 @@ fn write_pending_agent_image(
         .unwrap_or(0);
     let seq = IMAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("img-{ms}-{seq}.{ext}"));
-    fs::write(&path, bytes).map_err(|e| format!("write pending image: {e}"))?;
+    selt_shared::durable_write::durable_atomic_write(&path, bytes)
+        .map_err(|e| format!("write pending image: {e}"))?;
     Ok(path)
 }
 

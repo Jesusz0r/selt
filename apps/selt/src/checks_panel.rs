@@ -4,8 +4,11 @@
 //! inspect exact-generation Markdown reports lazily, and send failures straight
 //! back to the active terminal. Zero blocking filesystem I/O inside `view()`.
 
+use std::sync::mpsc;
+
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Align, Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::verify::{VerifyState, detect_test_command};
 
 use crate::app::{ActivePane, AppState};
@@ -17,6 +20,7 @@ pub(crate) struct ChecksUiState {
     pub(crate) detected_label: Option<String>,
     pub(crate) custom_command: TextEdit,
     pub(crate) sandbox_offline: bool,
+    pub(crate) pending_cli_verifies: Vec<(String, bool, mpsc::Sender<CliControlResponse>)>,
 }
 
 impl Default for ChecksUiState {
@@ -27,6 +31,7 @@ impl Default for ChecksUiState {
             detected_label: None,
             custom_command: TextEdit::new(""),
             sandbox_offline: true,
+            pending_cli_verifies: Vec::new(),
         }
     }
 }
@@ -78,10 +83,9 @@ impl AppState {
             self.checks_ui.sandbox_offline,
         ) {
             Ok(_) => {
+                self.clear_right_pane_overlays();
                 self.checks_ui.open = true;
                 self.checks_ui.show_report = true;
-                self.review_ui.open = false;
-                self.show_preview = false;
                 self.show_editor = true;
                 self.terminal_fullscreen = false;
                 self.status_message = Some("Verify started".to_string());

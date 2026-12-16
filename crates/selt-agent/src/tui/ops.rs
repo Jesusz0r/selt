@@ -12,7 +12,8 @@ use std::time::Duration;
 use selt_shared::durable_write::durable_atomic_write;
 use selt_shared::permissions::{
     AgentPermissionMode, MAX_PERMISSION_RULES_PER_KIND, ProjectPermissionRules,
-    normalize_bash_prefix_rule,
+    normalize_bash_prefix_rule, normalize_mcp_rule, normalize_preview_origin_rule,
+    normalize_project_permission_rules,
 };
 use serde_json::Value;
 
@@ -38,15 +39,46 @@ use crate::tui::state::{TranscriptEntry, TuiApp};
 
 const BANG_OUTPUT_CAP_BYTES: usize = 16 * 1024;
 
-pub fn project_permissions_path(project_root: &Path) -> PathBuf {
+pub fn project_permissions_path_with_env(
+    project_root: &Path,
+    env_override: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(env_path) = env_override
+        && !env_path.is_empty()
+    {
+        return PathBuf::from(env_path);
+    }
     project_root.join(".selt").join("permissions.json")
+}
+
+pub fn project_permissions_path(project_root: &Path) -> PathBuf {
+    let env_val = std::env::var_os("SELT_PERMISSIONS_FILE");
+    project_permissions_path_with_env(project_root, env_val.as_deref())
 }
 
 pub fn load_project_permission_rules(project_root: &Path) -> ProjectPermissionRules {
     let Ok(raw) = fs::read_to_string(project_permissions_path(project_root)) else {
         return ProjectPermissionRules::default();
     };
-    serde_json::from_str::<ProjectPermissionRules>(&raw).unwrap_or_default()
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return ProjectPermissionRules::default();
+    };
+    normalize_project_permission_rules(&val)
+}
+
+fn persist_project_permission_rules(
+    project_root: &Path,
+    rules: &ProjectPermissionRules,
+) -> Result<(), String> {
+    let path = project_permissions_path(project_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let body = serde_json::to_vec_pretty(rules)
+        .map_err(|e| format!("failed to serialize permissions: {e}"))?;
+    durable_atomic_write(&path, &body)
+        .map_err(|e| format!("failed to persist {}: {e}", path.display()))
 }
 
 pub fn save_project_bash_allow_prefix(project_root: &Path, prefix: &str) -> Result<(), String> {
@@ -60,15 +92,39 @@ pub fn save_project_bash_allow_prefix(project_root: &Path, prefix: &str) -> Resu
         }
         rules.bash_allow.push(norm);
     }
-    let path = project_permissions_path(project_root);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    persist_project_permission_rules(project_root, &rules)
+}
+
+pub fn save_project_mcp_allow(project_root: &Path, target: &str) -> Result<(), String> {
+    let Some(norm) = normalize_mcp_rule(target) else {
+        return Err(format!("invalid MCP allow rule: {target}"));
+    };
+    let mut rules = load_project_permission_rules(project_root);
+    if !rules.mcp_allow.iter().any(|existing| existing == &norm) {
+        if rules.mcp_allow.len() >= MAX_PERMISSION_RULES_PER_KIND {
+            return Err("project MCP allow list is full".to_string());
+        }
+        rules.mcp_allow.push(norm);
     }
-    let body = serde_json::to_vec_pretty(&rules)
-        .map_err(|e| format!("failed to serialize permissions: {e}"))?;
-    durable_atomic_write(&path, &body)
-        .map_err(|e| format!("failed to persist {}: {e}", path.display()))
+    persist_project_permission_rules(project_root, &rules)
+}
+
+pub fn save_project_preview_origin(project_root: &Path, origin: &str) -> Result<(), String> {
+    let Some(norm) = normalize_preview_origin_rule(origin) else {
+        return Err(format!("invalid preview origin rule: {origin}"));
+    };
+    let mut rules = load_project_permission_rules(project_root);
+    if !rules
+        .preview_origins
+        .iter()
+        .any(|existing| existing == &norm)
+    {
+        if rules.preview_origins.len() >= MAX_PERMISSION_RULES_PER_KIND {
+            return Err("project preview origins list is full".to_string());
+        }
+        rules.preview_origins.push(norm);
+    }
+    persist_project_permission_rules(project_root, &rules)
 }
 
 pub fn clear_project_permission_rules(project_root: &Path) -> Result<(), String> {
@@ -715,6 +771,16 @@ mod tests {
         assert!(text.contains("bash allow: cargo test"));
         clear_project_permission_rules(&root).unwrap();
         assert!(load_project_permission_rules(&root).bash_allow.is_empty());
+
+        let custom_perm = root.join("desktop-perms.json");
+        assert_eq!(
+            project_permissions_path_with_env(&root, Some(custom_perm.as_os_str())),
+            custom_perm
+        );
+        assert_eq!(
+            project_permissions_path_with_env(&root, None),
+            root.join(".selt").join("permissions.json")
+        );
 
         let bundle = SessionBundle::new(root.join("sess"));
         persist_bang_to_session(&bundle, "echo hi", "hi\n").unwrap();

@@ -274,6 +274,7 @@ impl ProviderTransport for UreqProviderClient {
                             }
                             return Err(err);
                         }
+                        let salvaged_usage = acc.usage;
                         match acc.finish_checked(sse.saw_done()) {
                             Ok(done) => return Ok(done),
                             Err(err) => {
@@ -294,7 +295,7 @@ impl ProviderTransport for UreqProviderClient {
                                         stop_reason: crate::protocol::wire::StopReason::Other(
                                             "stream_interrupted".to_string(),
                                         ),
-                                        usage: Default::default(),
+                                        usage: salvaged_usage,
                                     });
                                 }
                                 return Err(err);

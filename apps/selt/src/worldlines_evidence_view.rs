@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Align, Color, El, TextEdit, col, row, spacer, text, text_input};
 use selt_runtime::session_retention::RetentionPolicy;
+use selt_runtime::verify::benchmark_config_from_pkg_text;
 use selt_runtime::worldline_evidence::{
     CandidateEvidence, EvidenceEvalOptions, EvidenceHomeStore, EvidenceProfile, EvidenceVerdict,
     evaluate_worldline_evidence,
@@ -30,13 +31,7 @@ impl AppState {
             return;
         };
         let prompt = self.worldlines_ui.challenge_input.text.trim().to_string();
-        let active_session = self.terminals.active_tab().and_then(|t| match &t.kind {
-            TerminalTabKind::Agent {
-                session_file: Some(path),
-                ..
-            } => Some(path.clone()),
-            _ => None,
-        });
+        let active_session = self.active_agent_session_bundle_dir();
         match self
             .worldlines
             .start_challenge(&root, &prompt, active_session.as_deref(), None)
@@ -78,10 +73,17 @@ impl AppState {
             .active_project()
             .map(|p| p.mine_paths.iter().cloned().collect())
             .unwrap_or_default();
+        let benchmark = self
+            .worldlines
+            .comparison(cmp_id)
+            .map(|c| c.primary_root.clone())
+            .or_else(|| self.active_root())
+            .and_then(|root| std::fs::read_to_string(root.join("package.json")).ok())
+            .and_then(|pkg| benchmark_config_from_pkg_text(&pkg));
         let opts = EvidenceEvalOptions {
             verify_runs: 1,
             verify_command: None,
-            benchmark: None,
+            benchmark,
             mine_paths,
             sandbox_offline: self.checks_ui.sandbox_offline,
         };
@@ -181,10 +183,8 @@ impl AppState {
         let mut changed = false;
         if !self.worldlines_ui.recovery_notified {
             self.worldlines_ui.recovery_notified = true;
-            if let Some(sroot) = self.palette.sessions_root.clone()
-                && sroot.is_dir()
-                && self.bg_wake.is_some()
-            {
+            let sroot = self.sessions_root_for_active_project();
+            if sroot.is_dir() && self.bg_wake.is_some() {
                 let active_ids: BTreeSet<String> = self
                     .terminals
                     .tabs
@@ -253,6 +253,7 @@ impl AppState {
                 changed = true;
             }
         }
+        changed |= self.poll_mcp_test();
         changed
     }
 }

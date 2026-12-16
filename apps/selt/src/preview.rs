@@ -747,10 +747,23 @@ pub fn web_preview_pane<S: 'static>(
                     if session.state.inspect
                         && let Some((x0, y0, x1, y1)) = props.inspect_drag
                     {
-                        let rx = x0.min(x1).max(0) as f32;
-                        let ry = y0.min(y1).max(0) as f32;
-                        let rw = (x1 - x0).unsigned_abs().max(2) as f32;
-                        let rh = (y1 - y0).unsigned_abs().max(2) as f32;
+                        let (scale_x, scale_y, pad_x, pad_y) = {
+                            let sx = cw / (vw as f32).max(1.0);
+                            let sy = ch / (vh as f32).max(1.0);
+                            let fit = sx.min(sy).max(0.01);
+                            let dw = (vw as f32) * fit;
+                            let dh = (vh as f32) * fit;
+                            (
+                                fit,
+                                fit,
+                                ((cw - dw) * 0.5).max(0.0),
+                                ((ch - dh) * 0.5).max(0.0),
+                            )
+                        };
+                        let rx = pad_x + (x0.min(x1).max(0) as f32) * scale_x;
+                        let ry = pad_y + (y0.min(y1).max(0) as f32) * scale_y;
+                        let rw = ((x1 - x0).unsigned_abs().max(2) as f32) * scale_x;
+                        let rh = ((y1 - y0).unsigned_abs().max(2) as f32) * scale_y;
                         canvas = canvas.child(
                             el().key("preview-inspect-highlight")
                                 .absolute(rx, ry)

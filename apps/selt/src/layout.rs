@@ -24,8 +24,11 @@ pub(crate) fn explorer_divider(p: SeltPalette) -> El {
             }
             Phase::Up if drag.clicks >= 2 => {
                 s.explorer_width = 224.0;
+                s.save_layout_prefs();
             }
-            Phase::Up => {}
+            Phase::Up => {
+                s.save_layout_prefs();
+            }
         })
         .child(el().w(2.0).h(28.0).radius(1.0).fill(p.border))
 }
@@ -50,8 +53,11 @@ pub(crate) fn main_split_divider(is_horizontal: bool, p: SeltPalette) -> El {
             }
             Phase::Up if drag.clicks >= 2 => {
                 s.split_ratio = 0.50;
+                s.save_layout_prefs();
             }
-            Phase::Up => {}
+            Phase::Up => {
+                s.save_layout_prefs();
+            }
         });
 
     if is_horizontal {
@@ -121,7 +127,10 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
             "Terminal",
             "Show terminal pane",
             p,
-            |s| s.show_terminal = true,
+            |s| {
+                s.show_terminal = true;
+                s.save_layout_prefs();
+            },
         ));
     }
 

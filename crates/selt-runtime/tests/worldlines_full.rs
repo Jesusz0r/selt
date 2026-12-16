@@ -77,7 +77,7 @@ fn fork_compare_export_promote_conflict_guard_session_fork_and_discard() {
             .session_dir
             .as_ref()
             .unwrap()
-            .join("current/000001.jsonl"),
+            .join("current/session.jsonl"),
     )
     .unwrap();
     assert_eq!(forked_a.lines().count(), 2);

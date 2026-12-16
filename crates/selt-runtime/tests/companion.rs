@@ -30,12 +30,23 @@ fn companion_enforces_single_use_pairing_rate_limit_cookie_auth_origin_and_sse()
     assert!(unauth.starts_with("HTTP/1.1 401"));
     assert!(unauth.contains("X-Frame-Options: DENY"));
 
-    // Bad Origin on POST returns 403.
+    // Bad Origin OR missing Origin on POST returns 403 (CSRF protection).
     let bad_origin = http_call(
         addr,
         "POST /api/pair HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
     );
     assert!(bad_origin.starts_with("HTTP/1.1 403"));
+    let missing_origin = http_call(
+        addr,
+        "POST /api/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(missing_origin.starts_with("HTTP/1.1 403"));
+
+    // Companion index + /app.js enforce strict script-src 'self' and avoid innerHTML.
+    let app_js = http_call(addr, "GET /app.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(app_js.starts_with("HTTP/1.1 200"));
+    assert!(app_js.contains("script-src 'self'\r\n"));
+    assert!(!app_js.contains("innerHTML"));
 
     // Single-use pairing succeeds once and sets HttpOnly SameSite=Strict cookie.
     let pair_info = srv.generate_pairing_code();

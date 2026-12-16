@@ -78,6 +78,7 @@ pub struct RunSummary {
     pub turns: usize,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
+    pub last_turn_context_tokens: Option<u64>,
     pub cache_share: Option<f64>,
     pub last_call_cost_usd: Option<f64>,
     pub elapsed_ms: u64,
@@ -197,9 +198,31 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
     pub fn replay_existing(&mut self) -> Result<Vec<String>, String> {
         let replayed = self.config.session_bundle.replay(None)?;
+        if !replayed.recovered_orphan_tool_calls.is_empty()
+            && let Some(synthetic) = replayed.messages.last()
+            && synthetic.role == MessageRole::User
+            && synthetic.sseq == replayed.last_seq
+        {
+            self.config
+                .session_bundle
+                .append_record(&StoredSessionRecord::Message {
+                    storage_seq: replayed.last_seq,
+                    message: synthetic.clone(),
+                })?;
+        }
         self.history = replayed.messages;
         self.next_seq = replayed.last_seq + 1;
         Ok(replayed.recovered_orphan_tool_calls)
+    }
+
+    /// Re-replays the on-disk bundle if external writers (e.g. TUI `/effort`, `/model`, `!<cmd>`)
+    /// appended records since the last turn, keeping `storageSeq` monotonic and `history` in sync.
+    pub fn sync_bundle_if_newer(&mut self) -> Result<(), String> {
+        let disk_seq = self.config.session_bundle.last_storage_seq()?;
+        if disk_seq >= self.next_seq {
+            let _ = self.replay_existing()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn alloc_seq(&mut self) -> u64 {
@@ -224,6 +247,36 @@ impl<T: ProviderTransport> AgentEngine<T> {
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> Result<RunSummary, String> {
         self.run_prompt_with_images(prompt, &[], host_context, on_event)
+    }
+
+    /// Disconnect and reconnect configured MCP servers so `/mcp reconnect` and `/mcp auth`
+    /// take effect immediately on the live engine session.
+    pub fn reconnect_mcp_servers(&mut self) {
+        self.mcp_session.shutdown();
+        self.mcp_session = McpSession::new();
+        let mut configs = self
+            .config
+            .mcp_config_path
+            .as_deref()
+            .map(|p| crate::mcp::config::load_mcp_configs(p, self.config.allow_loopback_mcp))
+            .unwrap_or_default();
+        let mut seen: BTreeSet<String> = configs.iter().map(|c| c.name.clone()).collect();
+        for c in crate::mcp::config::load_mcp_configs(
+            &self.config.cwd.join(".mcp.json"),
+            self.config.allow_loopback_mcp,
+        ) {
+            if seen.insert(c.name.clone()) {
+                configs.push(c);
+            }
+        }
+        if !configs.is_empty() {
+            self.mcp_session.connect_with_auth(
+                &configs,
+                &self.config.cwd,
+                self.config.allow_loopback_mcp,
+                self.config.mcp_auth_path.as_deref(),
+            );
+        }
     }
 
     /// Execute one logical user prompt with optional multimodal image blocks.
@@ -297,7 +350,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut turns = 0usize;
         let mut last_billed: Option<u64> = self.last_billed_input;
         let mut followed_revision = false;
-        let mut empty_truncated_retries = 0usize;
+        let mut retried_empty = false;
         let system_tokens = (self.system.len() as u64).div_ceil(3);
         let tool_schema_tokens = (serde_json::to_string(&wire_tools)
             .map(|s| s.len() as u64)
@@ -420,6 +473,43 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 Some(self.config.permission_mode.as_str()),
             );
 
+            // Retry an empty completion without adding a blank assistant or synthetic user turn.
+            if matches!(
+                response.stop_reason,
+                StopReason::EndTurn | StopReason::MaxTokens
+            ) && response
+                .blocks
+                .iter()
+                .all(|block| match block["type"].as_str() {
+                    Some("text") => block["text"].as_str().is_some_and(|s| s.trim().is_empty()),
+                    Some("thinking" | "reasoning" | "redacted_thinking") => true,
+                    _ => false,
+                })
+                && !history_has_pending_server_tools(&self.history)
+            {
+                self.record_turn_trace(
+                    retried_empty,
+                    if retried_empty { "failure" } else { "attempt" },
+                    Some(format!("{:?}", response.stop_reason)),
+                    prompt,
+                    "",
+                    &response.usage,
+                    Some(turn_cost),
+                    Vec::new(),
+                );
+                if retried_empty {
+                    return self.finish_settled(
+                        "failure",
+                        Some("empty-response"),
+                        "No visible response after retry.".into(),
+                        turns,
+                        run_started,
+                    );
+                }
+                retried_empty = true;
+                continue;
+            }
+
             let asst_sseq = self.alloc_seq();
             let asst_msg = ReplayMessage {
                 role: MessageRole::Assistant,
@@ -466,17 +556,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     continue;
                 }
                 let final_text = visible_assistant_text(&response.blocks);
-                if matches!(response.stop_reason, StopReason::MaxTokens)
-                    && final_text.trim().is_empty()
-                    && empty_truncated_retries == 0
-                {
-                    empty_truncated_retries += 1;
-                    self.append_user_prompt(
-                        "Your previous response hit max_tokens before producing visible output. Continue directly.",
-                        None,
-                    )?;
-                    continue;
-                }
                 if !self.steering.is_empty() {
                     for steer in self.steering.drain_all() {
                         self.append_user_prompt(&steer, None)?;
@@ -602,11 +681,19 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         exit_code: res.exit_code,
                     });
                 }
+                let content_val = if res.images.is_empty() {
+                    Value::String(res.content)
+                } else {
+                    let mut arr = Vec::with_capacity(1 + res.images.len());
+                    arr.push(json!({ "type": "text", "text": res.content }));
+                    arr.extend(res.images);
+                    Value::Array(arr)
+                };
                 let block = json!({
                     "type": "tool_result",
                     "tool_use_id": id,
                     "is_error": res.is_error,
-                    "content": res.content,
+                    "content": content_val,
                 });
                 result_blocks.push(block.clone());
                 turn_calls.push(ToolTurnCall {
@@ -645,7 +732,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 let path_hint = touched_paths[idx]
                     .as_deref()
                     .or_else(|| input.get("path").and_then(Value::as_str));
-                let raw_out = turn_calls[idx].result["content"].as_str().unwrap_or("");
+                let raw_out = tool_result_text_preview(&turn_calls[idx].result["content"]);
                 let output: String = raw_out.chars().take(2_048).collect();
                 self.config
                     .sidecar
@@ -665,14 +752,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     name: c.name.clone(),
                     ok: !c.is_error,
                     exit_code: None,
-                    output_preview: c
-                        .result
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .chars()
-                        .take(512)
-                        .collect(),
+                    output_preview: tool_result_text_preview(
+                        c.result.get("content").unwrap_or(&Value::Null),
+                    )
+                    .chars()
+                    .take(512)
+                    .collect(),
                 })
                 .collect();
             self.record_turn_trace(
@@ -715,6 +800,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             turns,
             total_input_tokens: self.usage_tracker.main_input_total,
             total_output_tokens: self.usage_tracker.main_output_total,
+            last_turn_context_tokens: self.last_billed_input,
             cache_share: self.usage_tracker.session_share(),
             last_call_cost_usd: self.last_turn_cost_usd,
             elapsed_ms: run_started.elapsed().as_millis() as u64,
@@ -728,4 +814,20 @@ impl<T: ProviderTransport> Drop for AgentEngine<T> {
     fn drop(&mut self) {
         self.mcp_session.shutdown();
     }
+}
+
+fn tool_result_text_preview(content: &Value) -> &str {
+    if let Some(s) = content.as_str() {
+        return s;
+    }
+    if let Some(arr) = content.as_array() {
+        for item in arr {
+            if item.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(t) = item.get("text").and_then(Value::as_str)
+            {
+                return t;
+            }
+        }
+    }
+    ""
 }

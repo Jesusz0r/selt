@@ -71,16 +71,40 @@ fn run_gh_view(subcmd: &str, repo_arg: &str, num_arg: &str) -> Option<(String, S
         .arg(repo_arg)
         .arg("--json")
         .arg("title,body")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     cmd.env_clear();
     for (k, v) in sanitize_child_env(&[("GH_PROMPT_DISABLED", "1")]) {
         cmd.env(k, v);
     }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
+    let mut child = cmd.spawn().ok()?;
+    let stdout_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ =
+                std::io::Read::read_to_end(&mut std::io::Read::take(&mut p, 512 * 1024), &mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(_) => return None,
+        }
+    }?;
+    if !status.success() {
         return None;
     }
-    let val: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let stdout = stdout_h.and_then(|h| h.join().ok())?;
+    let val: Value = serde_json::from_slice(&stdout).ok()?;
     let title = val
         .get("title")
         .and_then(|v| v.as_str())

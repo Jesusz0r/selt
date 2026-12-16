@@ -107,20 +107,11 @@ pub fn resolve_subagent_permission_mode(
 }
 
 pub fn permission_mode_str(mode: AgentPermissionMode) -> &'static str {
-    match mode {
-        AgentPermissionMode::Ask => "ask",
-        AgentPermissionMode::Dangerous => "dangerous",
-        AgentPermissionMode::Always => "always",
-    }
+    mode.as_str()
 }
 
 pub fn parse_permission_mode(raw: &str) -> Option<AgentPermissionMode> {
-    match raw.trim() {
-        "ask" => Some(AgentPermissionMode::Ask),
-        "dangerous" => Some(AgentPermissionMode::Dangerous),
-        "always" => Some(AgentPermissionMode::Always),
-        _ => None,
-    }
+    AgentPermissionMode::parse(raw)
 }
 
 pub fn protocol_str(protocol: ProviderProtocol) -> &'static str {
@@ -130,6 +121,17 @@ pub fn protocol_str(protocol: ProviderProtocol) -> &'static str {
         ProviderProtocol::OpenAiCodexResponses => "openai-codex-responses",
         ProviderProtocol::OpenAiResponses => "openai-responses",
         ProviderProtocol::GoogleGenerate => "google-generate",
+    }
+}
+
+pub fn parse_protocol_str(raw: &str) -> Option<ProviderProtocol> {
+    match raw.trim() {
+        "anthropic-messages" => Some(ProviderProtocol::AnthropicMessages),
+        "openai-completions" => Some(ProviderProtocol::OpenAiCompletions),
+        "openai-codex-responses" => Some(ProviderProtocol::OpenAiCodexResponses),
+        "openai-responses" => Some(ProviderProtocol::OpenAiResponses),
+        "google-generate" => Some(ProviderProtocol::GoogleGenerate),
+        _ => None,
     }
 }
 

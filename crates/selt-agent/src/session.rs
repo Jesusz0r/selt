@@ -319,6 +319,28 @@ impl SessionBundle {
 
     /// Replay ordered segments (up to `through_seq` if provided) and synthesize error results
     /// for any trailing unanswered assistant `tool_use` blocks without replaying them.
+    /// Fast read of the highest `storageSeq` persisted on disk (0 if no segments exist).
+    pub fn last_storage_seq(&self) -> Result<u64, String> {
+        let segments = self.list_segments()?;
+        let Some(last_seg) = segments.last() else {
+            return Ok(0);
+        };
+        let text = fs::read_to_string(last_seg)
+            .map_err(|e| format!("failed to read segment {}: {e}", last_seg.display()))?;
+        for line in text.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && let Some(seq) = val.get("storageSeq").and_then(Value::as_u64)
+            {
+                return Ok(seq);
+            }
+        }
+        Ok(0)
+    }
+
     pub fn replay(&self, through_seq: Option<u64>) -> Result<ReplayedSession, String> {
         let mut messages: Vec<ReplayMessage> = Vec::new();
         let mut seen_revisions: BTreeSet<String> = BTreeSet::new();
@@ -422,10 +444,11 @@ impl SessionBundle {
                 }
             }
             if !synthetic_results.is_empty() {
+                last_seq = last_seq.saturating_add(1);
                 messages.push(ReplayMessage {
                     role: MessageRole::User,
                     content: ReplayContent::Blocks(synthetic_results),
-                    sseq: last_seq.saturating_add(1),
+                    sseq: last_seq,
                     tokens: None,
                 });
             }

@@ -689,7 +689,15 @@ pub fn apply_choice_selection(
             request_id,
             command,
         } => {
-            let allow_prefix = value.strip_prefix("allow_prefix:").map(ToString::to_string);
+            let allow_prefix = value
+                .strip_prefix("allow_prefix:")
+                .map(ToString::to_string)
+                .or_else(|| value.strip_prefix("allow_mcp:").map(|v| format!("mcp:{v}")))
+                .or_else(|| {
+                    value
+                        .strip_prefix("allow_preview:")
+                        .map(|v| format!("preview:{v}"))
+                });
             let approved = match value {
                 "approve" | "mode:dangerous" | "mode:always" => true,
                 _ if allow_prefix.is_some() => true,

@@ -4,23 +4,50 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{TextStyle, radius, type_};
-use rune::{El, col, row, spacer, text};
+use rune::{Align, El, TextEdit, col, row, spacer, text, text_input};
 use selt_runtime::companion::{
     CompanionApprovalItem, CompanionAttentionPayload, CompanionBindMode, CompanionCommand,
     CompanionProjectBrief, CompanionServer, CompanionStatus, CompanionTerminalBrief,
 };
+use selt_shared::preferences::CompanionBindMode as PrefCompanionBindMode;
 use selt_terminal::state::TerminalTabKind;
 
 use crate::app::AppState;
 use crate::notifications::{collect_attention_entries, project_work_counts};
 use crate::settings::{choice_pill, group_label, section_heading};
 use crate::theme::SeltPalette;
+use crate::unsaved::GENERAL_WORKSPACE_KEY;
 
-#[derive(Default)]
 pub(crate) struct CompanionUiState {
     pub(crate) server: Option<CompanionServer>,
     pub(crate) bind_mode: CompanionBindMode,
+    pub(crate) port_input: TextEdit,
     pub(crate) status: CompanionStatus,
+}
+
+impl Default for CompanionUiState {
+    fn default() -> Self {
+        Self {
+            server: None,
+            bind_mode: CompanionBindMode::Loopback,
+            port_input: TextEdit::new("0"),
+            status: CompanionStatus::default(),
+        }
+    }
+}
+
+fn pref_to_runtime_bind(mode: PrefCompanionBindMode) -> CompanionBindMode {
+    match mode {
+        PrefCompanionBindMode::Loopback => CompanionBindMode::Loopback,
+        PrefCompanionBindMode::Tailscale => CompanionBindMode::Tailscale,
+    }
+}
+
+fn runtime_to_pref_bind(mode: CompanionBindMode) -> PrefCompanionBindMode {
+    match mode {
+        CompanionBindMode::Loopback => PrefCompanionBindMode::Loopback,
+        CompanionBindMode::Tailscale => PrefCompanionBindMode::Tailscale,
+    }
 }
 
 fn now_ms() -> u64 {
@@ -32,6 +59,13 @@ fn now_ms() -> u64 {
 
 impl AppState {
     pub(crate) fn refresh_companion_status(&mut self) {
+        if self.mcp_ui.companion.server.is_none() {
+            self.mcp_ui.companion.bind_mode = pref_to_runtime_bind(self.prefs.companion_bind_mode);
+            let want_port = self.prefs.companion_port.to_string();
+            if self.mcp_ui.companion.port_input.text.is_empty() {
+                self.mcp_ui.companion.port_input = TextEdit::new(&want_port);
+            }
+        }
         if let Some(srv) = &self.mcp_ui.companion.server {
             self.mcp_ui.companion.status = srv.status();
         } else {
@@ -48,15 +82,29 @@ impl AppState {
     pub(crate) fn toggle_companion_server(&mut self) {
         if let Some(srv) = self.mcp_ui.companion.server.take() {
             srv.stop();
+            self.prefs.companion_enabled = false;
+            let _ = self.workspace.save_preferences(&self.prefs);
             self.refresh_companion_status();
             self.status_message = Some("Remote Companion stopped".into());
             return;
         }
         let mode = self.mcp_ui.companion.bind_mode;
-        match CompanionServer::start(mode, 0) {
+        let port = self
+            .mcp_ui
+            .companion
+            .port_input
+            .text
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(self.prefs.companion_port);
+        self.prefs.companion_port = port;
+        match CompanionServer::start(mode, port) {
             Ok(srv) => {
                 let url = srv.url();
                 self.mcp_ui.companion.server = Some(srv);
+                self.prefs.companion_enabled = true;
+                self.prefs.companion_bind_mode = runtime_to_pref_bind(mode);
+                let _ = self.workspace.save_preferences(&self.prefs);
                 self.push_companion_attention();
                 self.refresh_companion_status();
                 self.status_message = Some(format!("Remote Companion listening on {url}"));
@@ -70,12 +118,32 @@ impl AppState {
             return;
         }
         self.mcp_ui.companion.bind_mode = mode;
+        self.prefs.companion_bind_mode = runtime_to_pref_bind(mode);
+        let _ = self.workspace.save_preferences(&self.prefs);
         if self.mcp_ui.companion.server.is_some() {
             // Restart cleanly on the new bind mode.
             self.toggle_companion_server();
             self.toggle_companion_server();
         } else {
             self.refresh_companion_status();
+        }
+    }
+
+    pub(crate) fn apply_companion_port(&mut self) {
+        let port = self
+            .mcp_ui
+            .companion
+            .port_input
+            .text
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0);
+        self.prefs.companion_port = port;
+        self.mcp_ui.companion.port_input.text = port.to_string();
+        let _ = self.workspace.save_preferences(&self.prefs);
+        if self.mcp_ui.companion.server.is_some() {
+            self.toggle_companion_server();
+            self.toggle_companion_server();
         }
     }
 
@@ -118,11 +186,6 @@ impl AppState {
                 }
             })
             .collect();
-        let active_name = self
-            .workspace
-            .active_project()
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "General".into());
         let terminals = self
             .terminals
             .tabs
@@ -132,6 +195,16 @@ impl AppState {
                     TerminalTabKind::Agent { .. } => "agent",
                     TerminalTabKind::ExternalCli { .. } => "external-cli",
                     TerminalTabKind::Shell { .. } => "shell",
+                };
+                let project_name = if t.project_key == GENERAL_WORKSPACE_KEY {
+                    "General".to_string()
+                } else {
+                    self.workspace
+                        .projects()
+                        .iter()
+                        .find(|p| p.storage_key == t.project_key)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| "General".to_string())
                 };
                 let (state_str, reason) = self
                     .terminals
@@ -146,7 +219,7 @@ impl AppState {
                     .unwrap_or_else(|| ("idle".into(), None));
                 CompanionTerminalBrief {
                     terminal_id: t.id.clone(),
-                    project_name: active_name.clone(),
+                    project_name,
                     kind: kind.into(),
                     state: state_str,
                     reason,
@@ -187,11 +260,16 @@ impl AppState {
         for cmd in cmds {
             match cmd {
                 CompanionCommand::SendPrompt { terminal_id, text } => {
-                    if let Some(pos) = self.terminals.tabs.iter().position(|t| t.id == terminal_id)
-                    {
-                        self.terminals.active = Some(pos);
-                    }
+                    let Some(pos) = self.terminals.tabs.iter().position(|t| t.id == terminal_id)
+                    else {
+                        continue;
+                    };
+                    self.terminals.active = Some(pos);
                     self.terminals.send_paste(&text);
+                    if let Some(pty) = self.terminals.active_tab_mut().and_then(|t| t.pty.as_mut())
+                    {
+                        let _ = pty.write_bytes(b"\r");
+                    }
                     self.last_preview_draft = Some(text);
                     self.status_message = Some(format!("Received remote prompt for {terminal_id}"));
                     changed = true;
@@ -300,6 +378,41 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
                     state.mcp_ui.companion.bind_mode == CompanionBindMode::Tailscale,
                     p,
                     |s, _| s.set_companion_bind_mode(CompanionBindMode::Tailscale),
+                )),
+        )
+        .child(group_label("PORT (0 = AUTO)", p))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text_input(
+                        &state.mcp_ui.companion.port_input,
+                        TextStyle::new(12.0, 400.0).mono(),
+                    )
+                    .key("companion-port-input")
+                    .label("Companion port")
+                    .single_line()
+                    .align_y(Align::Center)
+                    .w(120.0)
+                    .h(28.0)
+                    .px(8.0)
+                    .radius(radius::SM)
+                    .fill(p.bg)
+                    .border(1.0, p.border)
+                    .color(p.text)
+                    .placeholder("0", p.text_dim)
+                    .on_edit(|s: &mut AppState| &mut s.mcp_ui.companion.port_input)
+                    .on_submit(|s: &mut AppState, _| s.apply_companion_port()),
+                )
+                .child(choice_pill(
+                    "companion-port-apply".into(),
+                    "Apply",
+                    TextStyle::new(11.5, 500.0),
+                    false,
+                    p,
+                    |s, _| s.apply_companion_port(),
                 )),
         )
         .child(group_label("PAIRING & SESSIONS", p));

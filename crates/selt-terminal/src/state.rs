@@ -10,6 +10,7 @@ use selt_runtime::activity::ActivityReducer;
 use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind, SidecarTailer};
 use selt_runtime::terminal::{PtyEvent, PtySession, PtySpawnSpec, default_shell};
+use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
 
 use crate::emulator::{EmulatorEvent, TerminalEmulator};
 use crate::find::TerminalFindState;
@@ -104,7 +105,7 @@ impl TerminalManager {
         Self {
             tabs: Vec::new(),
             active: None,
-            active_project_key: "standalone".to_string(),
+            active_project_key: GENERAL_WORKSPACE_KEY.to_string(),
             layout: TerminalLayout::Left,
             font_size: 13,
             font_family: String::new(),
@@ -406,7 +407,13 @@ impl TerminalManager {
                     cwd,
                     session_id,
                     cli_session,
-                    model: None,
+                    model: is_agent
+                        .then(|| {
+                            self.activity
+                                .activity_for(&tab.id)
+                                .and_then(|a| a.model.clone())
+                        })
+                        .flatten(),
                     session_file,
                 }
             })

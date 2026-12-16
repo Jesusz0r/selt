@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::durable_write::durable_atomic_write;
 
+/// Canonical storage key for the standalone "General" (no-folder) workspace.
+pub const GENERAL_WORKSPACE_KEY: &str = "__general__";
+
 /// Cap on remembered project claims (oldest evicted first).
 pub const MAX_PROJECT_KEY_CLAIMS: usize = 1024;
 

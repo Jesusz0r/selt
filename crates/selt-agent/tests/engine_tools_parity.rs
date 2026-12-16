@@ -525,7 +525,55 @@ fn engine_recovers_from_mid_turn_context_overflow_and_drains_steering() {
         seen_turns: Mutex::new(Vec::new()),
     };
 
-    let mut engine = AgentEngine::new(
+    let mut engine = test_engine(proj, bundle, transport);
+    engine.replay_existing().unwrap();
+    let summary = engine.run_prompt("continue", None, &mut |_| {}).unwrap();
+    assert_eq!(summary.status, "success");
+    assert_eq!(summary.final_text, "Recovered cleanly.");
+}
+
+#[test]
+fn empty_completion_retries_once_without_polluting_history() {
+    let dir = TempDir::new("empty-response");
+    let empty = ModelResponse {
+        blocks: vec![json!({"type":"text", "text":"  "})],
+        stop_reason: StopReason::EndTurn,
+        usage: ResponseUsage::default(),
+    };
+    let transport = OverflowAndSteerTransport {
+        outcomes: Mutex::new(VecDeque::from([
+            Ok(empty.clone()),
+            Ok(ModelResponse {
+                blocks: vec![json!({"type":"text", "text":"Done."})],
+                ..empty.clone()
+            }),
+            Ok(ModelResponse {
+                blocks: vec![],
+                stop_reason: StopReason::MaxTokens,
+                ..empty.clone()
+            }),
+            Ok(empty),
+        ])),
+        seen_turns: Mutex::new(Vec::new()),
+    };
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut engine = test_engine(dir.path().to_path_buf(), bundle.clone(), transport);
+    let first = engine.run_prompt("first", None, &mut |_| {}).unwrap();
+    assert_eq!(first.turns, 2);
+    assert_eq!(first.final_text, "Done.");
+    assert_eq!(bundle.replay(None).unwrap().messages.len(), 2);
+    let second = engine.run_prompt("second", None, &mut |_| {}).unwrap();
+    assert_eq!(second.turns, 2);
+    assert_eq!(second.status, "failure");
+    assert_eq!(second.critical_class.as_deref(), Some("empty-response"));
+}
+
+fn test_engine(
+    proj: PathBuf,
+    bundle: SessionBundle,
+    transport: OverflowAndSteerTransport,
+) -> AgentEngine<OverflowAndSteerTransport> {
+    AgentEngine::new(
         AgentConfig {
             provider: ProviderId::Anthropic,
             model: "claude-sonnet-5-5".into(),
@@ -552,9 +600,5 @@ fn engine_recovers_from_mid_turn_context_overflow_and_drains_steering() {
             cancel: Arc::new(AtomicBool::new(false)),
         },
         transport,
-    );
-    engine.replay_existing().unwrap();
-    let summary = engine.run_prompt("continue", None, &mut |_| {}).unwrap();
-    assert_eq!(summary.status, "success");
-    assert_eq!(summary.final_text, "Recovered cleanly.");
+    )
 }

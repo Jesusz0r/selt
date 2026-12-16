@@ -324,40 +324,54 @@ fn remove_session_descriptor_bound(sessions_root: &Path, entry: &SessionEntryMet
 
     if cur_meta.is_dir() {
         #[cfg(unix)]
-        if let Ok(root_meta) = fs::symlink_metadata(sessions_root)
-            && let Some(leaf) = entry.path.file_name().and_then(|s| s.to_str())
         {
+            let Ok(canonical_root) = fs::canonicalize(sessions_root) else {
+                return false;
+            };
+            let Ok(root_meta) = fs::symlink_metadata(&canonical_root) else {
+                return false;
+            };
+            let Some(leaf) = entry.path.file_name().and_then(|s| s.to_str()) else {
+                return false;
+            };
             let root_id = json!({
                 "dev": root_meta.dev().to_string(),
                 "ino": root_meta.ino().to_string(),
             });
-            if let Ok(bound) = selt_core::dispatch(
+            let root_str = canonical_root.to_string_lossy().into_owned();
+            let Ok(bound) = selt_core::dispatch(
                 "promotion-bound-open-directory",
                 &json!({
-                    "path": sessions_root.to_string_lossy().to_string(),
+                    "path": root_str,
                     "expectedIdentity": root_id,
                 }),
-            ) && let Some(cap) = bound.pointer("/result/capability")
-                && selt_core::dispatch(
-                    "promotion-bound-remove-tree",
-                    &json!({
-                        "rootPath": sessions_root.to_string_lossy().to_string(),
-                        "rootIdentity": root_id,
-                        "rootCapability": cap,
-                        "relPath": leaf,
-                        "expectedIdentity": {
-                            "dev": cur_meta.dev().to_string(),
-                            "ino": cur_meta.ino().to_string(),
-                        },
-                    }),
-                )
-                .is_ok()
-            {
-                return true;
-            }
+            ) else {
+                return false;
+            };
+            let Some(cap) = bound.pointer("/result/capability") else {
+                return false;
+            };
+            selt_core::dispatch(
+                "promotion-bound-remove-tree",
+                &json!({
+                    "root": root_str,
+                    "rootIdentity": root_id,
+                    "rootCapability": cap,
+                    "parentIdentity": root_id,
+                    "components": [leaf],
+                    "expectedIdentity": {
+                        "dev": cur_meta.dev().to_string(),
+                        "ino": cur_meta.ino().to_string(),
+                    },
+                }),
+            )
+            .is_ok()
         }
-        let _ = sessions_root;
-        fs::remove_dir_all(&entry.path).is_ok()
+        #[cfg(not(unix))]
+        {
+            let _ = sessions_root;
+            fs::remove_dir_all(&entry.path).is_ok()
+        }
     } else {
         fs::remove_file(&entry.path).is_ok()
     }

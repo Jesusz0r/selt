@@ -73,7 +73,7 @@ pub struct SidecarEvent {
 struct TailCursor {
     generation: u64,
     offset: u64,
-    partial: String,
+    partial: Vec<u8>,
 }
 
 pub struct SidecarTailer {
@@ -99,7 +99,7 @@ impl SidecarTailer {
             TailCursor {
                 generation,
                 offset: 0,
-                partial: String::new(),
+                partial: Vec::new(),
             },
         );
     }
@@ -146,12 +146,13 @@ impl SidecarTailer {
                 continue;
             }
             cursor.offset += n as u64;
-            let chunk = String::from_utf8_lossy(&buf[..n]);
-            cursor.partial.push_str(&chunk);
+            cursor.partial.extend_from_slice(&buf[..n]);
 
-            while let Some(nl_idx) = cursor.partial.find('\n') {
-                let line = cursor.partial[..nl_idx].trim().to_string();
-                cursor.partial.drain(..=nl_idx);
+            while let Some(nl_idx) = cursor.partial.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = cursor.partial.drain(..=nl_idx).collect();
+                let line = String::from_utf8_lossy(&raw_line[..nl_idx])
+                    .trim()
+                    .to_string();
                 if line.is_empty() {
                     continue;
                 }

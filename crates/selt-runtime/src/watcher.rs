@@ -27,6 +27,24 @@ pub struct WorkspaceFsEvent {
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
+fn is_ignored_watch_component(comp: &std::ffi::OsStr) -> bool {
+    matches!(
+        comp.to_str(),
+        Some(
+            ".git"
+                | "target"
+                | "node_modules"
+                | "dist"
+                | "build"
+                | ".next"
+                | ".turbo"
+                | "__pycache__"
+                | ".venv"
+                | ".cache"
+        )
+    )
+}
+
 pub struct ProjectWatcher {
     watcher: RecommendedWatcher,
     rx: Receiver<(PathBuf, FsEventKind)>,
@@ -48,7 +66,10 @@ impl ProjectWatcher {
             };
             let mut sent = false;
             for path in event.paths {
-                if path.components().any(|c| c.as_os_str() == ".git") {
+                if path
+                    .components()
+                    .any(|c| is_ignored_watch_component(c.as_os_str()))
+                {
                     continue;
                 }
                 if tx.send((path, kind)).is_ok() {

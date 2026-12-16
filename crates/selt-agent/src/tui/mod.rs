@@ -66,6 +66,7 @@ pub struct InteractiveLaunchOpts {
     pub model_override: Option<String>,
     pub effort: EffortLevel,
     pub permission_mode: AgentPermissionMode,
+    pub hide_thinking: bool,
     pub session_bundle_dir: PathBuf,
     pub session_id: String,
     pub resume: bool,
@@ -99,10 +100,17 @@ pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
     let auth_store = AuthStore::new(auth_path);
     let env_lookup = |k: &str| std::env::var(k).ok();
 
-    let provider = opts
+    let pinned_provider = opts
         .provider_override
-        .or_else(|| auth_store.first_authenticated_provider(env_lookup));
-    let model = opts.model_override.clone().unwrap_or_else(|| {
+        .filter(|&p| auth_store.resolve_credential(p, env_lookup).is_ok());
+    let pin_accepted = pinned_provider.is_some();
+    let provider = pinned_provider.or_else(|| auth_store.first_authenticated_provider(env_lookup));
+    let model = if opts.provider_override.is_none() || pin_accepted {
+        opts.model_override.clone()
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
         provider_definition(provider.unwrap_or(ProviderId::Anthropic))
             .default_models
             .main
@@ -132,6 +140,7 @@ pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
         diagnostics: frozen.diagnostics,
         skills: frozen.skills,
     });
+    app.thinking_visible = !opts.hide_thinking;
 
     if opts.resume {
         ops::apply_resume_session(&mut app, &bundle, now_ms());
@@ -189,6 +198,18 @@ fn run_tui_loop(
     let mut engine_actor =
         EngineActorHandle::spawn(auth_store.clone(), opts.clone(), bg_tx.clone());
     sidecar.emit_session_ready(&opts.session_id, &app.model);
+    let mut last_emitted_route = (app.provider, app.model.clone(), app.effort);
+    if let Some(p) = app.provider {
+        let full = format!("{}/{}", p.as_str(), app.model);
+        sidecar.emit_agent_settings(
+            Some(&full),
+            Some(app.effort.as_str()),
+            None,
+            Some(app.permission_mode.as_str()),
+        );
+    }
+    let route_pinned = opts.resume || opts.model_override.is_some();
+    let initial_model_for_boot = app.model.clone();
     spawn_rate_catalog_fetch(&bg_tx);
     {
         let auth_bg = auth_store.clone();
@@ -256,15 +277,33 @@ fn run_tui_loop(
                     let mut items = vec![ChoiceItem {
                         label: "Approve once".into(),
                         value: "approve".into(),
-                        description: "Execute this command".into(),
+                        description: "Execute this action".into(),
                     }];
-                    if let Some(prefix) = bash_command_prefix(&command) {
+                    let prompt = if let Some(mcp_target) = command.strip_prefix("MCP ") {
                         items.push(ChoiceItem {
-                            label: format!("Allow '{prefix}' in this project"),
-                            value: format!("allow_prefix:{prefix}"),
-                            description: "Save project allow rule and execute".into(),
+                            label: format!("Allow MCP '{mcp_target}' in this project"),
+                            value: format!("allow_mcp:{mcp_target}"),
+                            description: "Save project MCP allow rule and execute".into(),
                         });
-                    }
+                        format!("Approve MCP? ({reason}): {mcp_target}")
+                    } else if let Some(rest) = command.strip_prefix("preview ") {
+                        let origin = rest.split_whitespace().last().unwrap_or(rest);
+                        items.push(ChoiceItem {
+                            label: format!("Allow preview origin '{origin}' in this project"),
+                            value: format!("allow_preview:{origin}"),
+                            description: "Save project preview origin rule and execute".into(),
+                        });
+                        format!("Approve preview? ({reason}): {rest}")
+                    } else {
+                        if let Some(prefix) = bash_command_prefix(&command) {
+                            items.push(ChoiceItem {
+                                label: format!("Allow '{prefix}' in this project"),
+                                value: format!("allow_prefix:{prefix}"),
+                                description: "Save project allow rule and execute".into(),
+                            });
+                        }
+                        format!("Approve bash? ({reason}): {command}")
+                    };
                     items.push(ChoiceItem {
                         label: "Ask on dangerous requests".into(),
                         value: "mode:dangerous".into(),
@@ -285,7 +324,7 @@ fn run_tui_loop(
                             request_id,
                             command: command.clone(),
                         },
-                        prompt: format!("Approve bash? ({reason}): {command}"),
+                        prompt,
                         items,
                         selected: 0,
                     });
@@ -328,7 +367,11 @@ fn run_tui_loop(
                         Ok(summary) => {
                             app.tokens_in = summary.total_input_tokens;
                             app.tokens_out = summary.total_output_tokens;
-                            if summary.total_input_tokens > 0 {
+                            if let Some(ctx_toks) = summary.last_turn_context_tokens
+                                && ctx_toks > 0
+                            {
+                                app.estimated_context_tokens = ctx_toks;
+                            } else if summary.total_input_tokens > 0 {
                                 app.estimated_context_tokens = summary.total_input_tokens;
                             }
                             app.cache_share = summary.cache_share;
@@ -387,6 +430,7 @@ fn run_tui_loop(
                 BgWorkerMsg::McpConnected { reports, notes } => {
                     app.busy = false;
                     app.mcp_reports = reports;
+                    engine_actor.refresh_mcp();
                     for note in notes {
                         app.push_system(format!("({note})"), true);
                     }
@@ -448,6 +492,16 @@ fn run_tui_loop(
                             app.push_system(format_model_banner(list, &app.model), false);
                         }
                         if let Some(p) = app.provider {
+                            if !route_pinned
+                                && !app.busy
+                                && app.model == initial_model_for_boot
+                                && let Some(list) = app.catalogs.get(&p)
+                                && let Some(picked) =
+                                    crate::catalog::pick_latest_or_preferred_model(list, &app.model)
+                                && picked != app.model
+                            {
+                                app.model = picked;
+                            }
                             app.context_window = crate::catalog::catalog_context_or_fallback(
                                 p,
                                 &app.model,
@@ -552,11 +606,17 @@ fn run_tui_loop(
                             allow_prefix,
                             ..
                         }) => {
-                            if let Some(prefix) = allow_prefix
-                                && let Err(err) =
-                                    ops::save_project_bash_allow_prefix(&opts.cwd, &prefix)
-                            {
-                                app.push_system(format!("({err})"), true);
+                            if let Some(raw_rule) = allow_prefix {
+                                let res = if let Some(mcp) = raw_rule.strip_prefix("mcp:") {
+                                    ops::save_project_mcp_allow(&opts.cwd, mcp)
+                                } else if let Some(origin) = raw_rule.strip_prefix("preview:") {
+                                    ops::save_project_preview_origin(&opts.cwd, origin)
+                                } else {
+                                    ops::save_project_bash_allow_prefix(&opts.cwd, &raw_rule)
+                                };
+                                if let Err(err) = res {
+                                    app.push_system(format!("({err})"), true);
+                                }
                             }
                             sidecar.emit_intervention_resolved(&request_id);
                             if let Some(tx) = pending_bash_replies.remove(&request_id) {
@@ -759,6 +819,25 @@ fn run_tui_loop(
                 TuiAction::SubmitPrompt(prompt) => {
                     submit_or_steer_prompt(app, prompt, &engine_actor, &mut active_cancel);
                 }
+            }
+        }
+
+        if (app.provider, app.model.as_str(), app.effort)
+            != (
+                last_emitted_route.0,
+                last_emitted_route.1.as_str(),
+                last_emitted_route.2,
+            )
+        {
+            last_emitted_route = (app.provider, app.model.clone(), app.effort);
+            if let Some(p) = app.provider {
+                let full = format!("{}/{}", p.as_str(), app.model);
+                sidecar.emit_agent_settings(
+                    Some(&full),
+                    Some(app.effort.as_str()),
+                    None,
+                    Some(app.permission_mode.as_str()),
+                );
             }
         }
     }

@@ -16,6 +16,8 @@ pub(crate) struct CommitModalState {
     pub(crate) source_label: String,
     pub(crate) subject_input: TextEdit,
     pub(crate) body_input: TextEdit,
+    pub(crate) initial_subject: String,
+    pub(crate) initial_body: String,
 }
 
 impl Default for CommitModalState {
@@ -26,6 +28,8 @@ impl Default for CommitModalState {
             source_label: String::new(),
             subject_input: TextEdit::new(""),
             body_input: TextEdit::new(""),
+            initial_subject: String::new(),
+            initial_body: String::new(),
         }
     }
 }
@@ -43,6 +47,8 @@ impl AppState {
         let immediate = selt_runtime::commit_message::suggest_commit_draft(&files);
         self.commit_modal.open = true;
         self.commit_modal.source_label = source_label.into();
+        self.commit_modal.initial_subject = immediate.subject.clone();
+        self.commit_modal.initial_body = immediate.body.clone();
         self.commit_modal.subject_input = TextEdit::new(&immediate.subject);
         self.commit_modal.body_input = TextEdit::new(&immediate.body);
 
@@ -66,7 +72,12 @@ impl AppState {
 
     pub(crate) fn apply_async_commit_draft(&mut self, draft: CommitMessageDraft) {
         self.commit_modal.loading = false;
-        if self.commit_modal.open {
+        if self.commit_modal.open
+            && self.commit_modal.subject_input.text == self.commit_modal.initial_subject
+            && self.commit_modal.body_input.text == self.commit_modal.initial_body
+        {
+            self.commit_modal.initial_subject = draft.subject.clone();
+            self.commit_modal.initial_body = draft.body.clone();
             self.commit_modal.subject_input = TextEdit::new(&draft.subject);
             self.commit_modal.body_input = TextEdit::new(&draft.body);
         }

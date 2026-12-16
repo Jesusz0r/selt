@@ -38,9 +38,11 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
         eprintln!("Selt desktop is not running (no CLI control socket found).");
         return Some(1);
     };
-    let is_handoff = command.get("type").and_then(Value::as_str) == Some("preview")
-        && command.get("action").and_then(Value::as_str) == Some("handoff");
-    let timeout = if is_handoff {
+    let is_long_wait = (command.get("type").and_then(Value::as_str) == Some("preview")
+        && command.get("action").and_then(Value::as_str) == Some("handoff"))
+        || (command.get("type").and_then(Value::as_str) == Some("verify")
+            && command.get("wait").and_then(Value::as_bool) == Some(true));
+    let timeout = if is_long_wait {
         Duration::from_secs(300)
     } else {
         Duration::from_secs(25)
@@ -319,6 +321,53 @@ impl AppState {
         }
     }
 
+    pub(crate) fn resolve_cli_verify_waiters(&mut self, terminal_id: &str) {
+        let info = self.verify.info_for(terminal_id);
+        if !info.state.is_terminal_result() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        for (tid, want_json, tx) in std::mem::take(&mut self.checks_ui.pending_cli_verifies) {
+            if tid != terminal_id {
+                remaining.push((tid, want_json, tx));
+                continue;
+            }
+            let ok = info.state == selt_runtime::verify::VerifyState::Pass;
+            let data = serde_json::to_value(&info).ok();
+            let resp = if want_json {
+                CliControlResponse {
+                    ok,
+                    exit_code: if ok { 0 } else { 1 },
+                    message: None,
+                    error: (!ok).then(|| {
+                        info.summary
+                            .clone()
+                            .unwrap_or_else(|| "Verify failed".into())
+                    }),
+                    data,
+                }
+            } else {
+                CliControlResponse {
+                    ok,
+                    exit_code: if ok { 0 } else { 1 },
+                    message: Some(
+                        info.summary
+                            .clone()
+                            .unwrap_or_else(|| info.state.label().into()),
+                    ),
+                    error: (!ok).then(|| {
+                        info.summary
+                            .clone()
+                            .unwrap_or_else(|| "Verify failed".into())
+                    }),
+                    data,
+                }
+            };
+            let _ = tx.send(resp);
+        }
+        self.checks_ui.pending_cli_verifies = remaining;
+    }
+
     pub(crate) fn poll_cli_commands(&mut self) -> bool {
         let pending: Vec<PendingCliCommand> = self
             .cli_server
@@ -348,6 +397,22 @@ impl AppState {
                         .send(CliControlResponse::err("open requires path"));
                     return;
                 };
+                let line = pending
+                    .command
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let col = pending
+                    .command
+                    .get("col")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(1);
+                let no_focus = pending
+                    .command
+                    .get("noFocus")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let target = PathBuf::from(raw);
                 if target.is_dir() {
                     match self.open_project_dir(&target) {
@@ -366,7 +431,12 @@ impl AppState {
                         && let Ok(rel) = target.strip_prefix(&root)
                     {
                         self.open_file(&rel.to_string_lossy(), false);
-                        self.active_pane = ActivePane::Editor;
+                        if let Some(l) = line {
+                            self.editor.goto_line_col(l, col);
+                        }
+                        if !no_focus {
+                            self.active_pane = ActivePane::Editor;
+                        }
                         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                             format!("Opened {}", rel.display()),
                             None,
@@ -375,7 +445,12 @@ impl AppState {
                         let _ = self.open_project_dir(parent);
                         if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
                             self.open_file(name, false);
-                            self.active_pane = ActivePane::Editor;
+                            if let Some(l) = line {
+                                self.editor.goto_line_col(l, col);
+                            }
+                            if !no_focus {
+                                self.active_pane = ActivePane::Editor;
+                            }
                         }
                         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                             format!("Opened {}", target.display()),
@@ -394,10 +469,38 @@ impl AppState {
                 }
             }
             "verify" => {
+                let wait = pending
+                    .command
+                    .get("wait")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let want_json = pending
+                    .command
+                    .get("json")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.run_verify_for_active_terminal();
-                let _ = pending
-                    .reply_tx
-                    .send(CliControlResponse::ok_msg("Started Verify check", None));
+                if wait
+                    && let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone())
+                    && self.verify.info_for(&tid).state
+                        == selt_runtime::verify::VerifyState::Running
+                {
+                    self.checks_ui
+                        .pending_cli_verifies
+                        .push((tid, want_json, pending.reply_tx));
+                } else {
+                    let info = self
+                        .terminals
+                        .active_tab()
+                        .map(|t| self.verify.info_for(&t.id));
+                    let data = info.as_ref().and_then(|i| serde_json::to_value(i).ok());
+                    let resp = if want_json {
+                        CliControlResponse::ok_data(data.unwrap_or_else(|| json!({})))
+                    } else {
+                        CliControlResponse::ok_msg("Started Verify check", data)
+                    };
+                    let _ = pending.reply_tx.send(resp);
+                }
             }
             "attention" => {
                 let items: Vec<Value> = collect_attention_entries(self)
@@ -432,7 +535,14 @@ impl AppState {
                     }
                 };
                 let is_handoff = matches!(req, PreviewAgentRequest::Handoff { .. });
-                let resp = self.previews.handle_agent_request(req);
+                let expected_origin = pending
+                    .command
+                    .get("expectedOrigin")
+                    .or_else(|| pending.command.get("expected_origin"))
+                    .and_then(Value::as_str);
+                let resp = self
+                    .previews
+                    .handle_agent_request_with_origin(req, expected_origin);
                 if resp.ok {
                     self.show_preview = true;
                     let _ = self.sync_preview_pixels();

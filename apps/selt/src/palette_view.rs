@@ -567,7 +567,7 @@ pub fn palette_overlay<S: 'static>(
             .h_full()
             .pt(64.0)
             .items_center()
-            .fill(Color::BLACK.alpha(0.45))
+            .fill(p.bg.alpha(0.65))
             .child(modal),
     )
 }

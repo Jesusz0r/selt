@@ -350,18 +350,28 @@ fn run_agent_complete(agent_bin: &PathBuf, cwd: &PathBuf, prompt: &str) -> Optio
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(prompt.as_bytes());
     }
+    let stdout_pipe = child.stdout.take();
+    let reader = thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Ok(Some(status)) = child.try_wait() {
+            let out = reader.join().ok()?;
             if !status.success() {
                 return None;
             }
-            let out = child.wait_with_output().ok()?;
-            return String::from_utf8(out.stdout).ok();
+            return String::from_utf8(out).ok();
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader.join();
             return None;
         }
         thread::sleep(Duration::from_millis(50));

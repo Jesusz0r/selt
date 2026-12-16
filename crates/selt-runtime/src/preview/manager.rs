@@ -591,15 +591,12 @@ impl WebPreviewManager {
     pub fn resolve_handoff(
         &mut self,
         preview_id: &str,
-        decision: HandoffDecision,
+        _decision: HandoffDecision,
     ) -> Result<(), String> {
         let session = self
             .session_mut(preview_id)
             .ok_or_else(|| format!("Preview not found: {preview_id}"))?;
         session.state.handoff = None;
-        if decision == HandoffDecision::Continue && self.process.is_some() {
-            self.reload(preview_id)?;
-        }
         Ok(())
     }
 
@@ -885,6 +882,55 @@ impl WebPreviewManager {
     }
 
     pub fn handle_agent_request(&mut self, req: PreviewAgentRequest) -> PreviewAgentResponse {
+        self.handle_agent_request_with_origin(req, None)
+    }
+
+    pub fn handle_agent_request_with_origin(
+        &mut self,
+        req: PreviewAgentRequest,
+        expected_origin: Option<&str>,
+    ) -> PreviewAgentResponse {
+        if let Some(exp_raw) = expected_origin.map(str::trim).filter(|s| !s.is_empty())
+            && !matches!(
+                req,
+                PreviewAgentRequest::Open { .. } | PreviewAgentRequest::Close { .. }
+            )
+        {
+            let pid = match &req {
+                PreviewAgentRequest::Reload { preview_id, .. }
+                | PreviewAgentRequest::Status { preview_id, .. }
+                | PreviewAgentRequest::Screenshot { preview_id, .. }
+                | PreviewAgentRequest::Viewport { preview_id, .. }
+                | PreviewAgentRequest::Snapshot { preview_id, .. }
+                | PreviewAgentRequest::Click { preview_id, .. }
+                | PreviewAgentRequest::Fill { preview_id, .. }
+                | PreviewAgentRequest::Type { preview_id, .. }
+                | PreviewAgentRequest::Press { preview_id, .. }
+                | PreviewAgentRequest::Wait { preview_id, .. }
+                | PreviewAgentRequest::Get { preview_id, .. }
+                | PreviewAgentRequest::Scroll { preview_id, .. }
+                | PreviewAgentRequest::Hover { preview_id, .. }
+                | PreviewAgentRequest::Back { preview_id }
+                | PreviewAgentRequest::Forward { preview_id }
+                | PreviewAgentRequest::Logs { preview_id, .. }
+                | PreviewAgentRequest::Handoff { preview_id, .. } => preview_id.as_deref(),
+                PreviewAgentRequest::Open { .. } | PreviewAgentRequest::Close { .. } => None,
+            };
+            if let Ok(resolved) = self.resolve_id(pid)
+                && let Some(session) = self.session_by_id(&resolved)
+            {
+                let cur =
+                    selt_shared::permissions::normalize_preview_origin_rule(&session.state.url);
+                let exp = selt_shared::permissions::normalize_preview_origin_rule(exp_raw);
+                if cur.is_none() || cur != exp {
+                    return PreviewAgentResponse::err(format!(
+                        "Preview origin mismatch: expected {}, got {}",
+                        exp.as_deref().unwrap_or(exp_raw),
+                        cur.as_deref().unwrap_or(&session.state.url)
+                    ));
+                }
+            }
+        }
         match req {
             PreviewAgentRequest::Open {
                 url,

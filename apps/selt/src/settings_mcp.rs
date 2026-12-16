@@ -3,13 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 use rune::tok::{TextStyle, radius, type_};
 use rune::{Align, El, TextEdit, col, el, row, spacer, text, text_input};
+use selt_agent::mcp::client::{McpServerState, McpSession};
 use selt_agent::mcp::config::{
     MAX_MCP_SERVERS, MCP_CATALOG, McpAuthPosture, McpConfigEdit, McpInventoryEntry,
     McpTransportKind, allow_loopback_mcp, apply_mcp_config_edit, inspect_mcp_config,
-    read_mcp_config_file, write_mcp_config_file,
+    load_mcp_configs, read_mcp_config_file, write_mcp_config_file,
 };
 
 use crate::app::AppState;
@@ -25,6 +27,7 @@ pub(crate) struct McpSettingsUiState {
     pub(crate) extra_input: TextEdit,
     pub(crate) status: Option<String>,
     pub(crate) config_override: Option<PathBuf>,
+    pub(crate) bg_test_rx: Option<mpsc::Receiver<String>>,
     pub(crate) companion: CompanionUiState,
 }
 
@@ -38,6 +41,7 @@ impl Default for McpSettingsUiState {
             extra_input: TextEdit::new(""),
             status: None,
             config_override: None,
+            bg_test_rx: None,
             companion: CompanionUiState::default(),
         }
     }
@@ -157,6 +161,61 @@ impl AppState {
             self.mcp_ui.extra_input = TextEdit::new("");
         }
     }
+
+    pub(crate) fn test_mcp_server(&mut self, server_name: &str) {
+        let path = self.mcp_config_path();
+        let auth_path = path.parent().map(|d| d.join("mcp-auth.json"));
+        let cwd = self.default_terminal_cwd();
+        let allow_loop = allow_loopback_mcp();
+        let configs: Vec<_> = load_mcp_configs(&path, allow_loop)
+            .into_iter()
+            .filter(|c| c.name == server_name)
+            .collect();
+        if configs.is_empty() {
+            self.mcp_ui.status = Some(format!(
+                "Cannot test '{server_name}': disabled or invalid config"
+            ));
+            return;
+        }
+        self.mcp_ui.status = Some(format!("Testing MCP '{server_name}'…"));
+        let (tx, rx) = mpsc::channel();
+        self.mcp_ui.bg_test_rx = Some(rx);
+        let wake = self.bg_wake.clone();
+        let name = server_name.to_string();
+        std::thread::spawn(move || {
+            let mut session = McpSession::new();
+            session.connect_with_auth(&configs, &cwd, allow_loop, auth_path.as_deref());
+            let msg = match session.servers.first() {
+                Some(rep) if rep.state == McpServerState::Connected => {
+                    format!("MCP '{name}': connected ({} tool(s))", rep.tools)
+                }
+                Some(rep) => format!(
+                    "MCP '{name}': {}",
+                    rep.error_code
+                        .as_deref()
+                        .or_else(|| session.notes.first().map(String::as_str))
+                        .unwrap_or("connection failed")
+                ),
+                None => format!("MCP '{name}': no response"),
+            };
+            session.shutdown();
+            let _ = tx.send(msg);
+            if let Some(w) = wake {
+                w();
+            }
+        });
+    }
+
+    pub(crate) fn poll_mcp_test(&mut self) -> bool {
+        if let Some(rx) = &self.mcp_ui.bg_test_rx
+            && let Ok(msg) = rx.try_recv()
+        {
+            self.mcp_ui.bg_test_rx = None;
+            self.mcp_ui.status = Some(msg);
+            return true;
+        }
+        false
+    }
 }
 
 pub(crate) fn mcp_tab(state: &AppState, p: SeltPalette) -> El {
@@ -258,6 +317,32 @@ pub(crate) fn mcp_tab(state: &AppState, p: SeltPalette) -> El {
                                         p.text_dim
                                     })
                                     .truncate(),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("mcp-test-{}", srv.name))
+                            .role("button")
+                            .label(format!("Test {}", srv.name))
+                            .focusable(!disabled)
+                            .h(24.0)
+                            .px(8.0)
+                            .center()
+                            .radius(radius::SM)
+                            .fill(p.bg_raised)
+                            .border(1.0, p.border)
+                            .on_press({
+                                let name_test = srv.name.clone();
+                                move |s: &mut AppState| {
+                                    if !disabled {
+                                        s.test_mcp_server(&name_test);
+                                    }
+                                }
+                            })
+                            .child(
+                                text("Test")
+                                    .font(type_::LABEL)
+                                    .color(if disabled { p.text_dim } else { p.accent })
+                                    .a11y_hidden(),
                             ),
                     )
                     .child(

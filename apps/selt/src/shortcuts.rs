@@ -242,14 +242,15 @@ pub(crate) fn dispatch_custom_shortcuts(
 
     let mut candidates: Vec<(usize, String, &'static str)> = Vec::new();
     for def in COMMAND_DEFINITIONS {
+        let raw = effective_shortcut(&state.prefs, def.command);
         // Edit commands are handled directly by focused inputs/menus unless customized.
         if matches!(
             def.command,
             "copy" | "cut" | "paste" | "select-all" | "undo" | "redo"
-        ) {
+        ) && raw.eq_ignore_ascii_case(def.default_shortcut)
+        {
             continue;
         }
-        let raw = effective_shortcut(&state.prefs, def.command);
         if let Some(chord) = electron_to_rune_chord(raw) {
             let specificity = chord.matches('+').count();
             candidates.push((specificity, chord, def.command));

@@ -220,7 +220,7 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: Some("OPENAI_BASE_URL"),
             env_keys: &["OPENAI_API_KEY"],
             default_models: DefaultModels {
-                main: "gpt-6.2-sol",
+                main: "gpt-6.3-astra",
                 summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Key,
@@ -232,7 +232,7 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_env: None,
             env_keys: &[],
             default_models: DefaultModels {
-                main: "gpt-6.2-sol",
+                main: "gpt-6.3-astra",
                 summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Browser,

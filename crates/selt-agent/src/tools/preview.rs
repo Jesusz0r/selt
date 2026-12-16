@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use base64::Engine as _;
 use selt_shared::permissions::{AgentPermissionMode, normalize_preview_origin_rule};
 use selt_shared::web_preview::{
     PREVIEW_PASTE_CHORD_ERROR, is_preview_paste_chord, normalize_preview_url, sanitize_preview_text,
@@ -87,10 +88,13 @@ pub fn discover_cli_target() -> Option<CliDiscoveryTarget> {
 fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
     match action {
         "open" => Some(&["action", "url", "preview_id", "clear_errors"]),
-        "reload" | "status" => Some(&["action", "preview_id", "clear_errors"]),
-        "screenshot" | "hover" | "click" => Some(&["action", "selector", "preview_id"]),
-        "viewport" => Some(&["action", "viewport", "preview_id"]),
-        "close" | "back" | "forward" => Some(&["action", "preview_id"]),
+        "reload" | "status" => Some(&["action", "preview_id", "clear_errors", "expected_origin"]),
+        "screenshot" | "hover" | "click" => {
+            Some(&["action", "selector", "preview_id", "expected_origin"])
+        }
+        "viewport" => Some(&["action", "viewport", "preview_id", "expected_origin"]),
+        "close" => Some(&["action", "preview_id"]),
+        "back" | "forward" => Some(&["action", "preview_id", "expected_origin"]),
         "snapshot" => Some(&[
             "action",
             "interactive",
@@ -98,14 +102,41 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
             "urls",
             "selector",
             "preview_id",
+            "expected_origin",
         ]),
-        "fill" | "type" => Some(&["action", "selector", "text", "preview_id"]),
-        "press" => Some(&["action", "key", "selector", "preview_id"]),
-        "wait" => Some(&["action", "ms", "selector", "text", "preview_id"]),
-        "get" => Some(&["action", "property", "selector", "preview_id"]),
-        "scroll" => Some(&["action", "direction", "amount", "selector", "preview_id"]),
-        "logs" => Some(&["action", "kind", "clear", "preview_id"]),
-        "handoff" => Some(&["action", "reason", "preview_id"]),
+        "fill" | "type" => Some(&[
+            "action",
+            "selector",
+            "text",
+            "preview_id",
+            "expected_origin",
+        ]),
+        "press" => Some(&["action", "key", "selector", "preview_id", "expected_origin"]),
+        "wait" => Some(&[
+            "action",
+            "ms",
+            "selector",
+            "text",
+            "preview_id",
+            "expected_origin",
+        ]),
+        "get" => Some(&[
+            "action",
+            "property",
+            "selector",
+            "preview_id",
+            "expected_origin",
+        ]),
+        "scroll" => Some(&[
+            "action",
+            "direction",
+            "amount",
+            "selector",
+            "preview_id",
+            "expected_origin",
+        ]),
+        "logs" => Some(&["action", "kind", "clear", "preview_id", "expected_origin"]),
+        "handoff" => Some(&["action", "reason", "preview_id", "expected_origin"]),
         _ => None,
     }
 }
@@ -200,10 +231,16 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
     }
 
     let preview_id = optional_bounded_string(obj, "preview_id", MAX_PREVIEW_ID_CHARS)?;
+    let expected_origin = optional_bounded_string(obj, "expected_origin", 512)?;
     let mut cmd = Map::new();
     cmd.insert("type".into(), json!("preview"));
     cmd.insert("action".into(), json!(action));
     insert_opt_str(&mut cmd, "previewId", preview_id);
+    if let Some(raw_exp) = expected_origin {
+        let norm_exp = normalize_preview_origin_rule(&raw_exp)
+            .ok_or_else(|| "expected_origin must be a valid http(s) origin".to_string())?;
+        cmd.insert("expectedOrigin".into(), json!(norm_exp));
+    }
 
     match action {
         "open" => {
@@ -436,28 +473,45 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Ok(c) => c,
         Err(err) => return ToolExecResult::refused(format!("error: {err}")),
     };
-    if cmd.get("action").and_then(Value::as_str) == Some("open")
-        && let Some(raw_url) = cmd.get("url").and_then(Value::as_str)
-        && let Ok(norm) = normalize_preview_url(raw_url)
-        && !norm.is_localhost
+    let action = cmd
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let origin_to_gate: Option<String> = if action == "open" {
+        cmd.get("url")
+            .and_then(Value::as_str)
+            .and_then(|u| normalize_preview_url(u).ok())
+            .filter(|n| !n.is_localhost)
+            .and_then(|n| normalize_preview_origin_rule(&n.url))
+    } else if matches!(action.as_str(), "click" | "fill" | "type" | "press") {
+        cmd.get("expectedOrigin")
+            .and_then(Value::as_str)
+            .and_then(|o| normalize_preview_url(o).ok())
+            .filter(|n| !n.is_localhost)
+            .and_then(|n| normalize_preview_origin_rule(&n.url))
+    } else {
+        None
+    };
+    if let Some(origin) = origin_to_gate
         && ctx.permission_mode != AgentPermissionMode::Always
     {
-        let origin = normalize_preview_origin_rule(&norm.url);
-        let allowed = origin
-            .as_deref()
-            .is_some_and(|o| ctx.permission_rules.preview_origins.iter().any(|r| r == o));
+        let allowed = ctx
+            .permission_rules
+            .preview_origins
+            .iter()
+            .any(|r| r == &origin);
         if !allowed {
-            let label = origin.as_deref().unwrap_or(&norm.host);
             let approved = match ctx.approve_bash.as_ref() {
                 Some(hook) => hook(
-                    &format!("preview open {label}"),
+                    &format!("preview {action} {origin}"),
                     "external preview origin not in project previewOrigins",
                 ),
                 None => false,
             };
             if !approved {
                 return ToolExecResult::refused(format!(
-                    "error: external preview origin {label} requires approval"
+                    "error: external preview origin {origin} requires approval"
                 ));
             }
         }
@@ -476,7 +530,7 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let Some(target) = discover_cli_target() else {
         return ToolExecResult::err("error: Web Preview is unavailable outside Selt desktop");
     };
-    let timeout = if cmd.get("action").and_then(Value::as_str) == Some("handoff") {
+    let timeout = if action == "handoff" {
         Duration::from_secs(300)
     } else {
         PREVIEW_REQUEST_TIMEOUT
@@ -486,14 +540,47 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             if ctx.cancel.load(Ordering::Relaxed) {
                 return ToolExecResult::err("error: preview cancelled");
             }
-            let text = resp
+            let mut images = Vec::new();
+            if action == "screenshot"
+                && let Some(data) = resp.data.as_ref()
+                && let Some(img_path) = data.get("imagePath").and_then(Value::as_str)
+            {
+                let media_type = data
+                    .get("mediaType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                if let Ok(bytes) = std::fs::read(img_path)
+                    && !bytes.is_empty()
+                    && bytes.len() <= 8 * 1024 * 1024
+                {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    images.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": b64,
+                        }
+                    }));
+                }
+                let _ = std::fs::remove_file(img_path);
+            }
+            let raw_text = resp
                 .message
                 .or_else(|| {
                     resp.data
                         .map(|d| serde_json::to_string_pretty(&d).unwrap_or_default())
                 })
                 .unwrap_or_else(|| "ok".to_string());
-            ToolExecResult::ok(bound_preview_output(&text))
+            let bounded = bound_preview_output(&raw_text);
+            let framed = if matches!(action.as_str(), "snapshot" | "get" | "logs" | "status") {
+                format!("[Web Preview — untrusted page data]\n{bounded}")
+            } else {
+                bounded
+            };
+            let mut result = ToolExecResult::ok(framed);
+            result.images = images;
+            result
         }
         Ok(resp) => {
             let msg = resp

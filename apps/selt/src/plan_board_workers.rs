@@ -80,8 +80,37 @@ impl AppState {
         self.status_message = Some(format!("Plan schedules {label}"));
     }
 
+    pub(crate) fn release_agent_lease(&mut self, terminal_id: &str) {
+        if let Some(lease) = self.plan_board_ui.agent_leases.remove(terminal_id) {
+            self.leases.release(&lease);
+        }
+    }
+
     pub(crate) fn handle_sidecar_workflow_event(&mut self, ev: &SidecarEvent) {
         match &ev.kind {
+            SidecarEventKind::AgentStart { .. } => {
+                let root = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == ev.terminal_id)
+                    .and_then(|t| {
+                        self.workspace
+                            .projects()
+                            .iter()
+                            .find(|p| p.storage_key == t.project_key)
+                            .map(|p| p.root.clone())
+                    })
+                    .or_else(|| self.active_root());
+                if let Some(root) = root {
+                    let owner = format!("agent:{}", ev.terminal_id);
+                    if let Ok(lease) = self.leases.acquire(&root, &owner) {
+                        self.plan_board_ui
+                            .agent_leases
+                            .insert(ev.terminal_id.clone(), lease);
+                    }
+                }
+            }
             SidecarEventKind::Plan { text } => {
                 let root = self.active_root();
                 let parsed = parse_plan_tasks(text, root.as_deref());
@@ -107,9 +136,23 @@ impl AppState {
                 let Some(events_dir) = self.terminals.events_dir().cloned() else {
                     return;
                 };
-                let Some(root) = self.active_root() else {
+                let root = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == ev.terminal_id)
+                    .and_then(|t| {
+                        self.workspace
+                            .projects()
+                            .iter()
+                            .find(|p| p.storage_key == t.project_key)
+                            .map(|p| p.root.clone())
+                    })
+                    .or_else(|| self.active_root());
+                let Some(root) = root else {
                     return;
                 };
+                let is_worldline = self.worldlines.is_candidate_terminal(&ev.terminal_id);
                 let auto_approve = self.prefs.default_permissions == AgentPermissionMode::Always;
                 let extra_env = BTreeMap::new();
                 if let Err(err) = self.plan_board_ui.subagent_host.handle_spawn(
@@ -118,7 +161,7 @@ impl AppState {
                     run_id,
                     task_file,
                     &root,
-                    false,
+                    is_worldline,
                     auto_approve,
                     extra_env,
                 ) {
@@ -162,6 +205,7 @@ impl AppState {
                 }
             }
             SidecarEventKind::AgentSettled { outcome } => {
+                self.release_agent_lease(&ev.terminal_id);
                 let clean = outcome.as_deref().unwrap_or("success") == "success";
                 let interrupted = outcome.as_deref() == Some("interrupted");
                 let matching: Vec<String> = self
@@ -173,6 +217,43 @@ impl AppState {
                     .collect();
                 for wid in matching {
                     self.settle_dispatched_worker(&wid, clean, interrupted);
+                }
+            }
+            SidecarEventKind::AgentSettings {
+                model,
+                thinking_level,
+                ..
+            } => {
+                let mut prefs_dirty = false;
+                if let Some(raw_model) = model.as_deref().map(str::trim)
+                    && let Some((prov, leaf)) = raw_model.split_once('/')
+                    && !prov.is_empty()
+                    && !leaf.is_empty()
+                    && !raw_model.chars().any(char::is_control)
+                {
+                    let entry = selt_shared::preferences::RecentModel {
+                        provider: prov.to_string(),
+                        model: leaf.to_string(),
+                    };
+                    if self.prefs.recent_models.first() != Some(&entry) {
+                        self.prefs.recent_models.retain(|m| m != &entry);
+                        self.prefs.recent_models.insert(0, entry);
+                        self.prefs.recent_models.truncate(12);
+                        prefs_dirty = true;
+                    }
+                }
+                if let Some(eff) = thinking_level.as_deref().map(str::trim)
+                    && matches!(
+                        eff,
+                        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    )
+                    && self.prefs.default_effort.as_deref() != Some(eff)
+                {
+                    self.prefs.default_effort = Some(eff.to_string());
+                    prefs_dirty = true;
+                }
+                if prefs_dirty {
+                    let _ = self.workspace.save_preferences(&self.prefs);
                 }
             }
             _ => {}
@@ -301,7 +382,24 @@ impl AppState {
     }
 
     pub(crate) fn finalize_plan_after_verify(&mut self, terminal_id: &str) {
-        if self.verify.info_for(terminal_id).state != VerifyState::Pass {
+        self.resolve_cli_verify_waiters(terminal_id);
+        let info = self.verify.info_for(terminal_id);
+        if info.state != VerifyState::Pass {
+            return;
+        }
+        // One-ticket-one-run invariant: a single verify run id may only close one ticket.
+        if let Some(run_id) = info.run_id.as_deref()
+            && let Some(ticket) = self.plan_board_ui.tasks.iter().find_map(|t| {
+                (t.state == PlanTaskState::Active)
+                    .then(|| t.source.as_ref().map(|s| s.ref_id.clone()))
+                    .flatten()
+            })
+            && let Err(err) = self.verify.citations.cite(run_id, &ticket)
+        {
+            self.push_toast(
+                ToastTone::Warning,
+                format!("Verify citation rejected for {ticket}: {err}"),
+            );
             return;
         }
         let outcomes = self

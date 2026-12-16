@@ -351,47 +351,93 @@ pub fn run_bounded_cli(
     max_output: usize,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> ToolExecResult {
-    let mut child = match Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    // Strip leftover PI_* vars per AGENTS.md process-isolation invariant.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("PI_") {
+            cmd.env_remove(&k);
+        }
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return ToolExecResult::err(format!("error: failed to spawn {}: {e}", bin.display()));
         }
     };
 
+    // Drain stdout and stderr concurrently so large outputs (> 64 KiB) never deadlock the pipe.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_cap = max_output.saturating_add(1);
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < out_cap {
+                    let take = n.min(out_cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 4096 {
+                    let take = n.min(4096 - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+        buf
+    });
+
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
             return ToolExecResult::refused("error: tool execution cancelled by user");
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
             return ToolExecResult::err(format!("error: command timed out after {timeout_ms}ms"));
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return ToolExecResult::err(format!("error: wait failed: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return ToolExecResult::err(format!("error: wait failed: {e}"));
+            }
         }
     };
 
-    let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take((max_output + 1) as u64).read_to_end(&mut out);
-    }
-    let mut err_buf = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let _ = stderr.take(4096).read_to_end(&mut err_buf);
-    }
+    let mut out = stdout_reader.join().unwrap_or_default();
+    let err_buf = stderr_reader.join().unwrap_or_default();
     let truncated = out.len() > max_output;
     if truncated {
         out.truncate(max_output);

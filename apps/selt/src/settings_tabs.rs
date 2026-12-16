@@ -236,31 +236,37 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
     let total_rules = state.project_permissions.bash_allow.len()
         + state.project_permissions.mcp_allow.len()
         + state.project_permissions.preview_origins.len();
+    let clear_btn = {
+        let btn = el()
+            .key("perm-clear-all")
+            .role("button")
+            .label("Clear all project permission rules")
+            .focusable(total_rules > 0)
+            .h(22.0)
+            .px(8.0)
+            .center()
+            .radius(radius::SM)
+            .fill(p.bg_raised)
+            .border(1.0, p.border)
+            .child(
+                text("Clear all")
+                    .font(type_::LABEL)
+                    .color(if total_rules > 0 { p.red } else { p.text_dim })
+                    .a11y_hidden(),
+            );
+        if total_rules > 0 {
+            btn.on_press(|s: &mut AppState| s.clear_active_project_permissions())
+        } else {
+            btn
+        }
+    };
     rules_box = rules_box.child(
         row()
             .w_full()
             .center_y()
             .justify_between()
             .child(group_label("SAVED PROJECT ALLOW RULES", p))
-            .child(
-                el().key("perm-clear-all")
-                    .role("button")
-                    .label("Clear all project permission rules")
-                    .focusable(total_rules > 0)
-                    .h(22.0)
-                    .px(8.0)
-                    .center()
-                    .radius(radius::SM)
-                    .fill(p.bg_raised)
-                    .border(1.0, p.border)
-                    .on_press(|s: &mut AppState| s.clear_active_project_permissions())
-                    .child(
-                        text("Clear all")
-                            .font(type_::LABEL)
-                            .color(if total_rules > 0 { p.red } else { p.text_dim })
-                            .a11y_hidden(),
-                    ),
-            ),
+            .child(clear_btn),
     );
     let kind_pills = row()
         .w_full()

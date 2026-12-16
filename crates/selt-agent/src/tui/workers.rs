@@ -104,6 +104,7 @@ enum EngineCmd {
     RunPrompt(Box<RunPromptJob>),
     CompactNow(Box<CompactJob>),
     SetRateCatalog(Arc<RateCatalog>),
+    RefreshMcp,
     ResetEngine,
     Shutdown,
 }
@@ -140,6 +141,10 @@ impl EngineActorHandle {
 
     pub(super) fn set_rate_catalog(&self, catalog: Arc<RateCatalog>) {
         let _ = self.cmd_tx.send(EngineCmd::SetRateCatalog(catalog));
+    }
+
+    pub(super) fn refresh_mcp(&self) {
+        let _ = self.cmd_tx.send(EngineCmd::RefreshMcp);
     }
 
     pub(super) fn reset_engine(&self) {
@@ -326,6 +331,11 @@ fn run_engine_actor(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             EngineCmd::Shutdown => break,
+            EngineCmd::RefreshMcp => {
+                if let Some(ref mut eng) = engine {
+                    eng.reconnect_mcp_servers();
+                }
+            }
             EngineCmd::ResetEngine => {
                 engine = None;
                 active_route = None;
@@ -373,7 +383,10 @@ fn run_engine_actor(
                 let res = engine
                     .as_mut()
                     .ok_or_else(|| "engine unavailable".to_string())
-                    .and_then(|eng| eng.compact_now());
+                    .and_then(|eng| {
+                        eng.sync_bundle_if_newer()?;
+                        eng.compact_now()
+                    });
                 let _ = bg_tx.send(BgWorkerMsg::CompactFinished(res));
             }
             EngineCmd::RunPrompt(job) => {
@@ -431,9 +444,14 @@ fn run_engine_actor(
                 }
 
                 let res = if let Some(ref mut eng) = engine {
-                    eng.run_prompt_with_images(&job.prompt, &job.images, None, &mut |ev| {
-                        let _ = bg_tx.send(BgWorkerMsg::EngineEvent(ev));
-                    })
+                    match eng.sync_bundle_if_newer() {
+                        Ok(()) => {
+                            eng.run_prompt_with_images(&job.prompt, &job.images, None, &mut |ev| {
+                                let _ = bg_tx.send(BgWorkerMsg::EngineEvent(ev));
+                            })
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     Err("engine unavailable".to_string())
                 };

@@ -26,8 +26,8 @@ use selt_agent::session::SessionBundle;
 use selt_agent::sidecar::SidecarWriter;
 use selt_agent::subagents::{
     MAX_SUBAGENT_RESULT_CHARS, SubagentResultFrame, format_subagent_result_frame,
-    parse_permission_mode, read_subagent_task_file, resolve_subagent_permission_mode,
-    truncate_utf8,
+    parse_permission_mode, parse_protocol_str, read_subagent_task_file,
+    resolve_subagent_permission_mode, truncate_utf8,
 };
 
 fn default_user_paths() -> (Option<PathBuf>, Option<PathBuf>) {
@@ -206,7 +206,11 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
     let def = provider_definition(provider);
     let model = model_opt.unwrap_or_else(|| def.default_models.main.to_string());
     let protocol = provider_protocol(provider, &model, None);
-    let session_id = uuid::Uuid::new_v4().to_string();
+    let session_id = env::var("SELT_CORE_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cache_key = cache_identity_for(
         &cache_session_seed(Some(&session_id)),
         CacheRole::Main,
@@ -241,6 +245,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
     let bundle_dir = explicit_bundle
         .unwrap_or_else(|| env::temp_dir().join(format!("selt-agent-print-{session_id}")));
     let agent_home_dir = default_auth_path().and_then(|p| p.parent().map(Path::to_path_buf));
+    let permission_rules = selt_agent::tui::load_project_permission_rules(&cwd);
     let mut engine = AgentEngine::new(
         AgentConfig {
             provider,
@@ -256,7 +261,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
             context_window: None,
             catalog_hints: Default::default(),
             permission_mode: perm_mode,
-            permission_rules: ProjectPermissionRules::default(),
+            permission_rules,
             plan_mode: false,
             read_only: false,
             worldline_candidate: false,
@@ -315,7 +320,9 @@ fn run_interactive(args: &[String]) -> ExitCode {
     let mut model_override = None;
     let mut cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut effort = EffortLevel::Medium;
+    let mut effort_explicit = false;
     let mut permission_mode = AgentPermissionMode::Ask;
+    let mut hide_thinking = false;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -340,6 +347,7 @@ fn run_interactive(args: &[String]) -> ExitCode {
                 idx += 1;
                 if let Some(e) = args.get(idx).and_then(|s| EffortLevel::parse(s)) {
                     effort = e;
+                    effort_explicit = true;
                 }
             }
             "--permissions" => {
@@ -351,6 +359,9 @@ fn run_interactive(args: &[String]) -> ExitCode {
                     );
                 }
             }
+            "--hide-thinking" => {
+                hide_thinking = true;
+            }
             other => {
                 eprintln!("unknown argument: {other}");
                 print_help();
@@ -360,7 +371,42 @@ fn run_interactive(args: &[String]) -> ExitCode {
         idx += 1;
     }
 
-    let session_id = uuid::Uuid::new_v4().to_string();
+    if provider_override.is_none()
+        && let Ok(raw) = env::var("SELT_CORE_PROVIDER")
+        && let Some(p) = ProviderId::from_id(raw.trim())
+    {
+        provider_override = Some(p);
+    }
+    if model_override.is_none()
+        && let Ok(raw) = env::var("SELT_CORE_MODEL")
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Some((prov_str, leaf)) = trimmed.split_once('/')
+                && let Some(p) = ProviderId::from_id(prov_str)
+                && !leaf.trim().is_empty()
+            {
+                if provider_override.is_none() {
+                    provider_override = Some(p);
+                }
+                model_override = Some(leaf.trim().to_string());
+            } else {
+                model_override = Some(trimmed.to_string());
+            }
+        }
+    }
+    if !effort_explicit
+        && let Ok(raw) = env::var("SELT_CORE_EFFORT")
+        && let Some(e) = EffortLevel::parse(raw.trim())
+    {
+        effort = e;
+    }
+
+    let session_id = env::var("SELT_CORE_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let explicit_bundle = session_bundle_dir_from_env();
     let is_temp = explicit_bundle.is_none();
     let session_bundle_dir = explicit_bundle
@@ -382,6 +428,7 @@ fn run_interactive(args: &[String]) -> ExitCode {
         model_override,
         effort,
         permission_mode,
+        hide_thinking,
         session_bundle_dir: session_bundle_dir.clone(),
         session_id,
         resume,
@@ -463,8 +510,13 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             });
         }
     };
-    let protocol = provider_protocol(provider, &task.model, None);
-    let session_id = uuid::Uuid::new_v4().to_string();
+    let protocol = parse_protocol_str(&task.protocol)
+        .unwrap_or_else(|| provider_protocol(provider, &task.model, None));
+    let session_id = env::var("SELT_CORE_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cache_key = cache_identity_for(
         &cache_session_seed(Some(&session_id)),
         CacheRole::Main,
@@ -562,6 +614,10 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
         }) as selt_agent::tools::BashApprovalHook
     });
 
+    let catalog_hints = selt_agent::catalog::CatalogRouteHints {
+        protocol_override: Some(protocol),
+        ..Default::default()
+    };
     let mut engine = AgentEngine::new(
         AgentConfig {
             provider,
@@ -579,9 +635,9 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             effort,
             max_tokens: 8192,
             context_window: None,
-            catalog_hints: Default::default(),
+            catalog_hints,
             permission_mode: perm_mode,
-            permission_rules: ProjectPermissionRules::default(),
+            permission_rules: selt_agent::tui::load_project_permission_rules(Path::new(&task.cwd)),
             plan_mode: false,
             read_only: task.read_only,
             worldline_candidate: false,

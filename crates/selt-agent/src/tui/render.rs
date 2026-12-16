@@ -313,6 +313,12 @@ fn build_status_bar(app: &TuiApp, w: usize) -> String {
     if !app.thinking_visible {
         extras.push("thinking (off)".to_string());
     }
+    if let Some(cost) = app.last_call_cost_usd
+        && cost.is_finite()
+        && cost > 0.0
+    {
+        extras.push(format!("${cost:.3}"));
+    }
     let sep = "  ·  ";
     let model_suffix = format!(" · {}", app.effort.as_str());
     let fixed_cells = "▸ selt".len()

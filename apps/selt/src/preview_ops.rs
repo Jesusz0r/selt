@@ -74,6 +74,17 @@ impl AppState {
         need_rebuild
     }
 
+    fn apply_saved_preview_persistence(&mut self, project_id: &str, preview_id: &str) {
+        if self
+            .prefs
+            .preview_persist_projects
+            .iter()
+            .any(|p| p == project_id)
+        {
+            let _ = self.previews.set_persistent(preview_id, true);
+        }
+    }
+
     pub(crate) fn open_preview_url(&mut self, raw_url: &str) {
         let project_id = self.active_project_key();
         let active_id = self
@@ -81,22 +92,27 @@ impl AppState {
             .active_session()
             .map(|s| s.state.preview_id.clone());
         let res = if let Some(id) = active_id {
-            self.previews.navigate(&id, raw_url)
+            self.previews.navigate(&id, raw_url).map(|()| None)
         } else {
-            self.previews.open_preview(&project_id, raw_url).map(|_| ())
+            self.previews.open_preview(&project_id, raw_url).map(Some)
         };
-        if let Err(err) = res {
-            self.status_message = Some(err);
-        } else {
-            self.show_preview = true;
-            let _ = self.sync_preview_pixels();
+        match res {
+            Err(err) => self.status_message = Some(err),
+            Ok(new_id) => {
+                if let Some(id) = new_id {
+                    self.apply_saved_preview_persistence(&project_id, &id);
+                }
+                self.show_preview = true;
+                let _ = self.sync_preview_pixels();
+            }
         }
     }
 
     pub(crate) fn open_new_preview_tab(&mut self, raw_url: &str) {
         let project_id = self.active_project_key();
         match self.previews.open_preview(&project_id, raw_url) {
-            Ok(_) => {
+            Ok(id) => {
+                self.apply_saved_preview_persistence(&project_id, &id);
                 self.show_preview = true;
                 let _ = self.sync_preview_pixels();
             }

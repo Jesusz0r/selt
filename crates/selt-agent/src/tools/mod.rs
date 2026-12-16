@@ -40,6 +40,7 @@ pub struct ToolContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolExecResult {
     pub content: String,
+    pub images: Vec<Value>,
     pub is_error: bool,
     pub executed: bool,
     pub exit_code: Option<i32>,
@@ -51,6 +52,7 @@ impl ToolExecResult {
     pub fn ok(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            images: Vec::new(),
             is_error: false,
             executed: true,
             exit_code: None,
@@ -62,6 +64,7 @@ impl ToolExecResult {
     pub fn err(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            images: Vec::new(),
             is_error: true,
             executed: true,
             exit_code: None,
@@ -73,6 +76,7 @@ impl ToolExecResult {
     pub fn refused(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            images: Vec::new(),
             is_error: true,
             executed: false,
             exit_code: None,
@@ -376,6 +380,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                         "kind": { "type": "string" },
                         "reason": { "type": "string" },
                         "preview_id": { "type": "string" },
+                        "expected_origin": { "type": "string" },
                         "ms": { "type": "integer", "minimum": 1, "maximum": 20000 },
                         "amount": { "type": "integer", "minimum": 1, "maximum": 10000 },
                         "interactive": { "type": "boolean" },

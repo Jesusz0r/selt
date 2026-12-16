@@ -73,21 +73,42 @@ impl AppState {
         self.worldlines_ui.open = false;
     }
 
+    pub(crate) fn active_agent_session_bundle_dir(&self) -> Option<std::path::PathBuf> {
+        self.terminals.active_tab().and_then(|t| match &t.kind {
+            TerminalTabKind::Agent {
+                session_file: Some(path),
+                ..
+            } => {
+                if path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    == Some("current")
+                {
+                    path.parent()
+                        .and_then(std::path::Path::parent)
+                        .map(std::path::Path::to_path_buf)
+                } else {
+                    Some(path.clone())
+                }
+            }
+            _ => None,
+        })
+    }
+
     pub(crate) fn fork_worldline_for_active_project(&mut self) {
+        self.fork_worldline_for_active_project_through(None);
+    }
+
+    pub(crate) fn fork_worldline_for_active_project_through(&mut self, through_seq: Option<u64>) {
         let Some(root) = self.active_root() else {
             self.status_message = Some("Open a Git project folder before forking".to_string());
             return;
         };
-        let active_session = self.terminals.active_tab().and_then(|t| match &t.kind {
-            TerminalTabKind::Agent {
-                session_file: Some(path),
-                ..
-            } => Some(path.clone()),
-            _ => None,
-        });
+        let active_session = self.active_agent_session_bundle_dir();
         match self
             .worldlines
-            .fork_comparison(&root, active_session.as_deref(), None)
+            .fork_comparison(&root, active_session.as_deref(), through_seq)
         {
             Ok(cmp) => {
                 self.open_worldlines_panel();
@@ -262,10 +283,21 @@ impl AppState {
     }
 
     pub(crate) fn open_worldline_terminal(&mut self, cmp_id: &str, label: WorldlineLabel) {
-        let Some((cand_root, session_dir)) = self.worldlines.comparison(cmp_id).map(|c| {
-            let cand = c.candidate(label);
-            (cand.root.clone(), cand.session_dir.clone())
-        }) else {
+        let Some((primary_root, sibling_root, cand_root, session_dir)) =
+            self.worldlines.comparison(cmp_id).map(|c| {
+                let cand = c.candidate(label);
+                let sibling = c.candidate(match label {
+                    WorldlineLabel::A => WorldlineLabel::B,
+                    WorldlineLabel::B => WorldlineLabel::A,
+                });
+                (
+                    c.primary_root.clone(),
+                    sibling.root.clone(),
+                    cand.root.clone(),
+                    cand.session_dir.clone(),
+                )
+            })
+        else {
             return;
         };
         let mut extra_env = vec![
@@ -278,16 +310,48 @@ impl AppState {
                 label.as_str().to_string(),
             ),
         ];
-        if let Some(sdir) = session_dir {
+        if let Some(sdir) = &session_dir {
             extra_env.push((
                 "SELT_WORLDLINE_SESSION_DIR".to_string(),
                 sdir.to_string_lossy().into_owned(),
             ));
+            extra_env.push((
+                "SELT_CORE_SESSION_DIR".to_string(),
+                sdir.to_string_lossy().into_owned(),
+            ));
+            extra_env.push(("SELT_CORE_RESUME".to_string(), "1".to_string()));
         }
-        match self
-            .terminals
-            .spawn_shell_path_with_env(cand_root, default_shell(), extra_env)
-        {
+        let shell = default_shell();
+        let spawn_res = {
+            #[cfg(target_os = "macos")]
+            {
+                let sandbox_bin = "/usr/bin/sandbox-exec";
+                if std::path::Path::new(sandbox_bin).is_file() {
+                    let profile = selt_runtime::candidate_sandbox::build_candidate_seatbelt_profile_with_denies(
+                        &cand_root,
+                        &[primary_root, sibling_root],
+                        true,
+                    );
+                    self.terminals.spawn_command_with_env(
+                        format!("Candidate {}", label.as_str()),
+                        sandbox_bin.to_string(),
+                        vec!["-p".to_string(), profile, shell],
+                        cand_root,
+                        extra_env,
+                    )
+                } else {
+                    self.terminals
+                        .spawn_shell_path_with_env(cand_root, shell, extra_env)
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (primary_root, sibling_root);
+                self.terminals
+                    .spawn_shell_path_with_env(cand_root, shell, extra_env)
+            }
+        };
+        match spawn_res {
             Ok(tid) => {
                 self.worldlines.set_candidate_terminal(cmp_id, label, tid);
                 self.show_terminal = true;

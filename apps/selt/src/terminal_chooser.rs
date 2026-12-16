@@ -179,7 +179,7 @@ pub(crate) fn active_roster_key(state: &AppState) -> String {
         .workspace
         .active_project()
         .map(|p| p.storage_key.clone())
-        .unwrap_or_else(|| "standalone".to_string())
+        .unwrap_or_else(|| crate::unsaved::GENERAL_WORKSPACE_KEY.to_string())
 }
 
 pub(crate) fn save_active_roster(state: &AppState) {
@@ -239,7 +239,12 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
                     .shell
                     .filter(|s| std::path::Path::new(s).is_file())
                     .unwrap_or_else(default_shell);
-                if state.terminals.spawn_shell_path(cwd, shell_path).is_ok() {
+                let extra_env = state.shell_hook_and_cli_env();
+                if state
+                    .terminals
+                    .spawn_shell_path_with_env(cwd, shell_path, extra_env)
+                    .is_ok()
+                {
                     state.show_terminal = true;
                 }
             }
@@ -743,13 +748,44 @@ impl AppState {
             ),
         ];
         extra_env.extend(self.cli_env_vars());
+        let resuming = session_file.as_ref().is_some_and(|f| f.is_file());
         if let Some(ref file) = session_file {
             extra_env.push((
                 "SELT_CORE_SESSION_FILE".to_string(),
                 file.to_string_lossy().into_owned(),
             ));
-            if file.is_file() {
+            if resuming {
                 extra_env.push(("SELT_CORE_RESUME".to_string(), "1".to_string()));
+            }
+        }
+        // Fresh sessions reuse the active agent tab's model/effort first (`copiedCoreModel`),
+        // falling back to the last remembered model/effort in `prefs` (`rememberedAgentSettings`).
+        if !resuming {
+            let active_agent_act = self
+                .terminals
+                .active_tab()
+                .filter(|t| matches!(t.kind, TerminalTabKind::Agent { .. }))
+                .and_then(|t| self.terminals.activity.activity_for(&t.id));
+            let inherited_model: Option<(String, String)> = active_agent_act
+                .and_then(|a| a.model.as_deref())
+                .and_then(|raw| raw.split_once('/'))
+                .filter(|(p, m)| !p.trim().is_empty() && !m.trim().is_empty())
+                .map(|(p, m)| (p.trim().to_string(), m.trim().to_string()))
+                .or_else(|| {
+                    self.prefs
+                        .recent_models
+                        .first()
+                        .map(|r| (r.provider.clone(), r.model.clone()))
+                });
+            if let Some((prov, model)) = inherited_model {
+                extra_env.push(("SELT_CORE_PROVIDER".to_string(), prov));
+                extra_env.push(("SELT_CORE_MODEL".to_string(), model));
+            }
+            let inherited_effort = active_agent_act
+                .and_then(|a| a.thinking_level.clone())
+                .or_else(|| self.prefs.default_effort.clone());
+            if let Some(eff) = inherited_effort {
+                extra_env.push(("SELT_CORE_EFFORT".to_string(), eff));
             }
         }
 
