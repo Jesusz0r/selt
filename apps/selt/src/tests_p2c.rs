@@ -88,23 +88,30 @@ fn external_cli_hook_messages_drive_working_blocked_and_idle_activity() {
     let data_dir = temp_dir("p2c-hooks-data");
     let mut state = AppState::with_data_dir(data_dir.clone());
     let term_id = state.terminals.seed_demo_tab("Claude · term-1", b"ready");
-    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == term_id) {
-        tab.kind = TerminalTabKind::ExternalCli {
-            id: "claude".into(),
-            label: "Claude".into(),
-            program: "/usr/local/bin/claude".into(),
-            session_id: None,
-        };
-    }
+    let generation = state
+        .terminals
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == term_id)
+        .map(|tab| {
+            tab.kind = TerminalTabKind::ExternalCli {
+                id: "claude".into(),
+                label: "Claude".into(),
+                program: "/usr/local/bin/claude".into(),
+                session_id: None,
+            };
+            tab.generation
+        })
+        .expect("seeded external cli tab");
 
     let srv = HookServer::new_offline(PathBuf::from("/tmp/p2c-offline.sock"));
-    let tok = srv.issue(&term_id, 1);
+    let tok = srv.issue(&term_id, generation);
 
     let send = |state: &mut AppState, cli: Option<&str>, inner: &str| {
         let cli_part = cli.map(|c| format!(r#","cli":"{c}""#)).unwrap_or_default();
         let escaped = inner.replace('\\', "\\\\").replace('"', "\\\"");
         let raw = format!(
-            r#"{{"v":1,"token":"{tok}","terminalId":"{term_id}","generation":1{cli_part},"payload":"{escaped}"}}"#
+            r#"{{"v":1,"token":"{tok}","terminalId":"{term_id}","generation":{generation}{cli_part},"payload":"{escaped}"}}"#
         );
         let msg = srv.accept_raw(&raw).expect("valid hook message");
         assert!(apply_external_hook_message(state, &msg));

@@ -356,12 +356,16 @@ impl SubagentHost {
         let key = format!("{parent_tid}/{run_id}");
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if let Ok(st) = self.state.lock()
-                && let Some(res) = st.settled.get(&key)
-            {
-                return Some(res.clone());
+            let mut still_running = false;
+            if let Ok(st) = self.state.lock() {
+                if let Some(res) = st.settled.get(&key) {
+                    return Some(res.clone());
+                }
+                still_running = st.runs.contains_key(&key);
             }
-            if let Ok(Some(res)) = read_subagent_result_file(events_dir, parent_tid, run_id) {
+            if !still_running
+                && let Ok(Some(res)) = read_subagent_result_file(events_dir, parent_tid, run_id)
+            {
                 return Some(res);
             }
             std::thread::sleep(Duration::from_millis(25));
