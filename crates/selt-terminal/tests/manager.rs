@@ -54,9 +54,13 @@ fn spawn_and_tab_switch_inherit_last_viewport_dimensions() {
     assert!(mgr.resize_active_to_pixels(640.0, 800.0));
     let expected = mgr.grid_size_for_pixels(640.0, 800.0);
     assert!(expected.1 >= 40, "expected >= 40 rows, got {}", expected.1);
-    mgr.spawn_shell_path(std::env::temp_dir(), "/bin/sh".into())
-        .unwrap();
-    assert_eq!(mgr.tabs[1].title, "sh");
+    let dir = std::env::temp_dir();
+    mgr.spawn_shell_path(dir.clone(), "/bin/sh".into()).unwrap();
+    let expected_title = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "sh".into());
+    assert_eq!(mgr.tabs[1].title, expected_title);
     assert_eq!((mgr.tabs[1].cols, mgr.tabs[1].rows), expected);
     mgr.tabs[0].cols = 80;
     mgr.tabs[0].rows = 24;

@@ -6,7 +6,13 @@ use std::rc::Rc;
 use crate::notifications::AttentionEntry;
 use crate::theme::SeltPalette;
 use rune::tok::{TextStyle, type_};
-use rune::{ChromeInsets, Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{ChromeInsets, Color, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+
+static BROWSER_ICON: Icon = Icon {
+    name: "topbar-browser-preview",
+    view: 24.0,
+    body: r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 9h18" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
+};
 
 pub const TOPBAR_HEIGHT: f32 = 42.0;
 
@@ -83,7 +89,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .radius(999.0)
         .fill(p.bg_panel)
         .border(1.0, p.border)
-        .child(text("▸").font(TextStyle::new(12.0, 700.0)).color(p.accent))
+        .child(text("›").font(TextStyle::new(13.0, 700.0)).color(p.accent))
         .child(
             text(props.project_name.unwrap_or("Selt").to_string())
                 .font(TextStyle::new(12.0, 500.0))
@@ -91,7 +97,14 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .truncate(),
         );
 
-    if let Some(branch) = props.branch {
+    let meta_tag = props.branch.or_else(|| {
+        if props.project_name.is_none() {
+            Some("General")
+        } else {
+            None
+        }
+    });
+    if let Some(tag) = meta_tag {
         project_pill = project_pill.child(
             el().px(6.0)
                 .h(18.0)
@@ -99,7 +112,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .radius(999.0)
                 .fill(p.bg_raised)
                 .border(1.0, p.border)
-                .child(text(branch.to_string()).font(mono).color(p.text_dim)),
+                .child(text(tag.to_string()).font(mono).color(p.text_dim)),
         );
     }
 
@@ -230,6 +243,41 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .a11y_hidden(),
         );
 
+    let on_toggle_preview = hooks.on_toggle_preview.clone();
+    let preview_btn = el()
+        .key("topbar-toggle-preview")
+        .role("button")
+        .label("Toggle Web Preview")
+        .checked(props.show_preview)
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .fill(if props.show_preview {
+            p.bg_raised
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.bg_raised)
+        .border(
+            1.0,
+            if props.show_preview {
+                p.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| on_toggle_preview(s, tx))
+        .child(
+            icon(&BROWSER_ICON, 15.0)
+                .color(if props.show_preview {
+                    p.accent
+                } else {
+                    p.text_dim
+                })
+                .a11y_hidden(),
+        );
+
     let right_cluster = row()
         .grow(1.0)
         .min_w(0.0)
@@ -237,14 +285,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .justify_end()
         .gap(8.0)
         .child(attention_pill)
-        .child(icon_btn(
-            "topbar-toggle-preview",
-            "◫",
-            "Toggle Web Preview",
-            props.show_preview,
-            p,
-            hooks.on_toggle_preview.clone(),
-        ))
+        .child(preview_btn)
         .child(icon_btn(
             "topbar-toggle-editor",
             "◨",
@@ -255,7 +296,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         ))
         .child(icon_btn(
             "topbar-settings",
-            "☼",
+            "⚙",
             "Settings and themes",
             props.settings_open,
             p,

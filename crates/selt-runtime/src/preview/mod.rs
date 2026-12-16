@@ -10,4 +10,6 @@ pub mod sidecar;
 mod tests;
 
 pub use ipc::PreviewIpcServer;
-pub use manager::{PreviewFrame, PreviewSession, ScreenshotOutput, WebPreviewManager};
+pub use manager::{
+    PreviewFrame, PreviewPollOutcome, PreviewSession, ScreenshotOutput, WebPreviewManager,
+};

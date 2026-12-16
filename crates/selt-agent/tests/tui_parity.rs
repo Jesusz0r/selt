@@ -196,11 +196,13 @@ fn multiline_composer_file_mentions_login_prefill_draft_save_and_scroll_anchor()
     assert!(!app.follow);
     assert_eq!(app.scroll_lines, 4);
 
-    // Meter updates live `estimated_context_tokens`.
+    // Meter updates live `estimated_context_tokens` without printing `[meter]` into the chat transcript.
+    let entries_before = app.entries.len();
     app.apply_engine_event(&EngineEvent::Meter(
         "[meter] in=14320 out=512 cache=88%".into(),
     ));
     assert_eq!(app.estimated_context_tokens, 14_320);
+    assert_eq!(app.entries.len(), entries_before);
 }
 
 #[test]

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use rune::tok::{TextStyle, type_};
+use rune::tok::TextStyle;
 use rune::{
     Align, Color, El, FileDialogOptions, Key, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
     text_input,
@@ -12,9 +12,8 @@ use rune::{
 use rune_kit_core::{file_icon, glyphs};
 use selt_runtime::workspace::{ProjectEntry, TreeNode};
 
-use crate::explorer_ops::{
-    DeleteTarget, RenameTarget, file_kind_color, project_monogram, split_name_and_ext,
-};
+use crate::explorer_ops::{DeleteTarget, RenameTarget, file_kind_color, split_name_and_ext};
+pub use crate::project_rail::project_rail;
 use crate::theme::SeltPalette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,218 +172,6 @@ fn inline_entry_card<S: 'static>(
                 move |s: &mut S, tx: &mut Tx| on_confirm(s, tx),
             )),
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rail_card<S: 'static>(
-    key: String,
-    a11y_label: String,
-    badge: String,
-    title: String,
-    subtitle: String,
-    working: usize,
-    attention: usize,
-    is_active: bool,
-    close_btn: Option<El>,
-    p: SeltPalette,
-    on_select: impl Fn(&mut S, &mut Tx) + 'static,
-) -> El {
-    let mono_small = TextStyle::new(9.5, 500.0).mono();
-    let mono_badge = TextStyle::new(9.5, 700.0).mono();
-    let card_bg = if is_active {
-        p.accent.alpha(0.10)
-    } else {
-        Color::TRANSPARENT
-    };
-    let card_border = if is_active {
-        p.accent.alpha(0.45)
-    } else {
-        p.border
-    };
-    let mut header = row().w_full().center_y().justify_between().gap(4.0).child(
-        text(title)
-            .font(TextStyle::new(12.0, 500.0))
-            .color(p.text)
-            .truncate()
-            .a11y_hidden(),
-    );
-    if let Some(btn) = close_btn {
-        header = header.child(btn);
-    }
-    row()
-        .key(key)
-        .role("button")
-        .label(a11y_label)
-        .checked(is_active)
-        .focusable(true)
-        .w_full()
-        .padding(8.0)
-        .gap(8.0)
-        .items_start()
-        .radius(8.0)
-        .fill(card_bg)
-        .hover(p.bg_hover)
-        .border(1.0, card_border)
-        .on_press(on_select)
-        .child(
-            el().size(22.0, 22.0)
-                .center()
-                .radius(6.0)
-                .fill(p.bg_raised)
-                .border(1.0, card_border)
-                .child(
-                    text(badge)
-                        .font(mono_badge)
-                        .color(if is_active { p.accent } else { p.text_dim })
-                        .a11y_hidden(),
-                ),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(header)
-                .child(
-                    text(subtitle)
-                        .font(mono_small)
-                        .color(p.text_dim)
-                        .truncate()
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(format!("{working} working · {attention} attention"))
-                        .font(mono_small)
-                        .color(if attention > 0 {
-                            p.yellow
-                        } else if working > 0 {
-                            p.accent
-                        } else {
-                            p.text_dim
-                        })
-                        .a11y_hidden(),
-                ),
-        )
-}
-
-pub fn project_rail<S: 'static>(
-    props: &ExplorerProps<'_>,
-    p: SeltPalette,
-    hooks: &ExplorerHooks<S>,
-) -> El {
-    let mut cards = col()
-        .key("project-tabs")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(6.0)
-        .scroll(ScrollSpec::default());
-
-    let (gw, ga) = props.general_counts;
-    let on_general = hooks.on_select_general.clone();
-    cards = cards.child(rail_card(
-        "project-general".into(),
-        "General workspace (No folder)".into(),
-        "GN".into(),
-        "General".into(),
-        "No folder".into(),
-        gw,
-        ga,
-        props.active_project.is_none(),
-        None,
-        p,
-        move |s: &mut S, tx: &mut Tx| on_general(s, tx),
-    ));
-
-    for (idx, proj) in props.projects.iter().enumerate() {
-        let on_select = hooks.on_select_project.clone();
-        let on_close = hooks.on_close_project.clone();
-        let (working, attention) = props.project_counts.get(idx).copied().unwrap_or((0, 0));
-        let close_btn = el()
-            .key(format!("close-project-{idx}"))
-            .role("button")
-            .label(format!("Close project {}", proj.name))
-            .focusable(true)
-            .size(16.0, 16.0)
-            .center()
-            .radius(4.0)
-            .hover(p.bg_hover)
-            .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-            .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden());
-        cards = cards.child(rail_card(
-            format!("project-tab-{idx}"),
-            format!("Project {}", proj.name),
-            project_monogram(&proj.name),
-            proj.name.clone(),
-            proj.root.to_string_lossy().to_string(),
-            working,
-            attention,
-            props.active_project == Some(idx),
-            Some(close_btn),
-            p,
-            move |s: &mut S, tx: &mut Tx| on_select(s, idx, tx),
-        ));
-    }
-
-    let on_picked = hooks.on_open_folder_picked.clone();
-    let new_project_btn = row()
-        .key("open-folder")
-        .role("button")
-        .label("New project")
-        .focusable(true)
-        .w_full()
-        .h(30.0)
-        .px(8.0)
-        .center_y()
-        .gap(6.0)
-        .radius(8.0)
-        .fill(Color::TRANSPARENT)
-        .hover(p.bg_hover)
-        .border(1.0, p.border)
-        .on_press(move |_s: &mut S, tx: &mut Tx| {
-            let cb = on_picked.clone();
-            tx.open_folder(
-                FileDialogOptions {
-                    title: "Open project folder".into(),
-                    ..Default::default()
-                },
-                move |state: &mut S, result, tx| {
-                    if let Ok(Some(path)) = result {
-                        cb(state, path, tx);
-                    }
-                },
-            );
-        })
-        .child(
-            text("+")
-                .font(TextStyle::new(12.0, 600.0))
-                .color(p.text_dim)
-                .a11y_hidden(),
-        )
-        .child(
-            text("New project")
-                .font(TextStyle::new(11.5, 500.0))
-                .color(p.text_dim)
-                .a11y_hidden(),
-        );
-
-    col()
-        .key("project-rail")
-        .w(188.0)
-        .h_full()
-        .min_h(0.0)
-        .padding(8.0)
-        .gap(8.0)
-        .radius(10.0)
-        .fill(p.bg_panel)
-        .border(1.0, p.border)
-        .child(
-            text("PROJECTS")
-                .font(TextStyle::new(10.0, 600.0))
-                .color(p.text_dim),
-        )
-        .child(cards)
-        .child(new_project_btn)
 }
 
 pub fn files_panel<S: 'static>(

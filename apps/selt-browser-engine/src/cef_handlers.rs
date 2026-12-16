@@ -25,7 +25,8 @@ use selt_shared::web_preview::{
 };
 
 use crate::cef_dom::{
-    DOM_RESULT_MSG_NAME, PICK_RESULT_MSG_NAME, bgra_to_rgba_into, clamp_get_value_json,
+    DOM_RESULT_MSG_NAME, INSTALL_INSPECT_HOVER_JS, PICK_RESULT_MSG_NAME, bgra_to_rgba_into,
+    bgra_to_rgba_rects, clamp_get_value_json,
 };
 use crate::cef_requests::{SeltRequestHandler, validate_navigation_url};
 use crate::cef_state::{CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX, PendingClick, SharedState};
@@ -46,7 +47,7 @@ wrap_render_handler! {
                 .shared
                 .lock()
                 .ok()
-                .and_then(|s| s.sessions.get(&self.preview_id).map(|sess| sess.viewport.dimensions()))
+                .and_then(|s| s.sessions.get(&self.preview_id).map(|sess| sess.effective_dimensions()))
                 .unwrap_or_else(|| WebPreviewViewport::Desktop.dimensions());
             rect.x = 0;
             rect.y = 0;
@@ -62,19 +63,27 @@ wrap_render_handler! {
             let Some(info) = screen_info else {
                 return 0;
             };
-            let (w, h) = self
+            let (w, h, scale) = self
                 .shared
                 .lock()
                 .ok()
-                .and_then(|s| s.sessions.get(&self.preview_id).map(|sess| sess.viewport.dimensions()))
-                .unwrap_or_else(|| WebPreviewViewport::Desktop.dimensions());
+                .and_then(|s| {
+                    s.sessions.get(&self.preview_id).map(|sess| {
+                        let (w, h) = sess.effective_dimensions();
+                        (w, h, sess.device_scale_factor)
+                    })
+                })
+                .unwrap_or_else(|| {
+                    let (w, h) = WebPreviewViewport::Desktop.dimensions();
+                    (w, h, 1.0)
+                });
             let bounds = Rect {
                 x: 0,
                 y: 0,
                 width: w as i32,
                 height: h as i32,
             };
-            info.device_scale_factor = 1.0;
+            info.device_scale_factor = scale;
             info.depth = 32;
             info.depth_per_component = 8;
             info.is_monochrome = 0;
@@ -87,7 +96,7 @@ wrap_render_handler! {
             &self,
             _browser: Option<&mut Browser>,
             type_: PaintElementType,
-            _dirty_rects: Option<&[Rect]>,
+            dirty_rects: Option<&[Rect]>,
             buffer: *const u8,
             width: ::std::os::raw::c_int,
             height: ::std::os::raw::c_int,
@@ -95,7 +104,9 @@ wrap_render_handler! {
             if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
-            let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+            let w = width as u32;
+            let h = height as u32;
+            let len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
             // SAFETY: CEF guarantees `buffer` points to `width * height * 4` BGRA bytes for this callback.
             let bgra = unsafe { std::slice::from_raw_parts(buffer, len) };
             let Ok(mut shared) = self.shared.lock() else {
@@ -104,12 +115,52 @@ wrap_render_handler! {
             if let Some(sess) = shared.sessions.get_mut(&self.preview_id)
                 && sess.browser_gen == self.browser_gen
             {
-                bgra_to_rgba_into(bgra, &mut sess.latest_rgba);
-                sess.frame_w = width as u32;
-                sess.frame_h = height as u32;
+                let same_size = sess.frame_w == w
+                    && sess.frame_h == h
+                    && sess.latest_rgba.len() == len;
+                let mut clamped_rects: Vec<[u32; 4]> = Vec::new();
+                let mut dirty_area: u64 = 0;
+                if same_size && let Some(rects) = dirty_rects {
+                    for r in rects {
+                        let x0 = r.x.max(0) as u32;
+                        let y0 = r.y.max(0) as u32;
+                        let x1 = r.x.saturating_add(r.width).max(0) as u32;
+                        let y1 = r.y.saturating_add(r.height).max(0) as u32;
+                        let x0 = x0.min(w);
+                        let y0 = y0.min(h);
+                        let x1 = x1.min(w);
+                        let y1 = y1.min(h);
+                        if x1 > x0 && y1 > y0 {
+                            let rw = x1 - x0;
+                            let rh = y1 - y0;
+                            dirty_area = dirty_area.saturating_add(rw as u64 * rh as u64);
+                            clamped_rects.push([x0, y0, rw, rh]);
+                        }
+                    }
+                }
+                let total_area = (w as u64).saturating_mul(h as u64);
+                let do_partial = same_size
+                    && !clamped_rects.is_empty()
+                    && total_area > 0
+                    && dirty_area.saturating_mul(100) < total_area.saturating_mul(50);
+
+                if do_partial {
+                    bgra_to_rgba_rects(bgra, w, h, &clamped_rects, &mut sess.latest_rgba);
+                    if sess.pending_dirty_rects.len() + clamped_rects.len() <= 16 {
+                        sess.pending_dirty_rects.extend(clamped_rects);
+                    } else {
+                        sess.full_frame_dirty = true;
+                        sess.pending_dirty_rects.clear();
+                    }
+                } else {
+                    bgra_to_rgba_into(bgra, &mut sess.latest_rgba);
+                    sess.frame_w = w;
+                    sess.frame_h = h;
+                    sess.full_frame_dirty = true;
+                    sess.pending_dirty_rects.clear();
+                }
                 sess.frame_dirty = true;
-                let force = !sess.loading;
-                shared.flush_dirty_frame(&self.preview_id, force);
+                shared.flush_dirty_frame(&self.preview_id, !same_size);
             }
         }
     }
@@ -151,12 +202,16 @@ wrap_load_handler! {
             };
 
             let mut need_invalidate = false;
+            let mut need_install_hover_js = false;
             if let Ok(mut guard) = self.shared.lock() {
                 let shared = &mut *guard;
                 if let Some(sess) = shared.sessions.get_mut(&self.preview_id)
                     && sess.browser_gen == self.browser_gen
                 {
                     if let Some(u) = live_url {
+                        if sess.url != u {
+                            sess.hover_js_url = None;
+                        }
                         sess.url = u;
                     }
                     if let Some(t) = live_title {
@@ -165,6 +220,9 @@ wrap_load_handler! {
                     if !loading && (sess.pending_url.is_some() || sess.url == "about:blank") {
                         sess.loading = true;
                         return;
+                    }
+                    if loading {
+                        sess.hover_js_url = None;
                     }
                     sess.loading = loading;
                     sess.pending_history_fallback = None;
@@ -181,8 +239,13 @@ wrap_load_handler! {
                     let _ = shared.emitter.send(Some(ev));
 
                     if !loading {
+                        if sess.inspect {
+                            sess.hover_js_url = Some(sess.url.clone());
+                            need_install_hover_js = true;
+                        }
                         // `WebPreviewManager` clears `awaiting_nav_frame` only on a `Frame` arriving after `!loading`.
                         sess.frame_dirty = !sess.latest_rgba.is_empty();
+                        sess.full_frame_dirty = true;
                         if !shared.flush_dirty_frame(&self.preview_id, true) {
                             need_invalidate = true;
                         }
@@ -190,6 +253,15 @@ wrap_load_handler! {
                 }
             }
 
+            if need_install_hover_js
+                && let Some(frame) = browser.as_ref().and_then(|b| b.main_frame())
+            {
+                frame.execute_java_script(
+                    Some(&cef::CefString::from(INSTALL_INSPECT_HOVER_JS)),
+                    None,
+                    1,
+                );
+            }
             if need_invalidate && let Some(host) = host_for_invalidate {
                 host.invalidate(PaintElementType::VIEW);
             }
@@ -417,6 +489,10 @@ wrap_life_span_handler! {
                     host.close_browser(1);
                 }
                 return;
+            }
+            if let Some(host) = b.host() {
+                host.notify_screen_info_changed();
+                host.was_resized();
             }
             if let Some(url) = pending_url
                 && let Some(frame) = b.main_frame()

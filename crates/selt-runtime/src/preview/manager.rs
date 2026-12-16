@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use selt_shared::preview_shm::{MappedFrameReader, copy_rgba_rects};
 use selt_shared::web_preview::{
     BrowserEngineCommand, BrowserEngineEvent, HandoffDecision, MAX_OPEN_PREVIEWS,
     MAX_PREVIEW_CONSOLE_LOGS, MAX_PREVIEW_ERRORS, MAX_PREVIEW_NETWORK_LOGS, PickKind,
@@ -25,12 +26,25 @@ const DEFAULT_SIDECAR_WAIT: Duration = Duration::from_secs(12);
 static NEXT_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreviewPollOutcome {
+    pub state_changed: bool,
+    pub frame_changed: bool,
+}
+
+impl PreviewPollOutcome {
+    pub const fn any_changed(self) -> bool {
+        self.state_changed || self.frame_changed
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PreviewFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
     pub generation: u64,
+    pub dirty_rects: Vec<[u32; 4]>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +82,12 @@ pub struct WebPreviewManager {
     temp_dir: PathBuf,
     cache_dir: PathBuf,
     temp_images: VecDeque<PathBuf>,
+    canvas_span: [f32; 2],
+    canvas_scale: f32,
+    desktop_logical_sizes: HashMap<String, (u32, u32)>,
+    last_desktop_resize: Option<(String, u32, u32, u32)>,
+    last_hover: Option<(String, i32, i32, bool, Instant)>,
+    mapped_readers: HashMap<String, MappedFrameReader>,
 }
 
 impl Default for WebPreviewManager {
@@ -100,7 +120,70 @@ impl WebPreviewManager {
             temp_dir: dir,
             cache_dir,
             temp_images: VecDeque::new(),
+            canvas_span: [0.0, 0.0],
+            canvas_scale: 1.0,
+            desktop_logical_sizes: HashMap::new(),
+            last_desktop_resize: None,
+            last_hover: None,
+            mapped_readers: HashMap::new(),
         }
+    }
+
+    pub fn set_canvas_span(&mut self, span: [f32; 2]) {
+        self.canvas_span = span;
+    }
+
+    pub fn canvas_span(&self) -> [f32; 2] {
+        self.canvas_span
+    }
+
+    pub fn logical_viewport_size(&self, preview_id: &str) -> (u32, u32) {
+        let Some(sess) = self.session_by_id(preview_id) else {
+            return WebPreviewViewport::Desktop.dimensions();
+        };
+        if sess.state.viewport == WebPreviewViewport::Desktop
+            && let Some(&sz) = self.desktop_logical_sizes.get(preview_id)
+        {
+            return sz;
+        }
+        sess.state.viewport.dimensions()
+    }
+
+    pub fn resize_active_to_canvas(&mut self, width: u32, height: u32, scale: f32) {
+        let clamped_scale = if scale.is_finite() {
+            scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        self.canvas_scale = clamped_scale;
+        let scale_millis = (clamped_scale * 1000.0).round() as u32;
+        let Some((id, is_desktop)) = self.active_session().map(|s| {
+            (
+                s.state.preview_id.clone(),
+                s.state.viewport == WebPreviewViewport::Desktop,
+            )
+        }) else {
+            return;
+        };
+        let w = width.clamp(320, 3840);
+        let h = height.clamp(240, 2160);
+        if is_desktop {
+            self.desktop_logical_sizes.insert(id.clone(), (w, h));
+        }
+        if let Some((prev_id, pw, ph, pscale)) = &self.last_desktop_resize
+            && prev_id == &id
+            && *pscale == scale_millis
+            && (!is_desktop || (pw.abs_diff(w) < 4 && ph.abs_diff(h) < 4))
+        {
+            return;
+        }
+        self.last_desktop_resize = Some((id.clone(), w, h, scale_millis));
+        let _ = self.send_cmd(&BrowserEngineCommand::Resize {
+            preview_id: id,
+            width: w,
+            height: h,
+            scale_millis: Some(scale_millis),
+        });
     }
 
     pub fn set_waker(&mut self, waker: WakeCallback) {
@@ -165,6 +248,20 @@ impl WebPreviewManager {
             viewport,
             persistent: false,
         })?;
+        if self.canvas_span[0] >= 100.0 && self.canvas_span[1] >= 100.0 {
+            let w = (self.canvas_span[0].round() as u32).clamp(320, 3840);
+            let h = (self.canvas_span[1].round() as u32).clamp(240, 2160);
+            let scale_millis = (self.canvas_scale.clamp(1.0, 4.0) * 1000.0).round() as u32;
+            self.desktop_logical_sizes
+                .insert(preview_id.clone(), (w, h));
+            self.last_desktop_resize = Some((preview_id.clone(), w, h, scale_millis));
+            let _ = self.send_cmd(&BrowserEngineCommand::Resize {
+                preview_id: preview_id.clone(),
+                width: w,
+                height: h,
+                scale_millis: Some(scale_millis),
+            });
+        }
         if let Err(err) = self.send_cmd(&BrowserEngineCommand::Navigate {
             preview_id: preview_id.clone(),
             url: validated.url.clone(),
@@ -367,11 +464,52 @@ impl WebPreviewManager {
     }
 
     pub fn scroll(&mut self, preview_id: &str, dx: i32, dy: i32) -> Result<(), String> {
+        self.scroll_at(preview_id, dx, dy, None, None)
+    }
+
+    pub fn scroll_at(
+        &mut self,
+        preview_id: &str,
+        dx: i32,
+        dy: i32,
+        x: Option<i32>,
+        y: Option<i32>,
+    ) -> Result<(), String> {
         self.ensure_session_exists(preview_id)?;
         self.send_cmd(&BrowserEngineCommand::Scroll {
             preview_id: preview_id.to_string(),
             dx,
             dy,
+            x,
+            y,
+        })
+    }
+
+    pub fn hover_at(
+        &mut self,
+        preview_id: &str,
+        x: i32,
+        y: i32,
+        leave: bool,
+    ) -> Result<(), String> {
+        self.ensure_session_exists(preview_id)?;
+        let now = Instant::now();
+        if let Some((prev_id, px, py, prev_leave, prev_at)) = &self.last_hover
+            && prev_id == preview_id
+        {
+            if *prev_leave == leave && *px == x && *py == y {
+                return Ok(());
+            }
+            if !leave && !*prev_leave && now.duration_since(*prev_at) < Duration::from_millis(16) {
+                return Ok(());
+            }
+        }
+        self.last_hover = Some((preview_id.to_string(), x, y, leave, now));
+        self.send_cmd(&BrowserEngineCommand::Hover {
+            preview_id: preview_id.to_string(),
+            x,
+            y,
+            leave,
         })
     }
 
@@ -470,6 +608,7 @@ impl WebPreviewManager {
             return;
         }
         let removed = self.sessions.remove(idx);
+        self.desktop_logical_sizes.remove(&removed.state.preview_id);
         if let Some(proc) = self.process.as_mut() {
             let _ = proc.send(&BrowserEngineCommand::CloseSession {
                 preview_id: removed.state.preview_id,
@@ -477,6 +616,7 @@ impl WebPreviewManager {
         }
         if self.sessions.is_empty() {
             self.active = None;
+            self.mapped_readers.clear();
             // Tear down sidecar cleanly when no preview remains open.
             self.process.take();
         } else if let Some(active) = self.active {
@@ -572,7 +712,20 @@ impl WebPreviewManager {
         };
 
         let (out_w, out_h, rgba) = if let Some(rect) = rect_override {
-            crop_rgba(frame.width, frame.height, &frame.rgba, rect)?
+            let (lw, lh) = self.logical_viewport_size(preview_id);
+            let scaled = if lw > 0 && lh > 0 && (frame.width != lw || frame.height != lh) {
+                let sx = frame.width as f32 / lw as f32;
+                let sy = frame.height as f32 / lh as f32;
+                WebPreviewRect {
+                    x: (rect.x as f32 * sx).round() as i32,
+                    y: (rect.y as f32 * sy).round() as i32,
+                    width: ((rect.width as f32 * sx).round() as u32).max(1),
+                    height: ((rect.height as f32 * sy).round() as u32).max(1),
+                }
+            } else {
+                rect
+            };
+            crop_rgba(frame.width, frame.height, &frame.rgba, scaled)?
         } else {
             (frame.width, frame.height, frame.rgba)
         };
@@ -616,17 +769,92 @@ impl WebPreviewManager {
     }
 
     pub fn poll(&mut self) -> bool {
+        self.poll_detailed().any_changed()
+    }
+
+    pub fn poll_detailed(&mut self) -> PreviewPollOutcome {
         let events = match self.process.as_mut() {
             Some(proc) => proc.drain_events(),
-            None => return false,
+            None => return PreviewPollOutcome::default(),
         };
         if events.is_empty() {
-            return false;
+            return PreviewPollOutcome::default();
         }
-        for ev in events {
+        // Coalesce burst frames per preview_id while preserving the union of partial dirty_rects.
+        struct CoalescedFrame {
+            last_idx: usize,
+            dirty_rects: Option<Vec<[u32; 4]>>,
+        }
+        let mut frame_plan: HashMap<String, CoalescedFrame> = HashMap::new();
+        for (idx, ev) in events.iter().enumerate() {
+            match ev {
+                BrowserEngineEvent::Frame { preview_id, .. } => {
+                    frame_plan.insert(
+                        preview_id.clone(),
+                        CoalescedFrame {
+                            last_idx: idx,
+                            dirty_rects: None,
+                        },
+                    );
+                }
+                BrowserEngineEvent::FrameFile {
+                    preview_id,
+                    dirty_rects,
+                    ..
+                } => {
+                    frame_plan
+                        .entry(preview_id.clone())
+                        .and_modify(|plan| {
+                            plan.last_idx = idx;
+                            if dirty_rects.is_empty() {
+                                plan.dirty_rects = None;
+                            } else if let Some(rects) = &mut plan.dirty_rects {
+                                if rects.len() + dirty_rects.len() <= 16 {
+                                    rects.extend_from_slice(dirty_rects);
+                                } else {
+                                    plan.dirty_rects = None;
+                                }
+                            }
+                        })
+                        .or_insert_with(|| CoalescedFrame {
+                            last_idx: idx,
+                            dirty_rects: (!dirty_rects.is_empty()).then(|| dirty_rects.clone()),
+                        });
+                }
+                _ => {}
+            }
+        }
+        let mut outcome = PreviewPollOutcome::default();
+        for (idx, mut ev) in events.into_iter().enumerate() {
+            let is_frame = matches!(
+                ev,
+                BrowserEngineEvent::Frame { .. } | BrowserEngineEvent::FrameFile { .. }
+            );
+            if is_frame {
+                let pid = match &ev {
+                    BrowserEngineEvent::Frame { preview_id, .. }
+                    | BrowserEngineEvent::FrameFile { preview_id, .. } => preview_id.as_str(),
+                    _ => unreachable!(),
+                };
+                let Some(plan) = frame_plan.get(pid) else {
+                    continue;
+                };
+                if plan.last_idx != idx {
+                    continue;
+                }
+                if let BrowserEngineEvent::FrameFile { dirty_rects, .. } = &mut ev {
+                    *dirty_rects = plan.dirty_rects.clone().unwrap_or_default();
+                }
+                outcome.frame_changed = true;
+            } else if !matches!(
+                ev,
+                BrowserEngineEvent::Ready { .. } | BrowserEngineEvent::SessionCreated { .. }
+            ) {
+                outcome.state_changed = true;
+            }
             self.apply_event(ev);
         }
-        true
+        outcome
     }
 
     pub fn run_dom_action(
@@ -988,6 +1216,7 @@ impl WebPreviewManager {
                 height: h,
                 rgba,
                 generation: 1,
+                dirty_rects: Vec::new(),
             }),
             frame_generation: 1,
             awaiting_nav_frame: false,
@@ -1137,7 +1366,91 @@ impl WebPreviewManager {
                         height,
                         rgba,
                         generation: next_gen,
+                        dirty_rects: Vec::new(),
                     });
+                }
+            }
+            BrowserEngineEvent::FrameFile {
+                preview_id,
+                width,
+                height,
+                path,
+                dirty_rects,
+            } => {
+                let expected = (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(4);
+                if expected == 0 {
+                    return;
+                }
+                if !self.mapped_readers.contains_key(&path)
+                    && let Ok(reader) =
+                        MappedFrameReader::open(std::path::Path::new(&path), expected)
+                {
+                    self.mapped_readers.insert(path.clone(), reader);
+                }
+                let mapped_ok = self
+                    .mapped_readers
+                    .get_mut(&path)
+                    .and_then(|r| r.slice(expected).ok());
+                if let Some(mapped) = mapped_ok {
+                    if let Some(s) = self
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.state.preview_id == preview_id)
+                    {
+                        let next_gen = s.frame_generation + 1;
+                        s.frame_generation = next_gen;
+                        if !s.state.loading {
+                            s.awaiting_nav_frame = false;
+                        }
+                        if let Some(existing) = s.frame.as_mut()
+                            && existing.width == width
+                            && existing.height == height
+                            && existing.rgba.len() == expected
+                        {
+                            if dirty_rects.is_empty() {
+                                existing.rgba.copy_from_slice(mapped);
+                            } else {
+                                copy_rgba_rects(
+                                    &mut existing.rgba,
+                                    mapped,
+                                    width,
+                                    height,
+                                    &dirty_rects,
+                                );
+                            }
+                            existing.generation = next_gen;
+                            existing.dirty_rects = dirty_rects;
+                        } else {
+                            s.frame = Some(PreviewFrame {
+                                width,
+                                height,
+                                rgba: mapped.to_vec(),
+                                generation: next_gen,
+                                dirty_rects: Vec::new(),
+                            });
+                        }
+                    }
+                } else {
+                    self.mapped_readers.remove(&path);
+                    if let Ok(rgba) = std::fs::read(&path)
+                        && rgba.len() >= expected
+                        && let Some(s) = self.session_mut(&preview_id)
+                    {
+                        let next_gen = s.frame_generation + 1;
+                        s.frame_generation = next_gen;
+                        if !s.state.loading {
+                            s.awaiting_nav_frame = false;
+                        }
+                        s.frame = Some(PreviewFrame {
+                            width,
+                            height,
+                            rgba: rgba[..expected].to_vec(),
+                            generation: next_gen,
+                            dirty_rects: Vec::new(),
+                        });
+                    }
                 }
             }
             BrowserEngineEvent::ConsoleLog {

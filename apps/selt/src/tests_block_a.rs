@@ -273,6 +273,21 @@ fn project_rail_per_project_counts_reorder_and_corrupt_prefs_guard() {
     assert_eq!(project_work_counts(&rt.state, &key_a, &entries), (0, 1));
     assert_eq!(project_work_counts(&rt.state, &key_b, &entries), (0, 0));
 
+    // General sits in its own separated section above folder projects, hides
+    // empty counts, and folder projects stack working & attention vertically.
+    let gen_rect = rt.presented("project-general").unwrap().0;
+    let div_rect = rt.presented("project-general-divider").unwrap().0;
+    let tabs_rect = rt.presented("project-tabs").unwrap().0;
+    assert!(div_rect[1] >= gen_rect[1] + gen_rect[3] - 1.0);
+    assert!(tabs_rect[1] >= div_rect[1]);
+    assert!(rt.presented("project-general-counts").is_none());
+    let work_rect = rt.presented("project-0-working").unwrap().0;
+    let att_rect = rt.presented("project-0-attention").unwrap().0;
+    assert!(
+        att_rect[1] > work_rect[1],
+        "working ({work_rect:?}) and attention ({att_rect:?}) must stack vertically"
+    );
+
     // Reorder Project B up to index 0.
     rt.update(|s, _| s.move_active_project(-1));
     assert_eq!(rt.state.workspace.projects()[0].storage_key, key_b);
@@ -281,4 +296,52 @@ fn project_rail_per_project_counts_reorder_and_corrupt_prefs_guard() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_a);
     let _ = fs::remove_dir_all(&proj_b);
+}
+
+#[test]
+fn notifications_suppress_focused_terminal_and_auto_clear_on_focus() {
+    let data_dir = temp_dir("blocka-notify-focus-data");
+    let proj_dir = temp_dir("blocka-notify-focus-proj");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let tid_1 = state.terminals.seed_demo_tab("agent-1", b"ready\r\n");
+    let tid_2 = state.terminals.seed_demo_tab("agent-2", b"ready\r\n");
+    state.terminals.activate_tab(0);
+
+    // Focused active terminal (tid_1) must NOT raise toast_notice.
+    assert!(state.is_terminal_focused(&tid_1));
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid_1.clone(),
+        generation: 1,
+        kind: SidecarEventKind::PermissionRequest {
+            reason: "Approve bash".into(),
+        },
+    });
+    state.sync_attention_and_notifications();
+    assert!(state.toast_notice.is_none());
+
+    // Background terminal (tid_2) DOES raise toast_notice.
+    assert!(!state.is_terminal_focused(&tid_2));
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid_2.clone(),
+        generation: 1,
+        kind: SidecarEventKind::PermissionRequest {
+            reason: "Approve edit".into(),
+        },
+    });
+    state.sync_attention_and_notifications();
+    assert_eq!(
+        state.toast_notice.as_ref().map(|t| t.terminal_id.as_str()),
+        Some(tid_2.as_str())
+    );
+
+    // Focusing tid_2 auto-clears the toast.
+    state.terminals.activate_tab(1);
+    state.sync_attention_and_notifications();
+    assert!(state.toast_notice.is_none());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
 }

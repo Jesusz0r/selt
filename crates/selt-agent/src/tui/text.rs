@@ -16,7 +16,7 @@ const RESET: &str = "\x1b[0m";
 const DIM: &str = "\x1b[90m";
 const BOLD: &str = "\x1b[1m";
 const ITALIC: &str = "\x1b[3m";
-const BLUE_BOLD: &str = "\x1b[1;34m";
+const AMBER_BOLD: &str = "\x1b[1;33m";
 const CYAN: &str = "\x1b[36m";
 
 /// Strip untrusted ESC/CSI/OSC/DCS/C1 escape sequences and control characters `< 0x20`
@@ -413,7 +413,7 @@ pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
             .or_else(|| trimmed.strip_prefix("# "))
         {
             for wrapped in wrap_plain_cols(rest, limit) {
-                lines.push(format!("{BLUE_BOLD}{wrapped}{RESET}"));
+                lines.push(format!("{AMBER_BOLD}{wrapped}{RESET}"));
             }
             continue;
         }

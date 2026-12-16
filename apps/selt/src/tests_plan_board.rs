@@ -25,8 +25,10 @@ fn plan_board_loads_adds_toggles_dispatches_and_review_suggests_commit_message()
     let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
 
-    // Open Plan Board via status bar button -> parses both tasks from PLAN.md.
-    rt.click("status-plan-btn");
+    // Open Plan Board via terminal footer Plan tab -> parses both tasks from PLAN.md.
+    rt.click("activity-tab-plan");
+    rt.frame(1.0 / 60.0);
+    rt.click("activity-plan-open");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("plan-board-pane").is_some());
     assert!(rt.find("plan-task-0").is_some());

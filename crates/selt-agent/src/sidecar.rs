@@ -168,4 +168,28 @@ impl SidecarWriter {
         obj.insert("text".into(), json!(trimmed));
         self.emit(obj);
     }
+
+    pub fn emit_agent_settings(
+        &self,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        usage: Option<&str>,
+        permissions: Option<&str>,
+    ) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("agent_settings"));
+        if let Some(m) = model {
+            obj.insert("model".into(), json!(m));
+        }
+        if let Some(t) = thinking_level {
+            obj.insert("thinkingLevel".into(), json!(t));
+        }
+        if let Some(u) = usage {
+            obj.insert("usage".into(), json!(u));
+        }
+        if let Some(p) = permissions {
+            obj.insert("permissions".into(), json!(p));
+        }
+        self.emit(obj);
+    }
 }

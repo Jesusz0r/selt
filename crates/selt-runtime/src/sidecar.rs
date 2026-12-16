@@ -54,6 +54,11 @@ pub enum SidecarEventKind {
     Plan {
         text: String,
     },
+    AgentSettings {
+        model: Option<String>,
+        thinking_level: Option<String>,
+        usage: Option<String>,
+    },
     Unknown(String),
 }
 
@@ -241,6 +246,11 @@ fn parse_line(terminal_id: &str, expected_generation: u64, line: &str) -> Option
         },
         "plan" => SidecarEventKind::Plan {
             text: str_field("text").unwrap_or_default(),
+        },
+        "agent_settings" => SidecarEventKind::AgentSettings {
+            model: str_field("model"),
+            thinking_level: str_field("thinkingLevel").or_else(|| str_field("thinking_level")),
+            usage: str_field("usage"),
         },
         other => SidecarEventKind::Unknown(other.to_string()),
     };

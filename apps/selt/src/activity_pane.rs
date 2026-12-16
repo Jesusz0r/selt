@@ -1,5 +1,5 @@
 //! Unified Activity Tabs pane rendered beneath the active terminal
-//! (`Timeline` | `Files` | `Checks` | `Plan`).
+//! (`Checks` | `Timeline` | `Plan` | `Worldlines` | `Modified`).
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Color, El, ScrollSpec, col, el, row, spacer, text};
@@ -19,17 +19,29 @@ pub(crate) enum ActivityTab {
     Files,
     Checks,
     Plan,
+    Worldlines,
 }
 
 #[derive(Default)]
 pub(crate) struct ActivityUiState {
     pub(crate) tab: ActivityTab,
+    pub(crate) expanded: Option<bool>,
     pub(crate) confirm_clear_files: bool,
 }
 
 impl AppState {
     pub(crate) fn select_activity_tab(&mut self, tab: ActivityTab) {
-        self.activity_ui.tab = tab;
+        if self.activity_ui.tab == tab && self.activity_ui.expanded == Some(true) {
+            self.activity_ui.expanded = Some(false);
+        } else {
+            self.activity_ui.tab = tab;
+            self.activity_ui.expanded = Some(true);
+        }
+        self.activity_ui.confirm_clear_files = false;
+    }
+
+    pub(crate) fn close_activity_body(&mut self) {
+        self.activity_ui.expanded = Some(false);
         self.activity_ui.confirm_clear_files = false;
     }
 
@@ -129,11 +141,19 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         .iter()
         .filter(|t| t.state == PlanTaskState::Done)
         .count();
+    let wl_count = state
+        .active_root()
+        .map(|r| state.worldlines.comparisons_for_project(&r).len())
+        .unwrap_or(0);
     let pending_approvals = state.plan_board_ui.pending_approvals.len();
 
-    if ev_count == 0 && mod_count == 0 && !has_verify && plan_total == 0 && pending_approvals == 0 {
-        return None;
-    }
+    let has_activity = ev_count > 0
+        || mod_count > 0
+        || has_verify
+        || plan_total > 0
+        || wl_count > 0
+        || pending_approvals > 0;
+    let body_open = state.activity_ui.expanded.unwrap_or(has_activity);
 
     let active = state.activity_ui.tab;
     let checks_label = if has_verify {
@@ -146,16 +166,29 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
     } else {
         "Plan".to_string()
     };
+    let wl_label = if wl_count > 0 {
+        format!("Worldlines ({wl_count})")
+    } else {
+        "Worldlines".to_string()
+    };
 
-    let tab_bar = row()
+    let mut tab_bar = row()
         .key("activity-tabs-bar")
         .w_full()
-        .h(24.0)
-        .px(space::S2)
+        .h(34.0)
+        .px(10.0)
         .center_y()
-        .gap(4.0)
+        .gap(8.0)
         .fill(p.bg_panel)
-        .border(1.0, p.border)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .child(tab_button(
+            "activity-tab-checks",
+            checks_label,
+            body_open && active == ActivityTab::Checks,
+            verify_tint(verify_info.state, p),
+            p,
+            ActivityTab::Checks,
+        ))
         .child(tab_button(
             "activity-tab-timeline",
             if ev_count > 0 {
@@ -163,50 +196,60 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             } else {
                 "Timeline".into()
             },
-            active == ActivityTab::Timeline,
+            body_open && active == ActivityTab::Timeline,
             p.text,
             p,
             ActivityTab::Timeline,
         ))
         .child(tab_button(
-            "activity-tab-files",
-            if mod_count > 0 {
-                format!("Files ({mod_count})")
-            } else {
-                "Files".into()
-            },
-            active == ActivityTab::Files,
-            if mod_count > 0 { p.accent } else { p.text },
-            p,
-            ActivityTab::Files,
-        ))
-        .child(tab_button(
-            "activity-tab-checks",
-            checks_label,
-            active == ActivityTab::Checks,
-            verify_tint(verify_info.state, p),
-            p,
-            ActivityTab::Checks,
-        ))
-        .child(tab_button(
             "activity-tab-plan",
             plan_label,
-            active == ActivityTab::Plan,
+            body_open && active == ActivityTab::Plan,
             p.text,
             p,
             ActivityTab::Plan,
+        ))
+        .child(tab_button(
+            "activity-tab-worldlines",
+            wl_label,
+            body_open && active == ActivityTab::Worldlines,
+            if wl_count > 0 { p.accent } else { p.text },
+            p,
+            ActivityTab::Worldlines,
+        ))
+        .child(tab_button(
+            "activity-tab-files",
+            if mod_count > 0 {
+                format!("Modified ({mod_count})")
+            } else {
+                "Modified".into()
+            },
+            body_open && active == ActivityTab::Files,
+            if mod_count > 0 { p.accent } else { p.text },
+            p,
+            ActivityTab::Files,
         ));
+
+    if body_open {
+        tab_bar = tab_bar.child(spacer()).child(action_pill(
+            "activity-close-btn",
+            "Close",
+            p.text_dim,
+            Color::TRANSPARENT,
+            |s| s.close_activity_body(),
+        ));
+    }
 
     let body = match active {
         ActivityTab::Timeline => timeline_strip(state, p).unwrap_or_else(|| {
             row()
                 .key("timeline-strip")
                 .w_full()
-                .h(28.0)
-                .px(space::S2)
+                .h(30.0)
+                .px(10.0)
                 .center_y()
                 .fill(p.bg_panel)
-                .border(1.0, p.border)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
                 .child(
                     text("No timeline events yet")
                         .font(type_::LABEL)
@@ -217,12 +260,12 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         ActivityTab::Checks => row()
             .key("activity-checks-bar")
             .w_full()
-            .h(30.0)
-            .px(space::S2)
+            .h(32.0)
+            .px(10.0)
             .center_y()
             .gap(8.0)
             .fill(p.bg_panel)
-            .border(1.0, p.border)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
             .child(
                 text(format!("Verify: {}", verify_info.state.label()))
                     .font(TextStyle::new(11.5, 500.0).mono())
@@ -246,12 +289,12 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         ActivityTab::Plan => row()
             .key("activity-plan-bar")
             .w_full()
-            .h(30.0)
-            .px(space::S2)
+            .h(32.0)
+            .px(10.0)
             .center_y()
             .gap(8.0)
             .fill(p.bg_panel)
-            .border(1.0, p.border)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
             .child(
                 text(format!("Plan tasks: {plan_done}/{plan_total} done"))
                     .font(TextStyle::new(11.5, 500.0).mono())
@@ -264,6 +307,32 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                 p.accent,
                 p.bg_raised,
                 |s| s.open_plan_board_panel(),
+            )),
+        ActivityTab::Worldlines => row()
+            .key("activity-worldlines-bar")
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .center_y()
+            .gap(8.0)
+            .fill(p.bg_panel)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+            .child(
+                text(if wl_count > 0 {
+                    format!("Worldlines: {wl_count} comparison(s)")
+                } else {
+                    "Fork a completed run to compare two approaches.".to_string()
+                })
+                .font(TextStyle::new(11.5, 500.0).mono())
+                .color(p.text_dim),
+            )
+            .child(spacer())
+            .child(action_pill(
+                "activity-worldlines-open",
+                "Open Worldlines",
+                p.accent,
+                p.bg_raised,
+                |s| s.open_worldlines_panel(),
             )),
     };
 
@@ -303,7 +372,11 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                 )),
         );
     }
-    Some(out.child(tab_bar).child(body))
+    out = out.child(tab_bar);
+    if body_open {
+        out = out.child(body);
+    }
+    Some(out)
 }
 
 fn render_files_tab(

@@ -295,17 +295,10 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                 } else {
                     on_activate(s, idx, tx);
                 }
-            })
-            .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
-            .child(
-                text(truncate_tab_title(&tab.title, 26))
-                    .font(mono)
-                    .max_w(200.0)
-                    .color(if is_active { p.text } else { p.text_dim })
-                    .a11y_hidden(),
-            );
-        let tab_el = if let Some(badge) = tab_shell_badge(&tab.kind) {
-            row_item.child(
+            });
+        let mut tab_el = row_item;
+        if let Some(badge) = tab_shell_badge(&tab.kind) {
+            tab_el = tab_el.child(
                 el().h(16.0)
                     .px(5.0)
                     .center()
@@ -318,28 +311,33 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                             .color(p.text_dim)
                             .a11y_hidden(),
                     ),
-            )
-        } else {
-            row_item
+            );
         }
-        .child(
-            el().key(format!("terminal-tab-close-{vis_idx}"))
-                .role("button")
-                .label(format!("Close {}", tab.id))
-                .focusable(true)
-                .size(16.0, 16.0)
-                .center()
-                .radius(4.0)
-                .hover(p.bg_hover)
-                .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-                .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
-        );
+        let tab_el = tab_el
+            .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
+            .child(
+                text(truncate_tab_title(&tab.title, 26))
+                    .font(mono)
+                    .max_w(200.0)
+                    .color(if is_active { p.text } else { p.text_dim })
+                    .a11y_hidden(),
+            )
+            .child(
+                el().key(format!("terminal-tab-close-{vis_idx}"))
+                    .role("button")
+                    .label(format!("Close {}", tab.id))
+                    .focusable(true)
+                    .size(16.0, 16.0)
+                    .center()
+                    .radius(4.0)
+                    .hover(p.bg_hover)
+                    .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
+                    .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
+            );
         list = list.child(tab_el);
     }
 
     let on_new = hooks.on_new_tab.clone();
-    let on_find = hooks.on_toggle_find.clone();
-    let on_full = hooks.on_toggle_fullscreen.clone();
     let on_min = hooks.on_minimize.clone();
     let on_tab_drop_hover = hooks.on_drop_hover.clone();
     let on_tab_drop_files = hooks.on_drop_files.clone();
@@ -374,14 +372,6 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                 .gap(4.0)
                 .center_y()
                 .child(icon_btn(
-                    "terminal-find-btn",
-                    "⌕",
-                    "Find in terminal",
-                    mgr.find.open,
-                    p,
-                    on_find,
-                ))
-                .child(icon_btn(
                     "terminal-new",
                     "+",
                     "New terminal",
@@ -390,16 +380,8 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                     on_new,
                 ))
                 .child(icon_btn(
-                    "terminal-fullscreen-btn",
-                    "⤢",
-                    "Toggle terminal fullscreen",
-                    false,
-                    p,
-                    on_full,
-                ))
-                .child(icon_btn(
                     "terminal-minimize",
-                    "–",
+                    "‹",
                     "Minimize terminal",
                     false,
                     p,
@@ -441,6 +423,15 @@ fn icon_btn<S: 'static>(
 }
 
 pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>) -> El {
+    terminal_pane_with_footer(s, theme, hooks, None)
+}
+
+pub fn terminal_pane_with_footer<S: 'static>(
+    s: &S,
+    theme: ThemeId,
+    hooks: &TerminalHooks<S>,
+    footer: Option<El>,
+) -> El {
     let p = palette(theme);
     let mgr = (hooks.get)(s);
 
@@ -706,6 +697,10 @@ pub fn terminal_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &TerminalHooks<S>
                         .color(if code == 0 { p.text_dim } else { p.red }),
                 ),
         );
+    }
+
+    if let Some(foot) = footer {
+        root = root.child(foot);
     }
 
     root

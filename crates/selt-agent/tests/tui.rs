@@ -136,9 +136,10 @@ fn tui_renders_two_row_header_folds_and_toggles_thinking() {
     // Ctrl+H / ToggleThinking hides thinking blocks in rendered ANSI frame.
     let frame_with = render_frame(&app, 100, 24);
     assert!(frame_with.contains("\x1b[?2026h"));
-    assert!(frame_with.contains("Selt agent-core"));
+    assert!(frame_with.contains("selt"));
     assert!(frame_with.contains("claude-sonnet-5"));
-    assert!(frame_with.contains("cache:95%"));
+    assert!(frame_with.contains("perm ask"));
+    assert!(!frame_with.contains("Selt agent-core"));
     assert!(frame_with.contains("▸ thinking ("));
 
     app.handle_key(TuiKey::ToggleThinking);
@@ -851,7 +852,7 @@ fn tui_full_command_parity_oauth_effort_resume_compact_queue_and_permissions() {
     // Prompt queue + `/clear` metric reset + `/doctor` format.
     assert_eq!(fresh.enqueue_prompt("follow up 1".into()), Ok(1));
     assert_eq!(fresh.enqueue_prompt("follow up 2".into()), Ok(2));
-    assert!(render_frame(&fresh, 100, 24).contains("[queued:2]"));
+    assert!(render_frame(&fresh, 100, 24).contains("queued 2"));
     assert_eq!(fresh.dequeue_prompt().as_deref(), Some("follow up 1"));
     fresh.estimated_context_tokens = 12_345;
     fresh.last_call_cost_usd = Some(0.42);

@@ -16,12 +16,13 @@ use cef::{
     Browser, ImplBrowser, ImplFrame, ImplListValue, ImplProcessMessage, ProcessId, RequestContext,
     RequestContextSettings,
 };
+use selt_shared::preview_shm::MappedFrameWriter;
 use selt_shared::web_preview::{
     BrowserEngineEvent, PreviewErrorSource, WebPreviewViewport, format_preview_error_line,
 };
 use sha2::{Digest, Sha256};
 
-pub(crate) const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(12);
 pub(crate) const CLICK_SETTLE_GRACE: Duration = Duration::from_millis(80);
 pub(crate) const CLICK_SETTLE_MAX: Duration = Duration::from_secs(5);
 
@@ -108,6 +109,8 @@ pub(crate) struct CefSessionState {
     pub(crate) persistent: bool,
     pub(crate) inspect: bool,
     pub(crate) viewport: WebPreviewViewport,
+    pub(crate) custom_size: Option<(u32, u32)>,
+    pub(crate) device_scale_factor: f32,
     pub(crate) pending_url: Option<String>,
     pub(crate) pending_history_fallback: Option<PendingHistoryFallback>,
     pub(crate) url: String,
@@ -121,6 +124,12 @@ pub(crate) struct CefSessionState {
     pub(crate) frame_w: u32,
     pub(crate) frame_h: u32,
     pub(crate) frame_dirty: bool,
+    pub(crate) full_frame_dirty: bool,
+    pub(crate) pending_dirty_rects: Vec<[u32; 4]>,
+    pub(crate) frame_slot: usize,
+    pub(crate) mapped_slots: [Option<MappedFrameWriter>; 2],
+    pub(crate) mapped_slot_dims: [(u32, u32); 2],
+    pub(crate) hover_js_url: Option<String>,
     pub(crate) last_frame_sent: Instant,
     pub(crate) closed: bool,
 }
@@ -133,6 +142,8 @@ impl CefSessionState {
             persistent,
             inspect: false,
             viewport,
+            custom_size: None,
+            device_scale_factor: 1.0,
             pending_url: None,
             pending_history_fallback: None,
             url: "about:blank".to_string(),
@@ -146,9 +157,24 @@ impl CefSessionState {
             frame_w: 0,
             frame_h: 0,
             frame_dirty: false,
+            full_frame_dirty: true,
+            pending_dirty_rects: Vec::new(),
+            frame_slot: 0,
+            mapped_slots: [None, None],
+            mapped_slot_dims: [(0, 0), (0, 0)],
+            hover_js_url: None,
             last_frame_sent: Instant::now() - FRAME_MIN_INTERVAL,
             closed: false,
         }
+    }
+
+    pub(crate) fn effective_dimensions(&self) -> (u32, u32) {
+        if self.viewport == WebPreviewViewport::Desktop
+            && let Some(sz) = self.custom_size
+        {
+            return sz;
+        }
+        self.viewport.dimensions()
     }
 }
 
@@ -163,6 +189,7 @@ pub(crate) struct SharedState {
     pub(crate) wait_probe_seq: u64,
     pub(crate) wait_probe_results:
         HashMap<String, (bool, Option<serde_json::Value>, Option<String>)>,
+    pub(crate) last_input_at: Instant,
 }
 
 impl SharedState {
@@ -199,6 +226,7 @@ impl SharedState {
 
     pub(crate) fn flush_dirty_frame(&mut self, preview_id: &str, force: bool) -> bool {
         let now = Instant::now();
+        let frames_dir = self.root_cache_dir.join("frames");
         let Some(sess) = self.sessions.get_mut(preview_id) else {
             return false;
         };
@@ -214,12 +242,86 @@ impl SharedState {
         }
         sess.frame_dirty = false;
         sess.last_frame_sent = now;
-        let encoded = STANDARD.encode(&sess.latest_rgba);
-        let frame_ev = BrowserEngineEvent::Frame {
-            preview_id: preview_id.to_string(),
-            width: sess.frame_w,
-            height: sess.frame_h,
-            rgba_b64: encoded,
+        let w = sess.frame_w;
+        let h = sess.frame_h;
+        let total_px = (w as u64).saturating_mul(h as u64);
+        let dirty_px: u64 = sess
+            .pending_dirty_rects
+            .iter()
+            .map(|&[_, _, rw, rh]| (rw as u64).saturating_mul(rh as u64))
+            .sum();
+        let cur_slot = sess.frame_slot;
+        let use_partial = !sess.full_frame_dirty
+            && !sess.pending_dirty_rects.is_empty()
+            && sess.mapped_slots[cur_slot].is_some()
+            && sess.mapped_slot_dims[cur_slot] == (w, h)
+            && total_px > 0
+            && dirty_px.saturating_mul(100) < total_px.saturating_mul(40);
+        let dirty_rects = if use_partial {
+            std::mem::take(&mut sess.pending_dirty_rects)
+        } else {
+            sess.pending_dirty_rects.clear();
+            Vec::new()
+        };
+        sess.full_frame_dirty = false;
+
+        let slot = if use_partial {
+            cur_slot
+        } else {
+            let next = cur_slot ^ 1;
+            sess.frame_slot = next;
+            next
+        };
+
+        if sess.mapped_slots[slot].is_none() {
+            let safe_id: String = preview_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let frame_path = frames_dir.join(format!("frame-{safe_id}-{slot}.rgba"));
+            if let Ok(writer) = MappedFrameWriter::open(frame_path, sess.latest_rgba.len()) {
+                sess.mapped_slots[slot] = Some(writer);
+            }
+        }
+
+        let write_ok = if let Some(writer) = sess.mapped_slots[slot].as_mut() {
+            let res = if use_partial {
+                writer.write_rects(w, h, &sess.latest_rgba, &dirty_rects)
+            } else {
+                writer.write_full(&sess.latest_rgba)
+            };
+            if res.is_ok() {
+                sess.mapped_slot_dims[slot] = (w, h);
+                Some(writer.path().to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let frame_ev = if let Some(path) = write_ok {
+            BrowserEngineEvent::FrameFile {
+                preview_id: preview_id.to_string(),
+                width: w,
+                height: h,
+                path,
+                dirty_rects,
+            }
+        } else {
+            let encoded = STANDARD.encode(&sess.latest_rgba);
+            BrowserEngineEvent::Frame {
+                preview_id: preview_id.to_string(),
+                width: w,
+                height: h,
+                rgba_b64: encoded,
+            }
         };
         self.emit(frame_ev);
         true

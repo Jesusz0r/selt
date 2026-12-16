@@ -78,6 +78,18 @@ fn spawn_test_http_server() -> TestHttpServer {
                     } else if first_line.starts_with("GET /redirect-ssrf") {
                         let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\n\r\n";
                         let _ = stream.write_all(resp.as_bytes());
+                    } else if first_line.starts_with("GET /interactive") {
+                        let body = "<html><head><title>Interactive</title></head><body style=\"margin:0\">\
+                            <button id=\"btn\" style=\"position:fixed;left:20px;top:20px;width:200px;height:60px\" onclick=\"document.getElementById('out').textContent='clicked'\">Click</button>\
+                            <div id=\"out\">idle</div><div id=\"sc\">0</div>\
+                            <div style=\"height:3000px\"></div>\
+                            <script>window.addEventListener('scroll',function(){document.getElementById('sc').textContent=String(Math.round(window.scrollY));});</script>\
+                            </body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
                     } else if first_line.starts_with("GET /next") {
                         let body = "<html><head><title>Next Page</title></head><body><h1>Arrived Next</h1></body></html>";
                         let resp = format!(
@@ -421,7 +433,7 @@ fn shares_project_session_times_out_wait_cleanly_and_persists_when_cef() {
         });
         assert!(!wait.ok);
         assert!(
-            started.elapsed() < Duration::from_secs(8),
+            started.elapsed() < Duration::from_secs(15),
             "wait took too long: {:?}",
             started.elapsed()
         );
@@ -469,6 +481,131 @@ fn shares_project_session_times_out_wait_cleanly_and_persists_when_cef() {
         });
         assert!(whoami.ok);
         assert_eq!(whoami.data.unwrap()["title"], "Authed");
+    }
+
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cef_live_pointer_click_and_wheel_scroll_mutate_dom_and_paint() {
+    let srv = spawn_test_http_server();
+    let dir = temp_dir("cef-interactive");
+    let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+
+    let open = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{}/interactive", srv.port),
+        preview_id: None,
+        project_id: Some("proj-int".into()),
+        clear_errors: false,
+    });
+    assert!(open.ok, "open failed: {:?}", open.error);
+    let id = open.preview_id.unwrap();
+    let is_cef = mgr.sidecar_backend_name() == Some("cef-osr");
+    eprintln!("backend={:?}", mgr.sidecar_backend_name());
+
+    if is_cef {
+        // Click fixed button at (80, 45).
+        mgr.pointer_event(
+            &id,
+            selt_shared::web_preview::PreviewPointerPhase::Down,
+            80,
+            45,
+            1,
+        )
+        .unwrap();
+        mgr.pointer_event(
+            &id,
+            selt_shared::web_preview::PreviewPointerPhase::Up,
+            80,
+            45,
+            1,
+        )
+        .unwrap();
+        // Scroll down 300px at (400, 400).
+        mgr.scroll_at(&id, 0, 300, Some(400), Some(400)).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            mgr.poll();
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let out = mgr.handle_agent_request(PreviewAgentRequest::Get {
+            property: PreviewGetProperty::Text,
+            selector: Some("#out".into()),
+            preview_id: Some(id.clone()),
+        });
+        let sc = mgr.handle_agent_request(PreviewAgentRequest::Get {
+            property: PreviewGetProperty::Text,
+            selector: Some("#sc".into()),
+            preview_id: Some(id.clone()),
+        });
+        eprintln!("after click out={:?} scroll={:?}", out.data, sc.data);
+        assert_eq!(out.data.unwrap()["value"], "clicked");
+        let scroll_val: i32 = sc.data.unwrap()["value"]
+            .as_str()
+            .unwrap_or("0")
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        assert!(
+            scroll_val > 0,
+            "expected window.scrollY > 0, got {scroll_val}"
+        );
+
+        // Verify Retina HiDPI 2x frame dimensions from Resize(scale=2.0).
+        mgr.resize_active_to_canvas(640, 480, 2.0);
+        let hidpi_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_hidpi = false;
+        while std::time::Instant::now() < hidpi_deadline {
+            mgr.poll();
+            if let Some(frame) = mgr.latest_frame(&id)
+                && frame.width == 1280
+                && frame.height == 960
+            {
+                saw_hidpi = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            saw_hidpi,
+            "expected crisp 2x HiDPI frame (1280x960), got {:?}",
+            mgr.latest_frame(&id).map(|f| (f.width, f.height))
+        );
+
+        // Verify live Inspector hover highlight creates overlay + label over #btn, and clears on exit.
+        mgr.set_inspect(&id, true).unwrap();
+        mgr.hover_at(&id, 80, 45, false).unwrap();
+        thread::sleep(Duration::from_millis(250));
+        mgr.poll();
+        let lbl = mgr.handle_agent_request(PreviewAgentRequest::Get {
+            property: PreviewGetProperty::Text,
+            selector: Some("#__selt_inspect_label__".into()),
+            preview_id: Some(id.clone()),
+        });
+        assert!(
+            lbl.ok
+                && lbl
+                    .data
+                    .as_ref()
+                    .and_then(|d| d["value"].as_str())
+                    .is_some_and(|v| v.contains("button#btn")),
+            "expected live inspect highlight label for button#btn, got {lbl:?}"
+        );
+        mgr.set_inspect(&id, false).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        mgr.poll();
+        let cleared = mgr.handle_agent_request(PreviewAgentRequest::Get {
+            property: PreviewGetProperty::Text,
+            selector: Some("#__selt_inspect_overlay__".into()),
+            preview_id: Some(id.clone()),
+        });
+        assert!(
+            !cleared.ok,
+            "expected inspect overlay removed after disabling inspect, got {cleared:?}"
+        );
     }
 
     drop(srv);

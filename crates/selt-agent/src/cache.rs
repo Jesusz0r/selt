@@ -555,4 +555,70 @@ impl CacheUsageTracker {
         }
         Some((self.session_known_cached as f64 / self.session_known_input as f64).min(1.0))
     }
+
+    /// Formats the live status-bar usage/cache summary line matching
+    /// `v0.1.80:agent-core/main/usage-indicators.ts::UsageIndicators.format`.
+    pub fn format_status_usage(
+        &self,
+        context_tokens: u64,
+        max_context: u64,
+        last_usd: Option<f64>,
+        flips: &CacheFlipTally,
+    ) -> String {
+        fn compact_tokens(n: u64) -> String {
+            if n >= 1_000_000 {
+                format!("{:.1}M", n as f64 / 1_000_000.0)
+            } else if n >= 1_000 {
+                format!("{:.1}k", n as f64 / 1_000.0)
+            } else {
+                n.to_string()
+            }
+        }
+        fn share_pct(v: Option<f64>) -> String {
+            match v {
+                Some(s) if s.is_finite() => format!("{}%", (s * 100.0).round() as u64),
+                _ => "--".to_string(),
+            }
+        }
+
+        let total_in = self
+            .main_input_total
+            .saturating_add(self.summary_input_total);
+        let total_out = self
+            .main_output_total
+            .saturating_add(self.summary_output_total);
+        let mut cache_label = format!(
+            "cache last {} · recent10 {} · session {}",
+            share_pct(self.last_share()),
+            share_pct(self.recent10_share()),
+            share_pct(self.session_share()),
+        );
+        if self.summary_input_total > 0 || self.summary_output_total > 0 {
+            cache_label.push_str(&format!(
+                " · summary {} in/{} out",
+                compact_tokens(self.summary_input_total),
+                compact_tokens(self.summary_output_total),
+            ));
+        }
+
+        let limit = max_context.max(1);
+        let ctx_pct = ((context_tokens as f64 / limit as f64) * 100.0).round() as u64;
+        let mut line = format!(
+            "tokens {} in/{} out · {} · context ~{}/{} {}%",
+            compact_tokens(total_in),
+            compact_tokens(total_out),
+            cache_label,
+            compact_tokens(context_tokens),
+            compact_tokens(limit),
+            ctx_pct,
+        );
+        if let Some(usd) = last_usd.filter(|u| u.is_finite() && *u >= 0.0) {
+            line.push_str(&format!(" · last ${usd:.4}"));
+        }
+        let flip_evals = flips.expected_hits.saturating_add(flips.unexpected_flips);
+        if flip_evals > 0 {
+            line.push_str(&format!(" · flips {}/{flip_evals}", flips.unexpected_flips));
+        }
+        line
+    }
 }

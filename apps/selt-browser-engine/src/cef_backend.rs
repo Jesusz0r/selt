@@ -22,13 +22,13 @@ use cef::{
 };
 use selt_shared::web_preview::{
     BrowserEngineCommand, BrowserEngineEvent, PreviewDomAction, PreviewEditAction,
-    PreviewErrorSource, PreviewPointerPhase, is_preview_paste_chord,
+    PreviewErrorSource, PreviewPointerPhase, WebPreviewViewport, is_preview_paste_chord,
 };
 
 use crate::cef_app::SeltCefApp;
 use crate::cef_dom::{
-    CLEAR_INSPECT_OVERLAY_JS, DOM_MSG_NAME, PICK_MSG_NAME, build_dom_action_js, build_pick_at_js,
-    parse_key_spec,
+    CLEAR_INSPECT_OVERLAY_JS, DOM_MSG_NAME, INSTALL_INSPECT_HOVER_JS, PICK_MSG_NAME,
+    build_dom_action_js, build_hover_call_js, build_pick_at_js, parse_key_spec,
 };
 use crate::cef_handlers::SeltClient;
 use crate::cef_requests::validate_navigation_url;
@@ -50,7 +50,7 @@ fn spawn_browser_for_session(
     let window_info = WindowInfo::default().set_as_windowless(std::ptr::null_mut());
     let mut client = SeltClient::new(preview_id.to_string(), browser_gen, Arc::clone(shared));
     let browser_settings = BrowserSettings {
-        windowless_frame_rate: 20,
+        windowless_frame_rate: 60,
         background_color: 0xff0f121a,
         ..BrowserSettings::default()
     };
@@ -75,7 +75,8 @@ fn dispatch_pointer_event(
     let (inspect, browser) = shared
         .lock()
         .ok()
-        .and_then(|s| {
+        .and_then(|mut s| {
+            s.last_input_at = Instant::now();
             s.sessions
                 .get(preview_id)
                 .map(|sess| (sess.inspect, sess.browser.clone()))
@@ -323,6 +324,111 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
             }
             false
         }
+        BrowserEngineCommand::Resize {
+            preview_id,
+            width,
+            height,
+            scale_millis,
+        } => {
+            let w = width.clamp(320, 3840);
+            let h = height.clamp(240, 2160);
+            let next_scale = scale_millis.map(|m| (m as f32 / 1000.0).clamp(1.0, 4.0));
+            let (browser, scale_changed) = {
+                let Ok(mut s) = shared.lock() else {
+                    return false;
+                };
+                let res = if let Some(sess) = s.sessions.get_mut(&preview_id) {
+                    let prev_size = sess.custom_size;
+                    sess.custom_size = Some((w, h));
+                    let sc = if let Some(scale) = next_scale {
+                        let changed = (sess.device_scale_factor - scale).abs() > 0.01;
+                        sess.device_scale_factor = scale;
+                        changed
+                    } else {
+                        false
+                    };
+                    let size_changed =
+                        prev_size != Some((w, h)) && sess.viewport == WebPreviewViewport::Desktop;
+                    if sc || size_changed {
+                        (sess.browser.clone(), sc)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                };
+                if res.0.is_some() {
+                    s.last_input_at = Instant::now();
+                }
+                res
+            };
+            if let Some(host) = browser.and_then(|b| b.host()) {
+                if scale_changed {
+                    host.notify_screen_info_changed();
+                }
+                host.was_resized();
+                host.invalidate(PaintElementType::VIEW);
+            }
+            false
+        }
+        BrowserEngineCommand::Hover {
+            preview_id,
+            x,
+            y,
+            leave,
+        } => {
+            let (inspect, need_install, browser) = shared
+                .lock()
+                .ok()
+                .and_then(|mut s| {
+                    s.last_input_at = Instant::now();
+                    s.sessions.get_mut(&preview_id).map(|sess| {
+                        let need_install = if sess.inspect && !leave {
+                            if sess.hover_js_url.as_deref() != Some(sess.url.as_str()) {
+                                sess.hover_js_url = Some(sess.url.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        (sess.inspect, need_install, sess.browser.clone())
+                    })
+                })
+                .unwrap_or((false, false, None));
+            if let Some(browser) = browser {
+                if inspect {
+                    if let Some(frame) = browser.main_frame() {
+                        if leave {
+                            frame.execute_java_script(
+                                Some(&cef::CefString::from(CLEAR_INSPECT_OVERLAY_JS)),
+                                None,
+                                1,
+                            );
+                        } else {
+                            if need_install {
+                                frame.execute_java_script(
+                                    Some(&cef::CefString::from(INSTALL_INSPECT_HOVER_JS)),
+                                    None,
+                                    1,
+                                );
+                            }
+                            let js = build_hover_call_js(x, y);
+                            frame.execute_java_script(
+                                Some(&cef::CefString::from(js.as_str())),
+                                None,
+                                1,
+                            );
+                        }
+                    }
+                } else if let Some(host) = browser.host() {
+                    let move_ev = MouseEvent { x, y, modifiers: 0 };
+                    host.send_mouse_move_event(Some(&move_ev), i32::from(leave));
+                }
+            }
+            false
+        }
         BrowserEngineCommand::PointerClick { preview_id, x, y } => {
             dispatch_pointer_event(shared, &preview_id, PreviewPointerPhase::Down, x, y, 1);
             dispatch_pointer_event(shared, &preview_id, PreviewPointerPhase::Up, x, y, 1);
@@ -352,6 +458,9 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
             false
         }
         BrowserEngineCommand::KeyPress { preview_id, key } => {
+            if let Ok(mut s) = shared.lock() {
+                s.last_input_at = Instant::now();
+            }
             if let Some(spec) = parse_key_spec(&key)
                 && let Some(host) = browser_for(shared, &preview_id).and_then(|b| b.host())
             {
@@ -387,11 +496,27 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
             }
             false
         }
-        BrowserEngineCommand::Scroll { preview_id, dx, dy } => {
-            if let Some(host) = browser_for(shared, &preview_id).and_then(|b| b.host()) {
+        BrowserEngineCommand::Scroll {
+            preview_id,
+            dx,
+            dy,
+            x,
+            y,
+        } => {
+            let (browser, dims) = shared
+                .lock()
+                .ok()
+                .and_then(|mut s| {
+                    s.last_input_at = Instant::now();
+                    s.sessions
+                        .get(&preview_id)
+                        .map(|sess| (sess.browser.clone(), sess.effective_dimensions()))
+                })
+                .unwrap_or((None, (1280, 800)));
+            if let Some(host) = browser.and_then(|b| b.host()) {
                 let mouse = MouseEvent {
-                    x: 100,
-                    y: 100,
+                    x: x.unwrap_or((dims.0 / 2) as i32),
+                    y: y.unwrap_or((dims.1 / 2) as i32),
                     modifiers: 0,
                 };
                 // Invert dy so positive dy scrolls down cleanly like the UI wheel.
@@ -409,17 +534,26 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                 };
                 if let Some(sess) = s.sessions.get_mut(&preview_id) {
                     sess.inspect = enabled;
+                    if enabled {
+                        sess.hover_js_url = Some(sess.url.clone());
+                    }
                     sess.browser.clone()
                 } else {
                     None
                 }
             };
-            if !enabled && let Some(frame) = browser.and_then(|b| b.main_frame()) {
-                frame.execute_java_script(
-                    Some(&cef::CefString::from(CLEAR_INSPECT_OVERLAY_JS)),
-                    None,
-                    1,
-                );
+            if let Some(browser) = browser {
+                if let Some(frame) = browser.main_frame() {
+                    let script = if enabled {
+                        INSTALL_INSPECT_HOVER_JS
+                    } else {
+                        CLEAR_INSPECT_OVERLAY_JS
+                    };
+                    frame.execute_java_script(Some(&cef::CefString::from(script)), None, 1);
+                }
+                if !enabled && let Some(host) = browser.host() {
+                    host.invalidate(PaintElementType::VIEW);
+                }
             }
             false
         }
@@ -754,6 +888,7 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
         pending_waits: Vec::new(),
         wait_probe_seq: 0,
         wait_probe_results: HashMap::new(),
+        last_input_at: Instant::now() - Duration::from_secs(5),
     }));
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<BrowserEngineCommand>();
@@ -834,9 +969,79 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
     Ok(())
 }
 
+fn coalesce_commands(raw: Vec<BrowserEngineCommand>) -> Vec<BrowserEngineCommand> {
+    let mut out: Vec<BrowserEngineCommand> = Vec::with_capacity(raw.len());
+    for cmd in raw {
+        match (out.last_mut(), cmd) {
+            (
+                Some(BrowserEngineCommand::Hover {
+                    preview_id: pid_a,
+                    x: ax,
+                    y: ay,
+                    leave: false,
+                }),
+                BrowserEngineCommand::Hover {
+                    preview_id: pid_b,
+                    x: bx,
+                    y: by,
+                    leave: false,
+                },
+            ) if *pid_a == pid_b => {
+                *ax = bx;
+                *ay = by;
+            }
+            (
+                Some(BrowserEngineCommand::Scroll {
+                    preview_id: pid_a,
+                    dx: adx,
+                    dy: ady,
+                    x: ax,
+                    y: ay,
+                }),
+                BrowserEngineCommand::Scroll {
+                    preview_id: pid_b,
+                    dx: bdx,
+                    dy: bdy,
+                    x: bx,
+                    y: by,
+                },
+            ) if *pid_a == pid_b => {
+                *adx = adx.saturating_add(bdx);
+                *ady = ady.saturating_add(bdy);
+                *ax = bx.or(*ax);
+                *ay = by.or(*ay);
+            }
+            (
+                Some(BrowserEngineCommand::Resize {
+                    preview_id: pid_a,
+                    width: aw,
+                    height: ah,
+                    scale_millis: asc,
+                }),
+                BrowserEngineCommand::Resize {
+                    preview_id: pid_b,
+                    width: bw,
+                    height: bh,
+                    scale_millis: bsc,
+                },
+            ) if *pid_a == pid_b => {
+                *aw = bw;
+                *ah = bh;
+                *asc = bsc.or(*asc);
+            }
+            (_, cmd) => out.push(cmd),
+        }
+    }
+    out
+}
+
 fn pump_until_shutdown(shared: &Arc<Mutex<SharedState>>, cmd_rx: &Receiver<BrowserEngineCommand>) {
     loop {
+        let mut batch = Vec::new();
         while let Ok(cmd) = cmd_rx.try_recv() {
+            batch.push(cmd);
+        }
+        for cmd in coalesce_commands(batch) {
             if handle_command(shared, cmd) {
                 return;
             }
@@ -844,12 +1049,13 @@ fn pump_until_shutdown(shared: &Arc<Mutex<SharedState>>, cmd_rx: &Receiver<Brows
         cef::do_message_loop_work();
         tick_pending_work(shared);
         let active = shared.lock().ok().is_some_and(|s| {
-            s.sessions
-                .values()
-                .any(|sess| sess.loading || sess.pending_history_fallback.is_some())
+            s.last_input_at.elapsed() < Duration::from_millis(600)
+                || s.sessions
+                    .values()
+                    .any(|sess| sess.loading || sess.pending_history_fallback.is_some())
                 || !s.pending_waits.is_empty()
                 || !s.pending_dom.is_empty()
         });
-        thread::sleep(Duration::from_millis(if active { 2 } else { 8 }));
+        thread::sleep(Duration::from_millis(if active { 1 } else { 8 }));
     }
 }

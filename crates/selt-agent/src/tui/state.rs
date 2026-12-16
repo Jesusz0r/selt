@@ -62,9 +62,6 @@ pub enum TranscriptEntry {
     Assistant {
         text: String,
     },
-    Meter {
-        text: String,
-    },
     System {
         text: String,
         is_error: bool,
@@ -400,8 +397,6 @@ impl TuiApp {
                 if let Some(in_tok) = parse_meter_input_tokens(text) {
                     self.estimated_context_tokens = in_tok;
                 }
-                self.entries
-                    .push(TranscriptEntry::Meter { text: text.clone() });
             }
             EngineEvent::StallRecovery(msg) => {
                 self.push_system(msg.clone(), true);

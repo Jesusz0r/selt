@@ -117,8 +117,9 @@ fn editor_and_terminal_tab_drag_reorder_and_double_click_pin() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.terminals.tabs[1].title, "Agent");
 
-    // Fullscreen button toggles terminal_fullscreen cleanly
-    rt.click("terminal-fullscreen-btn");
+    // Fullscreen command toggles terminal_fullscreen cleanly
+    rt.update(|s, tx| s.run_command("fullscreen", tx));
+    rt.frame(1.0 / 60.0);
     assert!(rt.state.terminal_fullscreen);
     assert!(rt.presented("restore-fullscreen").is_some());
 }
@@ -153,12 +154,13 @@ fn zoom_shortcuts_and_preview_restore_pill_work() {
     let saved = WorkspaceManager::new(data_dir.clone()).load_preferences();
     assert_eq!(saved.terminal_font_size, 14);
 
-    // Minimizing Web Preview exposes `restore-preview` pill which restores Preview
+    // Minimizing Web Preview hides preview cleanly without adding footer pills; command restores it
     rt.click("preview-minimize");
     assert!(!rt.state.show_preview);
     assert!(!rt.state.show_editor);
-    assert!(rt.presented("restore-preview").is_some());
-    rt.click("restore-preview");
+    assert!(rt.find("restore-preview").is_none());
+    rt.update(|s, tx| s.run_command("open-web-preview", tx));
+    rt.frame(1.0 / 60.0);
     assert!(rt.state.show_preview);
     assert_eq!(rt.state.active_pane, ActivePane::Preview);
 
@@ -594,7 +596,10 @@ fn welcome_placeholder_and_roster_restore_replace_auto_shell() {
     reopened.open_project_dir(&proj).unwrap();
     crate::terminal_chooser::restore_active_roster(&mut reopened);
     assert_eq!(reopened.terminals.tabs.len(), 1);
-    assert_eq!(reopened.terminals.tabs[0].title, "sh");
+    assert_eq!(
+        reopened.terminals.tabs[0].title,
+        proj.file_name().unwrap().to_string_lossy()
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);

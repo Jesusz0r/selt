@@ -4,9 +4,8 @@
 //! 1. Transcript viewport (top, sanitized markdown + OSC 8 links + foldable tool/thinking cards)
 //! 2. Rounded composer box (`╭─…─╮`, wrapped multiline rows with `│ … │`, `╰─…─╯`, `!` bash tint)
 //! 3. Dropdown picker / choice list (below composer, inverse highlight)
-//! 4. Single horizontal separator (`─`)
-//! 5. Single-row bottom status bar (`▸ selt · Selt agent-core · …`)
-//! 6. Real hardware cursor placed inside composer (`\x1b[<row>;<col>H\x1b[?25h`).
+//! 4. Single-row bottom status bar (`▸ selt  ·  <provider>/<model> · <effort>  ·  perm <mode>`)
+//! 5. Real hardware cursor placed inside composer (`\x1b[<row>;<col>H\x1b[?25h`).
 
 use crate::tui::composer::wrap_composer_with_cursor;
 use crate::tui::state::{TranscriptEntry, TuiApp};
@@ -20,6 +19,7 @@ const SYNC_END: &str = "\x1b[?2026l";
 const CLEAR_EOL: &str = "\x1b[K";
 const RESET: &str = "\x1b[0m";
 const DIM: &str = "\x1b[90m";
+const AMBER_BOLD: &str = "\x1b[1;33m";
 const BLUE_BOLD: &str = "\x1b[1;34m";
 const SELECT_HL: &str = "\x1b[7;34m";
 const GREEN: &str = "\x1b[32m";
@@ -207,12 +207,12 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
     }
     box_lines.push(box_bot);
 
-    // 3. Single-row bottom status bar (`v0.1.80:titleLine` + metrics).
-    let sep = format!("{DIM}{}{RESET}", "─".repeat(w));
+    // 3. Single-row bottom status bar (`v0.1.80:titleLine`).
     let status_bar = build_status_bar(app, w);
 
     // 4. Compute exact transcript viewport height so total output is always exactly `h` rows.
-    let chrome_rows = box_lines.len() + picker_lines.len() + 2; // +1 sep +1 status_bar
+    // +1 blank breathing row +1 status_bar row.
+    let chrome_rows = box_lines.len() + picker_lines.len() + 2;
     let transcript_height = h.saturating_sub(chrome_rows).max(1);
 
     let mut transcript_lines = build_transcript_lines(app, w);
@@ -272,7 +272,7 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
         push_bounded(&mut screen, pl, &mut rendered_rows, false);
     }
     if rendered_rows + 1 < h {
-        push_bounded(&mut screen, &sep, &mut rendered_rows, false);
+        push_bounded(&mut screen, "", &mut rendered_rows, false);
     }
     while rendered_rows + 1 < h {
         push_bounded(&mut screen, "", &mut rendered_rows, false);
@@ -296,54 +296,37 @@ fn build_status_bar(app: &TuiApp, w: usize) -> String {
     } else {
         String::new()
     };
-    let model_max = w.saturating_sub(56).clamp(14, 30);
-    let model_ref = truncate_middle(&format!("{prov}/{}", app.model), model_max);
-    let plan = if app.plan_mode { " [PLAN]" } else { "" };
-    let queue = if app.queued_prompts.is_empty() {
-        String::new()
-    } else {
-        format!(" [queued:{}]", app.queued_prompts.len())
-    };
-    let subs = if app.active_subagents > 0 {
-        format!(" [{} sub]", app.active_subagents)
-    } else {
-        String::new()
-    };
-    let cache = app
-        .cache_share
-        .map(|s| format!(" · cache:{:.0}%", s * 100.0))
-        .unwrap_or_default();
-    let ctx_pct = if app.context_window > 0 && app.estimated_context_tokens > 0 {
-        format!(
-            " · ctx:{:.0}%",
-            ((app.estimated_context_tokens as f64 / app.context_window as f64) * 100.0).min(100.0)
-        )
-    } else {
-        String::new()
-    };
-    let think_part = if app.thinking_visible {
-        String::new()
-    } else {
-        " · thinking (off)".to_string()
-    };
-    let cost_part = app
-        .last_call_cost_usd
-        .map(|usd| {
-            if usd >= 0.01 {
-                format!(" · ${usd:.3}")
-            } else {
-                format!(" · ${usd:.4}")
-            }
-        })
-        .unwrap_or_default();
-    let perm_part = match app.permission_mode {
-        selt_shared::permissions::AgentPermissionMode::Ask => "",
-        selt_shared::permissions::AgentPermissionMode::Dangerous => " · perm:dangerous",
-        selt_shared::permissions::AgentPermissionMode::Always => " · perm:always",
-    };
+    let perm_label = format!("perm {}", app.permission_mode.as_str());
+    let mut extras: Vec<String> = vec![perm_label];
+    if app.plan_mode {
+        extras.push("plan".to_string());
+    }
+    if !app.attached_images.is_empty() {
+        extras.push(format!("{} img", app.attached_images.len()));
+    }
+    if app.active_subagents > 0 {
+        extras.push(format!("{} sub", app.active_subagents));
+    }
+    if !app.queued_prompts.is_empty() {
+        extras.push(format!("queued {}", app.queued_prompts.len()));
+    }
+    if !app.thinking_visible {
+        extras.push("thinking (off)".to_string());
+    }
+    let sep = "  ·  ";
+    let model_suffix = format!(" · {}", app.effort.as_str());
+    let fixed_cells = "▸ selt".len()
+        + sep.len()
+        + model_suffix.len()
+        + extras.iter().map(|e| sep.len() + e.len()).sum::<usize>()
+        + 3;
+    let model_max = w.saturating_sub(fixed_cells).max(12);
+    let model_ref = truncate_middle(&format!("{spin}{prov}/{}", app.model), model_max);
+    let mut parts = vec![format!("{model_ref}{model_suffix}")];
+    parts.extend(extras);
     format!(
-        " {BLUE_BOLD}▸{RESET} {DIM}Selt agent-core · {spin}{model_ref} · {}{plan}{subs}{queue}{cache}{ctx_pct}{cost_part}{think_part}{perm_part}{RESET}",
-        app.effort.as_str(),
+        " {AMBER_BOLD}▸{RESET} {DIM}selt{sep}{}{RESET}",
+        parts.join(sep)
     )
 }
 
@@ -415,9 +398,6 @@ fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
             }
             TranscriptEntry::Assistant { text } => {
                 lines.extend(render_markdown_lines(text, width.saturating_sub(2).max(16)));
-            }
-            TranscriptEntry::Meter { text } => {
-                lines.push(format!("{DIM}{}{RESET}", sanitize_terminal_text(text)));
             }
             TranscriptEntry::System { text, is_error } => {
                 let col = if *is_error { RED } else { CYAN };

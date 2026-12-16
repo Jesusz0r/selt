@@ -217,7 +217,12 @@ impl TerminalManager {
         session_id: Option<String>,
         session_file: Option<PathBuf>,
     ) -> Result<String, String> {
-        let id = self.spawn_command_with_env("Agent".to_string(), program, args, cwd, extra_env)?;
+        let title = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "General".to_string());
+        let id = self.spawn_command_with_env(title, program, args, cwd, extra_env)?;
         if let Some(tab) = self.tabs.last_mut() {
             tab.kind = TerminalTabKind::Agent {
                 session_id,
@@ -249,12 +254,18 @@ impl TerminalManager {
         shell_path: String,
         extra_env: Vec<(String, String)>,
     ) -> Result<String, String> {
-        let name = PathBuf::from(&shell_path)
+        let title = cwd
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "shell".to_string());
-        self.spawn_command_with_env(name, shell_path, Vec::new(), cwd, extra_env)
+            .unwrap_or_else(|| {
+                PathBuf::from(&shell_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "shell".to_string())
+            });
+        self.spawn_command_with_env(title, shell_path, Vec::new(), cwd, extra_env)
     }
 
     #[allow(clippy::too_many_arguments)]

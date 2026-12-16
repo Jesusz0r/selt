@@ -406,6 +406,19 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &response.usage,
             );
             self.last_turn_cost_usd = turn_cost.usd;
+            let status_usage = self.usage_tracker.format_status_usage(
+                total_in.unwrap_or(0),
+                usable_window,
+                turn_cost.usd,
+                &self.flip_tally,
+            );
+            let full_model = format!("{}/{}", self.config.provider.as_str(), self.config.model);
+            self.config.sidecar.emit_agent_settings(
+                Some(&full_model),
+                Some(self.config.effort.as_str()),
+                Some(&status_usage),
+                Some(self.config.permission_mode.as_str()),
+            );
 
             let asst_sseq = self.alloc_seq();
             let asst_msg = ReplayMessage {

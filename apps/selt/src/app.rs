@@ -696,10 +696,7 @@ impl AppState {
                 }
             }
         }
-        if self.previews.poll() {
-            changed = true;
-        }
-        if self.sync_preview_pixels() {
+        if self.previews.poll_detailed().state_changed || self.sync_preview_pixels() {
             changed = true;
         }
         if self.poll_cli_commands() {
@@ -712,7 +709,8 @@ impl AppState {
         if self.terminals.poll() {
             let active_root = self.active_root();
             let mut mutated = false;
-            for ev in self.terminals.take_sidecar_events() {
+            let sidecar_events = self.terminals.take_sidecar_events();
+            for ev in &sidecar_events {
                 if matches!(
                     ev.kind,
                     selt_runtime::sidecar::SidecarEventKind::ToolEnd {
@@ -727,15 +725,17 @@ impl AppState {
                     mutated = true;
                 }
                 self.timeline
-                    .record_sidecar_event(active_root.as_deref(), &ev);
-                self.handle_sidecar_workflow_event(&ev);
+                    .record_sidecar_event(active_root.as_deref(), ev);
+                self.handle_sidecar_workflow_event(ev);
             }
             if mutated {
                 self.verify
                     .invalidate_all("Agent edited files after the last verify run.");
             }
             self.apply_agent_edited_paths();
-            self.refresh_review_hunks();
+            if mutated || !sidecar_events.is_empty() {
+                self.refresh_review_hunks();
+            }
             self.sync_attention_and_notifications();
             changed = true;
         }

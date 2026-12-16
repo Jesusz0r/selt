@@ -770,11 +770,10 @@ impl AppState {
             Some(session_id),
             session_file,
         ) {
-            Ok(id) => {
+            Ok(_) => {
                 self.show_terminal = true;
                 self.active_pane = ActivePane::Terminal;
                 self.terminal_fullscreen = false;
-                self.status_message = Some(format!("Opened Agent · {id}"));
                 if persist_roster {
                     save_active_roster(self);
                 }

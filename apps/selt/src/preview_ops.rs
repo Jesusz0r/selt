@@ -5,8 +5,14 @@ use rune::TextEdit;
 use crate::app::AppState;
 
 impl AppState {
+    /// Synchronizes decoded Web Preview frames into Rune `Pixels` handles.
+    ///
+    /// Returns `true` only when a structural UI rebuild (`view()`) is needed
+    /// (new tab frame, frame dimensions changed, tab removed, or URL changed).
+    /// Same-size updates patch `Pixels` in-place via `Pixels::update_rects`, which
+    /// activates Rune's zero-rebuild pixels-only fast path and partial GPU upload.
     pub(crate) fn sync_preview_pixels(&mut self) -> bool {
-        let mut changed = false;
+        let mut need_rebuild = false;
         let active_id = self
             .previews
             .active_session()
@@ -17,14 +23,38 @@ impl AppState {
             if let Some(frame) = &session.frame
                 && self.preview_synced_gen.get(id).copied() != Some(frame.generation)
             {
+                let is_new = !self.preview_pixels.contains_key(id);
                 let pixels = self.preview_pixels.entry(id.clone()).or_default();
-                pixels.set(frame.width, frame.height, frame.rgba.clone());
+                let same_size = !is_new && pixels.size() == (frame.width, frame.height);
+                if same_size {
+                    if frame.dirty_rects.is_empty() {
+                        pixels.update_rects(
+                            frame.width,
+                            frame.height,
+                            &frame.rgba,
+                            &[[0, 0, frame.width, frame.height]],
+                        );
+                    } else {
+                        pixels.update_rects(
+                            frame.width,
+                            frame.height,
+                            &frame.rgba,
+                            &frame.dirty_rects,
+                        );
+                    }
+                } else {
+                    pixels.set(frame.width, frame.height, frame.rgba.clone());
+                    need_rebuild = true;
+                }
                 self.preview_synced_gen.insert(id.clone(), frame.generation);
-                changed = true;
             }
         }
+        let prev_len = self.preview_pixels.len();
         self.preview_pixels
             .retain(|id, _| self.previews.session_by_id(id).is_some());
+        if self.preview_pixels.len() != prev_len {
+            need_rebuild = true;
+        }
         self.preview_synced_gen
             .retain(|id, _| self.previews.session_by_id(id).is_some());
 
@@ -34,12 +64,14 @@ impl AppState {
                 if self.preview_synced_url.as_ref() != Some(&key) {
                     self.preview_url_input.text = url;
                     self.preview_synced_url = Some(key);
+                    need_rebuild = true;
                 }
             }
-        } else {
+        } else if self.preview_synced_url.is_some() {
             self.preview_synced_url = None;
+            need_rebuild = true;
         }
-        changed
+        need_rebuild
     }
 
     pub(crate) fn open_preview_url(&mut self, raw_url: &str) {

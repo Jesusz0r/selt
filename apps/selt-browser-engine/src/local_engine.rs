@@ -183,6 +183,7 @@ impl BrowserBackend for LocalHttpBackend {
                 page.doc.relayout(vw);
                 vec![page.render_frame_event(&preview_id)]
             }
+            BrowserEngineCommand::Resize { .. } | BrowserEngineCommand::Hover { .. } => Vec::new(),
             BrowserEngineCommand::PointerClick { preview_id, x, y } => {
                 let (picked, href, onclick, inspect) = {
                     let Some(page) = self.pages.get_mut(&preview_id) else {

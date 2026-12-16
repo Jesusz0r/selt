@@ -19,7 +19,9 @@ pub type PreviewStrHook<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 pub type PreviewPointerHook<S> = Rc<dyn Fn(&mut S, PreviewPointerPhase, i32, i32, u32, &mut Tx)>;
 pub type PreviewKeyHook<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
 pub type PreviewMenuHook<S> = Rc<dyn Fn(&mut S, f32, f32, &mut Tx)>;
-pub type PreviewWheelHook<S> = Rc<dyn Fn(&mut S, f32, &mut Tx)>;
+pub type PreviewWheelHook<S> = Rc<dyn Fn(&mut S, f32, f32, Option<(i32, i32)>, &mut Tx)>;
+pub type PreviewHoverHook<S> = Rc<dyn Fn(&mut S, Option<(i32, i32)>, &mut Tx)>;
+pub type PreviewLayoutHook<S> = Rc<dyn Fn(&mut S, [f32; 2], f32, &mut Tx)>;
 pub type PreviewDecisionHook<S> = Rc<dyn Fn(&mut S, HandoffDecision, &mut Tx)>;
 pub type PreviewEditMutHook<S> = Rc<dyn Fn(&mut S) -> &mut TextEdit>;
 
@@ -56,6 +58,8 @@ pub struct PreviewHooks<S: 'static> {
     pub on_canvas_key: PreviewKeyHook<S>,
     pub on_canvas_context_menu: PreviewMenuHook<S>,
     pub on_canvas_wheel: PreviewWheelHook<S>,
+    pub on_canvas_hover: PreviewHoverHook<S>,
+    pub on_canvas_layout: PreviewLayoutHook<S>,
     pub get_note_mut: PreviewEditMutHook<S>,
     pub on_toggle_include_errors: PreviewTxHook<S>,
     pub on_send_selection: PreviewTxHook<S>,
@@ -108,6 +112,57 @@ fn toolbar_btn<S: 'static>(
             .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx));
     }
     base
+}
+
+fn idle_btn<S: 'static>(
+    key: &'static str,
+    label: &str,
+    a11y_label: &'static str,
+    p: SeltPalette,
+    on_press: PreviewTxHook<S>,
+) -> El {
+    toolbar_btn(key, label, a11y_label, false, false, p, on_press)
+}
+
+fn note_input<S: 'static>(
+    key: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    edit: &TextEdit,
+    p: SeltPalette,
+    get_mut: PreviewEditMutHook<S>,
+) -> El {
+    text_input(edit, TextStyle::new(11.5, 400.0))
+        .key(key)
+        .label(label)
+        .single_line()
+        .align_y(Align::Center)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(28.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .color(p.text)
+        .placeholder(placeholder, p.text_dim)
+        .on_edit(move |s: &mut S| get_mut(s))
+}
+
+fn map_canvas_point(
+    canvas: [f32; 2],
+    frame: (u32, u32),
+    viewport: (u32, u32),
+    pt: [f32; 2],
+) -> Option<(i32, i32)> {
+    if frame.0 == 0 || frame.1 == 0 || canvas[0] <= 0.0 || canvas[1] <= 0.0 {
+        return None;
+    }
+    let [sx, sy] = SurfaceFit::Fit.source_point(SurfacePlace::default(), canvas, frame, pt)?;
+    Some((
+        (sx * viewport.0 as f32 / frame.0 as f32).round() as i32,
+        (sy * viewport.1 as f32 / frame.1 as f32).round() as i32,
+    ))
 }
 
 fn tab_host_label(url: &str) -> String {
@@ -208,30 +263,24 @@ pub fn web_preview_pane<S: 'static>(
         .gap(8.0)
         .fill(p.bg_panel)
         .child(tabs_scroll)
-        .child(toolbar_btn(
+        .child(idle_btn(
             "preview-new-tab",
             "+",
             "New preview tab",
-            false,
-            false,
             p,
             Rc::new(move |s: &mut S, tx: &mut Tx| on_new(s, "http://localhost:3000", tx)),
         ))
-        .child(toolbar_btn(
+        .child(idle_btn(
             "preview-switch-editor",
             "Editor",
             "Switch to code editor",
-            false,
-            false,
             p,
             on_switch_ed,
         ))
-        .child(toolbar_btn(
+        .child(idle_btn(
             "preview-minimize",
             "–",
             "Minimize preview",
-            false,
-            false,
             p,
             on_min,
         ));
@@ -479,26 +528,14 @@ pub fn web_preview_pane<S: 'static>(
                             .w_full()
                             .center_y()
                             .gap(6.0)
-                            .child(
-                                text_input(props.errors_note_edit, TextStyle::new(11.5, 400.0))
-                                    .key("preview-errors-note")
-                                    .label("Error note for terminal")
-                                    .single_line()
-                                    .align_y(Align::Center)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .h(28.0)
-                                    .px(8.0)
-                                    .radius(6.0)
-                                    .fill(p.bg)
-                                    .border(1.0, p.border)
-                                    .color(p.text)
-                                    .placeholder(
-                                        "Optional note before sending errors...",
-                                        p.text_dim,
-                                    )
-                                    .on_edit(move |s: &mut S| get_err_note(s)),
-                            )
+                            .child(note_input(
+                                "preview-errors-note",
+                                "Error note for terminal",
+                                "Optional note before sending errors...",
+                                props.errors_note_edit,
+                                p,
+                                get_err_note,
+                            ))
                             .child(toolbar_btn(
                                 "preview-send-errors",
                                 "Send to terminal",
@@ -585,23 +622,14 @@ pub fn web_preview_pane<S: 'static>(
                             .w_full()
                             .center_y()
                             .gap(6.0)
-                            .child(
-                                text_input(props.note_edit, TextStyle::new(11.5, 400.0))
-                                    .key("preview-selection-note")
-                                    .label("Selection note")
-                                    .single_line()
-                                    .align_y(Align::Center)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .h(28.0)
-                                    .px(8.0)
-                                    .radius(6.0)
-                                    .fill(p.bg)
-                                    .border(1.0, p.border)
-                                    .color(p.text)
-                                    .placeholder("Describe change for agent...", p.text_dim)
-                                    .on_edit(move |s: &mut S| get_note(s)),
-                            )
+                            .child(note_input(
+                                "preview-selection-note",
+                                "Selection note",
+                                "Describe change for agent...",
+                                props.note_edit,
+                                p,
+                                get_note,
+                            ))
                             .child(toolbar_btn(
                                 "preview-send-selection",
                                 "Send to terminal",
@@ -618,7 +646,11 @@ pub fn web_preview_pane<S: 'static>(
 
     // 6. Live viewport surface or empty state
     let stage = if let Some(session) = active {
-        let (vw, vh) = session.state.viewport.dimensions();
+        let is_desktop =
+            session.state.viewport == selt_shared::web_preview::WebPreviewViewport::Desktop;
+        let (vw, vh) = props
+            .previews
+            .logical_viewport_size(&session.state.preview_id);
         let (fw, fh) = session
             .frame
             .as_ref()
@@ -628,11 +660,15 @@ pub fn web_preview_pane<S: 'static>(
             let on_key = hooks.on_canvas_key.clone();
             let on_menu = hooks.on_canvas_context_menu.clone();
             let on_wheel = hooks.on_canvas_wheel.clone();
+            let on_hover_move = hooks.on_canvas_hover.clone();
+            let on_hover_leave = hooks.on_canvas_hover.clone();
+            let on_canvas_layout = hooks.on_canvas_layout.clone();
+            let [cw, ch] = props.previews.canvas_span();
             el().key("preview-stage")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .padding(8.0)
+                .padding(if is_desktop { 0.0 } else { 8.0 })
                 .center()
                 .fill(p.bg)
                 .child({
@@ -647,10 +683,14 @@ pub fn web_preview_pane<S: 'static>(
                         })
                         .w_full()
                         .h_full()
-                        .radius(6.0)
-                        .clip_rounded(6.0)
+                        .radius(if is_desktop { 0.0 } else { 6.0 })
+                        .clip_rounded(if is_desktop { 0.0 } else { 6.0 })
                         .border(
-                            1.0,
+                            if is_desktop && !session.state.inspect {
+                                0.0
+                            } else {
+                                1.0
+                            },
                             if session.state.inspect {
                                 p.accent
                             } else {
@@ -659,7 +699,7 @@ pub fn web_preview_pane<S: 'static>(
                         )
                         .pixels_fit(pixels, SurfaceFit::Fit)
                         .on_drag(move |s: &mut S, drag, tx| {
-                            if drag.cancelled() || fw == 0 || fh == 0 {
+                            if drag.cancelled() {
                                 return;
                             }
                             let phase = match drag.phase {
@@ -667,23 +707,41 @@ pub fn web_preview_pane<S: 'static>(
                                 Phase::Move => PreviewPointerPhase::Move,
                                 Phase::Up => PreviewPointerPhase::Up,
                             };
-                            if let Some([sx, sy]) = SurfaceFit::Fit.source_point(
-                                SurfacePlace::default(),
+                            if let Some((vx, vy)) = map_canvas_point(
                                 [drag.w, drag.h],
                                 (fw, fh),
+                                (vw, vh),
                                 [drag.x, drag.y],
                             ) {
-                                let vx = (sx * vw as f32 / fw as f32).round() as i32;
-                                let vy = (sy * vh as f32 / fh as f32).round() as i32;
                                 on_pointer(s, phase, vx, vy, drag.clicks, tx);
+                            }
+                        })
+                        .on_pointer_move_local(move |s: &mut S, ev, tx| {
+                            if ev.pressing {
+                                return;
+                            }
+                            if let Some(pt) =
+                                map_canvas_point([ev.w, ev.h], (fw, fh), (vw, vh), [ev.x, ev.y])
+                            {
+                                on_hover_move(s, Some(pt), tx);
+                            }
+                        })
+                        .on_hover_change(move |s: &mut S, over, tx| {
+                            if !over {
+                                on_hover_leave(s, None, tx);
                             }
                         })
                         .on_key(move |s: &mut S, ev, tx| on_key(s, ev, tx))
                         .on_secondary_press(move |s: &mut S, press, tx| {
                             on_menu(s, press.x, press.y, tx);
                         })
+                        .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx: &mut Tx| {
+                            let scale = tx.scale();
+                            on_canvas_layout(s, [rect[2], rect[3]], scale, tx);
+                        })
                         .on_wheel(move |s: &mut S, ev, tx| {
-                            on_wheel(s, ev.dy, tx);
+                            let pos = map_canvas_point([cw, ch], (fw, fh), (vw, vh), [ev.x, ev.y]);
+                            on_wheel(s, ev.dx, ev.dy, pos, tx);
                             true
                         });
                     if session.state.inspect
@@ -729,23 +787,19 @@ pub fn web_preview_pane<S: 'static>(
                 row()
                     .center_y()
                     .gap(8.0)
-                    .child(toolbar_btn(
+                    .child(idle_btn(
                         "preview-quick-3000",
                         "localhost:3000",
                         "Open localhost:3000",
-                        false,
-                        false,
                         p,
                         Rc::new(move |s: &mut S, tx: &mut Tx| {
                             on_3000(s, "http://localhost:3000", tx)
                         }),
                     ))
-                    .child(toolbar_btn(
+                    .child(idle_btn(
                         "preview-quick-5173",
                         "localhost:5173",
                         "Open localhost:5173",
-                        false,
-                        false,
                         p,
                         Rc::new(move |s: &mut S, tx: &mut Tx| {
                             on_5173(s, "http://localhost:5173", tx)

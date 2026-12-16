@@ -1,10 +1,11 @@
 //! Resizable workbench dividers, split wrappers, and statusbar restore pills.
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Cursor, El, Phase, col, el, row, spacer, text};
+use rune::{Cursor, El, Phase, col, el, row, text};
 use selt_runtime::verify::VerifyState;
+use selt_terminal::state::TerminalTabKind;
 
-use crate::app::{ActivePane, AppState, ToastNotice};
+use crate::app::{AppState, ToastNotice};
 use crate::theme::SeltPalette;
 
 pub(crate) fn explorer_divider(p: SeltPalette) -> El {
@@ -114,57 +115,31 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
             p,
             |s| s.terminal_fullscreen = false,
         ));
-    } else {
-        if !state.show_explorer {
-            left = left.child(restore_btn(
-                "restore-explorer",
-                "Files",
-                "Show files drawer",
-                p,
-                |s| s.show_explorer = true,
-            ));
-        }
-        if !state.show_terminal {
-            left = left.child(restore_btn(
-                "restore-terminal",
-                "Terminal",
-                "Show terminal pane",
-                p,
-                |s| s.show_terminal = true,
-            ));
-        }
-        if !state.show_editor && !state.show_preview {
-            left = left.child(restore_btn(
-                "restore-editor",
-                "Editor",
-                "Show editor pane",
-                p,
-                |s| s.show_editor = true,
-            ));
-            if state.previews.active_session().is_some() {
-                left = left.child(restore_btn(
-                    "restore-preview",
-                    "Preview",
-                    "Show web preview pane",
-                    p,
-                    |s| {
-                        s.show_preview = true;
-                        s.active_pane = ActivePane::Preview;
-                    },
-                ));
-            }
-        }
+    } else if !state.show_terminal {
+        left = left.child(restore_btn(
+            "restore-terminal",
+            "Terminal",
+            "Show terminal pane",
+            p,
+            |s| s.show_terminal = true,
+        ));
     }
 
-    let cwd_or_status = state.status_message.clone().unwrap_or_else(|| {
-        state
-            .workspace
-            .active_project()
-            .map(|proj| proj.root.to_string_lossy().to_string())
-            .unwrap_or_else(|| "No folder open".to_string())
-    });
+    let cwd_text = state
+        .workspace
+        .active_project()
+        .map(|proj| proj.root.to_string_lossy().to_string())
+        .unwrap_or_default();
 
-    left = left.child(text(cwd_or_status).font(mono).color(p.text_dim).truncate());
+    if !cwd_text.is_empty() {
+        left = left.child(
+            text(cwd_text)
+                .key("status-cwd")
+                .font(mono)
+                .color(p.text_dim)
+                .truncate(),
+        );
+    }
 
     let working = state.terminals.activity.working_count();
     let attention = state.terminals.activity.attention_items().len();
@@ -183,147 +158,75 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
         p.text_dim
     };
 
-    let verify_state = state
-        .terminals
-        .active_tab()
-        .map(|t| state.verify.info_for(&t.id).state)
-        .unwrap_or(VerifyState::Untested);
-    let (checks_label, checks_color) = match verify_state {
-        VerifyState::Pass => ("Checks ✓", p.green),
-        VerifyState::Fail | VerifyState::Timeout => ("Checks ✗", p.red),
-        VerifyState::Running => ("Checks ⟳", p.accent),
-        VerifyState::Stale => ("Checks !", p.yellow),
-        VerifyState::Untested | VerifyState::Cancelled => ("Checks", p.text_dim),
-    };
-    let checks_btn = el()
-        .key("status-checks-btn")
-        .role("button")
-        .label("Open Checks")
-        .focusable(true)
-        .h(18.0)
-        .px(space::S2)
-        .center()
-        .radius(5.0)
-        .fill(if state.checks_ui.open {
-            p.bg_raised
-        } else {
-            p.bg_panel
-        })
-        .hover(p.bg_raised)
-        .border(
-            1.0,
-            if state.checks_ui.open {
-                p.accent
-            } else {
-                p.border
-            },
-        )
-        .on_press(|s: &mut AppState| s.open_checks_panel())
-        .child(
-            text(checks_label)
-                .font(type_::LABEL)
-                .color(checks_color)
-                .a11y_hidden(),
-        );
+    let active_tab = state.terminals.active_tab();
+    let active_is_agent =
+        active_tab.is_some_and(|t| matches!(t.kind, TerminalTabKind::Agent { .. }));
 
-    let wl_count = state
-        .active_root()
-        .map(|r| state.worldlines.comparisons_for_project(&r).len())
-        .unwrap_or(0);
-    let wl_label = if wl_count > 0 {
-        format!("Worldlines ({wl_count})")
-    } else {
-        "Worldlines".to_string()
-    };
-    let wl_btn = el()
-        .key("status-worldlines-btn")
-        .role("button")
-        .label("Open Worldlines")
-        .focusable(true)
-        .h(18.0)
-        .px(space::S2)
-        .center()
-        .radius(5.0)
-        .fill(if state.worldlines_ui.open {
-            p.bg_raised
-        } else {
-            p.bg_panel
-        })
-        .hover(p.bg_raised)
-        .border(
-            1.0,
-            if state.worldlines_ui.open || wl_count > 0 {
-                p.accent
-            } else {
-                p.border
-            },
-        )
-        .on_press(|s: &mut AppState| s.open_worldlines_panel())
-        .child(
-            text(wl_label)
-                .font(type_::LABEL)
-                .color(if wl_count > 0 || state.worldlines_ui.open {
-                    p.accent
-                } else {
-                    p.text_dim
-                })
-                .a11y_hidden(),
+    if active_is_agent && state.workspace.active_project().is_some() {
+        let verify_state = active_tab
+            .map(|t| state.verify.info_for(&t.id).state)
+            .unwrap_or(VerifyState::Untested);
+        let (verify_label, verify_color) = match verify_state {
+            VerifyState::Pass => ("✓ Verify", p.green),
+            VerifyState::Fail | VerifyState::Timeout => ("✗ Verify", p.red),
+            VerifyState::Running => ("⟳ Verify", p.accent),
+            VerifyState::Stale => ("! Verify", p.yellow),
+            VerifyState::Untested | VerifyState::Cancelled => ("Verify", p.text_dim),
+        };
+        left = left.child(
+            el().key("status-verify-btn")
+                .role("button")
+                .label("Run Verify")
+                .focusable(true)
+                .h(18.0)
+                .px(space::S2)
+                .center()
+                .radius(5.0)
+                .fill(p.bg_panel)
+                .hover(p.bg_raised)
+                .border(1.0, p.border)
+                .on_press(|s: &mut AppState| s.run_verify_for_active_terminal())
+                .child(
+                    text(verify_label)
+                        .font(type_::LABEL)
+                        .color(verify_color)
+                        .a11y_hidden(),
+                ),
         );
+    }
 
-    let plan_count = state.plan_board_ui.tasks.len();
-    let plan_label = if plan_count > 0 {
-        format!("Plan ({plan_count})")
-    } else {
-        "Plan".to_string()
-    };
-    let plan_btn = el()
-        .key("status-plan-btn")
-        .role("button")
-        .label("Open Plan Board")
-        .focusable(true)
-        .h(18.0)
-        .px(space::S2)
-        .center()
-        .radius(5.0)
-        .fill(if state.plan_board_ui.open {
-            p.bg_raised
-        } else {
-            p.bg_panel
-        })
-        .hover(p.bg_raised)
-        .border(
-            1.0,
-            if state.plan_board_ui.open || plan_count > 0 {
-                p.accent
-            } else {
-                p.border
-            },
-        )
-        .on_press(|s: &mut AppState| s.open_plan_board_panel())
-        .child(
-            text(plan_label)
-                .font(type_::LABEL)
-                .color(if plan_count > 0 || state.plan_board_ui.open {
-                    p.accent
-                } else {
-                    p.text_dim
-                })
-                .a11y_hidden(),
-        );
+    let usage_line = active_tab
+        .filter(|t| matches!(t.kind, TerminalTabKind::Agent { .. }))
+        .and_then(|t| state.terminals.activity.activity_for(&t.id))
+        .and_then(|a| a.usage.as_deref())
+        .filter(|u| !u.trim().is_empty())
+        .map(ToString::to_string);
 
-    row()
+    let mut bar = row()
         .key("status-bar")
         .w_full()
         .h(24.0)
         .px(6.0)
         .center_y()
         .gap(10.0)
-        .child(left)
-        .child(spacer())
-        .child(plan_btn)
-        .child(wl_btn)
-        .child(checks_btn)
-        .child(text(activity_label).font(mono).color(activity_color))
+        .child(left);
+
+    if let Some(usage) = usage_line {
+        bar = bar.child(
+            text(usage)
+                .key("status-usage")
+                .font(mono)
+                .color(p.text_dim)
+                .truncate(),
+        );
+    }
+
+    bar.child(
+        text(activity_label)
+            .key("status-state")
+            .font(mono)
+            .color(activity_color),
+    )
 }
 
 pub(crate) fn notification_toast(

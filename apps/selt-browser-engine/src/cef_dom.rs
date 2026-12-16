@@ -490,9 +490,12 @@ pub(crate) fn build_pick_at_js(x: i32, y: i32) -> String {
         r#"JSON.stringify((function(){{
 {JS_HELPERS}
 let ov = document.getElementById('__selt_inspect_overlay__');
+const lbl = document.getElementById('__selt_inspect_label__');
 if (ov) ov.style.display = 'none';
+if (lbl) lbl.style.display = 'none';
 const el = deepElementFromPoint({x}, {y}) || document.body || document.documentElement;
 if (ov) ov.style.display = 'block';
+if (lbl) lbl.style.display = 'block';
 if (!el) return {{ ok: false, error: 'No element at point' }};
 const rect = rectObj(el);
 if (!ov) {{
@@ -501,8 +504,9 @@ if (!ov) {{
   ov.style.position = 'fixed';
   ov.style.pointerEvents = 'none';
   ov.style.zIndex = '2147483647';
-  ov.style.border = '2px solid #4c8bf5';
-  ov.style.background = 'rgba(76, 139, 245, 0.14)';
+  ov.style.border = '2px solid #e8a849';
+  ov.style.background = 'rgba(232, 168, 73, 0.16)';
+  ov.style.borderRadius = '2px';
   ov.style.boxSizing = 'border-box';
   (document.documentElement || document.body).appendChild(ov);
 }}
@@ -525,17 +529,138 @@ return {{
     )
 }
 
-pub(crate) const CLEAR_INSPECT_OVERLAY_JS: &str = "(function(){ const ov = document.getElementById('__selt_inspect_overlay__'); if (ov) ov.remove(); })()";
+pub(crate) const INSTALL_INSPECT_HOVER_JS: &str = r#"(function(){
+if (window.__seltHoverHighlight) return;
+let lastEl = null, lastKey = '';
+window.__seltHoverHighlight = function(x, y) {
+  let ov = document.getElementById('__selt_inspect_overlay__');
+  let lbl = document.getElementById('__selt_inspect_label__');
+  if (ov) ov.style.display = 'none';
+  if (lbl) lbl.style.display = 'none';
+  let el = document.elementFromPoint(x, y);
+  let ox = 0, oy = 0;
+  for (let d = 0; d < 8 && el; d++) {
+    if (el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x - ox, y - oy);
+      if (inner && inner !== el) { el = inner; continue; }
+    }
+    if ((el.tagName || '').toLowerCase() === 'iframe') {
+      try {
+        if (el.contentDocument) {
+          const ir = el.getBoundingClientRect();
+          const inner = el.contentDocument.elementFromPoint(x - ox - ir.left, y - oy - ir.top);
+          if (inner) { ox += ir.left; oy += ir.top; el = inner; continue; }
+        }
+      } catch (_) {}
+    }
+    break;
+  }
+  if (!el || el === document.documentElement) {
+    lastEl = null; lastKey = '';
+    if (ov) ov.style.display = 'none';
+    if (lbl) lbl.style.display = 'none';
+    return;
+  }
+  const r = el.getBoundingClientRect();
+  const rx = Math.round(r.left + ox);
+  const ry = Math.round(r.top + oy);
+  const rw = Math.max(2, Math.round(r.width));
+  const rh = Math.max(2, Math.round(r.height));
+  const key = rx + ',' + ry + ',' + rw + ',' + rh;
+  if (ov && lbl && el === lastEl && key === lastKey) {
+    ov.style.display = 'block';
+    lbl.style.display = 'block';
+    return;
+  }
+  lastEl = el; lastKey = key;
+  const host = document.documentElement || document.body;
+  if (!host) return;
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = '__selt_inspect_overlay__';
+    ov.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #e8a849;background:rgba(232,168,73,0.16);border-radius:2px;box-sizing:border-box;margin:0;padding:0;';
+    host.appendChild(ov);
+  }
+  ov.style.display = 'block';
+  ov.style.left = rx + 'px';
+  ov.style.top = ry + 'px';
+  ov.style.width = rw + 'px';
+  ov.style.height = rh + 'px';
+  if (!lbl) {
+    lbl = document.createElement('div');
+    lbl.id = '__selt_inspect_label__';
+    lbl.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;background:#141720;color:#e8a849;border:1px solid #e8a849;border-radius:4px;padding:2px 6px;font:600 11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap;max-width:340px;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgba(0,0,0,0.45);margin:0;';
+    host.appendChild(lbl);
+  }
+  const tag = (el.tagName || 'el').toLowerCase();
+  const idPart = el.id ? ('#' + el.id) : '';
+  const clsList = typeof el.className === 'string'
+    ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(c => '.' + c).join('')
+    : '';
+  lbl.textContent = tag + idPart + clsList + ' · ' + rw + '×' + rh;
+  lbl.style.display = 'block';
+  const topPos = ry >= 26 ? (ry - 24) : Math.min(window.innerHeight - 24, ry + rh + 4);
+  const leftPos = Math.max(4, Math.min(rx, Math.max(4, window.innerWidth - 220)));
+  lbl.style.left = leftPos + 'px';
+  lbl.style.top = Math.max(4, topPos) + 'px';
+};
+})()"#;
+
+pub(crate) fn build_hover_call_js(x: i32, y: i32) -> String {
+    format!("window.__seltHoverHighlight&&window.__seltHoverHighlight({x},{y})")
+}
+
+pub(crate) const CLEAR_INSPECT_OVERLAY_JS: &str = "(function(){ const ov = document.getElementById('__selt_inspect_overlay__'); if (ov) ov.remove(); const lbl = document.getElementById('__selt_inspect_label__'); if (lbl) lbl.remove(); })()";
 
 /// Converts a CEF BGRA8 pixel buffer to tightly packed RGBA8 bytes.
 pub(crate) fn bgra_to_rgba_into(bgra: &[u8], out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(bgra.len());
-    for px in bgra.as_chunks::<4>().0 {
-        out.push(px[2]);
-        out.push(px[1]);
-        out.push(px[0]);
-        out.push(px[3]);
+    let n = bgra.len() & !3;
+    out.resize(n, 0);
+    for (src, dst) in bgra[..n].chunks_exact(4).zip(out[..n].chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+}
+
+/// Converts only the listed `[x, y, w, h]` dirty rectangles from BGRA8 to RGBA8 in-place.
+pub(crate) fn bgra_to_rgba_rects(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    rects: &[[u32; 4]],
+    out: &mut [u8],
+) {
+    let row_bytes = (width as usize).saturating_mul(4);
+    let total = row_bytes.saturating_mul(height as usize);
+    if row_bytes == 0 || bgra.len() < total || out.len() < total {
+        return;
+    }
+    for &[rx, ry, rw, rh] in rects {
+        if rw == 0 || rh == 0 || rx >= width || ry >= height {
+            continue;
+        }
+        let x0 = rx as usize;
+        let y0 = ry as usize;
+        let x1 = rx.saturating_add(rw).min(width) as usize;
+        let y1 = ry.saturating_add(rh).min(height) as usize;
+        let span = (x1 - x0) * 4;
+        if span == 0 {
+            continue;
+        }
+        for y in y0..y1 {
+            let off = y * row_bytes + x0 * 4;
+            for (src, dst) in bgra[off..off + span]
+                .chunks_exact(4)
+                .zip(out[off..off + span].chunks_exact_mut(4))
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
+        }
     }
 }
 

@@ -275,7 +275,7 @@ fn engine_fans_in_settled_subagent_results_and_tui_renders_sub_badge() {
     });
     app.apply_engine_event(&EngineEvent::SubagentCount(2));
     let frame = render_frame(&app, 120, 20);
-    assert!(frame.contains("[2 sub]"));
+    assert!(frame.contains("2 sub"));
 
     let _ = fs::remove_dir_all(&dir);
 }

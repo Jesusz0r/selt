@@ -309,6 +309,20 @@ pub enum BrowserEngineCommand {
         preview_id: String,
         viewport: WebPreviewViewport,
     },
+    Resize {
+        preview_id: String,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        scale_millis: Option<u32>,
+    },
+    Hover {
+        preview_id: String,
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        leave: bool,
+    },
     PointerClick {
         preview_id: String,
         x: i32,
@@ -333,6 +347,10 @@ pub enum BrowserEngineCommand {
         preview_id: String,
         dx: i32,
         dy: i32,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
     },
     SetInspect {
         preview_id: String,
@@ -381,6 +399,16 @@ pub enum BrowserEngineEvent {
         width: u32,
         height: u32,
         rgba_b64: String,
+    },
+    /// Raw RGBA frame stored in an ephemeral double-buffered mmap/temp file (zero Base64/JSON overhead).
+    /// When `dirty_rects` is non-empty, only those `[x, y, w, h]` texel rects changed since the previous frame.
+    FrameFile {
+        preview_id: String,
+        width: u32,
+        height: u32,
+        path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dirty_rects: Vec<[u32; 4]>,
     },
     ConsoleLog {
         preview_id: String,

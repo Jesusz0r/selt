@@ -25,6 +25,9 @@ pub struct TerminalActivity {
     pub pending_intervention_id: Option<String>,
     pub consecutive_tool_failures: u32,
     pub run_active: bool,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
+    pub usage: Option<String>,
 }
 
 impl TerminalActivity {
@@ -37,6 +40,9 @@ impl TerminalActivity {
             pending_intervention_id: None,
             consecutive_tool_failures: 0,
             run_active: false,
+            model: None,
+            thinking_level: None,
+            usage: None,
         }
     }
 }
@@ -133,6 +139,21 @@ impl ActivityReducer {
                 entry.blocked_reason = None;
                 entry.pending_intervention_id = None;
                 entry.consecutive_tool_failures = 0;
+            }
+            SidecarEventKind::AgentSettings {
+                model,
+                thinking_level,
+                usage,
+            } => {
+                if model.is_some() {
+                    entry.model = model.clone();
+                }
+                if thinking_level.is_some() {
+                    entry.thinking_level = thinking_level.clone();
+                }
+                if usage.is_some() {
+                    entry.usage = usage.clone();
+                }
             }
             SidecarEventKind::SubagentSpawn { .. }
             | SidecarEventKind::SubagentCancel { .. }

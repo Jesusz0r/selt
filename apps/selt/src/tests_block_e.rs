@@ -273,13 +273,46 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
     assert!(!rt.state.activity_ui.confirm_clear_files);
     assert_eq!(rt.state.timeline.modified_count(&tid), 0);
 
-    // Checks & Plan tabs switch cleanly.
+    // Checks, Plan & Worldlines tabs live in the terminal footer (not the global status bar).
+    assert!(rt.presented("status-plan-btn").is_none());
+    assert!(rt.presented("status-worldlines-btn").is_none());
+    assert!(rt.presented("status-checks-btn").is_none());
+
     rt.click("activity-tab-checks");
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("activity-checks-bar").is_some());
     rt.click("activity-tab-plan");
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("activity-plan-bar").is_some());
+    rt.click("activity-tab-worldlines");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("activity-worldlines-bar").is_some());
+
+    // Global status bar hides usage for plain shells, and renders live token/cache usage for agents.
+    rt.update(|s, _| {
+        s.terminals.activity.apply_sidecar_event(&SidecarEvent {
+            terminal_id: tid.clone(),
+            generation: 1,
+            kind: SidecarEventKind::AgentSettings {
+                model: Some("openai/gpt-5.4".into()),
+                thinking_level: Some("medium".into()),
+                usage: Some("tokens 12.4k in/1.8k out · cache last 94% · context ~24.2k/272k 9% · last $0.0042".into()),
+            },
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("status-usage").is_none());
+
+    rt.update(|s, _| {
+        if let Some(tab) = s.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+            tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                session_id: None,
+                session_file: None,
+            };
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("status-usage").is_some());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

@@ -226,6 +226,18 @@ fn send_native_notification(title: &str, body: &str) {
 }
 
 impl AppState {
+    /// True when the user is currently viewing and focused on `terminal_id`.
+    pub(crate) fn is_terminal_focused(&self, terminal_id: &str) -> bool {
+        self.window_focused
+            && self.show_terminal
+            && !self.settings_open
+            && !self.palette.open
+            && self
+                .terminals
+                .active_tab()
+                .is_some_and(|t| t.id == terminal_id && t.project_key == self.active_project_key())
+    }
+
     pub(crate) fn sync_attention_and_notifications(&mut self) {
         let entries = collect_attention_entries(self);
         let mut live_keys = HashSet::new();
@@ -239,7 +251,7 @@ impl AppState {
                     AttentionKind::VerifyFailed => self.prefs.notify_on_verify,
                     AttentionKind::PlanAttention => self.prefs.notify_on_task_done,
                 };
-                if allow {
+                if allow && !self.is_terminal_focused(&entry.terminal_id) {
                     newest_toast = Some(ToastNotice {
                         terminal_id: entry.terminal_id.clone(),
                         summary: format!("{}: {}", entry.title, entry.summary),
@@ -259,6 +271,11 @@ impl AppState {
 
         // Detect clean agent run completions (`Working` -> `Idle`) for `notify_on_task_done`.
         let mut currently_working = HashSet::new();
+        let active_focused_id = self
+            .terminals
+            .active_tab()
+            .filter(|t| self.is_terminal_focused(&t.id))
+            .map(|t| t.id.clone());
         for tab in &self.terminals.tabs {
             if let Some(act) = self.terminals.activity.activity_for(&tab.id) {
                 if act.status == ActivityStatus::Working {
@@ -266,6 +283,7 @@ impl AppState {
                 } else if act.status == ActivityStatus::Idle
                     && self.previously_working_terminals.contains(&tab.id)
                     && self.prefs.notify_on_task_done
+                    && active_focused_id.as_deref() != Some(tab.id.as_str())
                 {
                     let key = format!("done::{}", tab.id);
                     let summary = format!("{} finished its turn", tab.title);
@@ -288,20 +306,22 @@ impl AppState {
 
         if let Some(notice) = newest_toast {
             self.toast_notice = Some(notice);
-        } else if let Some(cur) = &self.toast_notice
-            && !entries
+        } else if let Some(cur) = &self.toast_notice {
+            if self.is_terminal_focused(&cur.terminal_id) {
+                self.toast_notice = None;
+            } else if !entries
                 .iter()
                 .any(|e| e.terminal_id == cur.terminal_id && cur.summary.contains(&e.summary))
-        {
-            // Keep task-done toasts until dismissed; clear resolved blocked/verify toasts.
-            if !cur.summary.ends_with("finished its turn") {
+                && !cur.summary.ends_with("finished its turn")
+            {
+                // Keep task-done toasts until dismissed; clear resolved blocked/verify toasts.
                 self.toast_notice = None;
             }
         }
     }
 
     pub(crate) fn notify_verify_finished(&mut self, terminal_id: &str) {
-        if !self.prefs.notify_on_verify {
+        if !self.prefs.notify_on_verify || self.is_terminal_focused(terminal_id) {
             return;
         }
         let info = self.verify.info_for(terminal_id);

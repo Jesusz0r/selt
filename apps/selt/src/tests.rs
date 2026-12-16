@@ -68,8 +68,8 @@ fn default_layout_renders_projects_and_terminal_only() {
     assert!(rt.find("explorer-divider").is_none());
     assert!(rt.find("editor-pane").is_none());
     assert!(rt.find("main-split-divider").is_none());
-    assert!(rt.presented("restore-explorer").is_some());
-    assert!(rt.presented("restore-editor").is_some());
+    assert!(rt.find("restore-explorer").is_none());
+    assert!(rt.find("restore-editor").is_none());
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn toggle_and_restore_files_preserves_project_rail() {
     assert!(rt.find("files-panel").is_none());
     assert!(rt.find("explorer-divider").is_none());
 
-    rt.click("restore-explorer");
+    rt.click("toggle-explorer");
     assert!(rt.state.show_explorer);
     assert!(rt.presented("project-rail").is_some());
     assert!(rt.presented("files-panel").is_some());
@@ -122,9 +122,9 @@ fn minimize_and_restore_editor_and_terminal_panes() {
     assert!(!rt.state.show_editor);
     assert!(rt.find("editor-pane").is_none());
     assert!(rt.find("main-split-divider").is_none());
-    assert!(rt.presented("restore-editor").is_some());
+    assert!(rt.find("restore-editor").is_none());
 
-    rt.click("restore-editor");
+    rt.click("topbar-toggle-editor");
     assert!(rt.state.show_editor);
     assert!(rt.presented("editor-pane").is_some());
     assert!(rt.presented("main-split-divider").is_some());

@@ -89,11 +89,14 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
         }),
         on_toggle_attention: Rc::new(|s, tx| s.run_command("attention", tx)),
         on_focus_attention_terminal: Rc::new(|s, tid, _| s.focus_attention_terminal(&tid)),
-        on_toggle_preview: Rc::new(|s, _| {
-            s.terminal_fullscreen = false;
-            s.show_preview = !s.show_preview;
-            if !s.show_preview && !s.show_editor && !s.show_terminal {
-                s.show_terminal = true;
+        on_toggle_preview: Rc::new(|s, tx| {
+            if s.show_preview {
+                s.show_preview = false;
+                if !s.show_editor && !s.show_terminal {
+                    s.show_terminal = true;
+                }
+            } else {
+                s.run_command("open-web-preview", tx);
             }
         }),
         on_toggle_editor: Rc::new(|s, tx| s.run_command("toggle-editor", tx)),
@@ -171,6 +174,7 @@ pub(crate) fn editor_hooks() -> EditorHooks<AppState> {
             ));
         }),
         on_toggle_wrap: Rc::new(|s, _| s.update_prefs(|p| p.word_wrap = !p.word_wrap)),
+        on_open_preview: Rc::new(|s, tx| s.run_command("open-web-preview", tx)),
         on_minimize: Rc::new(|s, _| s.minimize_editor()),
     }
 }
@@ -518,14 +522,50 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                 ));
             }
         }),
-        on_canvas_wheel: Rc::new(|s, dy, _| {
+        on_canvas_wheel: Rc::new(|s, dx, dy, pos, _| {
             if let Some(id) = s
                 .previews
                 .active_session()
                 .map(|p| p.state.preview_id.clone())
             {
-                let step = (dy * 40.0).round() as i32;
-                let _ = s.previews.scroll(&id, 0, step);
+                // Rune wheel deltas are in pixels where +dy scrolls up; BrowserEngineCommand::Scroll uses +dy = down.
+                let scroll_dx = (-dx * 1.5).round() as i32;
+                let scroll_dy = (-dy * 1.5).round() as i32;
+                if scroll_dx != 0 || scroll_dy != 0 {
+                    let (x, y) = pos.map_or((None, None), |(px, py)| (Some(px), Some(py)));
+                    let _ = s.previews.scroll_at(&id, scroll_dx, scroll_dy, x, y);
+                }
+            }
+        }),
+        on_canvas_hover: Rc::new(|s, pos, tx| {
+            tx.live_only();
+            if let Some(id) = s
+                .previews
+                .active_session()
+                .map(|p| p.state.preview_id.clone())
+            {
+                match pos {
+                    Some((x, y)) => {
+                        let _ = s.previews.hover_at(&id, x, y, false);
+                    }
+                    None => {
+                        let _ = s.previews.hover_at(&id, 0, 0, true);
+                    }
+                }
+            }
+        }),
+        on_canvas_layout: Rc::new(|s, span, scale, tx| {
+            let prev = s.previews.canvas_span();
+            s.previews.set_canvas_span(span);
+            if span[0] >= 100.0 && span[1] >= 100.0 {
+                s.previews.resize_active_to_canvas(
+                    span[0].round() as u32,
+                    span[1].round() as u32,
+                    scale,
+                );
+            }
+            if (prev[0] - span[0]).abs() < 1.0 && (prev[1] - span[1]).abs() < 1.0 {
+                tx.live_only();
             }
         }),
         get_note_mut: Rc::new(|s| &mut s.preview_note_input),

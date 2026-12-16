@@ -25,6 +25,7 @@ mod plan_board_panel;
 mod plan_board_workers;
 mod preview;
 mod preview_ops;
+mod project_rail;
 mod review_diff;
 mod review_panel;
 mod scenes;
@@ -77,7 +78,7 @@ use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, row};
 use selt_editor::view::editor_pane;
 use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
-use selt_terminal::view::terminal_pane;
+use selt_terminal::view::terminal_pane_with_footer;
 
 use activity_pane::activity_pane;
 use app::{ActivePane, AppState};
@@ -183,22 +184,17 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     let term_el = if state.show_terminal || state.terminal_fullscreen {
-        let pane = terminal_pane(state, state.prefs.theme, &terminal_hooks());
-        if !state.terminal_fullscreen
-            && let Some(strip) = activity_pane(state, p)
-        {
-            Some(
-                col()
-                    .w_full()
-                    .h_full()
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .child(col().w_full().grow(1.0).min_h(0.0).child(pane))
-                    .child(strip),
-            )
+        let footer = if state.terminal_fullscreen {
+            None
         } else {
-            Some(pane)
-        }
+            activity_pane(state, p)
+        };
+        Some(terminal_pane_with_footer(
+            state,
+            state.prefs.theme,
+            &terminal_hooks(),
+            footer,
+        ))
     } else {
         None
     };
