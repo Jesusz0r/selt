@@ -616,7 +616,12 @@ pub(crate) const CLEAR_INSPECT_OVERLAY_JS: &str = "(function(){ const ov = docum
 pub(crate) fn bgra_to_rgba_into(bgra: &[u8], out: &mut Vec<u8>) {
     let n = bgra.len() & !3;
     out.resize(n, 0);
-    for (src, dst) in bgra[..n].chunks_exact(4).zip(out[..n].chunks_exact_mut(4)) {
+    for (src, dst) in bgra[..n]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out[..n].as_chunks_mut::<4>().0.iter_mut())
+    {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
@@ -652,8 +657,10 @@ pub(crate) fn bgra_to_rgba_rects(
         for y in y0..y1 {
             let off = y * row_bytes + x0 * 4;
             for (src, dst) in bgra[off..off + span]
-                .chunks_exact(4)
-                .zip(out[off..off + span].chunks_exact_mut(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out[off..off + span].as_chunks_mut::<4>().0.iter_mut())
             {
                 dst[0] = src[2];
                 dst[1] = src[1];

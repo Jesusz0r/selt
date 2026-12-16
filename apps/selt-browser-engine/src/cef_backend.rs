@@ -801,14 +801,14 @@ fn handle_dom_action(
 }
 
 pub(crate) fn run_cef_main() -> io::Result<()> {
+    #[cfg(target_os = "macos")]
     let exe = std::env::current_exe()?;
+    #[cfg(target_os = "macos")]
     let is_helper = std::env::args().any(|a| a.starts_with("--type="));
 
     #[cfg(target_os = "macos")]
     let (_fw_guard, fallback_fw_dir) =
         crate::cef_mac::FrameworkGuard::load(&exe, is_helper).map_err(io::Error::other)?;
-    #[cfg(not(target_os = "macos"))]
-    let _fallback_fw_dir: Option<PathBuf> = None;
 
     let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();

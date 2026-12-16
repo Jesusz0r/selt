@@ -57,17 +57,35 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install Linux graphics/windowing build dependencies
+      - name: Install Linux graphics/windowing and CEF build dependencies
         if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
-            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libvulkan-dev
+            cmake pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libvulkan-dev \
+            libglib2.0-dev libnss3-dev libatk1.0-dev libatk-bridge2.0-dev \
+            libcups2-dev libdrm-dev libgbm-dev libasound2-dev libpango1.0-dev \
+            libcairo2-dev libxcomposite-dev libxdamage-dev libxfixes-dev
       - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # v1.2.0
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2.9.2
         with:
           shared-key: ${{ matrix.os }}-${{ runner.arch }}
+      - name: Cache CEF runtime
+        id: cef-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.local/share/cef
+            ~/.cargo/bin/export-cef-dir
+          key: cef-158.1.1-158.0.7-${{ matrix.os }}-${{ runner.arch }}
+      - name: Install and export CEF runtime
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/export-cef-dir" ]; then
+            cargo install export-cef-dir --version 158.1.1 --locked
+          fi
+          export-cef-dir --force "$HOME/.local/share/cef"
       - name: Import macOS signing certificate
         if: matrix.os == 'macos-15' && secrets.CSC_LINK != ''
         env:
@@ -85,7 +103,7 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12"
       - name: Package macOS release
         if: matrix.os == 'macos-15'
-        run: bash scripts/package-macos.sh --profile release
+        run: CEF_PATH="$HOME/.local/share/cef" bash scripts/package-macos.sh --profile release --require-cef
         env:
           CSC_NAME: ${{ secrets.CSC_NAME }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -93,7 +111,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       - name: Package Linux release
         if: matrix.os == 'ubuntu-24.04'
-        run: bash scripts/package-linux.sh --profile release
+        run: CEF_PATH="$HOME/.local/share/cef" bash scripts/package-linux.sh --profile release --require-cef
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: selt-release-${{ matrix.artifact }}

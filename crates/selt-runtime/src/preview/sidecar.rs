@@ -187,9 +187,15 @@ pub fn resolve_browser_engine_bin() -> Result<PathBuf, String> {
             return Ok(found);
         }
         // Unit test executables live in `target/debug/deps/`; packaged macOS
-        // apps place nested helper `.app` bundles under `Contents/Frameworks/`.
+        // apps place nested helper `.app` bundles under `Contents/Frameworks/`;
+        // packaged Linux tarballs bundle CEF + sidecar under `lib/selt-browser-engine/`.
         if let Some(parent) = dir.parent() {
             if let Some(found) = browser_engine_candidate_in(&parent.join("Frameworks")) {
+                return Ok(found);
+            }
+            if let Some(found) =
+                browser_engine_candidate_in(&parent.join("lib").join("selt-browser-engine"))
+            {
                 return Ok(found);
             }
             if let Some(found) = browser_engine_candidate_in(parent) {

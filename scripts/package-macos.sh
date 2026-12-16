@@ -3,7 +3,7 @@
 # release/Selt-<version>-<arch>.zip, and raw core/agent binaries.
 #
 # Usage:
-#   scripts/package-macos.sh [--profile debug|release] [--skip-build] [--no-dmg] [--offline]
+#   scripts/package-macos.sh [--profile debug|release] [--skip-build] [--no-dmg] [--offline] [--require-cef]
 #
 # Optional signing & notarization env vars (used in release CI):
 #   CSC_NAME                    Developer ID Application signing identity
@@ -16,6 +16,7 @@ PROFILE="release"
 SKIP_BUILD=0
 NO_DMG=0
 OFFLINE_FLAG=""
+REQUIRE_CEF=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -35,8 +36,12 @@ while [[ $# -gt 0 ]]; do
             OFFLINE_FLAG="--offline"
             shift
             ;;
+        --require-cef)
+            REQUIRE_CEF=1
+            shift
+            ;;
         *)
-            echo "Usage: $0 [--profile debug|release] [--skip-build] [--no-dmg] [--offline]" >&2
+            echo "Usage: $0 [--profile debug|release] [--skip-build] [--no-dmg] [--offline] [--require-cef]" >&2
             exit 2
             ;;
     esac
@@ -75,19 +80,27 @@ else
 fi
 
 CEF_PATH="${CEF_PATH:-$HOME/.local/share/cef}"
+CEF_FRAMEWORK_NAME="Chromium Embedded Framework.framework"
 HAS_CEF=0
-if [[ -d "$CEF_PATH/Chromium Embedded Framework.framework" ]]; then
+if [[ -d "$CEF_PATH/$CEF_FRAMEWORK_NAME" ]]; then
     HAS_CEF=1
+elif [[ "$REQUIRE_CEF" -eq 1 ]]; then
+    echo "Missing $CEF_FRAMEWORK_NAME in CEF_PATH=$CEF_PATH (--require-cef was set)" >&2
+    echo "Install it via: export-cef-dir --force \"$CEF_PATH\"" >&2
+    exit 1
 fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     build_args=(build)
     [[ -n "$OFFLINE_FLAG" ]] && build_args+=("$OFFLINE_FLAG")
     [[ -n "$CARGO_PROFILE_FLAG" ]] && build_args+=("$CARGO_PROFILE_FLAG")
-    cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine
-
     if [[ "$HAS_CEF" -eq 1 ]]; then
-        CEF_PATH="$CEF_PATH" bash scripts/bundle-browser-engine.sh "$PROFILE" --copy-framework
+        cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core
+        bundle_args=("$PROFILE" --copy-framework)
+        [[ -n "$OFFLINE_FLAG" ]] && bundle_args+=("$OFFLINE_FLAG")
+        CEF_PATH="$CEF_PATH" bash scripts/bundle-browser-engine.sh "${bundle_args[@]}"
+    else
+        cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine
     fi
 fi
 
@@ -117,6 +130,25 @@ chmod +x "$MACOS_DIR/selt" "$MACOS_DIR/selt-agent" "$MACOS_DIR/selt-core"
 
 if [[ -d "$TARGET_DIR/SeltBrowserEngine.app" ]]; then
     cp -R "$TARGET_DIR/SeltBrowserEngine.app" "$FRAMEWORKS_DIR/SeltBrowserEngine.app"
+    EMBEDDED_CEF="$FRAMEWORKS_DIR/SeltBrowserEngine.app/Contents/Frameworks/$CEF_FRAMEWORK_NAME"
+    # Never ship a symlinked CEF framework inside a distributable .app/.dmg
+    # (e.g. when packaging with --skip-build after a fast local dev bundle).
+    if [[ -L "$EMBEDDED_CEF" ]]; then
+        rm -f "$EMBEDDED_CEF"
+        if [[ "$HAS_CEF" -eq 1 ]]; then
+            cp -RL "$CEF_PATH/$CEF_FRAMEWORK_NAME" "$EMBEDDED_CEF"
+        else
+            echo "SeltBrowserEngine.app references a symlinked CEF framework, but CEF_PATH=$CEF_PATH is unavailable" >&2
+            exit 1
+        fi
+    fi
+    if [[ ! -d "$EMBEDDED_CEF" || -L "$EMBEDDED_CEF" ]]; then
+        echo "Expected real directory at $EMBEDDED_CEF" >&2
+        exit 1
+    fi
+elif [[ "$REQUIRE_CEF" -eq 1 ]]; then
+    echo "Missing bundled $TARGET_DIR/SeltBrowserEngine.app (--require-cef was set)" >&2
+    exit 1
 elif [[ -x "$TARGET_DIR/selt-browser-engine" ]]; then
     cp "$TARGET_DIR/selt-browser-engine" "$MACOS_DIR/selt-browser-engine"
     chmod +x "$MACOS_DIR/selt-browser-engine"
@@ -166,6 +198,14 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 
 ENTITLEMENTS="$REPO_ROOT/build/entitlements.mac.plist"
+sign_library() {
+    local target="$1"
+    if [[ -n "${CSC_NAME:-}" ]]; then
+        codesign --force --options runtime --timestamp --sign "$CSC_NAME" "$target"
+    else
+        codesign --force --sign - "$target" >/dev/null 2>&1 || true
+    fi
+}
 sign_item() {
     local target="$1"
     if [[ -n "${CSC_NAME:-}" ]]; then
@@ -176,9 +216,18 @@ sign_item() {
 }
 
 if [[ -d "$FRAMEWORKS_DIR/SeltBrowserEngine.app" ]]; then
+    EMBEDDED_CEF="$FRAMEWORKS_DIR/SeltBrowserEngine.app/Contents/Frameworks/$CEF_FRAMEWORK_NAME"
+    if [[ -d "$EMBEDDED_CEF" ]]; then
+        # Sign nested Mach-O libraries inside CEF before signing the framework itself.
+        while IFS= read -r -d '' lib; do
+            sign_library "$lib"
+        done < <(find "$EMBEDDED_CEF" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+        sign_library "$EMBEDDED_CEF"
+    fi
     for helper in "$FRAMEWORKS_DIR/SeltBrowserEngine.app/Contents/Frameworks/"*.app; do
         [[ -d "$helper" ]] && sign_item "$helper"
     done
+    sign_item "$FRAMEWORKS_DIR/SeltBrowserEngine.app/Contents/MacOS/selt-browser-engine"
     sign_item "$FRAMEWORKS_DIR/SeltBrowserEngine.app"
 fi
 
@@ -186,6 +235,12 @@ for bin in "$MACOS_DIR/"*; do
     [[ -f "$bin" ]] && sign_item "$bin"
 done
 sign_item "$APP_DIR"
+
+if [[ -n "${CSC_NAME:-}" ]]; then
+    codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+else
+    codesign --verify --strict "$APP_DIR" >/dev/null 2>&1 || true
+fi
 
 cp "$TARGET_DIR/selt-core" "$RELEASE_DIR/selt-core-darwin-${ARCH_TAG}"
 cp "$TARGET_DIR/selt-agent" "$RELEASE_DIR/selt-agent-darwin-${ARCH_TAG}"

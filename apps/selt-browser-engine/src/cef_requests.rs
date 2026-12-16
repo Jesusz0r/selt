@@ -308,8 +308,10 @@ mod tests {
         assert!(validate_subresource_url("http://127.0.0.1:8080/health", false).is_err());
         assert!(validate_subresource_url("http://localhost:3000/api", true).is_ok());
 
-        // Public HTTPS assets and inline data/blob URLs stay permitted.
-        assert!(validate_subresource_url("https://example.com/app.js", false).is_ok());
+        // Public HTTPS assets (literal IP keeps unit tests offline-deterministic) and
+        // inline data/blob URLs stay permitted; unresolved hosts fail closed.
+        assert!(validate_subresource_url("https://93.184.216.34/app.js", false).is_ok());
+        assert!(validate_subresource_url("https://nonexistent.invalid/app.js", false).is_err());
         assert!(validate_subresource_url("data:image/png;base64,AA==", false).is_ok());
         assert!(validate_subresource_url("blob:https://example.com/1", false).is_ok());
     }

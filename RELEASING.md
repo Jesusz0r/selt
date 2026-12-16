@@ -41,9 +41,10 @@ gh release view v0.2.0
 ```
 
 When `CEF_PATH` points to an exported CEF directory containing
-`Chromium Embedded Framework.framework`, `scripts/package-macos.sh` invokes
-`scripts/bundle-browser-engine.sh release --copy-framework` and embeds
-`SeltBrowserEngine.app` under `Selt.app/Contents/Frameworks/`.
+`Chromium Embedded Framework.framework` (macOS) or `libcef.so` (Linux):
+- `scripts/package-macos.sh` invokes `scripts/bundle-browser-engine.sh release --copy-framework`, embeds `SeltBrowserEngine.app` under `Selt.app/Contents/Frameworks/`, verifies the framework is a real directory (never a symlink), and signs nested `.dylib`s and `Chromium Embedded Framework.framework` inside-out before signing the helpers and outer `.app`.
+- `scripts/package-linux.sh` builds `selt-browser-engine --features cef` and bundles it alongside `libcef.so` and CEF resources under `lib/selt-browser-engine/` (discovered via `$ORIGIN` rpath).
+- CI (`release.yml`) caches and runs `export-cef-dir` on both `macos-15` and `ubuntu-24.04` and passes `--require-cef` so releases fail loudly instead of shipping the static stub backend.
 
 ## Prerequisites (macOS signing & notarization)
 
@@ -99,9 +100,11 @@ via `xcrun notarytool submit --wait`, and staples it with `xcrun stapler staple`
    `Cargo.toml`'s `[workspace.package].version` does not equal the git tag
    (without the leading `v`). Keep them in lockstep.
 2. **Nested binaries must be signed inside-out.** `scripts/package-macos.sh`
-   signs CEF helpers, `SeltBrowserEngine.app`, `Contents/MacOS/*` (`selt`,
-   `selt-agent`, `selt-core`), and finally `Selt.app` itself before zipping
-   and creating the `.dmg`.
+   signs nested `.dylib` libraries inside `Chromium Embedded Framework.framework`,
+   the framework itself, CEF helpers, `SeltBrowserEngine.app`, `Contents/MacOS/*`
+   (`selt`, `selt-agent`, `selt-core`), and finally `Selt.app` itself (running
+   `codesign --verify --deep --strict` when signing with a Developer ID) before
+   zipping and creating the `.dmg`.
 3. **Never symlink the CEF framework in a distributable `.dmg`.** Local dev
    uses symlinks in `scripts/bundle-browser-engine.sh` for speed; release
    packaging always passes `--copy-framework`.

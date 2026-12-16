@@ -3,6 +3,7 @@ set -euo pipefail
 
 PROFILE="debug"
 COPY_FRAMEWORK=0
+OFFLINE_FLAG=""
 for arg in "$@"; do
     case "$arg" in
         debug|release)
@@ -11,8 +12,11 @@ for arg in "$@"; do
         --copy-framework)
             COPY_FRAMEWORK=1
             ;;
+        --offline)
+            OFFLINE_FLAG="--offline"
+            ;;
         *)
-            echo "Usage: $0 [debug|release] [--copy-framework]" >&2
+            echo "Usage: $0 [debug|release] [--copy-framework] [--offline]" >&2
             exit 2
             ;;
     esac
@@ -41,11 +45,22 @@ fi
 export CEF_PATH
 
 cd "$REPO_ROOT"
-if [[ -n "$CARGO_PROFILE_FLAG" ]]; then
-    cargo build --offline -p selt-browser-engine --features cef "$CARGO_PROFILE_FLAG"
-else
-    cargo build --offline -p selt-browser-engine --features cef
-fi
+VERSION="$(awk '
+    /^\[workspace\.package\]/ { in_ws = 1; next }
+    /^\[/ { in_ws = 0 }
+    in_ws && /^version[[:space:]]*=/ {
+        gsub(/["[:space:]]/, "", $2)
+        print $2
+        exit
+    }
+' FS='=' Cargo.toml)"
+VERSION="${VERSION:-0.2.0}"
+
+build_args=(build)
+[[ -n "$OFFLINE_FLAG" ]] && build_args+=("$OFFLINE_FLAG")
+build_args+=(-p selt-browser-engine --features cef)
+[[ -n "$CARGO_PROFILE_FLAG" ]] && build_args+=("$CARGO_PROFILE_FLAG")
+cargo "${build_args[@]}"
 
 TARGET_DIR="$REPO_ROOT/target/$PROFILE"
 BIN_SRC="$TARGET_DIR/selt-browser-engine"
@@ -62,7 +77,7 @@ cp "$BIN_SRC" "$MACOS_DIR/selt-browser-engine"
 chmod +x "$MACOS_DIR/selt-browser-engine"
 
 if [[ "$COPY_FRAMEWORK" -eq 1 ]]; then
-    cp -R "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
+    cp -RL "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
 else
     # Symlink the large CEF framework for fast local builds without duplicating ~200 MB.
     ln -sfn "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
@@ -93,11 +108,11 @@ write_plist() {
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleSignature</key>
     <string>????</string>
     <key>CFBundleVersion</key>
-    <string>0.2.0</string>
+    <string>${VERSION}</string>
     <key>LSEnvironment</key>
     <dict>
         <key>MallocNanoZone</key>

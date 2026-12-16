@@ -3,12 +3,13 @@
 # and raw core/agent binaries.
 #
 # Usage:
-#   scripts/package-linux.sh [--profile debug|release] [--skip-build] [--offline]
+#   scripts/package-linux.sh [--profile debug|release] [--skip-build] [--offline] [--require-cef]
 set -euo pipefail
 
 PROFILE="release"
 SKIP_BUILD=0
 OFFLINE_FLAG=""
+REQUIRE_CEF=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -24,8 +25,12 @@ while [[ $# -gt 0 ]]; do
             OFFLINE_FLAG="--offline"
             shift
             ;;
+        --require-cef)
+            REQUIRE_CEF=1
+            shift
+            ;;
         *)
-            echo "Usage: $0 [--profile debug|release] [--skip-build] [--offline]" >&2
+            echo "Usage: $0 [--profile debug|release] [--skip-build] [--offline] [--require-cef]" >&2
             exit 2
             ;;
     esac
@@ -63,11 +68,26 @@ case "$ARCH" in
     *) ARCH_TAG="$ARCH" ;;
 esac
 
+CEF_PATH="${CEF_PATH:-$HOME/.local/share/cef}"
+HAS_CEF=0
+if [[ -f "$CEF_PATH/libcef.so" ]]; then
+    HAS_CEF=1
+elif [[ "$REQUIRE_CEF" -eq 1 ]]; then
+    echo "Missing libcef.so in CEF_PATH=$CEF_PATH (--require-cef was set)" >&2
+    echo "Install it via: export-cef-dir --force \"$CEF_PATH\"" >&2
+    exit 1
+fi
+
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     build_args=(build)
     [[ -n "$OFFLINE_FLAG" ]] && build_args+=("$OFFLINE_FLAG")
     [[ -n "$CARGO_PROFILE_FLAG" ]] && build_args+=("$CARGO_PROFILE_FLAG")
-    cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine
+    if [[ "$HAS_CEF" -eq 1 ]]; then
+        cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core
+        CEF_PATH="$CEF_PATH" cargo "${build_args[@]}" -p selt-browser-engine --features cef
+    else
+        cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine
+    fi
 fi
 
 TARGET_DIR="$REPO_ROOT/target/$PROFILE"
@@ -90,7 +110,20 @@ mkdir -p "$BUNDLE_DIR/bin" "$BUNDLE_DIR/share/applications" "$BUNDLE_DIR/share/i
 cp "$TARGET_DIR/selt" "$BUNDLE_DIR/bin/selt"
 cp "$TARGET_DIR/selt-agent" "$BUNDLE_DIR/bin/selt-agent"
 cp "$TARGET_DIR/selt-core" "$BUNDLE_DIR/bin/selt-core"
-cp "$TARGET_DIR/selt-browser-engine" "$BUNDLE_DIR/bin/selt-browser-engine"
+if [[ "$HAS_CEF" -eq 1 ]]; then
+    # Keep `bin/` clean and colocate `selt-browser-engine` with `libcef.so` and CEF
+    # resources under `lib/selt-browser-engine/` (resolved via `$ORIGIN` rpath).
+    CEF_BUNDLE_DIR="$BUNDLE_DIR/lib/selt-browser-engine"
+    mkdir -p "$CEF_BUNDLE_DIR"
+    cp -RL "$CEF_PATH/." "$CEF_BUNDLE_DIR/"
+    cp "$TARGET_DIR/selt-browser-engine" "$CEF_BUNDLE_DIR/selt-browser-engine"
+    chmod +x "$CEF_BUNDLE_DIR/selt-browser-engine"
+    if [[ -f "$CEF_BUNDLE_DIR/chrome-sandbox" ]]; then
+        chmod +x "$CEF_BUNDLE_DIR/chrome-sandbox"
+    fi
+else
+    cp "$TARGET_DIR/selt-browser-engine" "$BUNDLE_DIR/bin/selt-browser-engine"
+fi
 chmod +x "$BUNDLE_DIR/bin/"*
 
 if [[ -f "$REPO_ROOT/build/icon.png" ]]; then
