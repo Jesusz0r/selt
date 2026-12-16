@@ -495,3 +495,176 @@ fn tui_supports_ctrl_r_ctrl_p_osc8_entry_fold_and_pending_images() {
     assert!(app.attached_images.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn steering_injects_task_continuity_overlay_and_preserves_clean_user_message() {
+    use selt_agent::protocol::client::ProviderTransport;
+    use selt_agent::protocol::wire::{ModelResponse, ResponseUsage, StopReason, TurnRequestParams};
+    use selt_agent::session::ReplayContent;
+    use std::sync::{Arc, Mutex};
+
+    struct SteerCaptureTransport {
+        steering: selt_agent::engine::SteeringQueue,
+        captured: Arc<Mutex<Vec<Vec<serde_json::Value>>>>,
+        step: Mutex<usize>,
+    }
+
+    impl ProviderTransport for SteerCaptureTransport {
+        fn stream_turn(
+            &self,
+            params: &TurnRequestParams<'_>,
+            _cancel: &AtomicBool,
+            _on_delta: &mut dyn FnMut(selt_agent::protocol::wire::StreamDelta),
+        ) -> Result<ModelResponse, String> {
+            let msgs: Vec<serde_json::Value> = params
+                .messages
+                .iter()
+                .map(|m| serde_json::json!({ "role": format!("{:?}", m.role), "content": m.content }))
+                .collect();
+            self.captured.lock().unwrap().push(msgs);
+
+            let mut step = self.step.lock().unwrap();
+            let cur = *step;
+            *step += 1;
+            let resp = match cur {
+                0 => {
+                    // Simulate user steering arriving mid-turn while the model finishes turn 1.
+                    self.steering
+                        .push_shared("arregla el estilo del botón".into())
+                        .unwrap();
+                    ModelResponse {
+                        blocks: vec![
+                            serde_json::json!({ "type": "text", "text": "Working on feature..." }),
+                        ],
+                        stop_reason: StopReason::EndTurn,
+                        usage: ResponseUsage {
+                            uncached_input_tokens: Some(100),
+                            output_tokens: 20,
+                            ..Default::default()
+                        },
+                    }
+                }
+                1 => {
+                    // Second steering in the same run must also receive its own continuity overlay.
+                    self.steering
+                        .push_shared("y revisa el padding del header".into())
+                        .unwrap();
+                    ModelResponse {
+                        blocks: vec![
+                            serde_json::json!({ "type": "text", "text": "Fixed button style." }),
+                        ],
+                        stop_reason: StopReason::EndTurn,
+                        usage: ResponseUsage {
+                            uncached_input_tokens: Some(150),
+                            output_tokens: 20,
+                            ..Default::default()
+                        },
+                    }
+                }
+                _ => ModelResponse {
+                    blocks: vec![
+                        serde_json::json!({ "type": "text", "text": "Fixed both styles and completed the feature." }),
+                    ],
+                    stop_reason: StopReason::EndTurn,
+                    usage: ResponseUsage {
+                        uncached_input_tokens: Some(200),
+                        output_tokens: 25,
+                        ..Default::default()
+                    },
+                },
+            };
+            Ok(resp)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("selt-steer-cont-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let bundle_dir = dir.join("bundle");
+    fs::create_dir_all(&bundle_dir).unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let steering = selt_agent::engine::SteeringQueue::default();
+    let transport = SteerCaptureTransport {
+        steering: steering.clone(),
+        captured: Arc::clone(&captured),
+        step: Mutex::new(0),
+    };
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-4-6".into(),
+            cwd: dir.clone(),
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "sess-steer".into(),
+            session_bundle: SessionBundle::new(&bundle_dir),
+            sidecar: SidecarWriter::new(None, None, 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: Some(200_000),
+            catalog_hints: CatalogRouteHints::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+    engine.steering = steering;
+
+    let summary = engine
+        .run_prompt(
+            "Implementa la feature completa de facturación",
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(summary.turns, 3);
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let req2_str = serde_json::to_string(&reqs[1]).unwrap();
+    assert!(
+        req2_str.contains("Mid-task user steering #1")
+            && req2_str.contains("Implementa la feature completa de facturación")
+            && req2_str.contains("resume and finish the original task completely")
+            && req2_str.contains("arregla el estilo del botón"),
+        "turn 2 must carry steering #1 continuity overlay + user steering text: {req2_str}"
+    );
+    let req3_str = serde_json::to_string(&reqs[2]).unwrap();
+    assert!(
+        req3_str.contains("Mid-task user steering #2")
+            && req3_str.contains("y revisa el padding del header"),
+        "turn 3 must carry steering #2 continuity overlay without dedup suppression: {req3_str}"
+    );
+
+    // Persisted session bundle keeps the raw user steering message clean (overlay is request-only).
+    let replayed = SessionBundle::new(&bundle_dir).replay(None).unwrap();
+    let user_texts: Vec<String> = replayed
+        .messages
+        .iter()
+        .filter_map(|m| match &m.content {
+            ReplayContent::Text(t) if m.role == selt_agent::session::MessageRole::User => {
+                Some(t.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec![
+            "Implementa la feature completa de facturación",
+            "arregla el estilo del botón",
+            "y revisa el padding del header",
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

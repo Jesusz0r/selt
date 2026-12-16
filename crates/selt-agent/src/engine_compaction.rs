@@ -326,6 +326,7 @@ pub fn format_turn_meter_full(
 }
 
 pub struct StreamTurnCtx<'a, T: crate::protocol::client::ProviderTransport> {
+    pub retry_intent: bool,
     pub transport: &'a T,
     pub provider: crate::providers::ProviderId,
     pub protocol: crate::providers::ProviderProtocol,
@@ -352,10 +353,17 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
 ) -> Result<crate::protocol::wire::ModelResponse, String> {
     let mut overflow_retried = false;
     loop {
-        let projected = crate::projection::project_request_messages(
+        let mut projected = crate::projection::project_request_messages(
             compact_ctx.history,
             compact_ctx.overlays.entries(),
         );
+        if stream_ctx.retry_intent {
+            // Request-only: never store engine guidance as a user instruction.
+            projected.messages.push(crate::projection::WireMessage {
+                role: MessageRole::User,
+                content: Value::String("[Recovery] Instead of announcing work, take the next authorized step or give the answer or blocker. No new permissions.".into()),
+            });
+        }
         let cache_flags = crate::cache_policy::resolve_route_cache_flags(
             stream_ctx.transport.cache_gate(),
             stream_ctx.provider,

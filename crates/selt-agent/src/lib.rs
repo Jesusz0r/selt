@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod compaction;
 pub mod engine;
 mod engine_compaction;
+mod engine_completion;
 pub mod engine_runtime;
 mod engine_subagents;
 pub mod front_matter;

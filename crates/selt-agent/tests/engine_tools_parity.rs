@@ -568,6 +568,60 @@ fn empty_completion_retries_once_without_polluting_history() {
     assert_eq!(second.critical_class.as_deref(), Some("empty-response"));
 }
 
+#[test]
+fn intent_recovery_executes_tools_and_stops_on_repeated_announcements() {
+    let dir = TempDir::new("intent-recovery");
+    fs::write(dir.path().join("input.txt"), "42").unwrap();
+    let text = |value: &str| {
+        Ok(ModelResponse {
+            blocks: vec![json!({"type":"text", "text":value})],
+            stop_reason: StopReason::EndTurn,
+            usage: ResponseUsage::default(),
+        })
+    };
+    let transport = OverflowAndSteerTransport {
+        outcomes: Mutex::new(VecDeque::from([
+            text("Voy a revisar el archivo."),
+            Ok(ModelResponse {
+                blocks: vec![json!({"type":"tool_use", "name":"read_file", "id":"read1",
+                    "input":{"path":"input.txt"}})],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            }),
+            text("Contiene 42."),
+            text("I'll check the code."),
+            text("I will review the code."),
+            text("¿Me das permiso para publicar?"),
+        ])),
+        seen_turns: Mutex::new(Vec::new()),
+    };
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut engine = test_engine(dir.path().to_path_buf(), bundle.clone(), transport);
+    let mut read_ok = false;
+    let first = engine
+        .run_prompt("Lee input.txt", None, &mut |event| {
+            if let selt_agent::engine::EngineEvent::ToolEnd { ok, output, .. } = event {
+                read_ok = ok && output.contains("42");
+            }
+        })
+        .unwrap();
+    assert!(read_ok);
+    assert_eq!(first.status, "success");
+    assert_eq!(first.turns, 3);
+    assert_eq!(bundle.replay(None).unwrap().messages.len(), 4);
+    let repeated = engine
+        .run_prompt("Check the code", None, &mut |_| {})
+        .unwrap();
+    assert_eq!(repeated.status, "failure");
+    assert_eq!(repeated.critical_class.as_deref(), Some("intent-only"));
+    assert_eq!(repeated.turns, 2);
+    let question = engine
+        .run_prompt("prepara la publicación", None, &mut |_| {})
+        .unwrap();
+    assert_eq!(question.turns, 1);
+    assert_eq!(question.final_text, "¿Me das permiso para publicar?");
+}
+
 fn test_engine(
     proj: PathBuf,
     bundle: SessionBundle,

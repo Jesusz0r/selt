@@ -239,6 +239,18 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.append_user_prompt_blocks(text, &[], host_context)
     }
 
+    fn append_steering_prompt(
+        &mut self,
+        steer: &str,
+        steer_num: usize,
+        original_task: &str,
+    ) -> Result<u64, String> {
+        let expanded = crate::tools::expand_file_tags(&self.config.cwd, steer);
+        connect_prompt_mcp_servers(&self.config, &mut self.mcp_session, &expanded);
+        let overlay = format_steering_overlay(steer_num, original_task);
+        self.append_user_prompt(&expanded, Some(&overlay))
+    }
+
     /// Execute one logical user prompt until completion, stall stop, or cancellation.
     pub fn run_prompt(
         &mut self,
@@ -348,9 +360,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut pause_tracker = PauseTurnTracker::new();
         let mut outcomes: Vec<ToolOutcomeRecord> = Vec::new();
         let mut turns = 0usize;
+        let mut steer_count = 0usize;
         let mut last_billed: Option<u64> = self.last_billed_input;
         let mut followed_revision = false;
-        let mut retried_empty = false;
+        let mut retried_incomplete = false;
+        let mut retry_intent_at = None;
         let system_tokens = (self.system.len() as u64).div_ceil(3);
         let tool_schema_tokens = (serde_json::to_string(&wire_tools)
             .map(|s| s.len() as u64)
@@ -364,7 +378,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
             let turn_started = Instant::now();
             if !self.steering.is_empty() {
                 for steer in self.steering.drain_all() {
-                    self.append_user_prompt(&steer, None)?;
+                    steer_count += 1;
+                    self.append_steering_prompt(&steer, steer_count, prompt)?;
                 }
                 stall = StallMonitor::new();
             }
@@ -410,7 +425,14 @@ impl<T: ProviderTransport> AgentEngine<T> {
             };
             followed_revision =
                 pre_request_compact_with_summarizer(&mut compact_ctx, Some(&mut summarizer))?;
+            let retry_intent = retry_intent_at.take().is_some_and(|seq| {
+                compact_ctx
+                    .history
+                    .last()
+                    .is_some_and(|msg| msg.sseq == seq)
+            });
             let stream_ctx = StreamTurnCtx {
+                retry_intent,
                 transport: &self.transport,
                 provider: self.config.provider,
                 protocol,
@@ -473,40 +495,43 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 Some(self.config.permission_mode.as_str()),
             );
 
-            // Retry an empty completion without adding a blank assistant or synthetic user turn.
-            if matches!(
-                response.stop_reason,
-                StopReason::EndTurn | StopReason::MaxTokens
-            ) && response
-                .blocks
-                .iter()
-                .all(|block| match block["type"].as_str() {
-                    Some("text") => block["text"].as_str().is_some_and(|s| s.trim().is_empty()),
-                    Some("thinking" | "reasoning" | "redacted_thinking") => true,
-                    _ => false,
-                })
-                && !history_has_pending_server_tools(&self.history)
+            // One recovery budget per run, even if the failure alternates between kinds.
+            if !history_has_pending_server_tools(&self.history)
+                && let Some((reason, text)) = crate::engine_completion::incomplete_attempt(
+                    &response,
+                    prompt,
+                    self.config.plan_mode,
+                )
             {
+                let superseded =
+                    !self.steering.is_empty() || self.config.cancel.load(Ordering::Relaxed);
+                let exhausted = retried_incomplete && !superseded;
                 self.record_turn_trace(
-                    retried_empty,
-                    if retried_empty { "failure" } else { "attempt" },
+                    exhausted,
+                    if exhausted { "failure" } else { "attempt" },
                     Some(format!("{:?}", response.stop_reason)),
                     prompt,
-                    "",
+                    &text,
                     &response.usage,
                     Some(turn_cost),
                     Vec::new(),
                 );
-                if retried_empty {
+                if superseded {
+                    continue;
+                }
+                if exhausted {
                     return self.finish_settled(
                         "failure",
-                        Some("empty-response"),
-                        "No visible response after retry.".into(),
+                        Some(reason),
+                        "Incomplete response after retry.".into(),
                         turns,
                         run_started,
                     );
                 }
-                retried_empty = true;
+                retried_incomplete = true;
+                if reason == "intent-only" {
+                    retry_intent_at = self.history.last().map(|msg| msg.sseq);
+                }
                 continue;
             }
 
@@ -558,7 +583,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 let final_text = visible_assistant_text(&response.blocks);
                 if !self.steering.is_empty() {
                     for steer in self.steering.drain_all() {
-                        self.append_user_prompt(&steer, None)?;
+                        steer_count += 1;
+                        self.append_steering_prompt(&steer, steer_count, prompt)?;
                     }
                     stall = StallMonitor::new();
                     continue;
@@ -772,7 +798,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
             );
 
             for steer in steered_now {
-                self.append_user_prompt(&steer, None)?;
+                steer_count += 1;
+                self.append_steering_prompt(&steer, steer_count, prompt)?;
                 stall = StallMonitor::new();
             }
 
@@ -813,6 +840,33 @@ impl<T: ProviderTransport> AgentEngine<T> {
 impl<T: ProviderTransport> Drop for AgentEngine<T> {
     fn drop(&mut self) {
         self.mcp_session.shutdown();
+    }
+}
+
+fn format_steering_overlay(steer_num: usize, original_task: &str) -> String {
+    let collapsed: String = original_task
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let preview: String = if collapsed.chars().count() > 240 {
+        let head: String = collapsed.chars().take(240).collect();
+        format!("{head}…")
+    } else {
+        collapsed
+    };
+    if preview.is_empty() {
+        format!(
+            "Mid-task user steering #{steer_num} arrived while your current task is still in progress. \
+             Address this steering message right away, then resume and finish the original task completely \
+             before ending your turn — unless the user explicitly asks you to stop, cancel, or abandon the original task."
+        )
+    } else {
+        format!(
+            "Mid-task user steering #{steer_num} arrived while your current task is still in progress.\n\
+             Original task: {preview}\n\
+             Address this steering message right away, then resume and finish the original task completely \
+             before ending your turn — unless the user explicitly asks you to stop, cancel, or abandon the original task."
+        )
     }
 }
 

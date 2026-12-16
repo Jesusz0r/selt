@@ -580,7 +580,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         for slot in &mut exec_results {
             if slot.is_none() {
                 *slot = Some(ToolExecResult::refused(
-                    "error: skipped unstarted tool due to user steering message",
+                    "(not executed yet: mid-task user steering arrived; address the user's steering message next, then resume and complete the original task unless told otherwise)",
                 ));
             }
         }
