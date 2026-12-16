@@ -564,6 +564,8 @@ fn main() {
                 s.prefs.theme = ThemeId::Atom;
             }),
             ("workspace", |s| s.seed_workspace_scene()),
+            ("launch-workspace", |s| s.seed_launch_workspace_scene()),
+            ("worldlines", |s| s.seed_worldlines_scene()),
             ("terminal", |s| {
                 s.seed_workspace_scene();
                 s.terminals.find.open = true;

@@ -463,7 +463,13 @@ fn candidate_card(
                     p.green,
                     p.bg_panel,
                     move |s| s.promote_worldline_candidate(&id_prom, label),
-                ))
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
                 .child(pill(
                     format!("worldline-export-{tag}-{idx}"),
                     "Patch",

@@ -193,6 +193,10 @@ impl WorldlineManager {
         self.comparisons.get(id)
     }
 
+    pub fn seed_demo_comparison(&mut self, comparison: WorldlineComparison) {
+        self.comparisons.insert(comparison.id.clone(), comparison);
+    }
+
     pub fn set_candidate_terminal(
         &mut self,
         cmp_id: &str,

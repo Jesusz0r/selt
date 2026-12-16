@@ -7,8 +7,8 @@ Selt is mission control for your coding agent: watch every edit live,
 verify in one click, fork any moment, and merge only the winner — your Git
 repo stays untouched.
 
-The left side runs Selt's in-house coding agent, in a terminal. The
-right side is a Monaco (VS Code) editor that watches the agent work live.
+The left side runs Selt's in-house coding agent, in a native GPU terminal.
+The right side is a native GPU code editor that watches the agent work live.
 
 Everything runs locally. The terminal stays the source of truth: Selt
 records byte-exact source states in an app-owned snapshot store and never
@@ -16,7 +16,7 @@ writes your Git repository.
 
 ```
 ┌──────────────────────────────┬───────────────────────────────┐
-│ agent TUI (real terminal, pty) │  Monaco IDE + file explorer   │
+│ agent TUI (real terminal, pty)│  GPU editor + file explorer   │
 ├──────────────────────────────┴───────────────────────────────┤
 │ terminal tabs · status bar                                   │
 └──────────────────────────────────────────────────────────────┘
@@ -47,13 +47,14 @@ writes your Git repository.
 
 ### Install
 
-Download the signed `.dmg` (macOS Apple Silicon) or `.AppImage` (Linux x64)
-from the [releases page](https://github.com/Jesusz0r/selt/releases). The
-bundle ships everything: the app, the Rust snapshot core, the in-house
-agent, and its own node runtime. Nothing else to install.
+Download the signed `.dmg` (macOS Apple Silicon) or `.tar.gz` (Linux x64)
+from the [releases page](https://github.com/Jesusz0r/selt/releases). Everything
+is 100% native Rust: the GPU desktop app, the Rust snapshot core, the in-house
+agent, and the isolated Chromium preview engine — no Electron or Node runtime
+to install.
 
-Packaged builds check GitHub Releases for updates and install them when you
-quit the app.
+Download new versions directly from the
+[GitHub Releases](https://github.com/Jesusz0r/selt/releases) page.
 
 ### First launch
 
