@@ -1,6 +1,7 @@
 //! Unified Omnibar, Quick Open, Command Palette, and Content Search state.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rune::TextEdit;
 use selt_runtime::search::{
@@ -10,6 +11,7 @@ use selt_runtime::session_search::{SessionHit, search_sessions};
 use selt_shared::commands::{COMMAND_DEFINITIONS, CommandCategory, CommandDefinition};
 use selt_shared::github_ref::{GithubOmnibarRef, detect_github_omnibar_ref};
 
+use crate::bg_ops::{AsyncSearchHub, BgSearchResult};
 pub(crate) use crate::palette_view::{PaletteHooks, palette_overlay};
 
 pub(crate) const MAX_PALETTE_RESULTS: usize = 40;
@@ -87,6 +89,7 @@ pub struct PaletteState {
     pub file_truncated: bool,
     pub content_truncated: bool,
     pub search_error: Option<String>,
+    pub(crate) bg_search: AsyncSearchHub,
 }
 
 impl Default for PaletteState {
@@ -105,6 +108,7 @@ impl Default for PaletteState {
             file_truncated: false,
             content_truncated: false,
             search_error: None,
+            bg_search: AsyncSearchHub::default(),
         }
     }
 }
@@ -160,6 +164,78 @@ impl PaletteState {
 
     pub fn close(&mut self) {
         self.open = false;
+    }
+
+    pub fn refresh_results_with_waker(
+        &mut self,
+        project_root: Option<&Path>,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        if let Some(wake) = waker {
+            let query = self.query.text.clone();
+            match self.mode {
+                PaletteMode::ContentSearch => {
+                    self.search_error = None;
+                    self.content_truncated = false;
+                    if query.trim().is_empty() {
+                        self.content_matches.clear();
+                    } else if let Some(root) = project_root {
+                        self.bg_search.dispatch_content_search(
+                            root.to_path_buf(),
+                            query,
+                            MAX_PALETTE_RESULTS + 1,
+                            wake,
+                        );
+                    } else {
+                        self.content_matches.clear();
+                    }
+                    return;
+                }
+                PaletteMode::Sessions => {
+                    if let Some(sroot) = self.sessions_root.clone() {
+                        self.bg_search.dispatch_session_search(sroot, query, wake);
+                    } else {
+                        self.session_matches.clear();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.refresh_results(project_root);
+    }
+
+    pub fn poll_bg_search(&mut self) -> bool {
+        let msgs = self.bg_search.poll();
+        if msgs.is_empty() {
+            return false;
+        }
+        for msg in msgs {
+            match msg {
+                BgSearchResult::Content { result, .. } => match result {
+                    Ok(mut hits) => {
+                        self.search_error = None;
+                        self.content_truncated = hits.len() > MAX_PALETTE_RESULTS;
+                        hits.truncate(MAX_PALETTE_RESULTS);
+                        self.content_matches = hits;
+                    }
+                    Err(err) => {
+                        self.content_matches.clear();
+                        self.content_truncated = false;
+                        self.search_error = Some(err);
+                    }
+                },
+                BgSearchResult::Sessions { hits, .. } => {
+                    self.session_matches = hits;
+                }
+                BgSearchResult::Retention(_) => {}
+            }
+        }
+        let len = self.items().len();
+        if self.selected >= len {
+            self.selected = len.saturating_sub(1);
+        }
+        true
     }
 
     pub fn refresh_results(&mut self, project_root: Option<&Path>) {

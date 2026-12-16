@@ -233,6 +233,13 @@ impl AppState {
             }
         }
 
+        if self.poll_worldlines_background() {
+            changed = true;
+        }
+        if self.palette.poll_bg_search() {
+            changed = true;
+        }
+
         changed
     }
 

@@ -6,6 +6,7 @@
 //! that reads source objects through a read-only alternate. It never writes
 //! the user's Git directory.
 
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 
 use serde_json::Value;
@@ -146,7 +147,12 @@ fn store_lifecycle_operation(op: &str) -> bool {
     )
 }
 
+static DISPATCH_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
+    let _guard = DISPATCH_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let result = match op {
         "capture" => op_capture(req),
         "capture-incremental" => op_capture_incremental(req),

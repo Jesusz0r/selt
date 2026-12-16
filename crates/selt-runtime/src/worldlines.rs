@@ -4,7 +4,7 @@
 //! All Git/snapshot operations delegate directly to `crates/selt-core` in-process
 //! (`selt_core::dispatch`) — zero `git` CLI spawning and zero UI-thread blocking.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
@@ -19,6 +19,12 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::workspace::validate_rel_path;
+use crate::worldline_journal::{
+    PromotionPhase, PromotionRecoveryReport, RunRegistry, WorldlineRunRecord, check_mine_conflicts,
+    finalize_promotion_journal, load_persisted_comparisons, preserve_candidate_mode,
+    recover_interrupted_promotions, rollback_promotion_journal, save_comparison_manifest,
+    stage_promotion_journal, write_export_bundle_to_disk, write_promotion_journal,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorldlineLabel {
@@ -82,6 +88,7 @@ pub struct WorldlineComparison {
     pub candidate_b: CandidateInfo,
     pub created_at_ms: u64,
     pub promoted: Option<WorldlineLabel>,
+    pub challenge_prompt: Option<String>,
 }
 
 impl WorldlineComparison {
@@ -138,14 +145,37 @@ pub struct PromoteOutcome {
 pub struct WorldlineManager {
     worlds_root: PathBuf,
     comparisons: BTreeMap<String, WorldlineComparison>,
+    run_registry: RunRegistry,
+    recovery_reports: Vec<PromotionRecoveryReport>,
 }
 
 impl WorldlineManager {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self {
-            worlds_root: data_dir.join("worlds"),
-            comparisons: BTreeMap::new(),
+        let worlds_root = data_dir.join("worlds");
+        let recovery_reports = recover_interrupted_promotions(&worlds_root);
+        let mut comparisons = BTreeMap::new();
+        for cmp in load_persisted_comparisons(&worlds_root) {
+            comparisons.insert(cmp.id.clone(), cmp);
         }
+        let run_registry = RunRegistry::load(&worlds_root);
+        Self {
+            worlds_root,
+            comparisons,
+            run_registry,
+            recovery_reports,
+        }
+    }
+
+    pub fn worlds_root(&self) -> &Path {
+        &self.worlds_root
+    }
+
+    pub fn run_registry(&self) -> &RunRegistry {
+        &self.run_registry
+    }
+
+    pub fn take_recovery_reports(&mut self) -> Vec<PromotionRecoveryReport> {
+        std::mem::take(&mut self.recovery_reports)
     }
 
     pub fn comparisons(&self) -> Vec<&WorldlineComparison> {
@@ -171,7 +201,28 @@ impl WorldlineManager {
     ) {
         if let Some(cmp) = self.comparisons.get_mut(cmp_id) {
             cmp.candidate_mut(label).terminal_id = Some(terminal_id);
+            let _ = save_comparison_manifest(&self.worlds_root, cmp);
         }
+    }
+
+    /// Start an A/B Challenge with an explicit prompt, persistent independent sessions,
+    /// and `RunRegistry` entries for both Candidate A and Candidate B.
+    pub fn start_challenge(
+        &mut self,
+        primary_root: &Path,
+        prompt: &str,
+        source_session_dir: Option<&Path>,
+        through_seq: Option<u64>,
+    ) -> Result<WorldlineComparison, String> {
+        let trimmed = prompt.trim();
+        let prompt_opt = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self.fork_comparison_inner(
+            primary_root,
+            source_session_dir,
+            through_seq,
+            prompt_opt,
+            true,
+        )
     }
 
     /// Fork `primary_root` into an isolated A/B candidate pair using `selt-core`.
@@ -180,6 +231,17 @@ impl WorldlineManager {
         primary_root: &Path,
         source_session_dir: Option<&Path>,
         through_seq: Option<u64>,
+    ) -> Result<WorldlineComparison, String> {
+        self.fork_comparison_inner(primary_root, source_session_dir, through_seq, None, false)
+    }
+
+    fn fork_comparison_inner(
+        &mut self,
+        primary_root: &Path,
+        source_session_dir: Option<&Path>,
+        through_seq: Option<u64>,
+        challenge_prompt: Option<String>,
+        ensure_independent_sessions: bool,
     ) -> Result<WorldlineComparison, String> {
         let canon_root = fs::canonicalize(primary_root)
             .map_err(|e| format!("cannot resolve project root: {e}"))?;
@@ -256,6 +318,7 @@ impl WorldlineManager {
             },
             created_at_ms: now_ms(),
             promoted: None,
+            challenge_prompt: challenge_prompt.clone(),
         };
 
         let captured = selt_core::dispatch(
@@ -303,15 +366,31 @@ impl WorldlineManager {
                 let dst_sess = cmp_dir.join("sessions").join(label.as_str());
                 fork_session_bundle(src_sess, &dst_sess, through_seq)?;
                 Some(dst_sess)
+            } else if ensure_independent_sessions {
+                let dst_sess = cmp_dir.join("sessions").join(label.as_str());
+                fs::create_dir_all(dst_sess.join("current"))
+                    .map_err(|e| format!("create independent session dir: {e}"))?;
+                Some(dst_sess)
             } else {
                 None
             };
             let cand = dummy.candidate_mut(label);
             cand.root = cand_root;
             cand.head_state_id = base_state_id.clone();
-            cand.session_dir = sess_dir;
+            cand.session_dir = sess_dir.clone();
+            self.run_registry.record(WorldlineRunRecord {
+                run_id: format!("{cmp_id}-{}", label.as_str()),
+                comparison_id: cmp_id.clone(),
+                label,
+                prompt: challenge_prompt.clone(),
+                session_dir: sess_dir,
+                created_at_ms: dummy.created_at_ms,
+                status: "active".to_string(),
+            });
         }
 
+        save_comparison_manifest(&self.worlds_root, &dummy)?;
+        let _ = self.run_registry.save(&self.worlds_root);
         self.comparisons.insert(cmp_id.clone(), dummy.clone());
         Ok(dummy)
     }
@@ -331,7 +410,9 @@ impl WorldlineManager {
             cand.head_state_id = head_id;
             cand.changed_files = changes;
         }
-        Ok(cmp.clone())
+        let cloned = cmp.clone();
+        let _ = save_comparison_manifest(&self.worlds_root, &cloned);
+        Ok(cloned)
     }
 
     /// Diff candidate A head against candidate B head.
@@ -391,17 +472,42 @@ impl WorldlineManager {
         Ok(patch)
     }
 
-    /// 3-way merge winning candidate `label` with current primary tree and apply atomically.
-    /// Fails closed on any merge conflict without mutating `primary_root`.
+    /// Export a real disk bundle (`patch.diff`, `summary.md`, `skipped.txt`) for `label`.
+    pub fn export_bundle(
+        &mut self,
+        cmp_id: &str,
+        label: WorldlineLabel,
+    ) -> Result<PathBuf, String> {
+        let patch = self.export_patch(cmp_id, label)?;
+        let cmp = self
+            .comparisons
+            .get(cmp_id)
+            .ok_or_else(|| format!("unknown worldline comparison: {cmp_id}"))?;
+        write_export_bundle_to_disk(&self.worlds_root, cmp, label, &patch, &[])
+    }
+
+    /// 3-way merge winning candidate `label` with current primary tree and apply via
+    /// crash-safe Promotion Journal. Fails closed on merge conflicts or Mine overlaps.
     pub fn promote_candidate(
         &mut self,
         cmp_id: &str,
         label: WorldlineLabel,
     ) -> Result<PromoteOutcome, String> {
+        self.promote_candidate_checked(cmp_id, label, &BTreeSet::new(), true)
+    }
+
+    pub fn promote_candidate_checked(
+        &mut self,
+        cmp_id: &str,
+        label: WorldlineLabel,
+        mine_paths: &BTreeSet<String>,
+        allow_mine: bool,
+    ) -> Result<PromoteOutcome, String> {
         let cmp = self.refresh_comparison(cmp_id)?;
         let primary_head =
             capture_directory_state(&cmp, &cmp.primary_root, Some(&cmp.base_state_id))?;
         let cand_head = cmp.candidate(label).head_state_id.clone();
+        let cand_root = cmp.candidate(label).root.clone();
 
         let merge_res = selt_core::dispatch(
             "merge3",
@@ -436,28 +542,56 @@ impl WorldlineManager {
             .to_string();
 
         let applied = diff_states(&cmp, &primary_head, &merged_tree)?;
-        for item in &applied {
-            let rel = validate_rel_path(&item.rel_path).map_err(|e| e.to_string())?;
-            let dest = cmp.primary_root.join(rel);
-            match item.status {
-                WorldlineFileStatus::Deleted => match fs::remove_file(&dest) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("failed to remove {}: {e}", item.rel_path)),
-                },
-                WorldlineFileStatus::Created | WorldlineFileStatus::Modified => {
-                    let bytes = read_state_blob_bytes(&cmp, &merged_tree, &item.rel_path)?
-                        .ok_or_else(|| format!("merged blob missing for {}", item.rel_path))?;
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                    durable_atomic_write(&dest, &bytes).map_err(|e| e.to_string())?;
-                }
+        if !allow_mine {
+            let hits = check_mine_conflicts(&applied, mine_paths);
+            if !hits.is_empty() {
+                return Err(format!(
+                    "Promote touches Mine-protected file(s): {} (confirm to override)",
+                    hits.join(", ")
+                ));
             }
         }
 
+        let mut journal =
+            stage_promotion_journal(&self.worlds_root, &cmp, label, &merged_tree, &applied)?;
+        journal.phase = PromotionPhase::Applying;
+        write_promotion_journal(&self.worlds_root, &journal)?;
+
+        for (idx, item) in applied.iter().enumerate() {
+            let step: Result<(), String> = (|| {
+                let rel = validate_rel_path(&item.rel_path).map_err(|e| e.to_string())?;
+                let dest = cmp.primary_root.join(&rel);
+                match item.status {
+                    WorldlineFileStatus::Deleted => match fs::remove_file(&dest) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("failed to remove {}: {e}", item.rel_path)),
+                    },
+                    WorldlineFileStatus::Created | WorldlineFileStatus::Modified => {
+                        let bytes = read_state_blob_bytes(&cmp, &merged_tree, &item.rel_path)?
+                            .ok_or_else(|| format!("merged blob missing for {}", item.rel_path))?;
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        durable_atomic_write(&dest, &bytes).map_err(|e| e.to_string())?;
+                        preserve_candidate_mode(&cand_root.join(&rel), &dest);
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = step {
+                let _ = rollback_promotion_journal(&self.worlds_root, &mut journal);
+                return Err(format!("Promote rolled back after error: {err}"));
+            }
+            if let Some(ent) = journal.entries.get_mut(idx) {
+                ent.applied = true;
+            }
+        }
+        finalize_promotion_journal(&self.worlds_root, &mut journal)?;
+
         if let Some(stored) = self.comparisons.get_mut(cmp_id) {
             stored.promoted = Some(label);
+            let _ = save_comparison_manifest(&self.worlds_root, stored);
         }
         Ok(PromoteOutcome {
             comparison_id: cmp_id.to_string(),
@@ -643,127 +777,4 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "selt-worldlines-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn init_git_repo(root: &Path) {
-        assert!(
-            Command::new("git")
-                .args(["init", "--quiet"])
-                .arg(root)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("git")
-                .args(["-C"])
-                .arg(root)
-                .args(["add", "--all"])
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-
-    #[test]
-    fn fork_compare_export_promote_conflict_guard_session_fork_and_discard() {
-        let data_dir = temp_dir("data");
-        let repo_dir = temp_dir("repo");
-        fs::write(repo_dir.join("a.txt"), "base-a\n").unwrap();
-        fs::write(repo_dir.join("b.txt"), "base-b\n").unwrap();
-        init_git_repo(&repo_dir);
-
-        // Seed a core session bundle with 3 records.
-        let src_sess = temp_dir("sess-src");
-        fs::create_dir_all(src_sess.join("current")).unwrap();
-        fs::write(
-            src_sess.join("current/000001.jsonl"),
-            "{\"storageSeq\":1,\"kind\":\"msg\"}\n{\"storageSeq\":2,\"kind\":\"msg\"}\n{\"storageSeq\":3,\"kind\":\"msg\"}\n",
-        )
-        .unwrap();
-
-        let mut mgr = WorldlineManager::new(data_dir.clone());
-        let cmp = mgr
-            .fork_comparison(&repo_dir, Some(&src_sess), Some(2))
-            .unwrap();
-        assert!(cmp.candidate_a.root.join("a.txt").is_file());
-        assert!(cmp.candidate_b.root.join("a.txt").is_file());
-        let forked_a = fs::read_to_string(
-            cmp.candidate_a
-                .session_dir
-                .as_ref()
-                .unwrap()
-                .join("current/000001.jsonl"),
-        )
-        .unwrap();
-        assert_eq!(forked_a.lines().count(), 2);
-
-        // Diverge A (edits a.txt) and B (edits a.txt differently).
-        fs::write(cmp.candidate_a.root.join("a.txt"), "winner-a\n").unwrap();
-        fs::write(cmp.candidate_b.root.join("a.txt"), "alt-b\n").unwrap();
-
-        let refreshed = mgr.refresh_comparison(&cmp.id).unwrap();
-        assert_eq!(refreshed.candidate_a.changed_files.len(), 1);
-        assert_eq!(refreshed.candidate_a.changed_files[0].rel_path, "a.txt");
-
-        let ab_diff = mgr.diff_ab(&cmp.id).unwrap();
-        assert_eq!(ab_diff.len(), 1);
-        assert_eq!(ab_diff[0].rel_path, "a.txt");
-
-        let patch = mgr.export_patch(&cmp.id, WorldlineLabel::A).unwrap();
-        assert!(patch.contains("-base-a"));
-        assert!(patch.contains("+winner-a"));
-
-        // Primary edits disjoint `b.txt` -> 3-way merge of Candidate A succeeds cleanly!
-        fs::write(repo_dir.join("b.txt"), "primary-b\n").unwrap();
-        let promoted = mgr.promote_candidate(&cmp.id, WorldlineLabel::A).unwrap();
-        assert_eq!(promoted.label, WorldlineLabel::A);
-        assert_eq!(
-            fs::read_to_string(repo_dir.join("a.txt")).unwrap(),
-            "winner-a\n"
-        );
-        assert_eq!(
-            fs::read_to_string(repo_dir.join("b.txt")).unwrap(),
-            "primary-b\n"
-        );
-
-        // Now primary has `winner-a` on `a.txt` while Candidate B has `alt-b` -> conflict fails closed!
-        let conflict_err = mgr
-            .promote_candidate(&cmp.id, WorldlineLabel::B)
-            .unwrap_err();
-        assert!(conflict_err.contains("a.txt"));
-        assert_eq!(
-            fs::read_to_string(repo_dir.join("a.txt")).unwrap(),
-            "winner-a\n"
-        );
-
-        // Discard removes store and candidate directories cleanly.
-        let cmp_root = data_dir.join("worlds").join(&cmp.id);
-        mgr.discard_comparison(&cmp.id).unwrap();
-        assert!(!cmp_root.exists());
-        assert!(mgr.comparisons().is_empty());
-
-        for d in [data_dir, repo_dir, src_sess] {
-            let _ = fs::remove_dir_all(d);
-        }
-    }
 }

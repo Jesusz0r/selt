@@ -4,6 +4,7 @@
 
 mod activity_pane;
 mod app;
+mod bg_ops;
 mod checks_panel;
 mod cli_bridge;
 mod commands;
@@ -37,6 +38,7 @@ mod theme;
 mod timeline_bar;
 mod topbar;
 mod unsaved;
+mod worldlines_evidence_view;
 mod worldlines_panel;
 
 #[cfg(test)]
@@ -51,6 +53,8 @@ mod tests_block_d;
 mod tests_block_e;
 #[cfg(test)]
 mod tests_block_f;
+#[cfg(test)]
+mod tests_block_g;
 #[cfg(test)]
 mod tests_checks;
 #[cfg(test)]

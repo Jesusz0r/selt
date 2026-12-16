@@ -4,6 +4,7 @@
 //! agent activity reduction. Zero UI framework dependencies.
 
 pub mod activity;
+pub mod candidate_sandbox;
 pub mod cli_install;
 pub mod cli_server;
 pub mod commit_message;
@@ -28,4 +29,6 @@ pub mod verify;
 pub mod watcher;
 pub mod workspace;
 pub mod workspace_layout;
+pub mod worldline_evidence;
+pub mod worldline_journal;
 pub mod worldlines;

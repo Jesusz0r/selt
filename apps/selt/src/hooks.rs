@@ -180,7 +180,8 @@ pub(crate) fn palette_hooks() -> PaletteHooks<AppState> {
         get_query_mut: Rc::new(|s| &mut s.palette.query),
         on_query_change: Rc::new(|s, _| {
             let root = s.active_root();
-            s.palette.refresh_results(root.as_deref());
+            s.palette
+                .refresh_results_with_waker(root.as_deref(), s.bg_wake.clone());
         }),
         on_switch_mode: Rc::new(|s, mode, tx| {
             let root = s.active_root();

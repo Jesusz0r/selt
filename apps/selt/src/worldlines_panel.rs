@@ -4,9 +4,14 @@
 //! `Open Terminal`, 3-way merge `Promote A` / `Promote B` (under workspace write lease),
 //! `Export Patch`, and `Discard`. Zero filesystem I/O inside `view()`.
 
+use std::collections::BTreeMap;
+use std::sync::mpsc;
+
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Color, El, ScrollSpec, col, el, row, spacer, text};
+use rune::{Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text};
+use selt_runtime::terminal::default_shell;
 use selt_runtime::workspace::WorkspaceManager;
+use selt_runtime::worldline_evidence::{EvidenceProfile, EvidenceVerdict};
 use selt_runtime::worldlines::{
     CandidateInfo, WorldlineChangedFile, WorldlineComparison, WorldlineFileStatus, WorldlineLabel,
 };
@@ -14,14 +19,42 @@ use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActivePane, AppState};
 use crate::theme::SeltPalette;
+use crate::worldlines_evidence_view::{
+    challenge_and_profile_bar, evidence_verdict_card, file_diff_preview_box,
+};
 
 const WORLDLINE_PAIR_ROLES_LINE: &str = "A is the result · B is a retry";
 
-#[derive(Default)]
 pub(crate) struct WorldlinesUiState {
     pub(crate) open: bool,
     pub(crate) ab_diff: Option<(String, Vec<WorldlineChangedFile>)>,
     pub(crate) patch_preview: Option<(String, String)>,
+    pub(crate) file_diff_preview: Option<(String, String)>,
+    pub(crate) challenge_input: TextEdit,
+    pub(crate) evidence_profile: EvidenceProfile,
+    pub(crate) evidence_by_cmp: BTreeMap<String, EvidenceVerdict>,
+    pub(crate) pending_mine_override: Option<(String, WorldlineLabel)>,
+    pub(crate) bg_evidence_rx: Option<mpsc::Receiver<Result<EvidenceVerdict, String>>>,
+    pub(crate) bg_retention_rx: Option<mpsc::Receiver<crate::bg_ops::BgSearchResult>>,
+    pub(crate) recovery_notified: bool,
+}
+
+impl Default for WorldlinesUiState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            ab_diff: None,
+            patch_preview: None,
+            file_diff_preview: None,
+            challenge_input: TextEdit::new(""),
+            evidence_profile: EvidenceProfile::default(),
+            evidence_by_cmp: BTreeMap::new(),
+            pending_mine_override: None,
+            bg_evidence_rx: None,
+            bg_retention_rx: None,
+            recovery_notified: false,
+        }
+    }
 }
 
 impl AppState {
@@ -166,6 +199,13 @@ impl AppState {
         let Some(root) = self.active_root() else {
             return;
         };
+        let mine_paths = self
+            .workspace
+            .active_project()
+            .map(|p| p.mine_paths.iter().cloned().collect())
+            .unwrap_or_default();
+        let allow_mine =
+            self.worldlines_ui.pending_mine_override.as_ref() == Some(&(cmp_id.to_string(), label));
         let lease = match self.leases.acquire(&root, "worldline-promote") {
             Ok(l) => l,
             Err(err) => {
@@ -173,10 +213,13 @@ impl AppState {
                 return;
             }
         };
-        let res = self.worldlines.promote_candidate(cmp_id, label);
+        let res = self
+            .worldlines
+            .promote_candidate_checked(cmp_id, label, &mine_paths, allow_mine);
         self.leases.release(&lease);
         match res {
             Ok(outcome) => {
+                self.worldlines_ui.pending_mine_override = None;
                 for item in &outcome.applied_files {
                     if let Ok(text) = WorkspaceManager::read_text_file(&root, &item.rel_path) {
                         self.editor.apply_disk_change(&item.rel_path, &text);
@@ -191,7 +234,12 @@ impl AppState {
                     outcome.applied_files.len()
                 ));
             }
-            Err(err) => self.status_message = Some(err),
+            Err(err) => {
+                if err.contains("Mine-protected") {
+                    self.worldlines_ui.pending_mine_override = Some((cmp_id.to_string(), label));
+                }
+                self.status_message = Some(err);
+            }
         }
     }
 
@@ -214,14 +262,32 @@ impl AppState {
     }
 
     pub(crate) fn open_worldline_terminal(&mut self, cmp_id: &str, label: WorldlineLabel) {
-        let Some(cand_root) = self
-            .worldlines
-            .comparison(cmp_id)
-            .map(|c| c.candidate(label).root.clone())
-        else {
+        let Some((cand_root, session_dir)) = self.worldlines.comparison(cmp_id).map(|c| {
+            let cand = c.candidate(label);
+            (cand.root.clone(), cand.session_dir.clone())
+        }) else {
             return;
         };
-        match self.terminals.spawn_shell(cand_root) {
+        let mut extra_env = vec![
+            (
+                selt_shared::subagent_wire::WORLDLINE_CANDIDATE_ENV.to_string(),
+                "1".to_string(),
+            ),
+            (
+                "SELT_WORLDLINE_LABEL".to_string(),
+                label.as_str().to_string(),
+            ),
+        ];
+        if let Some(sdir) = session_dir {
+            extra_env.push((
+                "SELT_WORLDLINE_SESSION_DIR".to_string(),
+                sdir.to_string_lossy().into_owned(),
+            ));
+        }
+        match self
+            .terminals
+            .spawn_shell_path_with_env(cand_root, default_shell(), extra_env)
+        {
             Ok(tid) => {
                 self.worldlines.set_candidate_terminal(cmp_id, label, tid);
                 self.show_terminal = true;
@@ -233,7 +299,7 @@ impl AppState {
     }
 }
 
-fn pill(
+pub(crate) fn pill(
     key: impl Into<String>,
     label: impl Into<String>,
     tint: Color,
@@ -282,6 +348,7 @@ fn candidate_card(
     let id_open = cmp_id.to_string();
     let id_prom = cmp_id.to_string();
     let id_exp = cmp_id.to_string();
+    let id_bundle = cmp_id.to_string();
     let id_commit = cmp_id.to_string();
 
     let mut card = col()
@@ -341,6 +408,13 @@ fn candidate_card(
                     move |s| s.export_worldline_patch(&id_exp, label),
                 ))
                 .child(pill(
+                    format!("worldline-bundle-{tag}-{idx}"),
+                    "Bundle",
+                    p.text_dim,
+                    p.bg_panel,
+                    move |s| s.export_worldline_bundle(&id_bundle, label),
+                ))
+                .child(pill(
                     format!("worldline-commit-{tag}-{idx}"),
                     "Commit Msg",
                     p.accent,
@@ -356,27 +430,52 @@ fn candidate_card(
                 .color(p.text_dim),
         );
     } else {
-        for f in cand.changed_files.iter().take(20) {
+        for (fidx, f) in cand.changed_files.iter().take(20).enumerate() {
+            let cid_click = cmp_id.to_string();
+            let rel_click = f.rel_path.clone();
             card = card.child(
                 row()
+                    .key(format!("worldline-file-diff-{tag}-{idx}-{fidx}"))
+                    .role("button")
+                    .label(format!("Diff {}", f.rel_path))
+                    .focusable(true)
                     .w_full()
                     .gap(6.0)
+                    .radius(radius::SM)
+                    .hover(p.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.preview_worldline_file_diff(&cid_click, label, &rel_click);
+                    })
                     .child(
                         text(f.status.badge())
                             .font(TextStyle::new(10.5, 600.0).mono())
-                            .color(file_status_color(f.status, p)),
+                            .color(file_status_color(f.status, p))
+                            .a11y_hidden(),
                     )
-                    .child(text(f.rel_path.clone()).font(mono).color(p.text).truncate()),
+                    .child(
+                        text(f.rel_path.clone())
+                            .font(mono)
+                            .color(p.text)
+                            .truncate()
+                            .a11y_hidden(),
+                    ),
             );
         }
     }
     card
 }
 
-fn pair_card(idx: usize, cmp: &WorldlineComparison, mono: TextStyle, p: SeltPalette) -> El {
+fn pair_card(
+    idx: usize,
+    cmp: &WorldlineComparison,
+    verdict: Option<&EvidenceVerdict>,
+    mono: TextStyle,
+    p: SeltPalette,
+) -> El {
     let id_cmp = cmp.id.clone();
+    let id_ev = cmp.id.clone();
     let id_dis = cmp.id.clone();
-    col()
+    let mut card = col()
         .key(format!("worldline-pair-{idx}"))
         .w_full()
         .padding(space::S2)
@@ -395,11 +494,23 @@ fn pair_card(idx: usize, cmp: &WorldlineComparison, mono: TextStyle, p: SeltPale
                         .color(p.accent),
                 )
                 .child(
-                    text(WORLDLINE_PAIR_ROLES_LINE)
-                        .font(type_::LABEL)
-                        .color(p.text_dim),
+                    text(
+                        cmp.challenge_prompt
+                            .as_deref()
+                            .unwrap_or(WORLDLINE_PAIR_ROLES_LINE),
+                    )
+                    .font(type_::LABEL)
+                    .color(p.text_dim)
+                    .truncate(),
                 )
                 .child(spacer())
+                .child(pill(
+                    format!("worldline-evidence-btn-{idx}"),
+                    "Evidence",
+                    p.purple,
+                    p.bg_raised,
+                    move |s| s.evaluate_worldline_evidence_action(&id_ev),
+                ))
                 .child(pill(
                     format!("worldline-compare-ab-{idx}"),
                     "Compare A ⇄ B",
@@ -435,7 +546,11 @@ fn pair_card(idx: usize, cmp: &WorldlineComparison, mono: TextStyle, p: SeltPale
                     mono,
                     p,
                 )),
-        )
+        );
+    if let Some(v) = verdict {
+        card = card.child(evidence_verdict_card(idx, v, mono, p));
+    }
+    card
 }
 
 pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
@@ -487,18 +602,24 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         .min_h(0.0)
         .padding(space::S3)
         .gap(10.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .child(challenge_and_profile_bar(state, mono, p));
 
     if pairs.is_empty() {
         body = body.child(
-            text("No active worldline pairs. Click Fork A/B to create isolated candidate trees.")
+            text("No active worldline pairs. Click Fork A/B or start a Challenge above.")
                 .font(type_::BODY)
                 .color(p.text_dim),
         );
     } else {
         for (idx, cmp) in pairs.iter().enumerate() {
-            body = body.child(pair_card(idx, cmp, mono, p));
+            let verdict = state.worldlines_ui.evidence_by_cmp.get(&cmp.id);
+            body = body.child(pair_card(idx, cmp, verdict, mono, p));
         }
+    }
+
+    if let Some((title, diff_text)) = &state.worldlines_ui.file_diff_preview {
+        body = body.child(file_diff_preview_box(title, diff_text, mono, p));
     }
 
     if let Some((cmp_id, diff_files)) = &state.worldlines_ui.ab_diff {
