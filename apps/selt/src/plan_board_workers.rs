@@ -239,6 +239,9 @@ impl AppState {
         if self.palette.poll_bg_search() {
             changed = true;
         }
+        if self.poll_companion_server() {
+            changed = true;
+        }
 
         changed
     }

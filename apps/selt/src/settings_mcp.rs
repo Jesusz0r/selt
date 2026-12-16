@@ -14,6 +14,7 @@ use selt_agent::mcp::config::{
 
 use crate::app::AppState;
 use crate::settings::{choice_pill, group_label, section_heading};
+use crate::settings_companion::CompanionUiState;
 use crate::theme::SeltPalette;
 
 pub(crate) struct McpSettingsUiState {
@@ -24,6 +25,7 @@ pub(crate) struct McpSettingsUiState {
     pub(crate) extra_input: TextEdit,
     pub(crate) status: Option<String>,
     pub(crate) config_override: Option<PathBuf>,
+    pub(crate) companion: CompanionUiState,
 }
 
 impl Default for McpSettingsUiState {
@@ -36,6 +38,7 @@ impl Default for McpSettingsUiState {
             extra_input: TextEdit::new(""),
             status: None,
             config_override: None,
+            companion: CompanionUiState::default(),
         }
     }
 }

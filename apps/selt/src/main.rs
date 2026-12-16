@@ -29,6 +29,7 @@ mod review_diff;
 mod review_panel;
 mod scenes;
 mod settings;
+mod settings_companion;
 mod settings_mcp;
 mod settings_tabs;
 mod shortcuts;
@@ -55,6 +56,8 @@ mod tests_block_e;
 mod tests_block_f;
 #[cfg(test)]
 mod tests_block_g;
+#[cfg(test)]
+mod tests_block_h;
 #[cfg(test)]
 mod tests_checks;
 #[cfg(test)]

@@ -6,6 +6,7 @@ use selt_editor::kit::{SeltPalette, palette};
 use selt_shared::preferences::ThemeId;
 
 use crate::app::AppState;
+use crate::settings_companion::companion_tab;
 use crate::settings_mcp::mcp_tab;
 use crate::settings_tabs::{agent_alerts_tab, editor_terminal_tab, general_tab, shortcuts_tab};
 
@@ -16,11 +17,12 @@ pub(crate) enum SettingsTab {
     EditorTerminal,
     AgentAlerts,
     Mcp,
+    Remote,
     Shortcuts,
 }
 
 impl SettingsTab {
-    const ALL: [(Self, &'static str, &'static str); 5] = [
+    const ALL: [(Self, &'static str, &'static str); 6] = [
         (Self::General, "settings-tab-general", "General"),
         (
             Self::EditorTerminal,
@@ -29,6 +31,7 @@ impl SettingsTab {
         ),
         (Self::AgentAlerts, "settings-tab-agent", "Agent & Alerts"),
         (Self::Mcp, "settings-tab-mcp", "MCP Servers"),
+        (Self::Remote, "settings-tab-remote", "Remote"),
         (Self::Shortcuts, "settings-tab-shortcuts", "Shortcuts"),
     ];
 }
@@ -98,6 +101,7 @@ fn nav_item(
             match tab {
                 SettingsTab::Mcp => s.refresh_mcp_inventory(),
                 SettingsTab::AgentAlerts => s.refresh_project_permissions(),
+                SettingsTab::Remote => s.refresh_companion_status(),
                 _ => {}
             }
         });
@@ -432,6 +436,7 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
             SettingsTab::EditorTerminal => editor_terminal_tab(state, p),
             SettingsTab::AgentAlerts => agent_alerts_tab(state, p),
             SettingsTab::Mcp => mcp_tab(state, p),
+            SettingsTab::Remote => companion_tab(state, p),
             SettingsTab::Shortcuts => shortcuts_tab(state, p),
         }
     };

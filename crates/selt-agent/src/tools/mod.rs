@@ -2,6 +2,8 @@
 //! `read_files`, `edit`, `write_file`, `grep`, `glob`, `bash`, `fetch`, `preview`).
 
 pub mod bash;
+pub mod browser;
+pub mod desktop;
 pub mod fs_edit;
 pub mod fs_tools;
 pub mod net;
@@ -392,6 +394,8 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                 ..Default::default()
             },
         },
+        browser::browser_tool_definition(),
+        desktop::desktop_tool_definition(),
     ]
 }
 
@@ -407,6 +411,8 @@ pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> Too
         "bash" => bash::run_bash(ctx, input),
         "fetch" => net::run_fetch(ctx, input),
         "preview" => preview::run_preview(ctx, input),
+        "browser" => browser::run_browser(ctx, input),
+        "desktop" => desktop::run_desktop(ctx, input),
         other => ToolExecResult::refused(format!("error: unknown tool '{other}'")),
     }
 }
