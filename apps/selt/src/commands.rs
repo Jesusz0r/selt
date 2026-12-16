@@ -254,14 +254,22 @@ impl AppState {
             "terminal.new_agent" => {
                 self.terminal_chooser.close();
                 self.spawn_core_agent();
+                self.focus_terminal_if_visible(tx);
             }
             "close-terminal" => {
                 if let Some(idx) = self.terminals.active {
                     self.close_terminal_tab_by_index(idx);
+                    self.focus_terminal_if_visible(tx);
                 }
             }
-            "next-terminal" => self.terminals.next_tab(),
-            "previous-terminal" => self.terminals.prev_tab(),
+            "next-terminal" => {
+                self.terminals.next_tab();
+                self.focus_terminal_if_visible(tx);
+            }
+            "previous-terminal" => {
+                self.terminals.prev_tab();
+                self.focus_terminal_if_visible(tx);
+            }
             "abort-terminal" => self.terminals.send_interrupt(),
             "toggle-thinking" => {
                 self.update_prefs(|p| p.show_thinking = !p.show_thinking);

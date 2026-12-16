@@ -314,7 +314,12 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 s.toast_notice = None;
                 cleared_toast = true;
             }
-            if prev == focused || !cleared_toast {
+            let mut focused_terminal = false;
+            if focused && hooks::terminal_accepts_ime(s) && !s.has_focused_text_input() {
+                s.focus_terminal_if_visible(tx);
+                focused_terminal = true;
+            }
+            if !focused_terminal && (prev == focused || !cleared_toast) {
                 tx.live_only();
             }
         })
@@ -401,7 +406,7 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         return false;
     }
     if state.terminal_chooser.open {
-        return terminal_chooser::handle_chooser_key(state, event);
+        return terminal_chooser::handle_chooser_key(state, event, tx);
     }
     if matches!(event.key, Key::Escape) {
         if state.context_menu.is_some() {
@@ -503,7 +508,22 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         }
     }
 
-    shortcuts::dispatch_custom_shortcuts(state, event, tx)
+    if shortcuts::dispatch_custom_shortcuts(state, event, tx) {
+        return true;
+    }
+
+    // When the terminal is the active pane and no text input/modal is open, typing directly
+    // routes into the terminal and moves keyboard focus to `terminal-viewport` so the user
+    // never has to click inside the terminal after opening/switching projects or creating tabs.
+    if hooks::terminal_accepts_ime(state)
+        && !state.has_focused_text_input()
+        && state.terminals.send_key(event)
+    {
+        tx.focus_when_shown("terminal-viewport", false);
+        return true;
+    }
+
+    false
 }
 
 fn setup_app(state: &mut AppState, waker: Waker) {

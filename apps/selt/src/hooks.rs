@@ -269,7 +269,10 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.terminals.activate_tab(idx);
             s.focus_terminal_if_visible(tx);
         }),
-        on_close_tab: Rc::new(|s, idx, _| s.close_terminal_tab_by_index(idx)),
+        on_close_tab: Rc::new(|s, idx, tx| {
+            s.close_terminal_tab_by_index(idx);
+            s.focus_terminal_if_visible(tx);
+        }),
         on_move_tab: Rc::new(|s, from, to, _| {
             s.active_pane = ActivePane::Terminal;
             s.terminals.move_tab(from, to);
@@ -288,9 +291,9 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.terminals.resize_active_to_pixels(rect[2], rect[3]);
         }),
         on_wheel: Rc::new(|s, ev, _| s.terminals.handle_wheel(ev.dy, ev.x, ev.y)),
-        on_key: Rc::new(|s, ev, _| {
+        on_key: Rc::new(|s, ev, tx| {
             if s.terminal_chooser.open {
-                return crate::terminal_chooser::handle_chooser_key(s, ev);
+                return crate::terminal_chooser::handle_chooser_key(s, ev, tx);
             }
             s.active_pane = ActivePane::Terminal;
             s.terminals.send_key(ev)

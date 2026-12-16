@@ -112,13 +112,32 @@ impl AppState {
         self.persist_preferences_if_healthy();
     }
 
-    /// Focus the terminal viewport immediately when switching projects/tabs so the user can type
-    /// without an extra click inside the terminal pane.
+    /// Focus the terminal viewport immediately (or as soon as it mounts) when switching
+    /// projects/tabs or creating a terminal so the user can type without an extra click.
     pub(crate) fn focus_terminal_if_visible(&mut self, tx: &mut Tx) {
-        if self.show_terminal && self.terminals.active_tab().is_some() {
+        if self.show_terminal {
             self.active_pane = ActivePane::Terminal;
-            tx.focus("terminal-viewport", false);
+            if self.terminals.active_tab().is_some() {
+                tx.focus_when_shown("terminal-viewport", false);
+            }
         }
+    }
+
+    pub(crate) fn has_focused_text_input(&self) -> bool {
+        self.explorer_filter.focused
+            || self.new_entry_input.focused
+            || self.rename_input.focused
+            || self.preview_url_input.focused
+            || self.preview_note_input.focused
+            || self.preview_errors_note_input.focused
+            || self.perm_rule_input.focused
+            || self.terminals.find.query.focused
+            || self.palette.query.focused
+            || self.editor.find_input.focused
+            || self.editor.active_tab().is_some_and(|t| match &t.content {
+                EditorContent::Code { edit, .. } => edit.focused,
+                _ => false,
+            })
     }
 
     pub(crate) fn move_active_project(&mut self, delta: isize) {

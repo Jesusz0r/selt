@@ -522,3 +522,38 @@ fn agent_preview_close_hides_preview_panel_when_last_tab_closes() {
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn new_terminal_from_chooser_and_unfocused_typing_focus_terminal_viewport() {
+    let data_dir = temp_dir("term-focus-chooser");
+    let proj = temp_dir("term-focus-proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    let mut rt = test_runtime_with(state);
+    rt.on_key = Some(crate::handle_global_key);
+    rt.frame(1.0 / 60.0);
+
+    // Empty project shows placeholder; clicking "New Shell" spawns a tab and focuses terminal-viewport.
+    assert!(rt.presented("terminal-empty").is_some());
+    rt.click("terminal-empty-shell");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("terminal-viewport").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("terminal-viewport"));
+
+    // Even if focus is cleared (e.g. after returning from an OS dialog), typing routes to the
+    // terminal and restores focus to terminal-viewport without needing a click.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.presented_focus_key(), Some("terminal-viewport"));
+    rt.key(KeyEvent {
+        key: Key::Text("a".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("terminal-viewport"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}

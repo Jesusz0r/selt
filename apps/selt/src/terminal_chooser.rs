@@ -448,13 +448,14 @@ pub(crate) fn drop_files_into_terminal(state: &mut AppState, paths: Vec<PathBuf>
     crate::terminal_images::handle_terminal_drop(state, paths);
 }
 
-pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent) -> bool {
+pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !state.terminal_chooser.open {
         return false;
     }
     match &event.key {
         Key::Escape => {
             state.terminal_chooser.close();
+            state.focus_terminal_if_visible(tx);
         }
         Key::Down => {
             state.terminal_chooser.move_selection(1);
@@ -475,11 +476,13 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent) -> bool
         Key::Enter => {
             if let Some(choice) = state.terminal_chooser.selected_item() {
                 launch_terminal_choice(state, choice);
+                state.focus_terminal_if_visible(tx);
             }
         }
         Key::Text(s) if s == " " => {
             if let Some(choice) = state.terminal_chooser.selected_item() {
                 launch_terminal_choice(state, choice);
+                state.focus_terminal_if_visible(tx);
             }
         }
         _ => {}
@@ -532,7 +535,10 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
             },
         )
         .hover(p.bg_hover)
-        .on_press(move |s: &mut AppState| launch_terminal_choice(s, owned.clone()))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            launch_terminal_choice(s, owned.clone());
+            s.focus_terminal_if_visible(tx);
+        })
         .child(
             col()
                 .grow(1.0)
@@ -618,9 +624,14 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
         .label("New terminal")
         .focusable(true)
         .autofocus()
-        .modal_tx(true, |s: &mut AppState, _| s.terminal_chooser.close())
-        .on_key_preview(|s: &mut AppState, ev: &KeyEvent, _| handle_chooser_key(s, ev))
-        .on_key(|s: &mut AppState, ev: &KeyEvent, _| handle_chooser_key(s, ev))
+        .modal_tx(true, |s: &mut AppState, tx: &mut Tx| {
+            s.terminal_chooser.close();
+            s.focus_terminal_if_visible(tx);
+        })
+        .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            handle_chooser_key(s, ev, tx)
+        })
+        .on_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| handle_chooser_key(s, ev, tx))
         .absolute(left, top)
         .w(pop_w)
         .padding(space::S2)
@@ -652,7 +663,10 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
                         .fill(p.bg_raised)
                         .hover(p.bg_hover)
                         .border(1.0, p.border)
-                        .on_press(|s: &mut AppState| s.terminal_chooser.close())
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.terminal_chooser.close();
+                            s.focus_terminal_if_visible(tx);
+                        })
                         .child(
                             text("Esc")
                                 .font(TextStyle::new(10.5, 500.0).mono())
@@ -669,7 +683,10 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
             .w_full()
             .h_full()
             .fill(Color::TRANSPARENT)
-            .on_press(|s: &mut AppState| s.terminal_chooser.close())
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.terminal_chooser.close();
+                s.focus_terminal_if_visible(tx);
+            })
             .child(card),
     )
 }
