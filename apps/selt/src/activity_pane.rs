@@ -8,7 +8,7 @@ use selt_runtime::timeline::ReviewFileStatus;
 use selt_runtime::verify::VerifyState;
 
 use crate::app::AppState;
-use crate::review_panel::action_pill;
+use crate::review_panel::{ButtonStyle, action_pill};
 use crate::theme::SeltPalette;
 use crate::timeline_bar::timeline_strip;
 
@@ -245,8 +245,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         tab_bar = tab_bar.child(action_pill(
             "activity-close-btn",
             "Close",
-            p.text_dim,
-            Color::TRANSPARENT,
+            ButtonStyle::Ghost,
             p,
             |s| s.close_activity_body(),
         ));
@@ -275,7 +274,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             .h(34.0)
             .px(10.0)
             .center_y()
-            .gap(8.0)
+            .gap(6.0)
             .fill(p.bg_panel)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
             .child(
@@ -287,20 +286,18 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                     .truncate(),
             )
             .child(action_pill(
-                "activity-checks-run",
-                "Run Verify",
-                p.accent,
-                p.bg_raised,
-                p,
-                |s| s.run_verify_for_active_terminal(),
-            ))
-            .child(action_pill(
                 "activity-checks-open",
                 "Open Checks",
-                p.text,
-                p.bg_raised,
+                ButtonStyle::Secondary,
                 p,
                 |s| s.open_checks_panel(),
+            ))
+            .child(action_pill(
+                "activity-checks-run",
+                "Run Verify",
+                ButtonStyle::Primary,
+                p,
+                |s| s.run_verify_for_active_terminal(),
             )),
         ActivityTab::Plan => row()
             .key("activity-plan-bar")
@@ -322,8 +319,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             .child(action_pill(
                 "activity-plan-open",
                 "Open Plan Board",
-                p.accent,
-                p.bg_raised,
+                ButtonStyle::Secondary,
                 p,
                 |s| s.open_plan_board_panel(),
             )),
@@ -351,8 +347,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             .child(action_pill(
                 "activity-worldlines-open",
                 "Open Worldlines",
-                p.accent,
-                p.bg_raised,
+                ButtonStyle::Secondary,
                 p,
                 |s| s.open_worldlines_panel(),
             )),
@@ -381,16 +376,14 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                 .child(action_pill(
                     "activity-subagent-approve",
                     "Approve",
-                    p.green,
-                    p.bg_panel,
+                    ButtonStyle::Tinted(p.green),
                     p,
                     |s| s.decide_subagent_approval(0, true),
                 ))
                 .child(action_pill(
                     "activity-subagent-deny",
                     "Deny",
-                    p.red,
-                    p.bg_panel,
+                    ButtonStyle::Tinted(p.red),
                     p,
                     |s| s.decide_subagent_approval(0, false),
                 )),
@@ -433,24 +426,22 @@ fn render_files_tab(
     if !files.is_empty() {
         header = header
             .child(action_pill(
-                "activity-files-accept-all",
-                "Accept all",
-                p.green,
-                p.bg_raised,
-                p,
-                |s| s.activity_accept_all_files(),
-            ))
-            .child(action_pill(
                 "activity-files-clear",
                 clear_label,
                 if state.activity_ui.confirm_clear_files {
-                    p.red
+                    ButtonStyle::Tinted(p.red)
                 } else {
-                    p.text_dim
+                    ButtonStyle::Ghost
                 },
-                p.bg_raised,
                 p,
                 |s| s.activity_clear_files_step(),
+            ))
+            .child(action_pill(
+                "activity-files-accept-all",
+                "Accept all",
+                ButtonStyle::Tinted(p.green),
+                p,
+                |s| s.activity_accept_all_files(),
             ));
     }
 

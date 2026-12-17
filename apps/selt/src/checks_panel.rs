@@ -7,12 +7,14 @@
 use std::sync::mpsc;
 
 use rune::tok::{TextStyle, radius, space};
-use rune::{Align, Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use rune::{
+    Align, Color, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input,
+};
 use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::verify::{VerifyState, detect_test_command};
 
 use crate::app::{ActivePane, AppState};
-use crate::review_panel::action_pill;
+use crate::review_panel::{ButtonStyle, action_pill, panel_close_btn};
 use crate::theme::SeltPalette;
 
 pub(crate) struct ChecksUiState {
@@ -169,16 +171,9 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(action_pill(
-            "checks-back",
-            "← Back",
-            p.text_dim,
-            Color::TRANSPARENT,
-            p,
-            |s| {
-                s.close_checks_panel();
-            },
-        ))
+        .child(panel_close_btn("checks-back", "Close Checks", p, |s| {
+            s.close_checks_panel();
+        }))
         .child(
             text("Checks")
                 .font(TextStyle::new(12.5, 600.0))
@@ -206,8 +201,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         header = header.child(action_pill(
             "checks-cancel-btn",
             "Cancel",
-            p.red,
-            p.bg_raised,
+            ButtonStyle::Tinted(p.red),
             p,
             |s| s.cancel_verify_for_active_terminal(),
         ));
@@ -215,12 +209,51 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         header = header.child(action_pill(
             "checks-run-btn",
             "Run Verify",
-            p.accent,
-            p.bg_raised,
+            ButtonStyle::Primary,
             p,
             |s| s.run_verify_for_active_terminal(),
         ));
     }
+
+    let sandbox_label = if state.checks_ui.sandbox_offline {
+        "Offline Sandbox: On"
+    } else {
+        "Offline Sandbox: Off"
+    };
+    let sandbox_dot = if state.checks_ui.sandbox_offline {
+        p.green
+    } else {
+        p.yellow
+    };
+    let sandbox_toggle = row()
+        .key("checks-sandbox-toggle")
+        .role("button")
+        .label(sandbox_label)
+        .focusable(true)
+        .h(24.0)
+        .px(9.0)
+        .w_fit()
+        .shrink_by(0.0)
+        .center_y()
+        .gap(6.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .fill(p.bg_raised)
+        .hover(p.bg_hover)
+        .border(1.0, p.border)
+        .on_press(|s: &mut AppState| s.checks_ui.sandbox_offline = !s.checks_ui.sandbox_offline)
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(sandbox_dot)
+                .a11y_hidden(),
+        )
+        .child(
+            text(sandbox_label)
+                .font(TextStyle::new(11.5, 500.0))
+                .color(p.text_dim)
+                .a11y_hidden(),
+        );
 
     let actions_bar = row()
         .key("checks-actions-bar")
@@ -230,22 +263,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(action_pill(
-            "checks-sandbox-toggle",
-            if state.checks_ui.sandbox_offline {
-                "Offline Sandbox: On"
-            } else {
-                "Offline Sandbox: Off"
-            },
-            if state.checks_ui.sandbox_offline {
-                p.green
-            } else {
-                p.yellow
-            },
-            p.bg_raised,
-            p,
-            |s| s.checks_ui.sandbox_offline = !s.checks_ui.sandbox_offline,
-        ))
+        .child(sandbox_toggle)
         .child(spacer())
         .child(action_pill(
             "checks-details-btn",
@@ -254,16 +272,14 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             } else {
                 "Details"
             },
-            p.text_dim,
-            Color::TRANSPARENT,
+            ButtonStyle::Ghost,
             p,
             |s| s.checks_ui.show_report = !s.checks_ui.show_report,
         ))
         .child(action_pill(
             "checks-send-btn",
             "Send to Terminal",
-            p.text,
-            p.bg_raised,
+            ButtonStyle::Secondary,
             p,
             |s| s.send_verify_report_to_terminal(),
         ));

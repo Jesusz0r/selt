@@ -581,6 +581,22 @@ fn main() {
                 s.open_checks_panel();
                 s.checks_ui.show_report = true;
             }),
+            ("plan-board", |s| {
+                s.seed_launch_workspace_scene();
+                s.open_plan_board_panel();
+                s.activity_ui.tab = activity_pane::ActivityTab::Plan;
+                s.activity_ui.expanded = Some(true);
+                s.plan_board_ui.source_file = Some("PLAN.md".into());
+                s.plan_board_ui.tasks = selt_runtime::plan_board::parse_plan_tasks(
+                    "- [x] Replace digest check with constant-time compare (`src/auth/verify.rs`)\n\
+                     - [ ] Add malformed-hex regression test suite (`tests/auth_test.rs`)\n\
+                     - [ ] Update API docs for webhook header verification (`README.md`)\n",
+                    None,
+                );
+                if let Some(t) = s.plan_board_ui.tasks.get_mut(1) {
+                    t.state = selt_runtime::plan_board::PlanTaskState::Active;
+                }
+            }),
             ("terminal", |s| {
                 s.seed_workspace_scene();
                 s.terminals.find.open = true;

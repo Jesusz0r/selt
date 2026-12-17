@@ -5,7 +5,7 @@ use rune::{Color, El, ScrollSpec, col, el, row, spacer, text};
 use selt_shared::review_hunk::{ReviewHunkView, split_review_lines};
 
 use crate::app::AppState;
-use crate::review_panel::action_pill;
+use crate::review_panel::{ButtonStyle, action_pill, panel_close_btn};
 use crate::theme::SeltPalette;
 use crate::timeline_bar::SnapshotPreview;
 
@@ -94,16 +94,14 @@ fn render_hunk_card(
                 .child(action_pill(
                     format!("review-hunk-accept-{idx}"),
                     "Accept hunk",
-                    p.green,
-                    p.bg_panel,
+                    ButtonStyle::Tinted(p.green),
                     p,
                     move |s| s.review_accept_hunk(spec_acc.clone()),
                 ))
                 .child(action_pill(
                     format!("review-hunk-revert-{idx}"),
                     "Revert hunk",
-                    p.red,
-                    p.bg_panel,
+                    ButtonStyle::Tinted(p.red),
                     p,
                     move |s| s.review_revert_hunk(spec_rev.clone()),
                 )),
@@ -346,13 +344,13 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(action_pill(
+        .child(panel_close_btn(
             "snapshot-close",
-            "← Close",
-            p.text_dim,
-            Color::TRANSPARENT,
+            "Close Snapshot",
             p,
-            |s| s.close_review_pane(),
+            |s| {
+                s.close_review_pane();
+            },
         ))
         .child(
             text(format!("Snapshot #{} · {}", snap.seq, snap.label))
@@ -385,24 +383,21 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         .child(action_pill(
             "snapshot-open-editor",
             "Open in Editor",
-            p.text,
-            p.bg_raised,
+            ButtonStyle::Secondary,
             p,
             move |s| s.open_snapshot_in_editor_tab(&tid_ed, seq),
         ))
         .child(action_pill(
             "snapshot-restore-moment",
             "Restore",
-            p.yellow,
-            p.bg_raised,
+            ButtonStyle::Secondary,
             p,
             move |s| s.restore_timeline_moment(&tid_restore, seq),
         ))
         .child(action_pill(
             "snapshot-fork-moment",
             "Fork",
-            p.purple,
-            p.bg_raised,
+            ButtonStyle::Secondary,
             p,
             move |s| s.fork_worldline_at_timeline_dot(&tid_fork, seq),
         ));
@@ -411,8 +406,7 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         actions_bar = actions_bar.child(action_pill(
             "snapshot-open-current",
             "Open Current",
-            p.accent,
-            p.bg_raised,
+            ButtonStyle::Primary,
             p,
             move |s| {
                 s.close_review_pane();

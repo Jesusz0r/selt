@@ -18,7 +18,7 @@ use selt_runtime::worldlines::{
 use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActivePane, AppState};
-use crate::review_panel::action_pill;
+use crate::review_panel::{ButtonStyle, action_pill, panel_close_btn};
 use crate::theme::SeltPalette;
 use crate::worldlines_evidence_view::{
     challenge_and_profile_bar, evidence_verdict_card, file_diff_preview_box,
@@ -434,16 +434,14 @@ fn candidate_card(
                 .child(action_pill(
                     format!("worldline-open-{tag}-{idx}"),
                     "Open",
-                    p.text,
-                    p.bg_panel,
+                    ButtonStyle::Secondary,
                     p,
                     move |s| s.open_worldline_terminal(&id_open, label),
                 ))
                 .child(action_pill(
                     format!("worldline-promote-{tag}-{idx}"),
                     format!("Promote {}", label.as_str()),
-                    p.green,
-                    p.bg_panel,
+                    ButtonStyle::Tinted(p.green),
                     p,
                     move |s| s.promote_worldline_candidate(&id_prom, label),
                 )),
@@ -452,28 +450,25 @@ fn candidate_card(
             row()
                 .w_full()
                 .center_y()
-                .gap(6.0)
+                .gap(4.0)
                 .child(action_pill(
                     format!("worldline-export-{tag}-{idx}"),
                     "Patch",
-                    p.text_dim,
-                    p.bg_panel,
+                    ButtonStyle::Ghost,
                     p,
                     move |s| s.export_worldline_patch(&id_exp, label),
                 ))
                 .child(action_pill(
                     format!("worldline-bundle-{tag}-{idx}"),
                     "Bundle",
-                    p.text_dim,
-                    p.bg_panel,
+                    ButtonStyle::Ghost,
                     p,
                     move |s| s.export_worldline_bundle(&id_bundle, label),
                 ))
                 .child(action_pill(
                     format!("worldline-commit-{tag}-{idx}"),
                     "Commit Msg",
-                    p.accent,
-                    p.bg_panel,
+                    ButtonStyle::Ghost,
                     p,
                     move |s| s.suggest_commit_for_worldline(&id_commit, label),
                 )),
@@ -565,24 +560,21 @@ fn pair_card(
                 .child(action_pill(
                     format!("worldline-evidence-btn-{idx}"),
                     "Evidence",
-                    p.purple,
-                    p.bg_raised,
+                    ButtonStyle::Ghost,
                     p,
                     move |s| s.evaluate_worldline_evidence_action(&id_ev),
                 ))
                 .child(action_pill(
                     format!("worldline-compare-ab-{idx}"),
                     "Compare A ⇄ B",
-                    p.text,
-                    p.bg_raised,
+                    ButtonStyle::Secondary,
                     p,
                     move |s| s.compare_worldline_ab(&id_cmp),
                 ))
                 .child(action_pill(
                     format!("worldline-discard-{idx}"),
                     "Discard",
-                    p.red,
-                    p.bg_raised,
+                    ButtonStyle::Tinted(p.red),
                     p,
                     move |s| s.discard_worldline(&id_dis),
                 )),
@@ -629,11 +621,9 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(action_pill(
+        .child(panel_close_btn(
             "worldlines-back",
-            "← Back",
-            p.text_dim,
-            Color::TRANSPARENT,
+            "Close Worldlines",
             p,
             |s| s.close_worldlines_panel(),
         ))
@@ -644,20 +634,18 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         )
         .child(spacer())
         .child(action_pill(
-            "worldlines-fork-btn",
-            "Fork A/B",
-            p.accent,
-            p.bg_raised,
-            p,
-            |s| s.fork_worldline_for_active_project(),
-        ))
-        .child(action_pill(
             "worldlines-refresh-btn",
             "Refresh",
-            p.text_dim,
-            Color::TRANSPARENT,
+            ButtonStyle::Ghost,
             p,
             |s| s.refresh_worldlines_for_active_project(),
+        ))
+        .child(action_pill(
+            "worldlines-fork-btn",
+            "Fork A/B",
+            ButtonStyle::Primary,
+            p,
+            |s| s.fork_worldline_for_active_project(),
         ));
 
     let mut body = col()
@@ -708,11 +696,9 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                         .color(p.accent),
                     )
                     .child(spacer())
-                    .child(action_pill(
+                    .child(panel_close_btn(
                         "worldlines-ab-close",
-                        "×",
-                        p.text_dim,
-                        Color::TRANSPARENT,
+                        "Close A/B diff",
                         p,
                         |s| s.worldlines_ui.ab_diff = None,
                     )),
@@ -752,11 +738,9 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                             .color(p.text),
                     )
                     .child(spacer())
-                    .child(action_pill(
+                    .child(panel_close_btn(
                         "worldlines-patch-close",
-                        "×",
-                        p.text_dim,
-                        Color::TRANSPARENT,
+                        "Close exported patch",
                         p,
                         |s| s.worldlines_ui.patch_preview = None,
                     )),

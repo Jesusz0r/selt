@@ -267,29 +267,21 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
                 .center()
                 .radius(6.0)
                 .cursor(Cursor::Pointer)
-                .fill(if active_review {
-                    p.accent
-                } else {
-                    p.accent.alpha(0.11)
-                })
-                .border(
-                    1.0,
-                    if active_review {
-                        p.accent
-                    } else {
-                        p.accent.alpha(0.30)
-                    },
-                )
+                .fill(if active_review { p.accent } else { p.bg_raised })
+                .border(1.0, if active_review { p.accent } else { p.border })
                 .hover(if active_review {
-                    p.accent.alpha(0.88)
+                    p.accent.alpha(0.86)
                 } else {
-                    p.accent.alpha(0.20)
+                    p.bg_hover
                 })
                 .on_press(|s: &mut AppState| s.open_review_for_active_terminal())
                 .child(
                     text(format!("Review ({mod_count})"))
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(if active_review { p.on_accent } else { p.accent })
+                        .font(TextStyle::new(
+                            11.5,
+                            if active_review { 600.0 } else { 500.0 },
+                        ))
+                        .color(if active_review { p.on_accent } else { p.text })
                         .a11y_hidden(),
                 ),
         );

@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Align, Color, El, TextEdit, col, row, spacer, text, text_input};
+use rune::{Align, El, TextEdit, col, row, spacer, text, text_input};
 use selt_runtime::session_retention::RetentionPolicy;
 use selt_runtime::verify::benchmark_config_from_pkg_text;
 use selt_runtime::worldline_evidence::{
@@ -20,7 +20,7 @@ use selt_terminal::state::TerminalTabKind;
 use crate::app::AppState;
 use crate::bg_ops::AsyncSearchHub;
 use crate::notifications::ToastTone;
-use crate::review_panel::action_pill;
+use crate::review_panel::{ButtonStyle, action_pill, action_pill_sized, panel_close_btn};
 use crate::theme::SeltPalette;
 
 impl AppState {
@@ -274,7 +274,7 @@ pub(crate) fn challenge_and_profile_bar(state: &AppState, mono: TextStyle, p: Se
                 .min_w(0.0)
                 .h(28.0)
                 .px(8.0)
-                .radius(radius::SM)
+                .radius(6.0)
                 .fill(p.bg_panel)
                 .border(1.0, p.border)
                 .color(p.text)
@@ -282,11 +282,11 @@ pub(crate) fn challenge_and_profile_bar(state: &AppState, mono: TextStyle, p: Se
                 .on_edit(|s: &mut AppState| &mut s.worldlines_ui.challenge_input)
                 .on_submit(|s: &mut AppState, _| s.start_worldline_challenge()),
         )
-        .child(action_pill(
+        .child(action_pill_sized(
             "worldlines-challenge-btn",
             "Challenge A/B",
-            p.purple,
-            p.bg_raised,
+            28.0,
+            ButtonStyle::Secondary,
             p,
             |s| s.start_worldline_challenge(),
         ));
@@ -308,11 +308,10 @@ pub(crate) fn challenge_and_profile_bar(state: &AppState, mono: TextStyle, p: Se
         profiles = profiles.child(action_pill(
             format!("evidence-profile-{}", prof.id()),
             prof.label(),
-            if active { p.accent } else { p.text_dim },
             if active {
-                p.bg_raised
+                ButtonStyle::Secondary
             } else {
-                Color::TRANSPARENT
+                ButtonStyle::Ghost
             },
             p,
             move |s| s.select_evidence_profile(prof),
@@ -387,9 +386,9 @@ pub(crate) fn evidence_verdict_card(
         .w_full()
         .padding(space::S2)
         .gap(4.0)
-        .radius(radius::SM)
-        .fill(winner_col.alpha(0.05))
-        .border(1.0, winner_col.alpha(0.38))
+        .radius(6.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
         .child(
             row()
                 .w_full()
@@ -446,7 +445,7 @@ pub(crate) fn file_diff_preview_box(
         .gap(2.0)
         .radius(radius::MD)
         .fill(p.bg_panel)
-        .border(1.0, p.accent.alpha(0.45))
+        .border(1.0, p.border)
         .child(
             row()
                 .w_full()
@@ -454,14 +453,12 @@ pub(crate) fn file_diff_preview_box(
                 .child(
                     text(format!("File Diff · {title}"))
                         .font(TextStyle::new(11.5, 600.0).mono())
-                        .color(p.accent),
+                        .color(p.text),
                 )
                 .child(spacer())
-                .child(action_pill(
+                .child(panel_close_btn(
                     "worldlines-file-diff-close",
-                    "×",
-                    p.text_dim,
-                    Color::TRANSPARENT,
+                    "Close file diff",
                     p,
                     |s| s.worldlines_ui.file_diff_preview = None,
                 )),

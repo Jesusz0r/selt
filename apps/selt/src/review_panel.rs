@@ -346,40 +346,59 @@ impl AppState {
     }
 }
 
-/// Canonical Mineral Precision action button shared by Review, Activity,
-/// Checks, Plan Board, and Worldlines panels.
-///
-/// - Ghost (`fill == Color::TRANSPARENT`): borderless toolbar button (`Close`,
-///   `×`, inactive profile pills) revealing `p.bg_hover` on hover.
-/// - Neutral (`tint == p.text || tint == p.text_dim`): crisp raised control
-///   with subtle `p.border` hairline and `p.bg_hover` hover.
-/// - Semantic (`p.accent`, `p.green`, `p.red`, `p.yellow`, `p.purple`): soft
-///   tinted fill + soft hairline border (never a 100%-opacity neon outline).
+/// Visual hierarchy for Mineral Precision action buttons across Review,
+/// Activity, Checks, Plan Board, and Worldlines panels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ButtonStyle {
+    /// Solid accent primary CTA (at most one per header or toolbar).
+    Primary,
+    /// Clean monochrome surface button matching Selt's native chrome.
+    Secondary,
+    /// Borderless quiet toolbar button (matches editor Save / Find / Diff / Wrap).
+    Ghost,
+    /// Clean monochrome surface with semantic tinted label (e.g. green Accept,
+    /// red Revert/Discard) and gentle tinted hover.
+    Tinted(Color),
+}
+
 pub(crate) fn action_pill(
     key: impl Into<String>,
     label: impl Into<String>,
-    tint: Color,
-    fill: Color,
+    style: ButtonStyle,
+    p: SeltPalette,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    action_pill_sized(key, label, 24.0, style, p, on_press)
+}
+
+pub(crate) fn action_pill_sized(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    height: f32,
+    style: ButtonStyle,
     p: SeltPalette,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let text_label = label.into();
-    let is_ghost = fill == Color::TRANSPARENT;
-    let is_neutral = tint == p.text || tint == p.text_dim;
-    let (bg, border, hover_bg) = if is_ghost {
-        (Color::TRANSPARENT, Color::TRANSPARENT, p.bg_hover)
-    } else if is_neutral {
-        (fill, p.border, p.bg_hover)
-    } else {
-        (tint.alpha(0.11), tint.alpha(0.30), tint.alpha(0.20))
+    let (bg, border, hover_bg, fg, weight) = match style {
+        ButtonStyle::Primary => (p.accent, p.accent, p.accent.alpha(0.86), p.on_accent, 600.0),
+        ButtonStyle::Secondary => (p.bg_raised, p.border, p.bg_hover, p.text, 500.0),
+        ButtonStyle::Ghost => (
+            Color::TRANSPARENT,
+            Color::TRANSPARENT,
+            p.bg_hover,
+            p.text_dim,
+            500.0,
+        ),
+        ButtonStyle::Tinted(tint) => (p.bg_raised, p.border, tint.alpha(0.14), tint, 500.0),
     };
 
     el().key(key.into())
         .role("button")
         .label(text_label.clone())
         .focusable(true)
-        .h(24.0)
-        .px(9.0)
+        .h(height)
+        .px(10.0)
         .w_fit()
         .shrink_by(0.0)
         .center()
@@ -391,8 +410,36 @@ pub(crate) fn action_pill(
         .on_press(on_press)
         .child(
             text(text_label)
-                .font(TextStyle::new(11.5, 500.0))
-                .color(tint)
+                .font(TextStyle::new(11.5, weight))
+                .color(fg)
+                .a11y_hidden(),
+        )
+}
+
+/// Compact left-aligned `×` close button shared by closeable right-pane panels
+/// (Checks, Plan Board, Worldlines, Review, Snapshot).
+pub(crate) fn panel_close_btn(
+    key: &'static str,
+    a11y_label: &'static str,
+    p: SeltPalette,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(a11y_label)
+        .focusable(true)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .fill(Color::TRANSPARENT)
+        .hover(p.bg_hover)
+        .on_press(on_press)
+        .child(
+            text("×")
+                .font(TextStyle::new(14.0, 500.0))
+                .color(p.text_dim)
                 .a11y_hidden(),
         )
 }
@@ -482,16 +529,9 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(action_pill(
-            "review-back",
-            "← Back",
-            p.text_dim,
-            Color::TRANSPARENT,
-            p,
-            |s| {
-                s.close_review_pane();
-            },
-        ))
+        .child(panel_close_btn("review-back", "Close Review", p, |s| {
+            s.close_review_pane();
+        }))
         .child(file_tabs);
 
     let mut actions_bar: Option<El> = None;
@@ -506,16 +546,14 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 } else {
                     "Split"
                 },
-                p.text_dim,
-                Color::TRANSPARENT,
+                ButtonStyle::Ghost,
                 p,
                 |s| s.toggle_review_side_by_side(),
             ))
             .child(action_pill(
                 "review-open",
                 "Open",
-                p.text,
-                p.bg_raised,
+                ButtonStyle::Secondary,
                 p,
                 move |s| {
                     s.close_review_pane();
@@ -536,8 +574,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 .child(action_pill(
                     "review-hunk-prev",
                     "↑",
-                    p.text_dim,
-                    p.bg_raised,
+                    ButtonStyle::Ghost,
                     p,
                     |s| {
                         s.review_step_hunk(-1);
@@ -556,8 +593,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 .child(action_pill(
                     "review-hunk-next",
                     "↓",
-                    p.text_dim,
-                    p.bg_raised,
+                    ButtonStyle::Ghost,
                     p,
                     |s| {
                         s.review_step_hunk(1);
@@ -579,16 +615,14 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
             .child(action_pill(
                 "review-commit",
                 "Commit Msg",
-                p.accent,
-                p.bg_raised,
+                ButtonStyle::Secondary,
                 p,
                 |s| s.suggest_commit_for_active_review(),
             ))
             .child(action_pill(
                 "review-accept",
                 "Accept",
-                p.green,
-                p.bg_raised,
+                ButtonStyle::Tinted(p.green),
                 p,
                 |s| {
                     s.review_accept_active_file();
@@ -597,8 +631,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
             .child(action_pill(
                 "review-revert",
                 "Revert",
-                p.red,
-                p.bg_raised,
+                ButtonStyle::Tinted(p.red),
                 p,
                 |s| {
                     s.review_revert_active_file();
@@ -647,16 +680,13 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                     .child(action_pill(
                         "review-undo-btn",
                         "Undo",
-                        p.accent,
-                        p.bg_panel,
+                        ButtonStyle::Primary,
                         p,
                         |s| s.review_undo_last_revert(),
                     ))
-                    .child(action_pill(
+                    .child(panel_close_btn(
                         "review-undo-dismiss",
-                        "×",
-                        p.text_dim,
-                        Color::TRANSPARENT,
+                        "Dismiss undo banner",
                         p,
                         |s| s.review_ui.undo_revert = None,
                     )),
