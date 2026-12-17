@@ -334,7 +334,7 @@ impl SubagentHost {
             subagent_settling_file_name(parent_tid, run_id).as_deref(),
         );
         if let Some(pid) = pid_arc.lock().ok().and_then(|g| *g) {
-            terminate_pid_group(pid);
+            crate::terminal::kill_process_group(pid, false);
         }
         true
     }
@@ -436,20 +436,6 @@ fn write_failed_result_best_effort(events_dir: &Path, parent_tid: &str, run_id: 
         settled_at: now_ms(),
     };
     let _ = write_subagent_result_file(events_dir, parent_tid, &file);
-}
-
-#[cfg(unix)]
-fn terminate_pid_group(pid: u32) {
-    let _ = Command::new("/bin/kill")
-        .args(["-TERM", &format!("-{pid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-#[cfg(not(unix))]
-fn terminate_pid_group(pid: u32) {
-    let _ = pid;
 }
 
 fn spawn_tail_reader<R: std::io::Read + Send + 'static>(
@@ -575,8 +561,9 @@ fn run_supervised_child(
             }
         };
 
+        let child_id = child.id();
         if let Ok(mut g) = child_pid.lock() {
-            *g = Some(child.id());
+            *g = Some(child_id);
         }
         let h_out = child
             .stdout
@@ -587,8 +574,11 @@ fn run_supervised_child(
             .take()
             .map(|e| spawn_tail_reader(e, SUBAGENT_STDERR_CAP_BYTES));
 
+        let mut killed_group = false;
         let status = loop {
-            if killed.load(Ordering::Acquire) {
+            if killed.load(Ordering::Acquire) && !killed_group {
+                killed_group = true;
+                crate::terminal::kill_process_group(child_id, true);
                 let _ = child.kill();
             }
             match child.try_wait() {
@@ -599,6 +589,11 @@ fn run_supervised_child(
         };
         if let Ok(mut g) = child_pid.lock() {
             *g = None;
+        }
+        if killed.load(Ordering::Acquire) {
+            // Reap any surviving grandchildren in the child's process group so
+            // inherited stdout/stderr pipes close immediately before joining readers.
+            crate::terminal::kill_process_group(child_id, true);
         }
         let stdout = h_out.and_then(|h| h.join().ok()).unwrap_or_default();
         let stderr = h_err.and_then(|h| h.join().ok()).unwrap_or_default();

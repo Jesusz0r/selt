@@ -255,7 +255,7 @@ pub fn sanitize_child_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
     env.into_iter().collect()
 }
 
-fn kill_process_group(pid: u32, force: bool) {
+pub(crate) fn kill_process_group(pid: u32, force: bool) {
     #[cfg(unix)]
     {
         let sig = if force { "-KILL" } else { "-TERM" };
