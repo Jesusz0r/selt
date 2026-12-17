@@ -31,15 +31,20 @@ pub fn has_observed_check(outcomes: &[ToolOutcomeRecord]) -> bool {
         .any(|o| o.tool_name == "bash" && !o.is_error && matches!(o.exit_code, None | Some(0)))
 }
 
-/// True when any executed tool outcome on the run attempted to edit or write files.
-pub fn has_file_edits(outcomes: &[ToolOutcomeRecord]) -> bool {
-    outcomes
-        .iter()
-        .any(|o| matches!(o.tool_name.as_str(), "edit" | "edit_file" | "write_file"))
+fn is_file_edit(o: &ToolOutcomeRecord) -> bool {
+    matches!(
+        o.tool_name.as_str(),
+        "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+    )
 }
 
-/// Fail closed when a success claim follows file edits with no observed check, or
-/// when `outcomes` is `None` (unreadable/missing trace facts).
+/// True when any executed tool outcome on the run attempted to edit or write files.
+pub fn has_file_edits(outcomes: &[ToolOutcomeRecord]) -> bool {
+    outcomes.iter().any(is_file_edit)
+}
+
+/// Fail closed when a success claim follows file edits with no observed check after the last edit,
+/// or when `outcomes` is `None` (unreadable/missing trace facts).
 pub fn apply_no_quiet_wins(
     status: &str,
     outcomes: Option<&[ToolOutcomeRecord]>,
@@ -56,7 +61,13 @@ pub fn apply_no_quiet_wins(
             critical_class: Some(NO_QUIET_WINS_CLASS.to_string()),
         };
     };
-    if has_observed_check(list) || !has_file_edits(list) {
+    let Some(last_edit) = list.iter().rposition(is_file_edit) else {
+        return QuietWinsSettle {
+            status: status.to_string(),
+            critical_class: None,
+        };
+    };
+    if has_observed_check(&list[last_edit + 1..]) {
         QuietWinsSettle {
             status: status.to_string(),
             critical_class: None,

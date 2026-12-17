@@ -13,6 +13,7 @@ use crate::tool_dispatch::READ_TOOLS;
 
 pub const STALL_TURNS: usize = 3;
 pub const STALL_FAILURE_TURNS: usize = 3;
+pub const POST_RECOVERY_STALL_TURNS: usize = 2;
 pub const GREP_NO_MATCHES_PREFIX: &str = "(no matches)";
 pub const MAX_CYCLE_LEN: usize = 8;
 pub const RECENT_TURN_LIMIT: usize = MAX_CYCLE_LEN * STALL_TURNS; // 24
@@ -103,15 +104,31 @@ impl StallMonitor {
             self.recent_turns.drain(..overflow);
         }
 
-        let cycle = repeated_cycle(&self.recent_turns);
+        let cycle_min = if self.warned_cycle_key.is_some() {
+            POST_RECOVERY_STALL_TURNS
+        } else {
+            STALL_TURNS
+        };
+        let cycle = repeated_cycle(&self.recent_turns, cycle_min);
         if !self.warned_cycle_turns.contains(&observed) {
             self.warned_cycle_key = None;
             self.warned_cycle_turns.clear();
         }
         self.recovery_offered = same_loop && self.recovery_offered;
 
-        let stalled_now = self.exact_repeats >= STALL_TURNS
-            || self.failure_repeats >= STALL_FAILURE_TURNS
+        let exact_threshold = if self.recovery_offered {
+            POST_RECOVERY_STALL_TURNS
+        } else {
+            STALL_TURNS
+        };
+        let failure_threshold = if self.recovery_offered {
+            POST_RECOVERY_STALL_TURNS
+        } else {
+            STALL_FAILURE_TURNS
+        };
+
+        let stalled_now = self.exact_repeats >= exact_threshold
+            || self.failure_repeats >= failure_threshold
             || cycle.is_some();
         if !stalled_now {
             return StallVerdict::Continue;
@@ -149,13 +166,39 @@ fn stall_turn_fingerprint(calls: &[ToolTurnCall]) -> Option<String> {
     Some(hash_diagnostic(&Value::Array(items)))
 }
 
+fn extract_result_content_text(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let parts: Vec<&str> = items
+                .iter()
+                .filter_map(|item| {
+                    if item.get("type").and_then(Value::as_str) == Some("text") {
+                        item.get("text").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn stall_result_text(result: &Value) -> String {
     match result {
         Value::String(s) => s.clone(),
+        Value::Array(_) => {
+            extract_result_content_text(result).unwrap_or_else(|| result.to_string())
+        }
         Value::Object(obj) => obj
             .get("content")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
+            .and_then(extract_result_content_text)
             .unwrap_or_else(|| result.to_string()),
         _ => result.to_string(),
     }
@@ -177,10 +220,11 @@ fn contract_rejection(text: &str) -> Option<String> {
     if line == "error: glob only supports * ** ?" {
         return Some("glob-syntax".to_string());
     }
-    if line == "error: offset applies to a single path; omit it with paths"
-        || line == "error: start_line/end_line apply to a single path; omit them with paths"
-    {
-        return Some("paths-exclusive".to_string());
+    if line == "error: cannot combine offset with start_line/end_line" {
+        return Some("offset-line-range-exclusive".to_string());
+    }
+    if line == "error: read_files.paths is required" {
+        return Some("read-files-paths-required".to_string());
     }
     None
 }
@@ -269,12 +313,13 @@ fn normalized_turn_fingerprint(calls: &[ToolTurnCall]) -> String {
     hash_diagnostic(&json!(parts))
 }
 
-fn repeated_cycle(turns: &[String]) -> Option<(String, Vec<String>)> {
+fn repeated_cycle(turns: &[String], min_reps: usize) -> Option<(String, Vec<String>)> {
+    let reps = min_reps.max(2);
     for size in 1..=MAX_CYCLE_LEN {
-        if size * STALL_TURNS > turns.len() {
+        if size * reps > turns.len() {
             break;
         }
-        let start = turns.len() - size * STALL_TURNS;
+        let start = turns.len() - size * reps;
         let window = &turns[start..];
         if window
             .iter()
