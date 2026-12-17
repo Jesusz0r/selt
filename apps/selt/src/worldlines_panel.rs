@@ -18,6 +18,7 @@ use selt_runtime::worldlines::{
 use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActivePane, AppState};
+use crate::review_panel::action_pill;
 use crate::theme::SeltPalette;
 use crate::worldlines_evidence_view::{
     challenge_and_profile_bar, evidence_verdict_card, file_diff_preview_box,
@@ -363,33 +364,6 @@ impl AppState {
     }
 }
 
-pub(crate) fn pill(
-    key: impl Into<String>,
-    label: impl Into<String>,
-    tint: Color,
-    fill: Color,
-    on_press: impl Fn(&mut AppState) + 'static,
-) -> El {
-    let text_label = label.into();
-    el().key(key.into())
-        .role("button")
-        .label(text_label.clone())
-        .focusable(true)
-        .h(24.0)
-        .px(space::S2)
-        .center()
-        .radius(radius::SM)
-        .fill(fill)
-        .border(1.0, tint)
-        .on_press(on_press)
-        .child(
-            text(text_label)
-                .font(type_::LABEL)
-                .color(tint)
-                .a11y_hidden(),
-        )
-}
-
 fn file_status_color(status: WorldlineFileStatus, p: SeltPalette) -> Color {
     match status {
         WorldlineFileStatus::Created => p.green,
@@ -423,7 +397,14 @@ fn candidate_card(
         .gap(6.0)
         .radius(radius::MD)
         .fill(p.bg_raised)
-        .border(1.0, if is_winner { p.green } else { p.border })
+        .border(
+            1.0,
+            if is_winner {
+                p.green.alpha(0.45)
+            } else {
+                p.border
+            },
+        )
         .child(
             row()
                 .w_full()
@@ -450,18 +431,20 @@ fn candidate_card(
                 .w_full()
                 .center_y()
                 .gap(6.0)
-                .child(pill(
+                .child(action_pill(
                     format!("worldline-open-{tag}-{idx}"),
                     "Open",
                     p.text,
                     p.bg_panel,
+                    p,
                     move |s| s.open_worldline_terminal(&id_open, label),
                 ))
-                .child(pill(
+                .child(action_pill(
                     format!("worldline-promote-{tag}-{idx}"),
                     format!("Promote {}", label.as_str()),
                     p.green,
                     p.bg_panel,
+                    p,
                     move |s| s.promote_worldline_candidate(&id_prom, label),
                 )),
         )
@@ -470,25 +453,28 @@ fn candidate_card(
                 .w_full()
                 .center_y()
                 .gap(6.0)
-                .child(pill(
+                .child(action_pill(
                     format!("worldline-export-{tag}-{idx}"),
                     "Patch",
                     p.text_dim,
                     p.bg_panel,
+                    p,
                     move |s| s.export_worldline_patch(&id_exp, label),
                 ))
-                .child(pill(
+                .child(action_pill(
                     format!("worldline-bundle-{tag}-{idx}"),
                     "Bundle",
                     p.text_dim,
                     p.bg_panel,
+                    p,
                     move |s| s.export_worldline_bundle(&id_bundle, label),
                 ))
-                .child(pill(
+                .child(action_pill(
                     format!("worldline-commit-{tag}-{idx}"),
                     "Commit Msg",
                     p.accent,
                     p.bg_panel,
+                    p,
                     move |s| s.suggest_commit_for_worldline(&id_commit, label),
                 )),
         );
@@ -561,7 +547,8 @@ fn pair_card(
                 .child(
                     text(cmp.id.clone())
                         .font(TextStyle::new(11.5, 600.0).mono())
-                        .color(p.accent),
+                        .color(p.accent)
+                        .shrink_by(0.0),
                 )
                 .child(
                     text(
@@ -571,28 +558,32 @@ fn pair_card(
                     )
                     .font(type_::LABEL)
                     .color(p.text_dim)
+                    .grow(1.0)
+                    .min_w(0.0)
                     .truncate(),
                 )
-                .child(spacer())
-                .child(pill(
+                .child(action_pill(
                     format!("worldline-evidence-btn-{idx}"),
                     "Evidence",
                     p.purple,
                     p.bg_raised,
+                    p,
                     move |s| s.evaluate_worldline_evidence_action(&id_ev),
                 ))
-                .child(pill(
+                .child(action_pill(
                     format!("worldline-compare-ab-{idx}"),
                     "Compare A ⇄ B",
                     p.text,
                     p.bg_raised,
+                    p,
                     move |s| s.compare_worldline_ab(&id_cmp),
                 ))
-                .child(pill(
+                .child(action_pill(
                     format!("worldline-discard-{idx}"),
                     "Discard",
                     p.red,
                     p.bg_raised,
+                    p,
                     move |s| s.discard_worldline(&id_dis),
                 )),
         )
@@ -638,11 +629,12 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(pill(
+        .child(action_pill(
             "worldlines-back",
             "Back",
             p.text_dim,
             p.bg_raised,
+            p,
             |s| s.close_worldlines_panel(),
         ))
         .child(
@@ -651,18 +643,20 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                 .color(p.text),
         )
         .child(spacer())
-        .child(pill(
+        .child(action_pill(
             "worldlines-fork-btn",
             "Fork A/B",
             p.accent,
             p.bg_raised,
+            p,
             |s| s.fork_worldline_for_active_project(),
         ))
-        .child(pill(
+        .child(action_pill(
             "worldlines-refresh-btn",
             "Refresh",
             p.text_dim,
             p.bg_raised,
+            p,
             |s| s.refresh_worldlines_for_active_project(),
         ));
 
@@ -700,7 +694,7 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
             .gap(4.0)
             .radius(radius::MD)
             .fill(p.bg_panel)
-            .border(1.0, p.accent)
+            .border(1.0, p.accent.alpha(0.45))
             .child(
                 row()
                     .w_full()
@@ -714,11 +708,12 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                         .color(p.accent),
                     )
                     .child(spacer())
-                    .child(pill(
+                    .child(action_pill(
                         "worldlines-ab-close",
                         "×",
                         p.text_dim,
                         Color::TRANSPARENT,
+                        p,
                         |s| s.worldlines_ui.ab_diff = None,
                     )),
             );
@@ -757,11 +752,12 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                             .color(p.text),
                     )
                     .child(spacer())
-                    .child(pill(
+                    .child(action_pill(
                         "worldlines-patch-close",
                         "×",
                         p.text_dim,
                         Color::TRANSPARENT,
+                        p,
                         |s| s.worldlines_ui.patch_preview = None,
                     )),
             );

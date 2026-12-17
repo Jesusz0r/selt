@@ -3,8 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Color, El, el, row, spacer, text};
+use rune::tok::TextStyle;
+use rune::{Color, Cursor, El, el, row, text};
 use selt_runtime::timeline::{TimelineEvent, TimelineEventKind, step_timeline_index};
 
 use crate::app::{ActivePane, AppState};
@@ -144,8 +144,10 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
         })
         .focusable(true)
         .size(20.0, 20.0)
+        .shrink_by(0.0)
         .center()
-        .radius(radius::SM)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
         .fill(if state.timeline_ui.replaying {
             p.bg_raised
         } else {
@@ -218,12 +220,12 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
     let mut bar = row()
         .key("timeline-strip")
         .w_full()
-        .h(28.0)
-        .px(space::S2)
+        .h(32.0)
+        .px(10.0)
         .center_y()
         .gap(8.0)
         .fill(p.bg_panel)
-        .border(1.0, p.border)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
         .child(play_btn)
         .child(dots_scroll);
 
@@ -245,25 +247,48 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
     } else {
         format!("{}", events.len())
     };
-    bar = bar.child(text(counts_label).font(mono).color(p.text_dim));
+    bar = bar.child(
+        text(counts_label)
+            .font(mono)
+            .color(p.text_dim)
+            .shrink_by(0.0),
+    );
     if mod_count > 0 {
         let active_review = state.review_ui.open && state.review_ui.snapshot_view.is_none();
-        bar = bar.child(spacer().w(2.0)).child(
+        bar = bar.child(
             el().key("timeline-review-btn")
                 .role("button")
                 .label(format!("Review {mod_count} modified file(s)"))
                 .focusable(true)
-                .h(20.0)
-                .px(space::S2)
+                .h(22.0)
+                .px(9.0)
+                .w_fit()
+                .shrink_by(0.0)
                 .center()
-                .radius(radius::SM)
-                .fill(if active_review { p.accent } else { p.bg_raised })
-                .border(1.0, if active_review { p.accent } else { p.border })
-                .hover(p.bg_hover)
+                .radius(6.0)
+                .cursor(Cursor::Pointer)
+                .fill(if active_review {
+                    p.accent
+                } else {
+                    p.accent.alpha(0.11)
+                })
+                .border(
+                    1.0,
+                    if active_review {
+                        p.accent
+                    } else {
+                        p.accent.alpha(0.30)
+                    },
+                )
+                .hover(if active_review {
+                    p.accent.alpha(0.88)
+                } else {
+                    p.accent.alpha(0.20)
+                })
                 .on_press(|s: &mut AppState| s.open_review_for_active_terminal())
                 .child(
                     text(format!("Review ({mod_count})"))
-                        .font(type_::LABEL)
+                        .font(TextStyle::new(11.5, 500.0))
                         .color(if active_review { p.on_accent } else { p.accent })
                         .a11y_hidden(),
                 ),

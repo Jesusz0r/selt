@@ -12,6 +12,7 @@ use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::verify::{VerifyState, detect_test_command};
 
 use crate::app::{ActivePane, AppState};
+use crate::review_panel::action_pill;
 use crate::theme::SeltPalette;
 
 pub(crate) struct ChecksUiState {
@@ -132,27 +133,6 @@ fn state_color(state: VerifyState, p: SeltPalette) -> Color {
     }
 }
 
-fn pill_btn(
-    key: &'static str,
-    label: &'static str,
-    tint: Color,
-    fill: Color,
-    on_press: impl Fn(&mut AppState) + 'static,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .h(24.0)
-        .px(space::S2)
-        .center()
-        .radius(radius::SM)
-        .fill(fill)
-        .border(1.0, tint)
-        .on_press(on_press)
-        .child(text(label).font(type_::LABEL).color(tint).a11y_hidden())
-}
-
 pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
     let mono = TextStyle::new(11.5, 400.0).mono();
     let active_tab = state.terminals.active_tab();
@@ -189,11 +169,12 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(pill_btn(
+        .child(action_pill(
             "checks-back",
             "Back",
             p.text_dim,
             p.bg_raised,
+            p,
             |s| {
                 s.close_checks_panel();
             },
@@ -201,16 +182,19 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .child(
             text("Checks")
                 .font(TextStyle::new(12.5, 600.0))
-                .color(p.text),
+                .color(p.text)
+                .shrink_by(0.0),
         )
         .child(
             el().key("checks-status-badge")
                 .h(20.0)
                 .px(space::S2)
+                .w_fit()
+                .shrink_by(0.0)
                 .center()
-                .radius(radius::SM)
-                .fill(p.bg_raised)
-                .border(1.0, status_col)
+                .radius(6.0)
+                .fill(status_col.alpha(0.10))
+                .border(1.0, status_col.alpha(0.32))
                 .child(
                     text(verify_info.state.label())
                         .font(type_::LABEL)
@@ -220,24 +204,26 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .child(spacer());
 
     if is_running {
-        header = header.child(pill_btn(
+        header = header.child(action_pill(
             "checks-cancel-btn",
             "Cancel",
             p.red,
             p.bg_raised,
+            p,
             |s| s.cancel_verify_for_active_terminal(),
         ));
     } else {
-        header = header.child(pill_btn(
+        header = header.child(action_pill(
             "checks-run-btn",
             "Run Verify",
             p.accent,
             p.bg_raised,
+            p,
             |s| s.run_verify_for_active_terminal(),
         ));
     }
     header = header
-        .child(pill_btn(
+        .child(action_pill(
             "checks-details-btn",
             if state.checks_ui.show_report {
                 "Hide Details"
@@ -246,13 +232,15 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             },
             p.text_dim,
             p.bg_raised,
+            p,
             |s| s.checks_ui.show_report = !s.checks_ui.show_report,
         ))
-        .child(pill_btn(
+        .child(action_pill(
             "checks-send-btn",
             "Send to Terminal",
             p.text,
             p.bg_raised,
+            p,
             |s| s.send_verify_report_to_terminal(),
         ));
 
@@ -293,7 +281,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
                 .on_edit(|s: &mut AppState| &mut s.checks_ui.custom_command)
                 .on_submit(|s: &mut AppState, _| s.run_verify_for_active_terminal()),
         )
-        .child(pill_btn(
+        .child(action_pill(
             "checks-sandbox-toggle",
             if state.checks_ui.sandbox_offline {
                 "Offline Sandbox: On"
@@ -306,6 +294,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
                 p.yellow
             },
             p.bg_raised,
+            p,
             |s| s.checks_ui.sandbox_offline = !s.checks_ui.sandbox_offline,
         ));
 

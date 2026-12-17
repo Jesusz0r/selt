@@ -67,13 +67,17 @@ fn render_hunk_card(
         .radius(radius::MD)
         .fill(p.bg_panel)
         .border(
-            if is_active { 1.5 } else { 1.0 },
-            if is_active { p.accent } else { p.border },
+            1.0,
+            if is_active {
+                p.accent.alpha(0.55)
+            } else {
+                p.border
+            },
         )
         .child(
             row()
                 .w_full()
-                .h(30.0)
+                .h(32.0)
                 .px(space::S2)
                 .center_y()
                 .gap(6.0)
@@ -82,14 +86,17 @@ fn render_hunk_card(
                 .child(
                     text(range)
                         .font(mono)
-                        .color(if is_active { p.accent } else { p.text_dim }),
+                        .color(if is_active { p.accent } else { p.text_dim })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
                 )
-                .child(spacer())
                 .child(action_pill(
                     format!("review-hunk-accept-{idx}"),
                     "Accept hunk",
                     p.green,
                     p.bg_panel,
+                    p,
                     move |s| s.review_accept_hunk(spec_acc.clone()),
                 ))
                 .child(action_pill(
@@ -97,6 +104,7 @@ fn render_hunk_card(
                     "Revert hunk",
                     p.red,
                     p.bg_panel,
+                    p,
                     move |s| s.review_revert_hunk(spec_rev.clone()),
                 )),
         )
@@ -343,12 +351,15 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
             "Close",
             p.text_dim,
             p.bg_raised,
+            p,
             |s| s.close_review_pane(),
         ))
         .child(
             text(format!("Snapshot #{} · {}", snap.seq, snap.label))
                 .font(TextStyle::new(11.5, 600.0).mono())
                 .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
                 .truncate(),
         );
 
@@ -357,17 +368,26 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         header = header.child(
             text(format!("#{short}"))
                 .font(TextStyle::new(10.5, 500.0).mono())
-                .color(p.text_dim),
+                .color(p.text_dim)
+                .shrink_by(0.0),
         );
     }
 
-    header = header
+    let mut actions_bar = row()
+        .key("snapshot-actions-bar")
+        .w_full()
+        .h(34.0)
+        .px(space::S2)
+        .center_y()
+        .gap(6.0)
+        .fill(p.bg_panel)
         .child(spacer())
         .child(action_pill(
             "snapshot-open-editor",
             "Open in Editor",
             p.text,
             p.bg_raised,
+            p,
             move |s| s.open_snapshot_in_editor_tab(&tid_ed, seq),
         ))
         .child(action_pill(
@@ -375,6 +395,7 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
             "Restore",
             p.yellow,
             p.bg_raised,
+            p,
             move |s| s.restore_timeline_moment(&tid_restore, seq),
         ))
         .child(action_pill(
@@ -382,15 +403,17 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
             "Fork",
             p.purple,
             p.bg_raised,
+            p,
             move |s| s.fork_worldline_at_timeline_dot(&tid_fork, seq),
         ));
 
     if let Some(rel) = snap.rel_path.clone() {
-        header = header.child(action_pill(
+        actions_bar = actions_bar.child(action_pill(
             "snapshot-open-current",
             "Open Current",
             p.accent,
             p.bg_raised,
+            p,
             move |s| {
                 s.close_review_pane();
                 s.open_file(&rel, false);
@@ -441,6 +464,8 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         .fill(p.bg)
         .border(1.0, p.border)
         .child(header)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(actions_bar)
         .child(el().w_full().h(1.0).fill(p.border))
         .child(lines_col)
 }

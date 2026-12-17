@@ -20,8 +20,8 @@ use selt_terminal::state::TerminalTabKind;
 use crate::app::AppState;
 use crate::bg_ops::AsyncSearchHub;
 use crate::notifications::ToastTone;
+use crate::review_panel::action_pill;
 use crate::theme::SeltPalette;
-use crate::worldlines_panel::pill;
 
 impl AppState {
     pub(crate) fn start_worldline_challenge(&mut self) {
@@ -282,11 +282,12 @@ pub(crate) fn challenge_and_profile_bar(state: &AppState, mono: TextStyle, p: Se
                 .on_edit(|s: &mut AppState| &mut s.worldlines_ui.challenge_input)
                 .on_submit(|s: &mut AppState, _| s.start_worldline_challenge()),
         )
-        .child(pill(
+        .child(action_pill(
             "worldlines-challenge-btn",
             "Challenge A/B",
             p.purple,
             p.bg_raised,
+            p,
             |s| s.start_worldline_challenge(),
         ));
 
@@ -294,15 +295,17 @@ pub(crate) fn challenge_and_profile_bar(state: &AppState, mono: TextStyle, p: Se
         .key("worldlines-evidence-profiles")
         .w_full()
         .center_y()
+        .flex_wrap()
         .gap(4.0)
         .child(
             text("Evidence profile:")
                 .font(type_::LABEL)
-                .color(p.text_dim),
+                .color(p.text_dim)
+                .shrink_by(0.0),
         );
     for prof in EvidenceProfile::ALL {
         let active = state.worldlines_ui.evidence_profile == prof;
-        profiles = profiles.child(pill(
+        profiles = profiles.child(action_pill(
             format!("evidence-profile-{}", prof.id()),
             prof.label(),
             if active { p.accent } else { p.text_dim },
@@ -311,6 +314,7 @@ pub(crate) fn challenge_and_profile_bar(state: &AppState, mono: TextStyle, p: Se
             } else {
                 Color::TRANSPARENT
             },
+            p,
             move |s| s.select_evidence_profile(prof),
         ));
     }
@@ -384,8 +388,8 @@ pub(crate) fn evidence_verdict_card(
         .padding(space::S2)
         .gap(4.0)
         .radius(radius::SM)
-        .fill(p.bg)
-        .border(1.0, winner_col)
+        .fill(winner_col.alpha(0.05))
+        .border(1.0, winner_col.alpha(0.38))
         .child(
             row()
                 .w_full()
@@ -442,7 +446,7 @@ pub(crate) fn file_diff_preview_box(
         .gap(2.0)
         .radius(radius::MD)
         .fill(p.bg_panel)
-        .border(1.0, p.accent)
+        .border(1.0, p.accent.alpha(0.45))
         .child(
             row()
                 .w_full()
@@ -453,11 +457,12 @@ pub(crate) fn file_diff_preview_box(
                         .color(p.accent),
                 )
                 .child(spacer())
-                .child(pill(
+                .child(action_pill(
                     "worldlines-file-diff-close",
                     "×",
                     p.text_dim,
                     Color::TRANSPARENT,
+                    p,
                     |s| s.worldlines_ui.file_diff_preview = None,
                 )),
         );

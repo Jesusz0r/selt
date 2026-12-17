@@ -5,7 +5,7 @@
 //! pills, and read-only timeline moment snapshot inspection.
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Color, El, ScrollSpec, col, el, row, spacer, text};
+use rune::{Color, Cursor, El, ScrollSpec, col, el, row, spacer, text};
 use selt_runtime::commit_message::{CommitDiffFile, CommitFileStatus};
 use selt_runtime::timeline::{ReviewFileStatus, content_sha256_hex};
 use selt_runtime::workspace::WorkspaceManager;
@@ -346,28 +346,52 @@ impl AppState {
     }
 }
 
+/// Canonical Mineral Precision action button shared by Review, Activity,
+/// Checks, Plan Board, and Worldlines panels.
+///
+/// - Ghost (`fill == Color::TRANSPARENT`): borderless toolbar button (`Close`,
+///   `×`, inactive profile pills) revealing `p.bg_hover` on hover.
+/// - Neutral (`tint == p.text || tint == p.text_dim`): crisp raised control
+///   with subtle `p.border` hairline and `p.bg_hover` hover.
+/// - Semantic (`p.accent`, `p.green`, `p.red`, `p.yellow`, `p.purple`): soft
+///   tinted fill + soft hairline border (never a 100%-opacity neon outline).
 pub(crate) fn action_pill(
     key: impl Into<String>,
     label: impl Into<String>,
     tint: Color,
     fill: Color,
+    p: SeltPalette,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let text_label = label.into();
+    let is_ghost = fill == Color::TRANSPARENT;
+    let is_neutral = tint == p.text || tint == p.text_dim;
+    let (bg, border, hover_bg) = if is_ghost {
+        (Color::TRANSPARENT, Color::TRANSPARENT, p.bg_hover)
+    } else if is_neutral {
+        (fill, p.border, p.bg_hover)
+    } else {
+        (tint.alpha(0.11), tint.alpha(0.30), tint.alpha(0.20))
+    };
+
     el().key(key.into())
         .role("button")
         .label(text_label.clone())
         .focusable(true)
         .h(24.0)
-        .px(space::S2)
+        .px(9.0)
+        .w_fit()
+        .shrink_by(0.0)
         .center()
-        .radius(radius::SM)
-        .fill(fill)
-        .border(1.0, tint)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .fill(bg)
+        .hover(hover_bg)
+        .border(1.0, border)
         .on_press(on_press)
         .child(
             text(text_label)
-                .font(type_::LABEL)
+                .font(TextStyle::new(11.5, 500.0))
                 .color(tint)
                 .a11y_hidden(),
         )
@@ -414,9 +438,12 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 .focusable(true)
                 .h(26.0)
                 .px(space::S2)
+                .w_fit()
+                .shrink_by(0.0)
                 .center_y()
                 .gap(6.0)
-                .radius(radius::SM)
+                .radius(6.0)
+                .cursor(Cursor::Pointer)
                 .fill(if is_active {
                     p.bg_raised
                 } else {
@@ -460,22 +487,58 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
             "Back",
             p.text_dim,
             p.bg_raised,
+            p,
             |s| {
                 s.close_review_pane();
             },
         ))
         .child(file_tabs);
 
+    let mut actions_bar: Option<El> = None;
     if let Some(path) = active_path.clone() {
         let open_path = path.clone();
         let hunk_count = state.review_ui.cached_hunks.len();
+        header = header
+            .child(action_pill(
+                "review-mode-toggle",
+                if state.review_ui.side_by_side {
+                    "Unified"
+                } else {
+                    "Split"
+                },
+                p.text_dim,
+                p.bg_raised,
+                p,
+                |s| s.toggle_review_side_by_side(),
+            ))
+            .child(action_pill(
+                "review-open",
+                "Open",
+                p.text,
+                p.bg_raised,
+                p,
+                move |s| {
+                    s.close_review_pane();
+                    s.open_file(&open_path, false);
+                },
+            ));
+
+        let mut bar = row()
+            .key("review-actions-bar")
+            .w_full()
+            .h(34.0)
+            .px(space::S2)
+            .center_y()
+            .gap(6.0)
+            .fill(p.bg_panel);
         if hunk_count > 1 {
-            header = header
+            bar = bar
                 .child(action_pill(
                     "review-hunk-prev",
                     "↑",
                     p.text_dim,
                     p.bg_raised,
+                    p,
                     |s| {
                         s.review_step_hunk(-1);
                     },
@@ -487,45 +550,38 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                         hunk_count
                     ))
                     .font(TextStyle::new(11.0, 500.0).mono())
-                    .color(p.text_dim),
+                    .color(p.text_dim)
+                    .shrink_by(0.0),
                 )
                 .child(action_pill(
                     "review-hunk-next",
                     "↓",
                     p.text_dim,
                     p.bg_raised,
+                    p,
                     |s| {
                         s.review_step_hunk(1);
                     },
                 ));
-        }
-        header = header
-            .child(action_pill(
-                "review-mode-toggle",
-                if state.review_ui.side_by_side {
-                    "Unified"
+        } else {
+            bar = bar.child(
+                text(if hunk_count == 1 {
+                    "1 hunk".to_string()
                 } else {
-                    "Split"
-                },
-                p.text_dim,
-                p.bg_raised,
-                |s| s.toggle_review_side_by_side(),
-            ))
-            .child(action_pill(
-                "review-open",
-                "Open",
-                p.text,
-                p.bg_raised,
-                move |s| {
-                    s.close_review_pane();
-                    s.open_file(&open_path, false);
-                },
-            ))
+                    "No diff hunks".to_string()
+                })
+                .font(type_::LABEL)
+                .color(p.text_dim),
+            );
+        }
+        bar = bar
+            .child(spacer())
             .child(action_pill(
                 "review-commit",
                 "Commit Msg",
                 p.accent,
                 p.bg_raised,
+                p,
                 |s| s.suggest_commit_for_active_review(),
             ))
             .child(action_pill(
@@ -533,6 +589,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 "Accept",
                 p.green,
                 p.bg_raised,
+                p,
                 |s| {
                     s.review_accept_active_file();
                 },
@@ -542,10 +599,12 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 "Revert",
                 p.red,
                 p.bg_raised,
+                p,
                 |s| {
                     s.review_revert_active_file();
                 },
             ));
+        actions_bar = Some(bar);
     }
 
     let mut root_col = col()
@@ -559,6 +618,12 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         .border(1.0, p.border)
         .child(header)
         .child(el().w_full().h(1.0).fill(p.border));
+
+    if let Some(bar) = actions_bar {
+        root_col = root_col
+            .child(bar)
+            .child(el().w_full().h(1.0).fill(p.border));
+    }
 
     if let Some(undo) = &state.review_ui.undo_revert {
         root_col = root_col
@@ -574,14 +639,17 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                     .child(
                         text(format!("Reverted {}", undo.rel_path))
                             .font(type_::BODY)
-                            .color(p.text),
+                            .color(p.text)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
                     )
-                    .child(spacer())
                     .child(action_pill(
                         "review-undo-btn",
                         "Undo",
                         p.accent,
                         p.bg_panel,
+                        p,
                         |s| s.review_undo_last_revert(),
                     ))
                     .child(action_pill(
@@ -589,6 +657,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                         "×",
                         p.text_dim,
                         Color::TRANSPARENT,
+                        p,
                         |s| s.review_ui.undo_revert = None,
                     )),
             )

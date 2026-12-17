@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Align, Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use rune::{Align, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
 use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::plan_board::{
     PlanTask, PlanTaskState, is_review_task, mark_plan_progress, parse_plan_tasks,
@@ -22,6 +22,7 @@ use selt_shared::subagent_approval::SubagentApprovalRequest;
 
 use crate::app::{ActivePane, AppState};
 use crate::plan_board_workers::{DispatchedWorker, default_subagent_host};
+use crate::review_panel::action_pill;
 use crate::theme::SeltPalette;
 
 const PLAN_CANDIDATE_FILES: [&str; 3] = ["PLAN.md", ".selt/plan.md", "TODO.md"];
@@ -172,33 +173,6 @@ impl AppState {
     }
 }
 
-fn pill(
-    key: impl Into<String>,
-    label: impl Into<String>,
-    tint: Color,
-    fill: Color,
-    on_press: impl Fn(&mut AppState) + 'static,
-) -> El {
-    let text_label = label.into();
-    el().key(key.into())
-        .role("button")
-        .label(text_label.clone())
-        .focusable(true)
-        .h(24.0)
-        .px(space::S2)
-        .center()
-        .radius(radius::SM)
-        .fill(fill)
-        .border(1.0, tint)
-        .on_press(on_press)
-        .child(
-            text(text_label)
-                .font(type_::LABEL)
-                .color(tint)
-                .a11y_hidden(),
-        )
-}
-
 pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
     let mono = TextStyle::new(11.5, 400.0).mono();
     let total = state.plan_board_ui.tasks.len();
@@ -230,25 +204,40 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(pill("plan-back", "Back", p.text_dim, p.bg_raised, |s| {
-            s.close_plan_board_panel();
-        }))
+        .child(action_pill(
+            "plan-back",
+            "Back",
+            p.text_dim,
+            p.bg_raised,
+            p,
+            |s| {
+                s.close_plan_board_panel();
+            },
+        ))
         .child(
             text(format!("Plan Board ({done}/{total})"))
                 .font(TextStyle::new(12.5, 600.0))
-                .color(p.text),
+                .color(p.text)
+                .shrink_by(0.0),
         )
-        .child(text(src_badge).font(mono).color(p.text_dim));
+        .child(
+            text(src_badge)
+                .font(mono)
+                .color(p.text_dim)
+                .min_w(0.0)
+                .truncate(),
+        );
     if active_subs > 0 {
         header = header.child(
             text(format!("{active_subs} sub"))
                 .font(mono)
-                .color(p.accent),
+                .color(p.accent)
+                .shrink_by(0.0),
         );
     }
     header = header
         .child(spacer())
-        .child(pill(
+        .child(action_pill(
             "plan-schedules-toggle",
             sched_label,
             if state.plan_board_ui.scheduler.enabled {
@@ -257,20 +246,23 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 p.yellow
             },
             p.bg_raised,
+            p,
             |s| s.toggle_plan_scheduler(),
         ))
-        .child(pill(
+        .child(action_pill(
             "plan-dispatch-batch-btn",
             "Dispatch Batch",
             p.accent,
             p.bg_raised,
+            p,
             |s| s.dispatch_plan_batch(),
         ))
-        .child(pill(
+        .child(action_pill(
             "plan-refresh-btn",
             "Reload",
             p.text_dim,
             p.bg_raised,
+            p,
             |s| s.refresh_plan_board(),
         ));
 
@@ -299,9 +291,16 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_task_input)
                 .on_submit(|s: &mut AppState, _| s.add_plan_board_task()),
         )
-        .child(pill("plan-add-btn", "Add", p.accent, p.bg_raised, |s| {
-            s.add_plan_board_task();
-        }));
+        .child(action_pill(
+            "plan-add-btn",
+            "Add",
+            p.accent,
+            p.bg_raised,
+            p,
+            |s| {
+                s.add_plan_board_task();
+            },
+        ));
 
     let mut body = col()
         .w_full()
@@ -322,7 +321,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .gap(8.0)
                 .radius(radius::MD)
                 .fill(p.bg_raised)
-                .border(1.0, p.yellow)
+                .border(1.0, p.yellow.alpha(0.45))
                 .child(
                     text(format!("Subagent {} requests: {}", req.run_id, req.command))
                         .font(mono)
@@ -331,18 +330,20 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                         .min_w(0.0)
                         .truncate(),
                 )
-                .child(pill(
+                .child(action_pill(
                     format!("subagent-approve-{idx}"),
                     "Approve",
                     p.green,
                     p.bg_panel,
+                    p,
                     move |s| s.decide_subagent_approval(idx, true),
                 ))
-                .child(pill(
+                .child(action_pill(
                     format!("subagent-deny-{idx}"),
                     "Deny",
                     p.red,
                     p.bg_panel,
+                    p,
                     move |s| s.decide_subagent_approval(idx, false),
                 )),
         );
@@ -391,7 +392,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .border(
                     1.0,
                     if task.state == PlanTaskState::Active {
-                        p.accent
+                        p.accent.alpha(0.55)
                     } else {
                         p.border
                     },
@@ -401,11 +402,12 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                         .w_full()
                         .center_y()
                         .gap(8.0)
-                        .child(pill(
+                        .child(action_pill(
                             format!("plan-task-toggle-{idx}"),
                             glyph,
                             col_state,
                             p.bg_raised,
+                            p,
                             move |s| s.toggle_plan_task_done(idx),
                         ))
                         .child(
@@ -419,11 +421,12 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                                 .grow(1.0)
                                 .min_w(0.0),
                         )
-                        .child(pill(
+                        .child(action_pill(
                             format!("plan-task-dispatch-{idx}"),
                             "Dispatch",
                             p.accent,
                             p.bg_raised,
+                            p,
                             move |s| s.dispatch_plan_task(idx),
                         )),
                 );

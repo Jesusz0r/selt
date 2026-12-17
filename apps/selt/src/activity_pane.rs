@@ -2,7 +2,7 @@
 //! (`Checks` | `Timeline` | `Plan` | `Worldlines` | `Modified`).
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Color, El, ScrollSpec, col, el, row, spacer, text};
+use rune::{Color, Cursor, El, ScrollSpec, col, el, row, text};
 use selt_runtime::plan_board::PlanTaskState;
 use selt_runtime::timeline::ReviewFileStatus;
 use selt_runtime::verify::VerifyState;
@@ -89,10 +89,13 @@ fn tab_button(
         .role("tab")
         .label(label.clone())
         .focusable(true)
-        .h(20.0)
+        .h(22.0)
         .px(space::S2)
+        .w_fit()
+        .shrink_by(0.0)
         .center()
-        .radius(radius::SM)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
         .fill(if active {
             p.bg_raised
         } else {
@@ -103,7 +106,7 @@ fn tab_button(
         .on_press(move |s: &mut AppState| s.select_activity_tab(tab))
         .child(
             text(label)
-                .font(type_::LABEL)
+                .font(TextStyle::new(11.5, 500.0))
                 .color(if active { accent } else { p.text_dim })
                 .a11y_hidden(),
         )
@@ -172,15 +175,12 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         "Worldlines".to_string()
     };
 
-    let mut tab_bar = row()
-        .key("activity-tabs-bar")
-        .w_full()
-        .h(34.0)
-        .px(10.0)
+    let tabs_scroll = row()
+        .grow(1.0)
+        .min_w(0.0)
         .center_y()
-        .gap(8.0)
-        .fill(p.bg_panel)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .gap(6.0)
+        .scroll_x()
         .child(tab_button(
             "activity-tab-checks",
             checks_label,
@@ -230,12 +230,24 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             ActivityTab::Files,
         ));
 
+    let mut tab_bar = row()
+        .key("activity-tabs-bar")
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .center_y()
+        .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .child(tabs_scroll);
+
     if body_open {
-        tab_bar = tab_bar.child(spacer()).child(action_pill(
+        tab_bar = tab_bar.child(action_pill(
             "activity-close-btn",
             "Close",
             p.text_dim,
             Color::TRANSPARENT,
+            p,
             |s| s.close_activity_body(),
         ));
     }
@@ -260,7 +272,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         ActivityTab::Checks => row()
             .key("activity-checks-bar")
             .w_full()
-            .h(32.0)
+            .h(34.0)
             .px(10.0)
             .center_y()
             .gap(8.0)
@@ -269,14 +281,17 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             .child(
                 text(format!("Verify: {}", verify_info.state.label()))
                     .font(TextStyle::new(11.5, 500.0).mono())
-                    .color(verify_tint(verify_info.state, p)),
+                    .color(verify_tint(verify_info.state, p))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
             )
-            .child(spacer())
             .child(action_pill(
                 "activity-checks-run",
                 "Run Verify",
                 p.accent,
                 p.bg_raised,
+                p,
                 |s| s.run_verify_for_active_terminal(),
             ))
             .child(action_pill(
@@ -284,12 +299,13 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                 "Open Checks",
                 p.text,
                 p.bg_raised,
+                p,
                 |s| s.open_checks_panel(),
             )),
         ActivityTab::Plan => row()
             .key("activity-plan-bar")
             .w_full()
-            .h(32.0)
+            .h(34.0)
             .px(10.0)
             .center_y()
             .gap(8.0)
@@ -298,20 +314,23 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             .child(
                 text(format!("Plan tasks: {plan_done}/{plan_total} done"))
                     .font(TextStyle::new(11.5, 500.0).mono())
-                    .color(p.text_dim),
+                    .color(p.text_dim)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
             )
-            .child(spacer())
             .child(action_pill(
                 "activity-plan-open",
                 "Open Plan Board",
                 p.accent,
                 p.bg_raised,
+                p,
                 |s| s.open_plan_board_panel(),
             )),
         ActivityTab::Worldlines => row()
             .key("activity-worldlines-bar")
             .w_full()
-            .h(32.0)
+            .h(34.0)
             .px(10.0)
             .center_y()
             .gap(8.0)
@@ -324,14 +343,17 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                     "Fork a completed run to compare two approaches.".to_string()
                 })
                 .font(TextStyle::new(11.5, 500.0).mono())
-                .color(p.text_dim),
+                .color(p.text_dim)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
             )
-            .child(spacer())
             .child(action_pill(
                 "activity-worldlines-open",
                 "Open Worldlines",
                 p.accent,
                 p.bg_raised,
+                p,
                 |s| s.open_worldlines_panel(),
             )),
     };
@@ -342,12 +364,12 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             row()
                 .key("activity-subagent-approval")
                 .w_full()
-                .h(28.0)
+                .h(32.0)
                 .px(space::S2)
                 .center_y()
                 .gap(6.0)
                 .fill(p.bg_raised)
-                .border(1.0, p.yellow)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.yellow.alpha(0.45))
                 .child(
                     text(format!("Subagent {} asks: {}", req.run_id, req.command))
                         .font(TextStyle::new(11.0, 500.0).mono())
@@ -361,6 +383,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                     "Approve",
                     p.green,
                     p.bg_panel,
+                    p,
                     |s| s.decide_subagent_approval(0, true),
                 ))
                 .child(action_pill(
@@ -368,6 +391,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                     "Deny",
                     p.red,
                     p.bg_panel,
+                    p,
                     |s| s.decide_subagent_approval(0, false),
                 )),
         );
@@ -392,17 +416,19 @@ fn render_files_tab(
     };
     let mut header = row()
         .w_full()
-        .h(28.0)
-        .px(space::S2)
+        .h(34.0)
+        .px(10.0)
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
         .child(
             text(format!("{} modified file(s)", files.len()))
                 .font(type_::LABEL)
-                .color(p.text_dim),
-        )
-        .child(spacer());
+                .color(p.text_dim)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
 
     if !files.is_empty() {
         header = header
@@ -411,6 +437,7 @@ fn render_files_tab(
                 "Accept all",
                 p.green,
                 p.bg_raised,
+                p,
                 |s| s.activity_accept_all_files(),
             ))
             .child(action_pill(
@@ -422,6 +449,7 @@ fn render_files_tab(
                     p.text_dim
                 },
                 p.bg_raised,
+                p,
                 |s| s.activity_clear_files_step(),
             ));
     }
@@ -478,7 +506,7 @@ fn render_files_tab(
         .key("activity-files-pane")
         .w_full()
         .fill(p.bg_panel)
-        .border(1.0, p.border)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
         .child(header)
         .child(list)
 }
