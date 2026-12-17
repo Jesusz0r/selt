@@ -340,18 +340,10 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         .key("snapshot-header")
         .w_full()
         .h(38.0)
-        .px(space::S2)
+        .px(10.0)
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(panel_close_btn(
-            "snapshot-close",
-            "Close Snapshot",
-            p,
-            |s| {
-                s.close_review_pane();
-            },
-        ))
         .child(
             text(format!("Snapshot #{} · {}", snap.seq, snap.label))
                 .font(TextStyle::new(11.5, 600.0).mono())
@@ -370,6 +362,14 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
                 .shrink_by(0.0),
         );
     }
+    header = header.child(panel_close_btn(
+        "snapshot-close",
+        "Close Snapshot",
+        p,
+        |s| {
+            s.close_review_pane();
+        },
+    ));
 
     let mut actions_bar = row()
         .key("snapshot-actions-bar")

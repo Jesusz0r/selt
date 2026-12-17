@@ -617,16 +617,10 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         .key("worldlines-header")
         .w_full()
         .h(38.0)
-        .px(space::S2)
+        .px(10.0)
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(panel_close_btn(
-            "worldlines-back",
-            "Close Worldlines",
-            p,
-            |s| s.close_worldlines_panel(),
-        ))
         .child(
             text(format!("Worldlines ({})", pairs.len()))
                 .font(TextStyle::new(12.5, 600.0))
@@ -646,6 +640,12 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
             ButtonStyle::Primary,
             p,
             |s| s.fork_worldline_for_active_project(),
+        ))
+        .child(panel_close_btn(
+            "worldlines-back",
+            "Close Worldlines",
+            p,
+            |s| s.close_worldlines_panel(),
         ));
 
     let mut body = col()

@@ -200,13 +200,10 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .key("plan-board-header")
         .w_full()
         .h(38.0)
-        .px(space::S2)
+        .px(10.0)
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(panel_close_btn("plan-back", "Close Plan Board", p, |s| {
-            s.close_plan_board_panel();
-        }))
         .child(
             text(format!("Plan Board ({done}/{total})"))
                 .font(TextStyle::new(12.5, 600.0))
@@ -228,13 +225,18 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .shrink_by(0.0),
         );
     }
-    header = header.child(spacer()).child(action_pill(
-        "plan-dispatch-batch-btn",
-        "Dispatch Batch",
-        ButtonStyle::Primary,
-        p,
-        |s| s.dispatch_plan_batch(),
-    ));
+    header = header
+        .child(spacer())
+        .child(action_pill(
+            "plan-dispatch-batch-btn",
+            "Dispatch Batch",
+            ButtonStyle::Primary,
+            p,
+            |s| s.dispatch_plan_batch(),
+        ))
+        .child(panel_close_btn("plan-back", "Close Plan Board", p, |s| {
+            s.close_plan_board_panel();
+        }));
 
     let sched_dot = if state.plan_board_ui.scheduler.enabled {
         p.green

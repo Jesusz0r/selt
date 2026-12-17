@@ -167,13 +167,10 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .key("checks-header")
         .w_full()
         .h(38.0)
-        .px(space::S2)
+        .px(10.0)
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(panel_close_btn("checks-back", "Close Checks", p, |s| {
-            s.close_checks_panel();
-        }))
         .child(
             text("Checks")
                 .font(TextStyle::new(12.5, 600.0))
@@ -214,6 +211,9 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             |s| s.run_verify_for_active_terminal(),
         ));
     }
+    header = header.child(panel_close_btn("checks-back", "Close Checks", p, |s| {
+        s.close_checks_panel();
+    }));
 
     let sandbox_label = if state.checks_ui.sandbox_offline {
         "Offline Sandbox: On"

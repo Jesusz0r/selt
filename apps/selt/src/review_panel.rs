@@ -525,13 +525,10 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         .key("review-header")
         .w_full()
         .h(38.0)
-        .px(space::S2)
+        .px(10.0)
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .child(panel_close_btn("review-back", "Close Review", p, |s| {
-            s.close_review_pane();
-        }))
         .child(file_tabs);
 
     let mut actions_bar: Option<El> = None;
@@ -639,6 +636,10 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
             ));
         actions_bar = Some(bar);
     }
+
+    header = header.child(panel_close_btn("review-back", "Close Review", p, |s| {
+        s.close_review_pane();
+    }));
 
     let mut root_col = col()
         .key("review-pane")
