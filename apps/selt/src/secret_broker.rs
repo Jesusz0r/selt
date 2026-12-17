@@ -1512,7 +1512,9 @@ mod tests {
 
         let out = buf.finish();
         assert!(
-            !out.contains(secret) && !out.contains("selt_fixture_café") && !out.contains("9876543210"),
+            !out.contains(secret)
+                && !out.contains("selt_fixture_café")
+                && !out.contains("9876543210"),
             "UTF-8 secret split across chunk boundary after 0xFF must be fully redacted: {out}"
         );
         assert!(
