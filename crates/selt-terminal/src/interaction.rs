@@ -186,11 +186,12 @@ impl TerminalManager {
         } else {
             b"\x1b[?9001l"
         };
-        if let Some(tab) = self.active_tab_mut()
-            && matches!(tab.kind, TerminalTabKind::Agent { .. })
-            && let Some(pty) = tab.pty.as_mut()
-        {
-            let _ = pty.write_bytes(seq);
+        for tab in &mut self.tabs {
+            if matches!(tab.kind, TerminalTabKind::Agent { .. })
+                && let Some(pty) = tab.pty.as_mut()
+            {
+                let _ = pty.write_bytes(seq);
+            }
         }
     }
 

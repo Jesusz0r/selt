@@ -137,6 +137,7 @@ pub(crate) struct AppState {
     pub(crate) attention_open: bool,
     pub(crate) settings_open: bool,
     pub(crate) settings_tab: SettingsTab,
+    pub(crate) cli_installed: bool,
     pub(crate) mcp_ui: McpSettingsUiState,
     pub(crate) project_permissions: ProjectPermissionRules,
     pub(crate) perm_rule_kind: PermissionRuleKind,
@@ -244,6 +245,7 @@ impl AppState {
             attention_open: false,
             settings_open: false,
             settings_tab: SettingsTab::General,
+            cli_installed: false,
             mcp_ui: McpSettingsUiState::default(),
             project_permissions: ProjectPermissionRules::default(),
             perm_rule_kind: PermissionRuleKind::Bash,
@@ -417,6 +419,8 @@ impl AppState {
         }
         mutate(&mut self.prefs);
         self.apply_prefs_to_components();
+        self.terminals
+            .send_thinking_toggle(self.prefs.show_thinking);
         self.persist_preferences_if_healthy();
     }
 
@@ -437,6 +441,8 @@ impl AppState {
         self.mcp_ui.companion.port_input = TextEdit::new("");
         self.refresh_companion_status();
         self.apply_prefs_to_components();
+        self.terminals
+            .send_thinking_toggle(self.prefs.show_thinking);
         self.persist_preferences_if_healthy();
         self.save_layout_prefs();
         tx.set_color_scheme(ColorScheme::Dark);

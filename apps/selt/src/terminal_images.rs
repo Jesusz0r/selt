@@ -74,7 +74,11 @@ pub(crate) fn stage_clipboard_image(state: &mut AppState, png_bytes: &[u8]) {
     let Some(tab) = state.terminals.active_tab_mut() else {
         return;
     };
-    if !matches!(tab.kind, TerminalTabKind::Agent { .. }) {
+    if !matches!(tab.kind, TerminalTabKind::Agent { .. })
+        || tab.exited_code.is_some()
+        || tab.pty.is_none()
+    {
+        state.status_message = Some("Active agent terminal cannot accept images".to_string());
         return;
     }
     let tab_id = tab.id.clone();

@@ -403,9 +403,23 @@ impl AppState {
                 self.status_message = Some(format!("Reveal failed: {err}"));
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
-            self.status_message = Some(format!("Path: {}", full.display()));
+            let arg = format!("/select,{}", full.display());
+            if let Err(err) = Command::new("explorer").arg(arg).spawn() {
+                self.status_message = Some(format!("Reveal failed: {err}"));
+            }
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            let dir = if full.is_dir() {
+                full.as_path()
+            } else {
+                full.parent().unwrap_or(full.as_path())
+            };
+            if let Err(err) = Command::new("xdg-open").arg(dir).spawn() {
+                self.status_message = Some(format!("Reveal failed: {err}"));
+            }
         }
     }
 

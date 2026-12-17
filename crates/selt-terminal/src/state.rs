@@ -539,6 +539,7 @@ impl TerminalManager {
         self.unregister_tab(&removed.id);
         let vis = self.visible_tab_indices();
         self.active = if vis.is_empty() {
+            self.close_find();
             None
         } else {
             match self.active {

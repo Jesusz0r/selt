@@ -452,6 +452,17 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mu
     if !state.terminal_chooser.open {
         return false;
     }
+    if event.mods.cmd || event.mods.logo {
+        return false;
+    }
+    let scroll_selected = |state: &AppState, tx: &mut Tx| {
+        if let Some(item) = state.terminal_chooser.selected_item() {
+            tx.scroll_into_view_in(
+                "terminal-chooser-list",
+                format!("terminal-chooser-item-{}", item.key),
+            );
+        }
+    };
     match &event.key {
         Key::Escape => {
             state.terminal_chooser.close();
@@ -459,28 +470,59 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mu
         }
         Key::Down => {
             state.terminal_chooser.move_selection(1);
+            scroll_selected(state, tx);
         }
         Key::Up => {
             state.terminal_chooser.move_selection(-1);
+            scroll_selected(state, tx);
         }
         Key::Tab => {
             let step = if event.mods.shift { -1 } else { 1 };
             state.terminal_chooser.move_selection(step);
+            scroll_selected(state, tx);
         }
         Key::Home => {
             state.terminal_chooser.select_first();
+            scroll_selected(state, tx);
         }
         Key::End => {
             state.terminal_chooser.select_last();
+            scroll_selected(state, tx);
         }
         Key::Enter => {
             if let Some(choice) = state.terminal_chooser.selected_item() {
+                if matches!(
+                    choice.kind,
+                    TerminalChoiceKind::ExternalCli {
+                        resolved_path: None,
+                        ..
+                    }
+                ) {
+                    state.status_message = Some(format!(
+                        "{} is not installed — not found in PATH",
+                        choice.label
+                    ));
+                    return true;
+                }
                 launch_terminal_choice(state, choice);
                 state.focus_terminal_if_visible(tx);
             }
         }
         Key::Text(s) if s == " " => {
             if let Some(choice) = state.terminal_chooser.selected_item() {
+                if matches!(
+                    choice.kind,
+                    TerminalChoiceKind::ExternalCli {
+                        resolved_path: None,
+                        ..
+                    }
+                ) {
+                    state.status_message = Some(format!(
+                        "{} is not installed — not found in PATH",
+                        choice.label
+                    ));
+                    return true;
+                }
                 launch_terminal_choice(state, choice);
                 state.focus_terminal_if_visible(tx);
             }

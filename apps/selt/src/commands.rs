@@ -146,6 +146,7 @@ impl AppState {
             return;
         }
         self.settings_open = true;
+        self.refresh_cli_install_status();
         self.refresh_mcp_inventory();
         self.refresh_project_permissions();
         self.refresh_companion_status();
@@ -698,6 +699,18 @@ impl AppState {
                 };
                 if let Some(action) = action {
                     self.send_preview_edit_action(action);
+                } else if matches!(cmd, "undo" | "redo")
+                    && let Some(id) = self.active_preview_id()
+                {
+                    let spec = match (cfg!(target_os = "macos"), cmd) {
+                        (true, "undo") => "Meta+z",
+                        (true, _) => "Meta+Shift+z",
+                        (false, "undo") => "Control+z",
+                        (false, _) => "Control+Shift+z",
+                    };
+                    if let Err(err) = self.previews.key_press(&id, spec) {
+                        self.status_message = Some(err);
+                    }
                 }
             }
             ActivePane::Editor if self.show_editor && !self.terminal_fullscreen => {
@@ -765,6 +778,17 @@ impl AppState {
             };
             if let Some(action) = action {
                 self.send_preview_edit_action(action);
+                return true;
+            }
+            if event.is_command('z') {
+                let spec = if event.mods.shift {
+                    "Meta+Shift+z"
+                } else {
+                    "Meta+z"
+                };
+                if let Err(err) = self.previews.key_press(&id, spec) {
+                    self.status_message = Some(err);
+                }
                 return true;
             }
             return false;

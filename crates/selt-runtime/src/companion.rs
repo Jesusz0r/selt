@@ -259,6 +259,16 @@ fn resolve_bind_ip(mode: CompanionBindMode) -> String {
             {
                 return env_ip.trim().to_string();
             }
+            if let Ok(output) = std::process::Command::new("tailscale")
+                .args(["ip", "-4"])
+                .output()
+                && output.status.success()
+                && let Ok(stdout) = String::from_utf8(output.stdout)
+                && let Some(first) = stdout.lines().map(str::trim).find(|l| !l.is_empty())
+                && is_tailscale_cgnat_ipv4(first)
+            {
+                return first.to_string();
+            }
             "127.0.0.1".to_string()
         }
     }

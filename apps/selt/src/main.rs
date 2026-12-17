@@ -510,8 +510,14 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         && !event.mods.cmd
     {
         match event.key {
-            Key::Up if state.review_step_hunk(-1) => return true,
-            Key::Down if state.review_step_hunk(1) => return true,
+            Key::Up if state.review_step_hunk(-1) => {
+                state.scroll_active_review_hunk(tx);
+                return true;
+            }
+            Key::Down if state.review_step_hunk(1) => {
+                state.scroll_active_review_hunk(tx);
+                return true;
+            }
             _ => {}
         }
     }

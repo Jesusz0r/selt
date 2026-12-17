@@ -481,7 +481,13 @@ pub(crate) fn explorer_entry_context_menu(
                 ContextAction::ExplorerToggleMine(rel.clone()),
             ),
             item(
-                "Reveal in Finder",
+                if cfg!(target_os = "macos") {
+                    "Reveal in Finder"
+                } else if cfg!(target_os = "windows") {
+                    "Reveal in File Explorer"
+                } else {
+                    "Reveal in File Manager"
+                },
                 None,
                 false,
                 false,

@@ -122,6 +122,63 @@ pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
                 .child(group_label("CODE FONT FAMILY", p))
                 .child(font_pills),
         )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(group_label("COMMAND LINE", p))
+                .child(
+                    row()
+                        .w_full()
+                        .px(12.0)
+                        .py(9.0)
+                        .center_y()
+                        .justify_between()
+                        .gap(12.0)
+                        .radius(radius::MD)
+                        .fill(p.bg)
+                        .border(1.0, p.border)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text("selt CLI in PATH")
+                                        .font(TextStyle::new(12.0, 500.0))
+                                        .color(p.text),
+                                )
+                                .child(
+                                    text(if state.cli_installed {
+                                        "Installed in ~/.local/bin/selt"
+                                    } else {
+                                        "Link the running binary to ~/.local/bin/selt"
+                                    })
+                                    .font(TextStyle::new(10.5, 400.0))
+                                    .color(p.text_dim),
+                                ),
+                        )
+                        .child(if state.cli_installed {
+                            choice_pill(
+                                "settings-cli-uninstall".to_string(),
+                                "Uninstall CLI",
+                                TextStyle::new(11.5, 500.0),
+                                false,
+                                p,
+                                |s, _| s.uninstall_cli_command(),
+                            )
+                        } else {
+                            choice_pill(
+                                "settings-cli-install".to_string(),
+                                "Install CLI",
+                                TextStyle::new(11.5, 500.0),
+                                true,
+                                p,
+                                |s, _| s.install_cli_command(),
+                            )
+                        }),
+                ),
+        )
 }
 
 pub(crate) fn editor_terminal_tab(state: &AppState, p: SeltPalette) -> El {
@@ -435,7 +492,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                 .child(switch_row(
                     "settings-toggle-thinking",
                     "Show thinking blocks",
-                    "Render agent reasoning summaries in timeline runs",
+                    "Show agent reasoning summaries in Agent TUI sessions",
                     state.prefs.show_thinking,
                     p,
                     |s, _| {

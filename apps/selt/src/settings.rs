@@ -626,6 +626,15 @@ impl AppState {
         }
     }
 
+    pub(crate) fn refresh_cli_install_status(&mut self) {
+        self.cli_installed = std::env::current_exe()
+            .ok()
+            .zip(selt_runtime::cli_install::default_cli_target_path())
+            .is_some_and(|(exe, target)| {
+                selt_runtime::cli_install::is_cli_installed(&target, &exe)
+            });
+    }
+
     pub(crate) fn install_cli_command(&mut self) {
         let Ok(exe) = std::env::current_exe() else {
             self.status_message = Some("Could not locate running selt binary".to_string());
@@ -637,12 +646,37 @@ impl AppState {
         };
         match selt_runtime::cli_install::install_cli_symlink(&exe, &target) {
             Ok(path) => {
+                self.cli_installed = true;
                 let msg = format!("Installed CLI at {}", path.display());
                 self.push_info_toast(msg.clone());
                 self.status_message = Some(msg);
             }
             Err(err) => {
                 let msg = format!("CLI install failed: {err}");
+                self.push_toast(crate::notifications::ToastTone::Error, msg.clone());
+                self.status_message = Some(msg);
+            }
+        }
+    }
+
+    pub(crate) fn uninstall_cli_command(&mut self) {
+        let Some(target) = selt_runtime::cli_install::default_cli_target_path() else {
+            self.status_message = Some("HOME directory not set".to_string());
+            return;
+        };
+        match selt_runtime::cli_install::uninstall_cli_symlink(&target) {
+            Ok(removed) => {
+                self.cli_installed = false;
+                let msg = if removed {
+                    format!("Removed CLI symlink at {}", target.display())
+                } else {
+                    "CLI symlink was not installed".to_string()
+                };
+                self.push_info_toast(msg.clone());
+                self.status_message = Some(msg);
+            }
+            Err(err) => {
+                let msg = format!("CLI uninstall failed: {err}");
                 self.push_toast(crate::notifications::ToastTone::Error, msg.clone());
                 self.status_message = Some(msg);
             }

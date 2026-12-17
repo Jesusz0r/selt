@@ -95,6 +95,16 @@ impl AppState {
         }
     }
 
+    pub(crate) fn scroll_active_review_hunk(&self, tx: &mut rune::Tx) {
+        let idx = self.review_ui.active_hunk_idx;
+        let key = if self.review_ui.side_by_side {
+            format!("review-hunk-split-{idx}")
+        } else {
+            format!("review-hunk-{idx}")
+        };
+        tx.scroll_into_view_in("review-body", key);
+    }
+
     pub(crate) fn review_step_hunk(&mut self, delta: isize) -> bool {
         let count = self.review_ui.cached_hunks.len();
         if count == 0 {
@@ -570,15 +580,33 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
             .fill(p.bg_panel);
         if hunk_count > 1 {
             bar = bar
-                .child(action_pill(
-                    "review-hunk-prev",
-                    "↑",
-                    ButtonStyle::Ghost,
-                    p,
-                    |s| {
-                        s.review_step_hunk(-1);
-                    },
-                ))
+                .child(
+                    el().key("review-hunk-prev")
+                        .role("button")
+                        .label("Previous hunk")
+                        .focusable(true)
+                        .h(24.0)
+                        .px(9.0)
+                        .w_fit()
+                        .shrink_by(0.0)
+                        .center()
+                        .radius(6.0)
+                        .cursor(Cursor::Pointer)
+                        .fill(Color::TRANSPARENT)
+                        .hover(p.bg_hover)
+                        .border(1.0, Color::TRANSPARENT)
+                        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                            if s.review_step_hunk(-1) {
+                                s.scroll_active_review_hunk(tx);
+                            }
+                        })
+                        .child(
+                            text("↑")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(p.text_dim)
+                                .a11y_hidden(),
+                        ),
+                )
                 .child(
                     text(format!(
                         "{}/{}",
@@ -589,15 +617,33 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                     .color(p.text_dim)
                     .shrink_by(0.0),
                 )
-                .child(action_pill(
-                    "review-hunk-next",
-                    "↓",
-                    ButtonStyle::Ghost,
-                    p,
-                    |s| {
-                        s.review_step_hunk(1);
-                    },
-                ));
+                .child(
+                    el().key("review-hunk-next")
+                        .role("button")
+                        .label("Next hunk")
+                        .focusable(true)
+                        .h(24.0)
+                        .px(9.0)
+                        .w_fit()
+                        .shrink_by(0.0)
+                        .center()
+                        .radius(6.0)
+                        .cursor(Cursor::Pointer)
+                        .fill(Color::TRANSPARENT)
+                        .hover(p.bg_hover)
+                        .border(1.0, Color::TRANSPARENT)
+                        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                            if s.review_step_hunk(1) {
+                                s.scroll_active_review_hunk(tx);
+                            }
+                        })
+                        .child(
+                            text("↓")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(p.text_dim)
+                                .a11y_hidden(),
+                        ),
+                );
         } else {
             bar = bar.child(
                 text(if hunk_count == 1 {
@@ -704,6 +750,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
     }
 
     let mut body = col()
+        .key("review-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)

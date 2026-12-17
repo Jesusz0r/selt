@@ -528,6 +528,12 @@ pub fn terminal_pane_with_footer<S: 'static>(
             } else {
                 press_mods.ctrl
             };
+            if link_mod
+                && matches!(drag.phase, Phase::Down | Phase::Move)
+                && get_mgr(s).link_at_pixel(drag.x, drag.y).is_some()
+            {
+                return;
+            }
             let is_click = drag.phase == Phase::Up
                 && drag.clicks <= 1
                 && (drag.x - drag.start_x).hypot(drag.y - drag.start_y) < 3.0;

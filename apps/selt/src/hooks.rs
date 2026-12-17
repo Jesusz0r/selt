@@ -390,6 +390,23 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             let _ = s.sync_preview_pixels();
         }),
         on_close_tab: Rc::new(|s, idx, _| {
+            if let Some(pid) = s
+                .previews
+                .sessions()
+                .get(idx)
+                .map(|sess| sess.state.preview_id.clone())
+                && let Some(waiters) = s.pending_cli_handoffs.remove(&pid)
+            {
+                for tx in waiters {
+                    let _ = tx.send(selt_runtime::cli_server::CliControlResponse::ok_data(
+                        serde_json::json!({
+                            "previewId": pid,
+                            "decision": "cancel",
+                            "reason": "preview tab closed",
+                        }),
+                    ));
+                }
+            }
             s.previews.close_preview(idx);
             let _ = s.sync_preview_pixels();
         }),

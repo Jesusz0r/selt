@@ -361,6 +361,19 @@ impl AppState {
         let Some(root) = self.active_root() else {
             return;
         };
+        let prev_snapshot = self
+            .timeline
+            .event_by_seq(terminal_id, seq)
+            .and_then(|ev| match &ev.kind {
+                TimelineEventKind::Tool { rel_path, .. } => rel_path.clone(),
+                TimelineEventKind::DiskChange { rel_path } => Some(rel_path.clone()),
+                _ => None,
+            })
+            .and_then(|rel| {
+                selt_runtime::workspace::WorkspaceManager::read_text_file(&root, &rel)
+                    .ok()
+                    .map(|content| (rel, content))
+            });
         let lease = match self.leases.acquire(&root, "timeline-restore") {
             Ok(l) => l,
             Err(err) => {
@@ -374,10 +387,28 @@ impl AppState {
         self.leases.release(&lease);
         match res {
             Ok((rel_path, content)) => {
+                if let Some((prev_rel, prev_content)) = prev_snapshot
+                    && prev_rel == rel_path
+                {
+                    let baseline = self
+                        .timeline
+                        .modified_files(terminal_id)
+                        .into_iter()
+                        .find(|f| f.rel_path == prev_rel)
+                        .and_then(|f| f.baseline.clone());
+                    self.review_ui.undo_revert = Some(crate::review_panel::UndoRevertBanner {
+                        terminal_id: terminal_id.to_string(),
+                        rel_path: prev_rel,
+                        content: prev_content,
+                        baseline,
+                    });
+                }
                 self.editor.apply_disk_change(&rel_path, &content);
                 self.refresh_tree();
                 self.refresh_review_hunks();
-                self.status_message = Some(format!("Restored {rel_path} to timeline #{seq}"));
+                let msg = format!("Restored {rel_path} to timeline #{seq}");
+                self.push_info_toast(msg.clone());
+                self.status_message = Some(msg);
             }
             Err(err) => self.status_message = Some(format!("Restore failed: {err}")),
         }
@@ -391,7 +422,62 @@ impl AppState {
             .and_then(|e| e.state_id.as_deref())
             .map(|s| format!(" (#{})", &s[..s.len().min(8)]))
             .unwrap_or_default();
+
+        // Reconstruct file contents at timeline `#seq` from baselines + snapshots up to `#seq`.
+        let mut moment_files: std::collections::BTreeMap<String, Option<String>> =
+            std::collections::BTreeMap::new();
+        for f in self.timeline.modified_files(terminal_id) {
+            moment_files.insert(f.rel_path.clone(), f.baseline.clone());
+        }
+        for ev in self.timeline.events_for(terminal_id) {
+            if ev.seq > seq {
+                break;
+            }
+            let rel = match &ev.kind {
+                TimelineEventKind::Tool { rel_path, .. } => rel_path.as_deref(),
+                TimelineEventKind::DiskChange { rel_path } => Some(rel_path.as_str()),
+                _ => None,
+            };
+            if let (Some(rel), Some(snap)) = (rel, &ev.snapshot_content) {
+                moment_files.insert(rel.to_string(), Some(snap.clone()));
+            }
+        }
+
+        let prev_ids: std::collections::HashSet<String> = self
+            .worldlines
+            .comparisons()
+            .into_iter()
+            .map(|c| c.id.clone())
+            .collect();
         self.fork_worldline_for_active_project_through(Some(seq));
+
+        if !moment_files.is_empty()
+            && let Some(new_cmp) = self
+                .worldlines
+                .comparisons()
+                .into_iter()
+                .find(|c| !prev_ids.contains(&c.id))
+                .cloned()
+        {
+            for cand_root in [&new_cmp.candidate_a.root, &new_cmp.candidate_b.root] {
+                for (rel, content) in &moment_files {
+                    let target = cand_root.join(rel);
+                    match content {
+                        Some(text) => {
+                            if let Some(parent) = target.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(&target, text);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&target);
+                        }
+                    }
+                }
+            }
+            let _ = self.worldlines.refresh_comparison(&new_cmp.id);
+        }
+
         if let Some(msg) = self.status_message.as_mut()
             && msg.starts_with("Forked worldline")
         {
