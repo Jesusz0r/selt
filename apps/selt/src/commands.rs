@@ -715,6 +715,16 @@ impl AppState {
         let Some(id) = self.active_preview_id() else {
             return false;
         };
+        if event.key == Key::Escape
+            && self
+                .previews
+                .active_session()
+                .is_some_and(|sess| sess.state.inspect)
+        {
+            self.preview_inspect_drag = None;
+            let _ = self.previews.set_inspect(&id, false);
+            return true;
+        }
         if event.mods.cmd {
             let action = if event.is_command('c') {
                 Some(PreviewEditAction::Copy)
@@ -734,6 +744,16 @@ impl AppState {
             return false;
         }
 
+        if let Key::Text(s) = &event.key
+            && !event.mods.ctrl
+            && !event.mods.cmd
+        {
+            if s.is_empty() {
+                return false;
+            }
+            return self.send_preview_text(&id, s);
+        }
+
         let Some(spec) = key_event_to_preview_spec(event) else {
             return false;
         };
@@ -741,6 +761,25 @@ impl AppState {
             self.status_message = Some(err);
         }
         true
+    }
+
+    pub(crate) fn send_preview_text(&mut self, preview_id: &str, text: &str) -> bool {
+        let mut sent = false;
+        for ch in text.chars() {
+            let spec = if ch == ' ' {
+                "Space".to_string()
+            } else if ch == '+' {
+                "Plus".to_string()
+            } else {
+                ch.to_string()
+            };
+            if let Err(err) = self.previews.key_press(preview_id, &spec) {
+                self.status_message = Some(err);
+                return sent;
+            }
+            sent = true;
+        }
+        sent
     }
 }
 
@@ -773,13 +812,14 @@ fn key_event_to_preview_spec(event: &KeyEvent) -> Option<String> {
         _ => return None,
     };
     let mut parts = Vec::new();
-    if event.mods.shift && !matches!(&event.key, Key::Text(_)) {
+    let is_text = matches!(&event.key, Key::Text(_));
+    if event.mods.shift && !is_text {
         parts.push("Shift");
     }
     if event.mods.ctrl {
         parts.push("Ctrl");
     }
-    if event.mods.alt {
+    if event.mods.alt && (!is_text || event.mods.ctrl) {
         parts.push("Alt");
     }
     if parts.is_empty() {

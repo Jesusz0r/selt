@@ -690,7 +690,9 @@ pub(crate) fn clamp_get_value_json(data: &mut serde_json::Value) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CefKeySpec {
     pub windows_key_code: i32,
+    pub native_key_code: i32,
     pub character: u16,
+    pub unmodified_character: u16,
     pub modifiers: u32,
     pub is_char_input: bool,
 }
@@ -699,6 +701,61 @@ const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
 const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
 const EVENTFLAG_ALT_DOWN: u32 = 1 << 3;
 const EVENTFLAG_COMMAND_DOWN: u32 = 1 << 7;
+
+#[cfg(target_os = "macos")]
+fn mac_native_key_code_for_ascii(c: char) -> i32 {
+    match c.to_ascii_lowercase() {
+        'a' => 0x00,
+        's' => 0x01,
+        'd' => 0x02,
+        'f' => 0x03,
+        'h' => 0x04,
+        'g' => 0x05,
+        'z' => 0x06,
+        'x' => 0x07,
+        'c' => 0x08,
+        'v' => 0x09,
+        'b' => 0x0B,
+        'q' => 0x0C,
+        'w' => 0x0D,
+        'e' => 0x0E,
+        'r' => 0x0F,
+        'y' => 0x10,
+        't' => 0x11,
+        '1' | '!' => 0x12,
+        '2' | '@' => 0x13,
+        '3' | '#' => 0x14,
+        '4' | '$' => 0x15,
+        '6' | '^' => 0x16,
+        '5' | '%' => 0x17,
+        '=' | '+' => 0x18,
+        '9' | '(' => 0x19,
+        '7' | '&' => 0x1A,
+        '-' | '_' => 0x1B,
+        '8' | '*' => 0x1C,
+        '0' | ')' => 0x1D,
+        ']' | '}' => 0x1E,
+        'o' => 0x1F,
+        'u' => 0x20,
+        '[' | '{' => 0x21,
+        'i' => 0x22,
+        'p' => 0x23,
+        'l' => 0x25,
+        'j' => 0x26,
+        '\'' | '"' => 0x27,
+        'k' => 0x28,
+        ';' | ':' => 0x29,
+        '\\' | '|' => 0x2A,
+        ',' | '<' => 0x2B,
+        '/' | '?' => 0x2C,
+        'n' => 0x2D,
+        'm' => 0x2E,
+        '.' | '>' => 0x2F,
+        '`' | '~' => 0x32,
+        // Avoid 0 (kVK_ANSI_A) for non-ASCII / unmapped characters.
+        _ => 0xFF,
+    }
+}
 
 pub(crate) fn parse_key_spec(key: &str) -> Option<CefKeySpec> {
     if is_preview_paste_chord(key) {
@@ -721,22 +778,82 @@ pub(crate) fn parse_key_spec(key: &str) -> Option<CefKeySpec> {
         }
     }
 
-    let (vk, ch, is_char) = match main.to_ascii_lowercase().as_str() {
-        "enter" | "return" => (0x0D, b'\r' as u16, true),
-        "tab" => (0x09, b'\t' as u16, true),
-        "backspace" => (0x08, 0, false),
-        "escape" | "esc" => (0x1B, 0, false),
-        "space" | " " => (0x20, b' ' as u16, true),
-        "plus" => (0xBB, b'+' as u16, true),
-        "delete" | "del" => (0x2E, 0, false),
-        "home" => (0x24, 0, false),
-        "end" => (0x23, 0, false),
-        "pageup" => (0x21, 0, false),
-        "pagedown" => (0x22, 0, false),
-        "arrowleft" | "left" => (0x25, 0, false),
-        "arrowup" | "up" => (0x26, 0, false),
-        "arrowright" | "right" => (0x27, 0, false),
-        "arrowdown" | "down" => (0x28, 0, false),
+    let (vk, mac_nk, ch, is_char) = match main.to_ascii_lowercase().as_str() {
+        "enter" | "return" => (0x0D, 0x24, b'\r' as u16, true),
+        "tab" => (0x09, 0x30, b'\t' as u16, false),
+        "backspace" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0x007F_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0008_u16;
+            (0x08, 0x33, ch, false)
+        }
+        "escape" | "esc" => (0x1B, 0x35, 0x001B, false),
+        "space" | " " => (0x20, 0x31, b' ' as u16, true),
+        "plus" => (0xBB, 0x18, b'+' as u16, true),
+        "delete" | "del" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0xF728_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0000_u16;
+            (0x2E, 0x75, ch, false)
+        }
+        "home" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0xF729_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0000_u16;
+            (0x24, 0x73, ch, false)
+        }
+        "end" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0xF72B_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0000_u16;
+            (0x23, 0x77, ch, false)
+        }
+        "pageup" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0xF72C_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0000_u16;
+            (0x21, 0x74, ch, false)
+        }
+        "pagedown" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0xF72D_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0000_u16;
+            (0x22, 0x79, ch, false)
+        }
+        "arrowleft" | "left" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0xF702_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0000_u16;
+            (0x25, 0x7B, ch, false)
+        }
+        "arrowup" | "up" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0xF700_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0000_u16;
+            (0x26, 0x7E, ch, false)
+        }
+        "arrowright" | "right" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0xF703_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0000_u16;
+            (0x27, 0x7C, ch, false)
+        }
+        "arrowdown" | "down" => {
+            #[cfg(target_os = "macos")]
+            let ch = 0xF701_u16;
+            #[cfg(not(target_os = "macos"))]
+            let ch = 0x0000_u16;
+            (0x28, 0x7D, ch, false)
+        }
         _ => {
             let mut chars = main.chars();
             let c = chars.next()?;
@@ -748,17 +865,29 @@ pub(crate) fn parse_key_spec(key: &str) -> Option<CefKeySpec> {
             } else {
                 c as i32
             };
-            (
-                vk,
-                c as u16,
-                modifiers == 0 || modifiers == EVENTFLAG_SHIFT_DOWN,
-            )
+            #[cfg(target_os = "macos")]
+            let nk = mac_native_key_code_for_ascii(c);
+            #[cfg(not(target_os = "macos"))]
+            let nk = vk;
+            let has_shortcut_mod =
+                (modifiers & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_COMMAND_DOWN)) != 0;
+            (vk, nk, c as u16, !has_shortcut_mod)
         }
+    };
+
+    #[cfg(target_os = "macos")]
+    let native_key_code = mac_nk;
+    #[cfg(not(target_os = "macos"))]
+    let native_key_code = {
+        let _ = mac_nk;
+        vk
     };
 
     Some(CefKeySpec {
         windows_key_code: vk,
+        native_key_code,
         character: ch,
+        unmodified_character: ch,
         modifiers,
         is_char_input: is_char,
     })

@@ -552,7 +552,18 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
 }
 
 fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
-    if state.terminals.ime_preedit.is_some() || hooks::terminal_accepts_ime(state) {
+    if state.active_pane == ActivePane::Preview
+        && state.show_preview
+        && !state.terminal_fullscreen
+        && !state.has_focused_text_input()
+        && let Ime::Commit(text) = ime
+        && let Some(id) = state.active_preview_id()
+    {
+        return state.send_preview_text(&id, text);
+    }
+    if (state.terminals.ime_preedit.is_some() || hooks::terminal_accepts_ime(state))
+        && !state.has_focused_text_input()
+    {
         return state.terminals.handle_ime(ime);
     }
     false

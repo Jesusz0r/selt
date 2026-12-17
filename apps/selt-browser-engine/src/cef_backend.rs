@@ -468,8 +468,9 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                     type_: KeyEventType::RAWKEYDOWN,
                     modifiers: spec.modifiers,
                     windows_key_code: spec.windows_key_code,
+                    native_key_code: spec.native_key_code,
                     character: spec.character,
-                    unmodified_character: spec.character,
+                    unmodified_character: spec.unmodified_character,
                     ..KeyEvent::default()
                 };
                 host.send_key_event(Some(&down));
@@ -478,8 +479,9 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                         type_: KeyEventType::CHAR,
                         modifiers: spec.modifiers,
                         windows_key_code: spec.windows_key_code,
+                        native_key_code: spec.native_key_code,
                         character: spec.character,
-                        unmodified_character: spec.character,
+                        unmodified_character: spec.unmodified_character,
                         ..KeyEvent::default()
                     };
                     host.send_key_event(Some(&ch));
@@ -488,8 +490,9 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                     type_: KeyEventType::KEYUP,
                     modifiers: spec.modifiers,
                     windows_key_code: spec.windows_key_code,
+                    native_key_code: spec.native_key_code,
                     character: spec.character,
-                    unmodified_character: spec.character,
+                    unmodified_character: spec.unmodified_character,
                     ..KeyEvent::default()
                 };
                 host.send_key_event(Some(&up));

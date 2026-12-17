@@ -78,6 +78,18 @@ fn spawn_test_http_server() -> TestHttpServer {
                     } else if first_line.starts_with("GET /redirect-ssrf") {
                         let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\n\r\n";
                         let _ = stream.write_all(resp.as_bytes());
+                    } else if first_line.starts_with("GET /form") {
+                        let body = "<html><head><meta charset=\"utf-8\"><title>Form</title></head><body style=\"margin:0\">\
+                            <form id=\"f\" onsubmit=\"event.preventDefault();document.getElementById('sub').textContent=document.getElementById('inp').value;\">\
+                            <input id=\"inp\" type=\"text\" style=\"position:fixed;left:20px;top:20px;width:300px;height:40px\" />\
+                            </form>\
+                            <div id=\"sub\">none</div>\
+                            </body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
                     } else if first_line.starts_with("GET /interactive") {
                         let body = "<html><head><title>Interactive</title></head><body style=\"margin:0\">\
                             <button id=\"btn\" style=\"position:fixed;left:20px;top:20px;width:200px;height:60px\" onclick=\"document.getElementById('out').textContent='clicked'\">Click</button>\
@@ -606,6 +618,82 @@ fn cef_live_pointer_click_and_wheel_scroll_mutate_dom_and_paint() {
             !cleared.ok,
             "expected inspect overlay removed after disabling inspect, got {cleared:?}"
         );
+    }
+
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cef_live_keyboard_backspace_enter_at_and_accents() {
+    let srv = spawn_test_http_server();
+    let dir = temp_dir("cef-keyboard");
+    let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+
+    let open = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{}/form", srv.port),
+        preview_id: None,
+        project_id: Some("proj-kbd".into()),
+        clear_errors: false,
+    });
+    assert!(open.ok, "open failed: {:?}", open.error);
+    let id = open.preview_id.unwrap();
+    if mgr.sidecar_backend_name() == Some("cef-osr") {
+        // Click inside the fixed input at (100, 40) to focus it.
+        mgr.pointer_event(
+            &id,
+            selt_shared::web_preview::PreviewPointerPhase::Down,
+            100,
+            40,
+            1,
+        )
+        .unwrap();
+        mgr.pointer_event(
+            &id,
+            selt_shared::web_preview::PreviewPointerPhase::Up,
+            100,
+            40,
+            1,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(150));
+        mgr.poll();
+
+        for key in [
+            "h",
+            "i",
+            "@",
+            "e",
+            "x",
+            "Backspace",
+            "á",
+            "ArrowLeft",
+            "Backspace",
+            "Enter",
+        ] {
+            mgr.key_press(&id, key).unwrap();
+            thread::sleep(Duration::from_millis(40));
+            mgr.poll();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            mgr.poll();
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let val = mgr.handle_agent_request(PreviewAgentRequest::Get {
+            property: PreviewGetProperty::Value,
+            selector: Some("#inp".into()),
+            preview_id: Some(id.clone()),
+        });
+        let sub = mgr.handle_agent_request(PreviewAgentRequest::Get {
+            property: PreviewGetProperty::Text,
+            selector: Some("#sub".into()),
+            preview_id: Some(id.clone()),
+        });
+        eprintln!("after keyboard val={:?} sub={:?}", val.data, sub.data);
+        assert_eq!(val.data.unwrap()["value"], "hi@á");
+        assert_eq!(sub.data.unwrap()["value"], "hi@á");
     }
 
     drop(srv);
