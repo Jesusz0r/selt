@@ -348,9 +348,9 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         .fill(p.bg_panel)
         .child(action_pill(
             "snapshot-close",
-            "Close",
+            "← Close",
             p.text_dim,
-            p.bg_raised,
+            Color::TRANSPARENT,
             p,
             |s| s.close_review_pane(),
         ))

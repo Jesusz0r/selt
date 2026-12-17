@@ -182,18 +182,37 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
             VerifyState::Stale => ("! Verify", p.yellow),
             VerifyState::Untested | VerifyState::Cancelled => ("Verify", p.text_dim),
         };
+        let is_untested = matches!(verify_state, VerifyState::Untested | VerifyState::Cancelled);
         left = left.child(
             el().key("status-verify-btn")
                 .role("button")
                 .label("Run Verify")
                 .focusable(true)
                 .h(18.0)
-                .px(space::S2)
+                .px(7.0)
+                .w_fit()
+                .shrink_by(0.0)
                 .center()
                 .radius(5.0)
-                .fill(p.bg_panel)
-                .hover(p.bg_raised)
-                .border(1.0, p.border)
+                .cursor(Cursor::Pointer)
+                .fill(if is_untested {
+                    p.bg_raised
+                } else {
+                    verify_color.alpha(0.11)
+                })
+                .hover(if is_untested {
+                    p.bg_hover
+                } else {
+                    verify_color.alpha(0.20)
+                })
+                .border(
+                    1.0,
+                    if is_untested {
+                        p.border
+                    } else {
+                        verify_color.alpha(0.30)
+                    },
+                )
                 .on_press(|s: &mut AppState| s.run_verify_for_active_terminal())
                 .child(
                     text(verify_label)

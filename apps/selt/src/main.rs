@@ -576,6 +576,11 @@ fn main() {
             ("workspace", |s| s.seed_workspace_scene()),
             ("launch-workspace", |s| s.seed_launch_workspace_scene()),
             ("worldlines", |s| s.seed_worldlines_scene()),
+            ("checks", |s| {
+                s.seed_launch_workspace_scene();
+                s.open_checks_panel();
+                s.checks_ui.show_report = true;
+            }),
             ("terminal", |s| {
                 s.seed_workspace_scene();
                 s.terminals.find.open = true;

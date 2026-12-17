@@ -6,7 +6,7 @@
 
 use std::sync::mpsc;
 
-use rune::tok::{TextStyle, radius, space, type_};
+use rune::tok::{TextStyle, radius, space};
 use rune::{Align, Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
 use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::verify::{VerifyState, detect_test_command};
@@ -171,9 +171,9 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .fill(p.bg_panel)
         .child(action_pill(
             "checks-back",
-            "Back",
+            "← Back",
             p.text_dim,
-            p.bg_raised,
+            Color::TRANSPARENT,
             p,
             |s| {
                 s.close_checks_panel();
@@ -188,16 +188,15 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .child(
             el().key("checks-status-badge")
                 .h(20.0)
-                .px(space::S2)
+                .px(8.0)
                 .w_fit()
                 .shrink_by(0.0)
                 .center()
-                .radius(6.0)
-                .fill(status_col.alpha(0.10))
-                .border(1.0, status_col.alpha(0.32))
+                .radius(999.0)
+                .fill(status_col.alpha(0.12))
                 .child(
                     text(verify_info.state.label())
-                        .font(type_::LABEL)
+                        .font(TextStyle::new(10.5, 500.0))
                         .color(status_col),
                 ),
         )
@@ -222,7 +221,32 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             |s| s.run_verify_for_active_terminal(),
         ));
     }
-    header = header
+
+    let actions_bar = row()
+        .key("checks-actions-bar")
+        .w_full()
+        .h(34.0)
+        .px(space::S2)
+        .center_y()
+        .gap(6.0)
+        .fill(p.bg_panel)
+        .child(action_pill(
+            "checks-sandbox-toggle",
+            if state.checks_ui.sandbox_offline {
+                "Offline Sandbox: On"
+            } else {
+                "Offline Sandbox: Off"
+            },
+            if state.checks_ui.sandbox_offline {
+                p.green
+            } else {
+                p.yellow
+            },
+            p.bg_raised,
+            p,
+            |s| s.checks_ui.sandbox_offline = !s.checks_ui.sandbox_offline,
+        ))
+        .child(spacer())
         .child(action_pill(
             "checks-details-btn",
             if state.checks_ui.show_report {
@@ -231,7 +255,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
                 "Details"
             },
             p.text_dim,
-            p.bg_raised,
+            Color::TRANSPARENT,
             p,
             |s| s.checks_ui.show_report = !s.checks_ui.show_report,
         ))
@@ -259,48 +283,27 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         None => "Select a terminal to run or inspect workspace checks.".to_string(),
     };
 
-    let cmd_row = row()
+    let cmd_input = text_input(&state.checks_ui.custom_command, mono)
+        .key("checks-cmd-input")
+        .label("Custom verify command")
+        .single_line()
+        .align_y(Align::Center)
         .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text_input(&state.checks_ui.custom_command, mono)
-                .key("checks-cmd-input")
-                .label("Custom verify command")
-                .single_line()
-                .align_y(Align::Center)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(28.0)
-                .px(8.0)
-                .radius(radius::SM)
-                .fill(p.bg_panel)
-                .border(1.0, p.border)
-                .color(p.text)
-                .placeholder(format!("Auto: {detected}"), p.text_dim)
-                .on_edit(|s: &mut AppState| &mut s.checks_ui.custom_command)
-                .on_submit(|s: &mut AppState, _| s.run_verify_for_active_terminal()),
-        )
-        .child(action_pill(
-            "checks-sandbox-toggle",
-            if state.checks_ui.sandbox_offline {
-                "Offline Sandbox: On"
-            } else {
-                "Offline Sandbox: Off"
-            },
-            if state.checks_ui.sandbox_offline {
-                p.green
-            } else {
-                p.yellow
-            },
-            p.bg_raised,
-            p,
-            |s| s.checks_ui.sandbox_offline = !s.checks_ui.sandbox_offline,
-        ));
+        .min_w(0.0)
+        .h(30.0)
+        .px(10.0)
+        .radius(6.0)
+        .fill(p.bg_panel)
+        .border(1.0, p.border)
+        .color(p.text)
+        .placeholder(format!("Auto: {detected}"), p.text_dim)
+        .on_edit(|s: &mut AppState| &mut s.checks_ui.custom_command)
+        .on_submit(|s: &mut AppState, _| s.run_verify_for_active_terminal());
 
     let mut body = col()
         .w_full()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
         .padding(space::S3)
         .gap(10.0)
@@ -309,19 +312,21 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             col()
                 .key("checks-context")
                 .w_full()
+                .min_w(0.0)
                 .padding(space::S2)
                 .gap(4.0)
                 .radius(radius::MD)
                 .fill(p.bg_panel)
                 .border(1.0, p.border)
-                .child(text(context_summary).font(mono).color(p.text)),
+                .child(text(context_summary).font(mono).color(p.text).wrap()),
         )
-        .child(cmd_row);
+        .child(cmd_input);
 
     if state.checks_ui.show_report {
         let mut report_box = col()
             .key("checks-report")
             .w_full()
+            .min_w(0.0)
             .padding(space::S2)
             .gap(2.0)
             .radius(radius::MD)
@@ -332,7 +337,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
                 .to_string()
         });
         for line in content.lines().take(400) {
-            report_box = report_box.child(text(line.to_string()).font(mono).color(p.text));
+            report_box = report_box.child(text(line.to_string()).font(mono).color(p.text).wrap());
         }
         body = body.child(report_box);
     }
@@ -347,6 +352,8 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .fill(p.bg)
         .border(1.0, p.border)
         .child(header)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(actions_bar)
         .child(el().w_full().h(1.0).fill(p.border))
         .child(body)
 }

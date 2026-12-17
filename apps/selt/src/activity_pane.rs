@@ -90,7 +90,7 @@ fn tab_button(
         .label(label.clone())
         .focusable(true)
         .h(22.0)
-        .px(space::S2)
+        .px(7.0)
         .w_fit()
         .shrink_by(0.0)
         .center()
@@ -179,7 +179,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         .grow(1.0)
         .min_w(0.0)
         .center_y()
-        .gap(6.0)
+        .gap(4.0)
         .scroll_x()
         .child(tab_button(
             "activity-tab-checks",

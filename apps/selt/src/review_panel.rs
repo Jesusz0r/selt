@@ -484,9 +484,9 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         .fill(p.bg_panel)
         .child(action_pill(
             "review-back",
-            "Back",
+            "← Back",
             p.text_dim,
-            p.bg_raised,
+            Color::TRANSPARENT,
             p,
             |s| {
                 s.close_review_pane();
@@ -507,7 +507,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                     "Split"
                 },
                 p.text_dim,
-                p.bg_raised,
+                Color::TRANSPARENT,
                 p,
                 |s| s.toggle_review_side_by_side(),
             ))

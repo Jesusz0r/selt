@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Align, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use rune::{Align, Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
 use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::plan_board::{
     PlanTask, PlanTaskState, is_review_task, mark_plan_progress, parse_plan_tasks,
@@ -206,9 +206,9 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .fill(p.bg_panel)
         .child(action_pill(
             "plan-back",
-            "Back",
+            "← Back",
             p.text_dim,
-            p.bg_raised,
+            Color::TRANSPARENT,
             p,
             |s| {
                 s.close_plan_board_panel();
@@ -235,8 +235,23 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .shrink_by(0.0),
         );
     }
-    header = header
-        .child(spacer())
+    header = header.child(spacer()).child(action_pill(
+        "plan-dispatch-batch-btn",
+        "Dispatch Batch",
+        p.accent,
+        p.bg_raised,
+        p,
+        |s| s.dispatch_plan_batch(),
+    ));
+
+    let actions_bar = row()
+        .key("plan-board-actions-bar")
+        .w_full()
+        .h(34.0)
+        .px(space::S2)
+        .center_y()
+        .gap(6.0)
+        .fill(p.bg_panel)
         .child(action_pill(
             "plan-schedules-toggle",
             sched_label,
@@ -249,19 +264,12 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
             p,
             |s| s.toggle_plan_scheduler(),
         ))
-        .child(action_pill(
-            "plan-dispatch-batch-btn",
-            "Dispatch Batch",
-            p.accent,
-            p.bg_raised,
-            p,
-            |s| s.dispatch_plan_batch(),
-        ))
+        .child(spacer())
         .child(action_pill(
             "plan-refresh-btn",
             "Reload",
             p.text_dim,
-            p.bg_raised,
+            Color::TRANSPARENT,
             p,
             |s| s.refresh_plan_board(),
         ));
@@ -452,6 +460,8 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .fill(p.bg)
         .border(1.0, p.border)
         .child(header)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(actions_bar)
         .child(el().w_full().h(1.0).fill(p.border))
         .child(body)
 }

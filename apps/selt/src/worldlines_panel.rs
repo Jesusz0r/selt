@@ -631,9 +631,9 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         .fill(p.bg_panel)
         .child(action_pill(
             "worldlines-back",
-            "Back",
+            "← Back",
             p.text_dim,
-            p.bg_raised,
+            Color::TRANSPARENT,
             p,
             |s| s.close_worldlines_panel(),
         ))
@@ -655,7 +655,7 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
             "worldlines-refresh-btn",
             "Refresh",
             p.text_dim,
-            p.bg_raised,
+            Color::TRANSPARENT,
             p,
             |s| s.refresh_worldlines_for_active_project(),
         ));
