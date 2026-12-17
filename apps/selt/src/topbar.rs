@@ -3,10 +3,12 @@
 
 use std::rc::Rc;
 
-use crate::notifications::AttentionEntry;
+use crate::notifications::{AttentionEntry, AttentionKind};
 use crate::theme::SeltPalette;
 use rune::tok::{TextStyle, type_};
-use rune::{ChromeInsets, Color, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    ChromeInsets, Color, Cursor, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text,
+};
 
 static BROWSER_ICON: Icon = Icon {
     name: "topbar-browser-preview",
@@ -24,7 +26,7 @@ pub struct TopbarHooks<S: 'static> {
     pub on_toggle_explorer: TopbarTxHook<S>,
     pub on_open_palette: TopbarTxHook<S>,
     pub on_toggle_attention: TopbarTxHook<S>,
-    pub on_focus_attention_terminal: TopbarArgHook<S, String>,
+    pub on_focus_attention_item: TopbarArgHook<S, (String, AttentionKind)>,
     pub on_toggle_preview: TopbarTxHook<S>,
     pub on_toggle_editor: TopbarTxHook<S>,
     pub on_toggle_settings: TopbarTxHook<S>,
@@ -80,31 +82,38 @@ fn icon_btn<S: 'static>(
 pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &TopbarHooks<S>) -> El {
     let mono = TextStyle::new(10.0, 500.0).mono();
 
+    let on_open_switcher = hooks.on_open_palette.clone();
+    let project_label = props.project_name.unwrap_or("General");
     let mut project_pill = row()
         .key("topbar-project-pill")
+        .role("button")
+        .label(format!("Switch project ({project_label})"))
+        .focusable(true)
         .h(28.0)
         .px(10.0)
         .center_y()
         .gap(8.0)
         .radius(999.0)
+        .cursor(Cursor::Pointer)
         .fill(p.bg_panel)
+        .hover(p.bg_raised)
         .border(1.0, p.border)
-        .child(text("›").font(TextStyle::new(13.0, 700.0)).color(p.accent))
+        .on_press(move |s: &mut S, tx: &mut Tx| on_open_switcher(s, tx))
         .child(
-            text(props.project_name.unwrap_or("Selt").to_string())
+            text("›")
+                .font(TextStyle::new(13.0, 700.0))
+                .color(p.accent)
+                .a11y_hidden(),
+        )
+        .child(
+            text(project_label.to_string())
                 .font(TextStyle::new(12.0, 500.0))
                 .color(p.text)
-                .truncate(),
+                .truncate()
+                .a11y_hidden(),
         );
 
-    let meta_tag = props.branch.or_else(|| {
-        if props.project_name.is_none() {
-            Some("General")
-        } else {
-            None
-        }
-    });
-    if let Some(tag) = meta_tag {
+    if let Some(tag) = props.branch {
         project_pill = project_pill.child(
             el().px(6.0)
                 .h(18.0)
@@ -112,6 +121,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .radius(999.0)
                 .fill(p.bg_raised)
                 .border(1.0, p.border)
+                .a11y_hidden()
                 .child(text(tag.to_string()).font(mono).color(p.text_dim)),
         );
     }
@@ -354,7 +364,8 @@ pub fn topbar_popovers<S: 'static>(
     } else {
         for (idx, item) in props.attention_items.iter().enumerate() {
             let tid = item.terminal_id.clone();
-            let on_focus = hooks.on_focus_attention_terminal.clone();
+            let kind = item.kind;
+            let on_focus = hooks.on_focus_attention_item.clone();
             let header_line = format!(
                 "{} · {} ({})",
                 item.project_name, item.title, item.terminal_id
@@ -369,10 +380,11 @@ pub fn topbar_popovers<S: 'static>(
                     .padding(8.0)
                     .gap(4.0)
                     .radius(8.0)
+                    .cursor(Cursor::Pointer)
                     .fill(p.bg_raised)
                     .hover(p.bg_hover)
                     .border(1.0, p.border)
-                    .on_press(move |s: &mut S, tx: &mut Tx| on_focus(s, tid.clone(), tx))
+                    .on_press(move |s: &mut S, tx: &mut Tx| on_focus(s, (tid.clone(), kind), tx))
                     .child(
                         text(header_line)
                             .font(TextStyle::new(11.0, 600.0).mono())

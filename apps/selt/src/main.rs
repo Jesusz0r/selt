@@ -348,14 +348,11 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         ))
         .child(body);
 
-    if let Some(popover) = topbar_popovers(tb_props, p, &tb_hooks) {
-        root = root.child(popover);
-    }
     if let Some(notice) = &state.toast_notice {
         root = root.child(notification_toast(notice, state.window_span, p));
     }
-    if let Some(stack) = notifications::stacked_toasts_overlay(state, p) {
-        root = root.child(stack);
+    if let Some(popover) = topbar_popovers(tb_props, p, &tb_hooks) {
+        root = root.child(popover);
     }
     if let Some(modal) = settings::settings_overlay(state, p) {
         root = root.child(modal);
@@ -376,6 +373,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     if let Some(unsaved) = unsaved::unsaved_confirm_overlay(state, p) {
         root = root.child(unsaved);
+    }
+    if let Some(stack) = notifications::stacked_toasts_overlay(state, p) {
+        root = root.child(stack);
     }
     if let Some(menu) = &state.context_menu {
         root = root.child(context_menu_overlay(menu, state.window_span, p));

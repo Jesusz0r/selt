@@ -95,9 +95,11 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
             s.run_command("command-palette", tx);
         }),
         on_toggle_attention: Rc::new(|s, tx| s.run_command("attention", tx)),
-        on_focus_attention_terminal: Rc::new(|s, tid, tx| {
-            s.focus_attention_terminal(&tid);
-            s.focus_terminal_if_visible(tx);
+        on_focus_attention_item: Rc::new(|s, (tid, kind), tx| {
+            s.focus_attention_item(&tid, kind);
+            if matches!(kind, crate::notifications::AttentionKind::Blocked) {
+                s.focus_terminal_if_visible(tx);
+            }
         }),
         on_toggle_preview: Rc::new(|s, tx| {
             if s.show_preview && !s.terminal_fullscreen {

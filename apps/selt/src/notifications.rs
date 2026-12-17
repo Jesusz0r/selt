@@ -292,8 +292,9 @@ impl AppState {
                 .iter()
                 .any(|e| e.terminal_id == cur.terminal_id && cur.summary.contains(&e.summary))
                 && !cur.summary.ends_with("finished its turn")
+                && !cur.summary.starts_with("Verify passed:")
             {
-                // Keep task-done toasts until dismissed; clear resolved blocked/verify toasts.
+                // Keep task-done / verify-passed toasts until dismissed; clear resolved blocked/verify-fail toasts.
                 self.toast_notice = None;
             }
         }
@@ -305,9 +306,12 @@ impl AppState {
         }
         let info = self.verify.info_for(terminal_id);
         if info.state == VerifyState::Pass {
+            let key = format!("verify-pass::{terminal_id}::{:?}", info.run_id);
+            if self.os_notify_cooldowns.contains_key(&key) {
+                return;
+            }
             let cmd = info.command.as_deref().unwrap_or("verify");
             let summary = format!("Verify passed: {cmd}");
-            let key = format!("verify-pass::{terminal_id}::{:?}", info.run_id);
             dispatch_os_notification(
                 &mut self.os_notify_cooldowns,
                 &key,
@@ -351,6 +355,20 @@ impl AppState {
         self.stacked_toasts
             .retain(|t| now.duration_since(t.created_at) < TOAST_AUTO_DISMISS);
         self.stacked_toasts.len() != before
+    }
+
+    pub(crate) fn focus_attention_item(&mut self, terminal_id: &str, kind: AttentionKind) {
+        self.focus_attention_terminal(terminal_id);
+        match kind {
+            AttentionKind::Blocked => {}
+            AttentionKind::VerifyFailed => {
+                self.open_checks_panel();
+                self.checks_ui.show_report = true;
+            }
+            AttentionKind::PlanAttention => {
+                self.open_plan_board_panel();
+            }
+        }
     }
 
     pub(crate) fn focus_attention_terminal(&mut self, terminal_id: &str) {

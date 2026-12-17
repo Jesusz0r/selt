@@ -5,7 +5,8 @@ use rune::{Cursor, El, Phase, Tx, col, el, row, text};
 use selt_runtime::verify::VerifyState;
 use selt_terminal::state::TerminalTabKind;
 
-use crate::app::{AppState, ToastNotice};
+use crate::app::{ActivePane, AppState, ToastNotice};
+use crate::notifications;
 use crate::theme::SeltPalette;
 
 pub(crate) fn explorer_divider(p: SeltPalette) -> El {
@@ -92,7 +93,7 @@ fn restore_btn(
     label: &'static str,
     a11y_label: &'static str,
     p: SeltPalette,
-    on_press: fn(&mut AppState),
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
     el().key(key)
         .role("button")
@@ -100,8 +101,11 @@ fn restore_btn(
         .focusable(true)
         .h(18.0)
         .px(space::S2)
+        .w_fit()
+        .shrink_by(0.0)
         .center()
         .radius(5.0)
+        .cursor(Cursor::Pointer)
         .fill(p.bg_panel)
         .hover(p.bg_raised)
         .border(1.0, p.border)
@@ -119,7 +123,7 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
             "Exit Fullscreen",
             "Exit terminal fullscreen",
             p,
-            |s| s.terminal_fullscreen = false,
+            |s, _| s.terminal_fullscreen = false,
         ));
     } else if !state.show_terminal {
         left = left.child(restore_btn(
@@ -127,9 +131,11 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
             "Terminal",
             "Show terminal pane",
             p,
-            |s| {
+            |s, tx| {
                 s.show_terminal = true;
+                s.active_pane = ActivePane::Terminal;
                 s.save_layout_prefs();
+                s.focus_terminal_if_visible(tx);
             },
         ));
     }
@@ -151,9 +157,9 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
     }
 
     let working = state.terminals.activity.working_count();
-    let attention = state.terminals.activity.attention_items().len();
+    let attention = notifications::collect_attention_entries(state).len();
     let activity_label = if attention > 0 {
-        format!("{attention} blocked")
+        format!("{attention} attention")
     } else if working > 0 {
         format!("{working} working")
     } else {
@@ -236,6 +242,53 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
         );
     }
 
+    if let Some(msg) = state
+        .status_message
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+    {
+        let lower = msg.to_ascii_lowercase();
+        let msg_color = if lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("invalid")
+            || lower.contains("not found")
+            || lower.contains("corrupt")
+            || lower.contains("denied")
+            || lower.contains("conflict")
+        {
+            p.red
+        } else if lower.contains("confirm")
+            || lower.contains("warning")
+            || lower.contains("mine-protected")
+            || lower.contains("no ")
+        {
+            p.yellow
+        } else {
+            p.text_dim
+        };
+        left = left.child(
+            row()
+                .key("status-message")
+                .role("status")
+                .label(msg.to_string())
+                .min_w(0.0)
+                .h(18.0)
+                .px(6.0)
+                .center_y()
+                .radius(4.0)
+                .cursor(Cursor::Pointer)
+                .hover(p.bg_raised)
+                .on_press(|s: &mut AppState| s.status_message = None)
+                .child(
+                    text(msg.to_string())
+                        .font(mono)
+                        .color(msg_color)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
     let usage_line = active_tab
         .filter(|t| matches!(t.kind, TerminalTabKind::Agent { .. }))
         .and_then(|t| state.terminals.activity.activity_for(&t.id))
@@ -262,12 +315,24 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
         );
     }
 
-    bar.child(
-        text(activity_label)
-            .key("status-state")
-            .font(mono)
-            .color(activity_color),
-    )
+    let mut state_el = el()
+        .key("status-state")
+        .h(18.0)
+        .px(4.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(4.0)
+        .child(text(activity_label).font(mono).color(activity_color));
+    if attention > 0 {
+        state_el = state_el
+            .role("button")
+            .label("Open attention list")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover(p.bg_raised)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.run_command("attention", tx));
+    }
+    bar.child(state_el)
 }
 
 pub(crate) fn notification_toast(

@@ -802,7 +802,8 @@ impl AppState {
         }
         if self.verify.poll() {
             self.sync_attention_and_notifications();
-            if let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) {
+            let tids: Vec<String> = self.terminals.tabs.iter().map(|t| t.id.clone()).collect();
+            for tid in tids {
                 self.notify_verify_finished(&tid);
                 self.finalize_plan_after_verify(&tid);
             }
