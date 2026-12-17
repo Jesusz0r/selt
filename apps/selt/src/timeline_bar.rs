@@ -303,6 +303,7 @@ impl AppState {
         let label = format_event_label(&ev);
         if let Some(content) = ev.snapshot_content {
             self.clear_right_pane_overlays();
+            self.show_editor = false;
             self.review_ui.open = true;
             self.review_ui.terminal_id = Some(terminal_id.to_string());
             self.review_ui.snapshot_view = Some(SnapshotPreview {
@@ -313,7 +314,6 @@ impl AppState {
                 content,
                 state_id: ev.state_id,
             });
-            self.show_editor = true;
             self.terminal_fullscreen = false;
             self.active_pane = ActivePane::Editor;
         } else {

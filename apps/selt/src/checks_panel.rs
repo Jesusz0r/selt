@@ -49,21 +49,19 @@ impl AppState {
 
     pub(crate) fn open_checks_panel(&mut self) {
         self.refresh_detected_verify_command();
+        self.clear_right_pane_overlays();
+        self.show_editor = false;
         self.checks_ui.open = true;
-        self.review_ui.open = false;
-        self.worldlines_ui.open = false;
-        self.plan_board_ui.open = false;
-        self.show_preview = false;
-        self.show_editor = true;
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
     }
 
     pub(crate) fn close_checks_panel(&mut self) {
-        self.checks_ui.open = false;
+        self.close_right_pane_completely();
     }
 
     pub(crate) fn run_verify_for_active_terminal(&mut self) {
+        self.refresh_detected_verify_command();
         let Some((tid, generation)) = self
             .terminals
             .active_tab()
@@ -87,13 +85,19 @@ impl AppState {
         ) {
             Ok(_) => {
                 self.clear_right_pane_overlays();
+                self.show_editor = false;
                 self.checks_ui.open = true;
                 self.checks_ui.show_report = true;
-                self.show_editor = true;
                 self.terminal_fullscreen = false;
+                self.active_pane = ActivePane::Editor;
                 self.status_message = Some("Verify started".to_string());
             }
             Err(err) => {
+                self.clear_right_pane_overlays();
+                self.show_editor = false;
+                self.checks_ui.open = true;
+                self.terminal_fullscreen = false;
+                self.active_pane = ActivePane::Editor;
                 self.status_message = Some(err);
             }
         }
@@ -211,9 +215,15 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             |s| s.run_verify_for_active_terminal(),
         ));
     }
-    header = header.child(panel_close_btn("checks-back", "Close Checks", p, |s| {
-        s.close_checks_panel();
-    }));
+    header = header.child(panel_close_btn(
+        "checks-back",
+        "Close Checks",
+        p,
+        |s, tx| {
+            s.close_checks_panel();
+            s.focus_terminal_if_visible(tx);
+        },
+    ));
 
     let sandbox_label = if state.checks_ui.sandbox_offline {
         "Offline Sandbox: On"

@@ -100,11 +100,10 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
             s.focus_terminal_if_visible(tx);
         }),
         on_toggle_preview: Rc::new(|s, tx| {
-            if s.show_preview {
-                s.show_preview = false;
-                if !s.show_editor && !s.show_terminal {
-                    s.show_terminal = true;
-                }
+            if s.show_preview && !s.terminal_fullscreen {
+                s.close_right_pane_completely();
+                s.save_layout_prefs();
+                s.focus_terminal_if_visible(tx);
             } else {
                 s.run_command("open-web-preview", tx);
             }
@@ -181,7 +180,10 @@ pub(crate) fn editor_hooks() -> EditorHooks<AppState> {
         }),
         on_toggle_wrap: Rc::new(|s, _| s.update_prefs(|p| p.word_wrap = !p.word_wrap)),
         on_open_preview: Rc::new(|s, tx| s.run_command("open-web-preview", tx)),
-        on_minimize: Rc::new(|s, _| s.minimize_editor()),
+        on_minimize: Rc::new(|s, tx| {
+            s.minimize_editor();
+            s.focus_terminal_if_visible(tx);
+        }),
     }
 }
 
@@ -391,10 +393,16 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
         }),
         on_new_tab: Rc::new(|s, url, _| s.open_new_preview_tab(url)),
         on_switch_to_editor: Rc::new(|s, _| {
-            s.show_preview = false;
+            s.terminal_fullscreen = false;
+            s.clear_right_pane_overlays();
             s.show_editor = true;
+            s.active_pane = ActivePane::Editor;
+            s.save_layout_prefs();
         }),
-        on_minimize: Rc::new(|s, _| s.minimize_editor()),
+        on_minimize: Rc::new(|s, tx| {
+            s.minimize_editor();
+            s.focus_terminal_if_visible(tx);
+        }),
         get_url_mut: Rc::new(|s| &mut s.preview_url_input),
         on_navigate: Rc::new(|s, _| {
             let url = s.preview_url_input.text.clone();

@@ -75,17 +75,20 @@ impl AppState {
             return;
         }
         self.show_terminal = false;
-        if !self.show_editor && !self.show_preview {
+        if !self.has_right_pane_open() {
             self.show_editor = true;
         }
+        self.active_pane = if self.show_preview {
+            ActivePane::Preview
+        } else {
+            ActivePane::Editor
+        };
+        self.save_layout_prefs();
     }
 
     pub(crate) fn minimize_editor(&mut self) {
-        self.show_preview = false;
-        self.show_editor = false;
-        if !self.show_terminal {
-            self.show_terminal = true;
-        }
+        self.close_right_pane_completely();
+        self.save_layout_prefs();
     }
 
     pub(crate) fn set_terminal_layout(&mut self, layout: TerminalLayout) {
@@ -95,12 +98,37 @@ impl AppState {
         self.save_layout_prefs();
     }
 
+    pub(crate) fn has_right_pane_overlay_open(&self) -> bool {
+        self.plan_board_ui.open
+            || self.worldlines_ui.open
+            || self.checks_ui.open
+            || self.review_ui.open
+    }
+
+    pub(crate) fn has_right_pane_open(&self) -> bool {
+        self.show_preview || self.show_editor || self.has_right_pane_overlay_open()
+    }
+
     pub(crate) fn clear_right_pane_overlays(&mut self) {
         self.show_preview = false;
         self.plan_board_ui.open = false;
         self.worldlines_ui.open = false;
         self.checks_ui.open = false;
         self.review_ui.open = false;
+    }
+
+    /// Close the entire right-side pane (Checks, Plan Board, Worldlines, Review,
+    /// Snapshot, Preview, or Editor), leaving the terminal visible and active.
+    pub(crate) fn close_right_pane_completely(&mut self) {
+        self.clear_right_pane_overlays();
+        self.review_ui.snapshot_view = None;
+        self.review_ui.cached_hunks.clear();
+        self.review_ui.cached_error = None;
+        self.show_editor = false;
+        if !self.show_terminal {
+            self.show_terminal = true;
+        }
+        self.active_pane = ActivePane::Terminal;
     }
 
     pub(crate) fn toggle_settings_modal(&mut self) {
@@ -158,21 +186,34 @@ impl AppState {
             "toggle-terminal" => {
                 self.terminal_fullscreen = false;
                 self.show_terminal = !self.show_terminal;
-                if !self.show_terminal && !self.show_editor && !self.show_preview {
+                if !self.show_terminal && !self.has_right_pane_open() {
                     self.show_editor = true;
+                }
+                if self.show_terminal {
+                    self.active_pane = ActivePane::Terminal;
+                    self.focus_terminal_if_visible(tx);
+                } else {
+                    self.active_pane = if self.show_preview {
+                        ActivePane::Preview
+                    } else {
+                        ActivePane::Editor
+                    };
                 }
                 self.save_layout_prefs();
             }
             "toggle-editor" => {
+                let was_fullscreen = self.terminal_fullscreen;
                 self.terminal_fullscreen = false;
-                if self.show_preview {
-                    self.show_preview = false;
+                if was_fullscreen || self.show_preview || self.has_right_pane_overlay_open() {
+                    self.clear_right_pane_overlays();
                     self.show_editor = true;
+                    self.active_pane = ActivePane::Editor;
+                } else if self.show_editor {
+                    self.close_right_pane_completely();
+                    self.focus_terminal_if_visible(tx);
                 } else {
-                    self.show_editor = !self.show_editor;
-                    if !self.show_editor && !self.show_terminal {
-                        self.show_terminal = true;
-                    }
+                    self.show_editor = true;
+                    self.active_pane = ActivePane::Editor;
                 }
                 self.save_layout_prefs();
             }
@@ -291,6 +332,7 @@ impl AppState {
             "open-web-preview" => {
                 self.terminal_fullscreen = false;
                 self.clear_right_pane_overlays();
+                self.show_editor = false;
                 self.show_preview = true;
                 self.active_pane = ActivePane::Preview;
                 if self.previews.active_session().is_none()
@@ -300,7 +342,6 @@ impl AppState {
                 }
             }
             "open-review" => {
-                self.clear_right_pane_overlays();
                 self.open_review_for_active_terminal();
             }
             "timeline-replay" => self.toggle_timeline_replay(),

@@ -213,7 +213,20 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
                         verify_color.alpha(0.30)
                     },
                 )
-                .on_press(|s: &mut AppState| s.run_verify_for_active_terminal())
+                .on_press(move |s: &mut AppState| {
+                    if matches!(
+                        verify_state,
+                        VerifyState::Running
+                            | VerifyState::Pass
+                            | VerifyState::Fail
+                            | VerifyState::Timeout
+                    ) {
+                        s.open_checks_panel();
+                        s.checks_ui.show_report = true;
+                    } else {
+                        s.run_verify_for_active_terminal();
+                    }
+                })
                 .child(
                     text(verify_label)
                         .font(type_::LABEL)

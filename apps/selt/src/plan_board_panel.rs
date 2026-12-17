@@ -94,18 +94,15 @@ impl AppState {
         if self.plan_board_ui.tasks.is_empty() {
             self.refresh_plan_board();
         }
+        self.clear_right_pane_overlays();
+        self.show_editor = false;
         self.plan_board_ui.open = true;
-        self.worldlines_ui.open = false;
-        self.checks_ui.open = false;
-        self.review_ui.open = false;
-        self.show_preview = false;
-        self.show_editor = true;
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
     }
 
     pub(crate) fn close_plan_board_panel(&mut self) {
-        self.plan_board_ui.open = false;
+        self.close_right_pane_completely();
     }
 
     fn persist_plan_file(&self) {
@@ -234,9 +231,15 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
             p,
             |s| s.dispatch_plan_batch(),
         ))
-        .child(panel_close_btn("plan-back", "Close Plan Board", p, |s| {
-            s.close_plan_board_panel();
-        }));
+        .child(panel_close_btn(
+            "plan-back",
+            "Close Plan Board",
+            p,
+            |s, tx| {
+                s.close_plan_board_panel();
+                s.focus_terminal_if_visible(tx);
+            },
+        ));
 
     let sched_dot = if state.plan_board_ui.scheduler.enabled {
         p.green

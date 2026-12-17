@@ -5,7 +5,7 @@
 //! pills, and read-only timeline moment snapshot inspection.
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Color, Cursor, El, ScrollSpec, col, el, row, spacer, text};
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use selt_runtime::commit_message::{CommitDiffFile, CommitFileStatus};
 use selt_runtime::timeline::{ReviewFileStatus, content_sha256_hex};
 use selt_runtime::workspace::WorkspaceManager;
@@ -107,10 +107,7 @@ impl AppState {
     }
 
     pub(crate) fn close_review_pane(&mut self) {
-        self.review_ui.open = false;
-        self.review_ui.snapshot_view = None;
-        self.review_ui.cached_hunks.clear();
-        self.review_ui.cached_error = None;
+        self.close_right_pane_completely();
     }
 
     pub(crate) fn open_review_for_active_terminal(&mut self) {
@@ -126,15 +123,12 @@ impl AppState {
             .as_deref()
             .filter(|p| files.iter().any(|f| f.rel_path == *p))
             .map(ToString::to_string);
+        self.clear_right_pane_overlays();
+        self.show_editor = false;
         self.review_ui.open = true;
-        self.checks_ui.open = false;
-        self.worldlines_ui.open = false;
-        self.plan_board_ui.open = false;
         self.review_ui.snapshot_view = None;
         self.review_ui.terminal_id = Some(tid);
         self.review_ui.active_path = keep_active.or(first_path);
-        self.show_preview = false;
-        self.show_editor = true;
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
         self.refresh_review_hunks();
@@ -422,7 +416,7 @@ pub(crate) fn panel_close_btn(
     key: &'static str,
     a11y_label: &'static str,
     p: SeltPalette,
-    on_press: impl Fn(&mut AppState) + 'static,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
     el().key(key)
         .role("button")
@@ -637,9 +631,15 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         actions_bar = Some(bar);
     }
 
-    header = header.child(panel_close_btn("review-back", "Close Review", p, |s| {
-        s.close_review_pane();
-    }));
+    header = header.child(panel_close_btn(
+        "review-back",
+        "Close Review",
+        p,
+        |s, tx| {
+            s.close_review_pane();
+            s.focus_terminal_if_visible(tx);
+        },
+    ));
 
     let mut root_col = col()
         .key("review-pane")
@@ -689,7 +689,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                         "review-undo-dismiss",
                         "Dismiss undo banner",
                         p,
-                        |s| s.review_ui.undo_revert = None,
+                        |s, _| s.review_ui.undo_revert = None,
                     )),
             )
             .child(el().w_full().h(1.0).fill(p.border));

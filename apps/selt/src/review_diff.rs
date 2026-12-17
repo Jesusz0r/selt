@@ -366,8 +366,9 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         "snapshot-close",
         "Close Snapshot",
         p,
-        |s| {
+        |s, tx| {
             s.close_review_pane();
+            s.focus_terminal_if_visible(tx);
         },
     ));
 

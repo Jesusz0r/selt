@@ -131,8 +131,11 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         project_name,
         branch: state.active_branch.as_deref(),
         show_explorer: state.show_explorer,
-        show_preview: state.show_preview,
-        show_editor: state.show_editor,
+        show_preview: !state.terminal_fullscreen && state.show_preview,
+        show_editor: !state.terminal_fullscreen
+            && state.show_editor
+            && !state.show_preview
+            && !state.has_right_pane_overlay_open(),
         attention_count: attention_items.len(),
         attention_items: &attention_items,
         attention_open: state.attention_open,
@@ -460,18 +463,22 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         }
         if state.plan_board_ui.open && state.active_pane != ActivePane::Terminal {
             state.close_plan_board_panel();
+            state.focus_terminal_if_visible(tx);
             return true;
         }
         if state.worldlines_ui.open && state.active_pane != ActivePane::Terminal {
             state.close_worldlines_panel();
+            state.focus_terminal_if_visible(tx);
             return true;
         }
         if state.checks_ui.open && state.active_pane != ActivePane::Terminal {
             state.close_checks_panel();
+            state.focus_terminal_if_visible(tx);
             return true;
         }
         if state.review_ui.open && state.active_pane != ActivePane::Terminal {
             state.close_review_pane();
+            state.focus_terminal_if_visible(tx);
             return true;
         }
         if state.terminal_fullscreen {

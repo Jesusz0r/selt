@@ -524,24 +524,30 @@ impl AppState {
             MediaKind::Image => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_image(rel_path, bytes);
+                    self.terminal_fullscreen = false;
                     self.clear_right_pane_overlays();
                     self.show_editor = true;
+                    self.active_pane = ActivePane::Editor;
                 }
                 Err(err) => self.status_message = Some(format!("Open image failed: {err}")),
             },
             MediaKind::Pdf => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_pdf(rel_path, bytes);
+                    self.terminal_fullscreen = false;
                     self.clear_right_pane_overlays();
                     self.show_editor = true;
+                    self.active_pane = ActivePane::Editor;
                 }
                 Err(err) => self.status_message = Some(format!("Open PDF failed: {err}")),
             },
             MediaKind::Text => match WorkspaceManager::read_text_file(&root, rel_path) {
                 Ok(text) => {
                     let idx = self.editor.open_text(rel_path, &text, preview);
+                    self.terminal_fullscreen = false;
                     self.clear_right_pane_overlays();
                     self.show_editor = true;
+                    self.active_pane = ActivePane::Editor;
                     if let Some(tab) = self.editor.tabs.get(idx)
                         && let EditorContent::Code {
                             language, version, ..

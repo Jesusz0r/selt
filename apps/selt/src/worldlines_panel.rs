@@ -60,18 +60,15 @@ impl Default for WorldlinesUiState {
 
 impl AppState {
     pub(crate) fn open_worldlines_panel(&mut self) {
+        self.clear_right_pane_overlays();
+        self.show_editor = false;
         self.worldlines_ui.open = true;
-        self.checks_ui.open = false;
-        self.review_ui.open = false;
-        self.plan_board_ui.open = false;
-        self.show_preview = false;
-        self.show_editor = true;
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
     }
 
     pub(crate) fn close_worldlines_panel(&mut self) {
-        self.worldlines_ui.open = false;
+        self.close_right_pane_completely();
     }
 
     pub(crate) fn active_agent_session_bundle_dir(&self) -> Option<std::path::PathBuf> {
@@ -645,7 +642,10 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
             "worldlines-back",
             "Close Worldlines",
             p,
-            |s| s.close_worldlines_panel(),
+            |s, tx| {
+                s.close_worldlines_panel();
+                s.focus_terminal_if_visible(tx);
+            },
         ));
 
     let mut body = col()
@@ -700,7 +700,7 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                         "worldlines-ab-close",
                         "Close A/B diff",
                         p,
-                        |s| s.worldlines_ui.ab_diff = None,
+                        |s, _| s.worldlines_ui.ab_diff = None,
                     )),
             );
         for f in diff_files.iter().take(50) {
@@ -742,7 +742,7 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                         "worldlines-patch-close",
                         "Close exported patch",
                         p,
-                        |s| s.worldlines_ui.patch_preview = None,
+                        |s, _| s.worldlines_ui.patch_preview = None,
                     )),
             );
         for line in patch.lines().take(200) {

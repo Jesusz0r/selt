@@ -460,7 +460,7 @@ pub(crate) fn file_diff_preview_box(
                     "worldlines-file-diff-close",
                     "Close file diff",
                     p,
-                    |s| s.worldlines_ui.file_diff_preview = None,
+                    |s, _| s.worldlines_ui.file_diff_preview = None,
                 )),
         );
     for line in diff_text.lines().take(200) {

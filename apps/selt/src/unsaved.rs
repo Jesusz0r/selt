@@ -253,6 +253,10 @@ impl AppState {
         self.preview_inspect_drag = None;
         self.preview_synced_url = None;
         self.previews.set_active_project(next_key);
+        if !self.show_terminal && !self.has_right_pane_open() {
+            self.show_terminal = true;
+            self.active_pane = ActivePane::Terminal;
+        }
         let _ = self.sync_preview_pixels();
         self.apply_prefs_to_components();
     }

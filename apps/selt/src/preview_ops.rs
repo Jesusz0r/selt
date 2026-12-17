@@ -2,7 +2,7 @@
 
 use rune::TextEdit;
 
-use crate::app::AppState;
+use crate::app::{ActivePane, AppState};
 
 impl AppState {
     /// Synchronizes decoded Web Preview frames into Rune `Pixels` handles.
@@ -103,7 +103,11 @@ impl AppState {
                 if let Some(id) = new_id {
                     self.apply_saved_preview_persistence(&project_id, &id);
                 }
+                self.terminal_fullscreen = false;
+                self.clear_right_pane_overlays();
+                self.show_editor = false;
                 self.show_preview = true;
+                self.active_pane = ActivePane::Preview;
                 let _ = self.sync_preview_pixels();
             }
         }
@@ -114,7 +118,11 @@ impl AppState {
         match self.previews.open_preview(&project_id, raw_url) {
             Ok(id) => {
                 self.apply_saved_preview_persistence(&project_id, &id);
+                self.terminal_fullscreen = false;
+                self.clear_right_pane_overlays();
+                self.show_editor = false;
                 self.show_preview = true;
+                self.active_pane = ActivePane::Preview;
                 let _ = self.sync_preview_pixels();
             }
             Err(err) => self.status_message = Some(err),
