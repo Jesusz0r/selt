@@ -739,7 +739,7 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
             state.start_rename_entry(&rel_path, is_dir, tx);
         }
         ContextAction::ExplorerDelete { rel_path, is_dir } => {
-            state.request_delete_entry(&rel_path, is_dir);
+            state.request_delete_entry(&rel_path, is_dir, tx);
         }
         ContextAction::ExplorerCopyRelPath(rel_path) => tx.copy(rel_path),
         ContextAction::ExplorerCopyAbsPath(rel_path) => {

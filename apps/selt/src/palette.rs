@@ -169,6 +169,7 @@ impl PaletteState {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.query.focused = false;
     }
 
     pub fn refresh_results_with_waker(

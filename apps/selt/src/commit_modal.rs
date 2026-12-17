@@ -104,15 +104,33 @@ impl AppState {
         self.push_info_toast("Commit message copied to clipboard");
     }
 
+    pub(crate) fn close_commit_modal(&mut self) {
+        self.commit_modal.open = false;
+        self.commit_modal.loading = false;
+        self.commit_draft_rx = None;
+    }
+
     pub(crate) fn send_commit_modal_to_terminal(&mut self) {
         let draft = self.current_commit_draft();
         if draft.subject.is_empty() {
             return;
         }
+        if self.bg_wake.is_some() && self.terminals.tabs.is_empty() {
+            let cwd = self.default_terminal_cwd();
+            let _ = self.terminals.spawn_shell(cwd);
+        }
+        if self
+            .terminals
+            .active_tab()
+            .is_none_or(|t| t.exited_code.is_some())
+        {
+            self.status_message = Some("Open a live terminal to send the commit command".into());
+            return;
+        }
         let cmd = format_git_commit_command(&draft);
         self.terminals.send_paste(&cmd);
         self.last_preview_draft = Some(cmd);
-        self.commit_modal.open = false;
+        self.close_commit_modal();
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
         self.status_message = Some("Sent git commit command to terminal".into());
@@ -231,7 +249,7 @@ pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option
                         .radius(radius::SM)
                         .fill(p.bg_raised)
                         .border(1.0, p.border)
-                        .on_press(|s: &mut AppState| s.commit_modal.open = false)
+                        .on_press(|s: &mut AppState| s.close_commit_modal())
                         .child(
                             text("Cancel")
                                 .font(type_::LABEL)

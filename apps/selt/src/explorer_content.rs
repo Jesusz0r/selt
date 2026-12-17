@@ -112,7 +112,7 @@ impl ExplorerContentState {
 }
 
 pub(crate) type ContentTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
-pub(crate) type ContentHitHook<S> = Rc<dyn Fn(&mut S, String, usize, usize, &mut Tx)>;
+pub(crate) type ContentHitHook<S> = Rc<dyn Fn(&mut S, usize, String, usize, usize, &mut Tx)>;
 pub(crate) type ContentKeyHook<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
 
 #[derive(Clone)]
@@ -249,7 +249,7 @@ pub(crate) fn explorer_content_section<S: 'static>(
                     })
                     .hover(p.bg_hover)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
-                        on_open(s, rel.clone(), line, col_num, tx);
+                        on_open(s, idx, rel.clone(), line, col_num, tx);
                     })
                     .child(
                         text(line.to_string())

@@ -301,6 +301,7 @@ pub(crate) fn open_terminal_link(state: &mut AppState, target: TerminalLinkTarge
             state.open_file(&rel_str, false);
             if let Some(l) = line {
                 state.editor.goto_line_col(l, column.unwrap_or(1));
+                state.editor.scroll_active_caret_into_view(tx);
             }
         }
     }

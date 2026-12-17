@@ -188,7 +188,7 @@ impl AppState {
         self.close_right_pane_completely();
     }
 
-    fn persist_plan_file(&mut self) {
+    pub(crate) fn persist_plan_file(&mut self) {
         let Some(src) = self.plan_board_ui.source_file.clone() else {
             return;
         };

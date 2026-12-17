@@ -281,7 +281,9 @@ impl EditorState {
             let file_diff = FileDiff::from_texts(&tab.rel_path, saved_text, &current);
             diff_state.set_files(vec![file_diff]);
         }
-        Some((tab.rel_path.clone(), language.clone(), *version, current))
+        let result = (tab.rel_path.clone(), language.clone(), *version, current);
+        self.refresh_find_matches_if_open();
+        Some(result)
     }
 
     pub fn mark_saved(&mut self, rel_path: &str, saved_content: &str) {
@@ -384,10 +386,12 @@ impl EditorState {
                 other => other,
             }
         };
-        match removed.content {
+        let result = match removed.content {
             EditorContent::Code { language, .. } => Some((removed.rel_path, language)),
             _ => None,
-        }
+        };
+        self.refresh_find_matches_if_open();
+        result
     }
 
     pub fn move_tab(&mut self, from: usize, to: usize) {
@@ -432,6 +436,7 @@ impl EditorState {
         } else {
             self.active = None;
         }
+        self.refresh_find_matches_if_open();
         closed
     }
 
@@ -443,6 +448,7 @@ impl EditorState {
         if start >= end {
             return Vec::new();
         }
+        let removed = end - start;
         let closed = self
             .tabs
             .drain(start..end)
@@ -451,8 +457,17 @@ impl EditorState {
                 _ => None,
             })
             .collect();
-        self.active =
-            (!self.tabs.is_empty()).then(|| self.active.unwrap_or(0).min(self.tabs.len() - 1));
+        self.active = if self.tabs.is_empty() {
+            None
+        } else {
+            match self.active {
+                Some(active) if active >= end => Some(active - removed),
+                Some(active) if active >= start => Some(start.min(self.tabs.len() - 1)),
+                Some(active) => Some(active.min(self.tabs.len() - 1)),
+                None => Some(0),
+            }
+        };
+        self.refresh_find_matches_if_open();
         closed
     }
 
@@ -478,13 +493,19 @@ impl EditorState {
     pub fn remap_renamed_path(&mut self, from_rel: &str, to_rel: &str) {
         let prefix = format!("{from_rel}/");
         for tab in &mut self.tabs {
+            let mut changed = false;
             if tab.rel_path == from_rel {
                 tab.rel_path = to_rel.to_string();
                 tab.title = Self::title_of(to_rel);
+                changed = true;
             } else if let Some(rest) = tab.rel_path.strip_prefix(&prefix) {
                 let updated = format!("{to_rel}/{rest}");
                 tab.rel_path = updated;
                 tab.title = Self::title_of(&tab.rel_path);
+                changed = true;
+            }
+            if changed && let EditorContent::Code { language, .. } = &mut tab.content {
+                *language = language_for_path(&tab.rel_path).to_string();
             }
         }
         let mut remapped = BTreeMap::new();
@@ -528,6 +549,11 @@ impl EditorState {
     }
 
     pub fn open_find(&mut self) {
+        if let Some(tab) = self.active_tab_mut()
+            && let EditorContent::Code { show_diff, .. } = &mut tab.content
+        {
+            *show_diff = false;
+        }
         self.find_open = true;
         if let Some(edit) = self.active_text_edit_any_mut() {
             let sel = edit.selected();
@@ -587,6 +613,48 @@ impl EditorState {
         };
         if let Some(edit) = self.active_text_edit_any_mut() {
             edit.set_selection(start, end);
+        }
+    }
+
+    pub fn refresh_find_matches_if_open(&mut self) {
+        if !self.find_open {
+            return;
+        }
+        let query = self.find_input.text.clone();
+        self.find_matches = self
+            .active_tab()
+            .and_then(|t| match &t.content {
+                EditorContent::Code { edit, .. } => Some(find_case_insensitive(&edit.text, &query)),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if self.find_matches.is_empty() {
+            self.find_index = None;
+        } else {
+            self.find_index = Some(
+                self.find_index
+                    .unwrap_or(0)
+                    .min(self.find_matches.len().saturating_sub(1)),
+            );
+        }
+    }
+
+    /// Estimate the vertical scroll offset (in pixels) that brings the active code caret
+    /// near the top of `"editor-code-scroll"` with 3 lines of context above.
+    pub fn scroll_y_for_active_caret(&self) -> Option<f32> {
+        let tab = self.active_tab()?;
+        let EditorContent::Code { edit, .. } = &tab.content else {
+            return None;
+        };
+        let caret = edit.focus.min(edit.text.len());
+        let line_idx = edit.text[..caret].bytes().filter(|&b| b == b'\n').count();
+        let line_h = (f32::from(self.font_size.clamp(10, 20)) * 1.45).round();
+        Some((line_idx.saturating_sub(3) as f32) * line_h)
+    }
+
+    pub fn scroll_active_caret_into_view(&self, tx: &mut rune::Tx) {
+        if let Some(y) = self.scroll_y_for_active_caret() {
+            tx.scroll_to_y("editor-code-scroll", y);
         }
     }
 

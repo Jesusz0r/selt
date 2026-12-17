@@ -231,12 +231,13 @@ impl WorkspaceManager {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| canonical_str.clone());
 
+        let mine_paths = self.load_mine_paths(&storage_key);
         let entry = ProjectEntry {
             id: storage_key.clone(),
             name,
             root: canonical,
             storage_key,
-            mine_paths: BTreeSet::new(),
+            mine_paths,
         };
         self.projects.push(entry);
         let idx = self.projects.len() - 1;
@@ -308,18 +309,49 @@ impl WorkspaceManager {
         Some(removed)
     }
 
+    fn mine_paths_file(&self, storage_key: &str) -> PathBuf {
+        self.data_dir
+            .join("projects")
+            .join(storage_key)
+            .join("mine-paths.json")
+    }
+
+    fn load_mine_paths(&self, storage_key: &str) -> BTreeSet<String> {
+        let path = self.mine_paths_file(storage_key);
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .map(|items| items.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn persist_active_mine_paths(&self) {
+        let Some(project) = self.active_project() else {
+            return;
+        };
+        let path = self.mine_paths_file(&project.storage_key);
+        let items: Vec<&String> = project.mine_paths.iter().collect();
+        if let Ok(bytes) = serde_json::to_vec_pretty(&items) {
+            let _ = selt_shared::durable_write::durable_atomic_write(&path, &bytes);
+        }
+    }
+
     pub fn toggle_mine(&mut self, rel_path: &str) -> Result<bool, WorkspaceError> {
         validate_rel_path(rel_path)?;
-        let Some(project) = self.active_project_mut() else {
-            return Ok(false);
+        let marked = {
+            let Some(project) = self.active_project_mut() else {
+                return Ok(false);
+            };
+            if project.mine_paths.contains(rel_path) {
+                project.mine_paths.remove(rel_path);
+                false
+            } else {
+                project.mine_paths.insert(rel_path.to_string());
+                true
+            }
         };
-        if project.mine_paths.contains(rel_path) {
-            project.mine_paths.remove(rel_path);
-            Ok(false)
-        } else {
-            project.mine_paths.insert(rel_path.to_string());
-            Ok(true)
-        }
+        self.persist_active_mine_paths();
+        Ok(marked)
     }
 
     pub fn read_text_file(root: &Path, rel_path: &str) -> Result<String, WorkspaceError> {

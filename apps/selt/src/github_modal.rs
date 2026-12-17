@@ -44,6 +44,10 @@ impl AppState {
         self.close_settings_modal();
         self.github_modal.open = true;
         self.github_modal.error = None;
+        self.github_modal.loading = false;
+        self.github_modal.fetched = None;
+        self.github_modal.selected_items.clear();
+        self.github_intake_rx = None;
         if let Some(raw) = initial_ref {
             self.github_modal.ref_input = TextEdit::new(raw);
             self.fetch_github_modal();
@@ -76,6 +80,8 @@ impl AppState {
         };
         self.last_github_ref = Some(parsed.short_label());
         self.github_modal.error = None;
+        self.github_modal.fetched = None;
+        self.github_modal.selected_items.clear();
         self.github_modal.loading = true;
         self.github_intake_rx = Some(spawn_github_intake(parsed, self.bg_wake.clone()));
     }
@@ -106,6 +112,8 @@ impl AppState {
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
         self.github_modal.open = false;
+        self.github_modal.loading = false;
+        self.github_intake_rx = None;
         self.github_modal.note_input = TextEdit::new("");
         self.status_message = Some(format!("Sent GitHub {} to terminal", res.reference_label));
     }
@@ -156,9 +164,12 @@ impl AppState {
             task.source = Some(src.clone());
         }
         let added = parsed.len();
-        self.plan_board_ui.tasks.extend(parsed);
         self.github_modal.open = false;
+        self.github_modal.loading = false;
+        self.github_intake_rx = None;
         self.open_plan_board_panel();
+        self.plan_board_ui.tasks.extend(parsed);
+        self.persist_plan_file();
         self.status_message = Some(format!(
             "Imported {added} task(s) from {} to Plan Board",
             res.reference_label

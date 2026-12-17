@@ -90,6 +90,10 @@ impl AppState {
         parent_dir: Option<&str>,
         tx: &mut Tx,
     ) {
+        if self.active_root().is_none() {
+            self.status_message = Some("Open a project folder first".to_string());
+            return;
+        }
         self.terminal_fullscreen = false;
         self.show_explorer = true;
         self.rename_target = None;
@@ -176,7 +180,7 @@ impl AppState {
 
         match res {
             Ok(()) => {
-                self.editor.remap_renamed_path(&target.rel_path, &to_rel);
+                self.remap_open_editor_and_lsp(&root, &target.rel_path, &to_rel);
                 self.remap_expanded_and_clipboard(&target.rel_path, &to_rel);
                 self.cancel_rename_entry();
                 self.refresh_tree();
@@ -188,7 +192,7 @@ impl AppState {
         }
     }
 
-    pub(crate) fn request_delete_entry(&mut self, rel_path: &str, is_dir: bool) {
+    pub(crate) fn request_delete_entry(&mut self, rel_path: &str, is_dir: bool, tx: &mut Tx) {
         self.show_explorer = true;
         self.new_entry_kind = None;
         self.cancel_rename_entry();
@@ -196,6 +200,7 @@ impl AppState {
             rel_path: rel_path.to_string(),
             is_dir,
         });
+        tx.focus_when_shown("explorer-delete-confirm", false);
     }
 
     pub(crate) fn cancel_delete_entry(&mut self) {
@@ -242,6 +247,7 @@ impl AppState {
                         .mine_paths
                         .retain(|p| p != &target.rel_path && !p.starts_with(&prefix));
                 }
+                self.workspace.persist_active_mine_paths();
                 if self.explorer_clipboard.as_ref().is_some_and(|clip| {
                     clip.project_root == root
                         && (clip.rel_path == target.rel_path || clip.rel_path.starts_with(&prefix))
@@ -325,7 +331,7 @@ impl AppState {
             Ok(dst) => {
                 if clip.cut {
                     if dst != clip.rel_path {
-                        self.editor.remap_renamed_path(&clip.rel_path, &dst);
+                        self.remap_open_editor_and_lsp(&root, &clip.rel_path, &dst);
                         self.remap_expanded_and_clipboard(&clip.rel_path, &dst);
                     }
                     self.explorer_clipboard = None;
@@ -403,6 +409,67 @@ impl AppState {
         }
     }
 
+    fn remap_open_editor_and_lsp(
+        &mut self,
+        root: &std::path::Path,
+        from_rel: &str,
+        to_rel: &str,
+    ) {
+        let prefix = format!("{from_rel}/");
+        let affected: Vec<(String, String, String, Option<String>)> = self
+            .editor
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let new_rel = if tab.rel_path == from_rel {
+                    Some(to_rel.to_string())
+                } else {
+                    tab.rel_path
+                        .strip_prefix(&prefix)
+                        .map(|rest| format!("{to_rel}/{rest}"))
+                }?;
+                match &tab.content {
+                    selt_editor::model::EditorContent::Code { language, edit, .. } => Some((
+                        tab.rel_path.clone(),
+                        new_rel,
+                        language.clone(),
+                        tab.dirty.then(|| edit.text.clone()),
+                    )),
+                    _ => None,
+                }
+            })
+            .collect();
+        let storage_key = self
+            .workspace
+            .active_project()
+            .map(|p| p.storage_key.clone());
+        for (old_rel, new_rel, old_lang, dirty_text) in &affected {
+            self.lsp.did_close(root, old_rel, old_lang);
+            if let Some(key) = &storage_key {
+                self.pending_draft_writes
+                    .remove(&format!("{key}::{old_rel}"));
+                let _ = self.drafts.clear_draft(key, old_rel);
+                if let Some(text) = dirty_text {
+                    let _ = self.drafts.save_draft(key, new_rel, text);
+                }
+            }
+        }
+        self.editor.remap_renamed_path(from_rel, to_rel);
+        for (_, new_rel, _, _) in affected {
+            if let Some(tab) = self.editor.tabs.iter().find(|t| t.rel_path == new_rel)
+                && let selt_editor::model::EditorContent::Code {
+                    language,
+                    edit,
+                    version,
+                    ..
+                } = &tab.content
+            {
+                self.lsp
+                    .did_open(root, &new_rel, language, *version, &edit.text);
+            }
+        }
+    }
+
     fn remap_expanded_and_clipboard(&mut self, from_rel: &str, to_rel: &str) {
         let prefix = format!("{from_rel}/");
         let prev_expanded = std::mem::take(&mut self.expanded_dirs);
@@ -413,6 +480,13 @@ impl AppState {
                 self.expanded_dirs.insert(format!("{to_rel}/{rest}"));
             } else {
                 self.expanded_dirs.insert(d);
+            }
+        }
+        if let Some(sel) = self.explorer_kbd.selected_rel.as_deref() {
+            if sel == from_rel {
+                self.explorer_kbd.selected_rel = Some(to_rel.to_string());
+            } else if let Some(rest) = sel.strip_prefix(&prefix) {
+                self.explorer_kbd.selected_rel = Some(format!("{to_rel}/{rest}"));
             }
         }
         if let Some(project) = self.workspace.active_project_mut() {
@@ -427,6 +501,7 @@ impl AppState {
                 }
             }
         }
+        self.workspace.persist_active_mine_paths();
         if let Some(clip) = &mut self.explorer_clipboard {
             if clip.rel_path == from_rel {
                 clip.rel_path = to_rel.to_string();

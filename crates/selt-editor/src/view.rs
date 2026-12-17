@@ -284,17 +284,25 @@ fn diagnostics_strip(tab: &EditorTab, p: SeltPalette) -> Option<El> {
     let mono = TextStyle::new(11.5, 400.0).mono();
     let errors = tab.diagnostics.iter().filter(|d| d.is_error).count();
     let warnings = tab.diagnostics.len().saturating_sub(errors);
-    let summary = if let Some(first) = tab.diagnostics.first() {
-        format!(
+    let summary = match (tab.disk_conflict, tab.diagnostics.first()) {
+        (true, Some(first)) => format!(
+            "File changed on disk · {}E {}W · L{}:{} {}",
+            errors,
+            warnings,
+            first.line + 1,
+            first.col + 1,
+            first.message
+        ),
+        (false, Some(first)) => format!(
             "{}E {}W · L{}:{} {}",
             errors,
             warnings,
             first.line + 1,
             first.col + 1,
             first.message
-        )
-    } else {
-        "File changed on disk while unsaved".to_string()
+        ),
+        (true, None) => "File changed on disk while unsaved".to_string(),
+        (false, None) => return None,
     };
     let ink = if errors > 0 || tab.disk_conflict {
         p.red
@@ -410,18 +418,24 @@ fn code_body<S: 'static>(
     let style =
         TextStyle::new(f32::from(font_size), 400.0).family(code_font_family(&state.font_family));
 
+    let on_code_menu_editor = hooks.on_code_context_menu.clone();
     let editor = CodeEditor::new(edit)
         .language(language)
         .style(style)
         .wrap(word_wrap)
+        .read_only(tab.read_only)
         .line_numbers(true)
         .plain()
         .internal_scroll(false)
+        .without_field_menu()
         .label(format!("Code editor: {}", tab.rel_path))
         .on_edit_opt(move |app: &mut S| -> Option<&mut TextEdit> {
-            get_mut_edit(app).active_text_edit_mut()
+            get_mut_edit(app).active_text_edit_any_mut()
         })
         .on_change(move |app: &mut S, tx: &mut Tx| on_after_edit(app, tx))
+        .on_secondary_press(move |s: &mut S, press, tx| {
+            on_code_menu_editor(s, press.x, press.y, tx);
+        })
         .build(kit);
 
     let scroll_box = col()
@@ -446,7 +460,11 @@ fn code_body<S: 'static>(
         &edit.text,
         &tab.diagnostics,
         p,
-        move |s: &mut S, line| get_mut_jump(s).goto_line_col(line + 1, 1),
+        move |s: &mut S, line, tx: &mut Tx| {
+            let st = get_mut_jump(s);
+            st.goto_line_col(line + 1, 1);
+            st.scroll_active_caret_into_view(tx);
+        },
     )
 }
 
@@ -491,8 +509,16 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
                 .color(p.text)
                 .placeholder("Find in file…", p.text_dim)
                 .on_edit(move |s: &mut S| &mut get_mut_edit(s).find_input)
-                .on_input_change(move |s: &mut S, _| get_mut_change(s).refresh_find_matches())
-                .on_submit(move |s: &mut S, _| get_mut_submit(s).step_find(true))
+                .on_input_change(move |s: &mut S, tx: &mut Tx| {
+                    let st = get_mut_change(s);
+                    st.refresh_find_matches();
+                    st.scroll_active_caret_into_view(tx);
+                })
+                .on_submit(move |s: &mut S, tx: &mut Tx| {
+                    let st = get_mut_submit(s);
+                    st.step_find(true);
+                    st.scroll_active_caret_into_view(tx);
+                })
                 .on_key(move |s: &mut S, ev, _| {
                     if matches!(ev.key, Key::Escape) {
                         get_mut_esc(s).close_find();
@@ -511,14 +537,22 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
             "↑",
             false,
             p,
-            move |s: &mut S, _| get_mut_prev(s).step_find(false),
+            move |s: &mut S, tx: &mut Tx| {
+                let st = get_mut_prev(s);
+                st.step_find(false);
+                st.scroll_active_caret_into_view(tx);
+            },
         ))
         .child(toolbar_button(
             "editor-find-next",
             "↓",
             false,
             p,
-            move |s: &mut S, _| get_mut_next(s).step_find(true),
+            move |s: &mut S, tx: &mut Tx| {
+                let st = get_mut_next(s);
+                st.step_find(true);
+                st.scroll_active_caret_into_view(tx);
+            },
         ))
         .child(toolbar_button(
             "editor-find-close",
@@ -693,7 +727,16 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
         .border(1.0, p.border)
         .child(tab_bar(state, p, hooks));
 
-    if state.find_open && state.active_tab().is_some_and(|t| t.is_code()) {
+    let active_shows_code_surface = state.active_tab().is_some_and(|t| {
+        matches!(
+            t.content,
+            EditorContent::Code {
+                show_diff: false,
+                ..
+            }
+        )
+    });
+    if state.find_open && active_shows_code_surface {
         root = root.child(find_bar(state, p, hooks));
     }
 

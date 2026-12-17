@@ -16,7 +16,7 @@ pub(crate) fn with_optional_minimap<S: 'static>(
     text: &str,
     diagnostics: &[EditorDiagnostic],
     p: SeltPalette,
-    on_jump_line: impl Fn(&mut S, usize) + Clone + 'static,
+    on_jump_line: impl Fn(&mut S, usize, &mut rune::Tx) + Clone + 'static,
 ) -> El {
     if !show_minimap {
         return code_area;
@@ -34,7 +34,7 @@ pub(crate) fn minimap_strip<S: 'static>(
     text: &str,
     diagnostics: &[EditorDiagnostic],
     p: SeltPalette,
-    on_jump_line: impl Fn(&mut S, usize) + Clone + 'static,
+    on_jump_line: impl Fn(&mut S, usize, &mut rune::Tx) + Clone + 'static,
 ) -> El {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len().max(1);
@@ -85,7 +85,7 @@ pub(crate) fn minimap_strip<S: 'static>(
         strip = strip.child(
             el().w_full()
                 .h(3.0)
-                .on_press(move |s: &mut S| jump(s, target_line))
+                .on_press(move |s: &mut S, tx: &mut rune::Tx| jump(s, target_line, tx))
                 .child(el().w(bar_w).h(2.0).radius(1.0).fill(color)),
         );
         idx = end;

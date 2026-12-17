@@ -128,6 +128,7 @@ pub(crate) fn editor_hooks() -> EditorHooks<AppState> {
             s.active_pane = ActivePane::Editor;
             if idx < s.editor.tabs.len() {
                 s.editor.active = Some(idx);
+                s.editor.refresh_find_matches_if_open();
             }
         }),
         on_close_tab: Rc::new(|s, idx, _| s.close_editor_tab(idx)),
@@ -221,8 +222,8 @@ pub(crate) fn palette_hooks() -> PaletteHooks<AppState> {
             s.palette.close();
             s.open_file(&rel, false);
         }),
-        on_open_content_hit: Rc::new(|s, rel, line, col, _| {
-            s.open_content_search_hit(rel, line, col);
+        on_open_content_hit: Rc::new(|s, rel, line, col, tx| {
+            s.open_content_search_hit(rel, line, col, tx);
         }),
         on_select_project: Rc::new(|s, idx, tx| {
             s.palette.close();
@@ -638,10 +639,12 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
 
 pub(crate) fn explorer_content_hooks() -> ExplorerContentHooks<AppState> {
     ExplorerContentHooks {
-        on_open_hit: Rc::new(|s, rel, line, col, _| {
+        on_open_hit: Rc::new(|s, idx, rel, line, col, tx| {
+            s.explorer_content.selected_hit = idx;
             s.active_pane = ActivePane::Editor;
             s.open_file(&rel, false);
             s.editor.goto_line_col(line, col);
+            s.editor.scroll_active_caret_into_view(tx);
         }),
         on_rerun: Rc::new(|s, _| {
             if let Some(root) = s.active_root() {
@@ -654,6 +657,7 @@ pub(crate) fn explorer_content_hooks() -> ExplorerContentHooks<AppState> {
                 s.active_pane = ActivePane::Editor;
                 s.open_file(&rel, false);
                 s.editor.goto_line_col(line, col);
+                s.editor.scroll_active_caret_into_view(tx);
                 true
             }
             Some(None) => {

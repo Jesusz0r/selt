@@ -408,7 +408,7 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
     }
     if state.commit_modal.open {
         if matches!(event.key, Key::Escape) {
-            state.commit_modal.open = false;
+            state.close_commit_modal();
             return true;
         }
         return is_primary_shortcut_chord(event) && !shortcuts::is_standard_edit_chord(event);

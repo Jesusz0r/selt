@@ -249,7 +249,7 @@ impl AppState {
                         .iter()
                         .find(|n| n.rel_path == rel)
                         .is_some_and(|n| n.is_dir);
-                    self.request_delete_entry(&rel, is_dir);
+                    self.request_delete_entry(&rel, is_dir, tx);
                 }
             }
             "toggle-modified" => {
@@ -451,7 +451,7 @@ impl AppState {
                 self.focus_terminal_if_visible(tx);
             }
             PaletteItem::Content(hit) => {
-                self.open_content_search_hit(hit.rel_path, hit.line, hit.col);
+                self.open_content_search_hit(hit.rel_path, hit.line, hit.col, tx);
             }
             PaletteItem::Session(hit) => {
                 self.open_session_hit(hit);
@@ -477,7 +477,13 @@ impl AppState {
         self.status_message = Some(format!("Resuming session {session_id}"));
     }
 
-    pub(crate) fn open_content_search_hit(&mut self, rel: String, line: usize, col: usize) {
+    pub(crate) fn open_content_search_hit(
+        &mut self,
+        rel: String,
+        line: usize,
+        col: usize,
+        tx: &mut Tx,
+    ) {
         self.active_pane = ActivePane::Editor;
         let query = self.palette.query.text.trim().to_string();
         if !query.is_empty() {
@@ -493,6 +499,7 @@ impl AppState {
         self.palette.close();
         self.open_file(&rel, false);
         self.editor.goto_line_col(line, col);
+        self.editor.scroll_active_caret_into_view(tx);
     }
 
     pub(crate) fn close_editor_tab(&mut self, idx: usize) {
@@ -654,6 +661,12 @@ impl AppState {
                             s.editor.refresh_find_matches();
                         } else if s.terminals.find.query.focused {
                             s.terminals.refresh_find();
+                        } else if s.palette.query.focused {
+                            let root = s.active_root();
+                            let wake = s.bg_wake.clone();
+                            s.palette.refresh_results_with_waker(root.as_deref(), wake);
+                        } else if s.explorer_filter.focused {
+                            s.refresh_tree();
                         }
                     }
                 });
@@ -666,6 +679,13 @@ impl AppState {
                 self.editor.refresh_find_matches();
             } else if mutated && self.terminals.find.query.focused {
                 self.terminals.refresh_find();
+            } else if mutated && self.palette.query.focused {
+                let root = self.active_root();
+                let wake = self.bg_wake.clone();
+                self.palette
+                    .refresh_results_with_waker(root.as_deref(), wake);
+            } else if mutated && self.explorer_filter.focused {
+                self.refresh_tree();
             }
             return;
         }

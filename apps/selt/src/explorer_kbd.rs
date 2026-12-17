@@ -239,7 +239,7 @@ pub(crate) fn handle_tree_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) 
             state.explorer_kbd.reset_type_ahead();
             if !node.rel_path.is_empty() {
                 state.explorer_kbd.select(node.rel_path.clone());
-                state.request_delete_entry(&node.rel_path, node.is_dir);
+                state.request_delete_entry(&node.rel_path, node.is_dir, tx);
             }
             true
         }
@@ -256,14 +256,15 @@ pub(crate) fn handle_tree_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) 
             }
             if !node.rel_path.is_empty() {
                 state.explorer_kbd.select(node.rel_path.clone());
-                state.request_delete_entry(&node.rel_path, node.is_dir);
+                state.request_delete_entry(&node.rel_path, node.is_dir, tx);
             }
             true
         }
         Key::Text(s) if is_type_ahead_char(s) => {
             state.explorer_kbd.type_buffer.push_str(s);
             state.explorer_kbd.type_updated_at = Some(now);
-            apply_type_ahead(state, index, tx)
+            let _ = apply_type_ahead(state, index, tx);
+            true
         }
         _ => false,
     }
