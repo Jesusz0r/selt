@@ -795,7 +795,10 @@ mod tests {
         let setuid_path = target_dir.join("sub/setuid.sh");
         fs::set_permissions(&setuid_path, fs::Permissions::from_mode(0o4755))
             .expect("set setuid mode 0o4755");
-        let setuid_before = fs::metadata(&setuid_path).expect("stat setuid before");
+        // Keep the old inode open across rematerialization so Linux ext4/tmpfs cannot
+        // recycle the freed inode number immediately after unlink + O_CREAT.
+        let pinned_setuid_inode = fs::File::open(&setuid_path).expect("pin old setuid inode");
+        let setuid_before = pinned_setuid_inode.metadata().expect("stat setuid before");
         assert_eq!(
             setuid_before.mode() & 0o7777,
             0o4755,
@@ -844,6 +847,15 @@ mod tests {
             setuid_after.ino(),
             setuid_before.ino(),
             "0o4755 file must be replaced with a fresh 0o755 inode"
+        );
+        assert_eq!(
+            pinned_setuid_inode
+                .metadata()
+                .expect("stat pinned old inode")
+                .mode()
+                & 0o7777,
+            0o4755,
+            "old unlinked inode must remain untouched"
         );
     }
 }
