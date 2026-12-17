@@ -41,6 +41,7 @@ jobs:
           shared-key: ubuntu-24.04-${{ runner.arch }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo build -p selt-browser-engine
       - run: cargo test --workspace
 
   build:

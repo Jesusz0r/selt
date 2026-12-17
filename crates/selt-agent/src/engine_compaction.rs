@@ -22,7 +22,6 @@ pub struct CompactionCtx<'a> {
     pub history: &'a mut Vec<ReplayMessage>,
     pub overlays: &'a mut RequestOverlays,
     pub next_seq: &'a mut u64,
-    pub revision_seq: &'a mut u64,
     pub cooldown: &'a mut PruneCooldown,
     pub system_tokens: u64,
     pub tool_schema_tokens: u64,
@@ -86,10 +85,9 @@ pub fn pre_request_compact_with_summarizer(
             },
         );
         if !picks.is_empty() {
-            let rev_id = format!("rev-{}", *ctx.revision_seq);
-            *ctx.revision_seq += 1;
-            let receipt = build_reclaim_receipt(rev_id, &picks);
             let sseq = alloc(ctx.next_seq);
+            let rev_id = format!("rev-{sseq}");
+            let receipt = build_reclaim_receipt(rev_id, &picks);
             ctx.bundle.append_record(&StoredSessionRecord::Revision {
                 storage_seq: sseq,
                 revision: SessionRevisionKind::Prune {
@@ -179,10 +177,9 @@ pub fn recover_from_context_overflow(ctx: &mut CompactionCtx<'_>) -> Result<bool
         },
     );
     if !picks.is_empty() {
-        let rev_id = format!("rev-overflow-{}", *ctx.revision_seq);
-        *ctx.revision_seq += 1;
-        let receipt = build_reclaim_receipt(rev_id, &picks);
         let sseq = alloc(ctx.next_seq);
+        let rev_id = format!("rev-overflow-{sseq}");
+        let receipt = build_reclaim_receipt(rev_id, &picks);
         ctx.bundle.append_record(&StoredSessionRecord::Revision {
             storage_seq: sseq,
             revision: SessionRevisionKind::Prune {
@@ -201,9 +198,8 @@ pub fn recover_from_context_overflow(ctx: &mut CompactionCtx<'_>) -> Result<bool
         && let Some(block) = blocks.get(target.block_index)
         && let Some((bytes, chars, sha256)) = session_block_metrics(block)
     {
-        let rev_id = format!("rev-emerg-{}", *ctx.revision_seq);
-        *ctx.revision_seq += 1;
         let sseq = alloc(ctx.next_seq);
+        let rev_id = format!("rev-emerg-{sseq}");
         ctx.bundle.append_record(&StoredSessionRecord::Revision {
             storage_seq: sseq,
             revision: SessionRevisionKind::Prune {
@@ -458,4 +454,154 @@ pub fn run_builtin_batch(
             })
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn append_turn(bundle: &SessionBundle, next_seq: &mut u64, call_id: &str, payload_len: usize) {
+        let user_seq = alloc(next_seq);
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: user_seq,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Text(format!("turn {call_id}")),
+                    sseq: user_seq,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+        let asst_seq = alloc(next_seq);
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: asst_seq,
+                message: ReplayMessage {
+                    role: MessageRole::Assistant,
+                    content: ReplayContent::Blocks(vec![json!({
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": "read_file",
+                        "input": { "path": "src/lib.rs" }
+                    })]),
+                    sseq: asst_seq,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+        let tool_seq = alloc(next_seq);
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: tool_seq,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Blocks(vec![json!({
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": "x".repeat(payload_len)
+                    })]),
+                    sseq: tool_seq,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn resumed_session_prunes_without_duplicate_recovery_revision() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-agent-prune-resume-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bundle = SessionBundle::new(&dir);
+        let mut next_seq = 1u64;
+
+        // First process run: 4 bulky turns so early tool_results sit behind PROTECT_TURNS.
+        for i in 1..=4 {
+            append_turn(&bundle, &mut next_seq, &format!("c{i}"), 4_000);
+        }
+
+        let mut history = bundle.replay(None).unwrap().messages;
+        let mut overlays = RequestOverlays::default();
+        let mut cooldown = PruneCooldown::default();
+        let revised_1 = pre_request_compact_with_summarizer(
+            &mut CompactionCtx {
+                bundle: &bundle,
+                history: &mut history,
+                overlays: &mut overlays,
+                next_seq: &mut next_seq,
+                cooldown: &mut cooldown,
+                system_tokens: 1_000,
+                tool_schema_tokens: 0,
+                usable_window: 4_000,
+                turn: 1,
+                last_billed: Some(3_600),
+                cache_share: None,
+                followed_revision: false,
+            },
+            None,
+        )
+        .expect("first prune should succeed");
+        assert!(revised_1, "expected first prune revision");
+
+        // Simulate app restart / session resume with fresh in-memory state and more bulky turns.
+        let replayed = bundle.replay(None).expect("replay after first prune");
+        let mut resumed_next_seq = replayed.last_seq + 1;
+        for i in 5..=8 {
+            append_turn(&bundle, &mut resumed_next_seq, &format!("c{i}"), 4_000);
+        }
+        let mut resumed_history = bundle.replay(None).unwrap().messages;
+        let mut resumed_overlays = RequestOverlays::default();
+        let mut resumed_cooldown = PruneCooldown::default();
+
+        let revised_2 = pre_request_compact_with_summarizer(
+            &mut CompactionCtx {
+                bundle: &bundle,
+                history: &mut resumed_history,
+                overlays: &mut resumed_overlays,
+                next_seq: &mut resumed_next_seq,
+                cooldown: &mut resumed_cooldown,
+                system_tokens: 1_000,
+                tool_schema_tokens: 0,
+                usable_window: 4_000,
+                turn: 1,
+                last_billed: Some(3_600),
+                cache_share: None,
+                followed_revision: false,
+            },
+            None,
+        )
+        .expect("resumed prune must not collide with prior revision_id");
+        assert!(revised_2, "expected second prune revision after resume");
+
+        // Overflow recovery after another resume also emits a unique monotonic revision_id.
+        let replayed2 = bundle.replay(None).expect("replay after resumed prune");
+        let mut ov_history = replayed2.messages;
+        let mut ov_next_seq = replayed2.last_seq + 1;
+        let mut ov_overlays = RequestOverlays::default();
+        let mut ov_cooldown = PruneCooldown::default();
+        let shrunk = recover_from_context_overflow(&mut CompactionCtx {
+            bundle: &bundle,
+            history: &mut ov_history,
+            overlays: &mut ov_overlays,
+            next_seq: &mut ov_next_seq,
+            cooldown: &mut ov_cooldown,
+            system_tokens: 1_000,
+            tool_schema_tokens: 0,
+            usable_window: 4_000,
+            turn: 1,
+            last_billed: None,
+            cache_share: None,
+            followed_revision: false,
+        })
+        .expect("overflow recovery after resume must succeed");
+        assert!(shrunk);
+        bundle
+            .replay(None)
+            .expect("final replay after multiple resumed revisions must succeed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

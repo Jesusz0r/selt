@@ -255,10 +255,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
         );
         if !picks.is_empty() {
             reclaimed = picks.len();
-            let rev_id = format!("compact-{}", self.revision_seq);
-            self.revision_seq += 1;
-            let receipt = build_reclaim_receipt(rev_id, &picks);
             let sseq = self.alloc_seq();
+            let rev_id = format!("compact-{sseq}");
+            let receipt = build_reclaim_receipt(rev_id, &picks);
             self.config
                 .session_bundle
                 .append_record(&StoredSessionRecord::Revision {
