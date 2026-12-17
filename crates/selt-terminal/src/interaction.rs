@@ -22,7 +22,6 @@ impl TerminalManager {
             mode: tab.emulator.mode_flags(),
             modifier_reporting: tab.emulator.modifier_reporting(),
             app_cursor: tab.emulator.application_cursor(),
-            is_core_agent: matches!(tab.kind, TerminalTabKind::Agent { .. }),
         };
         match encode_key_event(event, ctx) {
             KeyEncodeResult::Swallow => true,

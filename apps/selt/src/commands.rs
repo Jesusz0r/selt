@@ -133,15 +133,22 @@ impl AppState {
         self.active_pane = ActivePane::Terminal;
     }
 
+    pub(crate) fn close_settings_modal(&mut self) {
+        self.settings_open = false;
+        self.shortcut_recorder.command = None;
+    }
+
     pub(crate) fn toggle_settings_modal(&mut self) {
         self.attention_open = false;
         self.terminal_chooser.close();
-        self.settings_open = !self.settings_open;
         if self.settings_open {
-            self.refresh_mcp_inventory();
-            self.refresh_project_permissions();
-            self.refresh_companion_status();
+            self.close_settings_modal();
+            return;
         }
+        self.settings_open = true;
+        self.refresh_mcp_inventory();
+        self.refresh_project_permissions();
+        self.refresh_companion_status();
     }
 
     pub(crate) fn close_terminal_tab_by_index(&mut self, idx: usize) {
@@ -176,7 +183,7 @@ impl AppState {
         match cmd {
             "open-settings" => self.toggle_settings_modal(),
             "attention" => {
-                self.settings_open = false;
+                self.close_settings_modal();
                 self.attention_open = !self.attention_open;
             }
             "fullscreen" => self.toggle_terminal_fullscreen(),
@@ -289,7 +296,7 @@ impl AppState {
             "new-terminal" => {
                 self.context_menu = None;
                 self.attention_open = false;
-                self.settings_open = false;
+                self.close_settings_modal();
                 self.palette.close();
                 self.terminal_chooser.open();
                 tx.focus("terminal-chooser", false);
@@ -411,7 +418,7 @@ impl AppState {
 
     pub(crate) fn open_palette(&mut self, mode: PaletteMode, tx: &mut Tx) {
         self.attention_open = false;
-        self.settings_open = false;
+        self.close_settings_modal();
         let root = self.active_root();
         let projects = self
             .workspace

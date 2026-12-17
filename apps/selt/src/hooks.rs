@@ -90,7 +90,7 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
         on_toggle_explorer: Rc::new(|s, tx| s.run_command("toggle-explorer", tx)),
         on_open_palette: Rc::new(|s, tx| {
             s.attention_open = false;
-            s.settings_open = false;
+            s.close_settings_modal();
             s.terminal_chooser.close();
             s.run_command("command-palette", tx);
         }),
@@ -114,7 +114,7 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
         on_toggle_settings: Rc::new(|s, _| s.toggle_settings_modal()),
         on_close_popovers: Rc::new(|s, _| {
             s.attention_open = false;
-            s.settings_open = false;
+            s.close_settings_modal();
             s.terminal_chooser.close();
         }),
     }

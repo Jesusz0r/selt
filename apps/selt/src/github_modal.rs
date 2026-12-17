@@ -41,7 +41,7 @@ impl AppState {
     pub(crate) fn open_github_modal(&mut self, initial_ref: Option<&str>, tx: &mut Tx) {
         self.palette.close();
         self.attention_open = false;
-        self.settings_open = false;
+        self.close_settings_modal();
         self.github_modal.open = true;
         self.github_modal.error = None;
         if let Some(raw) = initial_ref {

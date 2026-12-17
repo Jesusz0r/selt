@@ -383,8 +383,20 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
+fn is_primary_shortcut_chord(event: &KeyEvent) -> bool {
+    let primary = if cfg!(target_os = "macos") {
+        event.mods.cmd
+    } else {
+        event.mods.ctrl
+    };
+    primary || matches!(event.key, Key::Command(_))
+}
+
 fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if state.shortcut_recorder.command.is_some() {
+    if state.settings_open
+        && state.settings_tab == settings::SettingsTab::Shortcuts
+        && state.shortcut_recorder.command.is_some()
+    {
         return shortcuts::handle_shortcut_record_key(state, event);
     }
     if state.github_modal.open {
@@ -392,21 +404,21 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.close_github_modal();
             return true;
         }
-        return false;
+        return is_primary_shortcut_chord(event) && !shortcuts::is_standard_edit_chord(event);
     }
     if state.commit_modal.open {
         if matches!(event.key, Key::Escape) {
             state.commit_modal.open = false;
             return true;
         }
-        return false;
+        return is_primary_shortcut_chord(event) && !shortcuts::is_standard_edit_chord(event);
     }
     if state.pending_unsaved.is_some() {
         if matches!(event.key, Key::Escape) {
             state.pending_unsaved = None;
             return true;
         }
-        return false;
+        return is_primary_shortcut_chord(event);
     }
     if state.terminal_chooser.open {
         return terminal_chooser::handle_chooser_key(state, event, tx);
@@ -420,6 +432,11 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.palette.close();
             return true;
         }
+        if state.attention_open || state.settings_open {
+            state.attention_open = false;
+            state.close_settings_modal();
+            return true;
+        }
         if state.show_preview
             && let Some((pid, true)) = state
                 .previews
@@ -430,16 +447,15 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.preview_inspect_drag = None;
             return true;
         }
-        if state.attention_open || state.settings_open {
-            state.attention_open = false;
-            state.settings_open = false;
-            return true;
-        }
-        if state.editor.find_open {
+        if state.editor.find_open
+            && state.show_editor
+            && !state.terminal_fullscreen
+            && state.active_pane == ActivePane::Editor
+        {
             state.editor.close_find();
             return true;
         }
-        if state.terminals.find.open {
+        if state.terminals.find.open && state.show_terminal {
             state.terminals.close_find();
             tx.focus("terminal-viewport", false);
             return true;
@@ -481,14 +497,13 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.focus_terminal_if_visible(tx);
             return true;
         }
-        if state.terminal_fullscreen {
-            state.terminal_fullscreen = false;
-            return true;
-        }
         return false;
     }
 
-    if state.review_ui.open
+    if !state.settings_open
+        && !state.attention_open
+        && !state.palette.open
+        && state.review_ui.open
         && state.review_ui.snapshot_view.is_none()
         && event.mods.alt
         && !event.mods.ctrl
@@ -500,7 +515,10 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             _ => {}
         }
     }
-    if state.review_ui.open
+    if !state.settings_open
+        && !state.attention_open
+        && !state.palette.open
+        && state.review_ui.open
         && state.review_ui.snapshot_view.is_some()
         && !event.mods.alt
         && !event.mods.ctrl
@@ -516,6 +534,15 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
     }
 
     if shortcuts::dispatch_custom_shortcuts(state, event, tx) {
+        return true;
+    }
+    if state.settings_open || state.attention_open {
+        return is_primary_shortcut_chord(event) && !shortcuts::is_standard_edit_chord(event);
+    }
+    if state.palette.open {
+        return is_primary_shortcut_chord(event) && !shortcuts::is_standard_edit_chord(event);
+    }
+    if shortcuts::is_suppressed_default_shortcut(state, event, tx) {
         return true;
     }
 

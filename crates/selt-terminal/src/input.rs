@@ -12,7 +12,6 @@ pub struct KeyboardEncodeContext {
     pub mode: TermMode,
     pub modifier_reporting: bool,
     pub app_cursor: bool,
-    pub is_core_agent: bool,
 }
 
 impl KeyboardEncodeContext {
@@ -87,8 +86,12 @@ fn encode_ctrl_char(ch: char) -> Option<u8> {
     }
 }
 
-fn has_command_mod(ev: &KeyEvent) -> bool {
-    ev.mods.cmd || ev.mods.logo || matches!(ev.key, Key::Command(_))
+fn has_command_mod(ev: &KeyEvent, is_mac: bool) -> bool {
+    if is_mac {
+        ev.mods.cmd || ev.mods.logo || (matches!(ev.key, Key::Command(_)) && !ev.mods.ctrl)
+    } else {
+        ev.mods.logo || ev.mods.cmd
+    }
 }
 
 /// Encodes a Rune `KeyEvent` into VT bytes or a terminal-local action (`v0.1.80:src/terminal-keys.ts` + `pty-view.ts`).
@@ -101,7 +104,7 @@ pub fn encode_key_event_for_platform(
     ctx: KeyboardEncodeContext,
     is_mac: bool,
 ) -> KeyEncodeResult {
-    let is_cmd = has_command_mod(event);
+    let is_cmd = has_command_mod(event, is_mac);
 
     // Reserved emergency-stop chord: swallow before encoding ESC to PTY.
     if matches!(event.key, Key::Escape)
@@ -132,7 +135,8 @@ pub fn encode_key_event_for_platform(
         && event.mods.shift
         && !event.mods.alt
         && !is_cmd
-        && matches!(&event.key, Key::Text(s) if s.eq_ignore_ascii_case("p"))
+        && (matches!(&event.key, Key::Text(s) if s.eq_ignore_ascii_case("p"))
+            || matches!(event.key, Key::Command(c) if c.eq_ignore_ascii_case(&'p')))
     {
         return KeyEncodeResult::Bytes(b"\x1b[112;6u".to_vec());
     }
@@ -220,6 +224,15 @@ pub fn encode_key_event_for_platform(
         Key::Function(n) => encode_fn_key(*n, gated_mods)
             .map(KeyEncodeResult::Bytes)
             .unwrap_or(KeyEncodeResult::Bubble),
+        Key::Command(ch) if !is_mac && event.mods.ctrl && !event.mods.shift => {
+            if let Some(ctrl_byte) = encode_ctrl_char(*ch) {
+                if event.mods.alt {
+                    return KeyEncodeResult::Bytes(vec![0x1b, ctrl_byte]);
+                }
+                return KeyEncodeResult::Bytes(vec![ctrl_byte]);
+            }
+            KeyEncodeResult::Bubble
+        }
         Key::Text(s) => {
             if event.mods.ctrl
                 && let Some(ch) = s.chars().next()
@@ -296,7 +309,6 @@ mod tests {
             mode: TermMode::empty(),
             modifier_reporting,
             app_cursor,
-            is_core_agent: false,
         }
     }
 
@@ -443,6 +455,30 @@ mod tests {
                 false
             ),
             KeyEncodeResult::Bytes(b"\x1bb".to_vec())
+        );
+    }
+
+    #[test]
+    fn encodes_non_macos_ctrl_command_keys_as_control_bytes() {
+        let mut ctrl = Mods::NONE;
+        ctrl.ctrl = true;
+        assert_eq!(
+            encode_key_event_for_platform(&ev(Key::Command('c'), ctrl), ctx(false, false), false),
+            KeyEncodeResult::Bytes(vec![0x03])
+        );
+        assert_eq!(
+            encode_key_event_for_platform(&ev(Key::Command('d'), ctrl), ctx(false, false), false),
+            KeyEncodeResult::Bytes(vec![0x04])
+        );
+        let mut ctrl_shift = ctrl;
+        ctrl_shift.shift = true;
+        assert_eq!(
+            encode_key_event_for_platform(
+                &ev(Key::Command('p'), ctrl_shift),
+                ctx(false, false),
+                false
+            ),
+            KeyEncodeResult::Bytes(b"\x1b[112;6u".to_vec())
         );
     }
 }

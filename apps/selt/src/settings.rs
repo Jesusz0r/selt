@@ -97,6 +97,7 @@ fn nav_item(
         .hover(p.bg_hover)
         .border(1.0, if active { p.border } else { Color::TRANSPARENT })
         .on_press(move |s: &mut AppState| {
+            s.shortcut_recorder.command = None;
             s.settings_tab = tab;
             match tab {
                 SettingsTab::Mcp => s.refresh_mcp_inventory(),
@@ -445,7 +446,14 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
         .key("settings-modal")
         .role("dialog")
         .label("Settings")
-        .modal_tx(true, |s: &mut AppState, _| s.settings_open = false)
+        .modal_tx(true, |s: &mut AppState, _| {
+            if s.shortcut_recorder.command.is_some() {
+                s.shortcut_recorder.command = None;
+                s.shortcut_recorder.feedback = None;
+            } else {
+                s.close_settings_modal();
+            }
+        })
         .w(760.0)
         .h(540.0)
         .radius(radius::LG)
@@ -486,7 +494,7 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                         .fill(p.bg_raised)
                         .hover(p.bg_hover)
                         .border(1.0, p.border)
-                        .on_press(|s: &mut AppState| s.settings_open = false)
+                        .on_press(|s: &mut AppState| s.close_settings_modal())
                         .child(
                             text("×")
                                 .font(TextStyle::new(14.0, 500.0))

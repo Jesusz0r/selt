@@ -29,36 +29,38 @@ pub(crate) fn effective_shortcut<'a>(prefs: &'a AppPreferences, cmd: &str) -> &'
 }
 
 /// Convert an Electron/Selt shortcut (`CmdOrCtrl+Shift+P`, `F2`, `Alt+Up`)
-/// into a Rune chord (`mod+shift+p`, `f2`, `alt+up`).
+/// into a canonical Rune chord (`mod+shift+p`, `f2`, `alt+up`) with deterministic modifier order.
 pub(crate) fn electron_to_rune_chord(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mut parts = Vec::new();
+    let (mut has_mod, mut has_ctrl, mut has_cmd, mut has_alt, mut has_shift) =
+        (false, false, false, false, false);
+    let mut key_part: Option<String> = None;
     for seg in trimmed.split('+') {
         let token = seg.trim();
-        let mapped = match token.to_ascii_lowercase().as_str() {
-            "cmdorctrl" | "commandorcontrol" | "mod" => "mod",
-            "ctrl" | "control" => "ctrl",
-            "cmd" | "command" | "meta" | "super" => "cmd",
-            "alt" | "option" => "alt",
-            "shift" => "shift",
-            "," | "comma" => "comma",
-            "." | "period" => "period",
-            "=" | "equal" | "plus" => "equal",
-            "-" | "minus" => "minus",
-            "[" | "bracketleft" => "bracketleft",
-            "]" | "bracketright" => "bracketright",
-            "tab" => "tab",
-            "enter" | "return" => "enter",
-            "backspace" => "backspace",
-            "delete" => "delete",
-            "up" | "arrowup" => "up",
-            "down" | "arrowdown" => "down",
-            "left" | "arrowleft" => "left",
-            "right" | "arrowright" => "right",
-            "space" => "space",
+        match token.to_ascii_lowercase().as_str() {
+            "cmdorctrl" | "commandorcontrol" | "mod" => has_mod = true,
+            "ctrl" | "control" => has_ctrl = true,
+            "cmd" | "command" | "meta" | "super" => has_cmd = true,
+            "alt" | "option" => has_alt = true,
+            "shift" => has_shift = true,
+            "," | "comma" => key_part = Some("comma".into()),
+            "." | "period" => key_part = Some("period".into()),
+            "=" | "equal" | "plus" => key_part = Some("equal".into()),
+            "-" | "minus" => key_part = Some("minus".into()),
+            "[" | "bracketleft" => key_part = Some("bracketleft".into()),
+            "]" | "bracketright" => key_part = Some("bracketright".into()),
+            "tab" => key_part = Some("tab".into()),
+            "enter" | "return" => key_part = Some("enter".into()),
+            "backspace" => key_part = Some("backspace".into()),
+            "delete" => key_part = Some("delete".into()),
+            "up" | "arrowup" => key_part = Some("up".into()),
+            "down" | "arrowdown" => key_part = Some("down".into()),
+            "left" | "arrowleft" => key_part = Some("left".into()),
+            "right" | "arrowright" => key_part = Some("right".into()),
+            "space" => key_part = Some("space".into()),
             other => {
                 if other.len() == 1
                     || (other.starts_with('f')
@@ -66,15 +68,32 @@ pub(crate) fn electron_to_rune_chord(raw: &str) -> Option<String> {
                             .parse::<u8>()
                             .is_ok_and(|n| (1..=12).contains(&n)))
                 {
-                    parts.push(other.to_string());
-                    continue;
+                    key_part = Some(other.to_string());
+                } else {
+                    return None;
                 }
-                return None;
             }
-        };
-        parts.push(mapped.to_string());
+        }
     }
-    (!parts.is_empty()).then(|| parts.join("+"))
+    let key_part = key_part?;
+    let mut parts: Vec<String> = Vec::new();
+    if has_mod {
+        parts.push("mod".into());
+    }
+    if has_ctrl {
+        parts.push("ctrl".into());
+    }
+    if has_cmd {
+        parts.push("cmd".into());
+    }
+    if has_alt {
+        parts.push("alt".into());
+    }
+    if has_shift {
+        parts.push("shift".into());
+    }
+    parts.push(key_part);
+    Some(parts.join("+"))
 }
 
 /// Format a platform-aware human-readable shortcut label (`⌘K` on macOS, `Ctrl+K` elsewhere).
@@ -92,26 +111,34 @@ pub(crate) fn format_platform_shortcut(raw: &str) -> String {
     }
 }
 
+fn char_to_key_name(c: char) -> Option<String> {
+    if c.is_control() {
+        return None;
+    }
+    match c {
+        ' ' => Some("Space".into()),
+        ',' => Some(",".into()),
+        '.' => Some(".".into()),
+        '=' | '+' => Some("=".into()),
+        '-' => Some("-".into()),
+        '[' => Some("[".into()),
+        ']' => Some("]".into()),
+        ch if ch.is_ascii_alphanumeric() => Some(ch.to_ascii_uppercase().to_string()),
+        _ => None,
+    }
+}
+
 fn key_name_for_event(key: &Key) -> Option<String> {
     match key {
         Key::Text(s) => {
             let mut chars = s.chars();
             let c = chars.next()?;
-            if chars.next().is_some() || c.is_control() {
+            if chars.next().is_some() {
                 return None;
             }
-            match c {
-                ' ' => Some("Space".into()),
-                ',' => Some(",".into()),
-                '.' => Some(".".into()),
-                '=' | '+' => Some("=".into()),
-                '-' => Some("-".into()),
-                '[' => Some("[".into()),
-                ']' => Some("]".into()),
-                ch if ch.is_ascii_alphanumeric() => Some(ch.to_ascii_uppercase().to_string()),
-                _ => None,
-            }
+            char_to_key_name(c)
         }
+        Key::Command(c) => char_to_key_name(*c),
         Key::Tab => Some("Tab".into()),
         Key::Enter => Some("Enter".into()),
         Key::Up => Some("Up".into()),
@@ -180,13 +207,18 @@ pub(crate) fn handle_shortcut_record_key(state: &mut AppState, event: &KeyEvent)
     }
     match key_event_to_electron_shortcut(event) {
         Ok(recorded) => {
-            // Check conflict against other commands.
+            let recorded_canon = electron_to_rune_chord(&recorded);
+            // Check conflict against other commands using canonical modifier order.
             for def in COMMAND_DEFINITIONS {
                 if def.command == cmd {
                     continue;
                 }
                 let existing = effective_shortcut(&state.prefs, def.command);
-                if !existing.is_empty() && existing.eq_ignore_ascii_case(&recorded) {
+                if !existing.is_empty()
+                    && (existing.eq_ignore_ascii_case(&recorded)
+                        || (recorded_canon.is_some()
+                            && electron_to_rune_chord(existing) == recorded_canon))
+                {
                     state.shortcut_recorder.feedback =
                         Some(format!("{recorded} is already used by {}", def.label));
                     return true;
@@ -221,6 +253,52 @@ fn is_tui_owned_chord(chord: &str) -> bool {
     matches!(chord, "ctrl+r" | "ctrl+p" | "ctrl+l")
 }
 
+/// Returns `true` when `event` matches a default shortcut that the user explicitly
+/// cleared or rebound to another chord, preventing hardcoded native menu accelerators
+/// from firing the old default action.
+pub(crate) fn is_suppressed_default_shortcut(
+    state: &AppState,
+    event: &KeyEvent,
+    tx: &Tx,
+) -> bool {
+    for def in COMMAND_DEFINITIONS {
+        if !state.prefs.shortcuts.contains_key(def.command) {
+            continue;
+        }
+        let Some(default_chord) = electron_to_rune_chord(def.default_shortcut) else {
+            continue;
+        };
+        let effective_chord = electron_to_rune_chord(effective_shortcut(&state.prefs, def.command));
+        if effective_chord.as_deref() != Some(default_chord.as_str())
+            && matches_chord(&default_chord, event, tx)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `event` is a standard text-editing chord (`Cmd/Ctrl` + `C/X/V/A/Z/Shift+Z`)
+/// that should remain available to focused inputs inside modals.
+pub(crate) fn is_standard_edit_chord(event: &KeyEvent) -> bool {
+    let primary_only = if cfg!(target_os = "macos") {
+        event.mods.cmd && !event.mods.ctrl && !event.mods.alt
+    } else {
+        event.mods.ctrl && !event.mods.cmd && !event.mods.alt
+    };
+    if !primary_only {
+        return false;
+    }
+    if event.mods.shift {
+        return event.is_command('z')
+            || matches!(&event.key, Key::Text(s) if s.eq_ignore_ascii_case("z"));
+    }
+    ['c', 'x', 'v', 'a', 'z'].into_iter().any(|ch| {
+        event.is_command(ch)
+            || matches!(&event.key, Key::Text(s) if s.len() == 1 && s.eq_ignore_ascii_case(&ch.to_string()))
+    })
+}
+
 /// Dispatch any command bound in `state.prefs.shortcuts` (falling back to defaults),
 /// matching more-specific chords (more modifiers) first.
 pub(crate) fn dispatch_custom_shortcuts(
@@ -228,13 +306,37 @@ pub(crate) fn dispatch_custom_shortcuts(
     event: &KeyEvent,
     tx: &mut Tx,
 ) -> bool {
-    // Alt+Up / Alt+Down reorders projects when in explorer/rail or globally.
-    if event.mods.alt && !event.mods.ctrl && !event.mods.cmd && !event.mods.shift {
-        if matches!(event.key, Key::Up) && state.active_pane != ActivePane::Terminal {
+    if state.palette.open {
+        return false;
+    }
+    if state.settings_open || state.attention_open {
+        let allowed = if state.settings_open {
+            "open-settings"
+        } else {
+            "attention"
+        };
+        if let Some(chord) = electron_to_rune_chord(effective_shortcut(&state.prefs, allowed))
+            && matches_chord(&chord, event, tx)
+        {
+            state.run_command(allowed, tx);
+            return true;
+        }
+        return false;
+    }
+
+    // Alt+Up / Alt+Down reorders projects only when outside Terminal and no text/code input is focused.
+    if event.mods.alt
+        && !event.mods.ctrl
+        && !event.mods.cmd
+        && !event.mods.shift
+        && state.active_pane != ActivePane::Terminal
+        && !state.has_focused_text_input()
+    {
+        if matches!(event.key, Key::Up) {
             state.move_active_project(-1);
             return true;
         }
-        if matches!(event.key, Key::Down) && state.active_pane != ActivePane::Terminal {
+        if matches!(event.key, Key::Down) {
             state.move_active_project(1);
             return true;
         }

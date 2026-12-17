@@ -147,6 +147,17 @@ impl AppState {
             || self.preview_note_input.focused
             || self.preview_errors_note_input.focused
             || self.perm_rule_input.focused
+            || self.checks_ui.custom_command.focused
+            || self.plan_board_ui.new_task_input.focused
+            || self.worldlines_ui.challenge_input.focused
+            || self.github_modal.ref_input.focused
+            || self.github_modal.note_input.focused
+            || self.commit_modal.subject_input.focused
+            || self.commit_modal.body_input.focused
+            || self.mcp_ui.name_input.focused
+            || self.mcp_ui.target_input.focused
+            || self.mcp_ui.extra_input.focused
+            || self.mcp_ui.companion.port_input.focused
             || self.terminals.find.query.focused
             || self.palette.query.focused
             || self.editor.find_input.focused
