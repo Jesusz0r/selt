@@ -11,7 +11,9 @@ use std::process::Command;
 
 use crate::terminal::sanitize_child_env;
 
+#[cfg(target_os = "macos")]
 const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
+#[cfg(target_os = "macos")]
 const TASKPOLICY_BIN: &str = "/usr/sbin/taskpolicy";
 
 fn escape_seatbelt_string(s: &str) -> String {
