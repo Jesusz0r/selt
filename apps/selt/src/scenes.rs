@@ -19,8 +19,9 @@ use crate::app::AppState;
 impl AppState {
     pub(crate) fn seed_preview_scene(&mut self) {
         self.seed_workspace_scene();
+        let project_key = self.active_project_key();
         self.previews.seed_demo_preview(
-            "selt-demo",
+            &project_key,
             "http://localhost:3000/dashboard",
             "Selt Demo Preview",
         );
@@ -34,7 +35,8 @@ impl AppState {
         self.workspace
             .seed_demo_project("selt-demo", PathBuf::from("~/projects/selt-demo"));
         let key = crate::terminal_chooser::active_roster_key(self);
-        self.terminals.set_active_project(key);
+        self.terminals.set_active_project(key.clone());
+        self.previews.set_active_project(key);
         self.active_branch = Some("main".to_string());
         self.expanded_dirs.insert("src".to_string());
         if self.terminals.tabs.is_empty() {
@@ -104,7 +106,8 @@ impl AppState {
         self.workspace
             .seed_demo_project("api-service", PathBuf::from("~/projects/api-service"));
         let key = crate::terminal_chooser::active_roster_key(self);
-        self.terminals.set_active_project(key);
+        self.terminals.set_active_project(key.clone());
+        self.previews.set_active_project(key);
         self.active_branch = Some("main".to_string());
         self.expanded_dirs.insert("src".to_string());
         self.expanded_dirs.insert("src/auth".to_string());

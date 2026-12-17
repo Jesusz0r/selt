@@ -38,6 +38,15 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
         eprintln!("Selt desktop is not running (no CLI control socket found).");
         return Some(1);
     };
+    let mut command = command;
+    if command.get("type").and_then(Value::as_str) == Some("preview")
+        && let Ok(project_key) = std::env::var("SELT_PROJECT_KEY")
+        && !project_key.trim().is_empty()
+        && let Some(map) = command.as_object_mut()
+    {
+        map.entry("projectId".to_string())
+            .or_insert_with(|| Value::String(project_key.trim().to_string()));
+    }
     let is_long_wait = (command.get("type").and_then(Value::as_str) == Some("preview")
         && command.get("action").and_then(Value::as_str) == Some("handoff"))
         || (command.get("type").and_then(Value::as_str) == Some("verify")
@@ -281,6 +290,7 @@ impl AppState {
                 srv.socket_path().to_string_lossy().into_owned(),
             ),
             ("SELT_CLI_TOKEN".to_string(), srv.token().to_string()),
+            ("SELT_PROJECT_KEY".to_string(), self.active_project_key()),
         ]
     }
 
@@ -526,8 +536,17 @@ impl AppState {
                 ));
             }
             "preview" => {
-                let project_id = self.active_project_key();
-                let req = match json_to_preview_request(&pending.command, &project_id) {
+                let active_project = self.active_project_key();
+                let target_project = pending
+                    .command
+                    .get("projectId")
+                    .or_else(|| pending.command.get("project_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| active_project.clone());
+                let req = match json_to_preview_request(&pending.command, &target_project) {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = pending.reply_tx.send(CliControlResponse::err(e));
@@ -541,19 +560,36 @@ impl AppState {
                     .get("expectedOrigin")
                     .or_else(|| pending.command.get("expected_origin"))
                     .and_then(Value::as_str);
-                let resp = self
-                    .previews
-                    .handle_agent_request_with_origin(req, expected_origin);
+                let resp = self.previews.handle_agent_request_for_project(
+                    req,
+                    Some(&target_project),
+                    expected_origin,
+                );
                 if resp.ok {
-                    if is_close {
-                        if self.previews.visible_session_indices().is_empty() {
-                            self.show_preview = false;
-                            if !self.show_terminal && !self.show_editor {
-                                self.show_terminal = true;
+                    if target_project == active_project {
+                        if is_close {
+                            if self.previews.visible_session_indices().is_empty() {
+                                self.show_preview = false;
+                                if !self.show_terminal && !self.show_editor {
+                                    self.show_terminal = true;
+                                }
                             }
+                        } else {
+                            self.show_preview = true;
                         }
                     } else {
-                        self.show_preview = true;
+                        let bg_ui = self.project_ui.entry(target_project.clone()).or_default();
+                        if is_close {
+                            if self
+                                .previews
+                                .session_indices_for_project(&target_project)
+                                .is_empty()
+                            {
+                                bg_ui.show_preview = false;
+                            }
+                        } else {
+                            bg_ui.show_preview = true;
+                        }
                     }
                     let _ = self.sync_preview_pixels();
                     if is_handoff && let Some(pid) = resp.preview_id.clone() {

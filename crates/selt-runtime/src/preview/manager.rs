@@ -78,6 +78,7 @@ pub struct WebPreviewManager {
     sessions: Vec<PreviewSession>,
     active: Option<usize>,
     active_project_key: String,
+    project_scope_pinned: bool,
     last_active_by_project: HashMap<String, String>,
     process: Option<BrowserEngineProcess>,
     waker: Option<WakeCallback>,
@@ -118,6 +119,7 @@ impl WebPreviewManager {
             sessions: Vec::new(),
             active: None,
             active_project_key: GENERAL_WORKSPACE_KEY.to_string(),
+            project_scope_pinned: false,
             last_active_by_project: HashMap::new(),
             process: None,
             waker: None,
@@ -204,15 +206,20 @@ impl WebPreviewManager {
     }
 
     pub fn visible_session_indices(&self) -> Vec<usize> {
+        self.session_indices_for_project(&self.active_project_key)
+    }
+
+    pub fn session_indices_for_project(&self, project_key: &str) -> Vec<usize> {
         self.sessions
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| (s.state.project_id == self.active_project_key).then_some(i))
+            .filter_map(|(i, s)| (s.state.project_id == project_key).then_some(i))
             .collect()
     }
 
     pub fn set_active_project(&mut self, project_key: impl Into<String>) {
         let next = project_key.into();
+        self.project_scope_pinned = true;
         if self.active_project_key == next {
             return;
         }
@@ -356,8 +363,13 @@ impl WebPreviewManager {
             frame_generation: 0,
             awaiting_nav_frame: true,
         });
-        self.active_project_key = project_id.to_string();
-        self.active = Some(self.sessions.len() - 1);
+        let new_idx = self.sessions.len() - 1;
+        if !self.project_scope_pinned {
+            self.active_project_key = project_id.to_string();
+        }
+        if self.active_project_key == project_id {
+            self.active = Some(new_idx);
+        }
         self.last_active_by_project
             .insert(project_id.to_string(), preview_id.clone());
         Ok(preview_id)
@@ -671,6 +683,7 @@ impl WebPreviewManager {
             return;
         }
         let removed = self.sessions.remove(idx);
+        let removed_project = removed.state.project_id.clone();
         self.desktop_logical_sizes.remove(&removed.state.preview_id);
         if let Some(proc) = self.process.as_mut() {
             let _ = proc.send(&BrowserEngineCommand::CloseSession {
@@ -679,6 +692,7 @@ impl WebPreviewManager {
         }
         if self.sessions.is_empty() {
             self.active = None;
+            self.last_active_by_project.clear();
             self.mapped_readers.clear();
             // Tear down sidecar cleanly when no preview remains open.
             self.process.take();
@@ -698,6 +712,15 @@ impl WebPreviewManager {
                     _ => vis.last().copied(),
                 }
             };
+            let proj_remaining = self.session_indices_for_project(&removed_project);
+            if let Some(&last_idx) = proj_remaining.last() {
+                self.last_active_by_project.insert(
+                    removed_project,
+                    self.sessions[last_idx].state.preview_id.clone(),
+                );
+            } else {
+                self.last_active_by_project.remove(&removed_project);
+            }
             if let Some(cur) = self.active_session() {
                 self.last_active_by_project.insert(
                     self.active_project_key.clone(),
@@ -974,6 +997,15 @@ impl WebPreviewManager {
         req: PreviewAgentRequest,
         expected_origin: Option<&str>,
     ) -> PreviewAgentResponse {
+        self.handle_agent_request_for_project(req, None, expected_origin)
+    }
+
+    pub fn handle_agent_request_for_project(
+        &mut self,
+        req: PreviewAgentRequest,
+        project_scope: Option<&str>,
+        expected_origin: Option<&str>,
+    ) -> PreviewAgentResponse {
         if let Some(exp_raw) = expected_origin.map(str::trim).filter(|s| !s.is_empty())
             && !matches!(
                 req,
@@ -1000,7 +1032,7 @@ impl WebPreviewManager {
                 | PreviewAgentRequest::Handoff { preview_id, .. } => preview_id.as_deref(),
                 PreviewAgentRequest::Open { .. } | PreviewAgentRequest::Close { .. } => None,
             };
-            if let Ok(resolved) = self.resolve_id(pid)
+            if let Ok(resolved) = self.resolve_id_for_project(pid, project_scope)
                 && let Some(session) = self.session_by_id(&resolved)
             {
                 let cur =
@@ -1022,15 +1054,18 @@ impl WebPreviewManager {
                 project_id,
                 clear_errors,
             } => {
+                let explicit_project = project_id.as_deref().or(project_scope);
                 let target_id = if let Some(id) = preview_id
-                    && self.session_by_id(&id).is_some()
+                    && self
+                        .session_by_id(&id)
+                        .is_some_and(|s| explicit_project.is_none_or(|p| s.state.project_id == p))
                 {
                     if let Err(err) = self.navigate(&id, &url) {
                         return PreviewAgentResponse::err(err);
                     }
                     id
                 } else {
-                    match self.open_preview(project_id.as_deref().unwrap_or("default"), &url) {
+                    match self.open_preview(explicit_project.unwrap_or("default"), &url) {
                         Ok(id) => id,
                         Err(err) => return PreviewAgentResponse::err(err),
                     }
@@ -1045,7 +1080,7 @@ impl WebPreviewManager {
                 preview_id,
                 clear_errors,
             } => {
-                let id = match self.resolve_id(preview_id.as_deref()) {
+                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
@@ -1062,7 +1097,7 @@ impl WebPreviewManager {
                 preview_id,
                 clear_errors,
             } => {
-                let id = match self.resolve_id(preview_id.as_deref()) {
+                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
@@ -1077,7 +1112,7 @@ impl WebPreviewManager {
                 viewport,
                 preview_id,
             } => {
-                let id = match self.resolve_id(preview_id.as_deref()) {
+                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
@@ -1089,7 +1124,7 @@ impl WebPreviewManager {
                 self.status_response(&id)
             }
             PreviewAgentRequest::Close { preview_id } => {
-                let id = match self.resolve_id(preview_id.as_deref()) {
+                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
@@ -1104,7 +1139,7 @@ impl WebPreviewManager {
                 format,
                 preview_id,
             } => {
-                let id = match self.resolve_id(preview_id.as_deref()) {
+                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
@@ -1148,6 +1183,7 @@ impl WebPreviewManager {
                 preview_id,
             } => self.agent_dom_action(
                 preview_id.as_deref(),
+                project_scope,
                 PreviewDomAction::Snapshot {
                     interactive,
                     compact,
@@ -1158,13 +1194,18 @@ impl WebPreviewManager {
             PreviewAgentRequest::Click {
                 selector,
                 preview_id,
-            } => self.agent_dom_action(preview_id.as_deref(), PreviewDomAction::Click { selector }),
+            } => self.agent_dom_action(
+                preview_id.as_deref(),
+                project_scope,
+                PreviewDomAction::Click { selector },
+            ),
             PreviewAgentRequest::Fill {
                 selector,
                 text,
                 preview_id,
             } => self.agent_dom_action(
                 preview_id.as_deref(),
+                project_scope,
                 PreviewDomAction::Fill { selector, text },
             ),
             PreviewAgentRequest::Type {
@@ -1173,6 +1214,7 @@ impl WebPreviewManager {
                 preview_id,
             } => self.agent_dom_action(
                 preview_id.as_deref(),
+                project_scope,
                 PreviewDomAction::Type { selector, text },
             ),
             PreviewAgentRequest::Press {
@@ -1181,6 +1223,7 @@ impl WebPreviewManager {
                 preview_id,
             } => self.agent_dom_action(
                 preview_id.as_deref(),
+                project_scope,
                 PreviewDomAction::Press { key, selector },
             ),
             PreviewAgentRequest::Wait {
@@ -1190,6 +1233,7 @@ impl WebPreviewManager {
                 preview_id,
             } => self.agent_dom_action(
                 preview_id.as_deref(),
+                project_scope,
                 PreviewDomAction::Wait { ms, selector, text },
             ),
             PreviewAgentRequest::Get {
@@ -1198,6 +1242,7 @@ impl WebPreviewManager {
                 preview_id,
             } => self.agent_dom_action(
                 preview_id.as_deref(),
+                project_scope,
                 PreviewDomAction::Get { property, selector },
             ),
             PreviewAgentRequest::Scroll {
@@ -1207,6 +1252,7 @@ impl WebPreviewManager {
                 preview_id,
             } => self.agent_dom_action(
                 preview_id.as_deref(),
+                project_scope,
                 PreviewDomAction::Scroll {
                     direction,
                     amount,
@@ -1216,9 +1262,13 @@ impl WebPreviewManager {
             PreviewAgentRequest::Hover {
                 selector,
                 preview_id,
-            } => self.agent_dom_action(preview_id.as_deref(), PreviewDomAction::Hover { selector }),
+            } => self.agent_dom_action(
+                preview_id.as_deref(),
+                project_scope,
+                PreviewDomAction::Hover { selector },
+            ),
             PreviewAgentRequest::Back { preview_id } => {
-                let id = match self.resolve_id(preview_id.as_deref()) {
+                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
@@ -1229,7 +1279,7 @@ impl WebPreviewManager {
                 self.status_response(&id)
             }
             PreviewAgentRequest::Forward { preview_id } => {
-                let id = match self.resolve_id(preview_id.as_deref()) {
+                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
@@ -1244,7 +1294,7 @@ impl WebPreviewManager {
                 clear,
                 preview_id,
             } => {
-                let id = match self.resolve_id(preview_id.as_deref()) {
+                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
@@ -1272,7 +1322,7 @@ impl WebPreviewManager {
                 resp
             }
             PreviewAgentRequest::Handoff { reason, preview_id } => {
-                let id = match self.resolve_id(preview_id.as_deref()) {
+                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
@@ -1424,9 +1474,10 @@ impl WebPreviewManager {
     fn agent_dom_action(
         &mut self,
         preview_id: Option<&str>,
+        project_scope: Option<&str>,
         action: PreviewDomAction,
     ) -> PreviewAgentResponse {
-        let id = match self.resolve_id(preview_id) {
+        let id = match self.resolve_id_for_project(preview_id, project_scope) {
             Ok(id) => id,
             Err(err) => return PreviewAgentResponse::err(err),
         };
@@ -1647,14 +1698,36 @@ impl WebPreviewManager {
         }
     }
 
-    fn resolve_id(&self, preview_id: Option<&str>) -> Result<String, String> {
+    fn resolve_id_for_project(
+        &self,
+        preview_id: Option<&str>,
+        project_scope: Option<&str>,
+    ) -> Result<String, String> {
         if let Some(id) = preview_id
             && !id.trim().is_empty()
         {
-            if self.session_by_id(id).is_some() {
+            if let Some(session) = self.session_by_id(id) {
+                if let Some(proj) = project_scope
+                    && session.state.project_id != proj
+                {
+                    return Err(format!("Preview {id} belongs to another project"));
+                }
                 return Ok(id.to_string());
             }
             return Err(format!("Preview not found: {id}"));
+        }
+        if let Some(proj) = project_scope {
+            if let Some(remembered) = self.last_active_by_project.get(proj)
+                && self
+                    .session_by_id(remembered)
+                    .is_some_and(|s| s.state.project_id == proj)
+            {
+                return Ok(remembered.clone());
+            }
+            if let Some(&last_idx) = self.session_indices_for_project(proj).last() {
+                return Ok(self.sessions[last_idx].state.preview_id.clone());
+            }
+            return Err("No active Web Preview session for this project".to_string());
         }
         self.active_session()
             .map(|s| s.state.preview_id.clone())

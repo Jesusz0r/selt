@@ -11,6 +11,7 @@ use selt_editor::model::EditorContent;
 use selt_editor::tabs::EditorState;
 use selt_runtime::workspace::WorkspaceManager;
 
+use crate::activity_pane::ActivityTab;
 use crate::app::{ActivePane, AppState};
 use crate::explorer_content::ExplorerContentState;
 use crate::explorer_kbd::ExplorerKbdState;
@@ -23,6 +24,12 @@ pub(crate) struct ProjectUiState {
     pub(crate) show_explorer: bool,
     pub(crate) show_editor: bool,
     pub(crate) show_preview: bool,
+    pub(crate) review_open: bool,
+    pub(crate) checks_open: bool,
+    pub(crate) worldlines_open: bool,
+    pub(crate) plan_board_open: bool,
+    pub(crate) activity_tab: ActivityTab,
+    pub(crate) activity_expanded: Option<bool>,
     pub(crate) expanded_dirs: HashSet<String>,
     pub(crate) explorer_filter: TextEdit,
     pub(crate) explorer_kbd: ExplorerKbdState,
@@ -39,6 +46,12 @@ impl Default for ProjectUiState {
             show_explorer: false,
             show_editor: false,
             show_preview: false,
+            review_open: false,
+            checks_open: false,
+            worldlines_open: false,
+            plan_board_open: false,
+            activity_tab: ActivityTab::default(),
+            activity_expanded: None,
             expanded_dirs: HashSet::new(),
             explorer_filter: TextEdit::new(""),
             explorer_kbd: ExplorerKbdState::default(),
@@ -90,12 +103,17 @@ impl AppState {
     pub(crate) fn select_project_index(&mut self, idx: usize) {
         if self.workspace.set_active(idx) {
             self.swap_editor_for_active_project();
-            self.close_review_pane();
-            self.plan_board_ui.tasks.clear();
             self.refresh_detected_verify_command();
             self.refresh_active_branch();
             self.refresh_tree();
+            self.refresh_project_permissions();
             crate::terminal_chooser::sync_terminals_for_active_project(self);
+            if self.review_ui.open {
+                self.refresh_review_hunks();
+            }
+            if self.plan_board_ui.open {
+                self.refresh_plan_board();
+            }
             self.persist_preferences_if_healthy();
         }
     }
@@ -104,8 +122,6 @@ impl AppState {
         self.workspace.clear_active();
         self.swap_editor_for_active_project();
         self.show_explorer = false;
-        self.close_review_pane();
-        self.plan_board_ui.tasks.clear();
         self.active_branch = None;
         self.cached_tree.clear();
         self.terminals.set_active_project(GENERAL_WORKSPACE_KEY);
@@ -183,6 +199,21 @@ impl AppState {
             show_explorer: std::mem::replace(&mut self.show_explorer, next_ui.show_explorer),
             show_editor: std::mem::replace(&mut self.show_editor, next_ui.show_editor),
             show_preview: std::mem::replace(&mut self.show_preview, next_ui.show_preview),
+            review_open: std::mem::replace(&mut self.review_ui.open, next_ui.review_open),
+            checks_open: std::mem::replace(&mut self.checks_ui.open, next_ui.checks_open),
+            worldlines_open: std::mem::replace(
+                &mut self.worldlines_ui.open,
+                next_ui.worldlines_open,
+            ),
+            plan_board_open: std::mem::replace(
+                &mut self.plan_board_ui.open,
+                next_ui.plan_board_open,
+            ),
+            activity_tab: std::mem::replace(&mut self.activity_ui.tab, next_ui.activity_tab),
+            activity_expanded: std::mem::replace(
+                &mut self.activity_ui.expanded,
+                next_ui.activity_expanded,
+            ),
             expanded_dirs: std::mem::replace(&mut self.expanded_dirs, next_ui.expanded_dirs),
             explorer_filter: std::mem::replace(&mut self.explorer_filter, next_ui.explorer_filter),
             explorer_kbd: std::mem::replace(&mut self.explorer_kbd, next_ui.explorer_kbd),
@@ -208,6 +239,14 @@ impl AppState {
             ),
         };
         self.project_ui.insert(prev_key, prev_ui);
+        self.review_ui.terminal_id = None;
+        self.review_ui.active_path = None;
+        self.review_ui.snapshot_view = None;
+        self.review_ui.cached_hunks.clear();
+        self.plan_board_ui.tasks.clear();
+        self.timeline_ui.selected_seq = None;
+        self.timeline_ui.replaying = false;
+        self.activity_ui.confirm_clear_files = false;
         self.new_entry_kind = None;
         self.rename_target = None;
         self.pending_delete = None;
@@ -603,6 +642,12 @@ impl AppState {
                 self.show_explorer = false;
                 self.show_editor = false;
                 self.show_preview = false;
+                self.review_ui.open = false;
+                self.checks_ui.open = false;
+                self.worldlines_ui.open = false;
+                self.plan_board_ui.open = false;
+                self.activity_ui.tab = ActivityTab::default();
+                self.activity_ui.expanded = None;
                 self.expanded_dirs.clear();
                 self.explorer_filter = TextEdit::new("");
                 self.explorer_kbd.reset();

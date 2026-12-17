@@ -557,3 +557,83 @@ fn new_terminal_from_chooser_and_unfocused_typing_focus_terminal_viewport() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
 }
+
+#[test]
+fn background_agent_edits_previews_and_panels_stay_isolated_per_project() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("bg-iso-data");
+    let proj_a = temp_dir("bg-iso-a");
+    let proj_b = temp_dir("bg-iso-b");
+    fs::write(proj_a.join("README.md"), "alpha\n").unwrap();
+    fs::write(proj_b.join("README.md"), "beta\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_a).unwrap();
+    let key_a = state.active_project_key();
+    let term_a = state.terminals.seed_demo_tab("Agent A", b"a");
+    // Open Checks pane & seed a preview belonging to project A.
+    state.checks_ui.open = true;
+    state
+        .previews
+        .seed_demo_preview(&key_a, "http://localhost:3001", "App A");
+
+    // Switch to project B: Checks pane and project A's preview must NOT bleed into B.
+    state.open_project_dir(&proj_b).unwrap();
+    let key_b = state.active_project_key();
+    assert_ne!(key_a, key_b);
+    let _term_b = state.terminals.seed_demo_tab("Agent B", b"b");
+    assert!(!state.checks_ui.open);
+    assert!(!state.show_preview);
+    assert!(!state.show_editor);
+    assert!(state.previews.visible_session_indices().is_empty());
+
+    // Background agent in project A edits relative `README.md`: must open in A's editor, NOT B's.
+    state
+        .terminals
+        .queue_edited_path_for(term_a, std::path::PathBuf::from("README.md"));
+    state.apply_agent_edited_paths();
+    assert!(
+        !state.show_editor && state.editor.tabs.is_empty(),
+        "background agent edit in project A must not open project B's README.md"
+    );
+
+    // Background agent in project A issues a preview command with projectId=key_a:
+    // must NOT flip show_preview on project B or hijack previews.active_project_key.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "preview",
+            "action": "status",
+            "projectId": key_a,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(
+        resp.ok,
+        "scoped preview status must succeed: {:?}",
+        resp.error
+    );
+    assert!(
+        !state.show_preview,
+        "background project A preview activity must not show preview on project B"
+    );
+    assert_eq!(state.previews.active_project_key(), key_b);
+    assert!(state.previews.visible_session_indices().is_empty());
+
+    // Switching back to project A reveals its own auto-opened README.md, Checks panel, and preview.
+    state.select_project_index(0);
+    assert!(state.checks_ui.open);
+    assert!(state.show_preview);
+    assert!(state.show_editor);
+    assert_eq!(state.editor.tabs.len(), 1);
+    assert_eq!(state.editor.tabs[0].rel_path, "README.md");
+    assert_eq!(state.previews.visible_session_indices().len(), 1);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_a);
+    let _ = fs::remove_dir_all(&proj_b);
+}

@@ -235,6 +235,12 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
     let mut cmd = Map::new();
     cmd.insert("type".into(), json!("preview"));
     cmd.insert("action".into(), json!(action));
+    if let Ok(project_key) = std::env::var("SELT_PROJECT_KEY") {
+        let trimmed = project_key.trim();
+        if !trimmed.is_empty() {
+            cmd.insert("projectId".into(), json!(trimmed));
+        }
+    }
     insert_opt_str(&mut cmd, "previewId", preview_id);
     if let Some(raw_exp) = expected_origin {
         let norm_exp = normalize_preview_origin_rule(&raw_exp)

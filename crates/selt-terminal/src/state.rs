@@ -83,7 +83,7 @@ pub struct TerminalManager {
     pub activity: ActivityReducer,
     last_active_by_project: HashMap<String, String>,
     restored_projects: HashSet<String>,
-    pending_edited_paths: Vec<PathBuf>,
+    pending_edited_paths: Vec<(String, PathBuf)>,
     pending_sidecar_events: Vec<SidecarEvent>,
     pub(crate) last_viewport_px: Option<(f32, f32)>,
     pending_resize_px: Option<(f32, f32)>,
@@ -244,12 +244,20 @@ impl TerminalManager {
         Ok(id)
     }
 
-    pub fn take_edited_paths(&mut self) -> Vec<PathBuf> {
+    pub fn take_edited_paths(&mut self) -> Vec<(String, PathBuf)> {
         std::mem::take(&mut self.pending_edited_paths)
     }
 
     pub fn queue_edited_path(&mut self, path: PathBuf) {
-        self.pending_edited_paths.push(path);
+        let tid = self.active_tab().map(|t| t.id.clone()).unwrap_or_default();
+        self.queue_edited_path_for(tid, path);
+    }
+
+    pub fn queue_edited_path_for(&mut self, terminal_id: String, path: PathBuf) {
+        let entry = (terminal_id, path);
+        if !self.pending_edited_paths.contains(&entry) {
+            self.pending_edited_paths.push(entry);
+        }
     }
 
     pub fn spawn_shell(&mut self, cwd: PathBuf) -> Result<String, String> {
@@ -675,9 +683,7 @@ impl TerminalManager {
                     && matches!(name.as_str(), "edit" | "edit_file" | "write_file")
                 {
                     let pb = PathBuf::from(p);
-                    if !self.pending_edited_paths.contains(&pb) {
-                        self.pending_edited_paths.push(pb);
-                    }
+                    self.queue_edited_path_for(ev.terminal_id.clone(), pb);
                 }
                 self.activity.apply_sidecar_event(&ev);
                 self.pending_sidecar_events.push(ev);

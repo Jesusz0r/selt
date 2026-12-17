@@ -180,6 +180,8 @@ impl AppState {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("events"));
+        let mut previews = WebPreviewManager::new(Some(data_dir.join("preview-shots")));
+        previews.set_active_project(GENERAL_WORKSPACE_KEY);
         Self {
             prefs,
             workspace,
@@ -218,7 +220,7 @@ impl AppState {
             rename_input: TextEdit::new(""),
             pending_delete: None,
             palette: PaletteState::default(),
-            previews: WebPreviewManager::new(Some(data_dir.join("preview-shots"))),
+            previews,
             preview_pixels: HashMap::new(),
             preview_synced_gen: HashMap::new(),
             preview_synced_url: None,

@@ -773,13 +773,28 @@ impl AppState {
         if edited.is_empty() {
             return;
         }
-        let Some(root) = self.active_root() else {
-            return;
-        };
-        let canon_root = std::fs::canonicalize(&root).unwrap_or(root.clone());
+        let active_key = self.active_project_key();
+        let active_root = self.active_root();
         let mut refreshed_tree = false;
 
-        for raw_path in edited {
+        for (terminal_id, raw_path) in edited {
+            let owner_proj = if terminal_id.is_empty() {
+                active_root
+                    .as_ref()
+                    .map(|r| (active_key.clone(), r.clone()))
+            } else if let Some(tab) = self.terminals.tabs.iter().find(|t| t.id == terminal_id) {
+                self.workspace
+                    .projects()
+                    .iter()
+                    .find(|p| p.storage_key == tab.project_key)
+                    .map(|p| (p.storage_key.clone(), p.root.clone()))
+            } else {
+                None
+            };
+            let Some((owner_key, root)) = owner_proj else {
+                continue;
+            };
+            let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
             let abs = if raw_path.is_absolute() {
                 raw_path
             } else {
@@ -796,17 +811,29 @@ impl AppState {
             if rel.is_empty() || !canon_file.is_file() {
                 continue;
             }
-            refreshed_tree = true;
-            if let Some(tab) = self.editor.tabs.iter().find(|t| t.rel_path == rel) {
-                if !tab.dirty
-                    && let Ok(text) = WorkspaceManager::read_text_file(&root, &rel)
-                {
-                    self.editor.apply_disk_change(&rel, &text);
+            if owner_key == active_key {
+                refreshed_tree = true;
+                if let Some(tab) = self.editor.tabs.iter().find(|t| t.rel_path == rel) {
+                    if !tab.dirty
+                        && let Ok(text) = WorkspaceManager::read_text_file(&root, &rel)
+                    {
+                        self.editor.apply_disk_change(&rel, &text);
+                    }
+                } else if self.prefs.auto_open_agent_files {
+                    self.open_file(&rel, true);
                 }
-            } else if self.prefs.auto_open_agent_files {
-                self.open_file(&rel, true);
+                self.mark_plan_progress_for_path(&rel);
+            } else if let Ok(text) = WorkspaceManager::read_text_file(&root, &rel) {
+                let bg_editor = self.project_editors.entry(owner_key.clone()).or_default();
+                if let Some(tab) = bg_editor.tabs.iter().find(|t| t.rel_path == rel) {
+                    if !tab.dirty {
+                        bg_editor.apply_disk_change(&rel, &text);
+                    }
+                } else if self.prefs.auto_open_agent_files {
+                    bg_editor.open_text(&rel, &text, true);
+                    self.project_ui.entry(owner_key).or_default().show_editor = true;
+                }
             }
-            self.mark_plan_progress_for_path(&rel);
         }
         if refreshed_tree {
             self.refresh_tree();
