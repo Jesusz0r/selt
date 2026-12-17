@@ -608,7 +608,11 @@ fn pair_card(
                 )
                 .child(action_pill(
                     format!("worldline-evidence-btn-{idx}"),
-                    if evaluating { "Evaluating…" } else { "Evidence" },
+                    if evaluating {
+                        "Evaluating…"
+                    } else {
+                        "Evidence"
+                    },
                     ButtonStyle::Ghost,
                     p,
                     move |s| {

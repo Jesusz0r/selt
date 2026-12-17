@@ -96,8 +96,7 @@ impl AppState {
             if let Some(cached) = store.load(&id, profile) {
                 self.worldlines_ui.evidence_by_cmp.insert(id, cached);
             } else if let Some(prev) = self.worldlines_ui.evidence_by_cmp.get(&id).cloned() {
-                let reranked =
-                    rank_candidates(&id, profile, prev.candidate_a, prev.candidate_b);
+                let reranked = rank_candidates(&id, profile, prev.candidate_a, prev.candidate_b);
                 self.worldlines_ui.evidence_by_cmp.insert(id, reranked);
             }
         }

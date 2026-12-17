@@ -96,8 +96,7 @@ impl AppState {
             match raw_port.parse::<u16>() {
                 Ok(p) if p == 0 || p >= 1024 => p,
                 _ => {
-                    self.status_message =
-                        Some("Invalid port: enter 0 (auto) or 1024–65535".into());
+                    self.status_message = Some("Invalid port: enter 0 (auto) or 1024–65535".into());
                     return;
                 }
             }

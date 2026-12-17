@@ -573,10 +573,7 @@ fn setup_app(state: &mut AppState, waker: Waker) {
 fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     let mut changed = state.poll_background();
     if state.timeline_ui.replaying {
-        tx.wake_after_key(
-            rune::WakeKey::new(1),
-            std::time::Duration::from_millis(200),
-        );
+        tx.wake_after_key(rune::WakeKey::new(1), std::time::Duration::from_millis(200));
     }
     if let Some(tid) = selt_runtime::os_notify::drain_clicked_notification_terminals()
         .into_iter()

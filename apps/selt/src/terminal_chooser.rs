@@ -577,46 +577,47 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
             },
         );
     if !is_missing_cli {
-        item = item.hover(p.bg_hover).on_press(move |s: &mut AppState, tx: &mut Tx| {
-            launch_terminal_choice(s, owned.clone());
-            s.focus_terminal_if_visible(tx);
-        });
+        item = item
+            .hover(p.bg_hover)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                launch_terminal_choice(s, owned.clone());
+                s.focus_terminal_if_visible(tx);
+            });
     }
-    item
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(choice.label.clone())
-                        .font(TextStyle::new(12.5, 600.0))
-                        .color(label_color)
-                        .truncate()
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(choice.description.clone())
-                        .font(TextStyle::new(11.0, 400.0))
-                        .color(p.text_dim)
-                        .truncate()
-                        .a11y_hidden(),
-                ),
-        )
-        .child(
-            el().h(20.0)
-                .px(7.0)
-                .center()
-                .radius(radius::SM)
-                .fill(badge_bg)
-                .border(1.0, if is_agent { p.accent } else { p.border })
-                .child(
-                    text(choice.badge)
-                        .font(TextStyle::new(10.5, 500.0).mono())
-                        .color(badge_fg)
-                        .a11y_hidden(),
-                ),
-        )
+    item.child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                text(choice.label.clone())
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(label_color)
+                    .truncate()
+                    .a11y_hidden(),
+            )
+            .child(
+                text(choice.description.clone())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(p.text_dim)
+                    .truncate()
+                    .a11y_hidden(),
+            ),
+    )
+    .child(
+        el().h(20.0)
+            .px(7.0)
+            .center()
+            .radius(radius::SM)
+            .fill(badge_bg)
+            .border(1.0, if is_agent { p.accent } else { p.border })
+            .child(
+                text(choice.badge)
+                    .font(TextStyle::new(10.5, 500.0).mono())
+                    .color(badge_fg)
+                    .a11y_hidden(),
+            ),
+    )
 }
 
 pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Option<El> {

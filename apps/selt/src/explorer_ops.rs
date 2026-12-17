@@ -423,12 +423,7 @@ impl AppState {
         }
     }
 
-    fn remap_open_editor_and_lsp(
-        &mut self,
-        root: &std::path::Path,
-        from_rel: &str,
-        to_rel: &str,
-    ) {
+    fn remap_open_editor_and_lsp(&mut self, root: &std::path::Path, from_rel: &str, to_rel: &str) {
         let prefix = format!("{from_rel}/");
         let affected: Vec<(String, String, String, Option<String>)> = self
             .editor

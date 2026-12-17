@@ -583,11 +583,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
                 on_copy(s, tx);
                 return true;
             }
-            if cfg!(target_os = "macos")
-                && ev.is_command('a')
-                && !ev.mods.shift
-                && !ev.mods.alt
-            {
+            if cfg!(target_os = "macos") && ev.is_command('a') && !ev.mods.shift && !ev.mods.alt {
                 on_select_all(s, tx);
                 return true;
             }

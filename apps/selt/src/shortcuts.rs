@@ -256,11 +256,7 @@ fn is_tui_owned_chord(chord: &str) -> bool {
 /// Returns `true` when `event` matches a default shortcut that the user explicitly
 /// cleared or rebound to another chord, preventing hardcoded native menu accelerators
 /// from firing the old default action.
-pub(crate) fn is_suppressed_default_shortcut(
-    state: &AppState,
-    event: &KeyEvent,
-    tx: &Tx,
-) -> bool {
+pub(crate) fn is_suppressed_default_shortcut(state: &AppState, event: &KeyEvent, tx: &Tx) -> bool {
     for def in COMMAND_DEFINITIONS {
         if !state.prefs.shortcuts.contains_key(def.command) {
             continue;

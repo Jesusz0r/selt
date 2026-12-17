@@ -364,9 +364,7 @@ impl AppState {
             if self.terminals.tabs.is_empty() {
                 crate::terminal_chooser::sync_terminals_for_active_project(self);
             }
-            if !cfg!(test)
-                && self.prefs.companion_enabled
-                && self.mcp_ui.companion.server.is_none()
+            if !cfg!(test) && self.prefs.companion_enabled && self.mcp_ui.companion.server.is_none()
             {
                 self.refresh_companion_status();
                 self.toggle_companion_server();
