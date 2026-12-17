@@ -533,7 +533,7 @@ fn engine_recovers_from_mid_turn_context_overflow_and_drains_steering() {
 }
 
 #[test]
-fn empty_completion_retries_once_without_polluting_history() {
+fn empty_completion_retries_with_recovery_nudge_without_polluting_history() {
     let dir = TempDir::new("empty-response");
     let empty = ModelResponse {
         blocks: vec![json!({"type":"text", "text":"  "})],
@@ -542,16 +542,24 @@ fn empty_completion_retries_once_without_polluting_history() {
     };
     let transport = OverflowAndSteerTransport {
         outcomes: Mutex::new(VecDeque::from([
+            // First run: two consecutive empty responses recover on attempt 3 with request-only nudge.
             Ok(empty.clone()),
+            Ok(ModelResponse {
+                blocks: vec![json!({"type":"thinking", "thinking":"reasoning only"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }),
             Ok(ModelResponse {
                 blocks: vec![json!({"type":"text", "text":"Done."})],
                 ..empty.clone()
             }),
+            // Second run: three consecutive empties exhaust the 2-retry budget and fail closed.
             Ok(ModelResponse {
                 blocks: vec![],
                 stop_reason: StopReason::MaxTokens,
                 ..empty.clone()
             }),
+            Ok(empty.clone()),
             Ok(empty),
         ])),
         seen_turns: Mutex::new(Vec::new()),
@@ -559,11 +567,12 @@ fn empty_completion_retries_once_without_polluting_history() {
     let bundle = SessionBundle::new(dir.path().join("sess"));
     let mut engine = test_engine(dir.path().to_path_buf(), bundle.clone(), transport);
     let first = engine.run_prompt("first", None, &mut |_| {}).unwrap();
-    assert_eq!(first.turns, 2);
+    assert_eq!(first.turns, 3);
+    assert_eq!(first.status, "success");
     assert_eq!(first.final_text, "Done.");
     assert_eq!(bundle.replay(None).unwrap().messages.len(), 2);
     let second = engine.run_prompt("second", None, &mut |_| {}).unwrap();
-    assert_eq!(second.turns, 2);
+    assert_eq!(second.turns, 3);
     assert_eq!(second.status, "failure");
     assert_eq!(second.critical_class.as_deref(), Some("empty-response"));
 }

@@ -14,8 +14,9 @@ use crate::cache::{CacheFlipTally, CacheUsageTracker, attribute_cache_miss};
 use crate::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
 use crate::catalog::CatalogRouteHints;
 use crate::engine_compaction::{
-    CompactionCtx, StreamTurnCtx, format_turn_meter_full, history_has_pending_server_tools,
-    pre_request_compact_with_summarizer, stream_turn_with_overflow_recovery,
+    CompactionCtx, IncompleteRetryKind, StreamTurnCtx, format_turn_meter_full,
+    history_has_pending_server_tools, pre_request_compact_with_summarizer,
+    stream_turn_with_overflow_recovery,
 };
 use crate::engine_runtime::{compute_main_turn_cost, summarize_evicted_with_transport};
 use crate::engine_subagents::{
@@ -368,8 +369,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut steer_count = 0usize;
         let mut last_billed: Option<u64> = self.last_billed_input;
         let mut followed_revision = false;
-        let mut retried_incomplete = false;
-        let mut retry_intent_at = None;
+        let mut consecutive_incomplete_retries: u8 = 0;
+        let mut total_incomplete_retries: u8 = 0;
+        let mut retry_recovery_at: Option<(u64, IncompleteRetryKind)> = None;
         let system_tokens = (self.system.len() as u64).div_ceil(3);
         let tool_schema_tokens = (serde_json::to_string(&wire_tools)
             .map(|s| s.len() as u64)
@@ -430,14 +432,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
             };
             followed_revision =
                 pre_request_compact_with_summarizer(&mut compact_ctx, Some(&mut summarizer))?;
-            let retry_intent = retry_intent_at.take().is_some_and(|seq| {
+            let retry_recovery = retry_recovery_at.take().and_then(|(seq, kind)| {
                 compact_ctx
                     .history
                     .last()
                     .is_some_and(|msg| msg.sseq == seq)
+                    .then_some(kind)
             });
             let stream_ctx = StreamTurnCtx {
-                retry_intent,
+                retry_recovery,
                 transport: &self.transport,
                 provider: self.config.provider,
                 protocol,
@@ -500,7 +503,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 Some(self.config.permission_mode.as_str()),
             );
 
-            // One recovery budget per run, even if the failure alternates between kinds.
+            // Bounded recovery for text-only empty/intent-only attempts.
+            // Resets consecutive budget after any productive turn; capped globally per run.
             if !history_has_pending_server_tools(&self.history)
                 && let Some((reason, text)) = crate::engine_completion::incomplete_attempt(
                     &response,
@@ -508,9 +512,19 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     self.config.plan_mode,
                 )
             {
+                const MAX_EMPTY_RETRIES: u8 = 2;
+                const MAX_INTENT_RETRIES: u8 = 1;
+                const MAX_RUN_INCOMPLETE_RETRIES: u8 = 4;
+                let limit = if reason == "empty-response" {
+                    MAX_EMPTY_RETRIES
+                } else {
+                    MAX_INTENT_RETRIES
+                };
                 let superseded =
                     !self.steering.is_empty() || self.config.cancel.load(Ordering::Relaxed);
-                let exhausted = retried_incomplete && !superseded;
+                let exhausted = !superseded
+                    && (consecutive_incomplete_retries >= limit
+                        || total_incomplete_retries >= MAX_RUN_INCOMPLETE_RETRIES);
                 self.record_turn_trace(
                     exhausted,
                     if exhausted { "failure" } else { "attempt" },
@@ -533,12 +547,20 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         run_started,
                     );
                 }
-                retried_incomplete = true;
-                if reason == "intent-only" {
-                    retry_intent_at = self.history.last().map(|msg| msg.sseq);
-                }
+                consecutive_incomplete_retries += 1;
+                total_incomplete_retries += 1;
+                let kind = if reason == "intent-only" {
+                    IncompleteRetryKind::IntentOnly
+                } else {
+                    IncompleteRetryKind::EmptyResponse
+                };
+                retry_recovery_at = self.history.last().map(|msg| (msg.sseq, kind));
+                on_event(EngineEvent::StallRecovery(format!(
+                    "Empty/incomplete turn ({reason}); retrying ({consecutive_incomplete_retries}/{limit})…"
+                )));
                 continue;
             }
+            consecutive_incomplete_retries = 0;
 
             let asst_sseq = self.alloc_seq();
             let asst_msg = ReplayMessage {

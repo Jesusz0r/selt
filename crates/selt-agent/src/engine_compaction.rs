@@ -325,8 +325,14 @@ pub fn format_turn_meter_full(
     line
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompleteRetryKind {
+    EmptyResponse,
+    IntentOnly,
+}
+
 pub struct StreamTurnCtx<'a, T: crate::protocol::client::ProviderTransport> {
-    pub retry_intent: bool,
+    pub retry_recovery: Option<IncompleteRetryKind>,
     pub transport: &'a T,
     pub provider: crate::providers::ProviderId,
     pub protocol: crate::providers::ProviderProtocol,
@@ -357,11 +363,19 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
             compact_ctx.history,
             compact_ctx.overlays.entries(),
         );
-        if stream_ctx.retry_intent {
+        if let Some(kind) = stream_ctx.retry_recovery {
             // Request-only: never store engine guidance as a user instruction.
+            let guidance = match kind {
+                IncompleteRetryKind::IntentOnly => {
+                    "[Recovery] Instead of announcing work, take the next authorized step or give the answer or blocker. No new permissions."
+                }
+                IncompleteRetryKind::EmptyResponse => {
+                    "[Recovery] Your previous turn produced no visible text or tool call. Execute the next authorized tool call or reply concisely with your result or blocker. No new permissions."
+                }
+            };
             projected.messages.push(crate::projection::WireMessage {
                 role: MessageRole::User,
-                content: Value::String("[Recovery] Instead of announcing work, take the next authorized step or give the answer or blocker. No new permissions.".into()),
+                content: Value::String(guidance.into()),
             });
         }
         let cache_flags = crate::cache_policy::resolve_route_cache_flags(
