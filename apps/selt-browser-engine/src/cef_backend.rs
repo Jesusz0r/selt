@@ -47,6 +47,9 @@ fn spawn_browser_for_session(
     browser_gen: u64,
     mut req_ctx: RequestContext,
 ) {
+    #[cfg(target_os = "linux")]
+    let window_info = WindowInfo::default().set_as_windowless(0);
+    #[cfg(not(target_os = "linux"))]
     let window_info = WindowInfo::default().set_as_windowless(std::ptr::null_mut());
     let mut client = SeltClient::new(preview_id.to_string(), browser_gen, Arc::clone(shared));
     let browser_settings = BrowserSettings {
@@ -844,6 +847,7 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
     let _ = std::fs::create_dir_all(&raw_cache_dir);
     let root_cache_dir = raw_cache_dir.canonicalize().unwrap_or(raw_cache_dir);
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut settings = Settings {
         no_sandbox: 1,
         windowless_rendering_enabled: 1,

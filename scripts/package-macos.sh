@@ -257,7 +257,20 @@ if [[ "$NO_DMG" -eq 0 ]]; then
     trap 'rm -rf "$STAGING_DIR"' EXIT
     cp -R "$APP_DIR" "$STAGING_DIR/Selt.app"
     ln -s /Applications "$STAGING_DIR/Applications"
-    hdiutil create -volname "Selt" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+    dmg_ok=0
+    for attempt in 1 2 3 4 5; do
+        rm -f "$DMG_PATH"
+        if hdiutil create -volname "Selt" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null; then
+            dmg_ok=1
+            break
+        fi
+        echo "hdiutil create failed on attempt ${attempt}/5; retrying..." >&2
+        sleep "$((attempt * 3))"
+    done
+    if [[ "$dmg_ok" -ne 1 ]]; then
+        echo "hdiutil create failed after 5 attempts" >&2
+        exit 1
+    fi
 
     if [[ -n "${CSC_NAME:-}" ]]; then
         codesign --force --timestamp --sign "$CSC_NAME" "$DMG_PATH"
