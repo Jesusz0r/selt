@@ -56,24 +56,75 @@ impl AppState {
         self.status_message = Some(format!("Accepted {count} modified file(s)"));
     }
 
-    pub(crate) fn activity_clear_files_step(&mut self) {
+    pub(crate) fn activity_revert_all_files_step(&mut self) {
         let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) else {
             return;
         };
-        if self.timeline.modified_count(&tid) == 0 {
+        let files: Vec<String> = self
+            .timeline
+            .modified_files(&tid)
+            .into_iter()
+            .map(|f| f.rel_path.clone())
+            .collect();
+        if files.is_empty() {
             self.activity_ui.confirm_clear_files = false;
             return;
         }
         if !self.activity_ui.confirm_clear_files {
             self.activity_ui.confirm_clear_files = true;
-            self.status_message = Some("Click Clear again to dismiss modified file list".into());
+            self.status_message = Some(format!(
+                "Click Confirm Revert all to restore {} modified file(s) to baseline",
+                files.len()
+            ));
             return;
         }
-        let count = self.timeline.accept_all_files(&tid);
+        let Some(root) = self.active_root() else {
+            self.activity_ui.confirm_clear_files = false;
+            return;
+        };
+        let lease = match self.leases.acquire(&root, "review-revert-all") {
+            Ok(l) => l,
+            Err(err) => {
+                self.activity_ui.confirm_clear_files = false;
+                self.status_message = Some(err.to_string());
+                return;
+            }
+        };
+        let mut reverted = 0usize;
+        let mut failed = 0usize;
+        for rel in files {
+            match self.timeline.revert_file_checked(&tid, &root, &rel, None) {
+                Ok(_) => {
+                    if let Ok(disk_now) =
+                        selt_runtime::workspace::WorkspaceManager::read_text_file(&root, &rel)
+                    {
+                        self.editor.apply_disk_change(&rel, &disk_now);
+                    } else {
+                        self.editor.apply_disk_deleted(&rel);
+                    }
+                    reverted += 1;
+                }
+                Err(_) => {
+                    failed += 1;
+                }
+            }
+        }
+        self.leases.release(&lease);
         self.activity_ui.confirm_clear_files = false;
-        self.review_ui.active_path = None;
+        self.review_ui.active_path = self
+            .timeline
+            .modified_files(&tid)
+            .first()
+            .map(|f| f.rel_path.clone());
+        self.refresh_tree();
         self.refresh_review_hunks();
-        self.status_message = Some(format!("Cleared {count} modified file(s)"));
+        if failed > 0 {
+            self.status_message = Some(format!(
+                "Reverted {reverted} file(s); {failed} could not be reverted"
+            ));
+        } else {
+            self.status_message = Some(format!("Reverted {reverted} modified file(s)"));
+        }
     }
 }
 
@@ -402,10 +453,10 @@ fn render_files_tab(
     p: SeltPalette,
 ) -> El {
     let mono = TextStyle::new(11.5, 500.0).mono();
-    let clear_label = if state.activity_ui.confirm_clear_files {
-        "Confirm Clear"
+    let revert_label = if state.activity_ui.confirm_clear_files {
+        "Confirm Revert all"
     } else {
-        "Clear"
+        "Revert all"
     };
     let mut header = row()
         .w_full()
@@ -427,14 +478,14 @@ fn render_files_tab(
         header = header
             .child(action_pill(
                 "activity-files-clear",
-                clear_label,
+                revert_label,
                 if state.activity_ui.confirm_clear_files {
                     ButtonStyle::Tinted(p.red)
                 } else {
                     ButtonStyle::Ghost
                 },
                 p,
-                |s| s.activity_clear_files_step(),
+                |s| s.activity_revert_all_files_step(),
             ))
             .child(action_pill(
                 "activity-files-accept-all",

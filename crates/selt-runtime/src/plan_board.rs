@@ -242,7 +242,11 @@ pub fn parse_plan_tasks(text: &str, cwd: Option<&Path>) -> Vec<PlanTask> {
         tasks.push(PlanTask {
             text: entry.body,
             paths,
-            state: PlanTaskState::Pending,
+            state: if entry.checked {
+                PlanTaskState::Done
+            } else {
+                PlanTaskState::Pending
+            },
             model,
             worker_id: None,
             claimed: None,

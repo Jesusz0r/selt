@@ -131,6 +131,7 @@ fn note_input<S: 'static>(
     edit: &TextEdit,
     p: SeltPalette,
     get_mut: PreviewEditMutHook<S>,
+    on_submit: PreviewTxHook<S>,
 ) -> El {
     text_input(edit, TextStyle::new(11.5, 400.0))
         .key(key)
@@ -147,6 +148,7 @@ fn note_input<S: 'static>(
         .color(p.text)
         .placeholder(placeholder, p.text_dim)
         .on_edit(move |s: &mut S| get_mut(s))
+        .on_submit(move |s: &mut S, tx: &mut Tx| on_submit(s, tx))
 }
 
 fn map_canvas_point(
@@ -536,6 +538,7 @@ pub fn web_preview_pane<S: 'static>(
                                 props.errors_note_edit,
                                 p,
                                 get_err_note,
+                                on_send_errs.clone(),
                             ))
                             .child(toolbar_btn(
                                 "preview-send-errors",
@@ -630,6 +633,7 @@ pub fn web_preview_pane<S: 'static>(
                                 props.note_edit,
                                 p,
                                 get_note,
+                                on_send.clone(),
                             ))
                             .child(toolbar_btn(
                                 "preview-send-selection",

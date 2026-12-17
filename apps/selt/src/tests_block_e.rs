@@ -261,17 +261,20 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
         Some("src/lib.rs")
     );
 
-    // First click on Clear arms confirmation without clearing.
+    // First click on Revert all arms confirmation without reverting.
     rt.click("activity-files-clear");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.activity_ui.confirm_clear_files);
     assert_eq!(rt.state.timeline.modified_count(&tid), 1);
 
-    // Second click clears modified files.
+    // Second click reverts modified files back to baseline on disk.
     rt.click("activity-files-clear");
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.activity_ui.confirm_clear_files);
     assert_eq!(rt.state.timeline.modified_count(&tid), 0);
+    let reverted_disk = fs::read_to_string(proj_dir.join("src/lib.rs")).unwrap();
+    assert!(reverted_disk.contains("pub fn one() -> i32 { 1 }"));
+    assert!(reverted_disk.contains("pub fn three() -> i32 { 3 }"));
 
     // Checks, Plan & Worldlines tabs live in the terminal footer (not the global status bar).
     assert!(rt.presented("status-plan-btn").is_none());

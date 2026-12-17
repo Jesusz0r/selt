@@ -45,6 +45,8 @@ impl AppState {
             match WorkspaceManager::write_text_file(&root, &rel_path, &content) {
                 Ok(()) => {
                     self.editor.mark_saved(&rel_path, &content);
+                    self.pending_draft_writes
+                        .remove(&format!("{storage_key}::{rel_path}"));
                     let _ = self.drafts.clear_draft(&storage_key, &rel_path);
                     self.lsp.did_save(&root, &rel_path, &language);
                     saved += 1;

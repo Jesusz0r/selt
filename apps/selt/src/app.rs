@@ -613,6 +613,8 @@ impl AppState {
         match write_res {
             Ok(()) => {
                 self.editor.mark_saved(&rel_path, &content);
+                self.pending_draft_writes
+                    .remove(&format!("{storage_key}::{rel_path}"));
                 let _ = self.drafts.clear_draft(&storage_key, &rel_path);
                 self.lsp.did_save(&root, &rel_path, &language);
                 self.status_message = Some(format!("Saved {rel_path}"));

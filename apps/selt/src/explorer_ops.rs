@@ -228,6 +228,8 @@ impl AppState {
                 let closed = self.editor.close_paths_under(&target.rel_path);
                 for (rel_path, language) in closed {
                     if let Some(key) = &storage_key {
+                        self.pending_draft_writes
+                            .remove(&format!("{key}::{rel_path}"));
                         let _ = self.drafts.clear_draft(key, &rel_path);
                     }
                     self.lsp.did_close(&root, &rel_path, &language);

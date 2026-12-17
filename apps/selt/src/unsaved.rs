@@ -421,7 +421,7 @@ impl AppState {
         self.close_project_confirmed(idx);
     }
 
-    pub(crate) fn request_close_window(&mut self, tx: &mut Tx) {
+    pub(crate) fn prompt_unsaved_window_close_if_dirty(&mut self) -> bool {
         let mut dirty = self.editor.dirty_paths();
         for ed in self.project_editors.values() {
             dirty.extend(ed.dirty_paths());
@@ -432,6 +432,13 @@ impl AppState {
                 dirty_paths: dirty,
                 project_index: self.workspace.active_index(),
             });
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn request_close_window(&mut self, tx: &mut Tx) {
+        if self.prompt_unsaved_window_close_if_dirty() {
             return;
         }
         let _ = self.flush_pending_drafts(true);

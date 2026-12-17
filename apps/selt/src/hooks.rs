@@ -620,6 +620,7 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             {
                 s.previews.clear_selection(&id);
             }
+            s.preview_note_input = rune::TextEdit::new("");
         }),
         get_errors_note_mut: Rc::new(|s| &mut s.preview_errors_note_input),
         on_send_errors: Rc::new(|s, _| s.send_preview_errors_to_terminal()),

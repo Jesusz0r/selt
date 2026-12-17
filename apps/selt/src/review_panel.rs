@@ -220,6 +220,8 @@ impl AppState {
             Ok(outcome) => {
                 if let Ok(disk_now) = WorkspaceManager::read_text_file(&root, &path) {
                     self.editor.apply_disk_change(&path, &disk_now);
+                } else {
+                    self.editor.apply_disk_deleted(&path);
                 }
                 self.refresh_tree();
                 let baseline = outcome.baseline;
@@ -243,7 +245,7 @@ impl AppState {
     }
 
     pub(crate) fn review_undo_last_revert(&mut self) {
-        let (Some(undo), Some(root)) = (self.review_ui.undo_revert.take(), self.active_root())
+        let (Some(undo), Some(root)) = (self.review_ui.undo_revert.clone(), self.active_root())
         else {
             return;
         };
@@ -258,6 +260,7 @@ impl AppState {
         self.leases.release(&lease);
         match write_res {
             Ok(()) => {
+                self.review_ui.undo_revert = None;
                 self.timeline.restore_reverted_file(
                     &undo.terminal_id,
                     &undo.rel_path,
@@ -322,7 +325,12 @@ impl AppState {
         self.leases.release(&lease);
         match res {
             Ok(out) => {
-                self.editor.apply_disk_change(&path, &out.next_disk);
+                if out.fully_reverted && WorkspaceManager::read_text_file(&root, &path).is_err() {
+                    self.editor.apply_disk_deleted(&path);
+                } else {
+                    self.editor.apply_disk_change(&path, &out.next_disk);
+                }
+                self.refresh_tree();
                 if out.fully_reverted {
                     self.review_ui.active_path = self
                         .timeline

@@ -518,12 +518,24 @@ impl TimelineReviewStore {
             .by_terminal
             .get_mut(terminal_id)
             .ok_or_else(|| "no review state for terminal".to_string())?;
-        let baseline = st
+        let baseline_opt = st
             .baselines
             .get(rel_path)
-            .and_then(|b| b.as_deref())
             .ok_or_else(|| "no baseline captured for this file".to_string())?;
+        let was_created = baseline_opt.is_none();
+        let baseline = baseline_opt.as_deref().unwrap_or("");
         let next_disk = apply_hunk_replacement(baseline, disk_text, hunk, HunkDirection::Revert)?;
+        if was_created && next_disk.is_empty() {
+            if full.exists() {
+                std::fs::remove_file(&full).map_err(|e| e.to_string())?;
+            }
+            st.baselines.remove(rel_path);
+            st.modified.remove(rel_path);
+            return Ok(HunkRevertOutcome {
+                next_disk,
+                fully_reverted: true,
+            });
+        }
         durable_atomic_write(&full, next_disk.as_bytes()).map_err(|e| e.to_string())?;
         if next_disk == baseline {
             st.baselines.remove(rel_path);

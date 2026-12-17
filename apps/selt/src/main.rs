@@ -74,7 +74,7 @@ mod tests_sessions;
 #[cfg(test)]
 mod tests_worldlines;
 
-use rune::{App, AppSpec, Cx, El, Ime, Key, KeyEvent, Titlebar, Tx, Waker, col, row};
+use rune::{App, AppSpec, Cx, El, Ime, Key, KeyEvent, QuitResponse, Titlebar, Tx, Waker, col, row};
 use selt_editor::view::editor_pane;
 use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
@@ -569,6 +569,15 @@ fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
     false
 }
 
+fn handle_quit_request(state: &mut AppState, _tx: &mut Tx) -> QuitResponse {
+    if state.prompt_unsaved_window_close_if_dirty() {
+        return QuitResponse::Defer;
+    }
+    let _ = state.flush_pending_drafts(true);
+    state.save_layout_prefs();
+    QuitResponse::Quit
+}
+
 fn main() {
     if let Some(code) = cli_bridge::maybe_run_cli_subcommand() {
         std::process::exit(code);
@@ -639,6 +648,7 @@ fn main() {
     };
     attach_native_menus(App::new(spec))
         .on_ime(handle_ime)
+        .on_quit_request(handle_quit_request)
         .titlebar(Titlebar::new(TOPBAR_HEIGHT))
         .run();
 }

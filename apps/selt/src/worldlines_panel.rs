@@ -242,6 +242,8 @@ impl AppState {
                 for item in &outcome.applied_files {
                     if let Ok(text) = WorkspaceManager::read_text_file(&root, &item.rel_path) {
                         self.editor.apply_disk_change(&item.rel_path, &text);
+                    } else {
+                        self.editor.apply_disk_deleted(&item.rel_path);
                     }
                 }
                 self.refresh_tree();
@@ -256,6 +258,9 @@ impl AppState {
             Err(err) => {
                 if err.contains("Mine-protected") {
                     self.worldlines_ui.pending_mine_override = Some((cmp_id.to_string(), label));
+                    self.push_toast(crate::notifications::ToastTone::Warning, err.clone());
+                } else {
+                    self.push_toast(crate::notifications::ToastTone::Error, err.clone());
                 }
                 self.status_message = Some(err);
             }
@@ -374,6 +379,7 @@ fn candidate_card(
     idx: usize,
     cand: &CandidateInfo,
     promoted: Option<WorldlineLabel>,
+    mine_override_armed: bool,
     mono: TextStyle,
     p: SeltPalette,
 ) -> El {
@@ -437,8 +443,16 @@ fn candidate_card(
                 ))
                 .child(action_pill(
                     format!("worldline-promote-{tag}-{idx}"),
-                    format!("Promote {}", label.as_str()),
-                    ButtonStyle::Tinted(p.green),
+                    if mine_override_armed {
+                        format!("Override Mine · Promote {}", label.as_str())
+                    } else {
+                        format!("Promote {}", label.as_str())
+                    },
+                    if mine_override_armed {
+                        ButtonStyle::Tinted(p.yellow)
+                    } else {
+                        ButtonStyle::Tinted(p.green)
+                    },
                     p,
                     move |s| s.promote_worldline_candidate(&id_prom, label),
                 )),
@@ -517,6 +531,7 @@ fn pair_card(
     idx: usize,
     cmp: &WorldlineComparison,
     verdict: Option<&EvidenceVerdict>,
+    pending_mine_override: Option<&(String, WorldlineLabel)>,
     mono: TextStyle,
     p: SeltPalette,
 ) -> El {
@@ -585,6 +600,8 @@ fn pair_card(
                     idx,
                     &cmp.candidate_a,
                     cmp.promoted,
+                    pending_mine_override
+                        .is_some_and(|(id, lbl)| id == &cmp.id && *lbl == WorldlineLabel::A),
                     mono,
                     p,
                 ))
@@ -593,6 +610,8 @@ fn pair_card(
                     idx,
                     &cmp.candidate_b,
                     cmp.promoted,
+                    pending_mine_override
+                        .is_some_and(|(id, lbl)| id == &cmp.id && *lbl == WorldlineLabel::B),
                     mono,
                     p,
                 )),
@@ -666,7 +685,14 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
     } else {
         for (idx, cmp) in pairs.iter().enumerate() {
             let verdict = state.worldlines_ui.evidence_by_cmp.get(&cmp.id);
-            body = body.child(pair_card(idx, cmp, verdict, mono, p));
+            body = body.child(pair_card(
+                idx,
+                cmp,
+                verdict,
+                state.worldlines_ui.pending_mine_override.as_ref(),
+                mono,
+                p,
+            ));
         }
     }
 

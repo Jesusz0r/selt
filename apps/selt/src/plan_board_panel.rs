@@ -27,6 +27,87 @@ use crate::theme::SeltPalette;
 
 const PLAN_CANDIDATE_FILES: [&str; 3] = ["PLAN.md", ".selt/plan.md", "TODO.md"];
 
+fn update_plan_markdown_preserving_prose(existing: &str, tasks: &[PlanTask]) -> String {
+    if existing.trim().is_empty() {
+        let mut md = String::from("## Plan\n");
+        for task in tasks {
+            let box_ch = if task.state == PlanTaskState::Done {
+                "x"
+            } else {
+                " "
+            };
+            md.push_str(&format!("- [{box_ch}] {}\n", task.text));
+        }
+        return md;
+    }
+
+    let mut matched = vec![false; tasks.len()];
+    let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
+    let mut last_task_line: Option<usize> = None;
+
+    for (line_idx, line) in lines.iter_mut().enumerate() {
+        let indent_len = line.len() - line.trim_start().len();
+        let indent = &line[..indent_len];
+        let trimmed = &line[indent_len..];
+        let bullet_rest = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "));
+        let Some(rest) = bullet_rest else {
+            continue;
+        };
+        let body = rest
+            .strip_prefix("[ ] ")
+            .or_else(|| rest.strip_prefix("[x] "))
+            .or_else(|| rest.strip_prefix("[X] "))
+            .unwrap_or(rest)
+            .trim();
+        if let Some((tidx, task)) = tasks
+            .iter()
+            .enumerate()
+            .find(|(i, t)| !matched[*i] && t.text.trim() == body)
+        {
+            matched[tidx] = true;
+            last_task_line = Some(line_idx);
+            let box_ch = if task.state == PlanTaskState::Done {
+                "x"
+            } else {
+                " "
+            };
+            *line = format!("{indent}- [{box_ch}] {}", task.text);
+        }
+    }
+
+    let mut new_lines: Vec<String> = Vec::new();
+    for (i, task) in tasks.iter().enumerate() {
+        if !matched[i] {
+            let box_ch = if task.state == PlanTaskState::Done {
+                "x"
+            } else {
+                " "
+            };
+            new_lines.push(format!("- [{box_ch}] {}", task.text));
+        }
+    }
+    if !new_lines.is_empty() {
+        if let Some(pos) = last_task_line {
+            let insert_at = pos + 1;
+            for (offset, nl) in new_lines.into_iter().enumerate() {
+                lines.insert(insert_at + offset, nl);
+            }
+        } else {
+            if !lines.is_empty() && !lines.last().is_some_and(|l| l.is_empty()) {
+                lines.push(String::new());
+            }
+            lines.extend(new_lines);
+        }
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 pub(crate) struct PlanBoardUiState {
     pub(crate) open: bool,
     pub(crate) source_file: Option<String>,
@@ -88,6 +169,8 @@ impl AppState {
             }
         }
         self.plan_board_ui.source_file = None;
+        self.plan_board_ui.tasks.clear();
+        self.sync_plan_scheduler();
     }
 
     pub(crate) fn open_plan_board_panel(&mut self) {
@@ -105,8 +188,8 @@ impl AppState {
         self.close_right_pane_completely();
     }
 
-    fn persist_plan_file(&self) {
-        let Some(src) = self.plan_board_ui.source_file.as_deref() else {
+    fn persist_plan_file(&mut self) {
+        let Some(src) = self.plan_board_ui.source_file.clone() else {
             return;
         };
         if src.is_empty() || src.starts_with('/') {
@@ -115,17 +198,21 @@ impl AppState {
         let Some(root) = self.active_root() else {
             return;
         };
-        let path = root.join(src);
-        let mut md = String::from("## Plan\n");
-        for task in &self.plan_board_ui.tasks {
-            let box_ch = if task.state == PlanTaskState::Done {
-                "x"
-            } else {
-                " "
-            };
-            md.push_str(&format!("- [{box_ch}] {}\n", task.text));
+        let lease = match self.leases.acquire(&root, "plan-board") {
+            Ok(l) => l,
+            Err(err) => {
+                self.status_message = Some(err.to_string());
+                return;
+            }
+        };
+        let path = root.join(&src);
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let next = update_plan_markdown_preserving_prose(&existing, &self.plan_board_ui.tasks);
+        let write_res = selt_shared::durable_write::durable_atomic_write(&path, next.as_bytes());
+        self.leases.release(&lease);
+        if let Err(err) = write_res {
+            self.status_message = Some(format!("Failed to save {src}: {err}"));
         }
-        let _ = selt_shared::durable_write::durable_atomic_write(&path, md.as_bytes());
     }
 
     pub(crate) fn add_plan_board_task(&mut self) {
@@ -144,16 +231,27 @@ impl AppState {
             self.plan_board_ui.tasks.push(task);
             self.sync_plan_scheduler();
             self.persist_plan_file();
+            self.plan_board_ui.new_task_input = TextEdit::new("");
+        } else {
+            self.status_message =
+                Some("Task text is empty or exceeds the 500-character limit".into());
         }
-        self.plan_board_ui.new_task_input = TextEdit::new("");
     }
 
     pub(crate) fn toggle_plan_task_done(&mut self, idx: usize) {
+        let mut released_worker: Option<String> = None;
         if let Some(task) = self.plan_board_ui.tasks.get_mut(idx) {
             task.state = match task.state {
                 PlanTaskState::Done => PlanTaskState::Pending,
                 PlanTaskState::Pending | PlanTaskState::Active => PlanTaskState::Done,
             };
+            if let Some(wid) = task.worker_id.take() {
+                released_worker = Some(wid);
+            }
+            task.claimed = None;
+        }
+        if let Some(wid) = released_worker {
+            self.plan_board_ui.workers.remove(&wid);
         }
         self.sync_plan_scheduler();
         self.persist_plan_file();

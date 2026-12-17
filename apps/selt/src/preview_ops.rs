@@ -130,6 +130,16 @@ impl AppState {
     }
 
     pub(crate) fn send_preview_selection_to_terminal(&mut self) {
+        if self
+            .terminals
+            .active_tab()
+            .is_none_or(|t| t.exited_code.is_some())
+        {
+            let msg = "Open an active terminal before sending preview selection".to_string();
+            self.push_toast(crate::notifications::ToastTone::Warning, msg.clone());
+            self.status_message = Some(msg);
+            return;
+        }
         let Some((id, picked_rect)) = self.previews.active_session().map(|s| {
             (
                 s.state.preview_id.clone(),
@@ -164,10 +174,21 @@ impl AppState {
         self.last_preview_draft = Some(draft);
         self.preview_note_input = TextEdit::new("");
         self.previews.clear_selection(&id);
+        self.show_terminal = true;
         self.status_message = Some("Sent preview selection to terminal".to_string());
     }
 
     pub(crate) fn send_preview_errors_to_terminal(&mut self) {
+        if self
+            .terminals
+            .active_tab()
+            .is_none_or(|t| t.exited_code.is_some())
+        {
+            let msg = "Open an active terminal before sending preview errors".to_string();
+            self.push_toast(crate::notifications::ToastTone::Warning, msg.clone());
+            self.status_message = Some(msg);
+            return;
+        }
         let Some(id) = self
             .previews
             .active_session()
@@ -183,6 +204,7 @@ impl AppState {
         self.last_preview_draft = Some(draft);
         self.preview_errors_note_input = TextEdit::new("");
         self.preview_errors_open = false;
+        self.show_terminal = true;
         self.status_message = Some("Sent preview errors to terminal".to_string());
     }
 }

@@ -495,11 +495,15 @@ impl AppState {
         if chosen.is_empty() {
             return;
         }
-        let parent_tid = self
+        let Some(parent_tid) = self
             .terminals
             .active_tab()
+            .filter(|t| t.exited_code.is_none())
             .map(|t| t.id.clone())
-            .unwrap_or_else(|| "term-1".to_string());
+        else {
+            self.status_message = Some("Open an active terminal before dispatching tasks".into());
+            return;
+        };
         let mut jobs: Vec<(String, PlanTask)> = Vec::new();
         for task in chosen {
             self.plan_board_ui.next_worker_seq += 1;
