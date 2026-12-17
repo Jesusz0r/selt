@@ -63,6 +63,8 @@ pub(crate) fn promotion_rename_exchange(
     }
 }
 
+// ENOTSUP and EOPNOTSUPP share the same value on Linux, while remaining distinct on some Unixes.
+#[allow(unreachable_patterns)]
 pub(crate) fn promotion_rename_unsupported(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),

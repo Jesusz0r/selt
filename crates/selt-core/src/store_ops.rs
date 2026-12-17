@@ -145,7 +145,7 @@ pub(crate) fn op_store_destroy(req: &Value) -> Result<Value, String> {
         store_node,
         StoreNodeIdentity {
             identity: lifecycle.identity,
-            file_type: libc::S_IFDIR as u32,
+            file_type: crate::store::FileIdentity::DIR_FILE_TYPE,
             links: store_node.links,
         },
     ) {

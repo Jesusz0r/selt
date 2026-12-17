@@ -255,6 +255,7 @@ pub(crate) fn stat_promotion_journal_file(
         Err(io::Error::last_os_error())
     } else {
         let st = unsafe { st.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
         Ok(PromotionJournalFileIdentity {
             file: FileIdentity::from_stat(&st),
             uid: st.st_uid as u64,
@@ -280,6 +281,7 @@ pub(crate) fn stat_promotion_private_at(
         Err(io::Error::last_os_error())
     } else {
         let st = unsafe { st.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
         Ok(PromotionJournalFileIdentity {
             file: FileIdentity::from_stat(&st),
             uid: st.st_uid as u64,

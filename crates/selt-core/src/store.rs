@@ -91,6 +91,7 @@ pub(crate) fn store_node_at(
         ));
     }
     let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
     store_node_from_stat(FileIdentity::from_stat(&st), st.st_nlink as u64, label)
 }
 
@@ -116,6 +117,7 @@ pub(crate) fn store_node_at_optional(
         return Err(format!("inspect {label} failed: {error}"));
     }
     let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
     Ok(Some(store_node_from_stat(
         FileIdentity::from_stat(&st),
         st.st_nlink as u64,
@@ -133,6 +135,7 @@ pub(crate) fn store_node_file(file: &fs::File, label: &str) -> Result<StoreNodeI
         ));
     }
     let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
     store_node_from_stat(FileIdentity::from_stat(&st), st.st_nlink as u64, label)
 }
 
@@ -606,8 +609,10 @@ pub(crate) struct FileIdentity {
     pub(crate) ctime: (i64, i64),
 }
 
+#[allow(clippy::unnecessary_cast)]
 impl FileIdentity {
-    #[allow(clippy::unnecessary_cast)]
+    pub(crate) const DIR_FILE_TYPE: u32 = libc::S_IFDIR as u32;
+
     pub(crate) fn from_stat(st: &libc::stat) -> Self {
         Self {
             dev: st.st_dev as u64,
@@ -628,7 +633,7 @@ impl FileIdentity {
     }
 
     pub(crate) fn is_dir(self) -> bool {
-        self.file_type() == libc::S_IFDIR as u32
+        self.file_type() == Self::DIR_FILE_TYPE
     }
 
     pub(crate) fn is_symlink(self) -> bool {
