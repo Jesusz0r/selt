@@ -30,7 +30,7 @@ impl Default for CompanionUiState {
         Self {
             server: None,
             bind_mode: CompanionBindMode::Loopback,
-            port_input: TextEdit::new("0"),
+            port_input: TextEdit::new(""),
             status: CompanionStatus::default(),
         }
     }
@@ -83,20 +83,25 @@ impl AppState {
         if let Some(srv) = self.mcp_ui.companion.server.take() {
             srv.stop();
             self.prefs.companion_enabled = false;
-            let _ = self.workspace.save_preferences(&self.prefs);
+            self.persist_preferences_if_healthy();
             self.refresh_companion_status();
             self.status_message = Some("Remote Companion stopped".into());
             return;
         }
         let mode = self.mcp_ui.companion.bind_mode;
-        let port = self
-            .mcp_ui
-            .companion
-            .port_input
-            .text
-            .trim()
-            .parse::<u16>()
-            .unwrap_or(self.prefs.companion_port);
+        let raw_port = self.mcp_ui.companion.port_input.text.trim();
+        let port = if raw_port.is_empty() {
+            self.prefs.companion_port
+        } else {
+            match raw_port.parse::<u16>() {
+                Ok(p) if p == 0 || p >= 1024 => p,
+                _ => {
+                    self.status_message =
+                        Some("Invalid port: enter 0 (auto) or 1024–65535".into());
+                    return;
+                }
+            }
+        };
         self.prefs.companion_port = port;
         match CompanionServer::start(mode, port) {
             Ok(srv) => {
@@ -104,7 +109,7 @@ impl AppState {
                 self.mcp_ui.companion.server = Some(srv);
                 self.prefs.companion_enabled = true;
                 self.prefs.companion_bind_mode = runtime_to_pref_bind(mode);
-                let _ = self.workspace.save_preferences(&self.prefs);
+                self.persist_preferences_if_healthy();
                 self.push_companion_attention();
                 self.refresh_companion_status();
                 self.status_message = Some(format!("Remote Companion listening on {url}"));
@@ -119,7 +124,7 @@ impl AppState {
         }
         self.mcp_ui.companion.bind_mode = mode;
         self.prefs.companion_bind_mode = runtime_to_pref_bind(mode);
-        let _ = self.workspace.save_preferences(&self.prefs);
+        self.persist_preferences_if_healthy();
         if self.mcp_ui.companion.server.is_some() {
             // Restart cleanly on the new bind mode.
             self.toggle_companion_server();
@@ -130,17 +135,17 @@ impl AppState {
     }
 
     pub(crate) fn apply_companion_port(&mut self) {
-        let port = self
-            .mcp_ui
-            .companion
-            .port_input
-            .text
-            .trim()
-            .parse::<u16>()
-            .unwrap_or(0);
+        let raw = self.mcp_ui.companion.port_input.text.trim();
+        let port = match raw.parse::<u16>() {
+            Ok(p) if p == 0 || p >= 1024 => p,
+            _ => {
+                self.status_message = Some("Invalid port: enter 0 (auto) or 1024–65535".into());
+                return;
+            }
+        };
         self.prefs.companion_port = port;
         self.mcp_ui.companion.port_input.text = port.to_string();
-        let _ = self.workspace.save_preferences(&self.prefs);
+        self.persist_preferences_if_healthy();
         if self.mcp_ui.companion.server.is_some() {
             self.toggle_companion_server();
             self.toggle_companion_server();
@@ -445,14 +450,33 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
                 .font(type_::LABEL)
                 .color(p.text_dim),
         )
-        .child(choice_pill(
-            "companion-revoke-btn".into(),
-            "Revoke All",
-            TextStyle::new(11.5, 500.0),
-            false,
-            p,
-            |s, _| s.revoke_companion_sessions(),
-        ));
+        .child(if running && st.active_sessions > 0 {
+            choice_pill(
+                "companion-revoke-btn".into(),
+                "Revoke All",
+                TextStyle::new(11.5, 500.0),
+                false,
+                p,
+                |s, _| s.revoke_companion_sessions(),
+            )
+        } else {
+            rune::el()
+                .key("companion-revoke-btn")
+                .role("button")
+                .label("Revoke All")
+                .h(28.0)
+                .px(11.0)
+                .center()
+                .radius(radius::SM)
+                .fill(p.bg_raised.alpha(0.5))
+                .border(1.0, p.border)
+                .child(
+                    text("Revoke All")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(p.text_dim.alpha(0.55))
+                        .a11y_hidden(),
+                )
+        });
     content = content.child(actions);
 
     if let Some(pair) = &st.pairing {

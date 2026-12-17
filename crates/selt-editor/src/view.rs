@@ -92,6 +92,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
         let close_key = format!("editor-tab-close-{idx}");
         let tab_key = format!("editor-tab-{idx}");
 
+        let on_activate_press = hooks.on_activate_tab.clone();
         let mut pill = row()
             .key(tab_key)
             .role("tab")
@@ -117,6 +118,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
                     Color::TRANSPARENT
                 },
             )
+            .on_press(move |s: &mut S, tx: &mut Tx| on_activate_press(s, idx, tx))
             .on_drag(move |s: &mut S, drag, tx| {
                 if drag.phase != Phase::Up || drag.cancelled() {
                     return;

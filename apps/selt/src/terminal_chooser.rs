@@ -21,7 +21,6 @@ use selt_runtime::roster::RosterTerminalType;
 use selt_runtime::terminal::{
     available_shells, default_shell, external_cli_options, resolve_external_cli,
 };
-use selt_shared::project_keys::sanitize_session_dir;
 use selt_terminal::links::{TerminalLinkTarget, is_allowed_preview_url};
 use selt_terminal::state::{TerminalLayout, TerminalTabKind};
 
@@ -509,12 +508,12 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
     let badge_fg = if is_agent { p.accent } else { p.text_dim };
     let owned = choice.clone();
 
-    row()
+    let mut item = row()
         .key(format!("terminal-chooser-item-{}", choice.key))
         .role("menuitem")
         .label(choice.label.clone())
         .checked(is_selected)
-        .focusable(true)
+        .focusable(!is_missing_cli)
         .w_full()
         .h(46.0)
         .px(space::S2)
@@ -522,24 +521,26 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
         .justify_between()
         .gap(space::S2)
         .radius(radius::SM)
-        .fill(if is_selected {
+        .fill(if is_selected && !is_missing_cli {
             p.bg_raised
         } else {
             Color::TRANSPARENT
         })
         .border(
             1.0,
-            if is_selected {
+            if is_selected && !is_missing_cli {
                 p.accent
             } else {
                 Color::TRANSPARENT
             },
-        )
-        .hover(p.bg_hover)
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+        );
+    if !is_missing_cli {
+        item = item.hover(p.bg_hover).on_press(move |s: &mut AppState, tx: &mut Tx| {
             launch_terminal_choice(s, owned.clone());
             s.focus_terminal_if_visible(tx);
-        })
+        });
+    }
+    item
         .child(
             col()
                 .grow(1.0)
@@ -712,6 +713,94 @@ impl AppState {
         self.spawn_core_agent_with_resume(None, None, None, true);
     }
 
+    pub(crate) fn spawn_worldline_candidate_agent(
+        &mut self,
+        cwd: PathBuf,
+        label: selt_runtime::worldlines::WorldlineLabel,
+        session_dir: Option<PathBuf>,
+        initial_prompt: Option<&str>,
+    ) -> Result<String, String> {
+        let bin = resolve_core_agent_bin().ok_or_else(|| {
+            "Could not locate selt-agent binary (build selt-agent or set SELT_CORE_BIN)".to_string()
+        })?;
+        let proj_key = self.active_project_key();
+        static WL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = WL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let session_id = format!("wl-{}-{}-{ms}-{seq}", label.as_str(), std::process::id());
+        let perms_file = selt_runtime::permissions_store::permissions_file_path(
+            self.workspace.data_dir(),
+            &proj_key,
+        );
+        let mut extra_env = vec![
+            ("SELT_CORE_SESSION_ID".to_string(), session_id.clone()),
+            (
+                "SELT_PERMISSIONS_FILE".to_string(),
+                perms_file.to_string_lossy().into_owned(),
+            ),
+            (
+                selt_shared::subagent_wire::WORLDLINE_CANDIDATE_ENV.to_string(),
+                "1".to_string(),
+            ),
+            (
+                "SELT_WORLDLINE_LABEL".to_string(),
+                label.as_str().to_string(),
+            ),
+        ];
+        if let Some(ref sdir) = session_dir {
+            extra_env.push((
+                "SELT_WORLDLINE_SESSION_DIR".to_string(),
+                sdir.to_string_lossy().into_owned(),
+            ));
+            extra_env.push((
+                "SELT_CORE_SESSION_DIR".to_string(),
+                sdir.to_string_lossy().into_owned(),
+            ));
+        }
+        if let Some(prompt) = initial_prompt
+            && !prompt.trim().is_empty()
+        {
+            extra_env.push(("SELT_INITIAL_PROMPT".to_string(), prompt.to_string()));
+        }
+        extra_env.extend(self.cli_env_vars());
+        if let Some(recent) = self.prefs.recent_models.first() {
+            extra_env.push(("SELT_CORE_PROVIDER".to_string(), recent.provider.clone()));
+            extra_env.push(("SELT_CORE_MODEL".to_string(), recent.model.clone()));
+        }
+        if let Some(eff) = &self.prefs.default_effort {
+            extra_env.push(("SELT_CORE_EFFORT".to_string(), eff.clone()));
+        }
+        let mut args = vec![
+            "--cwd".to_string(),
+            cwd.to_string_lossy().into_owned(),
+            "--permissions".to_string(),
+            self.prefs.default_permissions.as_str().to_string(),
+        ];
+        if !self.prefs.show_thinking {
+            args.push("--hide-thinking".to_string());
+        }
+        let session_file = session_dir.map(|d| d.join("current").join("session.jsonl"));
+        let tid = self
+            .terminals
+            .spawn_agent(
+                cwd,
+                bin.to_string_lossy().into_owned(),
+                args,
+                extra_env,
+                Some(session_id),
+                session_file,
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+            tab.title = format!("Candidate {}", label.as_str());
+        }
+        self.show_terminal = true;
+        Ok(tid)
+    }
+
     pub(crate) fn spawn_core_agent_with_resume(
         &mut self,
         cwd_override: Option<PathBuf>,
@@ -727,11 +816,7 @@ impl AppState {
             return;
         };
         let cwd = cwd_override.unwrap_or_else(|| self.default_terminal_cwd());
-        let proj_key = if self.workspace.active_project().is_some() {
-            self.active_project_key()
-        } else {
-            sanitize_session_dir(&cwd.to_string_lossy())
-        };
+        let proj_key = self.active_project_key();
         static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let session_id = resume_session_id.unwrap_or_else(|| {
             let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

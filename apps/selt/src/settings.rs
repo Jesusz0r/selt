@@ -393,12 +393,17 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                             .radius(radius::SM)
                             .fill(p.bg_raised)
                             .border(1.0, p.border)
-                            .on_press(|s: &mut AppState| {
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
                                 match s.workspace.load_preferences_checked() {
                                     Ok(prefs) => {
                                         s.prefs = prefs;
                                         s.prefs_load_error = None;
                                         s.apply_prefs_to_components();
+                                        tx.set_color_scheme(if s.prefs.theme == ThemeId::Light {
+                                            ColorScheme::Light
+                                        } else {
+                                            ColorScheme::Dark
+                                        });
                                         s.status_message = Some("Reloaded preferences".into());
                                     }
                                     Err(e) => {
@@ -515,8 +520,8 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                     .child(body_content),
             ),
         )
-        .child(
-            row()
+        .child({
+            let mut footer = row()
                 .w_full()
                 .h(48.0)
                 .px(20.0)
@@ -527,16 +532,19 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                     text("Preferences save automatically to local workspace storage")
                         .font(TextStyle::new(11.0, 400.0))
                         .color(p.text_dim),
-                )
-                .child(choice_pill(
+                );
+            if state.prefs_load_error.is_none() {
+                footer = footer.child(choice_pill(
                     "settings-reset-defaults".to_string(),
                     "Reset Defaults",
                     TextStyle::new(11.5, 500.0),
                     false,
                     p,
                     |s, tx| s.reset_preferences(tx),
-                )),
-        );
+                ));
+            }
+            footer
+        });
 
     Some(
         col()

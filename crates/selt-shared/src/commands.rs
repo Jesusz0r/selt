@@ -296,14 +296,6 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
-        command: "toggle-modified",
-        label: "Toggle modified panel",
-        category: CommandCategory::View,
-        description: "Show or hide changed files",
-        default_shortcut: "",
-        scope: CommandScope::Renderer,
-    },
-    CommandDefinition {
         command: "next-project",
         label: "Next project",
         category: CommandCategory::View,
@@ -534,7 +526,7 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 60);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 59);
         assert!(
             COMMAND_DEFINITIONS
                 .iter()

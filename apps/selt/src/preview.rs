@@ -405,8 +405,8 @@ pub fn web_preview_pane<S: 'static>(
         ))
         .child(toolbar_btn(
             "preview-persistent",
-            "Pin",
-            "Toggle persistent session",
+            "Cookies",
+            "Keep cookies and session across reloads",
             is_persistent,
             !has_active,
             p,
@@ -414,8 +414,8 @@ pub fn web_preview_pane<S: 'static>(
         ))
         .child(toolbar_btn(
             "preview-clear-session",
-            "Clear",
-            "Clear preview session",
+            "Reset",
+            "Clear cookies and session storage",
             false,
             !has_active,
             p,
@@ -797,7 +797,7 @@ pub fn web_preview_pane<S: 'static>(
             .gap(10.0)
             .child(text("Web Preview").font(type_::TITLE).color(p.text))
             .child(
-                text("Isolated localhost & HTTPS preview — launches sidecar lazily on first open.")
+                text("Isolated localhost & HTTPS preview.")
                     .font(type_::LABEL)
                     .color(p.text_dim),
             )

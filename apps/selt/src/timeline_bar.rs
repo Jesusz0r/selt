@@ -317,6 +317,12 @@ impl AppState {
             self.terminal_fullscreen = false;
             self.active_pane = ActivePane::Editor;
         } else {
+            if self.review_ui.snapshot_view.is_some() {
+                self.review_ui.snapshot_view = None;
+                if self.review_ui.open {
+                    self.close_right_pane_completely();
+                }
+            }
             self.status_message = Some(format!("Timeline #{seq}: {label}"));
         }
     }

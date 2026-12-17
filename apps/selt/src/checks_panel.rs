@@ -142,17 +142,19 @@ fn state_color(state: VerifyState, p: SeltPalette) -> Color {
 pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
     let mono = TextStyle::new(11.5, 400.0).mono();
     let active_tab = state.terminals.active_tab();
-    let (tid_label, verify_info, report_text) = match active_tab {
+    let (tid_label, verify_info, has_report, report_text) = match active_tab {
         Some(tab) => {
             let info = state.verify.info_for(&tab.id);
+            let raw_report = state.verify.report_for(&tab.id, tab.generation);
+            let has_report = raw_report.is_some();
             let report = if state.checks_ui.show_report {
-                state.verify.report_for(&tab.id, tab.generation)
+                raw_report
             } else {
                 None
             };
-            (Some(tab.id.clone()), info, report)
+            (Some(tab.id.clone()), info, has_report, report)
         }
-        None => (None, Default::default(), None),
+        None => (None, Default::default(), false, None),
     };
 
     let status_col = state_color(verify_info.state, p);
@@ -286,13 +288,33 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             p,
             |s| s.checks_ui.show_report = !s.checks_ui.show_report,
         ))
-        .child(action_pill(
-            "checks-send-btn",
-            "Send to Terminal",
-            ButtonStyle::Secondary,
-            p,
-            |s| s.send_verify_report_to_terminal(),
-        ));
+        .child(if has_report {
+            action_pill(
+                "checks-send-btn",
+                "Send to Terminal",
+                ButtonStyle::Secondary,
+                p,
+                |s| s.send_verify_report_to_terminal(),
+            )
+        } else {
+            el().key("checks-send-btn")
+                .role("button")
+                .label("Send to Terminal")
+                .h(24.0)
+                .px(9.0)
+                .w_fit()
+                .shrink_by(0.0)
+                .center()
+                .radius(6.0)
+                .fill(p.bg_raised.alpha(0.5))
+                .border(1.0, p.border)
+                .child(
+                    text("Send to Terminal")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(p.text_dim.alpha(0.55))
+                        .a11y_hidden(),
+                )
+        });
 
     let context_summary = match tid_label {
         Some(tid) => {

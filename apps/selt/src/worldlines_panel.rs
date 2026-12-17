@@ -35,6 +35,7 @@ pub(crate) struct WorldlinesUiState {
     pub(crate) evidence_profile: EvidenceProfile,
     pub(crate) evidence_by_cmp: BTreeMap<String, EvidenceVerdict>,
     pub(crate) pending_mine_override: Option<(String, WorldlineLabel)>,
+    pub(crate) evaluating_cmp: Option<String>,
     pub(crate) bg_evidence_rx: Option<mpsc::Receiver<Result<EvidenceVerdict, String>>>,
     pub(crate) bg_retention_rx: Option<mpsc::Receiver<crate::bg_ops::BgSearchResult>>,
     pub(crate) recovery_notified: bool,
@@ -51,6 +52,7 @@ impl Default for WorldlinesUiState {
             evidence_profile: EvidenceProfile::default(),
             evidence_by_cmp: BTreeMap::new(),
             pending_mine_override: None,
+            evaluating_cmp: None,
             bg_evidence_rx: None,
             bg_retention_rx: None,
             recovery_notified: false,
@@ -154,6 +156,7 @@ impl AppState {
         comparison_id: &str,
         label: WorldlineLabel,
     ) {
+        let _ = self.worldlines.refresh_comparison(comparison_id);
         let Some(cmp) = self.worldlines.comparison(comparison_id).cloned() else {
             return;
         };
@@ -165,11 +168,18 @@ impl AppState {
             .changed_files
             .iter()
             .map(|f| {
-                let before = selt_runtime::workspace::WorkspaceManager::read_text_file(
-                    &cmp.primary_root,
-                    &f.rel_path,
-                )
-                .ok();
+                let before = self
+                    .worldlines
+                    .read_state_file(comparison_id, &cmp.base_state_id, &f.rel_path)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        selt_runtime::workspace::WorkspaceManager::read_text_file(
+                            &cmp.primary_root,
+                            &f.rel_path,
+                        )
+                        .ok()
+                    });
                 let after = selt_runtime::workspace::WorkspaceManager::read_text_file(
                     &cand.root,
                     &f.rel_path,
@@ -278,7 +288,17 @@ impl AppState {
                 {
                     self.worldlines_ui.ab_diff = None;
                 }
+                if self
+                    .worldlines_ui
+                    .pending_mine_override
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == cmp_id)
+                {
+                    self.worldlines_ui.pending_mine_override = None;
+                }
+                self.worldlines_ui.evidence_by_cmp.remove(cmp_id);
                 self.worldlines_ui.patch_preview = None;
+                self.worldlines_ui.file_diff_preview = None;
                 self.status_message = Some(format!("Discarded worldline {cmp_id}"));
             }
             Err(err) => self.status_message = Some(format!("Discard failed: {err}")),
@@ -286,6 +306,22 @@ impl AppState {
     }
 
     pub(crate) fn open_worldline_terminal(&mut self, cmp_id: &str, label: WorldlineLabel) {
+        if let Some(existing_tid) = self
+            .worldlines
+            .comparison(cmp_id)
+            .and_then(|c| c.candidate(label).terminal_id.clone())
+            && let Some(tab_idx) = self
+                .terminals
+                .tabs
+                .iter()
+                .position(|t| t.id == existing_tid && t.exited_code.is_none())
+        {
+            self.terminals.activate_tab(tab_idx);
+            self.show_terminal = true;
+            self.active_pane = ActivePane::Terminal;
+            self.status_message = Some(format!("Focused Candidate {} terminal", label.as_str()));
+            return;
+        }
         let Some((primary_root, sibling_root, cand_root, session_dir)) =
             self.worldlines.comparison(cmp_id).map(|c| {
                 let cand = c.candidate(label);
@@ -531,6 +567,7 @@ fn pair_card(
     idx: usize,
     cmp: &WorldlineComparison,
     verdict: Option<&EvidenceVerdict>,
+    evaluating: bool,
     pending_mine_override: Option<&(String, WorldlineLabel)>,
     mono: TextStyle,
     p: SeltPalette,
@@ -571,10 +608,14 @@ fn pair_card(
                 )
                 .child(action_pill(
                     format!("worldline-evidence-btn-{idx}"),
-                    "Evidence",
+                    if evaluating { "Evaluating…" } else { "Evidence" },
                     ButtonStyle::Ghost,
                     p,
-                    move |s| s.evaluate_worldline_evidence_action(&id_ev),
+                    move |s| {
+                        if !evaluating {
+                            s.evaluate_worldline_evidence_action(&id_ev);
+                        }
+                    },
                 ))
                 .child(action_pill(
                     format!("worldline-compare-ab-{idx}"),
@@ -685,10 +726,12 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
     } else {
         for (idx, cmp) in pairs.iter().enumerate() {
             let verdict = state.worldlines_ui.evidence_by_cmp.get(&cmp.id);
+            let evaluating = state.worldlines_ui.evaluating_cmp.as_deref() == Some(cmp.id.as_str());
             body = body.child(pair_card(
                 idx,
                 cmp,
                 verdict,
+                evaluating,
                 state.worldlines_ui.pending_mine_override.as_ref(),
                 mono,
                 p,
@@ -729,17 +772,34 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                         |s, _| s.worldlines_ui.ab_diff = None,
                     )),
             );
-        for f in diff_files.iter().take(50) {
+        for (fidx, f) in diff_files.iter().take(50).enumerate() {
+            let cid_ab = cmp_id.clone();
+            let rel_ab = f.rel_path.clone();
             diff_box = diff_box.child(
                 row()
+                    .key(format!("worldlines-ab-file-{fidx}"))
+                    .role("button")
+                    .label(format!("Compare A and B diff for {}", f.rel_path))
+                    .focusable(true)
                     .w_full()
                     .gap(6.0)
+                    .radius(radius::SM)
+                    .hover(p.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.preview_worldline_ab_file_diff(&cid_ab, &rel_ab);
+                    })
                     .child(
                         text(f.status.badge())
                             .font(TextStyle::new(10.5, 600.0).mono())
-                            .color(file_status_color(f.status, p)),
+                            .color(file_status_color(f.status, p))
+                            .a11y_hidden(),
                     )
-                    .child(text(f.rel_path.clone()).font(mono).color(p.text)),
+                    .child(
+                        text(f.rel_path.clone())
+                            .font(mono)
+                            .color(p.text)
+                            .a11y_hidden(),
+                    ),
             );
         }
         body = body.child(diff_box);

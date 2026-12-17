@@ -239,14 +239,22 @@ fn run_tui_loop(
     let mut clear_screen = false;
 
     poll_pending_host_images(app, opts);
+    let mut startup_submitted = false;
     if let (Some(events_dir), Some(tid)) = (&opts.sidecar_events_dir, &opts.terminal_id) {
         let bridge_id = format!("tui-{}", std::process::id());
         if let Some(ctrl) = crate::host::consume_startup_control(events_dir, tid, &bridge_id) {
             let text = crate::host::structured_startup_text(&ctrl);
             if ctrl.action == "prompt" && !text.trim().is_empty() {
                 submit_or_steer_prompt(app, text, &engine_actor, &mut active_cancel);
+                startup_submitted = true;
             }
         }
+    }
+    if !startup_submitted
+        && let Ok(initial_prompt) = std::env::var("SELT_INITIAL_PROMPT")
+        && !initial_prompt.trim().is_empty()
+    {
+        submit_or_steer_prompt(app, initial_prompt, &engine_actor, &mut active_cancel);
     }
 
     loop {

@@ -362,6 +362,13 @@ impl AppState {
             if self.terminals.tabs.is_empty() {
                 crate::terminal_chooser::sync_terminals_for_active_project(self);
             }
+            if !cfg!(test)
+                && self.prefs.companion_enabled
+                && self.mcp_ui.companion.server.is_none()
+            {
+                self.refresh_companion_status();
+                self.toggle_companion_server();
+            }
         }
     }
 
@@ -416,12 +423,22 @@ impl AppState {
     pub(crate) fn reset_preferences(&mut self, tx: &mut Tx) {
         let open_projects = self.prefs.open_projects.clone();
         let active_project = self.prefs.active_project.clone();
+        if let Some(srv) = self.mcp_ui.companion.server.take() {
+            srv.stop();
+        }
         self.prefs = default_app_preferences();
         self.prefs.open_projects = open_projects;
         self.prefs.active_project = active_project;
         self.prefs_load_error = None;
+        self.shortcut_recorder = ShortcutRecorderState::default();
+        self.explorer_width = 236.0;
+        self.split_ratio = 0.5;
+        self.terminals.layout = TerminalLayout::Left;
+        self.mcp_ui.companion.port_input = TextEdit::new("");
+        self.refresh_companion_status();
         self.apply_prefs_to_components();
         self.persist_preferences_if_healthy();
+        self.save_layout_prefs();
         tx.set_color_scheme(ColorScheme::Dark);
         self.status_message = Some("Settings reset to defaults".to_string());
     }

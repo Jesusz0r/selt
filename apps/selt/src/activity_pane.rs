@@ -30,8 +30,8 @@ pub(crate) struct ActivityUiState {
 }
 
 impl AppState {
-    pub(crate) fn select_activity_tab(&mut self, tab: ActivityTab) {
-        if self.activity_ui.tab == tab && self.activity_ui.expanded == Some(true) {
+    pub(crate) fn select_activity_tab(&mut self, tab: ActivityTab, currently_open: bool) {
+        if self.activity_ui.tab == tab && currently_open {
             self.activity_ui.expanded = Some(false);
         } else {
             self.activity_ui.tab = tab;
@@ -132,6 +132,7 @@ fn tab_button(
     key: &'static str,
     label: String,
     active: bool,
+    currently_open: bool,
     accent: Color,
     p: SeltPalette,
     tab: ActivityTab,
@@ -154,7 +155,7 @@ fn tab_button(
         })
         .border(1.0, if active { p.border } else { Color::TRANSPARENT })
         .hover(p.bg_hover)
-        .on_press(move |s: &mut AppState| s.select_activity_tab(tab))
+        .on_press(move |s: &mut AppState| s.select_activity_tab(tab, currently_open))
         .child(
             text(label)
                 .font(TextStyle::new(11.5, 500.0))
@@ -236,6 +237,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             "activity-tab-checks",
             checks_label,
             body_open && active == ActivityTab::Checks,
+            body_open,
             verify_tint(verify_info.state, p),
             p,
             ActivityTab::Checks,
@@ -248,6 +250,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                 "Timeline".into()
             },
             body_open && active == ActivityTab::Timeline,
+            body_open,
             p.text,
             p,
             ActivityTab::Timeline,
@@ -256,6 +259,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             "activity-tab-plan",
             plan_label,
             body_open && active == ActivityTab::Plan,
+            body_open,
             p.text,
             p,
             ActivityTab::Plan,
@@ -264,6 +268,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             "activity-tab-worldlines",
             wl_label,
             body_open && active == ActivityTab::Worldlines,
+            body_open,
             if wl_count > 0 { p.accent } else { p.text },
             p,
             ActivityTab::Worldlines,
@@ -276,6 +281,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                 "Modified".into()
             },
             body_open && active == ActivityTab::Files,
+            body_open,
             if mod_count > 0 { p.accent } else { p.text },
             p,
             ActivityTab::Files,
@@ -343,13 +349,23 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                 p,
                 |s| s.open_checks_panel(),
             ))
-            .child(action_pill(
-                "activity-checks-run",
-                "Run Verify",
-                ButtonStyle::Primary,
-                p,
-                |s| s.run_verify_for_active_terminal(),
-            )),
+            .child(if verify_info.state == VerifyState::Running {
+                action_pill(
+                    "activity-checks-run",
+                    "Cancel",
+                    ButtonStyle::Tinted(p.red),
+                    p,
+                    |s| s.cancel_verify_for_active_terminal(),
+                )
+            } else {
+                action_pill(
+                    "activity-checks-run",
+                    "Run Verify",
+                    ButtonStyle::Primary,
+                    p,
+                    |s| s.run_verify_for_active_terminal(),
+                )
+            }),
         ActivityTab::Plan => row()
             .key("activity-plan-bar")
             .w_full()

@@ -69,12 +69,20 @@ impl AppState {
             .unwrap_or_else(|| self.workspace.data_dir().join("mcp.json"))
     }
 
+    fn mcp_oauth_urls(&self, config_path: &std::path::Path) -> BTreeSet<String> {
+        config_path
+            .parent()
+            .map(|d| d.join("mcp-auth.json"))
+            .map(|auth| selt_agent::mcp::oauth::mcp_oauth_resource_urls(&auth))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn refresh_mcp_inventory(&mut self) {
         let path = self.mcp_config_path();
+        let oauth_urls = self.mcp_oauth_urls(&path);
         match read_mcp_config_file(&path) {
             Ok((val, _)) => {
-                self.mcp_ui.servers =
-                    inspect_mcp_config(&val, &BTreeSet::new(), allow_loopback_mcp());
+                self.mcp_ui.servers = inspect_mcp_config(&val, &oauth_urls, allow_loopback_mcp());
             }
             Err(err) => {
                 self.mcp_ui.servers.clear();
@@ -103,7 +111,8 @@ impl AppState {
             self.mcp_ui.status = Some(err);
             return;
         }
-        self.mcp_ui.servers = inspect_mcp_config(&next, &BTreeSet::new(), allow_loopback_mcp());
+        let oauth_urls = self.mcp_oauth_urls(&path);
+        self.mcp_ui.servers = inspect_mcp_config(&next, &oauth_urls, allow_loopback_mcp());
         self.mcp_ui.status = Some(ok_msg.to_string());
     }
 
@@ -522,7 +531,8 @@ pub(crate) fn mcp_tab(state: &AppState, p: SeltPalette) -> El {
                 .border(1.0, p.border)
                 .color(p.text)
                 .placeholder("Server name (e.g. linear)", p.text_dim)
-                .on_edit(|s: &mut AppState| &mut s.mcp_ui.name_input),
+                .on_edit(|s: &mut AppState| &mut s.mcp_ui.name_input)
+                .on_submit(|s: &mut AppState, _| s.add_custom_mcp_server()),
         )
         .child(
             text_input(&state.mcp_ui.target_input, mono)
@@ -538,7 +548,8 @@ pub(crate) fn mcp_tab(state: &AppState, p: SeltPalette) -> El {
                 .border(1.0, p.border)
                 .color(p.text)
                 .placeholder(target_ph, p.text_dim)
-                .on_edit(|s: &mut AppState| &mut s.mcp_ui.target_input),
+                .on_edit(|s: &mut AppState| &mut s.mcp_ui.target_input)
+                .on_submit(|s: &mut AppState, _| s.add_custom_mcp_server()),
         )
         .child(
             row()
@@ -560,7 +571,8 @@ pub(crate) fn mcp_tab(state: &AppState, p: SeltPalette) -> El {
                         .border(1.0, p.border)
                         .color(p.text)
                         .placeholder(extra_ph, p.text_dim)
-                        .on_edit(|s: &mut AppState| &mut s.mcp_ui.extra_input),
+                        .on_edit(|s: &mut AppState| &mut s.mcp_ui.extra_input)
+                        .on_submit(|s: &mut AppState, _| s.add_custom_mcp_server()),
                 )
                 .child(spacer())
                 .child(

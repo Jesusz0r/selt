@@ -55,7 +55,6 @@ pub struct TerminalHooks<S: 'static> {
     pub on_drop_hover: TerminalArgHook<S, bool>,
     pub on_drop_files: TerminalArgHook<S, Vec<std::path::PathBuf>>,
     pub on_context_menu: TerminalMenuHook<S>,
-    pub on_toggle_fullscreen: TerminalTxHook<S>,
     pub on_minimize: TerminalTxHook<S>,
 }
 
@@ -250,6 +249,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         let on_move = hooks.on_move_tab.clone();
         let visible_map = visible.clone();
 
+        let on_activate_press = hooks.on_activate_tab.clone();
         let row_item = row()
             .key(format!("terminal-tab-{vis_idx}"))
             .role("button")
@@ -276,6 +276,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                     Color::TRANSPARENT
                 },
             )
+            .on_press(move |s: &mut S, tx: &mut Tx| on_activate_press(s, idx, tx))
             .on_drag(move |s: &mut S, drag, tx| {
                 if drag.phase != Phase::Up || drag.cancelled() {
                     return;
@@ -796,7 +797,6 @@ mod tests {
             on_drop_hover: Rc::new(|_, _, _| {}),
             on_drop_files: Rc::new(|_, _, _| {}),
             on_context_menu: Rc::new(|_, _, _| {}),
-            on_toggle_fullscreen: Rc::new(|_, _| {}),
             on_minimize: Rc::new(|_, _| {}),
         }
     }

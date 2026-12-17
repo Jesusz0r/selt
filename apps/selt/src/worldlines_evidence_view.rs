@@ -11,7 +11,7 @@ use selt_runtime::session_retention::RetentionPolicy;
 use selt_runtime::verify::benchmark_config_from_pkg_text;
 use selt_runtime::worldline_evidence::{
     CandidateEvidence, EvidenceEvalOptions, EvidenceHomeStore, EvidenceProfile, EvidenceVerdict,
-    evaluate_worldline_evidence,
+    evaluate_worldline_evidence, rank_candidates,
 };
 use selt_runtime::worldlines::{WorldlineLabel, WorldlineManager};
 use selt_shared::review_hunk::compute_review_hunks;
@@ -38,8 +38,41 @@ impl AppState {
         {
             Ok(cmp) => {
                 self.worldlines_ui.challenge_input = TextEdit::new("");
+                let mut launched = 0usize;
+                let prompt_opt = (!prompt.is_empty()).then_some(prompt.as_str());
+                if self.bg_wake.is_some()
+                    && crate::terminal_chooser::resolve_core_agent_bin().is_some()
+                {
+                    if let Ok(tid_a) = self.spawn_worldline_candidate_agent(
+                        cmp.candidate_a.root.clone(),
+                        WorldlineLabel::A,
+                        cmp.candidate_a.session_dir.clone(),
+                        prompt_opt,
+                    ) {
+                        self.worldlines
+                            .set_candidate_terminal(&cmp.id, WorldlineLabel::A, tid_a);
+                        launched += 1;
+                    }
+                    if let Ok(tid_b) = self.spawn_worldline_candidate_agent(
+                        cmp.candidate_b.root.clone(),
+                        WorldlineLabel::B,
+                        cmp.candidate_b.session_dir.clone(),
+                        prompt_opt,
+                    ) {
+                        self.worldlines
+                            .set_candidate_terminal(&cmp.id, WorldlineLabel::B, tid_b);
+                        launched += 1;
+                    }
+                }
                 self.open_worldlines_panel();
-                self.status_message = Some(format!("Started A/B challenge {}", cmp.id));
+                if launched > 0 {
+                    self.status_message = Some(format!(
+                        "Started A/B challenge {} · launched {launched} candidate agent(s)",
+                        cmp.id
+                    ));
+                } else {
+                    self.status_message = Some(format!("Started A/B challenge {}", cmp.id));
+                }
             }
             Err(err) => self.status_message = Some(err),
         }
@@ -62,6 +95,10 @@ impl AppState {
         for id in ids {
             if let Some(cached) = store.load(&id, profile) {
                 self.worldlines_ui.evidence_by_cmp.insert(id, cached);
+            } else if let Some(prev) = self.worldlines_ui.evidence_by_cmp.get(&id).cloned() {
+                let reranked =
+                    rank_candidates(&id, profile, prev.candidate_a, prev.candidate_b);
+                self.worldlines_ui.evidence_by_cmp.insert(id, reranked);
             }
         }
     }
@@ -98,6 +135,7 @@ impl AppState {
             let (tx, rx) = mpsc::channel();
             let cid = cmp_id.to_string();
             let ddir = data_dir.clone();
+            self.worldlines_ui.evaluating_cmp = Some(cid.clone());
             self.worldlines_ui.bg_evidence_rx = Some(rx);
             self.status_message = Some(format!("Evaluating evidence for {cmp_id}…"));
             std::thread::spawn(move || {
@@ -127,14 +165,51 @@ impl AppState {
     pub(crate) fn export_worldline_bundle(&mut self, cmp_id: &str, label: WorldlineLabel) {
         match self.worldlines.export_bundle(cmp_id, label) {
             Ok(dir) => {
-                self.status_message = Some(format!(
+                let msg = format!(
                     "Exported Candidate {} bundle to {}",
                     label.as_str(),
                     dir.display()
-                ));
+                );
+                self.push_info_toast(msg.clone());
+                self.status_message = Some(msg);
             }
             Err(err) => self.status_message = Some(format!("Bundle export failed: {err}")),
         }
+    }
+
+    pub(crate) fn preview_worldline_ab_file_diff(&mut self, cmp_id: &str, rel_path: &str) {
+        let Some(cmp) = self.worldlines.comparison(cmp_id).cloned() else {
+            return;
+        };
+        let a_text = self
+            .worldlines
+            .read_state_file(cmp_id, &cmp.candidate_a.head_state_id, rel_path)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let b_text = self
+            .worldlines
+            .read_state_file(cmp_id, &cmp.candidate_b.head_state_id, rel_path)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut out = format!("--- A/{rel_path}\n+++ B/{rel_path}\n");
+        for h in compute_review_hunks(&a_text, &b_text) {
+            out.push_str(&format!(
+                "@@ -{},{} +{},{} @@\n",
+                h.spec.original_start_line_number,
+                h.original_lines.len(),
+                h.spec.modified_start_line_number,
+                h.modified_lines.len()
+            ));
+            for l in &h.original_lines {
+                out.push_str(&format!("-{l}\n"));
+            }
+            for l in &h.modified_lines {
+                out.push_str(&format!("+{l}\n"));
+            }
+        }
+        self.worldlines_ui.file_diff_preview = Some((format!("A ⇄ B · {rel_path}"), out));
     }
 
     pub(crate) fn preview_worldline_file_diff(
@@ -224,9 +299,11 @@ impl AppState {
             && let Ok(res) = rx.try_recv()
         {
             self.worldlines_ui.bg_evidence_rx = None;
+            self.worldlines_ui.evaluating_cmp = None;
             match res {
                 Ok(verdict) => {
                     let cid = verdict.comparison_id.clone();
+                    let _ = self.worldlines.refresh_comparison(&cid);
                     self.worldlines_ui
                         .evidence_by_cmp
                         .insert(cid.clone(), verdict);

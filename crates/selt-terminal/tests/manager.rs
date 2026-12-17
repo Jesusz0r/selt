@@ -202,7 +202,6 @@ fn terminal_view_publishes_ime_cursor_and_renders_preedit_overlay() {
             on_drop_hover: Rc::new(|_, _, _| {}),
             on_drop_files: Rc::new(|_, _, _| {}),
             on_context_menu: Rc::new(|_, _, _| {}),
-            on_toggle_fullscreen: Rc::new(|_, _| {}),
             on_minimize: Rc::new(|_, _| {}),
         }
     }

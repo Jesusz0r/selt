@@ -363,7 +363,6 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
                 press.y,
             ));
         }),
-        on_toggle_fullscreen: Rc::new(|s, _| s.toggle_terminal_fullscreen()),
         on_minimize: Rc::new(|s, _| s.minimize_terminal()),
     }
 }

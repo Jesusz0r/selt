@@ -558,13 +558,38 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                                 .grow(1.0)
                                 .min_w(0.0),
                         )
-                        .child(action_pill(
-                            format!("plan-task-dispatch-{idx}"),
-                            "Dispatch",
-                            ButtonStyle::Secondary,
-                            p,
-                            move |s| s.dispatch_plan_task(idx),
-                        )),
+                        .child(if task.state == PlanTaskState::Pending {
+                            action_pill(
+                                format!("plan-task-dispatch-{idx}"),
+                                "Dispatch",
+                                ButtonStyle::Secondary,
+                                p,
+                                move |s| s.dispatch_plan_task(idx),
+                            )
+                        } else {
+                            let label = match task.state {
+                                PlanTaskState::Active => "Running",
+                                PlanTaskState::Done => "Done",
+                                PlanTaskState::Pending => "Dispatch",
+                            };
+                            el().key(format!("plan-task-dispatch-{idx}"))
+                                .role("button")
+                                .label(label)
+                                .h(24.0)
+                                .px(9.0)
+                                .w_fit()
+                                .shrink_by(0.0)
+                                .center()
+                                .radius(6.0)
+                                .fill(p.bg_raised.alpha(0.45))
+                                .border(1.0, p.border)
+                                .child(
+                                    text(label)
+                                        .font(TextStyle::new(11.5, 500.0))
+                                        .color(p.text_dim.alpha(0.6))
+                                        .a11y_hidden(),
+                                )
+                        }),
                 );
             if !meta_parts.is_empty() {
                 card = card.child(

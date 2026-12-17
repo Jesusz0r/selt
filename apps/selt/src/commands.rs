@@ -252,13 +252,6 @@ impl AppState {
                     self.request_delete_entry(&rel, is_dir, tx);
                 }
             }
-            "toggle-modified" => {
-                if self.review_ui.open {
-                    self.close_review_pane();
-                } else {
-                    self.open_review_for_active_terminal();
-                }
-            }
             "new-file" => self.start_new_entry_in(NewEntryKind::File, None, tx),
             "new-folder" => self.start_new_entry_in(NewEntryKind::Folder, None, tx),
             "next-project" => {
@@ -351,7 +344,11 @@ impl AppState {
                 }
             }
             "open-review" => {
-                self.open_review_for_active_terminal();
+                if self.review_ui.open {
+                    self.close_review_pane();
+                } else {
+                    self.open_review_for_active_terminal();
+                }
             }
             "timeline-replay" => self.toggle_timeline_replay(),
             "open-checks" => self.open_checks_panel(),
