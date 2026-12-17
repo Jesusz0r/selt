@@ -181,6 +181,7 @@ pub(crate) fn dispatch_os_notification(
     dedup_key: &str,
     title: &str,
     body: &str,
+    terminal_id: Option<&str>,
     only_when_unfocused: bool,
     window_focused: bool,
 ) {
@@ -198,31 +199,7 @@ pub(crate) fn dispatch_os_notification(
         return;
     }
     cooldowns.insert(dedup_key.to_string(), now);
-    let title = title.to_string();
-    let body = body.to_string();
-    std::thread::spawn(move || {
-        send_native_notification(&title, &body);
-    });
-}
-
-#[cfg(target_os = "macos")]
-fn send_native_notification(title: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
-        "display notification \"{}\" with title \"{}\"",
-        esc(body),
-        esc(title)
-    );
-    let _ = std::process::Command::new("osascript")
-        .args(["-e", &script])
-        .status();
-}
-
-#[cfg(not(target_os = "macos"))]
-fn send_native_notification(title: &str, body: &str) {
-    let _ = std::process::Command::new("notify-send")
-        .args([title, body])
-        .status();
+    selt_runtime::os_notify::send_os_notification(title, body, terminal_id);
 }
 
 impl AppState {
@@ -261,6 +238,7 @@ impl AppState {
                         &entry.key,
                         &format!("Selt · {}", entry.project_name),
                         &format!("{}: {}", entry.title, entry.summary),
+                        Some(&entry.terminal_id),
                         self.prefs.notify_only_when_unfocused,
                         self.window_focused,
                     );
@@ -296,6 +274,7 @@ impl AppState {
                         &key,
                         "Selt · Task Done",
                         &summary,
+                        Some(&tab.id),
                         self.prefs.notify_only_when_unfocused,
                         self.window_focused,
                     );
@@ -334,6 +313,7 @@ impl AppState {
                 &key,
                 "Selt · Verify Passed",
                 &summary,
+                Some(terminal_id),
                 self.prefs.notify_only_when_unfocused,
                 self.window_focused,
             );

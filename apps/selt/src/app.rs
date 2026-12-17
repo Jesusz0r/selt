@@ -350,6 +350,11 @@ impl AppState {
 
         let is_headless_scene = std::env::args().any(|a| a == "--snap" || a == "--scene");
         if !is_headless_scene {
+            if !cfg!(test)
+                && let Some(wake) = self.bg_wake.clone()
+            {
+                selt_runtime::os_notify::init_os_notifications(wake);
+            }
             crate::terminal_chooser::init_external_hooks(self, self.bg_wake.clone());
             self.ensure_cli_server();
             if self.terminals.tabs.is_empty() {

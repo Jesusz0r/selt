@@ -530,8 +530,18 @@ fn setup_app(state: &mut AppState, waker: Waker) {
     state.attach_waker(waker);
 }
 
-fn poll_app(state: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
-    state.poll_background()
+fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
+    let mut changed = state.poll_background();
+    if let Some(tid) = selt_runtime::os_notify::drain_clicked_notification_terminals()
+        .into_iter()
+        .last()
+    {
+        selt_runtime::os_notify::activate_app_window();
+        state.focus_attention_terminal(&tid);
+        state.focus_terminal_if_visible(tx);
+        changed = true;
+    }
+    changed
 }
 
 fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
