@@ -34,6 +34,7 @@ jobs:
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev libvulkan-dev
       - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # v1.2.0
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2.9.2
         with:
@@ -68,6 +69,8 @@ jobs:
             libcups2-dev libdrm-dev libgbm-dev libasound2-dev libpango1.0-dev \
             libcairo2-dev libxcomposite-dev libxdamage-dev libxfixes-dev
       - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # v1.2.0
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2.9.2
         with:
           shared-key: ${{ matrix.os }}-${{ runner.arch }}
@@ -87,11 +90,15 @@ jobs:
           fi
           export-cef-dir --force "$HOME/.local/share/cef"
       - name: Import macOS signing certificate
-        if: matrix.os == 'macos-15' && secrets.CSC_LINK != ''
+        if: matrix.os == 'macos-15'
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         run: |
+          if [ -z "${CSC_LINK:-}" ]; then
+            echo "Skipping macOS certificate import (CSC_LINK not set)"
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/selt-signing.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
           echo "$CSC_LINK" | base64 --decode > "$RUNNER_TEMP/cert.p12"
