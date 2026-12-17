@@ -30,7 +30,54 @@ fn has_transform_attr(text: &str) -> bool {
         "export-subst",
     ];
     for line in text.lines() {
-        for token in line.split_whitespace() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // In .gitattributes, the first token on each non-comment line is the
+        // filename pattern (possibly double-quoted) or a `[attr]name` macro
+        // name; only subsequent tokens are attribute assignments.
+        let rest = if let Some(after_open) = trimmed.strip_prefix('"') {
+            let mut escaped = false;
+            let mut end_idx = None;
+            for (i, ch) in after_open.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end_idx = Some(i + 1);
+                    break;
+                }
+            }
+            match end_idx {
+                Some(idx) => &after_open[idx..],
+                None => continue,
+            }
+        } else {
+            let mut bytes = trimmed.char_indices();
+            let mut split_at = None;
+            let mut escaped = false;
+            for (i, ch) in bytes.by_ref() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch.is_whitespace() {
+                    split_at = Some(i);
+                    break;
+                }
+            }
+            match split_at {
+                Some(idx) => &trimmed[idx..],
+                None => continue,
+            }
+        };
+        for token in rest.split_whitespace() {
             let lower = token.to_ascii_lowercase();
             if lower == "filter=lfs" || lower.starts_with("filter=lfs,") || lower == "-filter=lfs" {
                 continue;
@@ -354,5 +401,23 @@ mod tests {
             config_has_non_lfs_filter(&config),
             ConfigProbe::Unreadable
         ));
+    }
+
+    #[test]
+    fn has_transform_attr_ignores_comments_and_pattern_tokens() {
+        assert!(!has_transform_attr("# * text=auto eol=lf filter=custom\n"));
+        assert!(!has_transform_attr("   # ident export-subst\n"));
+        assert!(!has_transform_attr("text binary\n"));
+        assert!(!has_transform_attr("filter -diff\n"));
+        assert!(!has_transform_attr("\"my text file\" binary\n"));
+        assert!(!has_transform_attr("foo\\ text binary\n"));
+        assert!(!has_transform_attr(
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n"
+        ));
+
+        assert!(has_transform_attr("* text=auto\n"));
+        assert!(has_transform_attr("\"my file.txt\" eol=lf\n"));
+        assert!(has_transform_attr("foo\\ bar filter=rot13\n"));
+        assert!(has_transform_attr("*.rs ident\n"));
     }
 }

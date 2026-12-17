@@ -15,7 +15,7 @@ use super::{
 };
 use crate::auth::{AuthReadResult, AuthStore, CredentialSource, StoredCredential};
 use crate::models::{EffortLevel, fallback_context_window};
-use crate::oauth::{refresh_oauth_token, test_loopback_override};
+use crate::oauth::test_loopback_override;
 use crate::providers::{
     ProviderId, ProviderProtocol, SUPPORTED_PROVIDERS, provider_definition, provider_protocol,
 };
@@ -142,7 +142,7 @@ where
         }
         if status == 401 {
             if auth.source == CredentialSource::Oauth && !replayed {
-                refresh_oauth_token(auth_store.path(), provider)?;
+                auth_store.resolve_or_refresh_credential(provider, &env_lookup, true)?;
                 replayed = true;
                 continue;
             }
@@ -167,10 +167,15 @@ where
         {
             let mut seen_models: BTreeSet<String> = models.iter().map(|m| m.id.clone()).collect();
             let mut seen_cursors = BTreeSet::from([cursor.clone()]);
+            let base = auth.base_url.trim_end_matches('/');
+            let models_base = if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            };
             for page in 0..ANTHROPIC_PAGE_CAP {
                 let page_url = format!(
-                    "{}/v1/models?limit=100&after_id={}",
-                    auth.base_url.trim_end_matches('/'),
+                    "{models_base}?limit=100&after_id={}",
                     url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()
                 );
                 let (st, page_raw) = fetch_catalog_get(&agent, &page_url, &headers)?;
@@ -425,5 +430,21 @@ mod tests {
                 .unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn anthropic_models_url_avoids_double_v1_on_custom_proxies() {
+        assert_eq!(
+            models_url(ProviderId::Anthropic, "https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/models?limit=100"
+        );
+        assert_eq!(
+            models_url(ProviderId::Anthropic, "https://proxy.example/v1"),
+            "https://proxy.example/v1/models?limit=100"
+        );
+        assert_eq!(
+            models_url(ProviderId::Anthropic, "https://proxy.example/v1/"),
+            "https://proxy.example/v1/models?limit=100"
+        );
     }
 }

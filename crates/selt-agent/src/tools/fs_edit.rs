@@ -65,9 +65,80 @@ fn restore_crlf(lf_text: &str, was_crlf: bool) -> String {
     }
 }
 
+fn leading_ws(line: &str) -> &str {
+    let n = line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    &line[..n]
+}
+
+/// Re-indent `new_text` cleanly when fuzzy-matching `old_text` against `file_span`,
+/// refusing the fuzzy rewrite if relative indentation or tab/space styles conflict.
+fn safe_fuzzy_replacement(file_span: &str, old_text: &str, new_text: &str) -> Option<String> {
+    let file_lines: Vec<&str> = file_span.split('\n').collect();
+    let old_lines: Vec<&str> = old_text.split('\n').collect();
+    if file_lines.len() != old_lines.len() {
+        return None;
+    }
+
+    let file_base = file_lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| leading_ws(l))
+        .min_by_key(|ws| ws.len())?;
+    let old_base = old_lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| leading_ws(l))
+        .min_by_key(|ws| ws.len())?;
+
+    // Every non-empty line must share the exact same relative indentation delta against base.
+    for (f_line, o_line) in file_lines.iter().zip(old_lines.iter()) {
+        if f_line.trim().is_empty() && o_line.trim().is_empty() {
+            continue;
+        }
+        let f_rel = leading_ws(f_line).strip_prefix(file_base)?;
+        let o_rel = leading_ws(o_line).strip_prefix(old_base)?;
+        if f_rel != o_rel {
+            return None;
+        }
+    }
+
+    if file_base == old_base || new_text.is_empty() {
+        return Some(new_text.to_string());
+    }
+
+    // If `old_text` had no base indent and every non-empty line in `new_text` already starts
+    // with `file_base`, caller supplied the file's real indentation — keep verbatim.
+    let new_lines: Vec<&str> = new_text.split('\n').collect();
+    if old_base.is_empty()
+        && new_lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| leading_ws(l).starts_with(file_base))
+    {
+        return Some(new_text.to_string());
+    }
+
+    // Otherwise shift every non-empty line from `old_base` -> `file_base`, refusing if any
+    // non-empty line in `new_text` doesn't share `old_base` (prevents silent indent corruption).
+    let mut out = Vec::with_capacity(new_lines.len());
+    for line in new_lines {
+        if line.trim().is_empty() {
+            out.push(String::new());
+        } else {
+            let rest = line.strip_prefix(old_base)?;
+            out.push(format!("{file_base}{rest}"));
+        }
+    }
+    Some(out.join("\n"))
+}
+
 /// Locate a single whitespace/indent-tolerant span matching `old` line-by-line (trimmed).
-/// Returns `(start_byte, end_byte)` in `content` only when the fuzzy match is unique.
-fn find_fuzzy_edit_span(content: &str, old: &str) -> Option<(usize, usize)> {
+/// Returns `(start_byte, end_byte, safe_replacement)` in `content` only when the fuzzy match
+/// is unique and preserves indentation cleanly without whitespace corruption.
+fn find_fuzzy_edit_span(content: &str, old: &str, new: &str) -> Option<(usize, usize, String)> {
     let old_lines: Vec<&str> = old.split('\n').map(str::trim).collect();
     if old_lines.is_empty() || old_lines.iter().all(|l| l.is_empty()) {
         return None;
@@ -97,11 +168,15 @@ fn find_fuzzy_edit_span(content: &str, old: &str) -> Option<(usize, usize)> {
             }
         }
     }
-    matches.into_iter().next()
+    let (b_start, b_end) = matches.into_iter().next()?;
+    let adjusted = safe_fuzzy_replacement(&content[b_start..b_end], old, new)?;
+    Some((b_start, b_end, adjusted))
 }
 
-/// Build a concise near-miss hint showing the closest matching line in `content`.
+/// Build a concise near-miss hint showing the closest matching line and ±2-line context window.
 fn edit_miss_diagnostic(content: &str, old: &str) -> String {
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total_lines = all_lines.len();
     let needle = old
         .lines()
         .map(str::trim)
@@ -112,7 +187,7 @@ fn edit_miss_diagnostic(content: &str, old: &str) -> String {
     }
     let needle_lower = needle.to_ascii_lowercase();
     let mut best: Option<(usize, usize, &str)> = None;
-    for (idx, line) in content.lines().enumerate() {
+    for (idx, line) in all_lines.iter().enumerate() {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
         let score = if lower.contains(&needle_lower) || needle_lower.contains(&lower) {
@@ -130,20 +205,36 @@ fn edit_miss_diagnostic(content: &str, old: &str) -> String {
     match best {
         Some((_, line_no, preview)) => {
             let short: String = preview.chars().take(120).collect();
+            let win_start = line_no.saturating_sub(3);
+            let win_end = (line_no + 2).min(total_lines);
+            let mut ctx_lines = Vec::with_capacity(win_end.saturating_sub(win_start));
+            for (idx, raw) in all_lines[win_start..win_end].iter().enumerate() {
+                let num = win_start + idx + 1;
+                let mark = if num == line_no { ">" } else { " " };
+                let clipped: String = raw.chars().take(140).collect();
+                ctx_lines.push(format!("{mark} {num:>4} | {clipped}"));
+            }
             format!(
-                "old_text not found in file (nearest line {line_no}: `{short}`; re-read with read_file and copy verbatim)"
+                "old_text not found in file (nearest line {line_no} of {total_lines}: `{short}`):\n{}\nRe-read with read_file and copy verbatim.",
+                ctx_lines.join("\n")
             )
         }
-        None => "old_text not found in file (re-read with read_file and copy verbatim)".to_string(),
+        None => format!(
+            "old_text not found in file ({total_lines} lines; re-read with read_file and copy verbatim)"
+        ),
     }
 }
 
 struct EditSpec<'a> {
     old: &'a str,
+    new: &'a str,
     replace_all: bool,
 }
 
-fn find_edit_spans(content: &str, spec: &EditSpec<'_>) -> Result<Vec<(usize, usize)>, String> {
+fn find_edit_spans(
+    content: &str,
+    spec: &EditSpec<'_>,
+) -> Result<Vec<(usize, usize, String)>, String> {
     if spec.old.is_empty() {
         return Err("old_text cannot be empty".to_string());
     }
@@ -152,18 +243,28 @@ fn find_edit_spans(content: &str, spec: &EditSpec<'_>) -> Result<Vec<(usize, usi
         .map(|(s, m)| (s, s + m.len()))
         .collect();
     if exact.len() == 1 || (exact.len() > 1 && spec.replace_all) {
-        return Ok(exact);
+        return Ok(exact
+            .into_iter()
+            .map(|(s, e)| (s, e, spec.new.to_string()))
+            .collect());
     }
     if exact.len() > 1 {
+        let line_nums: Vec<String> = exact
+            .iter()
+            .take(5)
+            .map(|(s, _)| (content[..*s].bytes().filter(|&b| b == b'\n').count() + 1).to_string())
+            .collect();
+        let more = if exact.len() > 5 { ", …" } else { "" };
         return Err(format!(
-            "old_text matched {} times; provide more context or set replace_all=true",
-            exact.len()
+            "old_text matched {} times (lines {}{more}); provide more context or set replace_all=true",
+            exact.len(),
+            line_nums.join(", ")
         ));
     }
     if !spec.replace_all
-        && let Some(span) = find_fuzzy_edit_span(content, spec.old)
+        && let Some((s, e, adjusted)) = find_fuzzy_edit_span(content, spec.old, spec.new)
     {
-        return Ok(vec![span]);
+        return Ok(vec![(s, e, adjusted)]);
     }
     Err(edit_miss_diagnostic(content, spec.old))
 }
@@ -185,6 +286,7 @@ pub fn apply_atomic_edits(
             &lf_content,
             &EditSpec {
                 old: &old_lf,
+                new: &new_lf,
                 replace_all,
             },
         )
@@ -195,8 +297,8 @@ pub fn apply_atomic_edits(
                 e
             }
         })?;
-        for (s, e) in spans {
-            replacements.push((s, e, new_lf.clone(), idx));
+        for (s, e, repl) in spans {
+            replacements.push((s, e, repl, idx));
         }
     }
     replacements.sort_by_key(|(s, e, _, _)| (*s, *e));
@@ -305,4 +407,65 @@ pub fn run_write_file(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let mut res = ToolExecResult::ok(msg);
     res.touched_path = Some(target.display().to_string());
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_edit_preserves_file_indentation_and_rejects_corrupting_mismatches() {
+        let src = "def outer():\n        if cond:\n            return 1\n";
+        // Uniform indent shift (4 spaces -> 8 spaces) is safely re-indented to 8 spaces.
+        let ok = apply_atomic_edits(
+            src,
+            &[(
+                "    if cond:\n        return 1",
+                "    if cond:\n        return 2",
+                false,
+            )],
+        )
+        .unwrap();
+        assert_eq!(ok, "def outer():\n        if cond:\n            return 2\n");
+
+        // Tab-indented file with space-indented nested old_text is refused rather than corrupted.
+        let tabbed = "\tif cond:\n\t\treturn 1\n";
+        let err = apply_atomic_edits(
+            tabbed,
+            &[(
+                "  if cond:\n    return 1",
+                "  if cond:\n    return 2",
+                false,
+            )],
+        )
+        .unwrap_err();
+        assert!(err.contains("nearest line 1"));
+        assert!(err.contains(">    1 | \tif cond:"));
+    }
+
+    #[test]
+    fn fuzzy_edit_handles_dedented_closing_brace_in_block_tail() {
+        let src = "fn demo() {\n    if ok {\n        let x = 1;\n        let y = 2;\n    }\n}\n";
+        let updated = apply_atomic_edits(
+            src,
+            &[(
+                "    let x = 1;\n    let y = 2;\n}",
+                "    let x = 1;\n    let y = 42;\n}",
+                false,
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            updated,
+            "fn demo() {\n    if ok {\n        let x = 1;\n        let y = 42;\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn duplicate_match_error_reports_line_numbers() {
+        let src = "alpha\nfoo\nbeta\nfoo\ngamma\n";
+        let err = apply_atomic_edits(src, &[("foo", "bar", false)]).unwrap_err();
+        assert!(err.contains("matched 2 times"));
+        assert!(err.contains("lines 2, 4"));
+    }
 }

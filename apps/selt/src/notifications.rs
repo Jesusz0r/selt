@@ -5,12 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use rune::tok::{TextStyle, radius, type_};
-use rune::{El, col, el, row, text};
+use rune::{Cursor, El, col, el, row, text};
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::plan_board::PlanTaskState;
 use selt_runtime::verify::VerifyState;
 
-use crate::app::{ActivePane, AppState, ToastNotice};
+use crate::app::{ActiveModal, ActivePane, AppState, ToastNotice};
 use crate::theme::SeltPalette;
 use crate::unsaved::GENERAL_WORKSPACE_KEY;
 
@@ -207,7 +207,10 @@ impl AppState {
     pub(crate) fn is_terminal_focused(&self, terminal_id: &str) -> bool {
         self.window_focused
             && self.show_terminal
-            && !self.settings_open
+            && !matches!(
+                self.active_modal,
+                ActiveModal::Settings | ActiveModal::Palette
+            )
             && !self.palette.open
             && self
                 .terminals
@@ -293,6 +296,7 @@ impl AppState {
                 .any(|e| e.terminal_id == cur.terminal_id && cur.summary.contains(&e.summary))
                 && !cur.summary.ends_with("finished its turn")
                 && !cur.summary.starts_with("Verify passed:")
+                && !cur.summary.starts_with("Scheduled task started:")
             {
                 // Keep task-done / verify-passed toasts until dismissed; clear resolved blocked/verify-fail toasts.
                 self.toast_notice = None;
@@ -357,6 +361,20 @@ impl AppState {
         self.stacked_toasts.len() != before
     }
 
+    pub(crate) fn next_toast_expiry_delay(&self) -> Option<Duration> {
+        if self.stacked_toasts.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let min_remaining = self
+            .stacked_toasts
+            .iter()
+            .map(|t| TOAST_AUTO_DISMISS.saturating_sub(now.duration_since(t.created_at)))
+            .min()
+            .unwrap_or(Duration::ZERO);
+        Some(min_remaining.max(Duration::from_millis(25)))
+    }
+
     pub(crate) fn focus_attention_item(&mut self, terminal_id: &str, kind: AttentionKind) {
         self.focus_attention_terminal(terminal_id);
         match kind {
@@ -372,12 +390,12 @@ impl AppState {
     }
 
     pub(crate) fn focus_attention_terminal(&mut self, terminal_id: &str) {
-        if let Some(proj_key) = self
+        if let Some((proj_key, tab_cwd)) = self
             .terminals
             .tabs
             .iter()
             .find(|t| t.id == terminal_id)
-            .map(|t| t.project_key.clone())
+            .map(|t| (t.project_key.clone(), t.cwd.clone()))
         {
             if let Some(idx) = self
                 .workspace
@@ -388,13 +406,25 @@ impl AppState {
                 self.select_project_index(idx);
             } else if proj_key == GENERAL_WORKSPACE_KEY {
                 self.select_general_workspace();
+            } else if tab_cwd.is_dir() && self.open_project_dir(&tab_cwd).is_ok() {
+                let new_key = self.active_project_key();
+                if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == terminal_id) {
+                    tab.project_key = new_key;
+                }
+            } else {
+                if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == terminal_id) {
+                    tab.project_key = GENERAL_WORKSPACE_KEY.to_string();
+                }
+                self.select_general_workspace();
             }
         }
         self.terminals.activate_by_id(terminal_id);
         self.terminal_fullscreen = false;
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
-        self.attention_open = false;
+        if self.active_modal == ActiveModal::Attention {
+            self.close_active_modal();
+        }
         self.toast_notice = None;
     }
 }
@@ -438,6 +468,7 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
                         .size(18.0, 18.0)
                         .center()
                         .radius(4.0)
+                        .cursor(Cursor::Pointer)
                         .hover(p.bg_hover)
                         .on_press(move |s: &mut AppState| s.dismiss_stacked_toast(tid))
                         .child(

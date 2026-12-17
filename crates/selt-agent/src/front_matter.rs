@@ -4,13 +4,14 @@
 //! `identity` -> `environment` -> user `~/.agents/AGENTS.md` -> skill index -> `<cwd>/AGENTS.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::GitignoreBuilder;
 
 use crate::skills::{
-    SKILL_XML_CAP, SkillIndexSkill, format_skill_index, is_under_root, scan_skills,
+    SKILL_XML_CAP, SkillIndexSkill, format_skill_index_prioritized, is_under_root, scan_skills,
 };
 
 pub const INSTRUCTION_FILE_CAP_BYTES: usize = 256 * 1024;
@@ -101,8 +102,12 @@ fn read_bounded_instruction(
     if !meta.is_file() {
         return None;
     }
-    let bytes = fs::read(&canon).ok()?;
     let read_limit = INSTRUCTION_FILE_CAP_BYTES.min(max_display_bytes);
+    let file = File::open(&canon).ok()?;
+    let mut bytes = Vec::new();
+    file.take((read_limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() <= read_limit {
         return Some((
             String::from_utf8_lossy(&bytes).into_owned(),
@@ -236,6 +241,7 @@ pub fn format_environment(
 pub fn build_frozen_system(opts: &FrontMatterOpts) -> FrozenSystem {
     let root = fs::canonicalize(&opts.cwd).unwrap_or_else(|_| opts.cwd.clone());
     let mut skill_dirs = Vec::new();
+    let mut priority_skill_roots = Vec::new();
     if let Some(user_dir) = &opts.user_skill_dir {
         skill_dirs.push(user_dir.clone());
     }
@@ -243,6 +249,7 @@ pub fn build_frozen_system(opts: &FrontMatterOpts) -> FrozenSystem {
     if let Ok(canon_proj_skills) = fs::canonicalize(&project_skills)
         && is_under_root(&canon_proj_skills, &root)
     {
+        priority_skill_roots.push(canon_proj_skills.clone());
         skill_dirs.push(canon_proj_skills);
     }
 
@@ -277,7 +284,12 @@ pub fn build_frozen_system(opts: &FrontMatterOpts) -> FrozenSystem {
         push_section("user_instructions", wrapped);
     }
 
-    let index_out = format_skill_index(&scanned.skills, SKILL_XML_CAP, scanned.scan_capped);
+    let index_out = format_skill_index_prioritized(
+        &scanned.skills,
+        &priority_skill_roots,
+        SKILL_XML_CAP,
+        scanned.scan_capped,
+    );
     if !index_out.text.is_empty() {
         push_section("skill_index", index_out.text);
     }

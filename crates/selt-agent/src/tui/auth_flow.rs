@@ -154,11 +154,7 @@ pub fn login_picker_items(cmd: &str) -> Vec<SlashPickerItem> {
             } else {
                 m.name.to_string()
             };
-            SlashPickerItem {
-                name: label,
-                description: m.hint.to_string(),
-                submit: format!("{cmd} {} {kind_str}", m.group),
-            }
+            SlashPickerItem::new(label, m.hint, format!("{cmd} {} {kind_str}", m.group))
         })
         .collect()
 }
@@ -572,7 +568,16 @@ pub fn run_oauth_login_flow(
                 return Err(format!("OpenAI Codex token exchange failed (HTTP {st})"));
             }
             let tok = parse_oauth_token(&val, now_ms(), true)?;
-            persist_oauth(auth_path, ProviderId::OpenAiCodex, &tok, BTreeMap::new())?;
+            let mut extra = BTreeMap::new();
+            if let Some(id_tok) = val
+                .get("id_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra.insert("idToken".into(), Value::String(id_tok.to_string()));
+            }
+            persist_oauth(auth_path, ProviderId::OpenAiCodex, &tok, extra)?;
             Ok("logged in openai-codex".to_string())
         }
         ProviderId::OpenRouter => {

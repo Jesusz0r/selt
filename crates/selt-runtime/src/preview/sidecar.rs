@@ -1,9 +1,12 @@
 //! Lazy out-of-process `selt-browser-engine` process wrapper with clean teardown.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -11,11 +14,56 @@ use selt_shared::web_preview::{BrowserEngineCommand, BrowserEngineEvent};
 
 use crate::terminal::{WakeCallback, sanitize_child_env};
 
+const SIDECAR_STDIN_QUEUE_CAP: usize = 256;
+
+type ShutdownSignal = Arc<(Mutex<bool>, Condvar)>;
+
+fn pending_profile_shutdowns() -> &'static Mutex<HashMap<PathBuf, ShutdownSignal>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, ShutdownSignal>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn wait_for_profile_shutdown(cache_dir: Option<&Path>) {
+    let Some(dir) = cache_dir else {
+        return;
+    };
+    let sig = {
+        let Ok(map) = pending_profile_shutdowns().lock() else {
+            return;
+        };
+        map.get(dir).cloned()
+    };
+    if let Some(sig) = sig {
+        let (lock, cv) = &*sig;
+        if let Ok(mut done) = lock.lock() {
+            let deadline = Instant::now() + Duration::from_millis(2000);
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                match cv.wait_timeout(done, rem) {
+                    Ok((g, _)) => done = g,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+pub(crate) enum SidecarRecv {
+    Event(BrowserEngineEvent),
+    Timeout,
+    Disconnected,
+}
+
 pub(crate) struct BrowserEngineProcess {
-    child: Child,
-    stdin: Option<BufWriter<ChildStdin>>,
+    child: Option<Child>,
+    cache_dir: Option<PathBuf>,
+    stdin_tx: Option<SyncSender<Vec<u8>>>,
+    writer_thread: Option<JoinHandle<()>>,
     rx: Receiver<BrowserEngineEvent>,
     reader_thread: Option<JoinHandle<()>>,
+    dead: Arc<AtomicBool>,
     backend_name: String,
 }
 
@@ -24,6 +72,7 @@ impl BrowserEngineProcess {
         waker: Option<WakeCallback>,
         cache_dir: Option<&Path>,
     ) -> Result<Self, String> {
+        wait_for_profile_shutdown(cache_dir);
         let bin = resolve_browser_engine_bin()?;
         let mut cmd = Command::new(&bin);
         cmd.stdin(Stdio::piped())
@@ -49,7 +98,24 @@ impl BrowserEngineProcess {
             .take()
             .ok_or_else(|| "Missing sidecar stdout pipe".to_string())?;
 
+        let dead = Arc::new(AtomicBool::new(false));
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Vec<u8>>(SIDECAR_STDIN_QUEUE_CAP);
+        let dead_writer = Arc::clone(&dead);
+        let writer_thread = thread::Builder::new()
+            .name("selt-browser-engine-stdin".to_string())
+            .spawn(move || {
+                let mut writer = BufWriter::new(stdin);
+                while let Ok(payload) = stdin_rx.recv() {
+                    if writer.write_all(&payload).is_err() || writer.flush().is_err() {
+                        dead_writer.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn sidecar writer thread: {e}"))?;
+
         let (tx, rx) = mpsc::channel();
+        let dead_reader = Arc::clone(&dead);
         let reader_thread = thread::Builder::new()
             .name("selt-browser-engine-stdout".to_string())
             .spawn(move || {
@@ -63,57 +129,111 @@ impl BrowserEngineProcess {
                         continue;
                     }
                     if let Ok(event) = serde_json::from_str::<BrowserEngineEvent>(trimmed) {
-                        let _ = tx.send(event);
+                        if tx.send(event).is_err() {
+                            break;
+                        }
                         if let Some(wake) = &waker {
                             wake();
                         }
                     }
                 }
+                dead_reader.store(true, Ordering::Release);
+                if let Some(wake) = &waker {
+                    wake();
+                }
             })
             .map_err(|e| format!("Failed to spawn sidecar reader thread: {e}"))?;
 
         Ok(Self {
-            child,
-            stdin: Some(BufWriter::new(stdin)),
+            child: Some(child),
+            cache_dir: cache_dir.map(Path::to_path_buf),
+            stdin_tx: Some(stdin_tx),
+            writer_thread: Some(writer_thread),
             rx,
             reader_thread: Some(reader_thread),
+            dead,
             backend_name: "local-http".to_string(),
         })
     }
 
     pub(crate) fn send(&mut self, cmd: &BrowserEngineCommand) -> Result<(), String> {
-        let Some(stdin) = self.stdin.as_mut() else {
+        if self.dead.load(Ordering::Acquire) {
+            return Err("Browser engine sidecar has exited".to_string());
+        }
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
             return Err("Browser engine stdin is closed".to_string());
         };
-        serde_json::to_writer(&mut *stdin, cmd)
+        let mut payload = serde_json::to_vec(cmd)
             .map_err(|e| format!("Failed to encode sidecar command: {e}"))?;
-        stdin
-            .write_all(b"\n")
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("Failed to write command to sidecar: {e}"))
-    }
-
-    pub(crate) fn drain_events(&mut self) -> Vec<BrowserEngineEvent> {
-        let mut events = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
-            if let BrowserEngineEvent::Ready { backend } = &ev {
-                self.backend_name = backend.clone();
+        payload.push(b'\n');
+        match stdin_tx.try_send(payload) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                Err("Browser engine command queue is full (sidecar stalled)".to_string())
             }
-            events.push(ev);
+            Err(TrySendError::Disconnected(_)) => {
+                self.dead.store(true, Ordering::Release);
+                Err("Browser engine sidecar disconnected".to_string())
+            }
         }
-        events
     }
 
-    pub(crate) fn recv_timeout(&mut self, timeout: Duration) -> Option<BrowserEngineEvent> {
-        let ev = self.rx.recv_timeout(timeout).ok()?;
-        if let BrowserEngineEvent::Ready { backend } = &ev {
-            self.backend_name = backend.clone();
+    pub(crate) fn drain_events(&mut self) -> (Vec<BrowserEngineEvent>, bool) {
+        let mut events = Vec::new();
+        let mut disconnected = self.dead.load(Ordering::Acquire);
+        loop {
+            match self.rx.try_recv() {
+                Ok(ev) => {
+                    if let BrowserEngineEvent::Ready { backend } = &ev {
+                        self.backend_name = backend.clone();
+                    }
+                    events.push(ev);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.dead.store(true, Ordering::Release);
+                    disconnected = true;
+                    break;
+                }
+            }
         }
-        Some(ev)
+        (events, disconnected)
+    }
+
+    pub(crate) fn recv_timeout(&mut self, timeout: Duration) -> SidecarRecv {
+        match self.rx.recv_timeout(timeout) {
+            Ok(ev) => {
+                if let BrowserEngineEvent::Ready { backend } = &ev {
+                    self.backend_name = backend.clone();
+                }
+                SidecarRecv::Event(ev)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if self.dead.load(Ordering::Acquire) {
+                    SidecarRecv::Disconnected
+                } else {
+                    SidecarRecv::Timeout
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.dead.store(true, Ordering::Release);
+                SidecarRecv::Disconnected
+            }
+        }
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        if self.dead.load(Ordering::Acquire) {
+            return false;
+        }
+        let alive = self
+            .child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        if !alive {
+            self.dead.store(true, Ordering::Release);
+        }
+        alive
     }
 
     pub(crate) fn backend_name(&self) -> &str {
@@ -124,21 +244,95 @@ impl BrowserEngineProcess {
 impl Drop for BrowserEngineProcess {
     fn drop(&mut self) {
         let _ = self.send(&BrowserEngineCommand::Shutdown);
-        self.stdin.take();
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        while Instant::now() < deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
-                if let Some(handle) = self.reader_thread.take() {
-                    let _ = handle.join();
-                }
-                return;
+        // Drop sender so the writer thread closes stdin after flushing Shutdown.
+        self.stdin_tx.take();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let writer = self.writer_thread.take();
+        let reader = self.reader_thread.take();
+
+        // Fast path: if already exited, reap immediately with zero sleep.
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            if let Some(h) = writer {
+                let _ = h.join();
             }
-            thread::sleep(Duration::from_millis(10));
+            if let Some(h) = reader {
+                let _ = h.join();
+            }
+            return;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
+
+        // Hand off graceful shutdown wait + kill/reap to a short-lived background reaper
+        // so `Drop` never blocks the UI thread for up to 1.5s, while registering a profile
+        // shutdown barrier so an immediate respawn on the same CEF cache dir waits cleanly
+        // for `SingletonLock` release.
+        let cache_dir = self.cache_dir.take();
+        let signal = cache_dir.as_ref().map(|dir| {
+            let sig = Arc::new((Mutex::new(false), Condvar::new()));
+            if let Ok(mut map) = pending_profile_shutdowns().lock() {
+                map.insert(dir.clone(), Arc::clone(&sig));
+            }
+            sig
+        });
+        let finish_signal = |dir: Option<PathBuf>, sig: Option<ShutdownSignal>| {
+            if let Some(sig) = sig {
+                if let Ok(mut done) = sig.0.lock() {
+                    *done = true;
+                }
+                sig.1.notify_all();
+                if let Some(dir) = dir
+                    && let Ok(mut map) = pending_profile_shutdowns().lock()
+                    && map.get(&dir).is_some_and(|cur| Arc::ptr_eq(cur, &sig))
+                {
+                    map.remove(&dir);
+                }
+            }
+        };
+
+        let child_pid = child.id();
+        let dir_for_thread = cache_dir.clone();
+        let sig_for_thread = signal.clone();
+        let spawn_res = thread::Builder::new()
+            .name("selt-browser-reaper".to_string())
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        if let Some(h) = writer {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = reader {
+                            let _ = h.join();
+                        }
+                        finish_signal(dir_for_thread, sig_for_thread);
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = writer {
+                    let _ = h.join();
+                }
+                if let Some(h) = reader {
+                    let _ = h.join();
+                }
+                finish_signal(dir_for_thread, sig_for_thread);
+            });
+        if spawn_res.is_err() {
+            #[cfg(unix)]
+            if let Ok(pid) = libc::pid_t::try_from(child_pid)
+                && pid > 0
+            {
+                // SAFETY: `child_pid` is the live sidecar PID spawned by this process.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = child_pid;
+            finish_signal(cache_dir, signal);
         }
     }
 }

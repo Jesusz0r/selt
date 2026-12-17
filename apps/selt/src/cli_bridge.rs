@@ -18,7 +18,18 @@ use selt_shared::web_preview::{
 use serde_json::{Value, json};
 
 use crate::app::{ActivePane, AppState};
+use crate::bg_ops::QueuedPreviewRpc;
 use crate::notifications::collect_attention_entries;
+
+fn is_blocking_preview_request(req: &PreviewAgentRequest) -> bool {
+    !matches!(
+        req,
+        PreviewAgentRequest::Status { .. }
+            | PreviewAgentRequest::Close { .. }
+            | PreviewAgentRequest::Logs { .. }
+            | PreviewAgentRequest::Handoff { .. }
+    )
+}
 
 /// If the process was invoked as a `selt` CLI subcommand (`open`, `verify`, `preview`,
 /// `attention`), dispatch it to the running Selt desktop instance and return the exit code.
@@ -280,6 +291,11 @@ impl AppState {
     }
 
     pub(crate) fn cli_env_vars(&mut self) -> Vec<(String, String)> {
+        let project_key = self.active_project_key();
+        self.cli_env_vars_for_project(&project_key)
+    }
+
+    pub(crate) fn cli_env_vars_for_project(&mut self, project_key: &str) -> Vec<(String, String)> {
         self.ensure_cli_server();
         let Some(ref srv) = self.cli_server else {
             return Vec::new();
@@ -290,7 +306,7 @@ impl AppState {
                 srv.socket_path().to_string_lossy().into_owned(),
             ),
             ("SELT_CLI_TOKEN".to_string(), srv.token().to_string()),
-            ("SELT_PROJECT_KEY".to_string(), self.active_project_key()),
+            ("SELT_PROJECT_KEY".to_string(), project_key.to_string()),
         ]
     }
 
@@ -546,80 +562,302 @@ impl AppState {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
                     .unwrap_or_else(|| active_project.clone());
-                let req = match json_to_preview_request(&pending.command, &target_project) {
+                let mut req = match json_to_preview_request(&pending.command, &target_project) {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = pending.reply_tx.send(CliControlResponse::err(e));
                         return;
                     }
                 };
+                // Resolve `{{secret:sec_...}}` handles blindly inside Fill / Type before CEF sees them.
+                match &mut req {
+                    PreviewAgentRequest::Fill { text, .. }
+                    | PreviewAgentRequest::Type { text, .. }
+                        if text.contains("{{secret:") =>
+                    {
+                        match self.secret_vault.resolve_tokens(text) {
+                            Ok((resolved, _)) => *text = resolved,
+                            Err(err) => {
+                                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 let is_handoff = matches!(req, PreviewAgentRequest::Handoff { .. });
                 let is_close = matches!(req, PreviewAgentRequest::Close { .. });
                 let expected_origin = pending
                     .command
                     .get("expectedOrigin")
                     .or_else(|| pending.command.get("expected_origin"))
-                    .and_then(Value::as_str);
-                let resp = self.previews.handle_agent_request_for_project(
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                if let Some(wake) = self.bg_wake.clone()
+                    && (self.bg_preview_rpc.is_busy() || is_blocking_preview_request(&req))
+                {
+                    let redactor = self.secret_vault.redactor();
+                    self.bg_preview_rpc.enqueue_or_start(
+                        &mut self.previews,
+                        QueuedPreviewRpc::Agent {
+                            req,
+                            target_project,
+                            expected_origin,
+                            is_handoff,
+                            is_close,
+                            redactor,
+                            reply_tx: pending.reply_tx,
+                        },
+                        wake,
+                    );
+                    return;
+                }
+                let mut resp = self.previews.handle_agent_request_for_project(
                     req,
                     Some(&target_project),
-                    expected_origin,
+                    expected_origin.as_deref(),
                 );
-                if resp.ok {
-                    if target_project == active_project {
-                        if is_close {
-                            if self.previews.visible_session_indices().is_empty() {
-                                self.show_preview = false;
-                                if !self.show_terminal && !self.show_editor {
-                                    self.show_terminal = true;
-                                }
-                            }
-                        } else {
-                            self.show_preview = true;
-                        }
-                    } else {
-                        let bg_ui = self.project_ui.entry(target_project.clone()).or_default();
-                        if is_close {
-                            if self
-                                .previews
-                                .session_indices_for_project(&target_project)
-                                .is_empty()
-                            {
-                                bg_ui.show_preview = false;
-                            }
-                        } else {
-                            bg_ui.show_preview = true;
-                        }
+                // Scrub any active vault secrets from preview DOM snapshots, get values, logs, or errors.
+                if !self.secret_vault.is_empty() {
+                    if let Some(d) = resp.data.as_mut() {
+                        self.secret_vault.redact_json(d);
                     }
-                    let _ = self.sync_preview_pixels();
-                    if is_handoff && let Some(pid) = resp.preview_id.clone() {
-                        self.pending_cli_handoffs
-                            .entry(pid)
-                            .or_default()
-                            .push(pending.reply_tx);
-                        self.push_toast(
-                            crate::notifications::ToastTone::Warning,
-                            "Web Preview awaits your handoff decision (Continue / Cancel)",
-                        );
-                        return;
+                    if let Some(e) = resp.error.as_mut() {
+                        *e = self.secret_vault.redact_str(e);
                     }
-                    let msg = resp
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.get("snapshot").and_then(Value::as_str))
-                        .map(ToString::to_string);
-                    let _ = pending.reply_tx.send(CliControlResponse {
-                        ok: true,
-                        exit_code: 0,
-                        message: msg,
-                        error: None,
-                        data: resp.data,
-                    });
-                } else {
-                    let _ = pending.reply_tx.send(CliControlResponse::err(
-                        resp.error.unwrap_or_else(|| "Preview error".to_string()),
-                    ));
                 }
+                self.finish_agent_preview_response(
+                    &target_project,
+                    is_handoff,
+                    is_close,
+                    resp,
+                    pending.reply_tx,
+                );
+            }
+            "handoff" => {
+                let prompt = pending
+                    .command
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if prompt.is_empty() {
+                    let _ = pending
+                        .reply_tx
+                        .send(CliControlResponse::err("handoff requires non-empty prompt"));
+                    return;
+                }
+                if prompt.contains('\0') {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        "handoff prompt must not contain NUL bytes",
+                    ));
+                    return;
+                }
+                if prompt.len() > 65_536 {
+                    let _ = pending
+                        .reply_tx
+                        .send(CliControlResponse::err("handoff prompt exceeds 64 KiB cap"));
+                    return;
+                }
+                let target = pending
+                    .command
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("agent")
+                    .to_ascii_lowercase();
+                let provider = pending
+                    .command
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let model = pending
+                    .command
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let effort = pending
+                    .command
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let title = pending
+                    .command
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(|s| {
+                        s.chars()
+                            .filter(|c| !c.is_control())
+                            .collect::<String>()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .filter(|s| !s.is_empty());
+                let focus = pending
+                    .command
+                    .get("focus")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let cwd_from_cmd = pending
+                    .command
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+                    .filter(|p| p.is_dir());
+                let source_tid = pending
+                    .command
+                    .get("terminalId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let explicit_project = pending
+                    .command
+                    .get("projectKey")
+                    .or_else(|| pending.command.get("project_key"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let active_project = self.active_project_key();
+                let target_project = source_tid
+                    .as_deref()
+                    .and_then(|tid| {
+                        self.terminals
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .map(|t| t.project_key.clone())
+                    })
+                    .or(explicit_project)
+                    .or_else(|| {
+                        cwd_from_cmd.as_ref().and_then(|c| {
+                            self.workspace
+                                .projects()
+                                .iter()
+                                .filter(|p| c.starts_with(&p.root))
+                                .max_by_key(|p| p.root.as_os_str().len())
+                                .map(|p| p.storage_key.clone())
+                        })
+                    })
+                    .unwrap_or_else(|| active_project.clone());
+                let cwd = cwd_from_cmd
+                    .or_else(|| {
+                        self.workspace
+                            .projects()
+                            .iter()
+                            .find(|p| p.storage_key == target_project)
+                            .map(|p| p.root.clone())
+                    })
+                    .unwrap_or_else(|| self.default_terminal_cwd());
+                let is_active_project = target_project == active_project;
+                let effective_focus = focus && is_active_project;
+
+                if matches!(target.as_str(), "agent" | "selt" | "core") {
+                    let tab_title = title.clone().or_else(|| {
+                        model
+                            .as_deref()
+                            .map(|m| format!("Agent · {m}"))
+                            .or_else(|| Some("Agent · Handoff".to_string()))
+                    });
+                    match self.spawn_core_agent_handoff(
+                        crate::terminal_chooser::CoreAgentHandoffOpts {
+                            cwd_override: Some(cwd),
+                            project_key_override: Some(target_project.clone()),
+                            source_terminal_id: source_tid,
+                            provider_override: provider.clone(),
+                            model_override: model.clone(),
+                            effort_override: effort.clone(),
+                            initial_prompt: prompt.to_string(),
+                            title_override: tab_title.clone(),
+                            focus,
+                        },
+                    ) {
+                        Ok((term_id, session_id)) => {
+                            if effective_focus {
+                                self.pending_focus_terminal = true;
+                            }
+                            if is_active_project {
+                                let label = tab_title.as_deref().unwrap_or("Agent");
+                                self.status_message =
+                                    Some(format!("Handed off to {label} · {term_id}"));
+                            }
+                            let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                                format!("Opened new Selt agent session ({term_id})"),
+                                Some(json!({
+                                    "target": "agent",
+                                    "terminalId": term_id,
+                                    "sessionId": session_id,
+                                    "projectKey": target_project,
+                                    "provider": provider,
+                                    "model": model,
+                                    "effort": effort,
+                                    "title": tab_title,
+                                    "focused": effective_focus,
+                                })),
+                            ));
+                        }
+                        Err(err) => {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                        }
+                    }
+                } else if let Some(cli) = selt_runtime::external_cli::ExternalCli::from_id(&target)
+                {
+                    match crate::terminal_chooser::spawn_external_cli_handoff(
+                        self,
+                        crate::terminal_chooser::ExternalCliHandoff {
+                            cwd,
+                            project_key_override: Some(target_project.clone()),
+                            cli,
+                            prompt,
+                            model: model.as_deref(),
+                            effort: effort.as_deref(),
+                            title_override: title.as_deref(),
+                            focus,
+                        },
+                    ) {
+                        Ok(term_id) => {
+                            if effective_focus {
+                                self.pending_focus_terminal = true;
+                            }
+                            let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                                format!("Handed off to {} ({term_id})", cli.label()),
+                                Some(json!({
+                                    "target": cli.id(),
+                                    "terminalId": term_id,
+                                    "projectKey": target_project,
+                                    "model": model,
+                                    "effort": effort,
+                                    "title": title,
+                                    "focused": effective_focus,
+                                })),
+                            ));
+                        }
+                        Err(err) => {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                        }
+                    }
+                } else {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "Unsupported handoff target '{target}'"
+                    )));
+                }
+            }
+            "schedule" => {
+                let resp = self.handle_cli_schedule_command(&pending.command);
+                let _ = pending.reply_tx.send(resp);
+            }
+            "secret" => {
+                self.handle_cli_secret_command(pending);
             }
             other => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(format!(

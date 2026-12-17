@@ -111,35 +111,24 @@ pub fn normalize_preview_origin_rule(raw: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.len() > 512 || has_control_chars(trimmed) {
         return None;
     }
-    let (scheme, rest) = trimmed
-        .strip_prefix("http://")
-        .map(|r| ("http", r))
-        .or_else(|| trimmed.strip_prefix("https://").map(|r| ("https", r)))?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains(char::is_whitespace) || authority.contains('@') {
-        return None;
-    }
-    // Lowercase host while preserving port if present.
-    let origin = if let Some(bracket_end) = authority.rfind(']') {
-        let host = &authority[..=bracket_end];
-        let after = &authority[bracket_end + 1..];
-        format!("{scheme}://{}{after}", host.to_ascii_lowercase())
-    } else if let Some((host, port)) = authority.split_once(':') {
-        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let port_num: u16 = port.parse().ok()?;
-        let is_default =
-            (scheme == "http" && port_num == 80) || (scheme == "https" && port_num == 443);
-        if is_default {
-            format!("{scheme}://{}", host.to_ascii_lowercase())
-        } else {
-            format!("{scheme}://{}:{port_num}", host.to_ascii_lowercase())
-        }
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = if scheme_raw.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme_raw.eq_ignore_ascii_case("https") {
+        "https"
     } else {
-        format!("{scheme}://{}", authority.to_ascii_lowercase())
+        return None;
     };
-    Some(origin)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = crate::web_preview::parse_authority(authority).ok()?;
+    let normalized_port = match (scheme, port) {
+        ("http", Some(80)) | ("https", Some(443)) => None,
+        (_, other) => other,
+    };
+    Some(match normalized_port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 pub fn normalize_permission_rule(kind: PermissionRuleKind, raw: &str) -> Option<String> {
@@ -208,6 +197,37 @@ mod tests {
         assert_eq!(
             normalize_preview_origin_rule("https://example.com:443/path"),
             Some("https://example.com".into())
+        );
+        assert_eq!(
+            normalize_preview_origin_rule("HTTPS://EXAMPLE.COM:443/path"),
+            Some("https://example.com".into())
+        );
+        assert_eq!(
+            normalize_preview_origin_rule("HTTP://localhost:80/app"),
+            Some("http://localhost".into())
+        );
+        assert_eq!(
+            normalize_preview_origin_rule("http://[::1]:80/app"),
+            Some("http://[::1]".into())
+        );
+        assert_eq!(
+            normalize_preview_origin_rule("HTTPS://[2001:DB8::1]:443/app"),
+            Some("https://[2001:db8::1]".into())
+        );
+        assert_eq!(
+            normalize_preview_origin_rule("https://[::1]:8443/app"),
+            Some("https://[::1]:8443".into())
+        );
+        assert_eq!(normalize_preview_origin_rule("http://:8080"), None);
+        assert_eq!(normalize_preview_origin_rule("http://foo]:8080"), None);
+        assert_eq!(
+            normalize_preview_origin_rule("http://[not-ipv6]:8080"),
+            None
+        );
+        assert_eq!(normalize_preview_origin_rule("http://[::1]trailing"), None);
+        assert_eq!(
+            normalize_preview_origin_rule(r"https://169.254.169.254\latest"),
+            None
         );
         assert_eq!(normalize_preview_origin_rule("file:///etc/passwd"), None);
     }

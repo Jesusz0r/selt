@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rune::tok::TextStyle;
 use rune::{
-    Align, Color, El, FileDialogOptions, Key, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
+    Align, Color, Cursor, El, FileDialogOptions, Key, TextEdit, Tx, col, el, icon, row, text,
     text_input,
 };
 use rune_kit_core::{file_icon, glyphs};
@@ -15,6 +15,11 @@ use selt_runtime::workspace::{ProjectEntry, TreeNode};
 use crate::explorer_ops::{DeleteTarget, RenameTarget, file_kind_color, split_name_and_ext};
 pub use crate::project_rail::project_rail;
 use crate::theme::SeltPalette;
+
+pub(crate) const EXPLORER_ROW_HEIGHT: f32 = 26.0;
+pub(crate) const EXPLORER_ROW_GAP: f32 = 1.0;
+pub(crate) const EXPLORER_ROW_PITCH: f32 = EXPLORER_ROW_HEIGHT + EXPLORER_ROW_GAP;
+const EXPLORER_OVERSCAN_ROWS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewEntryKind {
@@ -52,6 +57,8 @@ pub struct ExplorerHooks<S: 'static> {
     pub on_toggle_dir: ExplorerArgHook<S, String>,
     pub on_open_file: ExplorerArgHook<S, String>,
     pub on_tree_key: ExplorerKeyHook<S>,
+    pub on_tree_scroll: ExplorerArgHook<S, f32>,
+    pub on_tree_viewport: ExplorerArgHook<S, f32>,
 }
 
 pub struct ExplorerProps<'a> {
@@ -68,6 +75,8 @@ pub struct ExplorerProps<'a> {
     pub pending_delete: Option<&'a DeleteTarget>,
     pub cut_rel_path: Option<&'a str>,
     pub tree: &'a [TreeNode],
+    pub tree_scroll_y: f32,
+    pub tree_viewport_h: f32,
     pub project_counts: &'a [(usize, usize)],
     pub general_counts: (usize, usize),
 }
@@ -86,6 +95,7 @@ fn header_icon_btn<S: 'static>(
         .size(24.0, 24.0)
         .center()
         .radius(6.0)
+        .cursor(Cursor::Pointer)
         .fill(Color::TRANSPARENT)
         .hover(p.bg_raised)
         .on_press(on_press)
@@ -260,6 +270,7 @@ pub fn files_panel<S: 'static>(
                     .px(10.0)
                     .center_y()
                     .radius(7.0)
+                    .cursor(Cursor::Pointer)
                     .fill(p.bg_raised)
                     .hover(p.bg_hover)
                     .border(1.0, p.border)
@@ -398,6 +409,7 @@ pub fn files_panel<S: 'static>(
                                 .px(8.0)
                                 .center()
                                 .radius(6.0)
+                                .cursor(Cursor::Pointer)
                                 .fill(p.red.alpha(0.18))
                                 .hover(p.red.alpha(0.30))
                                 .border(1.0, p.red)
@@ -415,23 +427,33 @@ pub fn files_panel<S: 'static>(
 
     let on_tree_menu = hooks.on_tree_context_menu.clone();
     let on_tree_key = hooks.on_tree_key.clone();
-    let mut tree_list = col()
-        .key("explorer-tree")
-        .focusable(true)
-        .focus_on_press()
+    let on_tree_scroll = hooks.on_tree_scroll.clone();
+    let on_tree_viewport = hooks.on_tree_viewport.clone();
+
+    let total_rows = props.tree.len();
+    let total_height = (total_rows as f32) * EXPLORER_ROW_PITCH;
+    let vp_h = if props.tree_viewport_h <= 0.0 {
+        240.0
+    } else {
+        props.tree_viewport_h
+    };
+    let max_scroll = (total_height - vp_h).max(0.0);
+    let scroll_y = props.tree_scroll_y.clamp(0.0, max_scroll);
+    let start_idx =
+        ((scroll_y / EXPLORER_ROW_PITCH).floor() as usize).saturating_sub(EXPLORER_OVERSCAN_ROWS);
+    let visible_count =
+        ((vp_h / EXPLORER_ROW_PITCH).ceil() as usize) + EXPLORER_OVERSCAN_ROWS * 2 + 1;
+    let end_idx = (start_idx + visible_count).min(total_rows);
+    let top_offset = (start_idx as f32) * EXPLORER_ROW_PITCH - scroll_y;
+
+    let mut rows_col = col()
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(1.0)
-        .scroll(ScrollSpec::default())
-        .on_key(move |s: &mut S, ev, tx| on_tree_key(s, ev, tx))
-        .on_secondary_press(move |s: &mut S, press, tx| {
-            on_tree_menu(s, press.x, press.y, tx);
-        });
+        .gap(EXPLORER_ROW_GAP)
+        .absolute(0.0, top_offset);
 
     let mono_ext = TextStyle::new(10.5, 400.0).mono();
 
-    for node in props.tree {
+    for node in &props.tree[start_idx..end_idx] {
         let indent = (node.depth as f32) * 14.0 + 8.0;
         let is_cut = props.cut_rel_path == Some(node.rel_path.as_str());
         if node.is_dir {
@@ -449,12 +471,13 @@ pub fn files_panel<S: 'static>(
                 .checked(kbd_sel)
                 .focusable(true)
                 .w_full()
-                .h(26.0)
+                .h(EXPLORER_ROW_HEIGHT)
                 .pl(indent)
                 .pr(6.0)
                 .center_y()
                 .gap(6.0)
                 .radius(6.0)
+                .cursor(Cursor::Pointer)
                 .fill(if kbd_sel {
                     p.accent.alpha(0.14)
                 } else {
@@ -505,7 +528,7 @@ pub fn files_panel<S: 'static>(
             if node.is_mine {
                 dir_row = dir_row.child(el().size(2.0, 12.0).radius(1.0).fill(p.accent));
             }
-            tree_list = tree_list.child(dir_row);
+            rows_col = rows_col.child(dir_row);
         } else {
             let rel = node.rel_path.clone();
             let menu_rel = node.rel_path.clone();
@@ -524,12 +547,13 @@ pub fn files_panel<S: 'static>(
                 .checked(selected)
                 .focusable(true)
                 .w_full()
-                .h(26.0)
+                .h(EXPLORER_ROW_HEIGHT)
                 .pl(indent + 12.0)
                 .pr(6.0)
                 .center_y()
                 .gap(6.0)
                 .radius(6.0)
+                .cursor(Cursor::Pointer)
                 .fill(if selected {
                     p.accent.alpha(0.14)
                 } else {
@@ -566,8 +590,43 @@ pub fn files_panel<S: 'static>(
             if node.is_mine {
                 file_row = file_row.child(el().size(2.0, 12.0).radius(1.0).fill(p.accent));
             }
-            tree_list = tree_list.child(file_row);
+            rows_col = rows_col.child(file_row);
         }
+    }
+
+    let mut tree_list = el()
+        .key("explorer-tree")
+        .focusable(true)
+        .focus_on_press()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .clip_rounded(0.0)
+        .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx: &mut Tx| {
+            on_tree_viewport(s, rect[3], tx);
+        })
+        .on_wheel(move |s: &mut S, ev, tx: &mut Tx| {
+            if max_scroll <= 0.0 || ev.dy.abs() < 0.01 {
+                return false;
+            }
+            on_tree_scroll(s, ev.dy, tx);
+            true
+        })
+        .on_key(move |s: &mut S, ev, tx| on_tree_key(s, ev, tx))
+        .on_secondary_press(move |s: &mut S, press, tx| {
+            on_tree_menu(s, press.x, press.y, tx);
+        })
+        .child(rows_col);
+
+    if max_scroll > 0.0 && total_height > 0.0 {
+        let thumb_h = ((vp_h / total_height) * vp_h).clamp(24.0, vp_h);
+        let thumb_y = (scroll_y / max_scroll) * (vp_h - thumb_h).max(0.0);
+        tree_list = tree_list.child(
+            el().absolute((width - 22.0).max(0.0), thumb_y)
+                .size(3.0, thumb_h)
+                .radius(1.5)
+                .fill(p.text_dim.alpha(0.35)),
+        );
     }
 
     if let Some(section) = content_section {

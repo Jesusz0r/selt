@@ -14,7 +14,7 @@ use crate::tui::auth_flow::login_picker_items;
 use crate::tui::commands::filter_slash_commands;
 use crate::tui::state::{SlashPickerItem, TuiAction, TuiApp};
 use crate::tui::term::TuiKey;
-use crate::tui::text::{file_mention_at, list_tagged_files};
+use crate::tui::text::file_mention_at;
 
 pub fn effort_picker_rows(
     provider: Option<ProviderId>,
@@ -55,37 +55,33 @@ pub fn effort_picker_rows(
                 EffortLevel::XHigh => "use extra-high reasoning effort",
                 EffortLevel::Max => "use maximum reasoning effort",
             };
-            SlashPickerItem {
-                name: s.to_string(),
-                description: hint.to_string(),
-                submit: format!("/effort {s}"),
-            }
+            SlashPickerItem::new(s, hint, format!("/effort {s}"))
         })
         .collect()
 }
 
 pub fn permission_picker_rows() -> Vec<SlashPickerItem> {
     vec![
-        SlashPickerItem {
-            name: "Always ask".into(),
-            description: "ask before bash, MCP writes, and sensitive files".into(),
-            submit: "/permissions ask".into(),
-        },
-        SlashPickerItem {
-            name: "Ask on dangerous requests".into(),
-            description: "ask before recognized destructive commands".into(),
-            submit: "/permissions dangerous".into(),
-        },
-        SlashPickerItem {
-            name: "Always approve".into(),
-            description: "run commands without asking this terminal".into(),
-            submit: "/permissions always".into(),
-        },
-        SlashPickerItem {
-            name: "Reset saved project rules".into(),
-            description: "clear allowed bash prefixes, MCP tools, and preview origins".into(),
-            submit: "/permissions reset".into(),
-        },
+        SlashPickerItem::new(
+            "Always ask",
+            "ask before bash, MCP writes, and sensitive files",
+            "/permissions ask",
+        ),
+        SlashPickerItem::new(
+            "Ask on dangerous requests",
+            "ask before recognized destructive commands",
+            "/permissions dangerous",
+        ),
+        SlashPickerItem::new(
+            "Always approve",
+            "run commands without asking this terminal",
+            "/permissions always",
+        ),
+        SlashPickerItem::new(
+            "Reset saved project rules",
+            "clear allowed bash prefixes, MCP tools, and preview origins",
+            "/permissions reset",
+        ),
     ]
 }
 
@@ -93,33 +89,31 @@ pub fn skill_picker_rows(skills: &[SkillIndexSkill]) -> Vec<SlashPickerItem> {
     skills
         .iter()
         .filter(|s| !s.name.trim().is_empty())
-        .map(|s| SlashPickerItem {
-            name: s.name.clone(),
-            description: s.description.clone(),
-            submit: format!("/skills {}", s.name.trim()),
+        .map(|s| {
+            SlashPickerItem::new(
+                s.name.clone(),
+                s.description.clone(),
+                format!("/skills {}", s.name.trim()),
+            )
         })
         .collect()
 }
 
 pub fn mcp_picker_rows() -> Vec<SlashPickerItem> {
     let mut rows = vec![
-        SlashPickerItem {
-            name: "presets".into(),
-            description: "list built-in dev MCP presets".into(),
-            submit: "/mcp presets".into(),
-        },
-        SlashPickerItem {
-            name: "reconnect".into(),
-            description: "connect or refresh all configured MCP servers".into(),
-            submit: "/mcp reconnect".into(),
-        },
+        SlashPickerItem::new("presets", "list built-in dev MCP presets", "/mcp presets"),
+        SlashPickerItem::new(
+            "reconnect",
+            "connect or refresh all configured MCP servers",
+            "/mcp reconnect",
+        ),
     ];
     for p in MCP_CATALOG {
-        rows.push(SlashPickerItem {
-            name: format!("add {}", p.id),
-            description: p.description.into(),
-            submit: format!("/mcp add {}", p.id),
-        });
+        rows.push(SlashPickerItem::new(
+            format!("add {}", p.id),
+            p.description,
+            format!("/mcp add {}", p.id),
+        ));
     }
     rows
 }
@@ -161,11 +155,8 @@ pub fn catalog_model_rows(
             } else {
                 base
             };
-            SlashPickerItem {
-                submit: format!("/model {full}"),
-                name: full,
-                description,
-            }
+            let submit = format!("/model {full}");
+            SlashPickerItem::new(full, description, submit)
         })
         .collect()
 }
@@ -181,12 +172,32 @@ pub fn matching_picker_items(app: &TuiApp) -> Vec<SlashPickerItem> {
             .chars()
             .skip(app.cursor_chars)
             .collect::<String>();
-        return list_tagged_files(&app.cwd, &query, 12)
+        let sep = if suffix.starts_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        let prefix_len = prefix.chars().count();
+        return app
+            .tagged_files_matching(&query, 12)
             .into_iter()
-            .map(|rel| SlashPickerItem {
-                name: format!("@{rel}"),
-                description: "file".to_string(),
-                submit: format!("{prefix}@{rel} {suffix}"),
+            .map(|rel| {
+                let inserted = if rel
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '@' | '\''))
+                {
+                    let quoted = rel.replace('\'', "'\\''");
+                    format!("@'{quoted}'")
+                } else {
+                    format!("@{rel}")
+                };
+                let next_cursor = prefix_len + inserted.chars().count() + 1;
+                SlashPickerItem {
+                    name: format!("@{rel}"),
+                    description: "file".to_string(),
+                    submit: format!("{prefix}{inserted}{sep}{suffix}"),
+                    cursor_chars: Some(next_cursor),
+                }
             })
             .collect();
     }
@@ -245,11 +256,7 @@ pub fn matching_picker_items(app: &TuiApp) -> Vec<SlashPickerItem> {
     }
     filter_slash_commands(&app.composer)
         .into_iter()
-        .map(|c| SlashPickerItem {
-            name: c.name.to_string(),
-            description: c.description.to_string(),
-            submit: c.name.to_string(),
-        })
+        .map(|c| SlashPickerItem::new(c.name, c.description, c.name))
         .collect()
 }
 

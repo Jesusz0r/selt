@@ -18,8 +18,10 @@ pub(crate) use ops_capture::{op_capture, op_capture_incremental};
 pub(crate) use refs::{
     exact_ref_target, publish_transaction_ref, sync_exact_transaction_ref, validate_transaction_ref,
 };
+pub(crate) use tree_cache::collect_tree_map_cached;
 pub(crate) use trees::{FlatEntry, nested_from_flat, write_nested_tree_for_ref};
 pub(crate) use walk::{
-    GitTreeBudget, TreeLookupKind, git_blob_bytes_bounded, git_blob_size_bounded,
-    git_tree_entry_path, git_tree_object_bounded, resolve_tree, state_entries, tree_lookup,
+    GitTreeBudget, TreeLookupKind, git_blob_bytes_bounded, git_blob_bytes_bounded_with_odb,
+    git_blob_size_bounded, git_tree_entry_path, git_tree_object_bounded,
+    git_tree_object_bounded_with_odb, resolve_tree, state_entries, tree_lookup,
 };

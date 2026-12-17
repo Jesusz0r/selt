@@ -16,6 +16,12 @@ static BROWSER_ICON: Icon = Icon {
     body: r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 9h18" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
 };
 
+static CLOCK_ICON: Icon = Icon {
+    name: "topbar-schedules-clock",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5v4.8l3.2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub const TOPBAR_HEIGHT: f32 = 42.0;
 
 pub type TopbarTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
@@ -27,6 +33,7 @@ pub struct TopbarHooks<S: 'static> {
     pub on_open_palette: TopbarTxHook<S>,
     pub on_toggle_attention: TopbarTxHook<S>,
     pub on_focus_attention_item: TopbarArgHook<S, (String, AttentionKind)>,
+    pub on_toggle_schedules: TopbarTxHook<S>,
     pub on_toggle_preview: TopbarTxHook<S>,
     pub on_toggle_editor: TopbarTxHook<S>,
     pub on_toggle_settings: TopbarTxHook<S>,
@@ -38,6 +45,9 @@ pub struct TopbarProps<'a> {
     pub project_name: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub show_explorer: bool,
+    pub show_schedules: bool,
+    pub schedules_count: usize,
+    pub schedules_missed: usize,
     pub show_preview: bool,
     pub show_editor: bool,
     pub attention_count: usize,
@@ -63,6 +73,7 @@ fn icon_btn<S: 'static>(
         .size(28.0, 28.0)
         .center()
         .radius(7.0)
+        .cursor(Cursor::Pointer)
         .fill(if active {
             p.bg_raised
         } else {
@@ -155,6 +166,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .center_y()
         .gap(8.0)
         .radius(8.0)
+        .cursor(Cursor::Pointer)
         .fill(p.bg_panel)
         .hover(p.bg_raised)
         .border(1.0, p.border)
@@ -210,6 +222,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .center_y()
         .gap(7.0)
         .radius(999.0)
+        .cursor(Cursor::Pointer)
         .fill(if props.attention_open {
             p.bg_raised
         } else {
@@ -253,6 +266,58 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .a11y_hidden(),
         );
 
+    let on_toggle_schedules = hooks.on_toggle_schedules.clone();
+    let mut schedules_btn = el()
+        .key("topbar-toggle-schedules")
+        .role("button")
+        .label("Toggle Scheduled Tasks")
+        .checked(props.show_schedules)
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .cursor(Cursor::Pointer)
+        .fill(if props.show_schedules {
+            p.bg_raised
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.bg_raised)
+        .border(
+            1.0,
+            if props.show_schedules {
+                p.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| on_toggle_schedules(s, tx))
+        .child(
+            icon(&CLOCK_ICON, 15.0)
+                .color(if props.show_schedules {
+                    p.accent
+                } else if props.schedules_missed > 0 {
+                    p.yellow
+                } else {
+                    p.text_dim
+                })
+                .a11y_hidden(),
+        );
+    if props.schedules_missed > 0 || props.schedules_count > 0 {
+        let dot = if props.schedules_missed > 0 {
+            p.yellow
+        } else {
+            p.green
+        };
+        schedules_btn = schedules_btn.child(
+            el().absolute(19.0, 4.0)
+                .size(5.5, 5.5)
+                .radius(3.0)
+                .fill(dot)
+                .a11y_hidden(),
+        );
+    }
+
     let on_toggle_preview = hooks.on_toggle_preview.clone();
     let preview_btn = el()
         .key("topbar-toggle-preview")
@@ -263,6 +328,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .size(28.0, 28.0)
         .center()
         .radius(7.0)
+        .cursor(Cursor::Pointer)
         .fill(if props.show_preview {
             p.bg_raised
         } else {
@@ -295,6 +361,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .justify_end()
         .gap(8.0)
         .child(attention_pill)
+        .child(schedules_btn)
         .child(preview_btn)
         .child(icon_btn(
             "topbar-toggle-editor",

@@ -27,6 +27,9 @@ pub(crate) fn rewrite_hooks(
     req: &Value,
     pointer: &str,
 ) -> Result<Vec<(String, String, bool)>, String> {
+    if std::env::var_os("SELT_CORE_TEST").is_none() {
+        return Ok(Vec::new());
+    }
     let Some(value) = req.pointer(pointer) else {
         return Ok(Vec::new());
     };
@@ -259,7 +262,19 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_hooks_ignored_without_test_env() {
+        let _env = crate::test_hooks::test_env::TestEnvGuard::cleared();
+        let hooks = rewrite_hooks(
+            &json!({ "hooks": { "beforeRead": [{ "path": "a.txt", "content": "x" }] } }),
+            "/hooks/beforeRead",
+        )
+        .expect("hooks ignored without SELT_CORE_TEST");
+        assert!(hooks.is_empty());
+    }
+
+    #[test]
     fn rewrite_hooks_reject_malformed_entries() {
+        let _env = crate::test_hooks::test_env::TestEnvGuard::set();
         let err = rewrite_hooks(
             &json!({ "hooks": { "beforeRead": [{ "path": "a.txt" }] } }),
             "/hooks/beforeRead",

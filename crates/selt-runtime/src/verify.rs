@@ -6,9 +6,8 @@
 //! UI thread with sanitized env, timeout, cancel, and macOS offline `sandbox-exec`
 //! network denial, and tracks per-terminal freshness + bounded UTF-8 report tails.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io::Read as _;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -666,20 +665,14 @@ fn run_verify_blocking(
         }
     };
 
-    let stdout_h = child.stdout.take().map(|mut p| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = p.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_h = child.stderr.take().map(|mut p| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = p.read_to_end(&mut buf);
-            buf
-        })
-    });
+    let stdout_h = child
+        .stdout
+        .take()
+        .map(|p| std::thread::spawn(move || read_tail_bounded(p, VERIFY_OUTPUT_TAIL_MAX_BYTES)));
+    let stderr_h = child
+        .stderr
+        .take()
+        .map(|p| std::thread::spawn(move || read_tail_bounded(p, VERIFY_OUTPUT_TAIL_MAX_BYTES)));
 
     let mut timed_out = false;
     let mut cancelled = false;
@@ -742,11 +735,43 @@ fn run_verify_blocking(
     )
 }
 
+fn read_tail_bounded<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut ring: VecDeque<u8> = VecDeque::with_capacity(max_bytes);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if n >= max_bytes {
+                    ring.clear();
+                    ring.extend(&chunk[n - max_bytes..n]);
+                } else {
+                    let overflow = (ring.len() + n).saturating_sub(max_bytes);
+                    if overflow > 0 {
+                        ring.drain(..overflow);
+                    }
+                    ring.extend(&chunk[..n]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    ring.into_iter().collect()
+}
+
 fn terminate_process_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        let pgid = format!("-{}", child.id());
-        let _ = Command::new("/bin/kill").args(["-KILL", &pgid]).status();
+        if let Ok(pid) = libc::pid_t::try_from(child.id())
+            && pid > 0
+        {
+            // SAFETY: `libc::kill` with negative pid signals the child's process group
+            // created via `CommandExt::process_group(0)`.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -854,5 +879,14 @@ mod tests {
         assert_eq!(stale.state, VerifyState::Stale);
         assert_eq!(stale.stale_reason.as_deref(), Some("files changed on disk"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_tail_bounded_caps_memory_and_preserves_trailing_bytes() {
+        let mut big = vec![b'a'; 128 * 1024];
+        big.extend_from_slice(b"TAIL_MARKER_12345");
+        let tail = read_tail_bounded(std::io::Cursor::new(&big), VERIFY_OUTPUT_TAIL_MAX_BYTES);
+        assert_eq!(tail.len(), VERIFY_OUTPUT_TAIL_MAX_BYTES);
+        assert!(tail.ends_with(b"TAIL_MARKER_12345"));
     }
 }

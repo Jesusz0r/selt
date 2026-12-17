@@ -7,28 +7,39 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use selt_shared::permissions::{
-    AgentPermissionMode, ProjectPermissionRules, sanitize_permission_mode,
-};
+use selt_shared::permissions::{AgentPermissionMode, sanitize_permission_mode};
 use serde_json::Value;
 
 use selt_agent::auth::{AuthStore, default_auth_path};
-use selt_agent::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
+use selt_agent::cache_policy::{
+    CacheRole, cache_identity_for, cache_session_seed, resolve_route_cache_flags,
+};
 use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
 use selt_agent::front_matter::{FrontMatterOpts, build_frozen_system};
+use selt_agent::host::visible_assistant_text;
 use selt_agent::mcp::config::allow_loopback_mcp;
-use selt_agent::models::EffortLevel;
-use selt_agent::protocol::client::UreqProviderClient;
+use selt_agent::models::{EffortLevel, clamp_effort, supported_effort_levels};
+use selt_agent::projection::WireMessage;
+use selt_agent::protocol::client::{ProviderTransport, UreqProviderClient};
+use selt_agent::protocol::wire::{StopReason, TurnRequestParams};
 use selt_agent::providers::{
     HeaderOptions, ProviderId, provider_definition, provider_headers, provider_protocol,
 };
-use selt_agent::session::SessionBundle;
+use selt_agent::session::{MessageRole, SessionBundle};
 use selt_agent::sidecar::SidecarWriter;
 use selt_agent::subagents::{
     MAX_SUBAGENT_RESULT_CHARS, SubagentResultFrame, format_subagent_result_frame,
     parse_permission_mode, parse_protocol_str, read_subagent_task_file,
     resolve_subagent_permission_mode, truncate_utf8,
 };
+
+fn default_max_tokens(effort: EffortLevel) -> u64 {
+    if effort == EffortLevel::Off {
+        16_384
+    } else {
+        32_768
+    }
+}
 
 fn default_user_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty()) else {
@@ -257,14 +268,14 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
             session_bundle: SessionBundle::new(&bundle_dir),
             sidecar: SidecarWriter::noop(),
             effort,
-            max_tokens: 8192,
+            max_tokens: default_max_tokens(effort),
             context_window: None,
             catalog_hints: Default::default(),
             permission_mode: perm_mode,
             permission_rules,
             plan_mode: false,
             read_only: false,
-            worldline_candidate: false,
+            worldline_candidate: env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1"),
             mcp_config_path: agent_home_dir.as_ref().map(|d| d.join("mcp.json")),
             mcp_auth_path: agent_home_dir.as_ref().map(|d| d.join("mcp-auth.json")),
             allow_loopback_mcp: allow_loopback_mcp(),
@@ -385,6 +396,7 @@ fn run_interactive(args: &[String]) -> ExitCode {
             if let Some((prov_str, leaf)) = trimmed.split_once('/')
                 && let Some(p) = ProviderId::from_id(prov_str)
                 && !leaf.trim().is_empty()
+                && (provider_override.is_none() || provider_override == Some(p))
             {
                 if provider_override.is_none() {
                     provider_override = Some(p);
@@ -633,14 +645,14 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
                 1,
             ),
             effort,
-            max_tokens: 8192,
+            max_tokens: default_max_tokens(effort),
             context_window: None,
             catalog_hints,
             permission_mode: perm_mode,
             permission_rules: selt_agent::tui::load_project_permission_rules(Path::new(&task.cwd)),
             plan_mode: false,
             read_only: task.read_only,
-            worldline_candidate: false,
+            worldline_candidate: env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1"),
             mcp_config_path: agent_home_dir.as_ref().map(|d| d.join("mcp.json")),
             mcp_auth_path: agent_home_dir.as_ref().map(|d| d.join("mcp-auth.json")),
             allow_loopback_mcp: allow_loopback_mcp(),
@@ -735,14 +747,14 @@ fn run_complete(args: &[String]) -> ExitCode {
     let model = def.default_models.summary.to_string();
     let protocol = provider_protocol(provider, &model, None);
     let session_id = format!("complete-{}", uuid::Uuid::new_v4());
-    let cache_key = cache_identity_for(
+    let cache_identity = cache_identity_for(
         &cache_session_seed(Some(&session_id)),
         CacheRole::Summary,
         provider,
         protocol,
         &auth.base_url,
-    )
-    .map(|id| id.key);
+    );
+    let cache_key = cache_identity.as_ref().map(|id| id.key.clone());
     let headers = provider_headers(
         provider,
         &auth.token,
@@ -754,6 +766,7 @@ fn run_complete(args: &[String]) -> ExitCode {
             codex_turn_state: None,
         },
     );
+    let route_url = auth.base_url.clone();
     let client = UreqProviderClient::new(provider, auth.base_url, headers).with_auth_refresh(
         store,
         auth.env_name,
@@ -762,41 +775,49 @@ fn run_complete(args: &[String]) -> ExitCode {
         auth.account_id,
         auth.expires_at,
     );
-    let bundle_dir = env::temp_dir().join(format!("selt-agent-complete-{session_id}"));
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut engine = AgentEngine::new(
-        AgentConfig {
-            provider,
-            model,
-            cwd,
-            user_agents_path: None,
-            user_skill_dir: None,
-            session_id,
-            session_bundle: SessionBundle::new(&bundle_dir),
-            sidecar: SidecarWriter::noop(),
-            effort: EffortLevel::Low,
-            max_tokens: 512,
-            context_window: None,
-            catalog_hints: Default::default(),
-            permission_mode: AgentPermissionMode::Ask,
-            permission_rules: ProjectPermissionRules::default(),
-            plan_mode: false,
-            read_only: true,
-            worldline_candidate: false,
-            mcp_config_path: None,
-            mcp_auth_path: None,
-            allow_loopback_mcp: false,
-            subagent: SubagentRuntimeConfig::default(),
-            approve_bash: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-        },
-        client,
-    );
-    let res = engine.run_prompt(&prompt, None, &mut |_| {});
-    let _ = std::fs::remove_dir_all(&bundle_dir);
-    match res {
-        Ok(sum) => {
-            println!("{}", sum.final_text.trim());
+    let supported = supported_effort_levels(provider, &model, protocol, None);
+    let (effort, effort_control) = clamp_effort(EffortLevel::Off, &supported);
+    let cache_flags =
+        resolve_route_cache_flags(client.cache_gate(), provider, protocol, &route_url, &model);
+    let msgs = [WireMessage {
+        role: MessageRole::User,
+        content: Value::String(prompt),
+    }];
+    let params = TurnRequestParams {
+        provider,
+        protocol,
+        model: &model,
+        system: "You are a concise assistant. Reply directly with the requested output.",
+        messages: &msgs,
+        tools: &[],
+        max_tokens: 512,
+        effort,
+        effort_control,
+        session_id: &session_id,
+        include_anthropic_web_search: false,
+        read_only: true,
+        cache_identity: cache_identity.as_ref(),
+        anthropic_cache_markers: cache_flags.anthropic_cache_markers,
+        prompt_cache_key: cache_flags.prompt_cache_key,
+        prompt_cache_options: cache_flags.prompt_cache_options,
+        prompt_cache_breakpoints: cache_flags.prompt_cache_breakpoints,
+    };
+    let cancel = AtomicBool::new(false);
+    match client.stream_turn(&params, &cancel, &mut |_| {}) {
+        Ok(resp) => {
+            let text = visible_assistant_text(&resp.blocks);
+            let text = text.trim();
+            let stream_interrupted =
+                matches!(resp.stop_reason, StopReason::Other(ref s) if s == "stream_interrupted");
+            if stream_interrupted || text.is_empty() {
+                if stream_interrupted {
+                    eprintln!("error: completion stream interrupted");
+                } else {
+                    eprintln!("error: completion returned empty output");
+                }
+                return ExitCode::from(1);
+            }
+            println!("{text}");
             ExitCode::SUCCESS
         }
         Err(err) => {

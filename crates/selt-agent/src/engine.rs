@@ -5,14 +5,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::{Value, json};
 
-use crate::cache::{CacheFlipTally, CacheUsageTracker, attribute_cache_miss};
+use crate::cache::{
+    CACHE_MISS_NOISE_FLOOR, CacheFlipTally, CacheMissContext, CacheUsageTracker,
+    classify_cache_miss,
+};
 use crate::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
 use crate::catalog::CatalogRouteHints;
+use crate::compaction::FileInventory;
 use crate::engine_compaction::{
     CompactionCtx, IncompleteRetryKind, StreamTurnCtx, format_turn_meter_full,
     history_has_pending_server_tools, pre_request_compact_with_summarizer,
@@ -24,6 +28,7 @@ use crate::engine_subagents::{
     wait_and_fan_in_subagents,
 };
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
+use crate::hash::sha256_hex;
 use crate::host::visible_assistant_text;
 use crate::mcp::client::McpSession;
 use crate::mcp::tools::McpClientTool;
@@ -40,11 +45,14 @@ use crate::session::{
 };
 use crate::sidecar::SidecarWriter;
 use crate::stall::{StallMonitor, StallVerdict, ToolTurnCall};
-use crate::subagents::{MAX_SUBAGENT_DEPTH, SubagentRegistry, visible_subagent_tools};
-use crate::tool_dispatch::{
-    ToolDispatchCall, ToolSchema, plan_tool_waves, provider_tool_admission_error,
+use crate::subagents::{
+    MAX_SUBAGENT_DEPTH, SubagentRegistry, reconcile_subagent_runs, subagent_tool_schemas,
+    visible_subagent_tools,
 };
-use crate::tool_eligibility::{SessionToolScope, session_omits_tool};
+use crate::tool_dispatch::{
+    ToolDispatchCall, ToolSchema, plan_tool_waves_with_read_only, provider_tool_admission_error,
+};
+use crate::tool_eligibility::{SessionToolScope, session_omits_tool_for_mode};
 use crate::tools::{BashApprovalHook, BuiltinToolDef, ToolExecResult, builtin_tool_definitions};
 use crate::trace::{DEFAULT_TRACE_RETENTION_CAP, TraceToolOutcome, TraceWriter};
 
@@ -123,10 +131,22 @@ pub struct AgentConfig {
     pub cancel: Arc<AtomicBool>,
 }
 
+const CACHE_IDLE_EXPIRY_SECS: u64 = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheTurnFingerprint {
+    model: String,
+    effort: EffortLevel,
+    tool_schema_hash: String,
+    system_hash: String,
+    cache_key: Option<String>,
+}
+
 pub struct AgentEngine<T: ProviderTransport> {
     pub(crate) config: AgentConfig,
     pub(crate) transport: T,
     system: String,
+    system_hash: String,
     pub(crate) allow_paths: BTreeSet<PathBuf>,
     pub(crate) skills: Vec<crate::skills::SkillIndexSkill>,
     builtin_defs: Vec<BuiltinToolDef>,
@@ -136,6 +156,8 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub(crate) history: Vec<ReplayMessage>,
     pub(crate) overlays: RequestOverlays,
     pub(crate) next_seq: u64,
+    pub(crate) total_turns: usize,
+    pub(crate) pending_post_revision: bool,
     pub(crate) prune_cooldown: PruneCooldown,
     pub(crate) usage_tracker: CacheUsageTracker,
     pub(crate) flip_tally: CacheFlipTally,
@@ -144,6 +166,9 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub(crate) trace_turn_seq: u64,
     pub(crate) last_turn_cost_usd: Option<f64>,
     pub(crate) last_billed_input: Option<u64>,
+    last_turn_at: Option<Instant>,
+    last_cache_fingerprint: Option<CacheTurnFingerprint>,
+    pub(crate) consecutive_low_cache_share: u8,
     pub steering: SteeringQueue,
 }
 
@@ -162,8 +187,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
         };
         let builtin_defs: Vec<BuiltinToolDef> = builtin_tool_definitions()
             .into_iter()
-            .filter(|def| !session_omits_tool(def.name, scope))
+            .filter(|def| !session_omits_tool_for_mode(def.name, scope, config.read_only))
             .collect();
+        let system_hash = sha256_hex(frozen.system.as_bytes());
         let trace_dir = config.session_bundle.bundle_dir().join("traces");
         let trace_turn_seq = TraceWriter::last_recorded_turn(&trace_dir);
 
@@ -171,6 +197,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             config,
             transport,
             system: frozen.system,
+            system_hash,
             allow_paths: frozen.allow_paths,
             skills: frozen.skills,
             builtin_defs,
@@ -180,6 +207,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
             history: Vec::new(),
             overlays: RequestOverlays::default(),
             next_seq: 1,
+            total_turns: 0,
+            pending_post_revision: false,
             prune_cooldown: PruneCooldown::default(),
             usage_tracker: CacheUsageTracker::default(),
             flip_tally: CacheFlipTally::default(),
@@ -188,6 +217,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
             trace_turn_seq,
             last_turn_cost_usd: None,
             last_billed_input: None,
+            last_turn_at: None,
+            last_cache_fingerprint: None,
+            consecutive_low_cache_share: 0,
             steering: SteeringQueue::default(),
         }
     }
@@ -243,16 +275,59 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.append_user_prompt_blocks(text, &[], host_context)
     }
 
-    fn append_steering_prompt(
+    fn append_steering_prompts(
         &mut self,
-        steer: &str,
-        steer_num: usize,
+        steers: Vec<String>,
+        steer_count: &mut usize,
         original_task: &str,
-    ) -> Result<u64, String> {
-        let expanded = crate::tools::expand_file_tags(&self.config.cwd, steer);
+    ) -> Result<bool, String> {
+        let cleaned: Vec<String> = steers
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(false);
+        }
+        *steer_count += 1;
+        let combined = cleaned.join("\n\n");
+        let expanded = crate::tools::expand_file_tags_scoped(
+            &self.config.cwd,
+            &combined,
+            !self.config.worldline_candidate,
+        );
         connect_prompt_mcp_servers(&self.config, &mut self.mcp_session, &expanded);
-        let overlay = format_steering_overlay(steer_num, original_task);
-        self.append_user_prompt(&expanded, Some(&overlay))
+        let overlay = format_steering_overlay(*steer_count, original_task);
+        self.append_user_prompt(&expanded, Some(&overlay))?;
+        Ok(true)
+    }
+
+    /// Build static-first wire tool declarations:
+    /// `[builtin_defs, visible_subagent_tools, sorted(mcp_session.tools)]`
+    /// so static tool prefixes never shift when MCP servers connect lazily.
+    fn build_wire_tools(&self) -> (Vec<Value>, u64, String) {
+        let mut wire_tools: Vec<Value> = self
+            .builtin_defs
+            .iter()
+            .map(|d| d.wire_definition.clone())
+            .collect();
+        wire_tools.extend(visible_subagent_tools(
+            self.config.subagent.depth,
+            self.config.read_only,
+            self.config.worldline_candidate,
+        ));
+        let mut mcp_tools: Vec<&McpClientTool> = self
+            .mcp_session
+            .tools
+            .iter()
+            .filter(|t| !self.config.read_only || t.is_read_only())
+            .collect();
+        mcp_tools.sort_by(|a, b| a.name.cmp(&b.name));
+        wire_tools.extend(mcp_tools.into_iter().map(McpClientTool::wire_definition));
+        let serialized = serde_json::to_string(&wire_tools).unwrap_or_default();
+        let tokens = (serialized.len() as u64).div_ceil(3);
+        let hash = sha256_hex(serialized.as_bytes());
+        (wire_tools, tokens, hash)
     }
 
     /// Execute one logical user prompt until completion, stall stop, or cancellation.
@@ -306,7 +381,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let run_started = Instant::now();
         let run_id = format!("run-{}", self.next_seq);
         self.config.sidecar.emit_agent_start(&run_id);
-        let expanded = crate::tools::expand_file_tags(&self.config.cwd, prompt);
+        let expanded = crate::tools::expand_file_tags_scoped(
+            &self.config.cwd,
+            prompt,
+            !self.config.worldline_candidate,
+        );
         self.append_user_prompt_blocks(&expanded, images, host_context)?;
         connect_prompt_mcp_servers(&self.config, &mut self.mcp_session, &expanded);
 
@@ -325,27 +404,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
             .context_window
             .unwrap_or_else(|| fallback_context_window(cfg.provider, &cfg.model));
 
-        let mut wire_tools: Vec<Value> = self
-            .builtin_defs
-            .iter()
-            .map(|d| d.wire_definition.clone())
-            .collect();
-        wire_tools.extend(
-            self.mcp_session
-                .tools
-                .iter()
-                .map(McpClientTool::wire_definition),
-        );
-        wire_tools.extend(visible_subagent_tools(
-            self.config.subagent.depth,
-            self.config.read_only,
-            self.config.worldline_candidate,
-        ));
-        let schema_by_name: BTreeMap<String, ToolSchema> = self
+        let (mut wire_tools, mut tool_schema_tokens, mut tool_schema_hash) =
+            self.build_wire_tools();
+        let mut last_mcp_tool_count = self.mcp_session.tools.len();
+        let mut schema_by_name: BTreeMap<String, ToolSchema> = self
             .builtin_defs
             .iter()
             .map(|d| (d.name.to_string(), d.schema.clone()))
             .collect();
+        schema_by_name.extend(subagent_tool_schemas());
 
         let cache_seed = cache_session_seed(Some(&self.config.session_id));
         let route_url = self
@@ -360,21 +427,18 @@ impl<T: ProviderTransport> AgentEngine<T> {
             protocol,
             &route_url,
         );
+        let cur_cache_key = cache_identity.as_ref().map(|id| id.key.clone());
         let mut stall = StallMonitor::new();
         let mut pause_tracker = PauseTurnTracker::new();
         let mut outcomes: Vec<ToolOutcomeRecord> = Vec::new();
         let mut turns = 0usize;
         let mut steer_count = 0usize;
         let mut last_billed: Option<u64> = self.last_billed_input;
-        let mut followed_revision = false;
+        let mut followed_revision = std::mem::take(&mut self.pending_post_revision);
         let mut consecutive_incomplete_retries: u8 = 0;
         let mut total_incomplete_retries: u8 = 0;
         let mut retry_recovery_at: Option<(u64, IncompleteRetryKind)> = None;
         let system_tokens = (self.system.len() as u64).div_ceil(3);
-        let tool_schema_tokens = (serde_json::to_string(&wire_tools)
-            .map(|s| s.len() as u64)
-            .unwrap_or(0))
-        .div_ceil(3);
 
         loop {
             if self.config.cancel.load(Ordering::Relaxed) {
@@ -382,11 +446,25 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
             let turn_started = Instant::now();
             if !self.steering.is_empty() {
-                for steer in self.steering.drain_all() {
-                    steer_count += 1;
-                    self.append_steering_prompt(&steer, steer_count, prompt)?;
+                let drained = self.steering.drain_all();
+                if self.append_steering_prompts(drained, &mut steer_count, prompt)? {
+                    stall = StallMonitor::new();
                 }
-                stall = StallMonitor::new();
+            }
+            if self.mcp_session.tools.len() != last_mcp_tool_count {
+                (wire_tools, tool_schema_tokens, tool_schema_hash) = self.build_wire_tools();
+                last_mcp_tool_count = self.mcp_session.tools.len();
+            }
+            if let (Some(events_dir), Some(tid)) = (
+                self.config.subagent.events_dir.as_deref(),
+                self.config.subagent.terminal_id.as_deref(),
+            ) {
+                let settled = reconcile_subagent_runs(events_dir, tid, &mut self.subagent_registry);
+                if !settled.is_empty() {
+                    on_event(EngineEvent::SubagentCount(
+                        self.subagent_registry.active_runs().len(),
+                    ));
+                }
             }
             let _ = drain_child_inbox_turns(
                 &self.config,
@@ -394,6 +472,44 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &mut self.next_seq,
                 &mut self.history,
             )?;
+
+            let cur_fingerprint = CacheTurnFingerprint {
+                model: self.config.model.clone(),
+                effort,
+                tool_schema_hash: tool_schema_hash.clone(),
+                system_hash: self.system_hash.clone(),
+                cache_key: cur_cache_key.clone(),
+            };
+            let idle_expired = self
+                .last_turn_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(CACHE_IDLE_EXPIRY_SECS));
+            let mut miss_ctx = CacheMissContext {
+                cache_key_changed: self
+                    .last_cache_fingerprint
+                    .as_ref()
+                    .is_some_and(|p| p.cache_key != cur_fingerprint.cache_key),
+                model_settings_changed: self.last_cache_fingerprint.as_ref().is_some_and(|p| {
+                    p.model != cur_fingerprint.model || p.effort != cur_fingerprint.effort
+                }),
+                tool_schema_changed: self
+                    .last_cache_fingerprint
+                    .as_ref()
+                    .is_some_and(|p| p.tool_schema_hash != cur_fingerprint.tool_schema_hash),
+                stable_prefix_changed: self
+                    .last_cache_fingerprint
+                    .as_ref()
+                    .is_some_and(|p| p.system_hash != cur_fingerprint.system_hash),
+                post_revision: followed_revision,
+                idle_expired,
+                ..CacheMissContext::default()
+            };
+            let suppress_cache_cost_compact = followed_revision
+                || miss_ctx.idle_expired
+                || miss_ctx.cache_key_changed
+                || miss_ctx.model_settings_changed
+                || miss_ctx.tool_schema_changed
+                || miss_ctx.stable_prefix_changed
+                || self.consecutive_low_cache_share < 2;
 
             let mut summary_usage: Option<(u64, u64)> = None;
             let provider = self.config.provider;
@@ -410,12 +526,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 system_tokens,
                 tool_schema_tokens,
                 usable_window,
-                turn: turns,
+                turn: self.total_turns,
                 last_billed,
                 cache_share: self.usage_tracker.last_share(),
                 followed_revision,
+                suppress_cache_cost_compact,
+                session_id: Some(&self.config.session_id),
+                cwd: Some(&self.config.cwd),
             };
-            let mut summarizer = |evicted: &[ReplayMessage]| {
+            let mut summarizer = |evicted: &[ReplayMessage], inventory: &FileInventory| {
                 let (text, s_in, s_out) = summarize_evicted_with_transport(
                     transport_ref,
                     provider,
@@ -423,12 +542,20 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     &sid,
                     cancel_ref,
                     evicted,
+                    inventory,
                 )?;
                 summary_usage = Some((s_in, s_out));
                 Some(text)
             };
-            followed_revision =
+            let revised_now =
                 pre_request_compact_with_summarizer(&mut compact_ctx, Some(&mut summarizer))?;
+            if revised_now {
+                followed_revision = true;
+                miss_ctx.post_revision = true;
+                self.consecutive_low_cache_share = 0;
+            } else {
+                followed_revision = false;
+            }
             let retry_recovery = retry_recovery_at.take().and_then(|(seq, kind)| {
                 compact_ctx
                     .history
@@ -460,16 +587,44 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &mut followed_revision,
                 on_event,
             )?;
+            if followed_revision {
+                miss_ctx.post_revision = true;
+            }
             let turn_elapsed_ms = turn_started.elapsed().as_millis() as u64;
             if let Some((s_in, s_out)) = summary_usage {
                 self.usage_tracker.record_summary(s_in, s_out);
             }
             turns += 1;
+            self.total_turns += 1;
             let total_in = response.usage.total_input_tokens();
             if let (Some(curr_in), Some(cr)) = (total_in, response.usage.cache_read_tokens) {
-                let miss = attribute_cache_miss(last_billed, curr_in, cr, followed_revision, false);
+                let miss = classify_cache_miss(last_billed, curr_in, cr, miss_ctx);
                 self.flip_tally.record(miss.as_ref());
+                let share = if curr_in > 0 {
+                    (cr as f64 / curr_in as f64).min(1.0)
+                } else {
+                    1.0
+                };
+                let cache_warmup = response.usage.cache_write_tokens.is_some_and(|cw| {
+                    cw > CACHE_MISS_NOISE_FLOOR && (curr_in == 0 || cw.saturating_mul(4) >= curr_in)
+                });
+                let expected_miss = last_billed.is_none()
+                    || followed_revision
+                    || miss_ctx.idle_expired
+                    || miss_ctx.cache_key_changed
+                    || miss_ctx.model_settings_changed
+                    || miss_ctx.tool_schema_changed
+                    || miss_ctx.stable_prefix_changed
+                    || cache_warmup;
+                if !expected_miss && share < 0.5 {
+                    self.consecutive_low_cache_share =
+                        self.consecutive_low_cache_share.saturating_add(1);
+                } else {
+                    self.consecutive_low_cache_share = 0;
+                }
             }
+            self.last_turn_at = Some(Instant::now());
+            self.last_cache_fingerprint = Some(cur_fingerprint);
             last_billed = total_in;
             self.last_billed_input = total_in;
             self.usage_tracker.record_main(
@@ -500,9 +655,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 Some(self.config.permission_mode.as_str()),
             );
 
-            // Bounded recovery for text-only empty/intent-only attempts.
-            // Resets consecutive budget after any productive turn; capped globally per run.
-            if !history_has_pending_server_tools(&self.history)
+            // Bounded recovery for mid-stream interruptions and text-only empty/intent-only attempts.
+            // Never persists truncated `stream_interrupted` output into `SessionBundle` or settles `"success"`.
+            let stream_interrupted = crate::engine_completion::is_stream_interrupted(&response);
+            if (stream_interrupted || !history_has_pending_server_tools(&self.history))
                 && let Some((reason, text)) = crate::engine_completion::incomplete_attempt(
                     &response,
                     prompt,
@@ -512,10 +668,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 const MAX_EMPTY_RETRIES: u8 = 2;
                 const MAX_INTENT_RETRIES: u8 = 1;
                 const MAX_RUN_INCOMPLETE_RETRIES: u8 = 4;
-                let limit = if reason == "empty-response" {
-                    MAX_EMPTY_RETRIES
-                } else {
+                let limit = if reason == "intent-only" {
                     MAX_INTENT_RETRIES
+                } else {
+                    MAX_EMPTY_RETRIES
                 };
                 let superseded =
                     !self.steering.is_empty() || self.config.cancel.load(Ordering::Relaxed);
@@ -536,43 +692,42 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     continue;
                 }
                 if exhausted {
-                    return self.finish_settled(
-                        "failure",
-                        Some(reason),
-                        "Incomplete response after retry.".into(),
-                        turns,
-                        run_started,
-                    );
+                    let msg = if reason == "stream-interrupted" {
+                        "Model stream interrupted after retry.".into()
+                    } else {
+                        "Incomplete response after retry.".into()
+                    };
+                    return self.finish_settled("failure", Some(reason), msg, turns, run_started);
                 }
                 consecutive_incomplete_retries += 1;
                 total_incomplete_retries += 1;
-                let kind = if reason == "intent-only" {
-                    IncompleteRetryKind::IntentOnly
+                if reason == "stream-interrupted" {
+                    retry_recovery_at = None;
+                    on_event(EngineEvent::StallRecovery(format!(
+                        "Model stream interrupted; retrying ({consecutive_incomplete_retries}/{limit})…"
+                    )));
                 } else {
-                    IncompleteRetryKind::EmptyResponse
-                };
-                retry_recovery_at = self.history.last().map(|msg| (msg.sseq, kind));
-                on_event(EngineEvent::StallRecovery(format!(
-                    "Empty/incomplete turn ({reason}); retrying ({consecutive_incomplete_retries}/{limit})…"
-                )));
+                    let kind = if reason == "intent-only" {
+                        IncompleteRetryKind::IntentOnly
+                    } else {
+                        IncompleteRetryKind::EmptyResponse
+                    };
+                    retry_recovery_at = self.history.last().map(|msg| (msg.sseq, kind));
+                    on_event(EngineEvent::StallRecovery(format!(
+                        "Empty/incomplete turn ({reason}); retrying ({consecutive_incomplete_retries}/{limit})…"
+                    )));
+                }
                 continue;
             }
             consecutive_incomplete_retries = 0;
 
-            let asst_sseq = self.alloc_seq();
             let asst_msg = ReplayMessage {
                 role: MessageRole::Assistant,
                 content: ReplayContent::Blocks(response.blocks.clone()),
-                sseq: asst_sseq,
+                sseq: 0,
                 tokens: Some(response.usage.output_tokens),
             };
-            self.config
-                .session_bundle
-                .append_record(&StoredSessionRecord::Message {
-                    storage_seq: asst_sseq,
-                    message: asst_msg.clone(),
-                })?;
-            self.history.push(asst_msg);
+            self.persist_message(asst_msg, false)?;
 
             let tool_uses: Vec<(String, String, Value)> = response
                 .blocks
@@ -606,12 +761,16 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 }
                 let final_text = visible_assistant_text(&response.blocks);
                 if !self.steering.is_empty() {
-                    for steer in self.steering.drain_all() {
-                        steer_count += 1;
-                        self.append_steering_prompt(&steer, steer_count, prompt)?;
+                    let drained = self.steering.drain_all();
+                    if self.append_steering_prompts(drained, &mut steer_count, prompt)? {
+                        stall = StallMonitor::new();
+                        if self.mcp_session.tools.len() != last_mcp_tool_count {
+                            (wire_tools, tool_schema_tokens, tool_schema_hash) =
+                                self.build_wire_tools();
+                            last_mcp_tool_count = self.mcp_session.tools.len();
+                        }
+                        continue;
                     }
-                    stall = StallMonitor::new();
-                    continue;
                 }
                 record_child_outbox_turn(&self.config, &final_text);
                 if drain_child_inbox_turns(
@@ -622,9 +781,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 )? {
                     continue;
                 }
+                let had_active_subagents = !self.subagent_registry.active_runs().is_empty();
                 if wait_and_fan_in_subagents(
                     &self.config,
                     &mut self.subagent_registry,
+                    &self.steering,
                     &mut self.next_seq,
                     &mut self.history,
                 )? {
@@ -632,6 +793,14 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         self.subagent_registry.active_runs().len(),
                     ));
                     continue;
+                }
+                if self.config.cancel.load(Ordering::Relaxed) {
+                    if had_active_subagents {
+                        on_event(EngineEvent::SubagentCount(
+                            self.subagent_registry.active_runs().len(),
+                        ));
+                    }
+                    return self.finish_settled("failure", None, String::new(), turns, run_started);
                 }
                 let settled = apply_no_quiet_wins("success", Some(&outcomes));
                 let final_meter = format_turn_meter_full(
@@ -690,10 +859,17 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     input: input.clone(),
                 })
                 .collect();
+            let read_only_mcp: BTreeSet<String> = self
+                .mcp_session
+                .tools
+                .iter()
+                .filter(|t| t.is_read_only())
+                .map(|t| t.name.clone())
+                .collect();
             let waves = if truncated_turn {
                 Vec::new()
             } else {
-                plan_tool_waves(&dispatch_calls)?
+                plan_tool_waves_with_read_only(&dispatch_calls, &read_only_mcp)?
             };
             let (mut exec_results, steered_now) = self.execute_tool_waves(
                 &tool_uses,
@@ -719,11 +895,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
             let mut result_blocks = Vec::with_capacity(tool_uses.len() + 1);
             let mut turn_calls = Vec::with_capacity(tool_uses.len());
             let mut touched_paths: Vec<Option<String>> = Vec::with_capacity(tool_uses.len());
+            let mut exit_codes: Vec<Option<i32>> = Vec::with_capacity(tool_uses.len());
             for (idx, (id, name, input)) in tool_uses.iter().enumerate() {
                 let res = exec_results[idx]
                     .take()
                     .unwrap_or_else(|| ToolExecResult::err("missing result"));
                 touched_paths.push(res.touched_path.clone());
+                exit_codes.push(res.exit_code);
                 if res.executed {
                     outcomes.push(ToolOutcomeRecord {
                         tool_name: name.clone(),
@@ -755,27 +933,24 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
             result_blocks.push(json!({ "type": "text", "text": meter }));
 
-            let stall_verdict = stall.record_turn(&turn_calls);
+            let stall_verdict = if !steered_now.is_empty() {
+                StallVerdict::Continue
+            } else {
+                stall.record_turn(&turn_calls)
+            };
             if let StallVerdict::InjectGuidance(ref guidance) = stall_verdict {
                 on_event(EngineEvent::StallRecovery(guidance.clone()));
                 result_blocks.push(json!({ "type": "text", "text": guidance }));
             }
 
             // Persist tool_result message to SessionBundle FIRST, THEN emit tool_end(entry_id).
-            let tool_sseq = self.alloc_seq();
             let tool_msg = ReplayMessage {
                 role: MessageRole::User,
                 content: ReplayContent::Blocks(result_blocks),
-                sseq: tool_sseq,
+                sseq: 0,
                 tokens: None,
             };
-            self.config
-                .session_bundle
-                .append_record(&StoredSessionRecord::Message {
-                    storage_seq: tool_sseq,
-                    message: tool_msg.clone(),
-                })?;
-            self.history.push(tool_msg);
+            let tool_sseq = self.persist_message(tool_msg, true)?;
 
             for (idx, (call_id, name, input)) in tool_uses.iter().enumerate() {
                 let ok = !turn_calls[idx].is_error;
@@ -798,10 +973,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
             let trace_tools: Vec<TraceToolOutcome> = turn_calls
                 .iter()
-                .map(|c| TraceToolOutcome {
+                .enumerate()
+                .map(|(idx, c)| TraceToolOutcome {
                     name: c.name.clone(),
                     ok: !c.is_error,
-                    exit_code: None,
+                    exit_code: exit_codes[idx],
                     output_preview: tool_result_text_preview(
                         c.result.get("content").unwrap_or(&Value::Null),
                     )
@@ -821,13 +997,18 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 trace_tools,
             );
 
-            for steer in steered_now {
-                steer_count += 1;
-                self.append_steering_prompt(&steer, steer_count, prompt)?;
+            let has_steering = !steered_now.is_empty() || !self.steering.is_empty();
+            if !steered_now.is_empty()
+                && self.append_steering_prompts(steered_now, &mut steer_count, prompt)?
+            {
                 stall = StallMonitor::new();
+                if self.mcp_session.tools.len() != last_mcp_tool_count {
+                    (wire_tools, tool_schema_tokens, tool_schema_hash) = self.build_wire_tools();
+                    last_mcp_tool_count = self.mcp_session.tools.len();
+                }
             }
 
-            if let StallVerdict::Stop(reason) = stall_verdict {
+            if !has_steering && let StallVerdict::Stop(reason) = stall_verdict {
                 return self.finish_settled("failure", None, reason, turns, run_started);
             }
         }
@@ -908,4 +1089,245 @@ fn tool_result_text_preview(content: &Value) -> &str {
         }
     }
     ""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use crate::protocol::wire::{ModelResponse, ResponseUsage, StreamDelta, TurnRequestParams};
+    use crate::subagents::{
+        SubagentParent, SubagentRunState, SubagentSpawnRequest, subagent_cancel_file_name,
+    };
+
+    type ScriptAction = Box<dyn Fn(&TurnRequestParams<'_>) -> ModelResponse + Send + Sync>;
+
+    struct ScriptedTransport {
+        steps: Mutex<VecDeque<ScriptAction>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(steps: Vec<ScriptAction>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into()),
+            }
+        }
+    }
+
+    impl ProviderTransport for ScriptedTransport {
+        fn stream_turn(
+            &self,
+            params: &TurnRequestParams<'_>,
+            _cancel: &AtomicBool,
+            _on_delta: &mut dyn FnMut(StreamDelta),
+        ) -> Result<ModelResponse, String> {
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "unexpected extra model turn".to_string())?;
+            Ok(step(params))
+        }
+    }
+
+    fn make_engine(
+        root: &std::path::Path,
+        events_dir: Option<PathBuf>,
+        tid: Option<String>,
+        cancel: Arc<AtomicBool>,
+        transport: ScriptedTransport,
+    ) -> AgentEngine<ScriptedTransport> {
+        let sidecar = SidecarWriter::new(events_dir.clone(), tid.clone(), 0);
+        let cfg = AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-4-5".to_string(),
+            cwd: root.to_path_buf(),
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: format!("sess-engine-{}", uuid::Uuid::new_v4().simple()),
+            session_bundle: SessionBundle::new(root.join("bundle")),
+            sidecar,
+            effort: EffortLevel::Off,
+            max_tokens: 4_096,
+            context_window: None,
+            catalog_hints: CatalogRouteHints::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir,
+                terminal_id: tid,
+                active_run_id: None,
+                admission_timeout_ms: Some(50),
+                fan_in_timeout_ms: Some(5_000),
+            },
+            approve_bash: None,
+            cancel,
+        };
+        AgentEngine::new(cfg, transport)
+    }
+
+    #[test]
+    fn cancel_during_wait_and_fan_in_settles_failure_and_kills_active_subagent() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-engine-cancel-fanin-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let events_dir = root.join("events");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        let tid = "term-1";
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_turn = Arc::clone(&cancel);
+
+        // Turn 1 returns a final assistant message with no tool calls, then triggers cancel
+        // slightly later while wait_and_fan_in_subagents is waiting on the active child.
+        let transport = ScriptedTransport::new(vec![Box::new(move |_| {
+            let trigger = Arc::clone(&cancel_on_turn);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                trigger.store(true, Ordering::Relaxed);
+            });
+            ModelResponse {
+                blocks: vec![json!({ "type": "text", "text": "waiting on subagent" })],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }
+        })]);
+
+        let mut engine = make_engine(
+            &root,
+            Some(events_dir.clone()),
+            Some(tid.to_string()),
+            Arc::clone(&cancel),
+            transport,
+        );
+        let parent = SubagentParent {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-4-5".to_string(),
+            protocol: ProviderProtocol::AnthropicMessages,
+            effort: EffortLevel::Off,
+            permission_mode: AgentPermissionMode::Always,
+            depth: 0,
+        };
+        let run = engine
+            .subagent_registry
+            .spawn(
+                SubagentSpawnRequest {
+                    task: "active background child".to_string(),
+                    ..Default::default()
+                },
+                &parent,
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        let mut counts = Vec::new();
+        let summary = engine
+            .run_prompt("check status", None, &mut |ev| {
+                if let EngineEvent::SubagentCount(n) = ev {
+                    counts.push(n);
+                }
+            })
+            .unwrap();
+
+        assert_eq!(
+            summary.status, "failure",
+            "cancel during subagent fan-in must settle failure, not success"
+        );
+        assert!(summary.final_text.is_empty());
+        assert!(engine.subagent_registry.active_runs().is_empty());
+        assert_eq!(
+            engine.subagent_registry.get(&run.id).unwrap().state,
+            SubagentRunState::Killed
+        );
+        assert_eq!(counts.last().copied(), Some(0));
+        let cancel_marker = subagent_cancel_file_name(tid, &run.id).unwrap();
+        assert!(events_dir.join(cancel_marker).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn steering_interrupted_tool_turn_skips_stall_guidance() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-engine-steer-stall-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let steering_holder: Arc<Mutex<Option<SteeringQueue>>> = Arc::new(Mutex::new(None));
+        let steer_ref = Arc::clone(&steering_holder);
+
+        let same_failing_read = |id: &str| ModelResponse {
+            blocks: vec![json!({
+                "type": "tool_use",
+                "id": id,
+                "name": "read_file",
+                "input": { "path": "missing_file.txt" }
+            })],
+            stop_reason: StopReason::ToolUse,
+            usage: ResponseUsage::default(),
+        };
+
+        let transport = ScriptedTransport::new(vec![
+            Box::new(move |_| same_failing_read("call_1")),
+            Box::new(move |_| same_failing_read("call_2")),
+            Box::new(move |_| {
+                // Inject steering right before turn 3's tool wave runs; without skipping
+                // stall.record_turn on !steered_now.is_empty(), this 3rd identical failure
+                // would emit StallVerdict::InjectGuidance into history & events.
+                if let Some(q) = steer_ref.lock().unwrap().as_ref() {
+                    q.push_shared("change direction".to_string()).unwrap();
+                }
+                same_failing_read("call_3")
+            }),
+            Box::new(move |_| ModelResponse {
+                blocks: vec![json!({ "type": "text", "text": "switched direction" })],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }),
+        ]);
+
+        let mut engine = make_engine(&root, None, None, cancel, transport);
+        *steering_holder.lock().unwrap() = Some(engine.steering.clone());
+
+        let mut stall_recoveries = Vec::new();
+        let summary = engine
+            .run_prompt("read missing_file.txt", None, &mut |ev| {
+                if let EngineEvent::StallRecovery(msg) = ev {
+                    stall_recoveries.push(msg);
+                }
+            })
+            .unwrap();
+
+        assert_eq!(summary.status, "success");
+        assert_eq!(summary.final_text, "switched direction");
+        assert!(
+            stall_recoveries.is_empty(),
+            "steered tool turn must not emit StallRecovery: {stall_recoveries:?}"
+        );
+        for msg in &engine.history {
+            if let ReplayContent::Blocks(ref blocks) = msg.content {
+                for b in blocks {
+                    if let Some(t) = b.get("text").and_then(Value::as_str) {
+                        assert!(
+                            !t.contains("loop") && !t.contains("repeating"),
+                            "steered tool turn must not persist stall guidance block: {t}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -13,10 +13,22 @@ pub struct SessionToolScope {
 
 /// Process-stable omissions from session tool declarations (not turn-scoped).
 pub fn session_omits_tool(name: &str, scope: SessionToolScope) -> bool {
-    if !scope.subagent_tools_visible && matches!(name, "spawn_subagent" | "message_subagent") {
+    if !scope.subagent_tools_visible
+        && matches!(
+            name,
+            "spawn_subagent" | "message_subagent" | "handoff" | "schedule" | "secret"
+        )
+    {
         return true;
     }
-    scope.worldline_candidate && name == "spawn_subagent"
+    scope.worldline_candidate
+        && matches!(name, "spawn_subagent" | "handoff" | "schedule" | "secret")
+}
+
+/// Process-stable omissions including `read_only` subagent schema filtering (omits refused
+/// write/shell/UI/network tools from declared schemas so read-only runs save schema tokens).
+pub fn session_omits_tool_for_mode(name: &str, scope: SessionToolScope, read_only: bool) -> bool {
+    session_omits_tool(name, scope) || (read_only && read_only_rejects_tool(name))
 }
 
 /// True when a `/plan` turn must refuse executing `name` without changing declared schemas.

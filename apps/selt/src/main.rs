@@ -29,6 +29,9 @@ mod project_rail;
 mod review_diff;
 mod review_panel;
 mod scenes;
+mod schedules_panel;
+mod schedules_runner;
+mod secret_broker;
 mod settings;
 mod settings_companion;
 mod settings_mcp;
@@ -81,7 +84,7 @@ use selt_terminal::state::TerminalLayout;
 use selt_terminal::view::terminal_pane_with_footer;
 
 use activity_pane::activity_pane;
-use app::{ActivePane, AppState};
+use app::{ActiveModal, ActivePane, AppState, RightPane};
 use checks_panel::checks_pane;
 use context_menu::context_menu_overlay;
 use explorer::{ExplorerProps, files_panel, project_rail};
@@ -98,6 +101,7 @@ use palette::{PaletteMode, palette_overlay};
 use plan_board_panel::plan_board_pane;
 use preview::{PreviewProps, web_preview_pane};
 use review_panel::review_pane;
+use schedules_panel::schedules_pane;
 use theme::palette;
 use topbar::{TOPBAR_HEIGHT, TopbarProps, topbar, topbar_popovers};
 use worldlines_panel::worldlines_pane;
@@ -131,15 +135,15 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         project_name,
         branch: state.active_branch.as_deref(),
         show_explorer: state.show_explorer,
-        show_preview: !state.terminal_fullscreen && state.show_preview,
-        show_editor: !state.terminal_fullscreen
-            && state.show_editor
-            && !state.show_preview
-            && !state.has_right_pane_overlay_open(),
+        show_schedules: !state.terminal_fullscreen && state.right_pane == RightPane::Schedules,
+        schedules_count: state.schedules_ui.store.active_count(),
+        schedules_missed: state.schedules_ui.store.missed_count(),
+        show_preview: !state.terminal_fullscreen && state.right_pane == RightPane::Preview,
+        show_editor: !state.terminal_fullscreen && state.right_pane == RightPane::Editor,
         attention_count: attention_items.len(),
         attention_items: &attention_items,
-        attention_open: state.attention_open,
-        settings_open: state.settings_open,
+        attention_open: state.active_modal == ActiveModal::Attention,
+        settings_open: state.active_modal == ActiveModal::Settings,
         omnibar_shortcut,
     };
     let tb_hooks = topbar_hooks();
@@ -166,6 +170,8 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             pending_delete: state.pending_delete.as_ref(),
             cut_rel_path,
             tree: &state.cached_tree,
+            tree_scroll_y: state.explorer_scroll_y,
+            tree_viewport_h: state.explorer_viewport_h,
             project_counts: &project_counts,
             general_counts,
         };
@@ -203,33 +209,31 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     let ed_el = if state.terminal_fullscreen {
         None
-    } else if state.show_preview {
-        Some(web_preview_pane(
-            PreviewProps {
-                previews: &state.previews,
-                pixels: &state.preview_pixels,
-                url_edit: &state.preview_url_input,
-                note_edit: &state.preview_note_input,
-                errors_note_edit: &state.preview_errors_note_input,
-                errors_open: state.preview_errors_open,
-                include_errors: state.preview_include_errors,
-                inspect_drag: state.preview_inspect_drag,
-            },
-            p,
-            &preview_hooks(),
-        ))
-    } else if state.plan_board_ui.open {
-        Some(plan_board_pane(state, p))
-    } else if state.worldlines_ui.open {
-        Some(worldlines_pane(state, p))
-    } else if state.checks_ui.open {
-        Some(checks_pane(state, p))
-    } else if state.review_ui.open {
-        Some(review_pane(state, p))
-    } else if state.show_editor {
-        Some(editor_pane(state, state.prefs.theme, &editor_hooks()))
     } else {
-        None
+        match state.right_pane {
+            RightPane::Preview => Some(web_preview_pane(
+                PreviewProps {
+                    previews: &state.previews,
+                    shadow: state.bg_preview_rpc.shadow.as_ref(),
+                    pixels: &state.preview_pixels,
+                    url_edit: &state.preview_url_input,
+                    note_edit: &state.preview_note_input,
+                    errors_note_edit: &state.preview_errors_note_input,
+                    errors_open: state.preview_errors_open,
+                    include_errors: state.preview_include_errors,
+                    inspect_drag: state.preview_inspect_drag,
+                },
+                p,
+                &preview_hooks(),
+            )),
+            RightPane::Schedules => Some(schedules_pane(state, p)),
+            RightPane::PlanBoard => Some(plan_board_pane(state, p)),
+            RightPane::Worldlines => Some(worldlines_pane(state, p)),
+            RightPane::Checks => Some(checks_pane(state, p)),
+            RightPane::Review => Some(review_pane(state, p)),
+            RightPane::Editor => Some(editor_pane(state, state.prefs.theme, &editor_hooks())),
+            RightPane::None => None,
+        }
     };
 
     let is_horizontal = matches!(
@@ -297,7 +301,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .pb(6.0)
         .gap(6.0)
         .child(workspace)
-        .child(status_bar(state, p));
+        .child(status_bar(state, attention_items.len(), p));
 
     let mut root = col()
         .w_full()
@@ -306,6 +310,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .on_window_focus(|s: &mut AppState, focused, tx| {
             let prev = s.window_focused;
             s.window_focused = focused;
+            if !focused {
+                s.terminals.end_selection_drag();
+            }
             let mut cleared_toast = false;
             if focused
                 && let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone())
@@ -335,6 +342,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 project_name: tb_props.project_name,
                 branch: tb_props.branch,
                 show_explorer: tb_props.show_explorer,
+                show_schedules: tb_props.show_schedules,
+                schedules_count: tb_props.schedules_count,
+                schedules_missed: tb_props.schedules_missed,
                 show_preview: tb_props.show_preview,
                 show_editor: tb_props.show_editor,
                 attention_count: tb_props.attention_count,
@@ -393,20 +403,20 @@ fn is_primary_shortcut_chord(event: &KeyEvent) -> bool {
 }
 
 fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if state.settings_open
+    if state.active_modal == ActiveModal::Settings
         && state.settings_tab == settings::SettingsTab::Shortcuts
         && state.shortcut_recorder.command.is_some()
     {
         return shortcuts::handle_shortcut_record_key(state, event);
     }
-    if state.github_modal.open {
+    if state.active_modal == ActiveModal::Github {
         if matches!(event.key, Key::Escape) {
             state.close_github_modal();
             return true;
         }
         return is_primary_shortcut_chord(event) && !shortcuts::is_standard_edit_chord(event);
     }
-    if state.commit_modal.open {
+    if state.active_modal == ActiveModal::Commit {
         if matches!(event.key, Key::Escape) {
             state.close_commit_modal();
             return true;
@@ -429,15 +439,17 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             return true;
         }
         if state.palette.open {
-            state.palette.close();
+            state.close_palette();
             return true;
         }
-        if state.attention_open || state.settings_open {
-            state.attention_open = false;
-            state.close_settings_modal();
+        if matches!(
+            state.active_modal,
+            ActiveModal::Attention | ActiveModal::Settings
+        ) {
+            state.close_active_modal();
             return true;
         }
-        if state.show_preview
+        if state.right_pane == RightPane::Preview
             && let Some((pid, true)) = state
                 .previews
                 .active_session()
@@ -448,7 +460,7 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             return true;
         }
         if state.editor.find_open
-            && state.show_editor
+            && state.right_pane == RightPane::Editor
             && !state.terminal_fullscreen
             && state.active_pane == ActivePane::Editor
         {
@@ -477,33 +489,46 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.timeline_ui.last_replay_step = None;
             return true;
         }
-        if state.plan_board_ui.open && state.active_pane != ActivePane::Terminal {
-            state.close_plan_board_panel();
-            state.focus_terminal_if_visible(tx);
-            return true;
-        }
-        if state.worldlines_ui.open && state.active_pane != ActivePane::Terminal {
-            state.close_worldlines_panel();
-            state.focus_terminal_if_visible(tx);
-            return true;
-        }
-        if state.checks_ui.open && state.active_pane != ActivePane::Terminal {
-            state.close_checks_panel();
-            state.focus_terminal_if_visible(tx);
-            return true;
-        }
-        if state.review_ui.open && state.active_pane != ActivePane::Terminal {
-            state.close_review_pane();
-            state.focus_terminal_if_visible(tx);
-            return true;
+        if state.active_pane != ActivePane::Terminal {
+            match state.right_pane {
+                RightPane::Schedules => {
+                    if state.schedules_ui.form_open {
+                        state.cancel_schedule_form();
+                        return true;
+                    }
+                    state.close_schedules_panel();
+                    state.focus_terminal_if_visible(tx);
+                    return true;
+                }
+                RightPane::PlanBoard => {
+                    state.close_plan_board_panel();
+                    state.focus_terminal_if_visible(tx);
+                    return true;
+                }
+                RightPane::Worldlines => {
+                    state.close_worldlines_panel();
+                    state.focus_terminal_if_visible(tx);
+                    return true;
+                }
+                RightPane::Checks => {
+                    state.close_checks_panel();
+                    state.focus_terminal_if_visible(tx);
+                    return true;
+                }
+                RightPane::Review => {
+                    state.close_review_pane();
+                    state.focus_terminal_if_visible(tx);
+                    return true;
+                }
+                RightPane::Editor | RightPane::Preview | RightPane::None => {}
+            }
         }
         return false;
     }
 
-    if !state.settings_open
-        && !state.attention_open
+    if state.active_modal == ActiveModal::None
         && !state.palette.open
-        && state.review_ui.open
+        && state.right_pane == RightPane::Review
         && state.review_ui.snapshot_view.is_none()
         && event.mods.alt
         && !event.mods.ctrl
@@ -521,10 +546,9 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             _ => {}
         }
     }
-    if !state.settings_open
-        && !state.attention_open
+    if state.active_modal == ActiveModal::None
         && !state.palette.open
-        && state.review_ui.open
+        && state.right_pane == RightPane::Review
         && state.review_ui.snapshot_view.is_some()
         && !event.mods.alt
         && !event.mods.ctrl
@@ -542,7 +566,10 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
     if shortcuts::dispatch_custom_shortcuts(state, event, tx) {
         return true;
     }
-    if state.settings_open || state.attention_open {
+    if matches!(
+        state.active_modal,
+        ActiveModal::Settings | ActiveModal::Attention
+    ) {
         return is_primary_shortcut_chord(event) && !shortcuts::is_standard_edit_chord(event);
     }
     if state.palette.open {
@@ -555,12 +582,38 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
     // When the terminal is the active pane and no text input/modal is open, typing directly
     // routes into the terminal and moves keyboard focus to `terminal-viewport` so the user
     // never has to click inside the terminal after opening/switching projects or creating tabs.
-    if hooks::terminal_accepts_ime(state)
-        && !state.has_focused_text_input()
-        && state.terminals.send_key(event)
-    {
-        tx.focus_when_shown("terminal-viewport", false);
-        return true;
+    if hooks::terminal_accepts_ime(state) && !state.has_focused_text_input() {
+        let has_selection = state.terminals.has_any_selection();
+        let is_letter = |target: char| {
+            matches!(&event.key, Key::Text(t) if t.len() == 1 && t.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&target)))
+                || matches!(event.key, Key::Command(c) if c.eq_ignore_ascii_case(&target))
+        };
+        let copy_chord = !event.mods.alt
+            && ((has_selection && event.is_command('c') && !event.mods.shift)
+                || (!cfg!(target_os = "macos")
+                    && event.mods.ctrl
+                    && event.mods.shift
+                    && is_letter('c')));
+        if copy_chord {
+            if has_selection {
+                state.dispatch_edit_command("copy", tx);
+            }
+            return true;
+        }
+        let select_all_chord = !event.mods.alt
+            && ((cfg!(target_os = "macos") && event.is_command('a') && !event.mods.shift)
+                || (!cfg!(target_os = "macos")
+                    && event.mods.ctrl
+                    && event.mods.shift
+                    && is_letter('a')));
+        if select_all_chord {
+            state.dispatch_edit_command("select-all", tx);
+            return true;
+        }
+        if state.terminals.send_key(event) {
+            tx.focus_when_shown("terminal-viewport", false);
+            return true;
+        }
     }
 
     false
@@ -572,8 +625,87 @@ fn setup_app(state: &mut AppState, waker: Waker) {
 
 fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     let mut changed = state.poll_background();
+    if let Some(clip) = state.terminals.take_clipboard_copy() {
+        tx.copy(clip);
+        changed = true;
+    }
+    for secret_clip in state.pending_secret_clipboard_writes.drain(..) {
+        tx.copy(secret_clip);
+        changed = true;
+    }
+    for req in state.pending_secret_clipboard_reads.drain(..) {
+        let label = req.label;
+        let clear_clipboard = req.clear_clipboard;
+        let reply_tx = req.reply_tx;
+        tx.read_clipboard(move |s: &mut AppState, content, tx| {
+            let raw = content.text();
+            if raw.trim().is_empty() {
+                let _ = reply_tx.send(selt_runtime::cli_server::CliControlResponse::err(
+                    "System clipboard does not contain text",
+                ));
+                return;
+            }
+            let now = schedules_runner::now_epoch_ms();
+            match s.secret_vault.store(&label, "clipboard", raw, now) {
+                Ok(meta) => {
+                    if clear_clipboard {
+                        tx.copy(String::new());
+                    }
+                    s.push_toast(
+                        notifications::ToastTone::Info,
+                        format!(
+                            "Captured clipboard secret '{}' blindly ({}, {} chars)",
+                            meta.label, meta.handle, meta.length
+                        ),
+                    );
+                    let cleared_note = if clear_clipboard {
+                        " System clipboard cleared."
+                    } else {
+                        ""
+                    };
+                    let _ = reply_tx.send(selt_runtime::cli_server::CliControlResponse::ok_msg(
+                        format!(
+                            "Captured clipboard secret '{}' into RAM vault as {} ({} chars, sha256:{}). Use {} or handle '{}' — raw value is hidden.{cleared_note}",
+                            meta.label,
+                            meta.handle,
+                            meta.length,
+                            meta.sha256_prefix,
+                            meta.token,
+                            meta.handle
+                        ),
+                        serde_json::to_value(&meta).ok(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = reply_tx.send(selt_runtime::cli_server::CliControlResponse::err(err));
+                }
+            }
+        });
+        changed = true;
+    }
+    if state.terminals.is_selection_autoscrolling() {
+        if state.terminals.tick_selection_autoscroll() {
+            changed = true;
+        }
+        if state.terminals.is_selection_autoscrolling() {
+            tx.wake_after_key(rune::WakeKey::new(2), std::time::Duration::from_millis(45));
+        }
+    }
+    if std::mem::take(&mut state.pending_focus_terminal) {
+        state.focus_terminal_if_visible(tx);
+        changed = true;
+    }
     if state.timeline_ui.replaying {
         tx.wake_after_key(rune::WakeKey::new(1), std::time::Duration::from_millis(200));
+    }
+    if let Some(delay) = state.next_schedule_wake_delay() {
+        tx.wake_after_key(rune::WakeKey::new(3), delay);
+    }
+    if let Some(delay) = state.next_toast_expiry_delay() {
+        tx.wake_after_key(rune::WakeKey::new(4), delay);
+    }
+    if let Some(delay) = state.next_draft_flush_delay() {
+        tx.wake_after_key(rune::WakeKey::new(5), delay);
     }
     if let Some(tid) = selt_runtime::os_notify::drain_clicked_notification_terminals()
         .into_iter()
@@ -589,7 +721,7 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
 
 fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
     if state.active_pane == ActivePane::Preview
-        && state.show_preview
+        && state.right_pane == RightPane::Preview
         && !state.terminal_fullscreen
         && !state.has_focused_text_input()
         && let Ime::Commit(text) = ime
@@ -676,7 +808,7 @@ fn main() {
             }),
             ("settings", |s| {
                 s.seed_workspace_scene();
-                s.settings_open = true;
+                s.set_active_modal(ActiveModal::Settings);
             }),
             ("preview", |s| s.seed_preview_scene()),
         ],

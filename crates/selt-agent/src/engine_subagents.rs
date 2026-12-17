@@ -1,9 +1,9 @@
 //! Engine helpers for prompt-mentioned MCP server connection and subagent tool dispatch
 //! (`spawn_subagent`, `message_subagent`, child inbox/outbox polling).
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -71,180 +71,251 @@ pub(crate) fn connect_prompt_mcp_servers(
     }
 }
 
-fn wait_for_decision(
-    events_dir: &Path,
-    parent_tid: &str,
-    run_id: &str,
-    created_at: u64,
-    timeout_ms: u64,
-    cancel: &AtomicBool,
-) -> Result<(), (String, bool)> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    while Instant::now() < deadline {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(("interrupted by user; subagent not started".into(), true));
-        }
-        match read_subagent_decision_file(events_dir, parent_tid, run_id, Some(created_at)) {
-            SubagentDecisionRead::Admitted => return Ok(()),
-            SubagentDecisionRead::Rejected(e) => return Err((e, false)),
-            SubagentDecisionRead::Invalid(e) => return Err((e, false)),
-            SubagentDecisionRead::Missing | SubagentDecisionRead::Stale => {
-                std::thread::sleep(Duration::from_millis(30));
-            }
-        }
-    }
-    Err(("timed out waiting for subagent admission".into(), true))
-}
-
-pub(crate) fn execute_spawn_subagent(
+/// Execute a batch of one or more `spawn_subagent` calls in the same wave:
+/// register all runs up front, write all task files and emit spawn events up front,
+/// then poll host admission decisions concurrently until all settle or time out.
+pub(crate) fn execute_spawn_subagent_batch(
     config: &AgentConfig,
     registry: &mut SubagentRegistry,
-    raw_input: &Value,
-) -> ToolExecResult {
+    batch: &[(usize, Value)],
+) -> Vec<(usize, ToolExecResult)> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
     if config.plan_mode {
-        return ToolExecResult::refused(
-            "error: /plan mode permits read-only tools only; 'spawn_subagent' was refused",
-        );
+        return batch
+            .iter()
+            .map(|(idx, _)| {
+                (
+                    *idx,
+                    ToolExecResult::refused(
+                        "error: /plan mode permits read-only tools only; 'spawn_subagent' was refused",
+                    ),
+                )
+            })
+            .collect();
     }
     if config.read_only {
-        return ToolExecResult::refused("error: read-only mode refuses 'spawn_subagent'");
+        return batch
+            .iter()
+            .map(|(idx, _)| {
+                (
+                    *idx,
+                    ToolExecResult::refused("error: read-only mode refuses 'spawn_subagent'"),
+                )
+            })
+            .collect();
     }
     if config.worldline_candidate {
-        return ToolExecResult::refused(
-            "error: spawn_subagent is disabled in worldline candidates",
-        );
+        return batch
+            .iter()
+            .map(|(idx, _)| {
+                (
+                    *idx,
+                    ToolExecResult::refused(
+                        "error: spawn_subagent is disabled in worldline candidates",
+                    ),
+                )
+            })
+            .collect();
     }
     let (Some(events_dir), Some(tid)) = (
         config.subagent.events_dir.as_deref(),
         config.subagent.terminal_id.as_deref(),
     ) else {
-        return ToolExecResult::refused("error: spawn_subagent requires an events directory");
+        return batch
+            .iter()
+            .map(|(idx, _)| {
+                (
+                    *idx,
+                    ToolExecResult::refused("error: spawn_subagent requires an events directory"),
+                )
+            })
+            .collect();
     };
 
     reconcile_subagent_runs(events_dir, tid, registry);
 
-    let req = SubagentSpawnRequest {
-        task: raw_input
-            .get("task")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        read_only: raw_input.get("read_only").cloned(),
-        model: raw_input
-            .get("model")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        effort: raw_input
-            .get("effort")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        paths: raw_input.get("paths").cloned(),
-        resume: raw_input.get("resume").cloned(),
-        user_requested: raw_input.get("user_requested").cloned(),
-    };
     let parent = SubagentParent {
         provider: config.provider,
         model: config.model.clone(),
         protocol: config
             .catalog_hints
             .resolve_protocol(config.provider, &config.model),
+        effort: config.effort,
         permission_mode: config.permission_mode,
         depth: config.subagent.depth,
     };
 
-    let run = match registry.spawn(req, &parent, |target_provider| {
-        if target_provider == config.provider {
-            return Ok(());
-        }
-        let Some(auth_path) = default_auth_path() else {
-            return Ok(());
+    let mut results: BTreeMap<usize, ToolExecResult> = BTreeMap::new();
+    let mut registered: Vec<(usize, crate::subagents::SubagentRun)> = Vec::new();
+
+    for (idx, raw_input) in batch {
+        let req = SubagentSpawnRequest {
+            task: raw_input
+                .get("task")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            read_only: raw_input.get("read_only").cloned(),
+            model: raw_input
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            effort: raw_input
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            paths: raw_input.get("paths").cloned(),
+            resume: raw_input.get("resume").cloned(),
+            user_requested: raw_input.get("user_requested").cloned(),
         };
-        let store = AuthStore::new(auth_path);
-        store
-            .resolve_or_refresh_credential(target_provider, |k| std::env::var(k).ok(), false)
-            .map(|_| ())
-            .map_err(|_| {
-                format!(
-                    "no credentials configured for subagent provider '{}'",
-                    target_provider.as_str()
-                )
-            })
-    }) {
-        Ok(r) => r,
-        Err(e) => return ToolExecResult::refused(format!("error: {e}")),
-    };
-    if config.cancel.load(Ordering::Relaxed) {
-        let _ = registry.settle_run(
-            &run.id,
-            "interrupted before host handoff",
-            SubagentOutcome::Failed,
-            Some("interrupted before host handoff"),
-        );
-        return ToolExecResult::refused("(interrupted by user; subagent not started)");
+        match registry.spawn(req, &parent, |target_provider| {
+            if target_provider == config.provider {
+                return Ok(());
+            }
+            let Some(auth_path) = default_auth_path() else {
+                return Ok(());
+            };
+            let store = AuthStore::new(auth_path);
+            store
+                .resolve_or_refresh_credential(target_provider, |k| std::env::var(k).ok(), false)
+                .map(|_| ())
+                .map_err(|_| {
+                    format!(
+                        "no credentials configured for subagent provider '{}'",
+                        target_provider.as_str()
+                    )
+                })
+        }) {
+            Ok(run) => registered.push((*idx, run)),
+            Err(e) => {
+                results.insert(*idx, ToolExecResult::refused(format!("error: {e}")));
+            }
+        }
     }
 
-    let sibling_paths: Vec<String> = registry
-        .active_runs()
-        .into_iter()
-        .filter(|r| r.id != run.id)
-        .flat_map(|r| r.paths.iter().cloned())
-        .collect();
-    let brief = format_subagent_brief(&run.task, &sibling_paths);
-    let task_file = SubagentTaskFile {
-        version: selt_shared::subagent_wire::SUBAGENT_TASK_VERSION,
-        run_id: run.id.clone(),
-        task: run.task.clone(),
-        brief,
-        resume_run_id: run.resume_run_id.clone(),
-        provider: run.provider.as_str().to_string(),
-        model: run.model.clone(),
-        protocol: protocol_str(run.protocol).to_string(),
-        effort: run.effort.as_str().to_string(),
-        paths: run.paths.clone(),
-        permission_mode: permission_mode_str(run.permission_mode).to_string(),
-        read_only: run.read_only,
-        parent_terminal_id: tid.to_string(),
-        cwd: config.cwd.to_string_lossy().into_owned(),
-        depth: run.depth,
-        user_requested: run.user_requested,
-        created_at: run.created_at,
-    };
-    let task_name = match write_subagent_task_file(events_dir, &task_file) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = registry.settle_run(&run.id, &e, SubagentOutcome::Failed, Some(&e));
-            return ToolExecResult::refused(format!("error: {e}"));
+    if config.cancel.load(Ordering::Relaxed) {
+        for (idx, run) in registered {
+            let _ = registry.settle_run(
+                &run.id,
+                "interrupted before host handoff",
+                SubagentOutcome::Failed,
+                Some("interrupted before host handoff"),
+            );
+            registry.mark_result_delivered(&run.id);
+            results.insert(
+                idx,
+                ToolExecResult::refused("(interrupted by user; subagent not started)"),
+            );
         }
-    };
-    config
-        .sidecar
-        .emit_subagent_spawn(&run.id, &task_name, run.user_requested);
+        return batch
+            .iter()
+            .filter_map(|(idx, _)| results.remove(idx).map(|r| (*idx, r)))
+            .collect();
+    }
 
+    // Write all task files and emit all spawn events up front so the host can admit them together.
+    let mut pending: Vec<(usize, crate::subagents::SubagentRun)> = Vec::new();
+    for (idx, run) in registered {
+        let sibling_paths: Vec<String> = registry
+            .active_runs()
+            .into_iter()
+            .filter(|r| r.id != run.id)
+            .flat_map(|r| r.paths.iter().cloned())
+            .collect();
+        let brief = format_subagent_brief(&run.task, &sibling_paths);
+        let task_file = SubagentTaskFile {
+            version: selt_shared::subagent_wire::SUBAGENT_TASK_VERSION,
+            run_id: run.id.clone(),
+            task: run.task.clone(),
+            brief,
+            resume_run_id: run.resume_run_id.clone(),
+            provider: run.provider.as_str().to_string(),
+            model: run.model.clone(),
+            protocol: protocol_str(run.protocol).to_string(),
+            effort: run.effort.as_str().to_string(),
+            paths: run.paths.clone(),
+            permission_mode: permission_mode_str(run.permission_mode).to_string(),
+            read_only: run.read_only,
+            parent_terminal_id: tid.to_string(),
+            cwd: config.cwd.to_string_lossy().into_owned(),
+            depth: run.depth,
+            user_requested: run.user_requested,
+            created_at: run.created_at,
+        };
+        let task_name = match write_subagent_task_file(events_dir, &task_file) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = registry.settle_run(&run.id, &e, SubagentOutcome::Failed, Some(&e));
+                registry.mark_result_delivered(&run.id);
+                results.insert(idx, ToolExecResult::refused(format!("error: {e}")));
+                continue;
+            }
+        };
+        config
+            .sidecar
+            .emit_subagent_spawn(&run.id, &task_name, run.user_requested);
+        pending.push((idx, run));
+    }
+
+    // Poll admission decisions for all pending runs concurrently.
     let timeout_ms = config
         .subagent
         .admission_timeout_ms
         .unwrap_or(DEFAULT_ADMISSION_TIMEOUT_MS);
-    match wait_for_decision(
-        events_dir,
-        tid,
-        &run.id,
-        run.created_at,
-        timeout_ms,
-        &config.cancel,
-    ) {
-        Ok(()) => ToolExecResult::ok(json!({ "runId": run.id }).to_string()),
-        Err((err, should_cancel)) => {
-            if should_cancel {
-                let _ = write_subagent_marker(
-                    events_dir,
-                    subagent_cancel_file_name(tid, &run.id).as_deref(),
-                );
-                config.sidecar.emit_subagent_cancel(&run.id);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while !pending.is_empty() && Instant::now() < deadline {
+        if config.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut still_waiting = Vec::new();
+        for (idx, run) in pending {
+            match read_subagent_decision_file(events_dir, tid, &run.id, Some(run.created_at)) {
+                SubagentDecisionRead::Admitted => {
+                    results.insert(
+                        idx,
+                        ToolExecResult::ok(json!({ "runId": run.id }).to_string()),
+                    );
+                }
+                SubagentDecisionRead::Rejected(e) | SubagentDecisionRead::Invalid(e) => {
+                    let _ = registry.settle_run(&run.id, &e, SubagentOutcome::Failed, Some(&e));
+                    registry.mark_result_delivered(&run.id);
+                    results.insert(idx, ToolExecResult::refused(format!("error: {e}")));
+                }
+                SubagentDecisionRead::Missing | SubagentDecisionRead::Stale => {
+                    still_waiting.push((idx, run));
+                }
             }
-            let _ = registry.settle_run(&run.id, &err, SubagentOutcome::Failed, Some(&err));
-            ToolExecResult::refused(format!("error: {err}"))
+        }
+        pending = still_waiting;
+        if !pending.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(30));
         }
     }
+
+    // Cancel and fail any remaining runs that were interrupted or timed out waiting for admission.
+    let cancelled = config.cancel.load(Ordering::Relaxed);
+    for (idx, run) in pending {
+        let err = if cancelled {
+            "interrupted by user; subagent not started"
+        } else {
+            "timed out waiting for subagent admission"
+        };
+        let _ = write_subagent_marker(
+            events_dir,
+            subagent_cancel_file_name(tid, &run.id).as_deref(),
+        );
+        config.sidecar.emit_subagent_cancel(&run.id);
+        let _ = registry.settle_run(&run.id, err, SubagentOutcome::Failed, Some(err));
+        registry.mark_result_delivered(&run.id);
+        results.insert(idx, ToolExecResult::refused(format!("error: {err}")));
+    }
+
+    batch
+        .iter()
+        .filter_map(|(idx, _)| results.remove(idx).map(|r| (*idx, r)))
+        .collect()
 }
 
 pub(crate) fn execute_message_subagent(
@@ -377,9 +448,11 @@ pub(crate) fn record_child_outbox_turn(config: &AgentConfig, text: &str) {
 
 /// Wait for active background subagents to settle and fan their results into a
 /// follow-up user turn so the parent synthesizes child work before settling.
+/// Breaks early if mid-task user steering arrives so the parent can respond immediately.
 pub(crate) fn wait_and_fan_in_subagents(
     config: &AgentConfig,
     registry: &mut SubagentRegistry,
+    steering: &SteeringQueue,
     next_seq: &mut u64,
     history: &mut Vec<ReplayMessage>,
 ) -> Result<bool, String> {
@@ -404,20 +477,65 @@ pub(crate) fn wait_and_fan_in_subagents(
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while !registry.active_runs().is_empty() && Instant::now() < deadline {
         reconcile_subagent_runs(dir, tid, registry);
-        if registry.active_runs().is_empty() || config.cancel.load(Ordering::Relaxed) {
+        if registry.active_runs().is_empty()
+            || config.cancel.load(Ordering::Relaxed)
+            || !steering.is_empty()
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(35));
     }
     reconcile_subagent_runs(dir, tid, registry);
 
+    if config.cancel.load(Ordering::Relaxed) {
+        let remaining: Vec<String> = registry
+            .active_runs()
+            .into_iter()
+            .map(|r| r.id.clone())
+            .collect();
+        for run_id in remaining {
+            let _ = write_subagent_marker(dir, subagent_cancel_file_name(tid, &run_id).as_deref());
+            config.sidecar.emit_subagent_cancel(&run_id);
+            let _ = registry.settle_run(
+                &run_id,
+                "cancelled by user",
+                SubagentOutcome::Killed,
+                Some("cancelled by user"),
+            );
+            registry.mark_result_delivered(&run_id);
+        }
+        return Ok(false);
+    }
+
+    let mut timed_out_ids = BTreeSet::new();
+    if !registry.active_runs().is_empty() && steering.is_empty() {
+        let remaining: Vec<String> = registry
+            .active_runs()
+            .into_iter()
+            .map(|r| r.id.clone())
+            .collect();
+        for run_id in remaining {
+            let _ = write_subagent_marker(dir, subagent_cancel_file_name(tid, &run_id).as_deref());
+            config.sidecar.emit_subagent_cancel(&run_id);
+            let _ = registry.settle_run(
+                &run_id,
+                "timed out waiting for subagent",
+                SubagentOutcome::Failed,
+                Some("timed out waiting for subagent"),
+            );
+            timed_out_ids.insert(run_id);
+        }
+    }
+
     let pending = registry.take_undelivered_results();
     if pending.is_empty() {
-        return Ok(false);
+        return Ok(!steering.is_empty());
     }
     let mut sections = vec!["[Subagent results]".to_string()];
     for run in pending {
-        consume_subagent_result_file(dir, tid, &run.id);
+        if !timed_out_ids.contains(&run.id) {
+            consume_subagent_result_file(dir, tid, &run.id);
+        }
         let state = run.state.as_str();
         let body = if run.state == SubagentRunState::Settled {
             run.result.unwrap_or_default()
@@ -535,5 +653,252 @@ impl SteeringQueue {
 
     pub fn len(&self) -> usize {
         self.items.lock().map(|g| g.len()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+    use selt_shared::subagent_wire::{SubagentDecisionFile, subagent_decision_file_name};
+
+    use crate::catalog::CatalogRouteHints;
+    use crate::engine::SubagentRuntimeConfig;
+    use crate::models::EffortLevel;
+    use crate::providers::ProviderId;
+    use crate::session::SessionBundle;
+    use crate::sidecar::SidecarWriter;
+
+    fn test_config(
+        root: &std::path::Path,
+        events_dir: PathBuf,
+        tid: &str,
+        cancel: Arc<AtomicBool>,
+        admission_timeout_ms: Option<u64>,
+        fan_in_timeout_ms: Option<u64>,
+    ) -> AgentConfig {
+        let sidecar = SidecarWriter::new(Some(events_dir.clone()), Some(tid.to_string()), 0);
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-4-5".to_string(),
+            cwd: root.to_path_buf(),
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: format!("sess-{}", uuid::Uuid::new_v4().simple()),
+            session_bundle: SessionBundle::new(root.join("bundle")),
+            sidecar,
+            effort: EffortLevel::Off,
+            max_tokens: 4_096,
+            context_window: None,
+            catalog_hints: CatalogRouteHints::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events_dir),
+                terminal_id: Some(tid.to_string()),
+                active_run_id: None,
+                admission_timeout_ms,
+                fan_in_timeout_ms,
+            },
+            approve_bash: None,
+            cancel,
+        }
+    }
+
+    #[test]
+    fn pre_admission_failures_mark_delivered_and_preserve_cancel_marker() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-subagent-preadm-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let events_dir = root.join("events");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        let tid = "term-1";
+        let steering = SteeringQueue::default();
+        let mut next_seq = 1u64;
+        let mut history = Vec::new();
+
+        // 1) Cancelled before host handoff.
+        {
+            let cancel = Arc::new(AtomicBool::new(true));
+            let cfg = test_config(&root, events_dir.clone(), tid, cancel, Some(20), Some(50));
+            let mut reg = SubagentRegistry::new();
+            let batch = vec![(0usize, json!({ "task": "cancelled before handoff" }))];
+            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch);
+            assert_eq!(res.len(), 1);
+            assert!(res[0].1.is_error);
+            assert!(!reg.has_undelivered_results());
+            let fanned =
+                wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
+                    .unwrap();
+            assert!(!fanned);
+            assert!(history.is_empty());
+        }
+
+        // 2) Task write error (events_dir is a regular file, not a directory).
+        {
+            let bad_events = root.join("not-a-dir");
+            std::fs::write(&bad_events, b"file").unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cfg = test_config(&root, bad_events, tid, cancel, Some(20), Some(50));
+            let mut reg = SubagentRegistry::new();
+            let batch = vec![(0usize, json!({ "task": "write error task" }))];
+            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch);
+            assert_eq!(res.len(), 1);
+            assert!(res[0].1.is_error);
+            assert!(!reg.has_undelivered_results());
+            let fanned =
+                wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
+                    .unwrap();
+            assert!(!fanned);
+            assert!(history.is_empty());
+        }
+
+        // 3) Host Rejected decision.
+        {
+            let rej_events = root.join("events-rej");
+            std::fs::create_dir_all(&rej_events).unwrap();
+            let dec_name = subagent_decision_file_name(tid, "bg-1").unwrap();
+            let dec = SubagentDecisionFile {
+                version: 1,
+                run_id: "bg-1".to_string(),
+                admitted: false,
+                error: Some("host rejected".to_string()),
+                created_at: None,
+            };
+            std::fs::write(
+                rej_events.join(dec_name),
+                serde_json::to_string(&dec).unwrap(),
+            )
+            .unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cfg = test_config(&root, rej_events, tid, cancel, Some(100), Some(50));
+            let mut reg = SubagentRegistry::new();
+            let batch = vec![(0usize, json!({ "task": "rejected task" }))];
+            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch);
+            assert_eq!(res.len(), 1);
+            assert!(res[0].1.is_error);
+            assert!(res[0].1.content.contains("host rejected"));
+            assert!(!reg.has_undelivered_results());
+            let fanned =
+                wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
+                    .unwrap();
+            assert!(!fanned);
+            assert!(history.is_empty());
+        }
+
+        // 4) Admission timeout writes `.cancel` marker, marks delivered, and fan-in preserves `.cancel`.
+        {
+            let to_events = root.join("events-timeout");
+            std::fs::create_dir_all(&to_events).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cfg = test_config(&root, to_events.clone(), tid, cancel, Some(20), Some(50));
+            let mut reg = SubagentRegistry::new();
+            let batch = vec![(0usize, json!({ "task": "timeout task" }))];
+            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch);
+            assert_eq!(res.len(), 1);
+            assert!(res[0].1.is_error);
+            assert!(res[0].1.content.contains("timed out"));
+            assert!(!reg.has_undelivered_results());
+            let cancel_marker = subagent_cancel_file_name(tid, "bg-1").unwrap();
+            assert!(
+                to_events.join(&cancel_marker).exists(),
+                "admission timeout must write .cancel marker"
+            );
+            let fanned =
+                wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
+                    .unwrap();
+            assert!(!fanned);
+            assert!(history.is_empty());
+            assert!(
+                to_events.join(&cancel_marker).exists(),
+                "wait_and_fan_in_subagents must not delete the live .cancel marker"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_during_wait_and_fan_in_kills_active_runs_without_fan_in_turn() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-subagent-cancel-fanin-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let events_dir = root.join("events");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        let tid = "term-1";
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cfg = test_config(
+            &root,
+            events_dir.clone(),
+            tid,
+            Arc::clone(&cancel),
+            Some(50),
+            Some(5_000),
+        );
+        let mut reg = SubagentRegistry::new();
+        let parent = SubagentParent {
+            provider: cfg.provider,
+            model: cfg.model.clone(),
+            protocol: crate::providers::ProviderProtocol::AnthropicMessages,
+            effort: cfg.effort,
+            permission_mode: cfg.permission_mode,
+            depth: 0,
+        };
+        let run = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    task: "long running child".to_string(),
+                    ..Default::default()
+                },
+                &parent,
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        let cancel_trigger = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+
+        let steering = SteeringQueue::default();
+        let mut next_seq = 1u64;
+        let mut history = Vec::new();
+        let fanned =
+            wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
+                .unwrap();
+        handle.join().unwrap();
+
+        assert!(!fanned, "cancel during fan-in must return Ok(false)");
+        assert!(history.is_empty(), "cancel must not append a fan-in turn");
+        assert!(reg.active_runs().is_empty(), "active runs must be killed");
+        assert!(
+            !reg.has_undelivered_results(),
+            "killed runs must be marked delivered"
+        );
+        let settled = reg.get(&run.id).unwrap();
+        assert_eq!(settled.state, SubagentRunState::Killed);
+        let cancel_marker = subagent_cancel_file_name(tid, &run.id).unwrap();
+        assert!(events_dir.join(cancel_marker).exists());
+        let sidecar_path = events_dir.join(format!("{tid}.jsonl"));
+        let sidecar_log = std::fs::read_to_string(&sidecar_path).unwrap();
+        assert!(
+            sidecar_log.contains("subagent_cancel") && sidecar_log.contains(&run.id),
+            "expected subagent_cancel in sidecar log: {sidecar_log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::compaction::{
-    HIGH_WATER, LOW_WATER, PROTECT_TURNS, estimate_message_tokens, protected_boundary,
+    HIGH_WATER, IMAGE_TOKEN_ESTIMATE, LOW_WATER, PROTECT_TURNS, estimate_message_tokens,
+    protected_boundary, protected_tool_round_boundary,
 };
 use crate::session::{
     PruneAction, ReclaimOriginal, ReclaimRecovery, ReclaimTarget, ReplayContent, ReplayMessage,
@@ -108,18 +109,68 @@ fn repro_command_for_call(name: &str, input: Option<&Value>) -> Option<String> {
             .get("command")
             .and_then(Value::as_str)
             .map(ToString::to_string),
-        "read_file" => obj
-            .get("path")
-            .and_then(Value::as_str)
-            .map(|p| format!("read_file {p}")),
-        "grep" => obj
-            .get("pattern")
-            .and_then(Value::as_str)
-            .map(|p| format!("grep {p}")),
-        "glob" => obj
-            .get("pattern")
-            .and_then(Value::as_str)
-            .map(|p| format!("glob {p}")),
+        "read_file" => {
+            let path = obj.get("path").and_then(Value::as_str)?;
+            let mut cmd = format!("read_file {path}");
+            let start = obj.get("start_line").and_then(Value::as_u64);
+            let end = obj.get("end_line").and_then(Value::as_u64);
+            match (start, end) {
+                (Some(s), Some(e)) => cmd.push_str(&format!(" lines {s}-{e}")),
+                (Some(s), None) => cmd.push_str(&format!(" start_line={s}")),
+                (None, Some(e)) => cmd.push_str(&format!(" end_line={e}")),
+                (None, None) => {
+                    if let Some(off) = obj.get("offset").and_then(Value::as_u64) {
+                        cmd.push_str(&format!(" offset={off}"));
+                    }
+                }
+            }
+            Some(cmd)
+        }
+        "read_files" => {
+            let paths: Vec<&str> = obj
+                .get("paths")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if paths.is_empty() {
+                None
+            } else {
+                Some(format!("read_files {}", paths.join(" ")))
+            }
+        }
+        "grep" => {
+            let pattern = obj.get("pattern").and_then(Value::as_str)?;
+            let mut cmd = format!("grep {pattern}");
+            if let Some(path) = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.push_str(&format!(" path={path}"));
+            }
+            if let Some(glob) = obj
+                .get("glob")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.push_str(&format!(" glob={glob}"));
+            }
+            Some(cmd)
+        }
+        "glob" => {
+            let pattern = obj.get("pattern").and_then(Value::as_str)?;
+            let mut cmd = format!("glob {pattern}");
+            if let Some(path) = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.push_str(&format!(" path={path}"));
+            }
+            Some(cmd)
+        }
         _ => None,
     }
 }
@@ -140,7 +191,8 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
         return Vec::new();
     }
 
-    let boundary = protected_boundary(messages, opts.protect_turns);
+    let boundary = protected_boundary(messages, opts.protect_turns)
+        .max(protected_tool_round_boundary(messages, 2));
     if boundary == 0 {
         return Vec::new();
     }
@@ -168,7 +220,6 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
                 )
             })
             .count();
-        let mut drop_selected_for_msg = false;
 
         for (block_idx, block) in blocks.iter().enumerate() {
             if picks.len() >= MAX_RECEIPT_TARGETS || need_reclaim == 0 {
@@ -181,10 +232,9 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
                 continue;
             };
             if ty == "thinking" || ty == "redacted_thinking" {
-                if visible_blocks == 0 || chars < PRUNE_MIN_CHARS || drop_selected_for_msg {
+                if visible_blocks == 0 || chars < PRUNE_MIN_CHARS {
                     continue;
                 }
-                drop_selected_for_msg = true;
                 let reclaimed = estimate_reclaim_tokens(chars);
                 picks.push(PrunePick {
                     target: ReclaimTarget {
@@ -212,7 +262,8 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
                 {
                     continue;
                 }
-                if chars < PRUNE_MIN_CHARS {
+                let nested_images = count_tool_result_images(block);
+                if chars < PRUNE_MIN_CHARS && nested_images == 0 {
                     continue;
                 }
                 let call_id = block
@@ -223,7 +274,8 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
                     .get(call_id)
                     .cloned()
                     .unwrap_or_else(|| ("tool".to_string(), None));
-                let reclaimed = estimate_reclaim_tokens(chars);
+                let reclaimed = estimate_reclaim_tokens(chars)
+                    .saturating_add(nested_images.saturating_mul(IMAGE_TOKEN_ESTIMATE));
                 picks.push(PrunePick {
                     target: ReclaimTarget {
                         sseq: msg.sseq,
@@ -247,6 +299,16 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
     }
 
     picks
+}
+
+fn count_tool_result_images(block: &Value) -> u64 {
+    let Some(items) = block.get("content").and_then(Value::as_array) else {
+        return 0;
+    };
+    items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("image"))
+        .count() as u64
 }
 
 /// Package `PrunePick` targets into a durable receipt ready for `StoredSessionRecord::Revision`.

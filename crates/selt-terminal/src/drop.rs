@@ -135,14 +135,19 @@ pub fn format_agent_drop_text(paths: &[PathBuf], cwd: &Path) -> Result<String, S
             .strip_prefix(&root)
             .ok()
             .map(|r| r.to_string_lossy().replace('\\', "/"));
-        // `@` tags cannot contain whitespace or `@`.
         if let Some(rel) = rel
             && !rel.is_empty()
             && rel != "."
             && !rel.contains("://")
-            && !rel.chars().any(|c| c.is_whitespace() || c == '@')
         {
-            parts.push(format!("@{rel}"));
+            if rel
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '@' | '\''))
+            {
+                parts.push(format!("@{}", quote_posix_arg(&rel)));
+            } else {
+                parts.push(format!("@{rel}"));
+            }
         } else {
             parts.push(quote_posix_arg(&abs.to_string_lossy()));
         }
@@ -232,10 +237,9 @@ mod tests {
         )
         .unwrap();
         let expected_space = quote_posix_arg(&with_space.to_string_lossy());
-        let expected_at = quote_posix_arg(&with_at.to_string_lossy());
         assert_eq!(
             agent_text,
-            format!("@src/main.rs {expected_space} {expected_at} @src/future.rs '/etc/hosts' ")
+            "@src/main.rs @'my note.md' @'foo@bar.txt' @src/future.rs '/etc/hosts' "
         );
 
         let shell_text =

@@ -3,7 +3,7 @@ use std::fs;
 use selt_runtime::commit_message::{CommitDiffFile, CommitFileStatus};
 use selt_runtime::github::{GithubIntakeResult, extract_github_checklist_items};
 
-use crate::app::AppState;
+use crate::app::{ActiveModal, AppState};
 use crate::settings::SettingsTab;
 use crate::tests::{temp_dir, test_runtime_with};
 
@@ -15,7 +15,7 @@ fn settings_mcp_tab_and_project_permission_rules_work_end_to_end() {
 
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.open_project_dir(&proj).unwrap();
-    state.settings_open = true;
+    state.set_active_modal(ActiveModal::Settings);
     state.settings_tab = SettingsTab::Mcp;
     state.refresh_mcp_inventory();
 
@@ -81,7 +81,7 @@ fn github_intake_modal_imports_checklist_to_plan_board_and_commit_modal_edits_an
     let checklist = extract_github_checklist_items(body);
     assert_eq!(checklist.len(), 2);
     rt.update(|s, _| {
-        s.github_modal.open = true;
+        s.set_active_modal(ActiveModal::Github);
         s.apply_github_intake_result(GithubIntakeResult {
             reference_label: "acme/selt#99".into(),
             kind_label: "PR".into(),

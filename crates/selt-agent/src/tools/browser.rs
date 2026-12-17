@@ -6,8 +6,9 @@
 
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use selt_shared::permissions::AgentPermissionMode;
@@ -343,6 +344,36 @@ fn resolve_binary(env_var: &str, name: &str) -> Option<PathBuf> {
     None
 }
 
+pub fn is_browser_available() -> bool {
+    resolve_binary("SELT_AGENT_BROWSER_BIN", "agent-browser").is_some()
+}
+
+#[cfg(unix)]
+fn kill_process_group(child: &mut Child) {
+    let pid = child.id();
+    if pid > 1 {
+        let _ = selt_shared::kill_process_group(pid, true);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(child: &mut Child) {
+    let _ = child.kill();
+}
+
+fn join_with_budget<T>(handle: std::thread::JoinHandle<T>, budget: Duration) -> Option<T> {
+    let deadline = Instant::now() + budget;
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if handle.is_finished() {
+        handle.join().ok()
+    } else {
+        None
+    }
+}
+
 pub fn run_bounded_cli(
     bin: &std::path::Path,
     args: &[String],
@@ -363,6 +394,11 @@ pub fn run_bounded_cli(
             cmd.env_remove(&k);
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -370,77 +406,94 @@ pub fn run_bounded_cli(
         }
     };
 
-    // Drain stdout and stderr concurrently so large outputs (> 64 KiB) never deadlock the pipe.
+    // Drain stdout and stderr concurrently into shared sinks so large outputs (> 64 KiB) never
+    // deadlock the pipe and captured bytes survive even if a daemon grandchild holds pipes open.
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_cap = max_output.saturating_add(1);
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stdout_sink = Arc::clone(&stdout_buf);
     let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
         if let Some(mut pipe) = stdout_pipe {
             let mut chunk = [0u8; 8192];
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                if buf.len() < out_cap {
+                if let Ok(mut buf) = stdout_sink.lock()
+                    && buf.len() < out_cap
+                {
                     let take = n.min(out_cap - buf.len());
                     buf.extend_from_slice(&chunk[..take]);
                 }
             }
         }
-        buf
     });
+    let stderr_sink = Arc::clone(&stderr_buf);
     let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
         if let Some(mut pipe) = stderr_pipe {
             let mut chunk = [0u8; 4096];
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                if buf.len() < 4096 {
+                if let Ok(mut buf) = stderr_sink.lock()
+                    && buf.len() < 4096
+                {
                     let take = n.min(4096 - buf.len());
                     buf.extend_from_slice(&chunk[..take]);
                 }
             }
         }
-        buf
     });
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
+            kill_process_group(&mut child);
             let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            let _ = join_with_budget(stdout_reader, Duration::from_millis(250));
+            let _ = join_with_budget(stderr_reader, Duration::from_millis(250));
             return ToolExecResult::refused("error: tool execution cancelled by user");
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            kill_process_group(&mut child);
             let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            let _ = join_with_budget(stdout_reader, Duration::from_millis(250));
+            let _ = join_with_budget(stderr_reader, Duration::from_millis(250));
             return ToolExecResult::err(format!("error: command timed out after {timeout_ms}ms"));
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => {
-                let _ = child.kill();
+                kill_process_group(&mut child);
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                let _ = join_with_budget(stdout_reader, Duration::from_millis(250));
+                let _ = join_with_budget(stderr_reader, Duration::from_millis(250));
                 return ToolExecResult::err(format!("error: wait failed: {e}"));
             }
         }
     };
 
-    let mut out = stdout_reader.join().unwrap_or_default();
-    let err_buf = stderr_reader.join().unwrap_or_default();
+    let _ = join_with_budget(stdout_reader, Duration::from_millis(1_500));
+    let _ = join_with_budget(stderr_reader, Duration::from_millis(1_500));
+    let mut out = stdout_buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let err_buf = stderr_buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
     let truncated = out.len() > max_output;
     if truncated {
-        out.truncate(max_output);
+        let mut end = max_output;
+        while end > 0 && (out[end] & 0b1100_0000) == 0b1000_0000 {
+            end -= 1;
+        }
+        out.truncate(end);
     }
     let mut text = String::from_utf8_lossy(&out).trim().to_string();
     if truncated {
@@ -471,6 +524,14 @@ pub fn run_browser(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Ok(r) => r,
         Err(e) => return ToolExecResult::refused(format!("error: {e}")),
     };
+    if ctx.permission_mode != AgentPermissionMode::Always && ctx.approve_bash.is_none() {
+        return ToolExecResult::refused("error: browser action denied");
+    }
+    let Some(bin) = resolve_binary("SELT_AGENT_BROWSER_BIN", "agent-browser") else {
+        return ToolExecResult::refused(
+            "error: 'agent-browser' CLI is not installed on PATH (set SELT_AGENT_BROWSER_BIN or install agent-browser)",
+        );
+    };
     if ctx.permission_mode != AgentPermissionMode::Always {
         let summary = format!("browser {}", input["action"].as_str().unwrap_or(""));
         let approved = ctx
@@ -481,11 +542,6 @@ pub fn run_browser(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             return ToolExecResult::refused("error: browser action denied");
         }
     }
-    let Some(bin) = resolve_binary("SELT_AGENT_BROWSER_BIN", "agent-browser") else {
-        return ToolExecResult::refused(
-            "error: 'agent-browser' CLI is not installed on PATH (set SELT_AGENT_BROWSER_BIN or install agent-browser)",
-        );
-    };
     let session = format!("selt-{}", std::process::id());
     let args = build_browser_cli_args(&req, &session);
     run_bounded_cli(
@@ -496,4 +552,30 @@ pub fn run_browser(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         BROWSER_OUTPUT_BYTES,
         &ctx.cancel,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_cli_preserves_output_when_background_child_holds_pipes_open() {
+        let cancel = AtomicBool::new(false);
+        let args = vec![
+            "-c".to_string(),
+            "printf 'captured-before-daemon\\n'; (sleep 2) &".to_string(),
+        ];
+        let res = run_bounded_cli(
+            std::path::Path::new("/bin/sh"),
+            &args,
+            &std::env::temp_dir(),
+            5_000,
+            4096,
+            &cancel,
+        );
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.content, "captured-before-daemon");
+    }
 }

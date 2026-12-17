@@ -13,7 +13,7 @@ use ureq::Agent;
 use crate::providers::{ProviderId, ProviderProtocol, SUPPORTED_PROVIDERS, provider_protocol};
 
 pub const RATE_CATALOG_URL: &str = "https://models.dev/api.json";
-const RATE_CATALOG_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
+const RATE_CATALOG_BODY_CAP_BYTES: usize = 16 * 1024 * 1024;
 const ONE_MILLION: f64 = 1_000_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -102,6 +102,7 @@ pub fn context_catalog_key(provider: ProviderId, model: &str) -> String {
 fn catalog_provider_id(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::OpenAiCodex | ProviderId::GithubCopilot => "openai",
+        ProviderId::OpenCodeZen => "opencode",
         other => other.as_str(),
     }
 }
@@ -415,5 +416,32 @@ mod tests {
         );
         assert_eq!(unknown.usd, None);
         assert!(unknown.unknown_fields.contains(&"input".to_string()));
+    }
+
+    #[test]
+    fn opencode_zen_maps_to_opencode_provider_rates() {
+        let fixture = json!({
+            "version": "2026-12",
+            "opencode": {
+                "models": {
+                    "gpt-6.1-sol": {
+                        "reasoning": true,
+                        "limit": { "context": 1050000 },
+                        "cost": { "input": 2.0, "output": 8.0, "cache_read": 0.2 }
+                    }
+                }
+            }
+        });
+        let catalog = parse_models_dev_catalog(&fixture, "2026-12-17T00:00:00Z");
+        let snap = catalog
+            .rates
+            .get(&catalog_key(
+                ProviderId::OpenCodeZen,
+                "gpt-6.1-sol",
+                RateRole::Main,
+            ))
+            .expect("OpenCodeZen should resolve rates from opencode catalog entry");
+        assert_eq!(snap.rates.input, Some(2.0));
+        assert_eq!(snap.rates.output, Some(8.0));
     }
 }

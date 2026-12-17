@@ -25,15 +25,16 @@ use selt_shared::web_preview::{
 };
 
 use crate::cef_dom::{
-    DOM_RESULT_MSG_NAME, INSTALL_INSPECT_HOVER_JS, PICK_RESULT_MSG_NAME, bgra_to_rgba_into,
-    bgra_to_rgba_rects, clamp_get_value_json,
+    DOM_RESULT_MSG_NAME, INSTALL_INSPECT_HOVER_JS, PICK_RESULT_MSG_NAME, clamp_get_value_json,
 };
-use crate::cef_requests::{SeltRequestHandler, validate_navigation_url};
-use crate::cef_state::{CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX, PendingClick, SharedState};
+use crate::cef_requests::{create_request_handler, validate_navigation_url};
+use crate::cef_state::{
+    CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX, MAX_TRACKED_DIRTY_RECTS, PendingClick, SharedState,
+};
 
 wrap_render_handler! {
     struct SeltRenderHandler {
-        preview_id: String,
+        preview_id: Arc<str>,
         browser_gen: u64,
         shared: Arc<Mutex<SharedState>>,
     }
@@ -47,7 +48,7 @@ wrap_render_handler! {
                 .shared
                 .lock()
                 .ok()
-                .and_then(|s| s.sessions.get(&self.preview_id).map(|sess| sess.effective_dimensions()))
+                .and_then(|s| s.sessions.get(self.preview_id.as_ref()).map(|sess| sess.effective_dimensions()))
                 .unwrap_or_else(|| WebPreviewViewport::Desktop.dimensions());
             rect.x = 0;
             rect.y = 0;
@@ -68,7 +69,7 @@ wrap_render_handler! {
                 .lock()
                 .ok()
                 .and_then(|s| {
-                    s.sessions.get(&self.preview_id).map(|sess| {
+                    s.sessions.get(self.preview_id.as_ref()).map(|sess| {
                         let (w, h) = sess.effective_dimensions();
                         (w, h, sess.device_scale_factor)
                     })
@@ -112,54 +113,40 @@ wrap_render_handler! {
             let Ok(mut shared) = self.shared.lock() else {
                 return;
             };
-            if let Some(sess) = shared.sessions.get_mut(&self.preview_id)
-                && sess.browser_gen == self.browser_gen
-            {
-                let same_size = sess.frame_w == w
-                    && sess.frame_h == h
-                    && sess.latest_rgba.len() == len;
-                let mut clamped_rects: Vec<[u32; 4]> = Vec::new();
-                let mut dirty_area: u64 = 0;
-                if same_size && let Some(rects) = dirty_rects {
-                    for r in rects {
-                        let x0 = r.x.max(0) as u32;
-                        let y0 = r.y.max(0) as u32;
-                        let x1 = r.x.saturating_add(r.width).max(0) as u32;
-                        let y1 = r.y.saturating_add(r.height).max(0) as u32;
-                        let x0 = x0.min(w);
-                        let y0 = y0.min(h);
-                        let x1 = x1.min(w);
-                        let y1 = y1.min(h);
-                        if x1 > x0 && y1 > y0 {
-                            let rw = x1 - x0;
-                            let rh = y1 - y0;
-                            dirty_area = dirty_area.saturating_add(rw as u64 * rh as u64);
-                            clamped_rects.push([x0, y0, rw, rh]);
+            let mut clamped = [[0u32; 4]; MAX_TRACKED_DIRTY_RECTS];
+            let mut clamped_len = 0usize;
+            let mut overflowed = false;
+            if let Some(rects) = dirty_rects {
+                for r in rects {
+                    let x0 = (r.x.max(0) as u32).min(w);
+                    let y0 = (r.y.max(0) as u32).min(h);
+                    let x1 = (r.x.saturating_add(r.width).max(0) as u32).min(w);
+                    let y1 = (r.y.saturating_add(r.height).max(0) as u32).min(h);
+                    if x1 > x0 && y1 > y0 {
+                        if clamped_len < MAX_TRACKED_DIRTY_RECTS {
+                            clamped[clamped_len] = [x0, y0, x1 - x0, y1 - y0];
+                            clamped_len += 1;
+                        } else {
+                            overflowed = true;
+                            break;
                         }
                     }
                 }
-                let total_area = (w as u64).saturating_mul(h as u64);
-                let do_partial = same_size
-                    && !clamped_rects.is_empty()
-                    && total_area > 0
-                    && dirty_area.saturating_mul(100) < total_area.saturating_mul(50);
-
-                if do_partial {
-                    bgra_to_rgba_rects(bgra, w, h, &clamped_rects, &mut sess.latest_rgba);
-                    if sess.pending_dirty_rects.len() + clamped_rects.len() <= 16 {
-                        sess.pending_dirty_rects.extend(clamped_rects);
-                    } else {
-                        sess.full_frame_dirty = true;
-                        sess.pending_dirty_rects.clear();
-                    }
-                } else {
-                    bgra_to_rgba_into(bgra, &mut sess.latest_rgba);
-                    sess.frame_w = w;
-                    sess.frame_h = h;
-                    sess.full_frame_dirty = true;
-                    sess.pending_dirty_rects.clear();
-                }
-                sess.frame_dirty = true;
+            }
+            let rect_slice = if overflowed {
+                &[][..]
+            } else {
+                &clamped[..clamped_len]
+            };
+            let same_size = if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                && sess.browser_gen == self.browser_gen
+            {
+                Some(sess.record_bgra_paint(bgra, w, h, rect_slice))
+            } else {
+                None
+            };
+            if let Some(same_size) = same_size {
+                shared.note_paint();
                 shared.flush_dirty_frame(&self.preview_id, !same_size);
             }
         }
@@ -168,7 +155,7 @@ wrap_render_handler! {
 
 wrap_load_handler! {
     struct SeltLoadHandler {
-        preview_id: String,
+        preview_id: Arc<str>,
         browser_gen: u64,
         shared: Arc<Mutex<SharedState>>,
     }
@@ -205,7 +192,8 @@ wrap_load_handler! {
             let mut need_install_hover_js = false;
             if let Ok(mut guard) = self.shared.lock() {
                 let shared = &mut *guard;
-                if let Some(sess) = shared.sessions.get_mut(&self.preview_id)
+                shared.note_activity();
+                if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
                     && sess.browser_gen == self.browser_gen
                 {
                     if let Some(u) = live_url {
@@ -229,7 +217,7 @@ wrap_load_handler! {
                     sess.can_go_back = can_go_back != 0;
                     sess.can_go_forward = can_go_forward != 0;
                     let ev = BrowserEngineEvent::Navigated {
-                        preview_id: self.preview_id.clone(),
+                        preview_id: self.preview_id.to_string(),
                         url: sess.url.clone(),
                         title: sess.title.clone(),
                         loading,
@@ -244,9 +232,7 @@ wrap_load_handler! {
                             need_install_hover_js = true;
                         }
                         // `WebPreviewManager` clears `awaiting_nav_frame` only on a `Frame` arriving after `!loading`.
-                        sess.frame_dirty = !sess.latest_rgba.is_empty();
-                        sess.full_frame_dirty = true;
-                        if !shared.flush_dirty_frame(&self.preview_id, true) {
+                        if !shared.republish_current_frame(&self.preview_id) {
                             need_invalidate = true;
                         }
                     }
@@ -289,9 +275,10 @@ wrap_load_handler! {
 
             if let Ok(mut guard) = self.shared.lock() {
                 let shared = &mut *guard;
+                shared.note_activity();
                 let matches_gen = shared
                     .sessions
-                    .get(&self.preview_id)
+                    .get(self.preview_id.as_ref())
                     .is_some_and(|sess| sess.browser_gen == self.browser_gen);
                 if !matches_gen {
                     return;
@@ -302,10 +289,10 @@ wrap_load_handler! {
                     &err_msg,
                     failed.as_deref(),
                 );
-                if let Some(sess) = shared.sessions.get_mut(&self.preview_id) {
+                if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref()) {
                     sess.loading = false;
                     let ev = BrowserEngineEvent::Navigated {
-                        preview_id: self.preview_id.clone(),
+                        preview_id: self.preview_id.to_string(),
                         url: sess.url.clone(),
                         title: sess.title.clone(),
                         loading: false,
@@ -313,8 +300,7 @@ wrap_load_handler! {
                         can_go_forward: sess.can_go_forward,
                     };
                     let _ = shared.emitter.send(Some(ev));
-                    sess.frame_dirty = !sess.latest_rgba.is_empty();
-                    shared.flush_dirty_frame(&self.preview_id, true);
+                    shared.republish_current_frame(&self.preview_id);
                 }
             }
         }
@@ -323,7 +309,7 @@ wrap_load_handler! {
 
 wrap_display_handler! {
     struct SeltDisplayHandler {
-        preview_id: String,
+        preview_id: Arc<str>,
         browser_gen: u64,
         shared: Arc<Mutex<SharedState>>,
     }
@@ -342,10 +328,11 @@ wrap_display_handler! {
                 return;
             };
             if let Ok(mut shared) = self.shared.lock()
-                && let Some(sess) = shared.sessions.get_mut(&self.preview_id)
+                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
                 && sess.browser_gen == self.browser_gen
             {
                 sess.url = url;
+                shared.note_activity();
             }
         }
 
@@ -359,14 +346,14 @@ wrap_display_handler! {
                 160,
             );
             if let Ok(mut shared) = self.shared.lock()
-                && let Some(sess) = shared.sessions.get_mut(&self.preview_id)
+                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
                 && sess.browser_gen == self.browser_gen
                 && sess.title != next_title
             {
                 sess.title = next_title.clone();
                 if !sess.loading {
                     let ev = BrowserEngineEvent::Navigated {
-                        preview_id: self.preview_id.clone(),
+                        preview_id: self.preview_id.to_string(),
                         url: sess.url.clone(),
                         title: next_title,
                         loading: sess.loading,
@@ -375,6 +362,7 @@ wrap_display_handler! {
                     };
                     let _ = shared.emitter.send(Some(ev));
                 }
+                shared.note_activity();
             }
         }
 
@@ -402,13 +390,13 @@ wrap_display_handler! {
             if let Ok(shared) = self.shared.lock() {
                 if !shared
                     .sessions
-                    .get(&self.preview_id)
+                    .get(self.preview_id.as_ref())
                     .is_some_and(|sess| sess.browser_gen == self.browser_gen)
                 {
                     return 0;
                 }
                 shared.emit(BrowserEngineEvent::ConsoleLog {
-                    preview_id: self.preview_id.clone(),
+                    preview_id: self.preview_id.to_string(),
                     level: level_name.to_string(),
                     line: format_preview_console_log_line(level_name, &msg),
                 });
@@ -432,7 +420,7 @@ wrap_display_handler! {
 
 wrap_life_span_handler! {
     struct SeltLifeSpanHandler {
-        preview_id: String,
+        preview_id: Arc<str>,
         browser_gen: u64,
         shared: Arc<Mutex<SharedState>>,
     }
@@ -470,12 +458,16 @@ wrap_life_span_handler! {
             };
             let b = browser.clone();
             let mut is_stale = false;
-            let pending_url = if let Ok(mut shared) = self.shared.lock()
-                && let Some(sess) = shared.sessions.get_mut(&self.preview_id)
-            {
-                if sess.browser_gen == self.browser_gen {
-                    sess.browser = Some(b.clone());
-                    sess.pending_url.take()
+            let pending_url = if let Ok(mut shared) = self.shared.lock() {
+                shared.note_activity();
+                if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref()) {
+                    if sess.browser_gen == self.browser_gen {
+                        sess.browser = Some(b.clone());
+                        sess.pending_url.take()
+                    } else {
+                        is_stale = true;
+                        None
+                    }
                 } else {
                     is_stale = true;
                     None
@@ -503,11 +495,12 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             if let Ok(mut shared) = self.shared.lock()
-                && let Some(sess) = shared.sessions.get_mut(&self.preview_id)
+                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
                 && sess.browser_gen == self.browser_gen
             {
                 sess.closed = true;
                 sess.browser = None;
+                shared.note_activity();
             }
         }
     }
@@ -588,63 +581,57 @@ wrap_download_handler! {
     }
 }
 
+#[derive(Clone)]
+struct SeltClientHandlers {
+    render: RenderHandler,
+    load: LoadHandler,
+    display: DisplayHandler,
+    request: RequestHandler,
+    life_span: LifeSpanHandler,
+    jsdialog: JsdialogHandler,
+    dialog: DialogHandler,
+    download: DownloadHandler,
+}
+
 wrap_client! {
     pub(crate) struct SeltClient {
-        preview_id: String,
+        preview_id: Arc<str>,
         browser_gen: u64,
         shared: Arc<Mutex<SharedState>>,
+        handlers: SeltClientHandlers,
     }
 
     impl Client {
         fn render_handler(&self) -> Option<RenderHandler> {
-            Some(SeltRenderHandler::new(
-                self.preview_id.clone(),
-                self.browser_gen,
-                Arc::clone(&self.shared),
-            ))
+            Some(self.handlers.render.clone())
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(SeltLoadHandler::new(
-                self.preview_id.clone(),
-                self.browser_gen,
-                Arc::clone(&self.shared),
-            ))
+            Some(self.handlers.load.clone())
         }
 
         fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(SeltDisplayHandler::new(
-                self.preview_id.clone(),
-                self.browser_gen,
-                Arc::clone(&self.shared),
-            ))
+            Some(self.handlers.display.clone())
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(SeltRequestHandler::new(
-                self.preview_id.clone(),
-                Arc::clone(&self.shared),
-            ))
+            Some(self.handlers.request.clone())
         }
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(SeltLifeSpanHandler::new(
-                self.preview_id.clone(),
-                self.browser_gen,
-                Arc::clone(&self.shared),
-            ))
+            Some(self.handlers.life_span.clone())
         }
 
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
-            Some(SeltJsdialogHandler::new())
+            Some(self.handlers.jsdialog.clone())
         }
 
         fn dialog_handler(&self) -> Option<DialogHandler> {
-            Some(SeltDialogHandler::new())
+            Some(self.handlers.dialog.clone())
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
-            Some(SeltDownloadHandler::new())
+            Some(self.handlers.download.clone())
         }
 
         fn on_process_message_received(
@@ -674,14 +661,15 @@ wrap_client! {
                     && parsed["ok"].as_bool().unwrap_or(false)
                     && let Ok(element) =
                         serde_json::from_value::<WebPreviewPickedElement>(parsed["element"].clone())
-                    && let Ok(shared) = self.shared.lock()
+                    && let Ok(mut shared) = self.shared.lock()
                     && shared
                         .sessions
-                        .get(&self.preview_id)
+                        .get(self.preview_id.as_ref())
                         .is_some_and(|s| s.browser_gen == self.browser_gen)
                 {
+                    shared.note_activity();
                     shared.emit(BrowserEngineEvent::Picked {
-                        preview_id: self.preview_id.clone(),
+                        preview_id: self.preview_id.to_string(),
                         element,
                     });
                 }
@@ -714,11 +702,12 @@ wrap_client! {
             };
             if !shared
                 .sessions
-                .get(&self.preview_id)
+                .get(self.preview_id.as_ref())
                 .is_some_and(|s| s.browser_gen == self.browser_gen)
             {
                 return 1;
             }
+            shared.note_activity();
             if req_id.starts_with("__wait_probe__:") {
                 shared.wait_probe_results.insert(req_id, (ok, data, err));
                 return 1;
@@ -734,7 +723,7 @@ wrap_client! {
             if ok && entry.action_kind == "click" {
                 let loading = shared
                     .sessions
-                    .get(&self.preview_id)
+                    .get(self.preview_id.as_ref())
                     .is_some_and(|s| s.loading);
                 let now = Instant::now();
                 entry.ok = true;
@@ -759,4 +748,27 @@ wrap_client! {
             1
         }
     }
+}
+
+pub(crate) fn create_selt_client(
+    preview_id: String,
+    browser_gen: u64,
+    shared: Arc<Mutex<SharedState>>,
+) -> Client {
+    let preview_id: Arc<str> = Arc::from(preview_id);
+    let handlers = SeltClientHandlers {
+        render: SeltRenderHandler::new(Arc::clone(&preview_id), browser_gen, Arc::clone(&shared)),
+        load: SeltLoadHandler::new(Arc::clone(&preview_id), browser_gen, Arc::clone(&shared)),
+        display: SeltDisplayHandler::new(Arc::clone(&preview_id), browser_gen, Arc::clone(&shared)),
+        request: create_request_handler(Arc::clone(&preview_id), Arc::clone(&shared)),
+        life_span: SeltLifeSpanHandler::new(
+            Arc::clone(&preview_id),
+            browser_gen,
+            Arc::clone(&shared),
+        ),
+        jsdialog: SeltJsdialogHandler::new(),
+        dialog: SeltDialogHandler::new(),
+        download: SeltDownloadHandler::new(),
+    };
+    SeltClient::new(preview_id, browser_gen, shared, handlers)
 }

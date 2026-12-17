@@ -189,10 +189,10 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Strip leftover PI_* host environment variables.
+    // Strip leftover PI_* host environment variables and handoff initial prompt.
     for (k, _) in std::env::vars_os() {
         let ks = k.to_string_lossy();
-        if ks.starts_with("PI_") {
+        if ks.starts_with("PI_") || ks == "SELT_INITIAL_PROMPT" {
             cmd.env_remove(&k);
         }
     }

@@ -284,35 +284,47 @@ fn category_bits(val: i32) -> (u8, u16) {
     (cat, vbits)
 }
 
-fn fdct_8x8(input: &[f32; 64]) -> [f32; 64] {
-    use std::f32::consts::FRAC_PI_8;
-    let c = |n: usize| -> f32 {
-        if n == 0 {
-            core::f32::consts::FRAC_1_SQRT_2
-        } else {
-            1.0
+fn fdct_cos_table() -> &'static [[f32; 8]; 8] {
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_8};
+    use std::sync::OnceLock;
+
+    static TABLE: OnceLock<[[f32; 8]; 8]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [[0.0f32; 8]; 8];
+        for (u, row) in table.iter_mut().enumerate() {
+            let scale = 0.5 * if u == 0 { FRAC_1_SQRT_2 } else { 1.0 };
+            for (x, cell) in row.iter_mut().enumerate() {
+                let angle = ((2 * x + 1) * u) as f32 * (FRAC_PI_8 * 0.5);
+                *cell = scale * angle.cos();
+            }
         }
-    };
+        table
+    })
+}
+
+fn fdct_8x8(input: &[f32; 64]) -> [f32; 64] {
+    let cos = fdct_cos_table();
     let mut temp = [0.0f32; 64];
     for row in 0..8 {
+        let row_base = row * 8;
         for u in 0..8 {
+            let cu = &cos[u];
             let mut sum = 0.0f32;
             for x in 0..8 {
-                let angle = ((2 * x + 1) * u) as f32 * (FRAC_PI_8 * 0.5);
-                sum += input[row * 8 + x] * angle.cos();
+                sum += input[row_base + x] * cu[x];
             }
-            temp[row * 8 + u] = 0.5 * c(u) * sum;
+            temp[row_base + u] = sum;
         }
     }
     let mut out = [0.0f32; 64];
     for col in 0..8 {
         for v in 0..8 {
+            let cv = &cos[v];
             let mut sum = 0.0f32;
             for y in 0..8 {
-                let angle = ((2 * y + 1) * v) as f32 * (FRAC_PI_8 * 0.5);
-                sum += temp[y * 8 + col] * angle.cos();
+                sum += temp[y * 8 + col] * cv[y];
             }
-            out[v * 8 + col] = 0.5 * c(v) * sum;
+            out[v * 8 + col] = sum;
         }
     }
     out

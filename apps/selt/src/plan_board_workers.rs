@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selt_runtime::plan_board::{
@@ -52,15 +53,6 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn utc_hm_and_day(now_ms: u64) -> (u8, u8, u32) {
-    let secs = now_ms / 1_000;
-    let day = (secs / 86_400) as u32;
-    let sod = secs % 86_400;
-    let hour = (sod / 3_600) as u8;
-    let minute = ((sod % 3_600) / 60) as u8;
-    (hour, minute, day)
 }
 
 impl AppState {
@@ -265,8 +257,14 @@ impl AppState {
 
         if !self.plan_board_ui.markers_swept {
             self.plan_board_ui.markers_swept = true;
-            if let Some(dir) = self.terminals.events_dir() {
-                SubagentHost::sweep_stale_markers(dir);
+            if let Some(dir) = self.terminals.events_dir().cloned() {
+                if self.bg_wake.is_some() {
+                    std::thread::spawn(move || {
+                        SubagentHost::sweep_stale_markers(&dir);
+                    });
+                } else {
+                    SubagentHost::sweep_stale_markers(&dir);
+                }
             }
         }
 
@@ -286,17 +284,43 @@ impl AppState {
             changed = true;
         }
 
-        let poll_approvals = self
-            .plan_board_ui
-            .last_approval_poll
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+        if let Some(rx) = &self.plan_board_ui.bg_approvals_rx {
+            match rx.try_recv() {
+                Ok(next) => {
+                    self.plan_board_ui.bg_approvals_rx = None;
+                    if next != self.plan_board_ui.pending_approvals {
+                        self.plan_board_ui.pending_approvals = next;
+                        changed = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.plan_board_ui.bg_approvals_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let poll_approvals = self.plan_board_ui.bg_approvals_rx.is_none()
+            && self
+                .plan_board_ui
+                .last_approval_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
         if poll_approvals {
             self.plan_board_ui.last_approval_poll = Some(Instant::now());
-            if let Some(dir) = self.terminals.events_dir() {
-                let next = list_pending_approvals(dir, None);
-                if next != self.plan_board_ui.pending_approvals {
-                    self.plan_board_ui.pending_approvals = next;
-                    changed = true;
+            if let Some(dir) = self.terminals.events_dir().cloned() {
+                if let Some(wake) = self.bg_wake.clone() {
+                    let (tx, rx) = mpsc::channel();
+                    self.plan_board_ui.bg_approvals_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let next = list_pending_approvals(&dir, None);
+                        let _ = tx.send(next);
+                        wake();
+                    });
+                } else {
+                    let next = list_pending_approvals(&dir, None);
+                    if next != self.plan_board_ui.pending_approvals {
+                        self.plan_board_ui.pending_approvals = next;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -308,10 +332,13 @@ impl AppState {
         if poll_sched && self.plan_board_ui.scheduler.scheduled_count() > 0 {
             self.plan_board_ui.last_schedule_poll = Some(Instant::now());
             let now = now_ms();
-            let (hour, minute, day) = utc_hm_and_day(now);
+            let (hour, minute, day) = selt_runtime::scheduler::local_hm_and_day(now);
             if self.poll_scheduled_plan_tasks_at(now, hour, minute, day) > 0 {
                 changed = true;
             }
+        }
+        if self.poll_scheduled_tasks() {
+            changed = true;
         }
 
         if self.poll_worldlines_background() {

@@ -13,31 +13,39 @@ pub use protocol::{
     read_rpc_message, uri_to_rel_path,
 };
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, BufReader, Write};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::terminal::sanitize_child_env;
-use protocol::{PendingMethod, parse_completions, parse_diagnostics, parse_hover, parse_locations};
+use protocol::{
+    PendingMethod, RpcReadError, parse_completions, parse_diagnostics, parse_hover,
+    parse_locations, read_rpc_message_checked,
+};
+
+const LSP_STDIN_QUEUE_CAP: usize = 256;
+const LSP_RETRY_QUEUE_CAP: usize = 1024;
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct LspClient {
-    child: Child,
-    stdin: ChildStdin,
+    child: Option<Child>,
+    stdin_tx: Option<SyncSender<Vec<u8>>>,
+    _writer: Option<JoinHandle<()>>,
     rx: Receiver<Value>,
-    _reader: JoinHandle<()>,
+    _reader: Option<JoinHandle<()>>,
     root_path: PathBuf,
     next_id: u64,
     pending: HashMap<u64, PendingMethod>,
     pending_outbound: Vec<Value>,
+    retry_outbound: VecDeque<Vec<u8>>,
     initialized: bool,
     shut_down: bool,
 }
@@ -69,32 +77,59 @@ impl LspClient {
             .take()
             .ok_or_else(|| io::Error::other("missing LSP stdout"))?;
 
-        let (tx, rx) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let mut buf = BufReader::new(stdout);
-            while let Ok(Some(msg)) = read_rpc_message(&mut buf) {
-                if tx.send(msg).is_err() {
-                    break;
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Vec<u8>>(LSP_STDIN_QUEUE_CAP);
+        let writer = std::thread::Builder::new()
+            .name("selt-lsp-stdin".into())
+            .spawn(move || {
+                let mut writer = BufWriter::new(stdin);
+                while let Ok(bytes) = stdin_rx.recv() {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
                 }
+            })?;
+
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::Builder::new()
+            .name("selt-lsp-stdout".into())
+            .spawn(move || {
+                let mut buf = BufReader::new(stdout);
+                loop {
+                    match read_rpc_message_checked(&mut buf) {
+                        Ok(Some(msg)) => {
+                            if tx.send(msg).is_err() {
+                                break;
+                            }
+                            if let Some(cb) = &wake {
+                                cb();
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(RpcReadError::MalformedJson(_)) => {
+                            // Full `Content-Length` body was already consumed; stream framing
+                            // remains synchronized so skip only this malformed JSON frame.
+                            continue;
+                        }
+                        Err(RpcReadError::Fatal(_)) => break,
+                    }
+                }
+                let _ = tx.send(json!({ "__selt_exited": true }));
                 if let Some(cb) = &wake {
                     cb();
                 }
-            }
-            let _ = tx.send(json!({ "__selt_exited": true }));
-            if let Some(cb) = &wake {
-                cb();
-            }
-        });
+            })?;
 
         let mut client = Self {
-            child,
-            stdin,
+            child: Some(child),
+            stdin_tx: Some(stdin_tx),
+            _writer: Some(writer),
             rx,
-            _reader: reader,
+            _reader: Some(reader),
             root_path,
             next_id: 1,
             pending: HashMap::new(),
             pending_outbound: Vec::new(),
+            retry_outbound: VecDeque::new(),
             initialized: false,
             shut_down: false,
         };
@@ -102,10 +137,80 @@ impl LspClient {
         Ok(client)
     }
 
-    fn send_raw(&mut self, msg: &Value) -> io::Result<()> {
+    fn flush_retry_outbound(&mut self) -> io::Result<()> {
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
+            self.retry_outbound.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "LSP stdin is closed",
+            ));
+        };
+        while let Some(bytes) = self.retry_outbound.pop_front() {
+            match stdin_tx.try_send(bytes) {
+                Ok(()) => {}
+                Err(TrySendError::Full(bytes)) => {
+                    self.retry_outbound.push_front(bytes);
+                    return Ok(());
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.retry_outbound.clear();
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "LSP writer disconnected",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send_or_queue(&mut self, msg: &Value) {
+        if self.flush_retry_outbound().is_err() {
+            return;
+        }
         let bytes = encode_rpc_message(msg);
-        self.stdin.write_all(&bytes)?;
-        self.stdin.flush()
+        if !self.retry_outbound.is_empty() {
+            if self.retry_outbound.len() < LSP_RETRY_QUEUE_CAP {
+                self.retry_outbound.push_back(bytes);
+            }
+            return;
+        }
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
+            return;
+        };
+        if let Err(TrySendError::Full(bytes)) = stdin_tx.try_send(bytes)
+            && self.retry_outbound.len() < LSP_RETRY_QUEUE_CAP
+        {
+            self.retry_outbound.push_back(bytes);
+        }
+    }
+
+    fn send_raw(&mut self, msg: &Value) -> io::Result<()> {
+        self.flush_retry_outbound()?;
+        if !self.retry_outbound.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "LSP outbound queue full",
+            ));
+        }
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "LSP stdin is closed",
+            ));
+        };
+        let bytes = encode_rpc_message(msg);
+        match stdin_tx.try_send(bytes) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "LSP outbound queue full",
+            )),
+            Err(TrySendError::Disconnected(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "LSP writer disconnected",
+            )),
+        }
     }
 
     fn send_after_init(&mut self, msg: Value) -> io::Result<()> {
@@ -254,6 +359,7 @@ impl LspClient {
     }
 
     pub fn poll_events(&mut self) -> Vec<LspEvent> {
+        let _ = self.flush_retry_outbound();
         let mut events = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             if msg.get("__selt_exited").and_then(Value::as_bool) == Some(true) {
@@ -261,6 +367,57 @@ impl LspClient {
                 continue;
             }
             if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                if let Some(req_id) = msg.get("id") {
+                    // Server-to-client request: respond cleanly so servers like
+                    // rust-analyzer / gopls / pyright never stall waiting for an answer.
+                    let reply = match method {
+                        "workspace/configuration" => {
+                            let count = msg
+                                .get("params")
+                                .and_then(|p| p.get("items"))
+                                .and_then(Value::as_array)
+                                .map_or(0, Vec::len);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": vec![Value::Null; count]
+                            })
+                        }
+                        "client/registerCapability"
+                        | "client/unregisterCapability"
+                        | "window/workDoneProgress/create"
+                        | "window/showMessageRequest"
+                        | "workspace/semanticTokens/refresh"
+                        | "workspace/inlayHint/refresh"
+                        | "workspace/codeLens/refresh"
+                        | "workspace/diagnostic/refresh" => {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": null
+                            })
+                        }
+                        "workspace/applyEdit" => {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": { "applied": false }
+                            })
+                        }
+                        _ => {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!("Method not supported: {method}")
+                                }
+                            })
+                        }
+                    };
+                    self.send_or_queue(&reply);
+                    continue;
+                }
                 if method == "textDocument/publishDiagnostics"
                     && let Some(params) = msg.get("params")
                     && let Some(uri) = params.get("uri").and_then(Value::as_str)
@@ -278,14 +435,14 @@ impl LspClient {
                 match kind {
                     PendingMethod::Initialize => {
                         self.initialized = true;
-                        let _ = self.send_raw(&json!({
+                        self.send_or_queue(&json!({
                             "jsonrpc": "2.0",
                             "method": "initialized",
                             "params": {}
                         }));
                         let queued = std::mem::take(&mut self.pending_outbound);
                         for outbound in queued {
-                            let _ = self.send_raw(&outbound);
+                            self.send_or_queue(&outbound);
                         }
                     }
                     PendingMethod::Hover => {
@@ -329,20 +486,46 @@ impl LspClient {
             "method": "exit",
             "params": null
         }));
+        self.stdin_tx.take();
 
-        let deadline = Instant::now() + Duration::from_millis(100);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let writer = self._writer.take();
+        let reader = self._reader.take();
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        let child_pid = child.id();
+        let spawn_res = std::thread::Builder::new()
+            .name("selt-lsp-reaper".into())
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(120);
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        drop(writer);
+                        drop(reader);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                _ => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(writer);
+                drop(reader);
+            });
+        if spawn_res.is_err() {
+            #[cfg(unix)]
+            if let Ok(pid) = libc::pid_t::try_from(child_pid)
+                && pid > 0
+            {
+                // SAFETY: `child_pid` is the live child PID spawned by this client.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
                 }
             }
+            #[cfg(not(unix))]
+            let _ = child_pid;
         }
     }
 }
@@ -640,5 +823,264 @@ while True:
         client.shutdown();
 
         let _ = std::fs::remove_dir_all(&canonical);
+    }
+
+    #[test]
+    fn lsp_client_answers_server_requests_and_survives_malformed_frame() {
+        let root = std::env::temp_dir().join(format!("selt-lsp-req-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        let file_path = canonical.join("lib.rs");
+        std::fs::write(&file_path, "pub fn hi() {}\n").unwrap();
+
+        let py_script = r#"
+import sys, json
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8').strip()
+        if not s:
+            break
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    if length is None:
+        return None
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('utf-8') + data)
+    sys.stdout.buffer.flush()
+
+def send_raw(data):
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('utf-8') + data)
+    sys.stdout.buffer.flush()
+
+seen_replies = {}
+pending_hover_id = None
+
+def maybe_reply_hover():
+    global pending_hover_id
+    if pending_hover_id is not None and len(seen_replies) == 3:
+        send_msg({"jsonrpc": "2.0", "id": pending_hover_id, "result": {"contents": "ok-after-server-reqs"}})
+        pending_hover_id = None
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get('method')
+    if method is None and 'id' in msg:
+        rid = msg['id']
+        if rid == 101:
+            assert 'result' in msg, f"bad progress reply: {msg}"
+            seen_replies[101] = True
+        elif rid == 102:
+            assert msg['result'] == [None, None], f"bad config reply: {msg}"
+            seen_replies[102] = True
+        elif rid == 103:
+            assert 'result' in msg, f"bad register reply: {msg}"
+            seen_replies[103] = True
+        maybe_reply_hover()
+    elif method == 'initialize':
+        send_msg({"jsonrpc": "2.0", "id": msg['id'], "result": {"capabilities": {}}})
+    elif method == 'initialized':
+        # Inject one malformed JSON frame first; client reader must survive it.
+        send_raw(b"{not valid json")
+        # Send server-to-client requests and require valid replies before answering hover.
+        send_msg({"jsonrpc": "2.0", "id": 101, "method": "window/workDoneProgress/create", "params": {"token": "t1"}})
+        send_msg({"jsonrpc": "2.0", "id": 102, "method": "workspace/configuration", "params": {"items": [{"section": "rust"}, {"section": "cargo"}]}})
+        send_msg({"jsonrpc": "2.0", "id": 103, "method": "client/registerCapability", "params": {"registrations": []}})
+    elif method == 'textDocument/hover':
+        pending_hover_id = msg['id']
+        maybe_reply_hover()
+    elif method == 'shutdown':
+        send_msg({"jsonrpc": "2.0", "id": msg['id'], "result": None})
+        break
+"#;
+
+        let cfg = LspServerConfig {
+            language_id: "rust",
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), py_script.into()],
+        };
+        let mut client = LspClient::start(&cfg, canonical.clone(), None).unwrap();
+        let hover_id = client.request_hover(&file_path, 0, 0).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got_hover = false;
+        while Instant::now() < deadline && !got_hover {
+            for ev in client.poll_events() {
+                if let LspEvent::Hover { request_id, text } = ev
+                    && request_id == hover_id
+                {
+                    assert_eq!(text.as_deref(), Some("ok-after-server-reqs"));
+                    got_hover = true;
+                }
+            }
+            if !got_hover {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        assert!(
+            got_hover,
+            "expected hover after server-to-client requests and malformed frame"
+        );
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&canonical);
+    }
+
+    #[test]
+    fn rpc_reader_distinguishes_malformed_json_from_fatal_oversized_or_missing_header() {
+        // Malformed JSON after valid Content-Length consumes the exact frame, leaving the next frame intact.
+        let bad_body = b"{broken";
+        let good_msg = json!({"jsonrpc": "2.0", "id": 7, "result": null});
+        let mut stream = format!("Content-Length: {}\r\n\r\n", bad_body.len()).into_bytes();
+        stream.extend_from_slice(bad_body);
+        stream.extend_from_slice(&encode_rpc_message(&good_msg));
+
+        let mut cursor = Cursor::new(stream);
+        assert!(matches!(
+            read_rpc_message_checked(&mut cursor),
+            Err(RpcReadError::MalformedJson(_))
+        ));
+        assert_eq!(
+            read_rpc_message_checked(&mut cursor).unwrap(),
+            Some(good_msg)
+        );
+
+        // Oversized frame (> 64 MiB) is fatal immediately without consuming its body.
+        let oversized = format!(
+            "Content-Length: {}\r\n\r\nUNCONSUMED_BODY",
+            protocol::MAX_LSP_MESSAGE_BYTES + 1
+        );
+        let mut over_cursor = Cursor::new(oversized.into_bytes());
+        assert!(matches!(
+            read_rpc_message_checked(&mut over_cursor),
+            Err(RpcReadError::Fatal(_))
+        ));
+
+        // Missing Content-Length header is fatal.
+        let mut missing_cursor = Cursor::new(b"X-Other: 1\r\n\r\n{}".to_vec());
+        assert!(matches!(
+            read_rpc_message_checked(&mut missing_cursor),
+            Err(RpcReadError::Fatal(_))
+        ));
+    }
+
+    #[test]
+    fn lsp_client_exits_cleanly_on_oversized_frame_instead_of_desyncing() {
+        let root = std::env::temp_dir().join(format!("selt-lsp-big-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+
+        let py_script = r#"
+import sys
+# Send an oversized Content-Length header (> 64 MiB) followed by garbage without newlines.
+sys.stdout.buffer.write(b"Content-Length: 100000000\r\n\r\n" + b"X" * 4096)
+sys.stdout.buffer.flush()
+sys.stdin.buffer.read()
+"#;
+        let cfg = LspServerConfig {
+            language_id: "rust",
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), py_script.into()],
+        };
+        let mut client = LspClient::start(&cfg, canonical.clone(), None).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = false;
+        while Instant::now() < deadline && !exited {
+            if client
+                .poll_events()
+                .iter()
+                .any(|ev| matches!(ev, LspEvent::Exited))
+            {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(exited, "expected LspEvent::Exited on oversized frame");
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&canonical);
+    }
+
+    #[test]
+    fn lsp_client_queues_and_flushes_control_messages_and_replies_on_full_stdin() {
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (msg_tx, msg_rx) = mpsc::channel::<Value>();
+        // Fill the 1-slot outbound channel so every immediate try_send hits Full.
+        stdin_tx.try_send(b"sentinel".to_vec()).unwrap();
+
+        let mut pending = HashMap::new();
+        pending.insert(1, PendingMethod::Initialize);
+        let queued_open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": "file:///a.rs" } }
+        });
+
+        let mut client = LspClient {
+            child: None,
+            stdin_tx: Some(stdin_tx),
+            _writer: None,
+            rx: msg_rx,
+            _reader: None,
+            root_path: PathBuf::from("/tmp"),
+            next_id: 2,
+            pending,
+            pending_outbound: vec![queued_open],
+            retry_outbound: VecDeque::new(),
+            initialized: false,
+            shut_down: true,
+        };
+
+        // Feed initialize response + a server-to-client request while stdin_tx is full.
+        msg_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 1, "result": { "capabilities": {} } }))
+            .unwrap();
+        msg_tx
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "workspace/configuration",
+                "params": { "items": [{ "section": "rust" }] }
+            }))
+            .unwrap();
+
+        let _ = client.poll_events();
+        assert!(client.initialized);
+        // initialized + queued didOpen + server-request reply must all be buffered, not dropped.
+        assert_eq!(client.retry_outbound.len(), 3);
+
+        // Free space in stdin_tx one slot at a time and verify FIFO delivery on poll_events().
+        assert_eq!(stdin_rx.try_recv().unwrap(), b"sentinel");
+        let _ = client.poll_events();
+        assert_eq!(client.retry_outbound.len(), 2);
+        let first = read_rpc_message(&mut Cursor::new(stdin_rx.try_recv().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first["method"], "initialized");
+
+        let _ = client.poll_events();
+        assert_eq!(client.retry_outbound.len(), 1);
+        let second = read_rpc_message(&mut Cursor::new(stdin_rx.try_recv().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second["method"], "textDocument/didOpen");
+
+        let _ = client.poll_events();
+        assert!(client.retry_outbound.is_empty());
+        let third = read_rpc_message(&mut Cursor::new(stdin_rx.try_recv().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(third["id"], 99);
+        assert_eq!(third["result"], json!([null]));
     }
 }

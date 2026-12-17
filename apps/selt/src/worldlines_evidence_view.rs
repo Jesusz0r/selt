@@ -22,9 +22,13 @@ use crate::bg_ops::AsyncSearchHub;
 use crate::notifications::ToastTone;
 use crate::review_panel::{ButtonStyle, action_pill, action_pill_sized, panel_close_btn};
 use crate::theme::SeltPalette;
+use crate::worldlines_panel::WorldlineBgOutcome;
 
 impl AppState {
     pub(crate) fn start_worldline_challenge(&mut self) {
+        if self.worldlines_ui.busy_op.is_some() {
+            return;
+        }
         let Some(root) = self.active_root() else {
             self.status_message =
                 Some("Open a Git project folder before starting a challenge".into());
@@ -32,14 +36,40 @@ impl AppState {
         };
         let prompt = self.worldlines_ui.challenge_input.text.trim().to_string();
         let active_session = self.active_agent_session_bundle_dir();
-        match self
+        if let Some(wake) = self.bg_wake.clone() {
+            let ddir = self.worldlines_data_dir();
+            let (tx, rx) = mpsc::channel();
+            self.worldlines_ui.busy_op = Some("Starting A/B challenge…".into());
+            self.worldlines_ui.bg_op_rx = Some(rx);
+            self.status_message = Some("Starting A/B challenge…".into());
+            std::thread::spawn(move || {
+                let mut mgr = WorldlineManager::new(ddir);
+                let result = mgr.start_challenge(&root, &prompt, active_session.as_deref(), None);
+                let _ = tx.send(WorldlineBgOutcome::Challenge {
+                    manager: mgr,
+                    prompt,
+                    result,
+                });
+                wake();
+            });
+            return;
+        }
+        let res = self
             .worldlines
-            .start_challenge(&root, &prompt, active_session.as_deref(), None)
-        {
+            .start_challenge(&root, &prompt, active_session.as_deref(), None);
+        self.apply_start_challenge_result(&prompt, res);
+    }
+
+    fn apply_start_challenge_result(
+        &mut self,
+        prompt: &str,
+        res: Result<selt_runtime::worldlines::WorldlineComparison, String>,
+    ) {
+        match res {
             Ok(cmp) => {
                 self.worldlines_ui.challenge_input = TextEdit::new("");
                 let mut launched = 0usize;
-                let prompt_opt = (!prompt.is_empty()).then_some(prompt.as_str());
+                let prompt_opt = (!prompt.is_empty()).then_some(prompt);
                 if self.bg_wake.is_some()
                     && crate::terminal_chooser::resolve_core_agent_bin().is_some()
                 {
@@ -294,39 +324,133 @@ impl AppState {
                 }
             }
         }
-        if let Some(rx) = &self.worldlines_ui.bg_evidence_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.worldlines_ui.bg_evidence_rx = None;
-            self.worldlines_ui.evaluating_cmp = None;
-            match res {
-                Ok(verdict) => {
-                    let cid = verdict.comparison_id.clone();
-                    let _ = self.worldlines.refresh_comparison(&cid);
-                    self.worldlines_ui
-                        .evidence_by_cmp
-                        .insert(cid.clone(), verdict);
-                    self.status_message = Some(format!("Evidence evaluated for {cid}"));
+        if let Some(rx) = &self.worldlines_ui.bg_op_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.worldlines_ui.bg_op_rx = None;
+                    self.worldlines_ui.busy_op = None;
+                    if let Some(lease) = self.worldlines_ui.pending_promote_lease.take() {
+                        self.leases.release(&lease);
+                    }
+                    match outcome {
+                        WorldlineBgOutcome::Fork { manager, result } => {
+                            self.merge_worldlines_manager(manager);
+                            match result {
+                                Ok(cmp) => {
+                                    self.open_worldlines_panel();
+                                    self.status_message =
+                                        Some(format!("Forked worldline pair {}", cmp.id));
+                                }
+                                Err(err) => self.status_message = Some(err),
+                            }
+                        }
+                        WorldlineBgOutcome::Challenge {
+                            manager,
+                            prompt,
+                            result,
+                        } => {
+                            self.merge_worldlines_manager(manager);
+                            self.apply_start_challenge_result(&prompt, result);
+                        }
+                        WorldlineBgOutcome::Refresh { manager, refreshed } => {
+                            self.merge_worldlines_manager(manager);
+                            self.status_message =
+                                Some(format!("Refreshed {refreshed} worldline pair(s)"));
+                        }
+                        WorldlineBgOutcome::Promote {
+                            manager,
+                            root,
+                            cmp_id,
+                            label,
+                            result,
+                        } => {
+                            self.merge_worldlines_manager(manager);
+                            self.apply_promote_worldline_result(&root, &cmp_id, label, result);
+                        }
+                        WorldlineBgOutcome::Discard {
+                            manager,
+                            cmp_id,
+                            result,
+                        } => {
+                            self.merge_worldlines_manager(manager);
+                            self.apply_discard_worldline_result(&cmp_id, result);
+                        }
+                    }
+                    changed = true;
                 }
-                Err(err) => {
-                    self.status_message = Some(format!("Evidence evaluation failed: {err}"));
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.worldlines_ui.bg_op_rx = None;
+                    let op = self
+                        .worldlines_ui
+                        .busy_op
+                        .take()
+                        .unwrap_or_else(|| "Worldline operation".to_string());
+                    if let Some(lease) = self.worldlines_ui.pending_promote_lease.take() {
+                        self.leases.release(&lease);
+                    }
+                    let msg = format!("{op} terminated unexpectedly");
+                    self.push_toast(ToastTone::Error, msg.clone());
+                    self.status_message = Some(msg);
+                    changed = true;
                 }
             }
-            changed = true;
         }
-        if let Some(rx) = &self.worldlines_ui.bg_retention_rx
-            && let Ok(msg) = rx.try_recv()
-        {
-            self.worldlines_ui.bg_retention_rx = None;
-            if let crate::bg_ops::BgSearchResult::Retention(rep) = msg
-                && rep.pruned > 0
-            {
-                self.status_message = Some(format!(
-                    "Pruned {} old session(s) ({} KB reclaimed)",
-                    rep.pruned,
-                    rep.reclaimed_bytes / 1024
-                ));
-                changed = true;
+        if let Some(rx) = &self.worldlines_ui.bg_evidence_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.worldlines_ui.bg_evidence_rx = None;
+                    self.worldlines_ui.evaluating_cmp = None;
+                    match res {
+                        Ok(verdict) => {
+                            let cid = verdict.comparison_id.clone();
+                            let _ = self.worldlines.refresh_comparison(&cid);
+                            self.worldlines_ui
+                                .evidence_by_cmp
+                                .insert(cid.clone(), verdict);
+                            self.status_message = Some(format!("Evidence evaluated for {cid}"));
+                        }
+                        Err(err) => {
+                            self.status_message =
+                                Some(format!("Evidence evaluation failed: {err}"));
+                        }
+                    }
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.worldlines_ui.bg_evidence_rx = None;
+                    self.worldlines_ui.evaluating_cmp = None;
+                    let msg = "Evidence evaluation worker terminated unexpectedly".to_string();
+                    self.push_toast(ToastTone::Error, msg.clone());
+                    self.status_message = Some(msg);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(rx) = &self.worldlines_ui.bg_retention_rx {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    self.worldlines_ui.bg_retention_rx = None;
+                    if let crate::bg_ops::BgSearchResult::Retention(rep) = msg
+                        && rep.pruned > 0
+                    {
+                        self.status_message = Some(format!(
+                            "Pruned {} old session(s) ({} KB reclaimed)",
+                            rep.pruned,
+                            rep.reclaimed_bytes / 1024
+                        ));
+                        changed = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.worldlines_ui.bg_retention_rx = None;
+                    let msg = "Session retention worker terminated unexpectedly".to_string();
+                    self.push_toast(ToastTone::Error, msg.clone());
+                    self.status_message = Some(msg);
+                    changed = true;
+                }
             }
         }
         changed |= self.poll_mcp_test();

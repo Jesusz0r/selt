@@ -6,7 +6,7 @@ use std::os::fd::RawFd;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::util::{missing_path, open_at, read_link_at, stat_at, stat_file};
+use crate::util::{missing_path, open_at, read_link_at, sha256_digest_hex, stat_at, stat_file};
 use crate::{BUDGET_MAX_FILE_BYTES, PROMOTION_COMPONENT_MAX_BYTES, PROMOTION_PATH_MAX_BYTES};
 
 use super::capability::PromotionIdentity;
@@ -238,10 +238,7 @@ pub(crate) fn parse_promotion_expected_destination(
 }
 
 pub(crate) fn promotion_sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    sha256_digest_hex(&Sha256::digest(bytes))
 }
 
 pub(crate) fn promotion_expected_matches(
@@ -309,16 +306,24 @@ pub(crate) fn observe_promotion_leaf(
         if !before.is_file() || before.dev != identity.dev || before.ino != identity.ino {
             return Err("promotion leaf changed type or identity while opening".to_string());
         }
-        let mut bytes = Vec::new();
-        let read_limit = BUDGET_MAX_FILE_BYTES
-            .checked_add(1)
-            .ok_or("promotion file budget overflow")?;
-        (&file)
-            .take(read_limit)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("read promotion leaf failed: {error}"))?;
-        if bytes.len() as u64 > BUDGET_MAX_FILE_BYTES {
-            return Err("promotion leaf exceeds the file budget".to_string());
+        let mut hasher = Sha256::new();
+        let mut chunk = [0u8; 64 * 1024];
+        let mut total_size = 0u64;
+        loop {
+            let n = (&file)
+                .read(&mut chunk)
+                .map_err(|error| format!("read promotion leaf failed: {error}"))?;
+            if n == 0 {
+                break;
+            }
+            let n_u64 = u64::try_from(n).map_err(|_| "promotion file budget overflow")?;
+            total_size = total_size
+                .checked_add(n_u64)
+                .ok_or("promotion file budget overflow")?;
+            if total_size > BUDGET_MAX_FILE_BYTES {
+                return Err("promotion leaf exceeds the file budget".to_string());
+            }
+            hasher.update(&chunk[..n]);
         }
         let after =
             stat_file(&file).map_err(|error| format!("fstat promotion leaf failed: {error}"))?;
@@ -331,8 +336,8 @@ pub(crate) fn observe_promotion_leaf(
             identity: promotion_identity,
             state: PromotionObservedState::File {
                 mode: before.mode & 0o777,
-                size: bytes.len() as u64,
-                sha256: promotion_sha256_hex(&bytes),
+                size: total_size,
+                sha256: sha256_digest_hex(&hasher.finalize()),
             },
         }));
     }

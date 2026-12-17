@@ -4,6 +4,7 @@ use std::ffi::CString;
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::util::{
@@ -19,15 +20,17 @@ use crate::test_hooks::pause_at_hook;
 
 /// One capture leaf resolved beneath an already-open root. The retained
 /// parent descriptor prevents later ancestor swaps from redirecting reads.
+/// Sharing parent descriptors via `Arc` bounds open FDs by the number of
+/// unique directories rather than the total number of files.
 pub(crate) struct AnchoredPath {
-    pub(crate) parent: fs::File,
+    pub(crate) parent: Arc<fs::File>,
     pub(crate) leaf: CString,
     pub(crate) rel_path: String,
     pub(crate) identity: FileIdentity,
 }
 
 pub(crate) struct CaptureRoot {
-    dir: fs::File,
+    dir: Arc<fs::File>,
     display: PathBuf,
     identity: FileIdentity,
 }
@@ -35,7 +38,7 @@ pub(crate) struct CaptureRoot {
 impl CaptureRoot {
     pub(crate) fn open(root: &Path) -> Result<Self, String> {
         let display = normalize_system_alias_path(root, "capture root")?;
-        let dir = open_absolute_directory_nofollow(&display, "capture root")?;
+        let dir = Arc::new(open_absolute_directory_nofollow(&display, "capture root")?);
         let identity = stat_file(&dir).map_err(|e| format!("fstat capture root failed: {e}"))?;
         Ok(Self {
             dir,
@@ -44,65 +47,98 @@ impl CaptureRoot {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve(&self, rel_path: &str) -> Result<Option<AnchoredPath>, String> {
+        self.resolve_with_cache(rel_path, None)
+    }
+
+    pub(crate) fn resolve_cached(
+        &self,
+        rel_path: &str,
+        dir_cache: &mut HashMap<String, Arc<fs::File>>,
+    ) -> Result<Option<AnchoredPath>, String> {
+        self.resolve_with_cache(rel_path, Some(dir_cache))
+    }
+
+    fn resolve_with_cache(
+        &self,
+        rel_path: &str,
+        mut dir_cache: Option<&mut HashMap<String, Arc<fs::File>>>,
+    ) -> Result<Option<AnchoredPath>, String> {
         if !is_safe_relative(rel_path) || has_git_segment(rel_path) {
             return Err(format!("unsafe capture path: {rel_path}"));
         }
-        let mut parts = rel_path.split('/').peekable();
-        let mut parent = self
-            .dir
-            .try_clone()
-            .map_err(|e| format!("clone capture root failed: {e}"))?;
-        while let Some(part) = parts.next() {
-            let name = CString::new(part)
-                .map_err(|_| format!("capture path contains a NUL byte: {rel_path}"))?;
-            if parts.peek().is_none() {
-                let identity = match stat_at(parent.as_raw_fd(), &name) {
-                    Ok(identity) => identity,
-                    Err(error) if missing_path(&error) => return Ok(None),
-                    Err(error) => return Err(format!("stat failed for {rel_path}: {error}")),
+        let (dir_rel, leaf_str) = match rel_path.rsplit_once('/') {
+            Some((dir, leaf)) => (dir, leaf),
+            None => ("", rel_path),
+        };
+        let parent = if dir_rel.is_empty() {
+            Arc::clone(&self.dir)
+        } else if let Some(cached) = dir_cache.as_deref().and_then(|c| c.get(dir_rel)) {
+            Arc::clone(cached)
+        } else {
+            let mut current = Arc::clone(&self.dir);
+            let mut prefix = String::with_capacity(dir_rel.len());
+            for part in dir_rel.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                if let Some(cached) = dir_cache.as_deref().and_then(|c| c.get(&prefix)) {
+                    current = Arc::clone(cached);
+                    continue;
+                }
+                let name = CString::new(part)
+                    .map_err(|_| format!("capture path contains a NUL byte: {rel_path}"))?;
+                let next = match open_at(
+                    current.as_raw_fd(),
+                    &name,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                ) {
+                    Ok(next) => Arc::new(next),
+                    Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+                    Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                        return Err(format!(
+                            "ancestor symlink (symlinked-directory) while capturing {rel_path}"
+                        ));
+                    }
+                    Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => {
+                        // POSIX allows ENOTDIR or ELOOP when both O_DIRECTORY
+                        // and O_NOFOLLOW are set on a symlink; distinguish a
+                        // symlink from a regular file only on this rare error.
+                        if stat_at(current.as_raw_fd(), &name)
+                            .is_ok_and(|identity| identity.is_symlink())
+                        {
+                            return Err(format!(
+                                "ancestor symlink (symlinked-directory) while capturing {rel_path}"
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        return Err(format!("open ancestor failed for {rel_path}: {error}"));
+                    }
                 };
-                return Ok(Some(AnchoredPath {
-                    parent,
-                    leaf: name,
-                    rel_path: rel_path.to_string(),
-                    identity,
-                }));
-            }
-
-            let identity = match stat_at(parent.as_raw_fd(), &name) {
-                Ok(identity) => identity,
-                Err(error) if missing_path(&error) => return Ok(None),
-                Err(error) => {
-                    return Err(format!("stat failed for ancestor of {rel_path}: {error}"));
+                if let Some(cache) = dir_cache.as_deref_mut() {
+                    cache.insert(prefix.clone(), Arc::clone(&next));
                 }
-            };
-            if identity.is_symlink() {
-                return Err(format!(
-                    "ancestor symlink (symlinked-directory) while capturing {rel_path}"
-                ));
+                current = next;
             }
-            if !identity.is_dir() {
-                return Ok(None);
-            }
-            parent = match open_at(
-                parent.as_raw_fd(),
-                &name,
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            ) {
-                Ok(next) => next,
-                Err(error) if missing_path(&error) => return Ok(None),
-                Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-                    return Err(format!(
-                        "ancestor symlink (symlinked-directory) while capturing {rel_path}"
-                    ));
-                }
-                Err(error) => {
-                    return Err(format!("open ancestor failed for {rel_path}: {error}"));
-                }
-            };
-        }
-        Err(format!("unsafe capture path: {rel_path}"))
+            current
+        };
+        let leaf = CString::new(leaf_str)
+            .map_err(|_| format!("capture path contains a NUL byte: {rel_path}"))?;
+        let identity = match stat_at(parent.as_raw_fd(), &leaf) {
+            Ok(identity) => identity,
+            Err(error) if missing_path(&error) => return Ok(None),
+            Err(error) => return Err(format!("stat failed for {rel_path}: {error}")),
+        };
+        Ok(Some(AnchoredPath {
+            parent,
+            leaf,
+            rel_path: rel_path.to_string(),
+            identity,
+        }))
     }
 
     pub(crate) fn display_path(&self, rel_path: &str) -> PathBuf {
@@ -462,21 +498,24 @@ impl BoundSourceRepository {
 /// for an object after this function returns; later source reads are all
 /// descriptor-relative and therefore cannot mix an object store from a
 /// replaced repository with bytes from the retained worktree descriptor.
+/// Callers bracket this function with `source.verify(capture_root)?`, and
+/// every returned blob is cryptographically verified against its expected oid.
 pub(crate) fn preload_cached_blobs(
     source: &BoundSourceRepository,
-    capture_root: &CaptureRoot,
+    _capture_root: &CaptureRoot,
     oids: &HashSet<Oid>,
     store: &Repository,
 ) -> Result<HashMap<Oid, Vec<u8>>, String> {
+    if oids.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut blobs = HashMap::with_capacity(oids.len());
     for oid in oids {
-        source.verify(capture_root)?;
         let blob = source
             .repo
             .find_blob(*oid)
             .map_err(|error| format!("cached source blob {oid} is unavailable: {error}"))?;
         let content = blob.content().to_vec();
-        source.verify(capture_root)?;
         if object_oid(store, "blob", &content) != *oid {
             return Err(format!(
                 "cached source blob {oid} failed object identity verification"
@@ -510,4 +549,69 @@ pub(crate) fn open_store(store_dir: &Path, req: &Value) -> Result<Repository, St
         return Err(lifecycle_mismatch(&lifecycle, &observed));
     }
     Ok(repo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaptureRoot;
+    use crate::test_fixture::TestTempDir;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+
+    #[test]
+    fn resolve_cached_deduplicates_parent_fds_and_rejects_ancestor_symlinks() {
+        let dir = TestTempDir::new("capture-resolve-cached");
+        fs::create_dir_all(dir.join("a/b")).expect("create a/b");
+        fs::write(dir.join("root1.txt"), b"r1").expect("write root1");
+        fs::write(dir.join("root2.txt"), b"r2").expect("write root2");
+        fs::write(dir.join("a/b/one.txt"), b"1").expect("write one");
+        fs::write(dir.join("a/b/two.txt"), b"2").expect("write two");
+        symlink(dir.join("a"), dir.join("sym_a")).expect("create ancestor symlink");
+
+        let root = CaptureRoot::open(dir.path()).expect("open capture root");
+        let mut cache = HashMap::new();
+        let r1 = root
+            .resolve_cached("root1.txt", &mut cache)
+            .expect("resolve r1")
+            .expect("r1 exists");
+        let r2 = root
+            .resolve_cached("root2.txt", &mut cache)
+            .expect("resolve r2")
+            .expect("r2 exists");
+        assert!(Arc::ptr_eq(&r1.parent, &r2.parent));
+        assert_eq!(r1.parent.as_raw_fd(), r2.parent.as_raw_fd());
+
+        let one = root
+            .resolve_cached("a/b/one.txt", &mut cache)
+            .expect("resolve one")
+            .expect("one exists");
+        let two = root
+            .resolve_cached("a/b/two.txt", &mut cache)
+            .expect("resolve two")
+            .expect("two exists");
+        assert!(Arc::ptr_eq(&one.parent, &two.parent));
+        assert_eq!(one.parent.as_raw_fd(), two.parent.as_raw_fd());
+        // Only unique directories ("a" and "a/b") are cached.
+        assert_eq!(cache.len(), 2);
+
+        // Regular file used as ancestor returns Ok(None).
+        assert!(
+            root.resolve_cached("root1.txt/child.txt", &mut cache)
+                .expect("file ancestor")
+                .is_none()
+        );
+
+        // Symlink ancestor must fail closed.
+        let err = root
+            .resolve_cached("sym_a/b/one.txt", &mut cache)
+            .err()
+            .expect("symlink ancestor must error");
+        assert!(
+            err.contains("ancestor symlink"),
+            "expected ancestor symlink error, got {err}"
+        );
+    }
 }

@@ -352,13 +352,22 @@ impl AuthStore {
             return Ok(resolved);
         }
         let _lock = AuthFileLock::acquire(&self.path);
-        // Re-read under lock in case another process already refreshed it.
-        if !force_refresh
-            && let Ok(rechecked) = self.resolve_credential(provider, &env_lookup)
+        // Re-read after waiting/acquiring lock in case another process already refreshed it.
+        let now_after_wait = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Ok(rechecked) = self.resolve_credential(provider, &env_lookup)
             && rechecked.source == CredentialSource::Oauth
-            && rechecked.expires_at.is_none_or(|exp| now < exp)
         {
-            return Ok(rechecked);
+            let token_rotated = rechecked.token != resolved.token;
+            let fresh = rechecked.expires_at.is_none_or(|exp| now_after_wait < exp);
+            if fresh && (token_rotated || !force_refresh) {
+                return Ok(rechecked);
+            }
+        }
+        if _lock.is_none() {
+            return Err("timed out waiting for OAuth refresh lock".to_string());
         }
         crate::oauth::refresh_oauth_token(&self.path, provider)?;
         self.resolve_credential(provider, &env_lookup)
@@ -395,42 +404,48 @@ impl AuthStore {
 }
 
 struct AuthFileLock {
-    lock_path: PathBuf,
+    file: fs::File,
 }
 
 impl AuthFileLock {
     fn acquire(auth_path: &Path) -> Option<Self> {
+        Self::acquire_with_timeout(auth_path, crate::oauth::AUTH_TIMEOUT * 2)
+    }
+
+    fn acquire_with_timeout(auth_path: &Path, timeout: std::time::Duration) -> Option<Self> {
         let lock_path = PathBuf::from(format!("{}.lock", auth_path.display()));
         if let Some(parent) = lock_path.parent() {
             let _ = fs::create_dir_all(parent);
+            let _ = set_dir_private(parent);
         }
-        for _ in 0..40 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(_) => return Some(Self { lock_path }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Break stale lock older than 15 seconds.
-                    if let Ok(meta) = fs::metadata(&lock_path)
-                        && let Ok(mod_t) = meta.modified()
-                        && mod_t.elapsed().is_ok_and(|d| d.as_secs() >= 15)
-                    {
-                        let _ = fs::remove_file(&lock_path);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path).ok()?;
+        let _ = set_file_private(&lock_path);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(Self { file }),
+                Err(fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                Err(_) => return None,
+                Err(fs::TryLockError::Error(_)) => return None,
             }
         }
-        None
     }
 }
 
 impl Drop for AuthFileLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        let _ = self.file.unlock();
     }
 }
 
@@ -519,4 +534,113 @@ fn set_file_private(path: &Path) -> Result<(), String> {
 #[cfg(not(unix))]
 fn set_file_private(_path: &Path) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolve_or_refresh_rechecks_after_waiting_for_peer_lock_holder() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-auth-lock-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        let lock_path = PathBuf::from(format!("{}.lock", auth_path.display()));
+        let store = AuthStore::new(&auth_path);
+
+        // Seed an expired OAuth credential.
+        store
+            .modify_provider(ProviderId::Xai, false, |_| {
+                Some(StoredCredential::Oauth {
+                    access: "old-token".into(),
+                    refresh: "ref-1".into(),
+                    expires_at: Some(1),
+                    account_id: None,
+                    extra: BTreeMap::new(),
+                })
+            })
+            .unwrap();
+
+        // Simulate a peer holding the OS advisory lock, refreshing the token, then releasing it.
+        let peer_lock = AuthFileLock::acquire(&auth_path).unwrap();
+
+        let peer_store = store.clone();
+        let peer = std::thread::spawn(move || {
+            let _held = peer_lock;
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let future_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 3_600_000;
+            peer_store
+                .modify_provider(ProviderId::Xai, false, |_| {
+                    Some(StoredCredential::Oauth {
+                        access: "peer-refreshed-token".into(),
+                        refresh: "ref-2".into(),
+                        expires_at: Some(future_ms),
+                        account_id: None,
+                        extra: BTreeMap::from([("note".into(), json!("rotated-by-peer"))]),
+                    })
+                })
+                .unwrap();
+        });
+
+        // Even with force_refresh = true, seeing the rotated fresh token after lock acquisition
+        // returns it directly without attempting a duplicate network refresh.
+        let resolved = store
+            .resolve_or_refresh_credential(ProviderId::Xai, |_| None, true)
+            .unwrap();
+        peer.join().unwrap();
+        assert_eq!(resolved.token, "peer-refreshed-token");
+        // Persistent lockfile is kept intact (not unlinked on Drop) to avoid inode TOCTOU races.
+        assert!(lock_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_file_lock_enforces_mutual_exclusion_and_persists_private_lockfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-auth-flock-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        let lock_path = PathBuf::from(format!("{}.lock", auth_path.display()));
+
+        let first = AuthFileLock::acquire(&auth_path).expect("first lock should succeed");
+        let contended =
+            AuthFileLock::acquire_with_timeout(&auth_path, std::time::Duration::from_millis(80));
+        assert!(
+            contended.is_none(),
+            "second acquisition must block/timeout while first lock is held"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        drop(first);
+        assert!(
+            lock_path.exists(),
+            "lockfile must remain on disk after unlock to avoid unlink TOCTOU"
+        );
+
+        let second =
+            AuthFileLock::acquire_with_timeout(&auth_path, std::time::Duration::from_millis(200));
+        assert!(
+            second.is_some(),
+            "re-acquiring lock after release must succeed"
+        );
+        drop(second);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

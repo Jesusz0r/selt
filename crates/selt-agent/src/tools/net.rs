@@ -17,8 +17,176 @@ use url::Url;
 use crate::tools::{ToolContext, ToolExecResult};
 
 pub const FETCH_CAP_BYTES: usize = 32 * 1024;
+const FETCH_HTML_RAW_CAP_BYTES: usize = 256 * 1024;
 pub const FETCH_REDIRECT_CAP: usize = 5;
 const HOST_NOT_ALLOWED: &str = "error: URL host not allowed";
+
+fn looks_like_html(content_type: Option<&str>, body: &str) -> bool {
+    if let Some(ct) = content_type {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("text/html") || lower.contains("application/xhtml+xml") {
+            return true;
+        }
+        if !lower.is_empty() && !lower.contains("octet-stream") {
+            return false;
+        }
+    }
+    let head = body.trim_start();
+    let hb = head.as_bytes();
+    hb.get(..14)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"<!doctype html"))
+        || hb
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"<html"))
+}
+
+fn find_ascii_icase(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || from + nb.len() > hb.len() {
+        return None;
+    }
+    hb[from..]
+        .windows(nb.len())
+        .position(|w| w.eq_ignore_ascii_case(nb))
+        .map(|pos| from + pos)
+}
+
+fn decode_basic_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Strip `<script>`, `<style>`, `<noscript>`, `<svg>`, `<template>`, HTML comments,
+/// and markup tags into compact readable text.
+pub fn strip_html_boilerplate(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(FETCH_CAP_BYTES * 2));
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if html[i..].starts_with("<!--") {
+                if let Some(end) = html[i + 4..].find("-->") {
+                    i += 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if let Some(rel_end) = html[i + 1..].find('>') {
+                let tag_inner = html[i + 1..i + 1 + rel_end].trim();
+                let closing = tag_inner.starts_with('/');
+                let name_src = tag_inner.trim_start_matches('/').trim_start();
+                let tag_name: String = name_src
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let self_closing = tag_inner.ends_with('/');
+                i = i + 1 + rel_end + 1;
+
+                if !closing
+                    && !self_closing
+                    && matches!(
+                        tag_name.as_str(),
+                        "script" | "style" | "noscript" | "svg" | "template" | "head"
+                    )
+                {
+                    let close_pat = format!("</{tag_name}");
+                    if let Some(close_start) = find_ascii_icase(html, &close_pat, i)
+                        && let Some(close_gt) = html[close_start..].find('>')
+                    {
+                        i = close_start + close_gt + 1;
+                        continue;
+                    }
+                    break;
+                }
+                if matches!(
+                    tag_name.as_str(),
+                    "br" | "p"
+                        | "div"
+                        | "li"
+                        | "tr"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "section"
+                        | "article"
+                        | "header"
+                        | "footer"
+                        | "pre"
+                        | "blockquote"
+                ) && !out.ends_with('\n')
+                {
+                    out.push('\n');
+                }
+                continue;
+            }
+            out.push_str(&html[i..]);
+            break;
+        }
+        let next_lt = html[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
+        out.push_str(&html[i..next_lt]);
+        i = next_lt;
+    }
+
+    let decoded = decode_basic_html_entities(&out);
+    let mut lines: Vec<String> = Vec::new();
+    let mut last_blank = true;
+    for raw_line in decoded.lines() {
+        let compact: String = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            if !last_blank {
+                lines.push(String::new());
+                last_blank = true;
+            }
+        } else {
+            lines.push(compact);
+            last_blank = false;
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Cap UTF-8 text to at most `max_bytes` respecting Unicode scalar boundaries.
+pub fn cap_utf8_output(raw: &str, max_bytes: usize, already_truncated: bool) -> String {
+    if raw.len() <= max_bytes {
+        let mut out = raw.to_string();
+        if already_truncated {
+            out.push_str(&format!("\n...[truncated at {max_bytes} bytes]"));
+        }
+        return out;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n...[truncated at {max_bytes} bytes]", &raw[..cut])
+}
+
+fn decode_utf8_prefix_safe(buf: &[u8], max_bytes: usize) -> (String, bool) {
+    if buf.len() <= max_bytes {
+        return (String::from_utf8_lossy(buf).into_owned(), false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && (buf[cut] & 0b1100_0000) == 0b1000_0000 {
+        cut -= 1;
+    }
+    (String::from_utf8_lossy(&buf[..cut]).into_owned(), true)
+}
 
 fn normalize_host(raw: &str) -> String {
     let mut host = raw.trim().to_ascii_lowercase();
@@ -202,20 +370,40 @@ pub fn run_fetch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             }
         }
 
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let may_be_html = content_type.as_deref().is_none_or(|ct| {
+            let l = ct.to_ascii_lowercase();
+            l.contains("text/html")
+                || l.contains("application/xhtml+xml")
+                || l.contains("octet-stream")
+        });
+        let raw_cap = if may_be_html {
+            FETCH_HTML_RAW_CAP_BYTES
+        } else {
+            FETCH_CAP_BYTES
+        };
+
         let mut buf = Vec::new();
         let _ = resp
             .into_body()
             .into_reader()
-            .take((FETCH_CAP_BYTES + 1) as u64)
+            .take((raw_cap + 1) as u64)
             .read_to_end(&mut buf);
-        let truncated = buf.len() > FETCH_CAP_BYTES;
-        if truncated {
-            buf.truncate(FETCH_CAP_BYTES);
-        }
-        let mut text = String::from_utf8_lossy(&buf).into_owned();
-        if truncated {
-            text.push_str(&format!("\n...[truncated at {FETCH_CAP_BYTES} bytes]"));
-        }
+        let (decoded, raw_truncated) = decode_utf8_prefix_safe(&buf, raw_cap);
+        let text = if looks_like_html(content_type.as_deref(), &decoded) {
+            let cleaned = strip_html_boilerplate(&decoded);
+            cap_utf8_output(
+                &cleaned,
+                FETCH_CAP_BYTES,
+                raw_truncated && cleaned.len() <= FETCH_CAP_BYTES,
+            )
+        } else {
+            cap_utf8_output(&decoded, FETCH_CAP_BYTES, raw_truncated)
+        };
         return with_repro(if (200..300).contains(&status) {
             ToolExecResult::ok(text)
         } else {
@@ -262,5 +450,47 @@ mod tests {
             None
         );
         assert!(outbound_url_error("http://10.0.0.1:8080/health", true).is_some());
+    }
+
+    #[test]
+    fn strip_html_boilerplate_removes_scripts_styles_and_caps_utf8_cleanly() {
+        let html = r#"<!doctype html><html><head><title>Ignored</title><style>body{color:red}</style></head>
+        <body><!-- secret comment --><script>alert("x")</script>
+        <h1>Hello &amp; Welcome</h1><p>Read <b>docs</b> &lt;here&gt;.</p>
+        <svg><path d="M0 0"/></svg></body></html>"#;
+        let cleaned = strip_html_boilerplate(html);
+        assert!(cleaned.contains("Hello & Welcome"));
+        assert!(cleaned.contains("Read docs <here>."));
+        assert!(!cleaned.contains("alert"));
+        assert!(!cleaned.contains("color:red"));
+        assert!(!cleaned.contains("secret comment"));
+        assert!(!cleaned.contains("M0 0"));
+
+        // UTF-8 boundary cap never splits a 4-byte emoji or 3-byte char.
+        let utf8 = "é".repeat(20); // 40 bytes
+        let capped = cap_utf8_output(&utf8, 7, false);
+        assert!(capped.starts_with("ééé\n...[truncated at 7 bytes]"));
+        assert!(!capped.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn strip_html_boilerplate_terminates_on_unclosed_lt_and_truncated_tags() {
+        let lt_body = strip_html_boilerplate("<html><body>a < b");
+        assert_eq!(lt_body, "a < b");
+
+        let truncated_tag = strip_html_boilerplate("<div>hello</div");
+        assert_eq!(truncated_tag, "hello</div");
+
+        let lone_lt = strip_html_boilerplate("<");
+        assert_eq!(lone_lt, "<");
+    }
+
+    #[test]
+    fn looks_like_html_handles_multibyte_utf8_without_panicking() {
+        assert!(!looks_like_html(None, "こんにちは世界"));
+        let accent = format!("a{}", "é".repeat(10));
+        assert!(!looks_like_html(None, &accent));
+        assert!(looks_like_html(None, "  <!DOCTYPE HTML><html></html>"));
+        assert!(looks_like_html(None, "<HTML lang=\"en\">"));
     }
 }

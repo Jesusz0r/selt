@@ -23,6 +23,7 @@ pub(crate) struct CompanionUiState {
     pub(crate) bind_mode: CompanionBindMode,
     pub(crate) port_input: TextEdit,
     pub(crate) status: CompanionStatus,
+    pub(crate) last_attention_fingerprint: Option<String>,
 }
 
 impl Default for CompanionUiState {
@@ -32,6 +33,7 @@ impl Default for CompanionUiState {
             bind_mode: CompanionBindMode::Loopback,
             port_input: TextEdit::new(""),
             status: CompanionStatus::default(),
+            last_attention_fingerprint: None,
         }
     }
 }
@@ -82,6 +84,7 @@ impl AppState {
     pub(crate) fn toggle_companion_server(&mut self) {
         if let Some(srv) = self.mcp_ui.companion.server.take() {
             srv.stop();
+            self.mcp_ui.companion.last_attention_fingerprint = None;
             self.prefs.companion_enabled = false;
             self.persist_preferences_if_healthy();
             self.refresh_companion_status();
@@ -106,6 +109,7 @@ impl AppState {
             Ok(srv) => {
                 let url = srv.url();
                 self.mcp_ui.companion.server = Some(srv);
+                self.mcp_ui.companion.last_attention_fingerprint = None;
                 self.prefs.companion_enabled = true;
                 self.prefs.companion_bind_mode = runtime_to_pref_bind(mode);
                 self.persist_preferences_if_healthy();
@@ -170,12 +174,12 @@ impl AppState {
         }
     }
 
-    pub(crate) fn push_companion_attention(&self) {
-        let Some(srv) = &self.mcp_ui.companion.server else {
+    pub(crate) fn push_companion_attention(&mut self) {
+        if self.mcp_ui.companion.server.is_none() {
             return;
-        };
+        }
         let attention_items = collect_attention_entries(self);
-        let projects = self
+        let projects: Vec<CompanionProjectBrief> = self
             .workspace
             .projects()
             .iter()
@@ -190,7 +194,7 @@ impl AppState {
                 }
             })
             .collect();
-        let terminals = self
+        let terminals: Vec<CompanionTerminalBrief> = self
             .terminals
             .tabs
             .iter()
@@ -230,7 +234,7 @@ impl AppState {
                 }
             })
             .collect();
-        let approvals = self
+        let approvals: Vec<CompanionApprovalItem> = self
             .plan_board_ui
             .pending_approvals
             .iter()
@@ -240,12 +244,20 @@ impl AppState {
                 command: req.command.clone(),
             })
             .collect();
-        srv.update_attention(CompanionAttentionPayload {
-            generated_at_ms: now_ms(),
-            projects,
-            terminals,
-            approvals,
-        });
+        let fingerprint = serde_json::to_string(&(&projects, &terminals, &approvals)).ok();
+        if fingerprint.is_some() && fingerprint == self.mcp_ui.companion.last_attention_fingerprint
+        {
+            return;
+        }
+        self.mcp_ui.companion.last_attention_fingerprint = fingerprint;
+        if let Some(srv) = &self.mcp_ui.companion.server {
+            srv.update_attention(CompanionAttentionPayload {
+                generated_at_ms: now_ms(),
+                projects,
+                terminals,
+                approvals,
+            });
+        }
     }
 
     pub(crate) fn poll_companion_server(&mut self) -> bool {
@@ -262,37 +274,7 @@ impl AppState {
             .unwrap_or_default();
         let mut changed = false;
         for cmd in cmds {
-            match cmd {
-                CompanionCommand::SendPrompt { terminal_id, text } => {
-                    let Some(pos) = self.terminals.tabs.iter().position(|t| t.id == terminal_id)
-                    else {
-                        continue;
-                    };
-                    self.terminals.active = Some(pos);
-                    self.terminals.send_paste(&text);
-                    if let Some(pty) = self.terminals.active_tab_mut().and_then(|t| t.pty.as_mut())
-                    {
-                        let _ = pty.write_bytes(b"\r");
-                    }
-                    self.last_preview_draft = Some(text);
-                    self.status_message = Some(format!("Received remote prompt for {terminal_id}"));
-                    changed = true;
-                }
-                CompanionCommand::ResolveApproval {
-                    request_id,
-                    approved,
-                } => {
-                    if let Some(idx) = self
-                        .plan_board_ui
-                        .pending_approvals
-                        .iter()
-                        .position(|r| r.request_id == request_id)
-                    {
-                        self.decide_subagent_approval(idx, approved);
-                        changed = true;
-                    }
-                }
-            }
+            changed |= self.apply_companion_command(cmd);
         }
         let prev = self.mcp_ui.companion.status.clone();
         self.refresh_companion_status();
@@ -300,6 +282,45 @@ impl AppState {
             changed = true;
         }
         changed
+    }
+
+    pub(crate) fn apply_companion_command(&mut self, cmd: CompanionCommand) -> bool {
+        match cmd {
+            CompanionCommand::SendPrompt { terminal_id, text } => {
+                let Some(pos) = self.terminals.tabs.iter().position(|t| t.id == terminal_id) else {
+                    return false;
+                };
+                if matches!(self.terminals.tabs[pos].kind, TerminalTabKind::Shell { .. }) {
+                    self.status_message = Some(format!(
+                        "Rejected remote prompt targeting shell terminal {terminal_id} (agent tabs only)"
+                    ));
+                    return true;
+                }
+                self.terminals.active = Some(pos);
+                self.terminals.send_paste(&text);
+                if let Some(pty) = self.terminals.active_tab_mut().and_then(|t| t.pty.as_mut()) {
+                    let _ = pty.write_bytes(b"\r");
+                }
+                self.last_preview_draft = Some(text);
+                self.status_message = Some(format!("Received remote prompt for {terminal_id}"));
+                true
+            }
+            CompanionCommand::ResolveApproval {
+                request_id,
+                approved,
+            } => {
+                if let Some(idx) = self
+                    .plan_board_ui
+                    .pending_approvals
+                    .iter()
+                    .position(|r| r.request_id == request_id)
+                {
+                    self.decide_subagent_approval(idx, approved);
+                    return true;
+                }
+                false
+            }
+        }
     }
 }
 

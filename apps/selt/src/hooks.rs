@@ -8,7 +8,7 @@ use selt_editor::view::EditorHooks;
 use selt_shared::web_preview::{HandoffDecision, PreviewPointerPhase};
 use selt_terminal::view::TerminalHooks;
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::context_menu::{
     editor_code_context_menu, editor_tab_context_menu, explorer_entry_context_menu,
     explorer_root_context_menu, preview_context_menu, terminal_context_menu,
@@ -31,6 +31,9 @@ pub(crate) fn explorer_hooks() -> ExplorerHooks<AppState> {
         }),
         on_hide_explorer: Rc::new(|s, _| {
             s.show_explorer = false;
+            s.explorer_filter.focused = false;
+            s.new_entry_input.focused = false;
+            s.rename_input.focused = false;
             s.save_layout_prefs();
         }),
         on_select_project: Rc::new(|s, idx, tx| {
@@ -43,7 +46,10 @@ pub(crate) fn explorer_hooks() -> ExplorerHooks<AppState> {
         }),
         on_close_project: Rc::new(|s, idx, _| s.request_close_project(idx)),
         get_filter_mut: Rc::new(|s| &mut s.explorer_filter),
-        on_filter_change: Rc::new(|s, _| s.refresh_tree()),
+        on_filter_change: Rc::new(|s, _| {
+            s.refresh_tree();
+            s.clamp_explorer_scroll();
+        }),
         on_refresh_tree: Rc::new(|s, _| s.refresh_tree()),
         on_start_new_entry: Rc::new(|s, kind, tx| s.start_new_entry_in(kind, None, tx)),
         get_new_entry_mut: Rc::new(|s| &mut s.new_entry_input),
@@ -82,6 +88,17 @@ pub(crate) fn explorer_hooks() -> ExplorerHooks<AppState> {
             s.open_file(&rel, true);
         }),
         on_tree_key: Rc::new(crate::explorer_kbd::handle_tree_key),
+        on_tree_scroll: Rc::new(|s, dy, _| {
+            s.scroll_explorer_by(dy);
+        }),
+        on_tree_viewport: Rc::new(|s, h, tx| {
+            if (s.explorer_viewport_h - h).abs() >= 2.0 {
+                s.explorer_viewport_h = h;
+                s.clamp_explorer_scroll();
+            } else {
+                tx.live_only();
+            }
+        }),
     }
 }
 
@@ -89,9 +106,7 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
     TopbarHooks {
         on_toggle_explorer: Rc::new(|s, tx| s.run_command("toggle-explorer", tx)),
         on_open_palette: Rc::new(|s, tx| {
-            s.attention_open = false;
-            s.close_settings_modal();
-            s.terminal_chooser.close();
+            s.close_active_modal();
             s.run_command("command-palette", tx);
         }),
         on_toggle_attention: Rc::new(|s, tx| s.run_command("attention", tx)),
@@ -101,8 +116,16 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
                 s.focus_terminal_if_visible(tx);
             }
         }),
+        on_toggle_schedules: Rc::new(|s, tx| {
+            if s.right_pane == RightPane::Schedules && !s.terminal_fullscreen {
+                s.close_schedules_panel();
+                s.focus_terminal_if_visible(tx);
+            } else {
+                s.open_schedules_panel();
+            }
+        }),
         on_toggle_preview: Rc::new(|s, tx| {
-            if s.show_preview && !s.terminal_fullscreen {
+            if s.right_pane == RightPane::Preview && !s.terminal_fullscreen {
                 s.close_right_pane_completely();
                 s.save_layout_prefs();
                 s.focus_terminal_if_visible(tx);
@@ -113,9 +136,7 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
         on_toggle_editor: Rc::new(|s, tx| s.run_command("toggle-editor", tx)),
         on_toggle_settings: Rc::new(|s, _| s.toggle_settings_modal()),
         on_close_popovers: Rc::new(|s, _| {
-            s.attention_open = false;
-            s.close_settings_modal();
-            s.terminal_chooser.close();
+            s.close_active_modal();
         }),
     }
 }
@@ -215,23 +236,23 @@ pub(crate) fn palette_hooks() -> PaletteHooks<AppState> {
                 s.activate_palette_item(item, tx);
             }
         }),
-        on_close: Rc::new(|s, _| s.palette.close()),
+        on_close: Rc::new(|s, _| s.close_palette()),
         on_run_command: Rc::new(|s, cmd, tx| s.run_command(cmd, tx)),
         on_open_file: Rc::new(|s, rel, _| {
             s.active_pane = ActivePane::Editor;
-            s.palette.close();
+            s.close_palette();
             s.open_file(&rel, false);
         }),
         on_open_content_hit: Rc::new(|s, rel, line, col, tx| {
             s.open_content_search_hit(rel, line, col, tx);
         }),
         on_select_project: Rc::new(|s, idx, tx| {
-            s.palette.close();
+            s.close_palette();
             s.select_project_index(idx);
             s.focus_terminal_if_visible(tx);
         }),
         on_open_github: Rc::new(|s, raw_ref, tx| {
-            s.palette.close();
+            s.close_palette();
             s.open_github_modal(Some(&raw_ref), tx);
         }),
         on_open_session: Rc::new(|s, hit, _| {
@@ -247,26 +268,38 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         has_project: Rc::new(|s| s.workspace.active_project().is_some()),
         on_new_tab: Rc::new(|s, tx| {
             s.context_menu = None;
-            s.attention_open = false;
-            s.settings_open = false;
-            s.palette.close();
-            s.terminal_chooser.toggle();
-            if s.terminal_chooser.open {
+            if s.active_modal == ActiveModal::TerminalChooser {
+                s.close_active_modal();
+            } else {
+                s.set_active_modal(ActiveModal::TerminalChooser);
+                s.terminal_chooser.open();
                 tx.focus("terminal-chooser", false);
             }
         }),
         on_new_agent: Rc::new(|s, tx| {
-            s.terminal_chooser.close();
+            if s.active_modal == ActiveModal::TerminalChooser {
+                s.close_active_modal();
+            } else {
+                s.terminal_chooser.close();
+            }
             s.spawn_core_agent();
             s.focus_terminal_if_visible(tx);
         }),
         on_new_shell: Rc::new(|s, tx| {
-            s.terminal_chooser.close();
+            if s.active_modal == ActiveModal::TerminalChooser {
+                s.close_active_modal();
+            } else {
+                s.terminal_chooser.close();
+            }
             s.spawn_default_shell();
             s.focus_terminal_if_visible(tx);
         }),
         on_open_folder: Rc::new(|s, tx| {
-            s.terminal_chooser.close();
+            if s.active_modal == ActiveModal::TerminalChooser {
+                s.close_active_modal();
+            } else {
+                s.terminal_chooser.close();
+            }
             s.run_command("open-folder", tx);
         }),
         on_activate_tab: Rc::new(|s, idx, tx| {
@@ -297,7 +330,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         }),
         on_wheel: Rc::new(|s, ev, _| s.terminals.handle_wheel(ev.dy, ev.x, ev.y)),
         on_key: Rc::new(|s, ev, tx| {
-            if s.terminal_chooser.open {
+            if s.active_modal == ActiveModal::TerminalChooser || s.terminal_chooser.open {
                 return crate::terminal_chooser::handle_chooser_key(s, ev, tx);
             }
             s.active_pane = ActivePane::Terminal;
@@ -307,7 +340,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.active_pane = ActivePane::Terminal;
             s.terminals.send_paste(&txt)
         }),
-        on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, shift_held, _| {
+        on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, shift_held, tx| {
             s.active_pane = ActivePane::Terminal;
             s.context_menu = None;
             if s.terminals.handle_mouse_event(phase, x, y, shift_held) {
@@ -315,20 +348,34 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             }
             match phase {
                 Phase::Down => s.terminals.start_selection(x, y, clicks),
-                Phase::Move => s.terminals.update_selection(x, y),
+                Phase::Move => {
+                    s.terminals.update_selection(x, y);
+                    if s.terminals.is_selection_autoscrolling() {
+                        tx.wake_after_key(
+                            rune::WakeKey::new(2),
+                            std::time::Duration::from_millis(45),
+                        );
+                    }
+                }
                 Phase::Up => {
+                    let scrolled_during_drag = s.terminals.drag_did_scroll();
+                    s.terminals.end_selection_drag();
                     let dist = (x - start_x).hypot(y - start_y);
-                    if clicks <= 1 && dist < 3.0 {
+                    if clicks <= 1 && dist < 3.0 && !scrolled_during_drag {
                         s.terminals.clear_selection();
                     } else {
                         s.terminals.update_selection(x, y);
+                        s.terminals.end_selection_drag();
                     }
                 }
             }
         }),
+        on_selection_drag_cancel: Rc::new(|s, _| s.terminals.end_selection_drag()),
         on_copy: Rc::new(|s, tx| {
             if let Some(sel) = s.terminals.selected_text() {
                 tx.copy(sel);
+            } else {
+                s.terminals.request_agent_copy();
             }
         }),
         on_select_all: Rc::new(|s, _| {
@@ -336,9 +383,11 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.terminals.select_all();
         }),
         on_open_link: Rc::new(|s, target, tx| {
+            s.terminals.end_selection_drag();
             crate::terminal_chooser::open_terminal_link(s, target, tx);
         }),
         on_transcript_fold: Rc::new(|s, id, _| {
+            s.terminals.end_selection_drag();
             s.terminals.send_transcript_fold(id);
         }),
         is_ime_active: Rc::new(terminal_accepts_ime),
@@ -346,12 +395,13 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_drop_hover: Rc::new(|s, over, _| {
             s.terminal_drop_hover = over;
         }),
-        on_drop_files: Rc::new(|s, files, _| {
+        on_drop_files: Rc::new(|s, files, tx| {
             crate::terminal_chooser::drop_files_into_terminal(s, files);
+            s.focus_terminal_if_visible(tx);
         }),
         on_context_menu: Rc::new(|s, press, _| {
             s.active_pane = ActivePane::Terminal;
-            let has_sel = s.terminals.selected_text().is_some();
+            let has_sel = s.terminals.has_any_selection();
             let is_agent = s.terminals.active_tab().is_some_and(|t| {
                 matches!(t.kind, selt_terminal::state::TerminalTabKind::Agent { .. })
             });
@@ -371,11 +421,9 @@ pub(crate) fn terminal_accepts_ime(s: &AppState) -> bool {
     s.show_terminal
         && s.active_pane == ActivePane::Terminal
         && s.terminals.active_tab().is_some()
+        && s.active_modal == ActiveModal::None
         && !s.palette.open
-        && !s.settings_open
         && !s.terminal_chooser.open
-        && !s.github_modal.open
-        && !s.commit_modal.open
         && !s.terminals.find.open
         && s.pending_unsaved.is_none()
         && s.pending_delete.is_none()
@@ -386,10 +434,16 @@ pub(crate) fn terminal_accepts_ime(s: &AppState) -> bool {
 pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
     PreviewHooks {
         on_activate_tab: Rc::new(|s, idx, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             s.previews.activate_tab(idx);
             let _ = s.sync_preview_pixels();
         }),
         on_close_tab: Rc::new(|s, idx, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some(pid) = s
                 .previews
                 .sessions()
@@ -413,8 +467,7 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
         on_new_tab: Rc::new(|s, url, _| s.open_new_preview_tab(url)),
         on_switch_to_editor: Rc::new(|s, _| {
             s.terminal_fullscreen = false;
-            s.clear_right_pane_overlays();
-            s.show_editor = true;
+            s.set_right_pane(RightPane::Editor);
             s.active_pane = ActivePane::Editor;
             s.save_layout_prefs();
         }),
@@ -428,6 +481,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             s.open_preview_url(&url);
         }),
         on_back: Rc::new(|s, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = s
                 .previews
                 .active_session()
@@ -438,6 +494,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             }
         }),
         on_forward: Rc::new(|s, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = s
                 .previews
                 .active_session()
@@ -448,6 +507,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             }
         }),
         on_reload: Rc::new(|s, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = s
                 .previews
                 .active_session()
@@ -458,6 +520,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             }
         }),
         on_cycle_viewport: Rc::new(|s, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some((id, next)) = s
                 .previews
                 .active_session()
@@ -468,6 +533,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             }
         }),
         on_toggle_inspect: Rc::new(|s, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some((id, enabled)) = s
                 .previews
                 .active_session()
@@ -479,6 +547,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
         }),
         on_toggle_errors: Rc::new(|s, _| s.preview_errors_open = !s.preview_errors_open),
         on_clear_session: Rc::new(|s, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = s
                 .previews
                 .active_session()
@@ -488,6 +559,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             }
         }),
         on_toggle_persistent: Rc::new(|s, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some((id, next)) = s
                 .previews
                 .active_session()
@@ -506,6 +580,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             }
         }),
         on_resolve_handoff: Rc::new(|s, decision: HandoffDecision, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = s
                 .previews
                 .active_session()
@@ -517,6 +594,12 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
         on_canvas_pointer: Rc::new(|s, phase, x, y, clicks, _| {
             s.active_pane = ActivePane::Preview;
             s.context_menu = None;
+            if s.bg_preview_rpc.is_busy() {
+                if matches!(phase, PreviewPointerPhase::Down) {
+                    let _ = s.guard_preview_busy();
+                }
+                return;
+            }
             if let Some((id, inspect)) = s
                 .previews
                 .active_session()
@@ -564,10 +647,16 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
         }),
         on_canvas_key: Rc::new(|s, ev, tx| {
             s.active_pane = ActivePane::Preview;
+            if s.guard_preview_busy() {
+                return false;
+            }
             s.handle_preview_canvas_key(ev, tx)
         }),
         on_canvas_context_menu: Rc::new(|s, x, y, _| {
             s.active_pane = ActivePane::Preview;
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some(sess) = s.previews.active_session() {
                 s.context_menu = Some(preview_context_menu(
                     sess.state.can_go_back,
@@ -579,6 +668,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             }
         }),
         on_canvas_wheel: Rc::new(|s, dx, dy, pos, _| {
+            if s.bg_preview_rpc.is_busy() {
+                return;
+            }
             if let Some(id) = s
                 .previews
                 .active_session()
@@ -595,6 +687,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
         }),
         on_canvas_hover: Rc::new(|s, pos, tx| {
             tx.live_only();
+            if s.bg_preview_rpc.is_busy() {
+                return;
+            }
             if let Some(id) = s
                 .previews
                 .active_session()
@@ -611,6 +706,20 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             }
         }),
         on_canvas_layout: Rc::new(|s, span, scale, tx| {
+            if s.bg_preview_rpc.is_busy() {
+                let prev = s
+                    .bg_preview_rpc
+                    .shadow
+                    .as_ref()
+                    .map_or_else(|| s.previews.canvas_span(), |sh| sh.canvas_span);
+                let resize = (span[0] >= 100.0 && span[1] >= 100.0)
+                    .then(|| (span[0].round() as u32, span[1].round() as u32, scale));
+                s.bg_preview_rpc.defer_canvas_span(span, resize);
+                if (prev[0] - span[0]).abs() < 1.0 && (prev[1] - span[1]).abs() < 1.0 {
+                    tx.live_only();
+                }
+                return;
+            }
             let prev = s.previews.canvas_span();
             s.previews.set_canvas_span(span);
             if span[0] >= 100.0 && span[1] >= 100.0 {
@@ -630,6 +739,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
         }),
         on_send_selection: Rc::new(|s, _| s.send_preview_selection_to_terminal()),
         on_dismiss_selection: Rc::new(|s, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = s
                 .previews
                 .active_session()
@@ -642,6 +754,9 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
         get_errors_note_mut: Rc::new(|s| &mut s.preview_errors_note_input),
         on_send_errors: Rc::new(|s, _| s.send_preview_errors_to_terminal()),
         on_clear_errors: Rc::new(|s, _| {
+            if s.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = s
                 .previews
                 .active_session()
@@ -664,7 +779,8 @@ pub(crate) fn explorer_content_hooks() -> ExplorerContentHooks<AppState> {
         }),
         on_rerun: Rc::new(|s, _| {
             if let Some(root) = s.active_root() {
-                s.explorer_content.rerun(&root);
+                let wake = s.bg_wake.clone();
+                s.explorer_content.rerun_with_waker(&root, wake);
             }
         }),
         on_clear: Rc::new(|s, _| s.explorer_content.clear()),

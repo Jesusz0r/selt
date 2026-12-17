@@ -1,19 +1,17 @@
 //! Integration tests for WebPreviewManager + real `selt-browser-engine` sidecar.
 
-use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use selt_shared::web_preview::{
-    HandoffDecision, PreviewAgentRequest, PreviewAgentResponse, PreviewGetProperty, PreviewLogKind,
-    ScreenshotFormat, WebPreviewRect, WebPreviewViewport,
+    HandoffDecision, PreviewAgentRequest, PreviewGetProperty, PreviewLogKind, ScreenshotFormat,
+    WebPreviewRect, WebPreviewViewport,
 };
 
-use super::ipc::{PreviewIpcEnvelope, PreviewIpcServer};
 use super::manager::WebPreviewManager;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -166,65 +164,22 @@ fn sidecar_is_lazy_and_shuts_down_when_last_preview_closes() {
 }
 
 #[test]
-fn isolates_sessions_captures_logs_screenshots_and_ipc() {
+fn isolates_sessions_captures_logs_and_screenshots() {
     let dir = temp_dir("e2e");
     let srv = spawn_test_http_server();
     let port = srv.port;
-    let manager = Arc::new(Mutex::new(WebPreviewManager::new(Some(dir.clone()))));
-    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let sock_path = std::path::PathBuf::from(format!("/tmp/selt-p-{short_id}.sock"));
-    let ipc =
-        PreviewIpcServer::bind(sock_path.clone(), "tok-123".into(), Arc::clone(&manager)).unwrap();
+    let mut mgr = WebPreviewManager::new(Some(dir.clone()));
 
-    // 1. Open app on project A via IPC socket + auth check.
-    let mut stream = UnixStream::connect(ipc.socket_path()).unwrap();
-    let open_env = PreviewIpcEnvelope {
-        token: "tok-123".into(),
-        request: PreviewAgentRequest::Open {
-            url: format!("http://127.0.0.1:{port}/"),
-            preview_id: None,
-            project_id: Some("proj-a".into()),
-            clear_errors: false,
-        },
-    };
-    serde_json::to_writer(&mut stream, &open_env).unwrap();
-    stream.write_all(b"\n").unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    let open_resp: PreviewAgentResponse = serde_json::from_str(line.trim()).unwrap();
-    assert!(open_resp.ok, "ipc open failed: {:?}", open_resp.error);
+    // 1. Open app on project A.
+    let open_resp = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/"),
+        preview_id: None,
+        project_id: Some("proj-a".into()),
+        clear_errors: false,
+    });
+    assert!(open_resp.ok, "open failed: {:?}", open_resp.error);
     let preview_a = open_resp.preview_id.unwrap();
 
-    // Unauthorized token is rejected cleanly.
-    let mut unauth_stream = UnixStream::connect(ipc.socket_path()).unwrap();
-    let bad_env = PreviewIpcEnvelope {
-        token: "wrong".into(),
-        request: PreviewAgentRequest::Status {
-            preview_id: None,
-            clear_errors: false,
-        },
-    };
-    serde_json::to_writer(&mut unauth_stream, &bad_env).unwrap();
-    unauth_stream.write_all(b"\n").unwrap();
-    let mut bad_line = String::new();
-    BufReader::new(unauth_stream)
-        .read_line(&mut bad_line)
-        .unwrap();
-    let bad_resp: PreviewAgentResponse = serde_json::from_str(bad_line.trim()).unwrap();
-    assert!(!bad_resp.ok);
-
-    // Oversized IPC payload is rejected cleanly without unbounded buffering.
-    let mut big_stream = UnixStream::connect(ipc.socket_path()).unwrap();
-    let big_payload = vec![b'x'; 260 * 1024];
-    let _ = big_stream.write_all(&big_payload);
-    let _ = big_stream.write_all(b"\n");
-    let mut big_line = String::new();
-    BufReader::new(big_stream).read_line(&mut big_line).unwrap();
-    let big_resp: PreviewAgentResponse = serde_json::from_str(big_line.trim()).unwrap();
-    assert!(!big_resp.ok);
-    assert!(big_resp.error.unwrap_or_default().contains("too large"));
-
-    let mut mgr = manager.lock().unwrap();
     // 2. Verify bounded console, network, and error logs were captured.
     let logs = mgr.handle_agent_request(PreviewAgentRequest::Logs {
         kind: PreviewLogKind::All,
@@ -402,7 +357,6 @@ fn isolates_sessions_captures_logs_screenshots_and_ipc() {
     );
 
     drop(mgr);
-    drop(ipc);
     drop(srv);
     let _ = std::fs::remove_dir_all(&dir);
 }

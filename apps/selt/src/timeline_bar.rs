@@ -7,7 +7,7 @@ use rune::tok::TextStyle;
 use rune::{Color, Cursor, El, el, row, text};
 use selt_runtime::timeline::{TimelineEvent, TimelineEventKind, step_timeline_index};
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActivePane, AppState, RightPane};
 use crate::context_menu::{ContextAction, ContextMenuItem, ContextMenuState};
 use crate::theme::SeltPalette;
 
@@ -20,7 +20,30 @@ pub(crate) struct SnapshotPreview {
     pub(crate) rel_path: Option<String>,
     pub(crate) label: String,
     pub(crate) content: String,
+    pub(crate) lines: Vec<String>,
     pub(crate) state_id: Option<String>,
+}
+
+impl SnapshotPreview {
+    pub(crate) fn new(
+        terminal_id: String,
+        seq: u64,
+        rel_path: Option<String>,
+        label: String,
+        content: String,
+        state_id: Option<String>,
+    ) -> Self {
+        let lines = content.lines().map(ToString::to_string).collect();
+        Self {
+            terminal_id,
+            seq,
+            rel_path,
+            label,
+            content,
+            lines,
+            state_id,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -254,7 +277,8 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
             .shrink_by(0.0),
     );
     if mod_count > 0 {
-        let active_review = state.review_ui.open && state.review_ui.snapshot_view.is_none();
+        let active_review =
+            state.right_pane == RightPane::Review && state.review_ui.snapshot_view.is_none();
         bar = bar.child(
             el().key("timeline-review-btn")
                 .role("button")
@@ -302,24 +326,24 @@ impl AppState {
         };
         let label = format_event_label(&ev);
         if let Some(content) = ev.snapshot_content {
-            self.clear_right_pane_overlays();
-            self.show_editor = false;
-            self.review_ui.open = true;
+            self.set_right_pane(RightPane::Review);
             self.review_ui.terminal_id = Some(terminal_id.to_string());
-            self.review_ui.snapshot_view = Some(SnapshotPreview {
-                terminal_id: terminal_id.to_string(),
+            self.review_ui.snapshot_scroll_y = 0.0;
+            self.review_ui.snapshot_view = Some(SnapshotPreview::new(
+                terminal_id.to_string(),
                 seq,
                 rel_path,
                 label,
                 content,
-                state_id: ev.state_id,
-            });
+                ev.state_id,
+            ));
             self.terminal_fullscreen = false;
             self.active_pane = ActivePane::Editor;
         } else {
             if self.review_ui.snapshot_view.is_some() {
                 self.review_ui.snapshot_view = None;
-                if self.review_ui.open {
+                self.review_ui.snapshot_scroll_y = 0.0;
+                if self.right_pane == RightPane::Review {
                     self.close_right_pane_completely();
                 }
             }
@@ -347,11 +371,7 @@ impl AppState {
         self.editor
             .open_readonly_snapshot(&key, title, &content, &rel_path);
         self.close_review_pane();
-        self.checks_ui.open = false;
-        self.worldlines_ui.open = false;
-        self.plan_board_ui.open = false;
-        self.show_preview = false;
-        self.show_editor = true;
+        self.set_right_pane(RightPane::Editor);
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
         self.status_message = Some(format!("Opened read-only snapshot #{seq} for {rel_path}"));

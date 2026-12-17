@@ -47,6 +47,59 @@ pub fn external_cli_resume_args(cli: ExternalCli, session_id: Option<&str>) -> V
     }
 }
 
+fn is_safe_cli_flag_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+}
+
+/// Build interactive handoff CLI arguments (optional model/effort + initial prompt).
+pub fn external_cli_handoff_args(
+    cli: ExternalCli,
+    prompt: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let prompt = prompt.trim();
+    match cli {
+        ExternalCli::Claude | ExternalCli::Codex | ExternalCli::Grok => {
+            if let Some(m) = model.filter(|m| is_safe_cli_flag_value(m)) {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            if !prompt.is_empty() {
+                args.push("--".into());
+                args.push(prompt.into());
+            }
+        }
+        ExternalCli::Gemini => {
+            if let Some(m) = model.filter(|m| is_safe_cli_flag_value(m)) {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            if let Some(e) = effort.filter(|e| is_safe_cli_flag_value(e)) {
+                let mapped = if e == "off" { "none" } else { e };
+                args.push("--effort".into());
+                args.push(mapped.into());
+            }
+            if !prompt.is_empty() {
+                args.push(format!("--prompt-interactive={prompt}"));
+            }
+        }
+        ExternalCli::Muse => {
+            if !prompt.is_empty() {
+                args.push("--".into());
+                args.push(prompt.into());
+            }
+        }
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +141,34 @@ mod tests {
         );
         assert!(external_cli_resume_args(ExternalCli::Muse, Some("m1")).is_empty());
         assert!(external_cli_resume_args(ExternalCli::Claude, Some("-bad")).is_empty());
+
+        assert_eq!(
+            external_cli_handoff_args(
+                ExternalCli::Claude,
+                "finish auth",
+                Some("claude-opus-4-6"),
+                Some("high")
+            ),
+            vec!["--model", "claude-opus-4-6", "--", "finish auth"]
+        );
+        assert_eq!(
+            external_cli_handoff_args(
+                ExternalCli::Gemini,
+                "audit ui",
+                Some("gemini-2.5-pro"),
+                Some("off")
+            ),
+            vec![
+                "--model",
+                "gemini-2.5-pro",
+                "--effort",
+                "none",
+                "--prompt-interactive=audit ui"
+            ]
+        );
+        assert_eq!(
+            external_cli_handoff_args(ExternalCli::Codex, "-flag-like", Some("--bad"), None),
+            vec!["--", "-flag-like"]
+        );
     }
 }

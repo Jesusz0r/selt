@@ -93,6 +93,7 @@ pub struct StreamAccumulator {
     pub(super) tool_index_by_id: BTreeMap<String, usize>,
     pub(super) google_seen_calls: BTreeSet<String>,
     pub(super) google_last_thought: String,
+    pub(super) google_candidates_tokens: Option<u64>,
     pub(super) stop_reason: StopReason,
     pub(super) usage: ResponseUsage,
     pub(super) saw_terminal: bool,
@@ -106,6 +107,7 @@ impl StreamAccumulator {
             tool_index_by_id: BTreeMap::new(),
             google_seen_calls: BTreeSet::new(),
             google_last_thought: String::new(),
+            google_candidates_tokens: None,
             stop_reason: StopReason::EndTurn,
             usage: ResponseUsage::default(),
             saw_terminal: false,
@@ -141,11 +143,20 @@ impl StreamAccumulator {
         let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "error" => {
+                let err_type = payload
+                    .pointer("/error/type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
                 let msg = payload
                     .pointer("/error/message")
                     .and_then(Value::as_str)
                     .unwrap_or("Anthropic stream error");
-                return Err(msg.to_string());
+                return Err(match err_type {
+                    Some(ty) if !msg.to_ascii_lowercase().contains(&ty.to_ascii_lowercase()) => {
+                        format!("{ty}: {msg}")
+                    }
+                    _ => msg.to_string(),
+                });
             }
             "message_start" => {
                 if let Some(u) = payload.pointer("/message/usage") {
@@ -200,10 +211,12 @@ impl StreamAccumulator {
                             completions_index: None,
                         }
                     }
-                    "server_tool_use" | "web_search_tool_result" => PartialBlock::ServerBlock {
-                        raw: cb.clone(),
-                        raw_input_json: String::new(),
-                    },
+                    "server_tool_use" | "web_search_tool_result" | "redacted_thinking" => {
+                        PartialBlock::ServerBlock {
+                            raw: cb.clone(),
+                            raw_input_json: String::new(),
+                        }
+                    }
                     _ => PartialBlock::Text {
                         text: cb
                             .get("text")
@@ -306,9 +319,18 @@ impl StreamAccumulator {
         if let Some(cr) = cache_read {
             self.usage.cache_read_tokens = Some(cr);
         }
+        let cache_write = u
+            .pointer("/input_tokens_details/cache_write_tokens")
+            .and_then(Value::as_u64);
+        if let Some(cw) = cache_write {
+            self.usage.cache_write_tokens = Some(cw);
+        }
         if let Some(total_in) = u.get("input_tokens").and_then(Value::as_u64) {
-            self.usage.uncached_input_tokens =
-                Some(total_in.saturating_sub(cache_read.unwrap_or(0)));
+            self.usage.uncached_input_tokens = Some(
+                total_in
+                    .saturating_sub(cache_read.unwrap_or(0))
+                    .saturating_sub(cache_write.unwrap_or(0)),
+            );
         }
         if let Some(out) = u.get("output_tokens").and_then(Value::as_u64) {
             self.usage.output_tokens = out;
@@ -376,22 +398,57 @@ impl StreamAccumulator {
     fn capture_responses_function_call(
         &mut self,
         item: &Value,
+        authoritative: bool,
         on_delta: &mut dyn FnMut(StreamDelta),
     ) {
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let call_id = item
             .get("call_id")
-            .or_else(|| item.get("id"))
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or(item_id)
             .unwrap_or("");
         if call_id.is_empty() {
             return;
         }
-        if let Some(&idx) = self.tool_index_by_id.get(call_id) {
-            if let PartialBlock::ToolUse { raw_args, .. } = &mut self.blocks[idx]
-                && raw_args.is_empty()
-                && let Some(args) = item.get("arguments").and_then(Value::as_str)
+        let existing_idx = self
+            .tool_index_by_id
+            .get(call_id)
+            .copied()
+            .or_else(|| item_id.and_then(|id| self.tool_index_by_id.get(id).copied()));
+        if let Some(idx) = existing_idx {
+            self.tool_index_by_id.insert(call_id.to_string(), idx);
+            if let Some(iid) = item_id {
+                self.tool_index_by_id.insert(iid.to_string(), idx);
+            }
+            if let PartialBlock::ToolUse {
+                id, name, raw_args, ..
+            } = &mut self.blocks[idx]
             {
-                *raw_args = args.to_string();
+                if let Some(actual_call_id) = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    *id = actual_call_id.to_string();
+                }
+                if name.is_empty()
+                    && let Some(n) = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    *name = n.to_string();
+                }
+                if let Some(args) = item.get("arguments").and_then(Value::as_str)
+                    && !args.is_empty()
+                    && (authoritative || raw_args.is_empty())
+                {
+                    *raw_args = args.to_string();
+                }
             }
             return;
         }
@@ -407,6 +464,9 @@ impl StreamAccumulator {
             .to_string();
         let idx = self.blocks.len();
         self.tool_index_by_id.insert(call_id.to_string(), idx);
+        if let Some(iid) = item_id {
+            self.tool_index_by_id.insert(iid.to_string(), idx);
+        }
         self.blocks.push(PartialBlock::ToolUse {
             id: call_id.to_string(),
             name: name.clone(),
@@ -421,6 +481,22 @@ impl StreamAccumulator {
         });
     }
 
+    fn resolve_responses_tool_index(&self, id: &str) -> Option<usize> {
+        if !id.is_empty() {
+            return self.tool_index_by_id.get(id).copied();
+        }
+        let mut found: Option<usize> = None;
+        for (idx, block) in self.blocks.iter().enumerate() {
+            if matches!(block, PartialBlock::ToolUse { .. }) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(idx);
+            }
+        }
+        found
+    }
+
     fn feed_responses(
         &mut self,
         payload: &Value,
@@ -429,12 +505,24 @@ impl StreamAccumulator {
         let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "error" | "response.failed" => {
+                let code = payload
+                    .pointer("/error/code")
+                    .or_else(|| payload.pointer("/error/type"))
+                    .or_else(|| payload.pointer("/response/error/code"))
+                    .or_else(|| payload.pointer("/response/error/type"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
                 let msg = payload
                     .pointer("/error/message")
                     .or_else(|| payload.pointer("/response/error/message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Responses stream error");
-                return Err(msg.to_string());
+                return Err(match code {
+                    Some(c) if !msg.to_ascii_lowercase().contains(&c.to_ascii_lowercase()) => {
+                        format!("{c}: {msg}")
+                    }
+                    _ => msg.to_string(),
+                });
             }
             "response.output_text.delta" => {
                 if let Some(t) = payload.get("delta").and_then(Value::as_str) {
@@ -465,22 +553,13 @@ impl StreamAccumulator {
             "response.output_item.added" => {
                 let item = payload.get("item").unwrap_or(&Value::Null);
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    self.capture_responses_function_call(item, on_delta);
+                    self.capture_responses_function_call(item, false, on_delta);
                 }
             }
             "response.function_call_arguments.delta" => {
-                let id = payload
-                    .get("call_id")
-                    .or_else(|| payload.get("item_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let id = resolve_responses_arg_target_id(payload);
                 let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-                let target_idx = self.tool_index_by_id.get(id).copied().or_else(|| {
-                    self.blocks
-                        .iter()
-                        .rposition(|b| matches!(b, PartialBlock::ToolUse { .. }))
-                });
-                if let Some(idx) = target_idx
+                if let Some(idx) = self.resolve_responses_tool_index(id)
                     && let PartialBlock::ToolUse {
                         id: tool_id,
                         raw_args,
@@ -494,10 +573,24 @@ impl StreamAccumulator {
                     });
                 }
             }
+            "response.function_call_arguments.done" => {
+                let id = resolve_responses_arg_target_id(payload);
+                if let Some(args) = payload
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && let Some(idx) = self.resolve_responses_tool_index(id)
+                    && let PartialBlock::ToolUse { raw_args, .. } = &mut self.blocks[idx]
+                {
+                    *raw_args = args.to_string();
+                }
+            }
             "response.output_item.done" => {
                 let item = payload.get("item").unwrap_or(&Value::Null);
                 match item.get("type").and_then(Value::as_str) {
-                    Some("function_call") => self.capture_responses_function_call(item, on_delta),
+                    Some("function_call") => {
+                        self.capture_responses_function_call(item, true, on_delta)
+                    }
                     Some("reasoning") => self.capture_responses_reasoning_item(item),
                     _ => {}
                 }
@@ -521,7 +614,7 @@ impl StreamAccumulator {
                     for item in outputs {
                         match item.get("type").and_then(Value::as_str) {
                             Some("function_call") => {
-                                self.capture_responses_function_call(item, on_delta)
+                                self.capture_responses_function_call(item, true, on_delta)
                             }
                             Some("reasoning")
                                 if !self.blocks.iter().any(|b| {
@@ -721,6 +814,20 @@ impl StreamAccumulator {
     }
 }
 
+fn resolve_responses_arg_target_id(payload: &Value) -> &str {
+    payload
+        .get("call_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .get("item_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+}
+
 pub(super) fn parse_stop_reason(raw: &str) -> StopReason {
     match raw {
         "end_turn" | "stop" | "STOP" => StopReason::EndTurn,
@@ -728,5 +835,166 @@ pub(super) fn parse_stop_reason(raw: &str) -> StopReason {
         "max_tokens" | "length" | "MAX_TOKENS" => StopReason::MaxTokens,
         "pause_turn" => StopReason::PauseTurn,
         other => StopReason::Other(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed_all(protocol: ProviderProtocol, frames: &[&str]) -> StreamAccumulator {
+        let mut acc = StreamAccumulator::new(protocol);
+        for data in frames {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: (*data).to_string(),
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        }
+        acc
+    }
+
+    #[test]
+    fn responses_parallel_tool_calls_index_item_id_and_accept_authoritative_done() {
+        let resp = feed_all(
+            ProviderProtocol::OpenAiResponses,
+            &[
+                r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":""}}"#,
+                r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"grep","arguments":""}}"#,
+                r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"path\":"}"#,
+                r#"{"type":"response.function_call_arguments.delta","item_id":"fc_2","delta":"{\"pattern\":"}"#,
+                r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"a.rs\"}"}"#,
+                r#"{"type":"response.function_call_arguments.delta","item_id":"fc_2","delta":"\"foo\"}"}"#,
+                r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"authoritative_a.rs\"}"}}"#,
+                r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"grep","arguments":"{\"pattern\":\"foo\"}"}}"#,
+                r#"{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            ],
+        )
+        .finish_checked(false)
+        .unwrap();
+        assert_eq!(resp.blocks.len(), 2);
+        assert_eq!(resp.blocks[0]["id"], "call_1");
+        assert_eq!(resp.blocks[0]["input"]["path"], "authoritative_a.rs");
+        assert_eq!(resp.blocks[1]["id"], "call_2");
+        assert_eq!(resp.blocks[1]["input"]["pattern"], "foo");
+    }
+
+    #[test]
+    fn anthropic_redacted_thinking_passes_through_sse_verbatim() {
+        let resp = feed_all(
+            ProviderProtocol::AnthropicMessages,
+            &[
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"enc_opaque_blob"}}"#,
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+        )
+        .finish_checked(false)
+        .unwrap();
+        assert_eq!(resp.blocks.len(), 2);
+        assert_eq!(resp.blocks[0]["type"], "redacted_thinking");
+        assert_eq!(resp.blocks[0]["data"], "enc_opaque_blob");
+        assert_eq!(resp.blocks[1]["text"], "hi");
+    }
+
+    #[test]
+    fn openrouter_cache_write_and_google_thoughts_output_tokens_are_accounted() {
+        let resp = feed_all(
+            ProviderProtocol::OpenAiResponses,
+            &[
+                r#"{"type":"response.output_text.delta","delta":"ok"}"#,
+                r#"{"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":25,"input_tokens_details":{"cached_tokens":400,"cache_write_tokens":350}}}}"#,
+            ],
+        )
+        .finish_checked(false)
+        .unwrap();
+        assert_eq!(resp.usage.uncached_input_tokens, Some(250));
+        assert_eq!(resp.usage.cache_read_tokens, Some(400));
+        assert_eq!(resp.usage.cache_write_tokens, Some(350));
+        assert_eq!(resp.usage.total_input_tokens(), Some(1000));
+
+        let comp = feed_all(
+            ProviderProtocol::OpenAiCompletions,
+            &[
+                r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":300,"cache_write_tokens":500}}}"#,
+            ],
+        )
+        .finish_checked(false)
+        .unwrap();
+        assert_eq!(comp.usage.uncached_input_tokens, Some(200));
+        assert_eq!(comp.usage.cache_read_tokens, Some(300));
+        assert_eq!(comp.usage.cache_write_tokens, Some(500));
+        assert_eq!(comp.usage.total_input_tokens(), Some(1000));
+
+        let goog = feed_all(
+            ProviderProtocol::GoogleGenerate,
+            &[
+                r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":400,"candidatesTokenCount":30,"thoughtsTokenCount":50}}"#,
+            ],
+        )
+        .finish_checked(false)
+        .unwrap();
+        assert_eq!(goog.usage.output_tokens, 80);
+        assert_eq!(goog.usage.reasoning_tokens, Some(50));
+    }
+
+    #[test]
+    fn responses_function_call_arguments_handles_null_or_empty_call_id_and_restricts_fallback() {
+        // Parallel tool calls: null or empty call_id must fall back to item_id, and missing both
+        // must NOT corrupt either tool call.
+        let parallel = feed_all(
+            ProviderProtocol::OpenAiResponses,
+            &[
+                r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":""}}"#,
+                r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"grep","arguments":""}}"#,
+                r#"{"type":"response.function_call_arguments.delta","call_id":null,"item_id":"fc_1","delta":"{\"path\":\"a.rs\"}"}"#,
+                r#"{"type":"response.function_call_arguments.delta","call_id":"","item_id":"fc_2","delta":"{\"pattern\":\"bar\"}"}"#,
+                r#"{"type":"response.function_call_arguments.delta","call_id":null,"item_id":"","delta":"CORRUPT"}"#,
+                r#"{"type":"response.function_call_arguments.done","call_id":null,"item_id":"fc_1","arguments":"{\"path\":\"final_a.rs\"}"}"#,
+                r#"{"type":"response.completed","response":{"usage":{"input_tokens":50,"output_tokens":10}}}"#,
+            ],
+        )
+        .finish_checked(false)
+        .unwrap();
+        assert_eq!(parallel.blocks.len(), 2);
+        assert_eq!(parallel.blocks[0]["input"]["path"], "final_a.rs");
+        assert_eq!(parallel.blocks[1]["input"]["pattern"], "bar");
+
+        // Single tool call: empty id falls back unambiguously to the sole ToolUse block.
+        let single = feed_all(
+            ProviderProtocol::OpenAiResponses,
+            &[
+                r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_only","call_id":"call_only","name":"read_file","arguments":""}}"#,
+                r#"{"type":"response.function_call_arguments.delta","call_id":null,"delta":"{\"path\":\"only.rs\"}"}"#,
+                r#"{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+            ],
+        )
+        .finish_checked(false)
+        .unwrap();
+        assert_eq!(single.blocks.len(), 1);
+        assert_eq!(single.blocks[0]["input"]["path"], "only.rs");
+    }
+
+    #[test]
+    fn google_split_usage_chunks_preserve_cached_input_and_candidates_output() {
+        let goog = feed_all(
+            ProviderProtocol::GoogleGenerate,
+            &[
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":400,"candidatesTokenCount":30}}"#,
+                r#"{"candidates":[{"content":{"parts":[{"text":"!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"thoughtsTokenCount":50}}"#,
+            ],
+        )
+        .finish_checked(false)
+        .unwrap();
+        assert_eq!(goog.usage.cache_read_tokens, Some(400));
+        assert_eq!(goog.usage.uncached_input_tokens, Some(600));
+        assert_eq!(goog.usage.total_input_tokens(), Some(1000));
+        assert_eq!(goog.usage.reasoning_tokens, Some(50));
+        assert_eq!(goog.usage.output_tokens, 80);
     }
 }

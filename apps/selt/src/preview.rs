@@ -8,9 +8,10 @@ use rune::{
     Align, Color, Cursor, El, KeyEvent, Phase, Pixels, ScrollSpec, SurfaceFit, SurfacePlace,
     TextEdit, Tx, col, el, row, text, text_input,
 };
-use selt_runtime::preview::WebPreviewManager;
+use selt_runtime::preview::{PreviewSession, WebPreviewManager};
 use selt_shared::web_preview::{HandoffDecision, PreviewPointerPhase};
 
+use crate::bg_ops::PreviewShadow;
 use crate::theme::SeltPalette;
 
 pub type PreviewTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
@@ -27,6 +28,7 @@ pub type PreviewEditMutHook<S> = Rc<dyn Fn(&mut S) -> &mut TextEdit>;
 
 pub struct PreviewProps<'a> {
     pub previews: &'a WebPreviewManager,
+    pub shadow: Option<&'a PreviewShadow>,
     pub pixels: &'a HashMap<String, Pixels>,
     pub url_edit: &'a TextEdit,
     pub note_edit: &'a TextEdit,
@@ -34,6 +36,54 @@ pub struct PreviewProps<'a> {
     pub errors_open: bool,
     pub include_errors: bool,
     pub inspect_drag: Option<(i32, i32, i32, i32)>,
+}
+
+impl<'a> PreviewProps<'a> {
+    fn active_session(&self) -> Option<&'a PreviewSession> {
+        self.shadow.map_or_else(
+            || self.previews.active_session(),
+            PreviewShadow::active_session,
+        )
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        self.shadow
+            .map_or_else(|| self.previews.active_index(), |s| s.active)
+    }
+
+    fn visible_session_indices(&self) -> Vec<usize> {
+        self.shadow.map_or_else(
+            || self.previews.visible_session_indices(),
+            PreviewShadow::visible_session_indices,
+        )
+    }
+
+    fn sessions(&self) -> &'a [PreviewSession] {
+        self.shadow
+            .map_or_else(|| self.previews.sessions(), |s| s.sessions.as_slice())
+    }
+
+    fn canvas_span(&self) -> [f32; 2] {
+        self.shadow
+            .map_or_else(|| self.previews.canvas_span(), |s| s.canvas_span)
+    }
+
+    fn logical_viewport_size(&self, session: &PreviewSession) -> (u32, u32) {
+        if let Some(shadow) = self.shadow {
+            if session.state.viewport == selt_shared::web_preview::WebPreviewViewport::Desktop
+                && shadow.canvas_span[0] > 0.0
+                && shadow.canvas_span[1] > 0.0
+            {
+                return (
+                    shadow.canvas_span[0].round().max(1.0) as u32,
+                    shadow.canvas_span[1].round().max(1.0) as u32,
+                );
+            }
+            return session.state.viewport.dimensions();
+        }
+        self.previews
+            .logical_viewport_size(&session.state.preview_id)
+    }
 }
 
 #[derive(Clone)]
@@ -108,6 +158,7 @@ fn toolbar_btn<S: 'static>(
     if !disabled {
         base = base
             .focusable(true)
+            .cursor(Cursor::Pointer)
             .hover(p.bg_hover)
             .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx));
     }
@@ -183,14 +234,14 @@ pub fn web_preview_pane<S: 'static>(
     hooks: &PreviewHooks<S>,
 ) -> El {
     let mono = TextStyle::new(11.5, 500.0).mono();
-    let active = props.previews.active_session();
-    let active_idx = props.previews.active_index();
+    let active = props.active_session();
+    let active_idx = props.active_index();
 
     // 1. Tab header (38px, matching editor-tabs & terminal-tabs)
     let mut tabs_row = row().center_y().gap(4.0);
 
-    for idx in props.previews.visible_session_indices() {
-        let session = &props.previews.sessions()[idx];
+    for idx in props.visible_session_indices() {
+        let session = &props.sessions()[idx];
         let is_active = active_idx == Some(idx);
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();
@@ -209,6 +260,7 @@ pub fn web_preview_pane<S: 'static>(
                 .center_y()
                 .gap(6.0)
                 .radius(7.0)
+                .cursor(Cursor::Pointer)
                 .fill(if is_active {
                     p.bg_raised
                 } else {
@@ -238,6 +290,7 @@ pub fn web_preview_pane<S: 'static>(
                         .size(16.0, 16.0)
                         .center()
                         .radius(4.0)
+                        .cursor(Cursor::Pointer)
                         .hover(p.bg_hover)
                         .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
                         .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
@@ -653,9 +706,7 @@ pub fn web_preview_pane<S: 'static>(
     let stage = if let Some(session) = active {
         let is_desktop =
             session.state.viewport == selt_shared::web_preview::WebPreviewViewport::Desktop;
-        let (vw, vh) = props
-            .previews
-            .logical_viewport_size(&session.state.preview_id);
+        let (vw, vh) = props.logical_viewport_size(session);
         let (fw, fh) = session
             .frame
             .as_ref()
@@ -668,7 +719,7 @@ pub fn web_preview_pane<S: 'static>(
             let on_hover_move = hooks.on_canvas_hover.clone();
             let on_hover_leave = hooks.on_canvas_hover.clone();
             let on_canvas_layout = hooks.on_canvas_layout.clone();
-            let [cw, ch] = props.previews.canvas_span();
+            let [cw, ch] = props.canvas_span();
             el().key("preview-stage")
                 .w_full()
                 .grow(1.0)

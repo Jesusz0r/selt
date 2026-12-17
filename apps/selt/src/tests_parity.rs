@@ -9,7 +9,7 @@ use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::permissions::AgentPermissionMode;
 use selt_shared::preferences::ThemeId;
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::palette::{PaletteItem, PaletteMode};
 use crate::tests::{temp_dir, test_runtime_with};
 
@@ -156,12 +156,11 @@ fn zoom_shortcuts_and_preview_restore_pill_work() {
 
     // Minimizing Web Preview hides preview cleanly without adding footer pills; command restores it
     rt.click("preview-minimize");
-    assert!(!rt.state.show_preview);
-    assert!(!rt.state.show_editor);
+    assert_eq!(rt.state.right_pane, RightPane::None);
     assert!(rt.find("restore-preview").is_none());
     rt.update(|s, tx| s.run_command("open-web-preview", tx));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.show_preview);
+    assert_eq!(rt.state.right_pane, RightPane::Preview);
     assert_eq!(rt.state.active_pane, ActivePane::Preview);
 
     let _ = fs::remove_dir_all(&data_dir);
@@ -197,7 +196,7 @@ fn attention_toast_and_clickable_attention_item_jump_to_terminal() {
     assert!(rt.presented("attention-popover").is_some());
     rt.click("attention-item-0");
     assert_eq!(rt.state.terminals.active, Some(1));
-    assert!(!rt.state.attention_open);
+    assert_ne!(rt.state.active_modal, ActiveModal::Attention);
 }
 
 #[test]
@@ -665,7 +664,7 @@ fn project_switch_isolates_terminals_and_terminal_links_open_files_and_urls() {
         rt.state.editor.active_tab().map(|t| t.rel_path.as_str()),
         Some("src/main.rs")
     );
-    assert!(rt.state.show_editor);
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
     let urls = rt.take_url_requests();
     assert_eq!(urls, vec!["https://example.com".to_string()]);
 
@@ -711,7 +710,7 @@ fn explorer_keyboard_navigates_expands_opens_renames_deletes_and_type_aheads() {
     // Enter opens the selected file pinned in Editor.
     rt.key(rune::Key::Enter.into());
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.show_editor);
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
     assert_eq!(
         rt.state.editor.active_tab().map(|t| t.rel_path.as_str()),
         Some("src/main.rs")

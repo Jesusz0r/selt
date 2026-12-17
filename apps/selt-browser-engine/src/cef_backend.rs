@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,17 +25,17 @@ use selt_shared::web_preview::{
     PreviewErrorSource, PreviewPointerPhase, WebPreviewViewport, is_preview_paste_chord,
 };
 
-use crate::cef_app::SeltCefApp;
+use crate::cef_app::create_cef_app;
 use crate::cef_dom::{
     CLEAR_INSPECT_OVERLAY_JS, DOM_MSG_NAME, INSTALL_INSPECT_HOVER_JS, PICK_MSG_NAME,
     build_dom_action_js, build_hover_call_js, build_pick_at_js, parse_key_spec,
 };
-use crate::cef_handlers::SeltClient;
+use crate::cef_handlers::create_selt_client;
 use crate::cef_requests::validate_navigation_url;
-use crate::cef_scheduler::tick_pending_work;
+use crate::cef_scheduler::{PUMP_IDLE_INTERVAL, next_pump_wait, tick_pending_work};
 use crate::cef_state::{
     CefSessionState, EventEmitter, PendingDomEntry, PendingHistoryFallback, PendingWait,
-    SharedState, browser_for, send_frame_message,
+    SharedState, browser_for, create_private_temp_dir, ensure_private_dir, send_frame_message,
 };
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -51,7 +51,7 @@ fn spawn_browser_for_session(
     let window_info = WindowInfo::default().set_as_windowless(0);
     #[cfg(not(target_os = "linux"))]
     let window_info = WindowInfo::default().set_as_windowless(std::ptr::null_mut());
-    let mut client = SeltClient::new(preview_id.to_string(), browser_gen, Arc::clone(shared));
+    let mut client = create_selt_client(preview_id.to_string(), browser_gen, Arc::clone(shared));
     let browser_settings = BrowserSettings {
         windowless_frame_rate: 60,
         background_color: 0xff0f121a,
@@ -79,7 +79,7 @@ fn dispatch_pointer_event(
         .lock()
         .ok()
         .and_then(|mut s| {
-            s.last_input_at = Instant::now();
+            s.note_input();
             s.sessions
                 .get(preview_id)
                 .map(|sess| (sess.inspect, sess.browser.clone()))
@@ -127,6 +127,9 @@ fn dispatch_pointer_event(
 }
 
 fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -> bool {
+    if let Ok(mut s) = shared.lock() {
+        s.note_activity();
+    }
     match cmd {
         BrowserEngineCommand::CreateSession {
             preview_id,
@@ -197,8 +200,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                                 can_go_forward: sess.can_go_forward,
                             };
                             let _ = s.emitter.send(Some(ev));
-                            sess.frame_dirty = !sess.latest_rgba.is_empty();
-                            s.flush_dirty_frame(&preview_id, true);
+                            s.republish_current_frame(&preview_id);
                         }
                     }
                     return false;
@@ -361,7 +363,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                     (None, false)
                 };
                 if res.0.is_some() {
-                    s.last_input_at = Instant::now();
+                    s.note_input();
                 }
                 res
             };
@@ -384,7 +386,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                 .lock()
                 .ok()
                 .and_then(|mut s| {
-                    s.last_input_at = Instant::now();
+                    s.note_input();
                     s.sessions.get_mut(&preview_id).map(|sess| {
                         let need_install = if sess.inspect && !leave {
                             if sess.hover_js_url.as_deref() != Some(sess.url.as_str()) {
@@ -462,7 +464,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
         }
         BrowserEngineCommand::KeyPress { preview_id, key } => {
             if let Ok(mut s) = shared.lock() {
-                s.last_input_at = Instant::now();
+                s.note_input();
             }
             if let Some(spec) = parse_key_spec(&key)
                 && let Some(host) = browser_for(shared, &preview_id).and_then(|b| b.host())
@@ -513,7 +515,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                 .lock()
                 .ok()
                 .and_then(|mut s| {
-                    s.last_input_at = Instant::now();
+                    s.note_input();
                     s.sessions
                         .get(&preview_id)
                         .map(|sess| (sess.browser.clone(), sess.effective_dimensions()))
@@ -818,7 +820,7 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
 
     let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
-    let mut app = SeltCefApp::new();
+    let mut app = create_cef_app();
 
     let exit_code = cef::execute_process(
         Some(args.as_main_args()),
@@ -834,17 +836,13 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
 
     let (raw_cache_dir, cleanup_cache_on_exit) =
         match std::env::var_os("SELT_PREVIEW_CACHE_DIR").filter(|v| !v.is_empty()) {
-            Some(dir) => (PathBuf::from(dir), false),
-            None => {
-                let cache_seq = CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
-                (
-                    std::env::temp_dir()
-                        .join(format!("selt-cef-cache-{}-{cache_seq}", std::process::id())),
-                    true,
-                )
+            Some(dir) => {
+                let p = PathBuf::from(dir);
+                ensure_private_dir(&p)?;
+                (p, false)
             }
+            None => (create_private_temp_dir("selt-cef-cache", &CACHE_SEQ)?, true),
         };
-    let _ = std::fs::create_dir_all(&raw_cache_dir);
     let root_cache_dir = raw_cache_dir.canonicalize().unwrap_or(raw_cache_dir);
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -885,6 +883,7 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
     }
 
     let (emitter_guard, emitter_tx) = EventEmitter::new()?;
+    let idle_init = Instant::now() - Duration::from_secs(5);
     let shared = Arc::new(Mutex::new(SharedState {
         emitter: emitter_tx,
         root_cache_dir: root_cache_dir.clone(),
@@ -895,7 +894,9 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
         pending_waits: Vec::new(),
         wait_probe_seq: 0,
         wait_probe_results: HashMap::new(),
-        last_input_at: Instant::now() - Duration::from_secs(5),
+        last_input_at: idle_init,
+        last_paint_at: idle_init,
+        last_activity_at: idle_init,
     }));
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<BrowserEngineCommand>();
@@ -1043,26 +1044,30 @@ fn coalesce_commands(raw: Vec<BrowserEngineCommand>) -> Vec<BrowserEngineCommand
 }
 
 fn pump_until_shutdown(shared: &Arc<Mutex<SharedState>>, cmd_rx: &Receiver<BrowserEngineCommand>) {
+    let mut batch = Vec::new();
     loop {
-        let mut batch = Vec::new();
         while let Ok(cmd) = cmd_rx.try_recv() {
             batch.push(cmd);
         }
-        for cmd in coalesce_commands(batch) {
-            if handle_command(shared, cmd) {
-                return;
+        if !batch.is_empty() {
+            let drained = std::mem::take(&mut batch);
+            for cmd in coalesce_commands(drained) {
+                if handle_command(shared, cmd) {
+                    return;
+                }
             }
         }
         cef::do_message_loop_work();
         tick_pending_work(shared);
-        let active = shared.lock().ok().is_some_and(|s| {
-            s.last_input_at.elapsed() < Duration::from_millis(600)
-                || s.sessions
-                    .values()
-                    .any(|sess| sess.loading || sess.pending_history_fallback.is_some())
-                || !s.pending_waits.is_empty()
-                || !s.pending_dom.is_empty()
-        });
-        thread::sleep(Duration::from_millis(if active { 1 } else { 8 }));
+        let wait = shared
+            .lock()
+            .ok()
+            .map(|s| next_pump_wait(&s, Instant::now()))
+            .unwrap_or(PUMP_IDLE_INTERVAL);
+        match cmd_rx.recv_timeout(wait) {
+            Ok(first) => batch.push(first),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
     }
 }

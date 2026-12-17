@@ -35,7 +35,7 @@ const LINK_MODE: u32 = 0o120000;
 const ASSUME_VALID: u16 = 0x8000;
 const SKIP_WORKTREE: u16 = 0x4000;
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct CacheEntry {
     identity: FileIdentity,
     git_mode: u32,
@@ -94,11 +94,12 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
     let mut deletes = Vec::new();
     let mut index_blobs = Vec::new();
     let mut kept: HashMap<String, CacheEntry> = HashMap::new();
+    let mut dir_cache: HashMap<String, std::sync::Arc<fs::File>> = HashMap::new();
     for (path, action) in plan {
         seen.insert(path.clone());
         match action {
             Plan::Delete => deletes.push(path),
-            Plan::Hash => match cache_hit(capture_fs, parent_map, &cache, &path)? {
+            Plan::Hash => match cache_hit(capture_fs, &mut dir_cache, parent_map, &cache, &path)? {
                 Some(entry) => {
                     kept.insert(path, entry);
                 }
@@ -145,7 +146,9 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
 
     if hashes.is_empty() && deletes.is_empty() && index_blobs.is_empty() {
         source.verify(capture_fs)?;
-        save_cache(store_dir, store, parent_commit, &kept);
+        if kept != cache {
+            save_cache(store_dir, store, parent_commit, &kept);
+        }
         return Ok(reused_parent_state(
             parent_commit,
             parent_tree,
@@ -162,7 +165,7 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
     let mut accepted: Vec<(String, u32, Oid)> = Vec::new();
     for (path, mode, oid) in index_blobs {
         // Like the full walk, a domain path absent from disk is not captured.
-        let Some(anchored) = capture_fs.resolve(&path)? else {
+        let Some(anchored) = capture_fs.resolve_cached(&path, &mut dir_cache)? else {
             flat.remove(&path);
             continue;
         };
@@ -236,7 +239,7 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
         flat.insert(path, (mode, owned_oid));
     }
     for path in hashes {
-        let Some(anchored) = capture_fs.resolve(&path)? else {
+        let Some(anchored) = capture_fs.resolve_cached(&path, &mut dir_cache)? else {
             flat.remove(&path);
             continue;
         };
@@ -282,7 +285,9 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
     let mut next_cache = kept;
     next_cache.extend(fresh);
     if &flat == parent_map {
-        save_cache(store_dir, store, parent_commit, &next_cache);
+        if next_cache != cache {
+            save_cache(store_dir, store, parent_commit, &next_cache);
+        }
         return Ok(reused_parent_state(
             parent_commit,
             parent_tree,
@@ -310,6 +315,7 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
 
 fn cache_hit(
     capture_fs: &CaptureRoot,
+    dir_cache: &mut HashMap<String, std::sync::Arc<fs::File>>,
     parent_map: &HashMap<String, FlatEntry>,
     cache: &HashMap<String, CacheEntry>,
     path: &str,
@@ -323,7 +329,7 @@ fn cache_hit(
     if *parent_mode != entry.git_mode || *parent_oid != entry.oid {
         return Ok(None);
     }
-    let Some(anchored) = capture_fs.resolve(path)? else {
+    let Some(anchored) = capture_fs.resolve_cached(path, dir_cache)? else {
         return Ok(None);
     };
     if anchored.identity == entry.identity && anchored.identity.mtime < entry.recorded_at {
@@ -430,10 +436,11 @@ fn check_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn caches() -> &'static Mutex<HashMap<Oid, HashMap<String, CacheEntry>>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<Oid, HashMap<String, CacheEntry>>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+type StatCacheLru = Vec<(Oid, HashMap<String, CacheEntry>)>;
+
+fn caches() -> &'static Mutex<StatCacheLru> {
+    static CACHE: std::sync::OnceLock<Mutex<StatCacheLru>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(TREE_MAP_CACHE_SIZE)))
 }
 
 fn now_pair() -> (i64, i64) {
@@ -450,12 +457,14 @@ fn load_cache(store_dir: &Path, store: &Repository, commit: &str) -> HashMap<Str
     let Ok(oid) = oid_ext(store, commit) else {
         return HashMap::new();
     };
-    if let Some(hit) = caches()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&oid)
     {
-        return hit.clone();
+        let mut cache = caches().lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(pos) = cache.iter().position(|(key, _)| *key == oid) {
+            let entry = cache.remove(pos);
+            let hit = entry.1.clone();
+            cache.push(entry);
+            return hit;
+        }
     }
     let Some(loaded) = read_cache_file(store_dir, store, commit) else {
         return HashMap::new();
@@ -464,17 +473,16 @@ fn load_cache(store_dir: &Path, store: &Repository, commit: &str) -> HashMap<Str
     loaded
 }
 
-/// Keep the in-memory stat caches bounded like the tree-map cache; the
-/// store file is the durable copy.
+/// Keep the in-memory stat caches bounded like the tree-map cache with
+/// deterministic LRU eviction; the store file is the disposable advisory copy.
 fn remember(oid: Oid, entries: HashMap<String, CacheEntry>) {
     let mut cache = caches().lock().unwrap_or_else(|poison| poison.into_inner());
-    if cache.len() >= TREE_MAP_CACHE_SIZE
-        && !cache.contains_key(&oid)
-        && let Some(oldest) = cache.keys().next().cloned()
-    {
-        cache.remove(&oldest);
+    if let Some(pos) = cache.iter().position(|(key, _)| *key == oid) {
+        cache.remove(pos);
+    } else if cache.len() >= TREE_MAP_CACHE_SIZE {
+        cache.remove(0);
     }
-    cache.insert(oid, entries);
+    cache.push((oid, entries));
 }
 
 fn save_cache(
@@ -601,8 +609,7 @@ fn write_cache_file(
         .map_err(|e| format!("create capture stat cache failed: {e}"))?;
     file.write_all(&body)
         .map_err(|e| format!("write capture stat cache failed: {e}"))?;
-    file.sync_all()
-        .map_err(|e| format!("sync capture stat cache failed: {e}"))?;
+    drop(file);
     fs::rename(&temp, store_dir.join(CACHE_FILE))
         .map_err(|e| format!("publish capture stat cache failed: {e}"))?;
     Ok(())

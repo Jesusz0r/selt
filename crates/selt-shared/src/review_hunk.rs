@@ -4,6 +4,8 @@
 //! where `start_line` is the 0-based insertion point (exact Monaco `ILineChange`
 //! convention preserved 1:1).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
@@ -120,11 +122,19 @@ fn feed_u32(mut hash: u32, value: u32) -> u32 {
 fn feed_lines(hash: u32, lines: &[&str]) -> u32 {
     let mut next = feed_u32(hash, lines.len() as u32);
     for line in lines {
-        let utf16_len = line.encode_utf16().count() as u32;
-        next = feed_u32(next, utf16_len);
-        for code in line.encode_utf16() {
-            next = fnv_byte(next, (code & 0xff) as u8);
-            next = fnv_byte(next, (code >> 8) as u8);
+        if line.is_ascii() {
+            next = feed_u32(next, line.len() as u32);
+            for &b in line.as_bytes() {
+                next = fnv_byte(next, b);
+                next = fnv_byte(next, 0);
+            }
+        } else {
+            let utf16_len = line.encode_utf16().count() as u32;
+            next = feed_u32(next, utf16_len);
+            for code in line.encode_utf16() {
+                next = fnv_byte(next, (code & 0xff) as u8);
+                next = fnv_byte(next, (code >> 8) as u8);
+            }
         }
     }
     next
@@ -241,8 +251,8 @@ pub fn apply_hunk_replacement(
 }
 
 /// Compute contiguous changed hunks between `baseline` and `current` using
-/// prefix/suffix trimming + bounded LCS (falls back to single whole-file hunk on
-/// very large matrices so the UI thread never stalls).
+/// prefix/suffix trimming + linear-space O(ND) Myers diff over pre-interned
+/// `u32` line IDs.
 pub fn compute_review_hunks(baseline: &str, current: &str) -> Vec<ReviewHunkView> {
     if baseline == current {
         return Vec::new();
@@ -265,15 +275,10 @@ pub fn compute_review_hunks(baseline: &str, current: &str) -> Vec<ReviewHunkView
     let a_mid = &a[prefix..a.len() - suffix];
     let b_mid = &b[prefix..b.len() - suffix];
 
-    // Guard DP memory at 4M cells (~16 MiB); fall back to single changed span.
-    let pairs: Vec<(usize, usize)> = if a_mid.len().saturating_mul(b_mid.len()) <= 4_000_000 {
-        lcs_matches(a_mid, b_mid)
-            .into_iter()
-            .map(|(i, j)| (prefix + i, prefix + j))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let pairs: Vec<(usize, usize)> = myers_matches(a_mid, b_mid)
+        .into_iter()
+        .map(|(i, j)| (prefix + i, prefix + j))
+        .collect();
 
     let mut hunks = Vec::new();
     let mut prev_a = prefix;
@@ -316,38 +321,250 @@ pub fn compute_review_hunks(baseline: &str, current: &str) -> Vec<ReviewHunkView
     hunks
 }
 
-fn lcs_matches(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
-    let m = a.len();
-    let n = b.len();
-    if m == 0 || n == 0 {
+/// Upper bound on half-edit-distance `d` per middle-snake search (exact up to
+/// 16,384 changed lines in linear space; larger rewrites gracefully collapse the
+/// remaining sub-span to one hunk without stalling the UI thread).
+const MAX_MYERS_D: usize = 8_192;
+
+struct MiddleSnake {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+fn myers_matches<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(usize, usize)> {
+    if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
-    let stride = n + 1;
-    let mut dp = vec![0u32; (m + 1) * stride];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i * stride + j] = if a[i] == b[j] {
-                dp[(i + 1) * stride + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
-            };
-        }
-    }
+    let mut intern: HashMap<&'a str, u32> = HashMap::with_capacity(a.len().max(b.len()));
+    let mut next_id = 0u32;
+    let mut intern_slice = |slice: &[&'a str]| -> Vec<u32> {
+        slice
+            .iter()
+            .map(|&line| {
+                *intern.entry(line).or_insert_with(|| {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                })
+            })
+            .collect()
+    };
+    let a_ids = intern_slice(a);
+    let b_ids = intern_slice(b);
+
+    let max_d = (a_ids.len() + b_ids.len()).div_ceil(2).min(MAX_MYERS_D);
+    let v_len = 2 * max_d + 3;
+    let mut vf = vec![-1isize; v_len];
+    let mut vb = vec![-1isize; v_len];
     let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < m && j < n {
-        if a[i] == b[j] {
-            out.push((i, j));
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-            i += 1;
+    myers_recurse(
+        &a_ids,
+        &b_ids,
+        0,
+        a_ids.len(),
+        0,
+        b_ids.len(),
+        &mut vf,
+        &mut vb,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn myers_recurse(
+    a: &[u32],
+    b: &[u32],
+    mut start_a: usize,
+    mut end_a: usize,
+    mut start_b: usize,
+    mut end_b: usize,
+    vf: &mut [isize],
+    vb: &mut [isize],
+    out: &mut Vec<(usize, usize)>,
+) {
+    while start_a < end_a && start_b < end_b && a[start_a] == b[start_b] {
+        out.push((start_a, start_b));
+        start_a += 1;
+        start_b += 1;
+    }
+    let mut suffix = 0usize;
+    while start_a + suffix < end_a
+        && start_b + suffix < end_b
+        && a[end_a - 1 - suffix] == b[end_b - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    end_a -= suffix;
+    end_b -= suffix;
+
+    if start_a < end_a
+        && start_b < end_b
+        && let Some(snake) = find_middle_snake(&a[start_a..end_a], &b[start_b..end_b], vf, vb)
+    {
+        myers_recurse(
+            a,
+            b,
+            start_a,
+            start_a + snake.x0,
+            start_b,
+            start_b + snake.y0,
+            vf,
+            vb,
+            out,
+        );
+        for t in 0..(snake.x1 - snake.x0) {
+            out.push((start_a + snake.x0 + t, start_b + snake.y0 + t));
+        }
+        myers_recurse(
+            a,
+            b,
+            start_a + snake.x1,
+            end_a,
+            start_b + snake.y1,
+            end_b,
+            vf,
+            vb,
+            out,
+        );
+    }
+
+    for k in 0..suffix {
+        out.push((end_a + k, end_b + k));
+    }
+}
+
+fn find_middle_snake(
+    a: &[u32],
+    b: &[u32],
+    vf: &mut [isize],
+    vb: &mut [isize],
+) -> Option<MiddleSnake> {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let max_d = (a.len() + b.len()).div_ceil(2).min(MAX_MYERS_D) as isize;
+    let v_off = max_d + 1;
+    let v_len = (2 * max_d + 3) as usize;
+    vf[..v_len].fill(-1);
+    vb[..v_len].fill(-1);
+
+    let delta = n - m;
+    let odd = (delta & 1) != 0;
+
+    for d in 0..=max_d {
+        let k_lo = if -d < -m {
+            let shift = (-m) - (-d);
+            -d + shift + (shift & 1)
         } else {
-            j += 1;
+            -d
+        };
+        let k_hi = d.min(n);
+
+        let mut k = k_lo;
+        while k <= k_hi {
+            let idx = (v_off + k) as usize;
+            let x0 = if d == 0 {
+                0
+            } else {
+                let down = if k == d { -1 } else { vf[idx + 1] };
+                let right = if k == -d { -1 } else { vf[idx - 1] };
+                if down < 0 && right < 0 {
+                    vf[idx] = -1;
+                    k += 2;
+                    continue;
+                }
+                if right < 0 || (down >= 0 && right < down) {
+                    down
+                } else {
+                    right + 1
+                }
+            };
+            let y0 = x0 - k;
+            if x0 > n || y0 > m {
+                vf[idx] = -1;
+                k += 2;
+                continue;
+            }
+            let mut x = x0;
+            let mut y = y0;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            vf[idx] = x;
+
+            if odd {
+                let c = delta - k;
+                if c > -d && c < d {
+                    let b_idx = (v_off + c) as usize;
+                    let u = vb[b_idx];
+                    if u >= 0 && x + u >= n {
+                        return Some(MiddleSnake {
+                            x0: x0 as usize,
+                            y0: y0 as usize,
+                            x1: x as usize,
+                            y1: y as usize,
+                        });
+                    }
+                }
+            }
+            k += 2;
+        }
+
+        let mut c = k_lo;
+        while c <= k_hi {
+            let idx = (v_off + c) as usize;
+            let u0 = if d == 0 {
+                0
+            } else {
+                let down = if c == d { -1 } else { vb[idx + 1] };
+                let right = if c == -d { -1 } else { vb[idx - 1] };
+                if down < 0 && right < 0 {
+                    vb[idx] = -1;
+                    c += 2;
+                    continue;
+                }
+                if right < 0 || (down >= 0 && right < down) {
+                    down
+                } else {
+                    right + 1
+                }
+            };
+            let v0 = u0 - c;
+            if u0 > n || v0 > m {
+                vb[idx] = -1;
+                c += 2;
+                continue;
+            }
+            let mut u = u0;
+            let mut v = v0;
+            while u < n && v < m && a[(n - 1 - u) as usize] == b[(m - 1 - v) as usize] {
+                u += 1;
+                v += 1;
+            }
+            vb[idx] = u;
+
+            if !odd {
+                let k = delta - c;
+                if k >= -d && k <= d {
+                    let f_idx = (v_off + k) as usize;
+                    let x = vf[f_idx];
+                    if x >= 0 && x + u >= n {
+                        return Some(MiddleSnake {
+                            x0: (n - u) as usize,
+                            y0: (m - v) as usize,
+                            x1: (n - u0) as usize,
+                            y1: (m - v0) as usize,
+                        });
+                    }
+                }
+            }
+            c += 2;
         }
     }
-    out
+    None
 }
 
 #[cfg(test)]
@@ -422,5 +639,123 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("no longer matches"));
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_utf16_reference_bit_for_bit() {
+        fn ref_feed_lines(hash: u32, lines: &[&str]) -> u32 {
+            let mut next = feed_u32(hash, lines.len() as u32);
+            for line in lines {
+                let utf16_len = line.encode_utf16().count() as u32;
+                next = feed_u32(next, utf16_len);
+                for code in line.encode_utf16() {
+                    next = fnv_byte(next, (code & 0xff) as u8);
+                    next = fnv_byte(next, (code >> 8) as u8);
+                }
+            }
+            next
+        }
+
+        let cases: &[&[&str]] = &[
+            &[],
+            &[""],
+            &["fn main() { println!(\"hello\"); }"],
+            &["ascii line 1", "ascii line 2", "tabs\tand\x7fdel"],
+            &["café naïve", "🚀 emoji surrogate", "plain ascii"],
+        ];
+        for lines in cases {
+            assert_eq!(
+                feed_lines(FNV_OFFSET_BASIS, lines),
+                ref_feed_lines(FNV_OFFSET_BASIS, lines)
+            );
+        }
+    }
+
+    #[test]
+    fn myers_matches_optimal_lcs_on_randomized_sequences() {
+        fn dp_lcs_len(a: &[&str], b: &[&str]) -> usize {
+            let m = a.len();
+            let n = b.len();
+            let mut dp = vec![0usize; (m + 1) * (n + 1)];
+            let stride = n + 1;
+            for i in (0..m).rev() {
+                for j in (0..n).rev() {
+                    dp[i * stride + j] = if a[i] == b[j] {
+                        dp[(i + 1) * stride + (j + 1)] + 1
+                    } else {
+                        dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                    };
+                }
+            }
+            dp[0]
+        }
+
+        let alphabet = ["a", "b", "c", "d", "e", "f"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..250 {
+            let len_a = (next_u64() % 28) as usize;
+            let len_b = (next_u64() % 28) as usize;
+            let a: Vec<&str> = (0..len_a)
+                .map(|_| alphabet[(next_u64() as usize) % alphabet.len()])
+                .collect();
+            let b: Vec<&str> = (0..len_b)
+                .map(|_| alphabet[(next_u64() as usize) % alphabet.len()])
+                .collect();
+
+            let pairs = myers_matches(&a, &b);
+            assert_eq!(pairs.len(), dp_lcs_len(&a, &b));
+            let mut prev = None;
+            for &(i, j) in &pairs {
+                assert_eq!(a[i], b[j]);
+                if let Some((pi, pj)) = prev {
+                    assert!(i > pi && j > pj);
+                }
+                prev = Some((i, j));
+            }
+
+            // Verify accepting hunks one by one transforms baseline into current.
+            let mut base_text = a.join("\n");
+            let cur_text = b.join("\n");
+            loop {
+                let hunks = compute_review_hunks(&base_text, &cur_text);
+                if hunks.is_empty() {
+                    break;
+                }
+                base_text = apply_hunk_replacement(
+                    &base_text,
+                    &cur_text,
+                    &hunks[0].spec,
+                    HunkDirection::Accept,
+                )
+                .unwrap();
+            }
+            assert_eq!(base_text, cur_text);
+        }
+    }
+
+    #[test]
+    fn large_file_avoids_2000_line_collapse_cliff() {
+        let mut base_lines: Vec<String> = (0..5_000).map(|i| format!("line-{i}")).collect();
+        let mut cur_lines = base_lines.clone();
+        cur_lines[5] = "changed-near-top".into();
+        cur_lines[2_500] = "changed-in-middle".into();
+        cur_lines.insert(4_995, "inserted-near-bottom".into());
+        base_lines.push(String::new());
+        cur_lines.push(String::new());
+
+        let baseline = base_lines.join("\n");
+        let current = cur_lines.join("\n");
+        let hunks = compute_review_hunks(&baseline, &current);
+        assert_eq!(hunks.len(), 3, "5k-line diff must yield 3 distinct hunks");
+        assert_eq!(hunks[0].spec.original_start_line_number, 6);
+        assert_eq!(hunks[1].spec.original_start_line_number, 2_501);
+        assert_eq!(hunks[2].spec.original_end_line_number, 0);
     }
 }

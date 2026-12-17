@@ -13,12 +13,11 @@ use rune::{
 use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::verify::{VerifyState, detect_test_command};
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActivePane, AppState, RightPane};
 use crate::review_panel::{ButtonStyle, action_pill, panel_close_btn};
 use crate::theme::SeltPalette;
 
 pub(crate) struct ChecksUiState {
-    pub(crate) open: bool,
     pub(crate) show_report: bool,
     pub(crate) detected_label: Option<String>,
     pub(crate) custom_command: TextEdit,
@@ -29,7 +28,6 @@ pub(crate) struct ChecksUiState {
 impl Default for ChecksUiState {
     fn default() -> Self {
         Self {
-            open: false,
             show_report: false,
             detected_label: None,
             custom_command: TextEdit::new(""),
@@ -49,9 +47,7 @@ impl AppState {
 
     pub(crate) fn open_checks_panel(&mut self) {
         self.refresh_detected_verify_command();
-        self.clear_right_pane_overlays();
-        self.show_editor = false;
-        self.checks_ui.open = true;
+        self.set_right_pane(RightPane::Checks);
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
     }
@@ -84,18 +80,14 @@ impl AppState {
             self.checks_ui.sandbox_offline,
         ) {
             Ok(_) => {
-                self.clear_right_pane_overlays();
-                self.show_editor = false;
-                self.checks_ui.open = true;
+                self.set_right_pane(RightPane::Checks);
                 self.checks_ui.show_report = true;
                 self.terminal_fullscreen = false;
                 self.active_pane = ActivePane::Editor;
                 self.status_message = Some("Verify started".to_string());
             }
             Err(err) => {
-                self.clear_right_pane_overlays();
-                self.show_editor = false;
-                self.checks_ui.open = true;
+                self.set_right_pane(RightPane::Checks);
                 self.terminal_fullscreen = false;
                 self.active_pane = ActivePane::Editor;
                 self.status_message = Some(err);

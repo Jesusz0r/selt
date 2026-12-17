@@ -1,8 +1,17 @@
 //! Web Preview session lifecycle and terminal-handoff helpers on `AppState`.
 
-use rune::TextEdit;
+use std::sync::mpsc;
 
-use crate::app::{ActivePane, AppState};
+use rune::TextEdit;
+use selt_runtime::cli_server::CliControlResponse;
+use selt_runtime::secret_vault::normalize_handle;
+use selt_shared::web_preview::PreviewAgentResponse;
+use serde_json::{Value, json};
+
+use crate::app::{ActivePane, AppState, RightPane};
+use crate::bg_ops::PreviewRpcCompletion;
+use crate::notifications::ToastTone;
+use crate::schedules_runner::now_epoch_ms;
 
 impl AppState {
     /// Synchronizes decoded Web Preview frames into Rune `Pixels` handles.
@@ -12,6 +21,9 @@ impl AppState {
     /// Same-size updates patch `Pixels` in-place via `Pixels::update_rects`, which
     /// activates Rune's zero-rebuild pixels-only fast path and partial GPU upload.
     pub(crate) fn sync_preview_pixels(&mut self) -> bool {
+        if self.bg_preview_rpc.is_busy() {
+            return false;
+        }
         let mut need_rebuild = false;
         let active_id = self
             .previews
@@ -86,7 +98,21 @@ impl AppState {
         }
     }
 
+    pub(crate) fn guard_preview_busy(&mut self) -> bool {
+        if self.bg_preview_rpc.is_busy() {
+            let msg = "Web Preview is busy running an agent action; try again in a moment";
+            self.status_message = Some(msg.to_string());
+            self.push_toast(ToastTone::Info, msg);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn open_preview_url(&mut self, raw_url: &str) {
+        if self.guard_preview_busy() {
+            return;
+        }
         let project_id = self.active_project_key();
         let active_id = self
             .previews
@@ -104,9 +130,7 @@ impl AppState {
                     self.apply_saved_preview_persistence(&project_id, &id);
                 }
                 self.terminal_fullscreen = false;
-                self.clear_right_pane_overlays();
-                self.show_editor = false;
-                self.show_preview = true;
+                self.set_right_pane(RightPane::Preview);
                 self.active_pane = ActivePane::Preview;
                 let _ = self.sync_preview_pixels();
             }
@@ -114,14 +138,15 @@ impl AppState {
     }
 
     pub(crate) fn open_new_preview_tab(&mut self, raw_url: &str) {
+        if self.guard_preview_busy() {
+            return;
+        }
         let project_id = self.active_project_key();
         match self.previews.open_preview(&project_id, raw_url) {
             Ok(id) => {
                 self.apply_saved_preview_persistence(&project_id, &id);
                 self.terminal_fullscreen = false;
-                self.clear_right_pane_overlays();
-                self.show_editor = false;
-                self.show_preview = true;
+                self.set_right_pane(RightPane::Preview);
                 self.active_pane = ActivePane::Preview;
                 let _ = self.sync_preview_pixels();
             }
@@ -130,6 +155,9 @@ impl AppState {
     }
 
     pub(crate) fn send_preview_selection_to_terminal(&mut self) {
+        if self.guard_preview_busy() {
+            return;
+        }
         if self
             .terminals
             .active_tab()
@@ -179,6 +207,9 @@ impl AppState {
     }
 
     pub(crate) fn send_preview_errors_to_terminal(&mut self) {
+        if self.guard_preview_busy() {
+            return;
+        }
         if self
             .terminals
             .active_tab()
@@ -206,5 +237,187 @@ impl AppState {
         self.preview_errors_open = false;
         self.show_terminal = true;
         self.status_message = Some("Sent preview errors to terminal".to_string());
+    }
+
+    pub(crate) fn poll_bg_preview_rpc(&mut self) -> bool {
+        let was_busy = self.bg_preview_rpc.is_busy();
+        let Some(completion) = self.bg_preview_rpc.poll_completion(&mut self.previews) else {
+            return was_busy && !self.bg_preview_rpc.is_busy();
+        };
+        match completion {
+            PreviewRpcCompletion::Agent {
+                target_project,
+                is_handoff,
+                is_close,
+                resp,
+                reply_tx,
+            } => {
+                self.finish_agent_preview_response(
+                    &target_project,
+                    is_handoff,
+                    is_close,
+                    resp,
+                    reply_tx,
+                );
+            }
+            PreviewRpcCompletion::SecretCapture {
+                label,
+                captured,
+                reply_tx,
+            } => {
+                self.finish_secret_capture_preview(&label, captured, reply_tx);
+            }
+            PreviewRpcCompletion::SecretFill {
+                selector,
+                handle,
+                resp,
+                reply_tx,
+            } => {
+                self.finish_secret_fill_preview(&selector, &handle, resp, reply_tx);
+            }
+        }
+        let _ = self.sync_preview_pixels();
+        let wake = self.bg_wake.clone();
+        self.bg_preview_rpc.pump_queue(&mut self.previews, wake);
+        true
+    }
+
+    pub(crate) fn finish_agent_preview_response(
+        &mut self,
+        target_project: &str,
+        is_handoff: bool,
+        is_close: bool,
+        resp: PreviewAgentResponse,
+        reply_tx: mpsc::Sender<CliControlResponse>,
+    ) {
+        let active_project = self.active_project_key();
+        if resp.ok {
+            if target_project == active_project {
+                if is_close {
+                    if self.previews.visible_session_indices().is_empty() {
+                        if self.right_pane == RightPane::Preview {
+                            self.set_right_pane(RightPane::None);
+                        }
+                        if !self.show_terminal && !self.has_right_pane_open() {
+                            self.show_terminal = true;
+                        }
+                    }
+                } else {
+                    self.set_right_pane(RightPane::Preview);
+                }
+            } else {
+                let bg_ui = self
+                    .project_ui
+                    .entry(target_project.to_string())
+                    .or_default();
+                if is_close {
+                    if self
+                        .previews
+                        .session_indices_for_project(target_project)
+                        .is_empty()
+                        && bg_ui.right_pane == RightPane::Preview
+                    {
+                        bg_ui.right_pane = RightPane::None;
+                    }
+                } else {
+                    bg_ui.right_pane = RightPane::Preview;
+                }
+            }
+            let _ = self.sync_preview_pixels();
+            if is_handoff && let Some(pid) = resp.preview_id.clone() {
+                self.pending_cli_handoffs
+                    .entry(pid)
+                    .or_default()
+                    .push(reply_tx);
+                self.push_toast(
+                    ToastTone::Warning,
+                    "Web Preview awaits your handoff decision (Continue / Cancel)",
+                );
+                return;
+            }
+            let msg = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("snapshot").and_then(Value::as_str))
+                .map(ToString::to_string);
+            let _ = reply_tx.send(CliControlResponse {
+                ok: true,
+                exit_code: 0,
+                message: msg,
+                error: None,
+                data: resp.data,
+            });
+        } else {
+            let _ = reply_tx.send(CliControlResponse::err(
+                resp.error.unwrap_or_else(|| "Preview error".to_string()),
+            ));
+        }
+    }
+
+    pub(crate) fn finish_secret_capture_preview(
+        &mut self,
+        label: &str,
+        captured: Result<String, String>,
+        reply_tx: mpsc::Sender<CliControlResponse>,
+    ) {
+        let now = now_epoch_ms();
+        let raw = match captured {
+            Ok(v) => v,
+            Err(msg) => {
+                let _ = reply_tx.send(CliControlResponse::err(self.secret_vault.redact_str(&msg)));
+                return;
+            }
+        };
+        match self.secret_vault.store(label, "preview", &raw, now) {
+            Ok(meta) => {
+                self.push_toast(
+                    ToastTone::Info,
+                    format!(
+                        "Captured secret '{}' blindly ({}, {} chars)",
+                        meta.label, meta.handle, meta.length
+                    ),
+                );
+                let _ = reply_tx.send(CliControlResponse::ok_msg(
+                    format!(
+                        "Captured secret '{}' into RAM vault as {} ({} chars, sha256:{}). Use {} or handle '{}' — raw value is hidden.",
+                        meta.label,
+                        meta.handle,
+                        meta.length,
+                        meta.sha256_prefix,
+                        meta.token,
+                        meta.handle
+                    ),
+                    serde_json::to_value(&meta).ok(),
+                ));
+            }
+            Err(err) => {
+                let _ = reply_tx.send(CliControlResponse::err(err));
+            }
+        }
+    }
+
+    pub(crate) fn finish_secret_fill_preview(
+        &mut self,
+        selector: &str,
+        handle: &str,
+        resp: PreviewAgentResponse,
+        reply_tx: mpsc::Sender<CliControlResponse>,
+    ) {
+        if resp.ok {
+            let _ = reply_tx.send(CliControlResponse::ok_msg(
+                format!(
+                    "Filled '{}' blindly with secret {}.",
+                    selector,
+                    normalize_handle(handle)
+                ),
+                Some(json!({
+                    "selector": selector,
+                    "handle": normalize_handle(handle),
+                })),
+            ));
+        } else {
+            let err = resp.error.unwrap_or_else(|| "Preview fill failed".into());
+            let _ = reply_tx.send(CliControlResponse::err(self.secret_vault.redact_str(&err)));
+        }
     }
 }

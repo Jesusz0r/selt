@@ -1,7 +1,6 @@
-//! Safe POSIX TTY raw-mode wrapper (`stty`, zero `unsafe`) and ANSI key/paste decoder.
+//! Safe POSIX TTY raw-mode wrapper (`selt_shared::tty`, zero `unsafe` here) and ANSI key/paste decoder.
 
 use std::io::{self, IsTerminal as _};
-use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiKey {
@@ -42,79 +41,46 @@ pub enum TuiKey {
     ToggleThinking,
     HostSetThinking(bool),
     HostToggleFold(String),
+    HostSelectStart { row: usize, col: usize, clicks: u32 },
+    HostSelectUpdate { row: usize, col: usize },
+    HostSelectClear,
+    HostCopySelection,
+    HostSelectAll,
     HostRefresh,
     Paste(String),
 }
 
-/// RAII guard switching stdin to raw/no-echo mode via POSIX `stty` and restoring on drop.
+/// RAII guard switching stdin to raw/no-echo mode via `selt_shared::tty` (`termios`)
+/// and restoring original terminal attributes on drop.
 pub struct RawTerminalGuard {
-    saved_state: Option<String>,
+    inner: Option<selt_shared::tty::RawModeGuard>,
 }
 
 impl RawTerminalGuard {
     pub fn enter() -> Self {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Self { saved_state: None };
+            return Self { inner: None };
         }
-        let saved = Command::new("stty")
-            .arg("-g")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty());
-        if saved.is_some() {
-            let _ = Command::new("stty")
-                .args(["raw", "-echo", "-isig"])
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        let inner = selt_shared::tty::RawModeGuard::enter().ok();
+        if inner.is_some() {
+            let _ = selt_shared::tty::install_sigwinch_handler();
         }
-        Self { saved_state: saved }
+        Self { inner }
     }
 
     pub fn is_tty(&self) -> bool {
-        self.saved_state.is_some()
+        self.inner.is_some()
     }
 }
 
-impl Drop for RawTerminalGuard {
-    fn drop(&mut self) {
-        if let Some(state) = &self.saved_state {
-            let _ = Command::new("stty")
-                .arg(state)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
+/// Single OS probe for terminal dimensions `(cols, rows)` via `ioctl(TIOCGWINSZ)`.
+fn query_tty_size() -> Option<(usize, usize)> {
+    let (c, r) = selt_shared::tty::terminal_size()?;
+    let (c, r) = (c as usize, r as usize);
+    (r >= 6 && c >= 20).then_some((c, r))
 }
 
-/// Query terminal dimensions `(cols, rows)` cleanly via `stty size` or env fallback.
-pub fn terminal_size() -> (usize, usize) {
-    if let Ok(out) = Command::new("stty")
-        .arg("size")
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut parts = text.split_whitespace();
-        if let (Some(r), Some(c)) = (parts.next(), parts.next())
-            && let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>())
-            && rows >= 6
-            && cols >= 20
-        {
-            return (cols, rows);
-        }
-    }
+fn env_terminal_size() -> (usize, usize) {
     let cols = std::env::var("COLUMNS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -126,6 +92,11 @@ pub fn terminal_size() -> (usize, usize) {
         .unwrap_or(30usize)
         .max(6);
     (cols, rows)
+}
+
+/// Query terminal dimensions `(cols, rows)` cleanly via TTY probe or env fallback.
+pub fn terminal_size() -> (usize, usize) {
+    query_tty_size().unwrap_or_else(env_terminal_size)
 }
 
 /// Incremental byte-stream decoder for ANSI keyboard, bracketed paste, SGR wheel, and UTF-8 input.
@@ -208,13 +179,9 @@ impl KeyDecoder {
                     self.buf.drain(..1);
                     keys.push(TuiKey::Newline);
                 }
-                0x7f => {
+                0x7f | 0x08 => {
                     self.buf.drain(..1);
                     keys.push(TuiKey::Backspace);
-                }
-                0x08 => {
-                    self.buf.drain(..1);
-                    keys.push(TuiKey::ToggleThinking);
                 }
                 b'\t' => {
                     self.buf.drain(..1);
@@ -301,6 +268,10 @@ impl KeyDecoder {
         keys
     }
 
+    pub fn has_pending_esc(&self) -> bool {
+        self.buf == [0x1b]
+    }
+
     pub fn flush_pending_esc(&mut self) -> Vec<TuiKey> {
         if self.buf == [0x1b] {
             self.buf.clear();
@@ -385,6 +356,28 @@ fn parse_csi_sequence(seq: &[u8]) -> Option<TuiKey> {
             return Some(TuiKey::HostToggleFold(id.to_string()));
         }
     }
+    if let Some(rest) = seq.strip_prefix(b"?9003;")
+        && let Some(body) = rest.strip_suffix(b"h")
+        && let Ok(text) = std::str::from_utf8(body)
+    {
+        let mut parts = text.split(';');
+        let row = parts.next()?.parse::<usize>().ok()?;
+        let col = parts.next()?.parse::<usize>().ok()?;
+        let clicks = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+        return Some(TuiKey::HostSelectStart { row, col, clicks });
+    }
+    if let Some(rest) = seq.strip_prefix(b"?9004;")
+        && let Some(body) = rest.strip_suffix(b"h")
+        && let Ok(text) = std::str::from_utf8(body)
+    {
+        let mut parts = text.split(';');
+        let row = parts.next()?.parse::<usize>().ok()?;
+        let col = parts.next()?.parse::<usize>().ok()?;
+        return Some(TuiKey::HostSelectUpdate { row, col });
+    }
     match seq {
         b"A" => Some(TuiKey::Up),
         b"B" => Some(TuiKey::Down),
@@ -403,6 +396,9 @@ fn parse_csi_sequence(seq: &[u8]) -> Option<TuiKey> {
         b"72;6u" | b"104;6u" => Some(TuiKey::ToggleThinking),
         b"?9001h" => Some(TuiKey::HostSetThinking(true)),
         b"?9001l" => Some(TuiKey::HostSetThinking(false)),
+        b"?9005h" => Some(TuiKey::HostSelectClear),
+        b"?9006h" => Some(TuiKey::HostCopySelection),
+        b"?9007h" => Some(TuiKey::HostSelectAll),
         _ => None,
     }
 }

@@ -3,7 +3,7 @@ use std::fs;
 use rune::{Key, KeyEvent, Mods};
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 
-use crate::app::AppState;
+use crate::app::{ActiveModal, AppState, RightPane};
 use crate::notifications::{collect_attention_entries, project_work_counts};
 use crate::settings::SettingsTab;
 use crate::shortcuts::effective_shortcut;
@@ -129,7 +129,7 @@ fn shortcut_recording_conflict_check_custom_dispatch_and_minimap_toggle() {
 
     // Open Settings -> Shortcuts, click new-file binding (top of File section) to record.
     rt.update(|s, _| {
-        s.settings_open = true;
+        s.set_active_modal(ActiveModal::Settings);
         s.settings_tab = SettingsTab::Shortcuts;
     });
     rt.frame(1.0 / 60.0);
@@ -205,7 +205,7 @@ fn shortcut_recording_conflict_check_custom_dispatch_and_minimap_toggle() {
     // Verify `auto_open_agent_files = false` prevents auto-opening new agent-edited files.
     fs::write(proj.join("agent_new.rs"), "pub const X: i32 = 1;\n").unwrap();
     rt.update(|s, _| {
-        s.settings_open = false;
+        s.close_settings_modal();
         s.update_prefs(|p| p.auto_open_agent_files = false);
         s.terminals.queue_edited_path(proj.join("agent_new.rs"));
         s.apply_agent_edited_paths();
@@ -233,7 +233,7 @@ fn project_rail_per_project_counts_reorder_and_corrupt_prefs_guard() {
     let mut state = AppState::with_data_dir(data_dir.clone());
     assert!(state.workspace.load_preferences_checked().is_err());
     state.prefs_load_error = Some("corrupt".into());
-    state.settings_open = true;
+    state.set_active_modal(ActiveModal::Settings);
 
     let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
@@ -247,7 +247,7 @@ fn project_rail_per_project_counts_reorder_and_corrupt_prefs_guard() {
 
     // Open two projects, create a blocked terminal in Project A, then switch to Project B.
     rt.update(|s, _| {
-        s.settings_open = false;
+        s.close_settings_modal();
         s.open_project_dir(&proj_a).unwrap();
         let tid_a = s.terminals.seed_demo_tab("agent-a", b"ready\r\n");
         s.terminals.activity.apply_sidecar_event(&SidecarEvent {
@@ -427,14 +427,14 @@ fn preview_and_files_panels_isolate_per_project_and_project_switch_focuses_termi
     state
         .previews
         .seed_demo_preview(&key_a, "http://localhost:3001", "App A");
-    state.show_preview = true;
+    state.right_pane = RightPane::Preview;
     let _ = state.sync_preview_pixels();
 
     // Opening Project B starts with isolated Files & Preview panels (hidden + no leaked tabs/filter).
     state.open_project_dir(&proj_b).unwrap();
     state.terminals.seed_demo_tab("agent-b", b"> ");
     assert!(!state.show_explorer);
-    assert!(!state.show_preview);
+    assert_eq!(state.right_pane, RightPane::None);
     assert!(state.explorer_filter.text.is_empty());
     assert!(state.expanded_dirs.is_empty());
     assert!(state.previews.visible_session_indices().is_empty());
@@ -449,7 +449,7 @@ fn preview_and_files_panels_isolate_per_project_and_project_switch_focuses_termi
     rt.click("project-tab-0");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.show_explorer);
-    assert!(rt.state.show_preview);
+    assert_eq!(rt.state.right_pane, RightPane::Preview);
     assert_eq!(rt.state.explorer_filter.text, "a.rs");
     assert!(rt.state.expanded_dirs.contains("src"));
     assert_eq!(rt.state.previews.visible_session_indices().len(), 1);
@@ -468,7 +468,7 @@ fn preview_and_files_panels_isolate_per_project_and_project_switch_focuses_termi
     rt.click("project-tab-1");
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.show_explorer);
-    assert!(!rt.state.show_preview);
+    assert_eq!(rt.state.right_pane, RightPane::None);
     assert!(rt.state.previews.visible_session_indices().is_empty());
     assert_eq!(rt.presented_focus_key(), Some("terminal-viewport"));
 
@@ -476,7 +476,7 @@ fn preview_and_files_panels_isolate_per_project_and_project_switch_focuses_termi
     rt.click("project-general");
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.show_explorer);
-    assert!(!rt.state.show_preview);
+    assert_eq!(rt.state.right_pane, RightPane::None);
     assert!(rt.state.previews.visible_session_indices().is_empty());
 
     let _ = fs::remove_dir_all(&data_dir);
@@ -493,7 +493,7 @@ fn agent_preview_close_hides_preview_panel_when_last_tab_closes() {
     let data_dir = temp_dir("agent-preview-close");
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.seed_preview_scene();
-    assert!(state.show_preview);
+    assert_eq!(state.right_pane, RightPane::Preview);
     let pid = state
         .previews
         .active_session()
@@ -514,8 +514,9 @@ fn agent_preview_close_hides_preview_panel_when_last_tab_closes() {
 
     let resp = rx.recv().unwrap();
     assert!(resp.ok, "close command must succeed: {:?}", resp.error);
-    assert!(
-        !state.show_preview,
+    assert_ne!(
+        state.right_pane,
+        RightPane::Preview,
         "closing the last visible preview via agent must hide the preview pane"
     );
     assert!(state.previews.visible_session_indices().is_empty());
@@ -575,7 +576,7 @@ fn background_agent_edits_previews_and_panels_stay_isolated_per_project() {
     let key_a = state.active_project_key();
     let term_a = state.terminals.seed_demo_tab("Agent A", b"a");
     // Open Checks pane & seed a preview belonging to project A.
-    state.checks_ui.open = true;
+    state.right_pane = RightPane::Checks;
     state
         .previews
         .seed_demo_preview(&key_a, "http://localhost:3001", "App A");
@@ -585,9 +586,7 @@ fn background_agent_edits_previews_and_panels_stay_isolated_per_project() {
     let key_b = state.active_project_key();
     assert_ne!(key_a, key_b);
     let _term_b = state.terminals.seed_demo_tab("Agent B", b"b");
-    assert!(!state.checks_ui.open);
-    assert!(!state.show_preview);
-    assert!(!state.show_editor);
+    assert_eq!(state.right_pane, RightPane::None);
     assert!(state.previews.visible_session_indices().is_empty());
 
     // Background agent in project A edits relative `README.md`: must open in A's editor, NOT B's.
@@ -596,12 +595,12 @@ fn background_agent_edits_previews_and_panels_stay_isolated_per_project() {
         .queue_edited_path_for(term_a, std::path::PathBuf::from("README.md"));
     state.apply_agent_edited_paths();
     assert!(
-        !state.show_editor && state.editor.tabs.is_empty(),
+        state.right_pane == RightPane::None && state.editor.tabs.is_empty(),
         "background agent edit in project A must not open project B's README.md"
     );
 
     // Background agent in project A issues a preview command with projectId=key_a:
-    // must NOT flip show_preview on project B or hijack previews.active_project_key.
+    // must NOT flip right_pane on project B or hijack previews.active_project_key.
     let (tx, rx) = mpsc::channel();
     state.handle_cli_command(PendingCliCommand {
         command: json!({
@@ -617,21 +616,388 @@ fn background_agent_edits_previews_and_panels_stay_isolated_per_project() {
         "scoped preview status must succeed: {:?}",
         resp.error
     );
-    assert!(
-        !state.show_preview,
+    assert_ne!(
+        state.right_pane,
+        RightPane::Preview,
         "background project A preview activity must not show preview on project B"
     );
     assert_eq!(state.previews.active_project_key(), key_b);
     assert!(state.previews.visible_session_indices().is_empty());
 
-    // Switching back to project A reveals its own auto-opened README.md, Checks panel, and preview.
+    // Switching back to project A reveals its own auto-opened README.md and latest active right pane (Preview).
     state.select_project_index(0);
-    assert!(state.checks_ui.open);
-    assert!(state.show_preview);
-    assert!(state.show_editor);
+    assert_eq!(state.right_pane, RightPane::Preview);
     assert_eq!(state.editor.tabs.len(), 1);
     assert_eq!(state.editor.tabs[0].rel_path, "README.md");
     assert_eq!(state.previews.visible_session_indices().len(), 1);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_a);
+    let _ = fs::remove_dir_all(&proj_b);
+}
+
+#[test]
+fn schedules_isolate_per_project_and_commit_backdrop_clears_draft_rx() {
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("iso-sched-data");
+    let proj_a = temp_dir("iso-sched-a");
+    let proj_b = temp_dir("iso-sched-b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_a).unwrap();
+    state.open_schedules_panel();
+    assert_eq!(state.right_pane, RightPane::Schedules);
+
+    // Switching to project B isolates Schedules panel per project.
+    state.open_project_dir(&proj_b).unwrap();
+    assert_eq!(state.right_pane, RightPane::None);
+
+    // Switching back to project A restores Schedules panel.
+    state.select_project_index(0);
+    assert_eq!(state.right_pane, RightPane::Schedules);
+
+    // Commit modal backdrop close must clear `commit_draft_rx` and `loading`.
+    let (_tx, rx) = mpsc::channel();
+    state.set_active_modal(ActiveModal::Commit);
+    state.commit_modal.loading = true;
+    state.commit_draft_rx = Some(rx);
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("commit-message-modal").is_some());
+    rt.click("commit-modal-cancel");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert!(rt.state.commit_draft_rx.is_none());
+    assert!(!rt.state.commit_modal.loading);
+
+    // Precise idle wake timers: toast expiry and draft debounce return bounded delays only when active.
+    assert!(rt.state.next_toast_expiry_delay().is_none());
+    rt.state.push_info_toast("saved");
+    let toast_delay = rt.state.next_toast_expiry_delay().unwrap();
+    assert!(toast_delay <= std::time::Duration::from_secs(5));
+
+    assert!(rt.state.next_draft_flush_delay().is_none());
+    let active_key = rt.state.active_project_key();
+    rt.state
+        .queue_draft_update(active_key, "README.md".into(), Some("draft content".into()));
+    let draft_delay = rt.state.next_draft_flush_delay().unwrap();
+    assert!(draft_delay <= std::time::Duration::from_millis(300));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_a);
+    let _ = fs::remove_dir_all(&proj_b);
+}
+
+#[test]
+fn virtualized_explorer_and_snapshot_viewer_render_bounded_windows() {
+    use selt_runtime::workspace::TreeNode;
+
+    let data_dir = temp_dir("virt-ui-data");
+    let proj = temp_dir("virt-ui-proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    state.show_explorer = true;
+    state.explorer_viewport_h = 300.0;
+    state.cached_tree = (0..2000)
+        .map(|i| TreeNode {
+            rel_path: format!("file_{i:04}.rs"),
+            name: format!("file_{i:04}.rs"),
+            is_dir: false,
+            depth: 0,
+            is_mine: false,
+        })
+        .collect();
+
+    // Seed 10,000-line snapshot preview in Review pane.
+    let big_content: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+    state.right_pane = RightPane::Review;
+    state.review_ui.snapshot_viewport_h = 380.0;
+    state.review_ui.snapshot_view = Some(crate::timeline_bar::SnapshotPreview::new(
+        "term-1".into(),
+        1,
+        Some("big.rs".into()),
+        "dot".into(),
+        big_content,
+        None,
+    ));
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+
+    // Explorer virtualizes: top rows exist, row 1500 is NOT built on frame.
+    assert!(rt.find("tree-file-file_0000.rs").is_some());
+    assert!(rt.find("tree-file-file_1500.rs").is_none());
+
+    // Snapshot virtualizes: line 0 exists, line 5000 is NOT built on frame.
+    assert!(rt.find("snapshot-line-0").is_some());
+    assert!(rt.find("snapshot-line-5000").is_none());
+
+    // Scrolling explorer and snapshot brings deep rows into the virtualized window.
+    rt.update(|s, _| {
+        s.explorer_scroll_y = 1500.0 * 27.0;
+        s.review_ui.snapshot_scroll_y = 5000.0 * 19.0;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-file-file_1500.rs").is_some());
+    assert!(rt.find("tree-file-file_0000.rs").is_none());
+    assert!(rt.find("snapshot-line-5000").is_some());
+    assert!(rt.find("snapshot-line-0").is_none());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
+fn async_palette_files_shows_searching_and_caches_items_and_context_menu_shortcuts_are_platform_aware()
+ {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let data_dir = temp_dir("async-pal-data");
+    let proj = temp_dir("async-pal-proj");
+    fs::write(proj.join("alpha.rs"), "pub fn alpha() {}\n").unwrap();
+    fs::write(proj.join("beta.rs"), "pub fn beta() {}\n").unwrap();
+
+    let woke = Arc::new(AtomicBool::new(false));
+    let woke_c = Arc::clone(&woke);
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    state.bg_wake = Some(Arc::new(move || {
+        woke_c.store(true, Ordering::Release);
+    }));
+    state.palette.open_with_waker(
+        crate::palette::PaletteMode::QuickOpen,
+        Some(&proj),
+        Vec::new(),
+        state.bg_wake.clone(),
+    );
+    assert!(state.palette.bg_search.searching);
+
+    let mut settled = false;
+    for _ in 0..80 {
+        if state.poll_background() {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(settled);
+    assert!(woke.load(Ordering::Acquire));
+    assert!(!state.palette.bg_search.searching);
+    assert!(state.palette.items().iter().any(|i| matches!(
+        i,
+        crate::palette::PaletteItem::File(m) if m.rel_path == "alpha.rs"
+    )));
+    // Repeated calls with same query reuse cache cleanly.
+    let count_first = state.palette.with_items(|items| items.len());
+    let count_second = state.palette.with_items(|items| items.len());
+    assert_eq!(count_first, count_second);
+
+    // Platform-aware context menu shortcuts.
+    let menu = crate::context_menu::editor_code_context_menu(true, false, false, 0.0, 0.0);
+    let expected_undo = if cfg!(target_os = "macos") {
+        "Cmd+Z"
+    } else {
+        "Ctrl+Z"
+    };
+    assert_eq!(menu.items[0].shortcut, Some(expected_undo));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
+fn github_and_commit_modal_escape_clears_focus_so_terminal_typing_works_immediately() {
+    use rune::{Key, KeyEvent};
+    use selt_runtime::commit_message::{CommitDiffFile, CommitFileStatus};
+
+    let data_dir = temp_dir("modal-esc-data");
+    let proj = temp_dir("modal-esc-proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    state.terminals.seed_demo_tab("agent", b"$ ");
+    state.active_pane = crate::app::ActivePane::Terminal;
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Open GitHub modal, focus its input, press Escape.
+    rt.update(|s, tx| {
+        s.open_github_modal(None, tx);
+        s.github_modal.ref_input.focused = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_modal, crate::app::ActiveModal::Github);
+    assert!(rt.state.has_focused_text_input());
+
+    let esc = KeyEvent::from(Key::Escape);
+    rt.key(esc.clone());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_modal, crate::app::ActiveModal::None);
+    assert!(!rt.state.github_modal.ref_input.focused);
+    assert!(
+        !rt.state.has_focused_text_input(),
+        "closing GitHub modal with Esc must unblock terminal typing immediately"
+    );
+    assert!(crate::hooks::terminal_accepts_ime(&rt.state));
+
+    // 2. Open Commit modal, focus its subject input, press Escape.
+    rt.update(|s, _| {
+        s.open_commit_modal_for_files(
+            "test",
+            vec![CommitDiffFile {
+                rel_path: "src/lib.rs".into(),
+                before: Some("a\n".into()),
+                after: Some("b\n".into()),
+                status: CommitFileStatus::Modified,
+            }],
+        );
+        s.commit_modal.subject_input.focused = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_modal, crate::app::ActiveModal::Commit);
+    assert!(rt.state.has_focused_text_input());
+
+    rt.key(esc);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_modal, crate::app::ActiveModal::None);
+    assert!(!rt.state.commit_modal.subject_input.focused);
+    assert!(
+        !rt.state.has_focused_text_input(),
+        "closing Commit modal with Esc must unblock terminal typing immediately"
+    );
+
+    // 3. Even if a hidden panel's input retains `.focused = true`, gating keeps terminal unblocked.
+    rt.update(|s, _| {
+        s.show_explorer = false;
+        s.explorer_filter.focused = true;
+        s.right_pane = RightPane::None;
+        s.preview_url_input.focused = true;
+        s.checks_ui.custom_command.focused = true;
+        s.plan_board_ui.new_task_input.focused = true;
+        s.worldlines_ui.challenge_input.focused = true;
+        s.perm_rule_input.focused = true;
+        s.editor.find_open = false;
+        s.editor.find_input.focused = true;
+    });
+    assert!(
+        !rt.state.has_focused_text_input(),
+        "hidden inputs must never block terminal typing"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
+fn bg_draft_writer_ordered_clear_prevents_draft_resurrection_on_reopen() {
+    use std::sync::Arc;
+
+    let data_dir = temp_dir("draft-order-data");
+    let proj = temp_dir("draft-order-proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("note.txt"), "initial\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.bg_draft_writer = Some(crate::bg_ops::BgDraftWriter::spawn(
+        data_dir.clone(),
+        Arc::new(|| {}),
+    ));
+    state.open_project_dir(&proj).unwrap();
+    state.open_file("note.txt", false);
+
+    // Edit file, force-flush draft through FIFO writer, then save file (ordered Clear).
+    state.editor.active_text_edit_mut().unwrap().text = "updated\n".into();
+    state.on_after_editor_edit();
+    let _ = state.flush_pending_drafts(false);
+    // Explicitly queue a save and then save_active_file -> clear_draft_ordered.
+    let key = state.active_project_key();
+    state.save_draft_ordered(&key, "note.txt", "stale-draft");
+    state.save_active_file();
+
+    // Reopening project flushes bg_draft_writer before load_drafts; draft must NOT resurrect.
+    state.close_project_confirmed(0);
+    state.open_project_dir(&proj).unwrap();
+    assert!(
+        state.drafts.load_drafts(&key).is_empty(),
+        "saved file draft must stay cleared after FIFO flush"
+    );
+    assert!(
+        state.editor.tabs.is_empty(),
+        "reopening project must not restore cleared draft tab"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
+fn background_pdf_polls_parked_project_editor_and_pdf_view_focuses_editor() {
+    use rune::{Key, KeyEvent};
+    use selt_editor::model::EditorContent;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let data_dir = temp_dir("bg-pdf-proj-data");
+    let proj_a = temp_dir("bg-pdf-proj-a");
+    let proj_b = temp_dir("bg-pdf-proj-b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    fs::write(proj_a.join("doc.pdf"), b"not-a-real-pdf").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.bg_wake = Some(Arc::new(|| {}));
+    state.open_project_dir(&proj_a).unwrap();
+    let key_a = state.active_project_key();
+    state.open_file("doc.pdf", false);
+
+    // Immediately switch to Project B while Project A's PDF is decoding in background.
+    state.open_project_dir(&proj_b).unwrap();
+
+    // Poll background while Project B is active: Project A's parked editor must still settle!
+    let mut settled = false;
+    for _ in 0..80 {
+        state.poll_background();
+        if let Some(ed_a) = state.project_editors.get(&key_a)
+            && let Some(tab) = ed_a.active_tab()
+            && let EditorContent::Pdf { loading: false, .. } = &tab.content
+        {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        settled,
+        "parked project editor PDF job must complete via AppState::poll_background()"
+    );
+
+    // Switch back to Project A and verify clicking editor-pdf-view sets ActivePane::Editor
+    // and modified arrow chords are ignored by pdf_body.
+    state.select_project_index(0);
+    state.right_pane = RightPane::Editor;
+    state.active_pane = crate::app::ActivePane::Terminal;
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("editor-pdf-view").is_some());
+    rt.click("editor-pdf-view");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Editor);
+
+    // Modified chord (Cmd+Right) must not crash or be eaten by pdf_body.
+    let mut cmd_right = KeyEvent::from(Key::Right);
+    cmd_right.mods.cmd = true;
+    rt.key(cmd_right);
+    rt.frame(1.0 / 60.0);
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_a);

@@ -3,7 +3,9 @@
 use std::rc::Rc;
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Align, Color, El, Key, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{
+    Align, Color, Cursor, El, Key, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
+};
 use selt_runtime::session_search::SessionHit;
 
 use crate::palette::{
@@ -49,6 +51,7 @@ fn mode_tab<S: 'static>(
         .px(space::S2)
         .center()
         .radius(radius::SM)
+        .cursor(Cursor::Pointer)
         .fill(if selected { p.accent } else { p.bg_raised })
         .hover(if selected { p.accent } else { p.bg_hover })
         .border(1.0, if selected { p.accent } else { p.border })
@@ -89,6 +92,7 @@ fn result_row<S: 'static>(
         .justify_between()
         .gap(space::S2)
         .radius(radius::SM)
+        .cursor(Cursor::Pointer)
         .fill(if spec.is_selected {
             p.bg_raised
         } else {
@@ -141,6 +145,9 @@ pub(crate) fn format_shortcut(raw: &str) -> String {
 }
 
 fn status_line(state: &PaletteState, item_count: usize) -> Option<(String, bool)> {
+    if state.bg_search.searching {
+        return Some(("Searching…".to_string(), false));
+    }
     if let Some(err) = &state.search_error {
         return Some((err.clone(), true));
     }
@@ -224,203 +231,207 @@ pub fn palette_overlay<S: 'static>(
         ),
     };
 
-    let items = state.items();
-    let selected_idx = if items.is_empty() {
-        0
-    } else {
-        state.selected.min(items.len() - 1)
-    };
-    let status = status_line(state, items.len());
-
-    let mut list = col()
-        .key("palette-results")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(2.0)
-        .scroll(ScrollSpec::default());
-
-    for (idx, item) in items.iter().enumerate() {
-        let is_selected = idx == selected_idx;
-        let row_key = item.row_key(idx);
-        let row_el = match item {
-            PaletteItem::Github(gh) => {
-                let raw_ref = gh.raw_ref.clone();
-                let on_gh = hooks.on_open_github.clone();
-                result_row(
-                    RowSpec {
-                        key: row_key,
-                        a11y_label: gh.label.clone(),
-                        title: gh.label.clone(),
-                        detail: "GitHub Intake · Send to terminal".to_string(),
-                        title_color: p.accent,
-                        is_selected,
-                        mono_title: false,
-                    },
-                    p,
-                    move |s: &mut S, tx: &mut Tx| on_gh(s, raw_ref.clone(), tx),
-                )
-            }
-            PaletteItem::File(m) => {
-                let rel = m.rel_path.clone();
-                let title = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-                let on_open = hooks.on_open_file.clone();
-                result_row(
-                    RowSpec {
-                        key: row_key,
-                        a11y_label: m.rel_path.clone(),
-                        title,
-                        detail: m.rel_path.clone(),
-                        title_color: p.text,
-                        is_selected,
-                        mono_title: true,
-                    },
-                    p,
-                    move |s: &mut S, tx: &mut Tx| on_open(s, rel.clone(), tx),
-                )
-            }
-            PaletteItem::Command(def) => {
-                let cmd = def.command;
-                let on_run = hooks.on_run_command.clone();
-                let cat = category_label(def.category);
-                let raw_sc = shortcuts
-                    .get(def.command)
-                    .map(String::as_str)
-                    .unwrap_or(def.default_shortcut);
-                let shortcut = if raw_sc.is_empty() {
-                    String::new()
-                } else {
-                    crate::shortcuts::format_platform_shortcut(raw_sc)
-                };
-                let detail = if shortcut.is_empty() {
-                    cat.to_string()
-                } else {
-                    format!("{cat} · {shortcut}")
-                };
-                result_row(
-                    RowSpec {
-                        key: row_key,
-                        a11y_label: def.label.to_string(),
-                        title: def.label.to_string(),
-                        detail,
-                        title_color: p.text,
-                        is_selected,
-                        mono_title: false,
-                    },
-                    p,
-                    move |s: &mut S, tx: &mut Tx| on_run(s, cmd, tx),
-                )
-            }
-            PaletteItem::Project { index, name, root } => {
-                let proj_idx = *index;
-                let on_proj = hooks.on_select_project.clone();
-                result_row(
-                    RowSpec {
-                        key: row_key,
-                        a11y_label: format!("Project {name}"),
-                        title: name.clone(),
-                        detail: format!("Project · {root}"),
-                        title_color: p.text,
-                        is_selected,
-                        mono_title: false,
-                    },
-                    p,
-                    move |s: &mut S, tx: &mut Tx| on_proj(s, proj_idx, tx),
-                )
-            }
-            PaletteItem::Content(m) => {
-                let rel = m.rel_path.clone();
-                let line = m.line;
-                let col_num = m.col;
-                let on_hit = hooks.on_open_content_hit.clone();
-                col()
-                    .key(row_key)
-                    .role("button")
-                    .label(format!("{}:{}", m.rel_path, m.line))
-                    .checked(is_selected)
-                    .focusable(true)
-                    .w_full()
-                    .padding(6.0)
-                    .gap(2.0)
-                    .radius(radius::SM)
-                    .fill(if is_selected {
-                        p.bg_raised
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .border(
-                        1.0,
-                        if is_selected {
-                            p.accent
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                    )
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        on_hit(s, rel.clone(), line, col_num, tx)
-                    })
-                    .child(
-                        text(format!("{}:{}:{}", m.rel_path, m.line, m.col))
-                            .font(mono)
-                            .color(p.accent)
-                            .truncate()
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text(m.preview.clone())
-                            .font(mono)
-                            .color(p.text_dim)
-                            .truncate()
-                            .a11y_hidden(),
-                    )
-            }
-            PaletteItem::Session(hit) => {
-                let hit_clone = hit.clone();
-                let on_sess = hooks.on_open_session.clone();
-                col()
-                    .key(row_key)
-                    .role("button")
-                    .label(format!("Session {}", hit.session_id))
-                    .checked(is_selected)
-                    .focusable(true)
-                    .w_full()
-                    .padding(6.0)
-                    .gap(2.0)
-                    .radius(radius::SM)
-                    .fill(if is_selected {
-                        p.bg_raised
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .border(
-                        1.0,
-                        if is_selected {
-                            p.accent
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                    )
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut S, tx: &mut Tx| on_sess(s, hit_clone.clone(), tx))
-                    .child(
-                        text(format!("{} · {}", hit.session_id, hit.role))
-                            .font(mono)
-                            .color(p.accent)
-                            .truncate()
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text(hit.snippet.clone())
-                            .font(mono)
-                            .color(p.text_dim)
-                            .truncate()
-                            .a11y_hidden(),
-                    )
-            }
+    let (status, list) = state.with_items(|items| {
+        let selected_idx = if items.is_empty() {
+            0
+        } else {
+            state.selected.min(items.len() - 1)
         };
-        list = list.child(row_el);
-    }
+        let status = status_line(state, items.len());
+
+        let mut list = col()
+            .key("palette-results")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(2.0)
+            .scroll(ScrollSpec::default());
+
+        for (idx, item) in items.iter().enumerate() {
+            let is_selected = idx == selected_idx;
+            let row_key = item.row_key(idx);
+            let row_el = match item {
+                PaletteItem::Github(gh) => {
+                    let raw_ref = gh.raw_ref.clone();
+                    let on_gh = hooks.on_open_github.clone();
+                    result_row(
+                        RowSpec {
+                            key: row_key,
+                            a11y_label: gh.label.clone(),
+                            title: gh.label.clone(),
+                            detail: "GitHub Intake · Send to terminal".to_string(),
+                            title_color: p.accent,
+                            is_selected,
+                            mono_title: false,
+                        },
+                        p,
+                        move |s: &mut S, tx: &mut Tx| on_gh(s, raw_ref.clone(), tx),
+                    )
+                }
+                PaletteItem::File(m) => {
+                    let rel = m.rel_path.clone();
+                    let title = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+                    let on_open = hooks.on_open_file.clone();
+                    result_row(
+                        RowSpec {
+                            key: row_key,
+                            a11y_label: m.rel_path.clone(),
+                            title,
+                            detail: m.rel_path.clone(),
+                            title_color: p.text,
+                            is_selected,
+                            mono_title: true,
+                        },
+                        p,
+                        move |s: &mut S, tx: &mut Tx| on_open(s, rel.clone(), tx),
+                    )
+                }
+                PaletteItem::Command(def) => {
+                    let cmd = def.command;
+                    let on_run = hooks.on_run_command.clone();
+                    let cat = category_label(def.category);
+                    let raw_sc = shortcuts
+                        .get(def.command)
+                        .map(String::as_str)
+                        .unwrap_or(def.default_shortcut);
+                    let shortcut = if raw_sc.is_empty() {
+                        String::new()
+                    } else {
+                        crate::shortcuts::format_platform_shortcut(raw_sc)
+                    };
+                    let detail = if shortcut.is_empty() {
+                        cat.to_string()
+                    } else {
+                        format!("{cat} · {shortcut}")
+                    };
+                    result_row(
+                        RowSpec {
+                            key: row_key,
+                            a11y_label: def.label.to_string(),
+                            title: def.label.to_string(),
+                            detail,
+                            title_color: p.text,
+                            is_selected,
+                            mono_title: false,
+                        },
+                        p,
+                        move |s: &mut S, tx: &mut Tx| on_run(s, cmd, tx),
+                    )
+                }
+                PaletteItem::Project { index, name, root } => {
+                    let proj_idx = *index;
+                    let on_proj = hooks.on_select_project.clone();
+                    result_row(
+                        RowSpec {
+                            key: row_key,
+                            a11y_label: format!("Project {name}"),
+                            title: name.clone(),
+                            detail: format!("Project · {root}"),
+                            title_color: p.text,
+                            is_selected,
+                            mono_title: false,
+                        },
+                        p,
+                        move |s: &mut S, tx: &mut Tx| on_proj(s, proj_idx, tx),
+                    )
+                }
+                PaletteItem::Content(m) => {
+                    let rel = m.rel_path.clone();
+                    let line = m.line;
+                    let col_num = m.col;
+                    let on_hit = hooks.on_open_content_hit.clone();
+                    col()
+                        .key(row_key)
+                        .role("button")
+                        .label(format!("{}:{}", m.rel_path, m.line))
+                        .checked(is_selected)
+                        .focusable(true)
+                        .w_full()
+                        .padding(6.0)
+                        .gap(2.0)
+                        .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
+                        .fill(if is_selected {
+                            p.bg_raised
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .border(
+                            1.0,
+                            if is_selected {
+                                p.accent
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        )
+                        .hover(p.bg_hover)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            on_hit(s, rel.clone(), line, col_num, tx)
+                        })
+                        .child(
+                            text(format!("{}:{}:{}", m.rel_path, m.line, m.col))
+                                .font(mono)
+                                .color(p.accent)
+                                .truncate()
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(m.preview.clone())
+                                .font(mono)
+                                .color(p.text_dim)
+                                .truncate()
+                                .a11y_hidden(),
+                        )
+                }
+                PaletteItem::Session(hit) => {
+                    let hit_clone = hit.clone();
+                    let on_sess = hooks.on_open_session.clone();
+                    col()
+                        .key(row_key)
+                        .role("button")
+                        .label(format!("Session {}", hit.session_id))
+                        .checked(is_selected)
+                        .focusable(true)
+                        .w_full()
+                        .padding(6.0)
+                        .gap(2.0)
+                        .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
+                        .fill(if is_selected {
+                            p.bg_raised
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .border(
+                            1.0,
+                            if is_selected {
+                                p.accent
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        )
+                        .hover(p.bg_hover)
+                        .on_press(move |s: &mut S, tx: &mut Tx| on_sess(s, hit_clone.clone(), tx))
+                        .child(
+                            text(format!("{} · {}", hit.session_id, hit.role))
+                                .font(mono)
+                                .color(p.accent)
+                                .truncate()
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(hit.snippet.clone())
+                                .font(mono)
+                                .color(p.text_dim)
+                                .truncate()
+                                .a11y_hidden(),
+                        )
+                }
+            };
+            list = list.child(row_el);
+        }
+        (status, list)
+    });
 
     let mut modal = col()
         .key("command-palette")
@@ -472,6 +483,7 @@ pub fn palette_overlay<S: 'static>(
                         .px(space::S2)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .fill(p.bg_raised)
                         .hover(p.bg_hover)
                         .border(1.0, p.border)

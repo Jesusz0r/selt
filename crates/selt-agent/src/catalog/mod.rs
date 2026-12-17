@@ -102,7 +102,13 @@ pub fn models_url(provider: ProviderId, base_url: &str) -> String {
     }
     let base = base_url.trim_end_matches('/');
     match provider {
-        ProviderId::Anthropic => format!("{base}/v1/models?limit=100"),
+        ProviderId::Anthropic => {
+            if base.ends_with("/v1") {
+                format!("{base}/models?limit=100")
+            } else {
+                format!("{base}/v1/models?limit=100")
+            }
+        }
         ProviderId::OpenAiCodex => {
             let path = if base.ends_with("/codex/responses") {
                 format!("{}/models", base.trim_end_matches("/responses"))

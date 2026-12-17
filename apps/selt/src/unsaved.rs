@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{El, TextEdit, Tx, col, el, row, spacer, text};
+use rune::{Cursor, El, TextEdit, Tx, col, el, row, spacer, text};
 use selt_editor::model::EditorContent;
 use selt_editor::tabs::EditorState;
 use selt_runtime::workspace::WorkspaceManager;
 
 use crate::activity_pane::ActivityTab;
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::explorer_content::ExplorerContentState;
 use crate::explorer_kbd::ExplorerKbdState;
 use crate::theme::SeltPalette;
@@ -22,15 +22,11 @@ const DRAFT_DEBOUNCE_MS: u64 = 300;
 
 pub(crate) struct ProjectUiState {
     pub(crate) show_explorer: bool,
-    pub(crate) show_editor: bool,
-    pub(crate) show_preview: bool,
-    pub(crate) review_open: bool,
-    pub(crate) checks_open: bool,
-    pub(crate) worldlines_open: bool,
-    pub(crate) plan_board_open: bool,
+    pub(crate) right_pane: RightPane,
     pub(crate) activity_tab: ActivityTab,
     pub(crate) activity_expanded: Option<bool>,
     pub(crate) expanded_dirs: HashSet<String>,
+    pub(crate) explorer_scroll_y: f32,
     pub(crate) explorer_filter: TextEdit,
     pub(crate) explorer_kbd: ExplorerKbdState,
     pub(crate) explorer_content: ExplorerContentState,
@@ -44,15 +40,11 @@ impl Default for ProjectUiState {
     fn default() -> Self {
         Self {
             show_explorer: false,
-            show_editor: false,
-            show_preview: false,
-            review_open: false,
-            checks_open: false,
-            worldlines_open: false,
-            plan_board_open: false,
+            right_pane: RightPane::None,
             activity_tab: ActivityTab::default(),
             activity_expanded: None,
             expanded_dirs: HashSet::new(),
+            explorer_scroll_y: 0.0,
             explorer_filter: TextEdit::new(""),
             explorer_kbd: ExplorerKbdState::default(),
             explorer_content: ExplorerContentState::default(),
@@ -108,10 +100,10 @@ impl AppState {
             self.refresh_tree();
             self.refresh_project_permissions();
             crate::terminal_chooser::sync_terminals_for_active_project(self);
-            if self.review_ui.open {
+            if self.right_pane == RightPane::Review {
                 self.refresh_review_hunks();
             }
-            if self.plan_board_ui.open {
+            if self.right_pane == RightPane::PlanBoard {
                 self.refresh_plan_board();
             }
             self.persist_preferences_if_healthy();
@@ -140,31 +132,56 @@ impl AppState {
     }
 
     pub(crate) fn has_focused_text_input(&self) -> bool {
-        self.explorer_filter.focused
-            || self.new_entry_input.focused
-            || self.rename_input.focused
-            || self.preview_url_input.focused
-            || self.preview_note_input.focused
-            || self.preview_errors_note_input.focused
-            || self.perm_rule_input.focused
-            || self.checks_ui.custom_command.focused
-            || self.plan_board_ui.new_task_input.focused
-            || self.worldlines_ui.challenge_input.focused
-            || self.github_modal.ref_input.focused
-            || self.github_modal.note_input.focused
-            || self.commit_modal.subject_input.focused
-            || self.commit_modal.body_input.focused
-            || self.mcp_ui.name_input.focused
-            || self.mcp_ui.target_input.focused
-            || self.mcp_ui.extra_input.focused
-            || self.mcp_ui.companion.port_input.focused
-            || self.terminals.find.query.focused
-            || self.palette.query.focused
-            || self.editor.find_input.focused
-            || self.editor.active_tab().is_some_and(|t| match &t.content {
-                EditorContent::Code { edit, .. } => edit.focused,
-                _ => false,
-            })
+        let explorer_open = self.show_explorer && !self.terminal_fullscreen;
+        let right_open = !self.terminal_fullscreen;
+        let settings_open = self.active_modal == ActiveModal::Settings;
+        let github_open = self.active_modal == ActiveModal::Github;
+        let commit_open = self.active_modal == ActiveModal::Commit;
+        let terminal_open = self.show_terminal || self.terminal_fullscreen;
+
+        (explorer_open && self.explorer_filter.focused)
+            || (explorer_open && self.new_entry_kind.is_some() && self.new_entry_input.focused)
+            || (explorer_open && self.rename_target.is_some() && self.rename_input.focused)
+            || (right_open
+                && self.right_pane == RightPane::Preview
+                && (self.preview_url_input.focused
+                    || self.preview_note_input.focused
+                    || (self.preview_errors_open && self.preview_errors_note_input.focused)))
+            || (settings_open
+                && (self.perm_rule_input.focused
+                    || self.mcp_ui.name_input.focused
+                    || self.mcp_ui.target_input.focused
+                    || self.mcp_ui.extra_input.focused
+                    || self.mcp_ui.companion.port_input.focused))
+            || (right_open
+                && self.right_pane == RightPane::Checks
+                && self.checks_ui.custom_command.focused)
+            || (right_open
+                && self.right_pane == RightPane::PlanBoard
+                && self.plan_board_ui.new_task_input.focused)
+            || self
+                .schedules_ui
+                .has_focused_input(right_open && self.right_pane == RightPane::Schedules)
+            || (right_open
+                && self.right_pane == RightPane::Worldlines
+                && self.worldlines_ui.challenge_input.focused)
+            || (github_open
+                && (self.github_modal.ref_input.focused || self.github_modal.note_input.focused))
+            || (commit_open
+                && (self.commit_modal.subject_input.focused
+                    || self.commit_modal.body_input.focused))
+            || (terminal_open && self.terminals.find.open && self.terminals.find.query.focused)
+            || (self.palette.open && self.palette.query.focused)
+            || (right_open
+                && self.right_pane == RightPane::Editor
+                && self.editor.find_open
+                && self.editor.find_input.focused)
+            || (right_open
+                && self.right_pane == RightPane::Editor
+                && self.editor.active_tab().is_some_and(|t| match &t.content {
+                    EditorContent::Code { edit, .. } => edit.focused,
+                    _ => false,
+                }))
     }
 
     pub(crate) fn move_active_project(&mut self, delta: isize) {
@@ -191,10 +208,18 @@ impl AppState {
         self.select_project_index(next);
     }
 
+    pub(crate) fn set_preview_active_project(&mut self, project_key: String) {
+        if self.bg_preview_rpc.is_busy() {
+            self.bg_preview_rpc.defer_set_active_project(project_key);
+        } else {
+            self.previews.set_active_project(project_key);
+        }
+    }
+
     pub(crate) fn swap_editor_for_active_project(&mut self) {
         let next_key = self.active_editor_key();
         if self.editor_project_key == next_key {
-            self.previews.set_active_project(next_key);
+            self.set_preview_active_project(next_key);
             return;
         }
         let prev_key = std::mem::replace(&mut self.editor_project_key, next_key.clone());
@@ -204,28 +229,23 @@ impl AppState {
         }
         let prev_editor = std::mem::replace(&mut self.editor, next_editor);
         self.project_editors.insert(prev_key.clone(), prev_editor);
+        let _ = self.editor.poll_background();
 
         let next_ui = self.project_ui.remove(&next_key).unwrap_or_default();
+        self.schedules_ui.blur_inputs();
         let prev_ui = ProjectUiState {
             show_explorer: std::mem::replace(&mut self.show_explorer, next_ui.show_explorer),
-            show_editor: std::mem::replace(&mut self.show_editor, next_ui.show_editor),
-            show_preview: std::mem::replace(&mut self.show_preview, next_ui.show_preview),
-            review_open: std::mem::replace(&mut self.review_ui.open, next_ui.review_open),
-            checks_open: std::mem::replace(&mut self.checks_ui.open, next_ui.checks_open),
-            worldlines_open: std::mem::replace(
-                &mut self.worldlines_ui.open,
-                next_ui.worldlines_open,
-            ),
-            plan_board_open: std::mem::replace(
-                &mut self.plan_board_ui.open,
-                next_ui.plan_board_open,
-            ),
+            right_pane: std::mem::replace(&mut self.right_pane, next_ui.right_pane),
             activity_tab: std::mem::replace(&mut self.activity_ui.tab, next_ui.activity_tab),
             activity_expanded: std::mem::replace(
                 &mut self.activity_ui.expanded,
                 next_ui.activity_expanded,
             ),
             expanded_dirs: std::mem::replace(&mut self.expanded_dirs, next_ui.expanded_dirs),
+            explorer_scroll_y: std::mem::replace(
+                &mut self.explorer_scroll_y,
+                next_ui.explorer_scroll_y,
+            ),
             explorer_filter: std::mem::replace(&mut self.explorer_filter, next_ui.explorer_filter),
             explorer_kbd: std::mem::replace(&mut self.explorer_kbd, next_ui.explorer_kbd),
             explorer_content: std::mem::replace(
@@ -263,7 +283,7 @@ impl AppState {
         self.pending_delete = None;
         self.preview_inspect_drag = None;
         self.preview_synced_url = None;
-        self.previews.set_active_project(next_key);
+        self.set_preview_active_project(next_key);
         if !self.show_terminal && !self.has_right_pane_open() {
             self.show_terminal = true;
             self.active_pane = ActivePane::Terminal;
@@ -290,41 +310,75 @@ impl AppState {
         );
     }
 
-    pub(crate) fn flush_pending_drafts(&mut self, force: bool) -> bool {
+    pub(crate) fn next_draft_flush_delay(&self) -> Option<Duration> {
         if self.pending_draft_writes.is_empty() {
-            return false;
+            return None;
         }
         let now = Instant::now();
-        let due: Vec<String> = self
+        let debounce = Duration::from_millis(DRAFT_DEBOUNCE_MS);
+        let min_remaining = self
             .pending_draft_writes
-            .iter()
-            .filter(|(_, w)| {
-                force || now.duration_since(w.queued_at) >= Duration::from_millis(DRAFT_DEBOUNCE_MS)
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        if due.is_empty() {
-            return false;
+            .values()
+            .map(|w| debounce.saturating_sub(now.duration_since(w.queued_at)))
+            .min()
+            .unwrap_or(Duration::ZERO);
+        Some(min_remaining.max(Duration::from_millis(16)))
+    }
+
+    pub(crate) fn save_draft_ordered(&mut self, storage_key: &str, rel_path: &str, body: &str) {
+        if let Some(writer) = &self.bg_draft_writer {
+            writer.save(
+                storage_key.to_string(),
+                rel_path.to_string(),
+                body.to_string(),
+            );
+        } else if let Err(err) = self.drafts.save_draft(storage_key, rel_path, body) {
+            self.status_message = Some(format!("Draft save failed ({rel_path}): {err}"));
         }
-        for key in due {
-            if let Some(item) = self.pending_draft_writes.remove(&key) {
-                match item.text {
-                    Some(body) => {
-                        if let Err(err) =
-                            self.drafts
-                                .save_draft(&item.storage_key, &item.rel_path, &body)
-                        {
-                            self.status_message =
-                                Some(format!("Draft save failed ({}): {err}", item.rel_path));
+    }
+
+    pub(crate) fn clear_draft_ordered(&self, storage_key: &str, rel_path: &str) {
+        if let Some(writer) = &self.bg_draft_writer {
+            writer.clear(storage_key.to_string(), rel_path.to_string());
+        } else {
+            let _ = self.drafts.clear_draft(storage_key, rel_path);
+        }
+    }
+
+    pub(crate) fn flush_pending_drafts(&mut self, force: bool) -> bool {
+        let mut flushed = false;
+        if !self.pending_draft_writes.is_empty() {
+            let now = Instant::now();
+            let due: Vec<String> = self
+                .pending_draft_writes
+                .iter()
+                .filter(|(_, w)| {
+                    force
+                        || now.duration_since(w.queued_at)
+                            >= Duration::from_millis(DRAFT_DEBOUNCE_MS)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !due.is_empty() {
+                for key in due {
+                    if let Some(item) = self.pending_draft_writes.remove(&key) {
+                        match item.text {
+                            Some(body) => {
+                                self.save_draft_ordered(&item.storage_key, &item.rel_path, &body);
+                            }
+                            None => {
+                                self.clear_draft_ordered(&item.storage_key, &item.rel_path);
+                            }
                         }
                     }
-                    None => {
-                        let _ = self.drafts.clear_draft(&item.storage_key, &item.rel_path);
-                    }
                 }
+                flushed = true;
             }
         }
-        true
+        if force && let Some(writer) = &self.bg_draft_writer {
+            writer.flush_sync();
+        }
+        flushed
     }
 
     pub(crate) fn request_close_editor_tab(&mut self, idx: usize) {
@@ -501,6 +555,7 @@ impl AppState {
             PendingUnsavedAction::Project { index } => self.close_project_confirmed(index),
             PendingUnsavedAction::Window => {
                 self.clear_all_discarded_drafts();
+                let _ = self.flush_pending_drafts(true);
                 self.save_layout_prefs();
                 tx.quit();
             }
@@ -517,6 +572,8 @@ impl AppState {
             &mut self.editor,
             &mut self.leases,
             &self.drafts,
+            self.bg_draft_writer.as_ref(),
+            &mut self.pending_draft_writes,
             &mut self.lsp,
             &root,
             &storage_key,
@@ -538,6 +595,8 @@ impl AppState {
                 &mut self.editor,
                 &mut self.leases,
                 &self.drafts,
+                self.bg_draft_writer.as_ref(),
+                &mut self.pending_draft_writes,
                 &mut self.lsp,
                 &project.root,
                 &project.storage_key,
@@ -549,6 +608,8 @@ impl AppState {
                 ed,
                 &mut self.leases,
                 &self.drafts,
+                self.bg_draft_writer.as_ref(),
+                &mut self.pending_draft_writes,
                 &mut self.lsp,
                 &project.root,
                 &project.storage_key,
@@ -577,6 +638,8 @@ impl AppState {
                     &mut self.editor,
                     &mut self.leases,
                     &self.drafts,
+                    self.bg_draft_writer.as_ref(),
+                    &mut self.pending_draft_writes,
                     &mut self.lsp,
                     &root,
                     &key,
@@ -588,6 +651,8 @@ impl AppState {
                     ed,
                     &mut self.leases,
                     &self.drafts,
+                    self.bg_draft_writer.as_ref(),
+                    &mut self.pending_draft_writes,
                     &mut self.lsp,
                     &root,
                     &key,
@@ -608,11 +673,11 @@ impl AppState {
         self.pending_draft_writes.clear();
         let active_key = self.editor_project_key.clone();
         for rel in self.editor.dirty_paths() {
-            let _ = self.drafts.clear_draft(&active_key, &rel);
+            self.clear_draft_ordered(&active_key, &rel);
         }
         for (key, ed) in &self.project_editors {
             for rel in ed.dirty_paths() {
-                let _ = self.drafts.clear_draft(key, &rel);
+                self.clear_draft_ordered(key, &rel);
             }
         }
     }
@@ -621,7 +686,7 @@ impl AppState {
         if let Some((rel, lang)) = self.editor.close_tab(idx) {
             let key = self.editor_project_key.clone();
             self.pending_draft_writes.remove(&format!("{key}::{rel}"));
-            let _ = self.drafts.clear_draft(&key, &rel);
+            self.clear_draft_ordered(&key, &rel);
             if let Some(root) = self.active_root() {
                 self.lsp.did_close(&root, &rel, &lang);
             }
@@ -643,7 +708,7 @@ impl AppState {
         let root = self.active_root();
         for (rel, lang) in closed {
             self.pending_draft_writes.remove(&format!("{key}::{rel}"));
-            let _ = self.drafts.clear_draft(&key, &rel);
+            self.clear_draft_ordered(&key, &rel);
             if let Some(ref root) = root {
                 self.lsp.did_close(root, &rel, &lang);
             }
@@ -654,23 +719,24 @@ impl AppState {
         if let Some(proj) = self.workspace.projects().get(idx).cloned() {
             let key = proj.storage_key.clone();
             for rel in self.dirty_paths_for_project_key(&key) {
-                let _ = self.drafts.clear_draft(&key, &rel);
+                self.clear_draft_ordered(&key, &rel);
             }
             self.terminals.close_project_tabs(&key);
-            self.previews.close_project_sessions(&key);
+            if self.bg_preview_rpc.is_busy() {
+                self.bg_preview_rpc.defer_close_project(key.clone());
+            } else {
+                self.previews.close_project_sessions(&key);
+            }
             self.project_ui.remove(&key);
             if self.editor_project_key == key {
                 self.editor = EditorState::default();
                 self.show_explorer = false;
-                self.show_editor = false;
-                self.show_preview = false;
-                self.review_ui.open = false;
-                self.checks_ui.open = false;
-                self.worldlines_ui.open = false;
-                self.plan_board_ui.open = false;
+                self.right_pane = RightPane::None;
+                self.schedules_ui.blur_inputs();
                 self.activity_ui.tab = ActivityTab::default();
                 self.activity_ui.expanded = None;
                 self.expanded_dirs.clear();
+                self.explorer_scroll_y = 0.0;
                 self.explorer_filter = TextEdit::new("");
                 self.explorer_kbd.reset();
                 self.explorer_content.clear();
@@ -699,6 +765,8 @@ fn save_paths_in_editor(
     editor: &mut EditorState,
     leases: &mut selt_runtime::leases::LeaseManager,
     drafts: &selt_runtime::drafts::DraftStore,
+    bg_draft_writer: Option<&crate::bg_ops::BgDraftWriter>,
+    pending_draft_writes: &mut HashMap<String, PendingDraftWrite>,
     lsp: &mut selt_runtime::lsp::LspManager,
     root: &std::path::Path,
     storage_key: &str,
@@ -730,7 +798,12 @@ fn save_paths_in_editor(
         match WorkspaceManager::write_text_file(root, &rel_path, &content) {
             Ok(()) => {
                 editor.mark_saved(&rel_path, &content);
-                let _ = drafts.clear_draft(storage_key, &rel_path);
+                pending_draft_writes.remove(&format!("{storage_key}::{rel_path}"));
+                if let Some(writer) = bg_draft_writer {
+                    writer.clear(storage_key.to_string(), rel_path.clone());
+                } else {
+                    let _ = drafts.clear_draft(storage_key, &rel_path);
+                }
                 lsp.did_save(root, &rel_path, &language);
             }
             Err(err) => {
@@ -793,7 +866,9 @@ pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Optio
                         .px(space::S3)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .fill(p.bg_raised)
+                        .hover(p.bg_hover)
                         .border(1.0, p.border)
                         .on_press(|s: &mut AppState| s.pending_unsaved = None)
                         .child(
@@ -812,7 +887,9 @@ pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Optio
                         .px(space::S3)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .fill(p.red.alpha(0.14))
+                        .hover(p.red.alpha(0.24))
                         .border(1.0, p.red)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.resolve_unsaved_prompt(false, tx)
@@ -833,7 +910,9 @@ pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Optio
                         .px(space::S3)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .fill(p.accent.alpha(0.18))
+                        .hover(p.accent.alpha(0.28))
                         .border(1.0, p.accent)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.resolve_unsaved_prompt(true, tx)

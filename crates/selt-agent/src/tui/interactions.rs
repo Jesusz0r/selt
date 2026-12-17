@@ -21,6 +21,7 @@ impl TuiApp {
     }
 
     pub fn collapse_streaming_thinking(&mut self) {
+        let mut collapsed = false;
         for entry in &mut self.entries {
             if let TranscriptEntry::Thinking {
                 expanded,
@@ -31,10 +32,14 @@ impl TuiApp {
                 && *streaming
             {
                 *streaming = false;
-                if !*manual_override {
+                if !*manual_override && *expanded {
                     *expanded = false;
+                    collapsed = true;
                 }
             }
+        }
+        if collapsed {
+            self.transcript_selection = None;
         }
     }
 
@@ -49,10 +54,12 @@ impl TuiApp {
                 } => {
                     *expanded = !*expanded;
                     *manual_override = true;
+                    self.transcript_selection = None;
                     return true;
                 }
                 TranscriptEntry::Tool { expanded, .. } => {
                     *expanded = !*expanded;
+                    self.transcript_selection = None;
                     return true;
                 }
                 _ => {}
@@ -79,12 +86,14 @@ impl TuiApp {
                     } if *entry_id == target_id => {
                         *expanded = !*expanded;
                         *manual_override = true;
+                        self.transcript_selection = None;
                         return true;
                     }
                     TranscriptEntry::Tool {
                         entry_id, expanded, ..
                     } if *entry_id == target_id => {
                         *expanded = !*expanded;
+                        self.transcript_selection = None;
                         return true;
                     }
                     _ => {}
@@ -230,5 +239,65 @@ impl TuiApp {
                 self.handle_key(other)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front_matter::{FrontMatterDiagnostics, InstructionLoad};
+    use crate::models::EffortLevel;
+    use crate::tui::selection::{TranscriptPos, TranscriptSelection, TranscriptSelectionMode};
+    use crate::tui::state::TuiSessionConfig;
+    use selt_shared::permissions::AgentPermissionMode;
+    use std::path::PathBuf;
+
+    fn test_app() -> TuiApp {
+        TuiApp::new(TuiSessionConfig {
+            provider: None,
+            model: "test-model".to_string(),
+            cwd: PathBuf::from("."),
+            effort: EffortLevel::Medium,
+            context_window: 100_000,
+            permission_mode: AgentPermissionMode::Ask,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: InstructionLoad::NotLoaded,
+                project_instructions: InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn toggle_latest_foldable_clears_transcript_selection_only_when_toggled() {
+        let mut app = test_app();
+        let sel = TranscriptSelection {
+            anchor: TranscriptPos { line: 0, col: 0 },
+            focus: TranscriptPos { line: 0, col: 4 },
+            mode: TranscriptSelectionMode::Char,
+            width: 80,
+        };
+        app.push_user("hello");
+        app.transcript_selection = Some(sel);
+        assert!(!app.toggle_latest_foldable());
+        assert!(app.transcript_selection.is_some());
+
+        let eid = app.alloc_entry_id();
+        app.entries.push(TranscriptEntry::Tool {
+            entry_id: eid,
+            call_id: None,
+            name: "read_file".into(),
+            path: Some("README.md".into()),
+            output: "ok".into(),
+            ok: true,
+            expanded: false,
+        });
+        app.transcript_selection = Some(sel);
+        assert!(app.toggle_latest_foldable());
+        assert!(app.transcript_selection.is_none());
     }
 }

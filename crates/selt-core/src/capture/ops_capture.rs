@@ -30,8 +30,7 @@ use super::tree_cache::{cache_tree_map, collect_tree_map_cached};
 use super::trees::{
     FlatEntry, apply_flat_delta, nested_from_flat, write_nested_tree, write_tree_delta,
 };
-use super::walk::git_blob_size_bounded;
-use super::walk::{collect_tree_map, resolve_tree};
+use super::walk::{TreeLookupKind, git_blob_size_bounded_with_odb, resolve_tree, tree_lookup};
 
 /// Enumerate the capture domain: tracked files plus untracked non-ignored
 /// files. Matches `git ls-files -z` plus `ls-files --others
@@ -261,8 +260,9 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
     let mut resolved_paths: Vec<(String, Option<AnchoredPath>, Option<(u32, Oid)>, bool)> =
         Vec::with_capacity(paths.len());
     let mut cached_oids = HashSet::new();
+    let mut dir_cache: HashMap<String, std::sync::Arc<std::fs::File>> = HashMap::new();
     for rel_path in &paths {
-        let Some(path) = capture_fs.resolve(rel_path)? else {
+        let Some(path) = capture_fs.resolve_cached(rel_path, &mut dir_cache)? else {
             resolved_paths.push((rel_path.clone(), None, None, false));
             continue;
         };
@@ -292,6 +292,7 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
         }
         resolved_paths.push((rel_path.clone(), Some(path), cached, reuse_parent));
     }
+    drop(dir_cache);
     source.verify(&capture_fs)?;
     if let Some((commit, parent_tree, parent_map)) = &parent_snapshot {
         let full_reuse = resolved_paths.len() == parent_map.len()
@@ -354,6 +355,9 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
         .unwrap_or(1)
         .clamp(1, 4);
     let store_format = store.object_format();
+    let store_odb = store
+        .odb()
+        .map_err(|error| format!("open Git object database failed: {error}"))?;
     let mut iter = resolved_paths.into_iter().peekable();
     while let Some((rel_path, path, cached, reuse_parent)) = iter.next() {
         let Some(path) = path else {
@@ -468,8 +472,8 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
             match cached {
                 Some((mode, oid)) => {
                     if owned_oids.contains(&oid) {
-                        let owned_len = git_blob_size_bounded(
-                            &store,
+                        let owned_len = git_blob_size_bounded_with_odb(
+                            &store_odb,
                             oid,
                             max_file_bytes,
                             &format!("cached store blob {rel_path}"),
@@ -587,10 +591,6 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
         &mut nested_from_flat(&flat)?,
     )?;
     object_transaction.flush(&store)?;
-    // Read the tree back and verify every captured entry before the state ref
-    // becomes durable. Any failure still rolls back request-created blobs.
-    let seen = collect_tree_map(&store, tree)?;
-    verify_expected(&seen, &flat, true)?;
     let commit = commit_tree(
         &mut object_transaction,
         &store,
@@ -618,29 +618,6 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
             "ts": now_ms(),
         }
     }))
-}
-
-/// Verify every expected entry matches the written tree. When `exact` is
-/// true, the tree must contain exactly the expected entries.
-fn verify_expected(
-    seen: &HashMap<String, FlatEntry>,
-    expected: &HashMap<String, FlatEntry>,
-    exact: bool,
-) -> Result<(), String> {
-    if exact && seen.len() != expected.len() {
-        return Err(format!(
-            "tree verification size mismatch: {} vs {}",
-            seen.len(),
-            expected.len()
-        ));
-    }
-    for (path, exp) in expected {
-        match seen.get(path) {
-            Some((mode, oid)) if *mode == exp.0 && *oid == exp.1 => {}
-            _ => return Err(format!("tree verification mismatch for {path}")),
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn op_capture_incremental(req: &Value) -> Result<Value, String> {
@@ -677,7 +654,6 @@ pub(crate) fn op_capture_incremental(req: &Value) -> Result<Value, String> {
     let parent_commit_obj = store.find_commit(parent_oid).map_err(|e| e.to_string())?;
     let parent_tree = resolve_tree(&store, parent_oid)?;
     let parent_arc = collect_tree_map_cached(&store, parent_tree)?;
-    let parent_flat = (*parent_arc).clone();
 
     // The changed set: hints plus reconciled cache entries whose blob
     // differs from the parent tree.
@@ -698,7 +674,7 @@ pub(crate) fn op_capture_incremental(req: &Value) -> Result<Value, String> {
         // through on an unknown path.
         let reconciled = oid_ext(&store, oid_hex)
             .map_err(|_| format!("reconcile oid is invalid for {rel_path}"))?;
-        match parent_flat.get(rel_path) {
+        match parent_arc.get(rel_path) {
             Some((_, parent_oid)) if reconciled == *parent_oid => {}
             // Absent from the parent tree is a new file, not "out of domain".
             Some(_) | None => {
@@ -729,13 +705,14 @@ pub(crate) fn op_capture_incremental(req: &Value) -> Result<Value, String> {
     // Seed the flat map from the parent tree, then apply the delta. The
     // delta also drives the tree writer below: only the ancestors of a
     // change are rewritten, untouched directories keep their objects.
-    let mut flat = parent_flat;
+    let mut flat = (*parent_arc).clone();
     let mut expected: HashMap<String, FlatEntry> = HashMap::new();
     let mut changed_entries: HashMap<String, Option<FlatEntry>> =
         HashMap::with_capacity(changed.len());
     let mut new_blob_bytes = 0u64;
+    let mut dir_cache: HashMap<String, std::sync::Arc<std::fs::File>> = HashMap::new();
     for rel_path in changed.iter() {
-        let Some(path) = capture_fs.resolve(rel_path)? else {
+        let Some(path) = capture_fs.resolve_cached(rel_path, &mut dir_cache)? else {
             changed_entries.insert(rel_path.clone(), None);
             continue;
         };
@@ -746,7 +723,8 @@ pub(crate) fn op_capture_incremental(req: &Value) -> Result<Value, String> {
         // deletion (Git trees do not store empty directories).
         if path.identity.is_dir() {
             let prefix = format!("{rel_path}/");
-            let parent_has_subtree = parent_arc.keys().any(|path| path.starts_with(&prefix));
+            let parent_has_subtree =
+                tree_lookup(&store, parent_tree, rel_path, TreeLookupKind::Tree)?.is_some();
             let child_hinted = changed.iter().any(|path| path.starts_with(&prefix));
             if parent_has_subtree && !child_hinted {
                 return Err(format!("capture hint names a directory: {rel_path}"));

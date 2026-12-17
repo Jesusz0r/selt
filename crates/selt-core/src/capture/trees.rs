@@ -5,8 +5,6 @@ use crate::util::object_oid;
 use crate::{StoreObjectTransaction, write_transaction_object, write_transaction_object_with_oid};
 use git2::{Oid, Repository};
 
-use super::walk::{TreeLookupKind, tree_lookup};
-
 /// One entry of the flat tree representation.
 pub(crate) type FlatEntry = (u32, Oid);
 
@@ -190,30 +188,30 @@ pub(crate) fn write_tree_delta(
         children.sort_unstable();
         children.dedup();
     }
-    write_dir_delta(transaction, repo, parent_tree, "", &per_dir, &child_dirs)
+    write_dir_delta(
+        transaction,
+        repo,
+        Some(parent_tree),
+        "",
+        &per_dir,
+        &child_dirs,
+    )
 }
 
-/// The existing entries of one directory inside the parent root tree.
-/// A non-tree entry at the path (the parent state had a file where this
-/// batch builds a directory) counts as absent.
+/// The existing entries of one directory given its already-resolved tree oid.
+/// `None` means the directory did not exist in the parent state (or was a
+/// file/symlink being replaced by a directory).
 fn dir_entries(
     repo: &Repository,
-    parent_root: Oid,
+    dir_oid: Option<Oid>,
     dir_rel: &str,
 ) -> Result<Vec<TreeEntry>, String> {
     let mut entries = Vec::new();
-    let dir_oid = if dir_rel.is_empty() {
-        Some(parent_root)
-    } else {
-        match tree_lookup(repo, parent_root, dir_rel, TreeLookupKind::Tree)? {
-            Some((0o040000, oid)) => Some(oid),
-            _ => None,
-        }
-    };
     if let Some(oid) = dir_oid {
         let tree = repo
             .find_tree(oid)
             .map_err(|e| format!("tree read failed for {dir_rel}: {e}"))?;
+        entries.reserve(tree.len());
         for entry in tree.iter() {
             let name = entry
                 .name()
@@ -233,12 +231,12 @@ fn dir_entries(
 fn write_dir_delta(
     transaction: &mut StoreObjectTransaction,
     repo: &Repository,
-    parent_root: Oid,
+    dir_oid: Option<Oid>,
     dir_rel: &str,
     per_dir: &HashMap<String, HashMap<String, Option<FlatEntry>>>,
     child_dirs: &HashMap<String, Vec<String>>,
 ) -> Result<Option<Oid>, String> {
-    let mut entries = dir_entries(repo, parent_root, dir_rel)?;
+    let mut entries = dir_entries(repo, dir_oid, dir_rel)?;
     // Descend first: children are patched against the parent state, then
     // direct changes below apply last and win. The ordering decides type
     // flips — a "rm -rf d && echo hi > d" batch must end with the file,
@@ -248,41 +246,99 @@ fn write_dir_delta(
     } else {
         format!("{dir_rel}/")
     };
-    for child in child_dirs.get(dir_rel).into_iter().flatten() {
-        let child_oid = write_dir_delta(
-            transaction,
-            repo,
-            parent_root,
-            &format!("{prefix}{child}"),
-            per_dir,
-            child_dirs,
-        )?;
-        // Deleting a stale descendant must not delete a file which now
-        // occupies its ancestor. Only a non-empty child can replace it.
-        entries.retain(|entry| {
-            entry.name != child.as_str() || (child_oid.is_none() && entry.mode != 0o040000)
-        });
-        if let Some(oid) = child_oid {
-            entries.push(TreeEntry {
-                mode: 0o040000,
-                name: child.to_string(),
-                oid,
-            });
+    let children = child_dirs.get(dir_rel).map(Vec::as_slice).unwrap_or(&[]);
+    let direct_changes = per_dir.get(dir_rel);
+    let total_changes = children.len() + direct_changes.map_or(0, HashMap::len);
+
+    if total_changes > 1 {
+        let mut by_name: HashMap<String, (u32, Oid)> = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            by_name.insert(entry.name, (entry.mode, entry.oid));
         }
-    }
-    let none = HashMap::new();
-    for (name, change) in per_dir.get(dir_rel).unwrap_or(&none) {
-        entries.retain(|e| e.name != *name);
-        if let Some((mode, oid)) = change {
-            entries.push(TreeEntry {
-                mode: *mode,
-                name: name.clone(),
-                oid: *oid,
-            });
+        for child in children {
+            let child_parent_oid = by_name
+                .get(child.as_str())
+                .and_then(|(mode, oid)| (*mode == 0o040000).then_some(*oid));
+            let child_oid = write_dir_delta(
+                transaction,
+                repo,
+                child_parent_oid,
+                &format!("{prefix}{child}"),
+                per_dir,
+                child_dirs,
+            )?;
+            if let Some(oid) = child_oid {
+                by_name.insert(child.clone(), (0o040000, oid));
+            } else if by_name
+                .get(child.as_str())
+                .is_some_and(|(mode, _)| *mode == 0o040000)
+            {
+                // Deleting a stale descendant must not delete a file which now
+                // occupies its ancestor. Only remove an existing directory.
+                by_name.remove(child.as_str());
+            }
         }
-    }
-    if entries.is_empty() {
-        return Ok(None);
+        if let Some(changes) = direct_changes {
+            for (name, change) in changes {
+                match change {
+                    Some((mode, oid)) => {
+                        by_name.insert(name.clone(), (*mode, *oid));
+                    }
+                    None => {
+                        by_name.remove(name.as_str());
+                    }
+                }
+            }
+        }
+        if by_name.is_empty() {
+            return Ok(None);
+        }
+        entries = by_name
+            .into_iter()
+            .map(|(name, (mode, oid))| TreeEntry { mode, name, oid })
+            .collect();
+    } else {
+        for child in children {
+            let child_parent_oid = entries
+                .iter()
+                .find(|entry| entry.name == child.as_str() && entry.mode == 0o040000)
+                .map(|entry| entry.oid);
+            let child_oid = write_dir_delta(
+                transaction,
+                repo,
+                child_parent_oid,
+                &format!("{prefix}{child}"),
+                per_dir,
+                child_dirs,
+            )?;
+            // Deleting a stale descendant must not delete a file which now
+            // occupies its ancestor. Only a non-empty child can replace it.
+            entries.retain(|entry| {
+                entry.name != child.as_str() || (child_oid.is_none() && entry.mode != 0o040000)
+            });
+            if let Some(oid) = child_oid {
+                entries.push(TreeEntry {
+                    mode: 0o040000,
+                    name: child.to_string(),
+                    oid,
+                });
+            }
+        }
+        if let Some(changes) = direct_changes {
+            for (name, change) in changes {
+                entries.retain(|e| e.name != *name);
+                if let Some((mode, oid)) = change {
+                    entries.push(TreeEntry {
+                        mode: *mode,
+                        name: name.clone(),
+                        oid: *oid,
+                    });
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
     }
     sort_git_entries(&mut entries);
     let content = tree_object_content(&entries);

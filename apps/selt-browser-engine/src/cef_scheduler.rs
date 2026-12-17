@@ -10,10 +10,108 @@ use cef::{Browser, ImplBrowser, ImplFrame};
 use selt_shared::web_preview::BrowserEngineEvent;
 
 use crate::cef_dom::DOM_MSG_NAME;
-use crate::cef_state::{SharedState, browser_for, send_frame_message};
+use crate::cef_state::{FRAME_MIN_INTERVAL, SharedState, browser_for, send_frame_message};
 
 const WAIT_PROBE_INTERVAL: Duration = Duration::from_millis(50);
 const WAIT_PROBE_STALL_RETRY: Duration = Duration::from_millis(400);
+
+pub(crate) const PUMP_MIN_INTERVAL: Duration = Duration::from_millis(1);
+pub(crate) const PUMP_ACTIVE_INTERVAL: Duration = Duration::from_millis(4);
+pub(crate) const PUMP_ANIMATING_INTERVAL: Duration = Duration::from_millis(8);
+pub(crate) const PUMP_COOLDOWN_INTERVAL: Duration = Duration::from_millis(16);
+pub(crate) const PUMP_IDLE_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const PUMP_DEEP_IDLE_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const PUMP_NO_SESSION_IDLE_INTERVAL: Duration = Duration::from_millis(250);
+
+const ACTIVE_INPUT_WINDOW: Duration = Duration::from_millis(250);
+const ACTIVE_PAINT_WINDOW: Duration = Duration::from_millis(250);
+const COOLDOWN_WINDOW: Duration = Duration::from_secs(2);
+const DEEP_IDLE_AFTER: Duration = Duration::from_secs(10);
+
+/// Computes the maximum wait duration before the next CEF message-loop pump.
+/// Incoming IPC commands wake `cmd_rx.recv_timeout` immediately, so idle states
+/// can back off cleanly without sacrificing command latency.
+pub(crate) fn next_pump_wait(state: &SharedState, now: Instant) -> Duration {
+    let mut earliest_deadline: Option<Instant> = None;
+    let mut consider_deadline = |deadline: Instant| {
+        earliest_deadline = Some(match earliest_deadline {
+            Some(cur) => cur.min(deadline),
+            None => deadline,
+        });
+    };
+
+    for sess in state.sessions.values() {
+        if sess.frame_dirty && !sess.latest_rgba.is_empty() && sess.frame_w > 0 && sess.frame_h > 0
+        {
+            consider_deadline(sess.last_frame_sent + FRAME_MIN_INTERVAL);
+        }
+        if let Some(fb) = &sess.pending_history_fallback {
+            consider_deadline(fb.deadline);
+        }
+    }
+
+    for entry in state.pending_dom.values() {
+        if let Some(click) = &entry.deferred_click {
+            let is_loading = state
+                .sessions
+                .get(&entry.preview_id)
+                .is_some_and(|sess| sess.loading);
+            if click.saw_loading && !is_loading {
+                consider_deadline(now);
+            } else if click.saw_loading {
+                consider_deadline(click.max_deadline);
+            } else {
+                consider_deadline(click.settled_deadline.min(click.max_deadline));
+            }
+        }
+    }
+
+    for w in &state.pending_waits {
+        consider_deadline(w.deadline);
+        if w.js.is_some() {
+            if let Some(sent) = w.probe_sent_at {
+                if w.probe_id
+                    .as_ref()
+                    .is_some_and(|pid| state.wait_probe_results.contains_key(pid))
+                {
+                    consider_deadline(now);
+                } else {
+                    consider_deadline(sent + WAIT_PROBE_STALL_RETRY);
+                }
+            } else {
+                consider_deadline(w.next_probe);
+            }
+        }
+    }
+
+    let has_active_session_work = state.sessions.values().any(|sess| {
+        sess.loading || sess.browser.is_none() || sess.pending_history_fallback.is_some()
+    });
+    let has_pending_dom = !state.pending_dom.is_empty();
+    let since_input = now.saturating_duration_since(state.last_input_at);
+    let since_paint = now.saturating_duration_since(state.last_paint_at);
+    let since_activity = now.saturating_duration_since(state.last_activity_at);
+
+    let base = if has_active_session_work || has_pending_dom || since_input < ACTIVE_INPUT_WINDOW {
+        PUMP_ACTIVE_INTERVAL
+    } else if since_paint < ACTIVE_PAINT_WINDOW {
+        PUMP_ANIMATING_INTERVAL
+    } else if since_activity < COOLDOWN_WINDOW {
+        PUMP_COOLDOWN_INTERVAL
+    } else if state.sessions.is_empty() && state.pending_waits.is_empty() {
+        PUMP_NO_SESSION_IDLE_INTERVAL
+    } else if since_activity < DEEP_IDLE_AFTER {
+        PUMP_IDLE_INTERVAL
+    } else {
+        PUMP_DEEP_IDLE_INTERVAL
+    };
+
+    let wait = match earliest_deadline {
+        Some(deadline) => base.min(deadline.saturating_duration_since(now)),
+        None => base,
+    };
+    wait.max(PUMP_MIN_INTERVAL)
+}
 
 pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
     let now = Instant::now();
@@ -199,5 +297,90 @@ pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
         if let Some(browser) = browser_for(shared, &preview_id) {
             let _ = send_frame_message(&browser, DOM_MSG_NAME, &probe_id, &js);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    use selt_shared::web_preview::WebPreviewViewport;
+
+    use super::*;
+    use crate::cef_state::{CefSessionState, PendingWait};
+
+    fn make_idle_state(now: Instant, idle_for: Duration) -> SharedState {
+        let (tx, _rx) = mpsc::channel();
+        SharedState {
+            emitter: tx,
+            root_cache_dir: PathBuf::from("/tmp/selt-test"),
+            sessions: HashMap::new(),
+            ephemeral_contexts: HashMap::new(),
+            persistent_contexts: HashMap::new(),
+            pending_dom: HashMap::new(),
+            pending_waits: Vec::new(),
+            wait_probe_seq: 0,
+            wait_probe_results: HashMap::new(),
+            last_input_at: now - idle_for,
+            last_paint_at: now - idle_for,
+            last_activity_at: now - idle_for,
+        }
+    }
+
+    #[test]
+    fn pump_wait_backs_off_when_idle_and_respects_deadlines() {
+        let now = Instant::now();
+
+        // No sessions and long idle -> 250ms.
+        let mut state = make_idle_state(now, Duration::from_secs(30));
+        assert_eq!(next_pump_wait(&state, now), PUMP_NO_SESSION_IDLE_INTERVAL);
+
+        // Recent input -> 4ms active cadence.
+        state.last_input_at = now - Duration::from_millis(50);
+        state.last_activity_at = state.last_input_at;
+        assert_eq!(next_pump_wait(&state, now), PUMP_ACTIVE_INTERVAL);
+
+        // Recent paint only -> 8ms animating cadence.
+        state.last_input_at = now - Duration::from_secs(5);
+        state.last_paint_at = now - Duration::from_millis(100);
+        state.last_activity_at = state.last_paint_at;
+        assert_eq!(next_pump_wait(&state, now), PUMP_ANIMATING_INTERVAL);
+
+        // Cooldown window -> 16ms.
+        state.last_paint_at = now - Duration::from_millis(800);
+        state.last_activity_at = state.last_paint_at;
+        assert_eq!(next_pump_wait(&state, now), PUMP_COOLDOWN_INTERVAL);
+
+        // Pending timer wait clamps long idle wait down to exact deadline.
+        state.last_paint_at = now - Duration::from_secs(30);
+        state.last_activity_at = now - Duration::from_secs(30);
+        state.pending_waits.push(PendingWait {
+            request_id: "r1".to_string(),
+            preview_id: "p1".to_string(),
+            js: None,
+            deadline: now + Duration::from_millis(12),
+            next_probe: now + Duration::from_millis(12),
+            probe_id: None,
+            probe_sent_at: None,
+        });
+        assert_eq!(next_pump_wait(&state, now), Duration::from_millis(12));
+
+        // Open session still initializing (`browser: None`) -> active 4ms cadence.
+        state.pending_waits.clear();
+        let mut sess = CefSessionState::new("proj".to_string(), WebPreviewViewport::Desktop, false);
+        sess.loading = false;
+        state.sessions.insert("p1".to_string(), sess);
+        assert_eq!(next_pump_wait(&state, now), PUMP_ACTIVE_INTERVAL);
+
+        // Dirty frame throttled by FRAME_MIN_INTERVAL clamps wait to remaining flush window.
+        if let Some(s) = state.sessions.get_mut("p1") {
+            s.latest_rgba = vec![0; 16];
+            s.frame_w = 2;
+            s.frame_h = 2;
+            s.frame_dirty = true;
+            s.last_frame_sent = now - Duration::from_millis(10);
+        }
+        assert_eq!(next_pump_wait(&state, now), Duration::from_millis(2));
     }
 }

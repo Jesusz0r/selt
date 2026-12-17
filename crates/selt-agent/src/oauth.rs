@@ -50,7 +50,7 @@ pub const GITHUB_DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_c
 pub const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
 
 const AUTH_BODY_CAP_BYTES: usize = 256 * 1024;
-const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkcePair {

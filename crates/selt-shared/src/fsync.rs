@@ -4,13 +4,26 @@
 //! fsyncs the directory containing the file path it is given (for a file just
 //! renamed into place).
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
 /// Fsync `directory` itself so a rename inside it survives a crash.
 pub fn sync_directory(directory: &Path) -> io::Result<()> {
     let dir = File::open(directory)?;
+    dir.sync_all()
+}
+
+/// Fsync `path` as a directory without following a final symlink component.
+pub fn sync_directory_nofollow(path: &Path) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+    }
+    let dir = opts.open(path)?;
     dir.sync_all()
 }
 
@@ -41,7 +54,22 @@ mod tests {
         fs::write(&file_path, b"ok").unwrap();
 
         sync_directory(&dir).unwrap();
+        sync_directory_nofollow(&dir).unwrap();
         sync_parent_dir(&file_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            assert!(
+                sync_directory_nofollow(&file_path).is_err(),
+                "regular file must fail O_DIRECTORY"
+            );
+            let link = dir.join("dir-link");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert!(
+                sync_directory_nofollow(&link).is_err(),
+                "symlink must fail O_NOFOLLOW"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

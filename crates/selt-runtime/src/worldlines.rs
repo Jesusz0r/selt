@@ -22,8 +22,9 @@ use crate::workspace::validate_rel_path;
 use crate::worldline_journal::{
     PromotionPhase, PromotionRecoveryReport, RunRegistry, WorldlineRunRecord, check_mine_conflicts,
     finalize_promotion_journal, load_persisted_comparisons, preserve_candidate_mode,
-    recover_interrupted_promotions, rollback_promotion_journal, save_comparison_manifest,
-    stage_promotion_journal, write_export_bundle_to_disk, write_promotion_journal,
+    recover_interrupted_promotions, reject_symlinks_under_root, rollback_promotion_journal,
+    save_comparison_manifest, stage_promotion_journal, write_export_bundle_to_disk,
+    write_promotion_journal,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -564,15 +565,8 @@ impl WorldlineManager {
         for (idx, item) in applied.iter().enumerate() {
             let step: Result<(), String> = (|| {
                 let rel = validate_rel_path(&item.rel_path).map_err(|e| e.to_string())?;
+                reject_symlinks_under_root(&cmp.primary_root, &rel)?;
                 let dest = cmp.primary_root.join(&rel);
-                if let Ok(meta) = fs::symlink_metadata(&dest)
-                    && meta.file_type().is_symlink()
-                {
-                    return Err(format!(
-                        "refusing to promote over symlink destination: {}",
-                        item.rel_path
-                    ));
-                }
                 match item.status {
                     WorldlineFileStatus::Deleted => match fs::remove_file(&dest) {
                         Ok(()) => {}
@@ -597,7 +591,6 @@ impl WorldlineManager {
             }
             if let Some(ent) = journal.entries.get_mut(idx) {
                 ent.applied = true;
-                let _ = write_promotion_journal(&self.worlds_root, &journal);
             }
         }
         finalize_promotion_journal(&self.worlds_root, &mut journal)?;

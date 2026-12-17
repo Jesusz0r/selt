@@ -4,7 +4,7 @@
 pub mod claims;
 pub mod protocol;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use crate::catalog::parse_model_ref;
 use crate::models::{EffortLevel, clamp_effort, supported_effort_levels};
 use crate::providers::{ProviderId, ProviderProtocol, provider_protocol};
+use crate::tool_dispatch::{SchemaType, ToolSchema};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -70,6 +71,95 @@ pub fn subagent_tool_defs() -> Vec<Value> {
             }
         }),
     ]
+}
+
+/// Strict validation schemas matching `subagent_tool_defs()` (`additionalProperties: false`).
+pub fn subagent_tool_schemas() -> BTreeMap<String, ToolSchema> {
+    let mut spawn_props = BTreeMap::new();
+    spawn_props.insert(
+        "task".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    spawn_props.insert(
+        "read_only".to_string(),
+        ToolSchema {
+            kind: SchemaType::Boolean,
+            ..Default::default()
+        },
+    );
+    spawn_props.insert(
+        "model".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            ..Default::default()
+        },
+    );
+    spawn_props.insert(
+        "effort".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            ..Default::default()
+        },
+    );
+    spawn_props.insert(
+        "resume".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            ..Default::default()
+        },
+    );
+    spawn_props.insert(
+        "paths".to_string(),
+        ToolSchema {
+            kind: SchemaType::Array,
+            items: Some(Box::new(ToolSchema {
+                kind: SchemaType::String,
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    let spawn_schema = ToolSchema {
+        kind: SchemaType::Object,
+        additional_properties: Some(false),
+        required: vec!["task".to_string()],
+        properties: spawn_props,
+        ..Default::default()
+    };
+
+    let mut msg_props = BTreeMap::new();
+    msg_props.insert(
+        "run_id".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    msg_props.insert(
+        "text".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    let msg_schema = ToolSchema {
+        kind: SchemaType::Object,
+        additional_properties: Some(false),
+        required: vec!["run_id".to_string(), "text".to_string()],
+        properties: msg_props,
+        ..Default::default()
+    };
+
+    BTreeMap::from([
+        ("spawn_subagent".to_string(), spawn_schema),
+        ("message_subagent".to_string(), msg_schema),
+    ])
 }
 
 /// Children never receive `spawn_subagent` (max depth 1); worldline candidates omit `spawn_subagent`.
@@ -195,6 +285,7 @@ pub struct SubagentParent {
     pub provider: ProviderId,
     pub model: String,
     pub protocol: ProviderProtocol,
+    pub effort: EffortLevel,
     pub permission_mode: AgentPermissionMode,
     pub depth: u32,
 }
@@ -382,7 +473,14 @@ impl SubagentRegistry {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            None => supported.first().copied().unwrap_or(EffortLevel::Off),
+            None => {
+                let desired = if read_only {
+                    EffortLevel::Medium
+                } else {
+                    parent.effort
+                };
+                clamp_effort(desired, &supported).0
+            }
             Some(raw) => {
                 let parsed =
                     EffortLevel::parse(raw).ok_or_else(|| format!("unsupported effort: {raw}"))?;
@@ -438,11 +536,6 @@ impl SubagentRegistry {
         outcome: SubagentOutcome,
         error: Option<&str>,
     ) -> Result<SubagentRun, String> {
-        if result.len() > MAX_SUBAGENT_RESULT_CHARS {
-            return Err(format!(
-                "subagent result exceeds {MAX_SUBAGENT_RESULT_CHARS} chars"
-            ));
-        }
         let pos = self
             .runs
             .iter()
@@ -456,7 +549,8 @@ impl SubagentRegistry {
         }
 
         let mut run = self.runs.remove(pos);
-        let scanned = scan_subagent_output(result);
+        let bounded = truncate_utf8(result, MAX_SUBAGENT_RESULT_CHARS);
+        let scanned = scan_subagent_output(&bounded);
         run.state = match outcome {
             SubagentOutcome::Settled => SubagentRunState::Settled,
             SubagentOutcome::Failed => SubagentRunState::Failed,
@@ -479,18 +573,30 @@ impl SubagentRegistry {
     }
 
     fn evict_settled_runs(&mut self) {
-        let mut settled_indices: VecDeque<usize> = self
+        let settled_count = self
+            .runs
+            .iter()
+            .filter(|r| r.state != SubagentRunState::Active)
+            .count();
+        let excess = settled_count.saturating_sub(MAX_SETTLED_SUBAGENT_RUNS);
+        if excess == 0 {
+            return;
+        }
+        let mut candidates: Vec<usize> = self
             .runs
             .iter()
             .enumerate()
-            .filter_map(|(idx, r)| (r.state != SubagentRunState::Active).then_some(idx))
+            .filter_map(|(idx, r)| {
+                (r.state != SubagentRunState::Active && r.result_delivered).then_some(idx)
+            })
             .collect();
-        let mut to_remove = Vec::new();
-        while settled_indices.len() > MAX_SETTLED_SUBAGENT_RUNS {
-            if let Some(idx) = settled_indices.pop_front() {
-                to_remove.push(idx);
-            }
+        if candidates.len() < excess {
+            candidates.extend(self.runs.iter().enumerate().filter_map(|(idx, r)| {
+                (r.state != SubagentRunState::Active && !r.result_delivered).then_some(idx)
+            }));
         }
+        let mut to_remove: Vec<usize> = candidates.into_iter().take(excess).collect();
+        to_remove.sort_unstable();
         for idx in to_remove.into_iter().rev() {
             self.runs.remove(idx);
         }

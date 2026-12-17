@@ -1,11 +1,13 @@
 //! Data model for open editor tabs, media previews, diffs, and diagnostics.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use rune::{Image, PdfPreview, Pixels, TextEdit};
 use rune_kit_core::diff::DiffState;
 
 use crate::kit::language_for_path;
+use crate::minimap::MinimapCache;
 use crate::tabs::EditorState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +27,7 @@ pub enum EditorContent {
         language: String,
         show_diff: bool,
         diff_state: Box<DiffState>,
+        minimap_cache: RefCell<Option<MinimapCache>>,
     },
     Image {
         image: Image,
@@ -35,6 +38,8 @@ pub enum EditorContent {
         page: usize,
         page_count: usize,
         rendered_page: Option<Pixels>,
+        loading: bool,
+        zoom: f32,
         error: Option<String>,
     },
 }
@@ -68,11 +73,17 @@ impl EditorState {
     ) -> usize {
         if let Some(existing_idx) = self.tabs.iter().position(|t| t.rel_path == rel_key) {
             if let EditorContent::Code {
-                edit, saved_text, ..
+                edit,
+                saved_text,
+                version,
+                minimap_cache,
+                ..
             } = &mut self.tabs[existing_idx].content
             {
                 **edit = TextEdit::new(content);
                 *saved_text = content.to_string();
+                *version += 1;
+                *minimap_cache.borrow_mut() = None;
             }
             self.tabs[existing_idx].title = title;
             self.tabs[existing_idx].read_only = true;
@@ -98,6 +109,7 @@ impl EditorState {
                 language,
                 show_diff: false,
                 diff_state: Box::new(DiffState::default()),
+                minimap_cache: RefCell::new(None),
             },
         };
         self.tabs.push(tab);

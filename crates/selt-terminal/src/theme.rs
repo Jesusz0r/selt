@@ -1,5 +1,6 @@
 //! Canonical xterm-compatible terminal color palettes (`v0.1.80:src/terminal-themes.ts`).
 
+use alacritty_terminal::term::color::Colors as TermColors;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
 use rune::Color;
 use selt_editor::kit::{SeltPalette, palette};
@@ -68,13 +69,13 @@ pub fn terminal_theme(theme_id: ThemeId, is_core_agent: bool) -> TerminalTheme {
                 cyan,
                 white: p.text,
                 bright_black: p.text_dim,
-                bright_red: p.red,
-                bright_green: p.green,
-                bright_yellow: p.yellow,
-                bright_blue: p.accent,
-                bright_magenta: p.purple,
-                bright_cyan: cyan,
-                bright_white: p.text,
+                bright_red: hex(0xff8e8e),
+                bright_green: hex(0x69f0ae),
+                bright_yellow: hex(0xffd27a),
+                bright_blue: hex(0xffc773),
+                bright_magenta: hex(0xc9b3ff),
+                bright_cyan: hex(0x88e5ef),
+                bright_white: hex(0xffffff),
                 extended_ansi,
             }
         }
@@ -96,12 +97,12 @@ pub fn terminal_theme(theme_id: ThemeId, is_core_agent: bool) -> TerminalTheme {
             cyan: hex(0x09757c),
             white: p.bg,
             bright_black: p.text_dim,
-            bright_red: p.red,
-            bright_green: p.green,
-            bright_yellow: p.yellow,
-            bright_blue: p.accent,
-            bright_magenta: p.purple,
-            bright_cyan: hex(0x0a7b83),
+            bright_red: hex(0xe04f4f),
+            bright_green: hex(0x1da362),
+            bright_yellow: hex(0xb37400),
+            bright_blue: hex(0xc2700a),
+            bright_magenta: hex(0x8b6dff),
+            bright_cyan: hex(0x0d9aa3),
             bright_white: hex(0xffffff),
             extended_ansi,
         },
@@ -125,12 +126,12 @@ pub fn terminal_theme(theme_id: ThemeId, is_core_agent: bool) -> TerminalTheme {
                 cyan,
                 white: p.text,
                 bright_black: p.text_dim,
-                bright_red: p.red,
-                bright_green: p.green,
-                bright_yellow: p.yellow,
-                bright_blue: p.accent,
-                bright_magenta: p.purple,
-                bright_cyan: cyan,
+                bright_red: hex(0xff9999),
+                bright_green: hex(0xa8f5ae),
+                bright_yellow: hex(0xffe38f),
+                bright_blue: hex(0xa8d8ff),
+                bright_magenta: hex(0xe6ccff),
+                bright_cyan: hex(0x8cecf3),
                 bright_white: p.text,
                 extended_ansi,
             }
@@ -155,12 +156,12 @@ pub fn terminal_theme(theme_id: ThemeId, is_core_agent: bool) -> TerminalTheme {
                 cyan,
                 white: p.text,
                 bright_black: hex(0x8b92a0),
-                bright_red: p.red,
-                bright_green: p.green,
-                bright_yellow: p.yellow,
-                bright_blue: p.accent,
-                bright_magenta: p.purple,
-                bright_cyan: cyan,
+                bright_red: hex(0xff9191),
+                bright_green: hex(0x6df0b0),
+                bright_yellow: hex(0xffd27d),
+                bright_blue: hex(0x94c2ff),
+                bright_magenta: hex(0xd1b8ff),
+                bright_cyan: hex(0x82dae6),
                 bright_white: hex(0xffffff),
                 extended_ansi,
             }
@@ -237,6 +238,69 @@ pub fn resolve_color(color: AnsiColor, theme: &TerminalTheme) -> Color {
     }
 }
 
+/// Resolves an ANSI color applying any dynamic OSC 4 / 10 / 11 / 12 palette overrides first.
+pub fn resolve_color_with_overrides(
+    color: AnsiColor,
+    theme: &TerminalTheme,
+    overrides: &TermColors,
+) -> Color {
+    match color {
+        AnsiColor::Named(named) => {
+            if let Some(Rgb { r, g, b }) = overrides[named] {
+                return Color::srgb_u8(r, g, b);
+            }
+            resolve_named_color(named, theme)
+        }
+        AnsiColor::Indexed(idx) => {
+            if let Some(Rgb { r, g, b }) = overrides[usize::from(idx)] {
+                return Color::srgb_u8(r, g, b);
+            }
+            resolve_indexed_color(idx, theme)
+        }
+        AnsiColor::Spec(Rgb { r, g, b }) => Color::srgb_u8(r, g, b),
+    }
+}
+
+#[inline]
+fn linear_to_srgb_u8(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Converts a linear Rune [`Color`] back to sRGB [`Rgb`] for OSC 4/10/11/12 query replies.
+pub fn color_to_rgb(c: Color) -> Rgb {
+    Rgb {
+        r: linear_to_srgb_u8(c.r),
+        g: linear_to_srgb_u8(c.g),
+        b: linear_to_srgb_u8(c.b),
+    }
+}
+
+/// Resolves an `alacritty_terminal` color slot index (0..256 indexed, 256 fg, 257 bg, 258 cursor)
+/// into an sRGB [`Rgb`], preferring active OSC overrides over the base theme palette.
+pub fn resolve_slot_rgb(index: usize, theme: &TerminalTheme, overrides: &TermColors) -> Rgb {
+    if let Some(rgb) = overrides[index] {
+        return rgb;
+    }
+    let color = if index < 256 {
+        resolve_indexed_color(index as u8, theme)
+    } else if index == NamedColor::Foreground as usize {
+        theme.fg
+    } else if index == NamedColor::Background as usize {
+        theme.bg
+    } else if index == NamedColor::Cursor as usize {
+        theme.cursor
+    } else {
+        theme.fg
+    };
+    color_to_rgb(color)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +319,20 @@ mod tests {
             assert_eq!(shell_theme.magenta, shell_theme.palette.purple);
             assert!(shell_theme.extended_ansi.is_none());
 
+            // Bright ANSI 91-96 must be visually distinct from normal 31-36 in every theme.
+            assert_ne!(shell_theme.bright_red, shell_theme.red, "{tid:?} red");
+            assert_ne!(shell_theme.bright_green, shell_theme.green, "{tid:?} green");
+            assert_ne!(
+                shell_theme.bright_yellow, shell_theme.yellow,
+                "{tid:?} yellow"
+            );
+            assert_ne!(shell_theme.bright_blue, shell_theme.blue, "{tid:?} blue");
+            assert_ne!(
+                shell_theme.bright_magenta, shell_theme.magenta,
+                "{tid:?} magenta"
+            );
+            assert_ne!(shell_theme.bright_cyan, shell_theme.cyan, "{tid:?} cyan");
+
             let core_theme = terminal_theme(tid, true);
             assert!(core_theme.extended_ansi.is_some());
             assert_eq!(
@@ -270,5 +348,41 @@ mod tests {
         let hc = terminal_theme(ThemeId::HighContrast, false);
         assert_eq!(hc.cursor, hc.fg);
         assert_eq!(hc.black, hc.bg);
+    }
+
+    #[test]
+    fn color_to_rgb_roundtrips_srgb_channels_and_respects_osc_overrides() {
+        for v in [0u8, 1, 16, 64, 128, 200, 254, 255] {
+            let c = Color::srgb_u8(v, 255 - v, v / 2);
+            let rgb = color_to_rgb(c);
+            assert_eq!(
+                rgb,
+                Rgb {
+                    r: v,
+                    g: 255 - v,
+                    b: v / 2,
+                }
+            );
+        }
+
+        let theme = terminal_theme(ThemeId::Dark, false);
+        let mut overrides = TermColors::default();
+        overrides[1usize] = Some(Rgb {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+        });
+        assert_eq!(
+            resolve_color_with_overrides(AnsiColor::Indexed(1), &theme, &overrides),
+            Color::srgb_u8(0x12, 0x34, 0x56)
+        );
+        assert_eq!(
+            resolve_slot_rgb(1, &theme, &overrides),
+            Rgb {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+            }
+        );
     }
 }

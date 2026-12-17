@@ -45,6 +45,9 @@ pub(crate) fn store_lock_path(store_dir: &Path) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn write_lock_attempt_marker(req: &Value) -> Result<(), String> {
+    if std::env::var_os("SELT_CORE_TEST").is_none() {
+        return Ok(());
+    }
     let Some(path) = req
         .pointer("/hooks/mutationLockAttemptPath")
         .and_then(Value::as_str)
@@ -53,6 +56,42 @@ pub(crate) fn write_lock_attempt_marker(req: &Value) -> Result<(), String> {
     };
     fs::write(path, b"attempting")
         .map_err(|e| format!("write mutation-lock attempt marker failed: {e}"))
+}
+
+/// Issue a write-ordering barrier for an intermediate staged object or fanout
+/// directory without paying a full NVMe cache flush (`F_FULLFSYNC`) per object.
+/// The transaction's ref publication (`sync_exact_transaction_ref`) and journal
+/// commit issue the final `F_FULLFSYNC` (`sync_all()`) durability barrier.
+fn barrier_sync_file(file: &fs::File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY)
+        ) {
+            return file.sync_data();
+        }
+        Err(err)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_data()
+    }
+}
+
+fn barrier_sync_directory_nofollow(path: &Path) -> Result<(), String> {
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open directory {} for sync failed: {e}", path.display()))?;
+    barrier_sync_file(&directory)
+        .map_err(|e| format!("sync directory {} failed: {e}", path.display()))
 }
 
 /// The directory identity and durable generation together identify one
@@ -249,7 +288,9 @@ pub(crate) fn staging_directory_identity(store_dir: &Path) -> Result<StoreStagin
 
 /// Remove stale journal temp files in the store directory. Returns true when
 /// at least one temp was removed (crash evidence for the fanout scan).
-fn cleanup_journal_temps(store_dir: &Path) -> bool {
+fn cleanup_journal_temps(store_dir: &Path) -> Result<bool, String> {
+    let canonical_prefix = format!("{STORE_TRANSACTION_FILE}.");
+    let legacy_prefix = format!(".{STORE_TRANSACTION_FILE}.tmp-");
     let mut removed = false;
     if let Ok(entries) = fs::read_dir(store_dir) {
         for entry in entries.flatten() {
@@ -257,14 +298,17 @@ fn cleanup_journal_temps(store_dir: &Path) -> bool {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if name.starts_with(&format!(".{STORE_TRANSACTION_FILE}.tmp-"))
-                && entry.file_type().is_ok_and(|kind| kind.is_file())
-            {
+            let is_canonical = name.starts_with(&canonical_prefix) && name.ends_with(".tmp");
+            let is_legacy = name.starts_with(&legacy_prefix);
+            if (is_canonical || is_legacy) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 removed |= fs::remove_file(entry.path()).is_ok();
             }
         }
     }
-    removed
+    if removed {
+        sync_directory(store_dir)?;
+    }
+    Ok(removed)
 }
 
 fn cleanup_object_temps(repo: &Repository) -> Result<(), String> {
@@ -333,7 +377,7 @@ pub(crate) fn recover_store_transaction(store_dir: &Path, repo: &Repository) -> 
                     ));
                 }
             };
-            let journal_temps = cleanup_journal_temps(store_dir);
+            let journal_temps = cleanup_journal_temps(store_dir)?;
             // Stale staging proves an interrupted request even without a
             // journal, so keep the fanout scan thorough in that case.
             if had_staging || journal_temps {
@@ -360,7 +404,10 @@ pub(crate) fn recover_store_transaction(store_dir: &Path, repo: &Repository) -> 
         Some(intended) => {
             let target = validate_transaction_ref(repo, &intended.name, &intended.target)?;
             if exact_ref_target(repo, &intended.name) == Some(target) {
-                sync_exact_transaction_ref(repo, &intended.name, target)?;
+                // Recovery does not know whether the crashed writer had already
+                // fsynced newly created ref ancestor directories, so sync the
+                // full ancestor chain.
+                sync_exact_transaction_ref(repo, &intended.name, target, true)?;
                 true
             } else {
                 false
@@ -398,7 +445,7 @@ pub(crate) fn recover_store_transaction(store_dir: &Path, repo: &Repository) -> 
         }
     }
     clear_store_transaction(store_dir)?;
-    cleanup_journal_temps(store_dir);
+    cleanup_journal_temps(store_dir)?;
     // Post-crash recovery stays thorough: a journal proves the previous
     // request was interrupted mid-transaction, so scan fanouts even without
     // fresh journal-temp evidence.
@@ -430,10 +477,13 @@ impl StoreObjectTransaction {
             pending: Vec::new(),
             staged_oids: HashSet::new(),
             metrics: StoreTransactionMetrics::default(),
-            metrics_path: req
-                .pointer("/hooks/transactionMetricsPath")
-                .and_then(Value::as_str)
-                .map(PathBuf::from),
+            metrics_path: if std::env::var_os("SELT_CORE_TEST").is_some() {
+                req.pointer("/hooks/transactionMetricsPath")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+            } else {
+                None
+            },
             compress_buf: Vec::new(),
             committed: false,
         }
@@ -496,19 +546,25 @@ impl StoreObjectTransaction {
         // any canonical hard link can be published.
         self.ensure_started()?;
         let stage_dir = transaction_dir(&self.store_dir);
-        sync_directory_nofollow(&stage_dir)?;
+        barrier_sync_directory_nofollow(&stage_dir)?;
         self.metrics.staging_directory_syncs += 1;
 
         let objects_dir = repo.path().join("objects");
-        ensure_real_directory(&objects_dir, 0o755)?;
+        if ensure_real_directory(&objects_dir, 0o755)? {
+            barrier_sync_directory_nofollow(repo.path())?;
+            self.metrics.canonical_directory_syncs += 1;
+        }
+        let mut ensured_fanouts: HashSet<&Path> = HashSet::new();
         let mut changed_directories = HashSet::new();
-        let mut fanout_created = false;
         for pending in &self.pending {
             let parent = pending
                 .canonical
                 .parent()
                 .ok_or("loose object path has no parent")?;
-            fanout_created |= ensure_real_directory(parent, 0o755)?;
+            if ensured_fanouts.insert(parent) && ensure_real_directory(parent, 0o755)? {
+                barrier_sync_directory_nofollow(&objects_dir)?;
+                self.metrics.canonical_directory_syncs += 1;
+            }
             match fs::hard_link(&pending.stage, &pending.canonical) {
                 Ok(()) => {
                     self.metrics.published_objects += 1;
@@ -519,14 +575,7 @@ impl StoreObjectTransaction {
             }
         }
         for directory in changed_directories {
-            sync_directory_nofollow(&directory)?;
-            self.metrics.canonical_directory_syncs += 1;
-        }
-        // The objects directory only gains entries when a new fanout is
-        // created. Steady-state publishes land in existing fanouts whose own
-        // syncs already cover the new hard links.
-        if fanout_created {
-            sync_directory_nofollow(&objects_dir)?;
+            barrier_sync_directory_nofollow(&directory)?;
             self.metrics.canonical_directory_syncs += 1;
         }
         self.pending.clear();
@@ -614,16 +663,20 @@ pub(crate) fn write_blob(
     verified_oid: Option<Oid>,
 ) -> Result<(Oid, u64), String> {
     let oid = verified_oid.unwrap_or_else(|| object_oid(repo, "blob", bytes));
+    let loose = loose_path(repo, oid).ok_or("oid length does not match the object format")?;
+    if loose.exists() || transaction.contains(oid) {
+        return Ok((oid, 0));
+    }
     let blob_bytes = u64::try_from(bytes.len()).map_err(|_| "blob length does not fit u64")?;
-    ensure_blob_budget(
-        transaction,
-        repo,
-        oid,
-        blob_bytes,
-        current_bytes,
-        max_new_blob_bytes,
-    )?;
-    write_transaction_object_with_oid(transaction, repo, "blob", bytes, oid)
+    let next = current_bytes
+        .checked_add(blob_bytes)
+        .ok_or("new-blob byte accounting overflow")?;
+    if next > max_new_blob_bytes {
+        return Err(format!(
+            "capture exceeds the {max_new_blob_bytes} new-blob byte budget ({next} bytes)"
+        ));
+    }
+    write_transaction_object_at(transaction, repo, "blob", bytes, oid, loose)
 }
 
 /// Publish one object through the request transaction. The ODB existence
@@ -654,6 +707,17 @@ pub(crate) fn write_transaction_object_with_oid(
     if loose.exists() || transaction.contains(oid) {
         return Ok((oid, 0));
     }
+    write_transaction_object_at(transaction, repo, kind, content, oid, loose)
+}
+
+fn write_transaction_object_at(
+    transaction: &mut StoreObjectTransaction,
+    repo: &Repository,
+    kind: &str,
+    content: &[u8],
+    oid: Oid,
+    loose: PathBuf,
+) -> Result<(Oid, u64), String> {
     if transaction.pending.len() >= STORE_OBJECT_BATCH_SIZE {
         transaction.flush(repo)?;
     }
@@ -674,7 +738,9 @@ pub(crate) fn write_transaction_object_with_oid(
         .and_then(|_| encoder.finish())
         .map_err(|e| format!("deflate failed: {e}"))?;
     let stage_dir = transaction_dir(&transaction.store_dir);
-    ensure_real_directory(&stage_dir, 0o700)?;
+    if ensure_real_directory(&stage_dir, 0o700)? {
+        barrier_sync_directory_nofollow(&transaction.store_dir)?;
+    }
     transaction.remember_staging_directory()?;
     let stage = staged_object_path(&transaction.store_dir, oid);
     let mut stage_file = fs::OpenOptions::new()
@@ -691,9 +757,7 @@ pub(crate) fn write_transaction_object_with_oid(
         transaction.compress_buf.clear();
         transaction.compress_buf.shrink_to(1024 * 1024);
     }
-    stage_file
-        .sync_all()
-        .map_err(|e| format!("sync staged object failed: {e}"))?;
+    barrier_sync_file(&stage_file).map_err(|e| format!("sync staged object failed: {e}"))?;
     drop(stage_file);
     transaction.metrics.staged_file_syncs += 1;
     transaction.staged_oids.insert(oid);
@@ -715,4 +779,91 @@ pub(crate) fn transaction_dir(store_dir: &Path) -> PathBuf {
 
 pub(crate) fn staged_object_path(store_dir: &Path, oid: Oid) -> PathBuf {
     transaction_dir(store_dir).join(oid.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixture::TestTempDir;
+    use crate::test_hooks::test_env::TestEnvGuard;
+    use serde_json::json;
+
+    #[test]
+    fn store_tx_hooks_are_ignored_without_test_env() {
+        let _env = TestEnvGuard::cleared();
+        let dir = TestTempDir::new("store-tx-hooks-off");
+        let lock_marker = dir.join("lock-attempt");
+        let metrics_file = dir.join("metrics.json");
+        let req = json!({
+            "hooks": {
+                "mutationLockAttemptPath": lock_marker.to_str().unwrap(),
+                "transactionMetricsPath": metrics_file.to_str().unwrap(),
+            }
+        });
+        write_lock_attempt_marker(&req).expect("ignored without test env");
+        assert!(!lock_marker.exists());
+        let mut tx = StoreObjectTransaction::new(dir.path(), &req);
+        assert!(tx.metrics_path.is_none());
+        tx.commit().expect("empty commit");
+        assert!(!metrics_file.exists());
+    }
+
+    #[test]
+    fn store_tx_hooks_activate_with_test_env() {
+        let _env = TestEnvGuard::set();
+        let dir = TestTempDir::new("store-tx-hooks-on");
+        let lock_marker = dir.join("lock-attempt");
+        let metrics_file = dir.join("metrics.json");
+        let req = json!({
+            "hooks": {
+                "mutationLockAttemptPath": lock_marker.to_str().unwrap(),
+                "transactionMetricsPath": metrics_file.to_str().unwrap(),
+            }
+        });
+        write_lock_attempt_marker(&req).expect("writes with test env");
+        assert!(lock_marker.exists());
+        let mut tx = StoreObjectTransaction::new(dir.path(), &req);
+        assert!(tx.metrics_path.is_some());
+        tx.commit().expect("empty commit");
+        assert!(metrics_file.exists());
+    }
+
+    #[test]
+    fn recover_store_transaction_reaps_canonical_journal_temps_and_cleans_object_temps() {
+        let dir = TestTempDir::new("store-tx-canonical-journal-temp");
+        let git_dir = dir.join("git");
+        let repo = Repository::init_bare(&git_dir).expect("init bare store");
+
+        let fanout_dir = git_dir.join("objects").join("ab");
+        fs::create_dir_all(&fanout_dir).expect("create fanout");
+        let orphan_obj_tmp = fanout_dir.join("tmp-orphan-object");
+        fs::write(&orphan_obj_tmp, b"partial").expect("write orphan object temp");
+
+        // Canonical durable_atomic_write temp filename format:
+        // selt-object-transaction.json.<pid>.<uuid>.tmp
+        let canonical_tmp = dir.join(format!(
+            "{STORE_TRANSACTION_FILE}.4242.12345678-1234-4123-8123-123456789abc.tmp"
+        ));
+        let legacy_tmp = dir.join(format!(".{STORE_TRANSACTION_FILE}.tmp-legacy"));
+        let unrelated = dir.join("keep-me.tmp");
+        fs::write(&canonical_tmp, b"{}").expect("write canonical temp");
+        fs::write(&legacy_tmp, b"{}").expect("write legacy temp");
+        fs::write(&unrelated, b"keep").expect("write unrelated file");
+
+        recover_store_transaction(dir.path(), &repo).expect("recover store transaction");
+
+        assert!(
+            !canonical_tmp.exists(),
+            "canonical durable_atomic_write journal temp must be reaped"
+        );
+        assert!(
+            !legacy_tmp.exists(),
+            "legacy journal temp must still be reaped"
+        );
+        assert!(unrelated.exists(), "unrelated files must not be removed");
+        assert!(
+            !orphan_obj_tmp.exists(),
+            "reaped canonical journal temp must trigger cleanup_object_temps"
+        );
+    }
 }

@@ -155,3 +155,75 @@ fn companion_enforces_single_use_pairing_rate_limit_cookie_auth_origin_and_sse()
     assert_eq!(srv.revoke_all_sessions(), 1);
     srv.stop();
 }
+
+#[test]
+fn companion_rejects_oversized_headers_and_body_without_unbounded_reads() {
+    let srv = CompanionServer::start(CompanionBindMode::Loopback, 0).unwrap();
+    let addr = srv.addr();
+
+    // Oversized request line (> 4 KiB) returns 431.
+    let huge_path = "a".repeat(8 * 1024);
+    let r431 = http_call(
+        addr,
+        &format!("GET /{huge_path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    );
+    assert!(r431.starts_with("HTTP/1.1 431"), "got: {r431}");
+
+    // Oversized header value (> 8 KiB) returns 431.
+    let huge_hdr = "x".repeat(12 * 1024);
+    let r431_hdr = http_call(
+        addr,
+        &format!("GET / HTTP/1.1\r\nHost: localhost\r\nX-Big: {huge_hdr}\r\n\r\n"),
+    );
+    assert!(r431_hdr.starts_with("HTTP/1.1 431"), "got: {r431_hdr}");
+
+    // Oversized Content-Length returns 413 without allocating full body.
+    let r413 = http_call(
+        addr,
+        &format!(
+            "POST /api/pair HTTP/1.1\r\nHost: localhost\r\nOrigin: {}\r\nContent-Length: 999999999\r\n\r\n",
+            srv.url()
+        ),
+    );
+    assert!(r413.starts_with("HTTP/1.1 413"), "got: {r413}");
+
+    // Overflowing all-digit Content-Length returns 413 (not silently coerced to 0).
+    let r413_overflow = http_call(
+        addr,
+        &format!(
+            "POST /api/pair HTTP/1.1\r\nHost: localhost\r\nOrigin: {}\r\nContent-Length: 999999999999999999999999999999\r\n\r\n",
+            srv.url()
+        ),
+    );
+    assert!(
+        r413_overflow.starts_with("HTTP/1.1 413"),
+        "got: {r413_overflow}"
+    );
+
+    // Non-numeric Content-Length returns 400 (not silently coerced to 0).
+    let r400_bad_cl = http_call(
+        addr,
+        &format!(
+            "POST /api/pair HTTP/1.1\r\nHost: localhost\r\nOrigin: {}\r\nContent-Length: 12abc\r\n\r\n",
+            srv.url()
+        ),
+    );
+    assert!(
+        r400_bad_cl.starts_with("HTTP/1.1 400"),
+        "got: {r400_bad_cl}"
+    );
+
+    let r400_neg_cl = http_call(
+        addr,
+        &format!(
+            "POST /api/pair HTTP/1.1\r\nHost: localhost\r\nOrigin: {}\r\nContent-Length: -1\r\n\r\n",
+            srv.url()
+        ),
+    );
+    assert!(
+        r400_neg_cl.starts_with("HTTP/1.1 400"),
+        "got: {r400_neg_cl}"
+    );
+
+    srv.stop();
+}

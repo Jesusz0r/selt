@@ -3,11 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use selt_shared::durable_write::durable_atomic_write;
 use selt_shared::permissions::{
@@ -439,6 +439,7 @@ pub fn run_compact_session(app: &mut TuiApp, bundle: &SessionBundle) {
             .map(estimate_message_tokens)
             .sum::<u64>();
     }
+    crate::tools::fs_tools::clear_injected_path_rules(None, Some(&app.cwd));
 
     let mut note = "(compacted".to_string();
     if reclaimed > 0 {
@@ -457,6 +458,90 @@ pub fn bang_command_context(command: &str, output: &str) -> String {
     )
 }
 
+#[derive(Default)]
+struct BangTailCapture {
+    buf: Vec<u8>,
+    truncated: bool,
+}
+
+impl BangTailCapture {
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= BANG_OUTPUT_CAP_BYTES {
+            self.buf.clear();
+            self.buf
+                .extend_from_slice(&chunk[chunk.len() - BANG_OUTPUT_CAP_BYTES..]);
+            self.truncated = true;
+            return;
+        }
+        let combined = self.buf.len().saturating_add(chunk.len());
+        if combined > BANG_OUTPUT_CAP_BYTES {
+            let drop_n = combined - BANG_OUTPUT_CAP_BYTES;
+            self.buf.drain(..drop_n);
+            self.truncated = true;
+        }
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn into_string(self) -> (String, bool) {
+        let mut start = 0usize;
+        if self.truncated {
+            while start < self.buf.len() && (self.buf[start] & 0b1100_0000) == 0b1000_0000 {
+                start += 1;
+            }
+        }
+        (
+            String::from_utf8_lossy(&self.buf[start..]).into_owned(),
+            self.truncated,
+        )
+    }
+}
+
+fn spawn_bang_reader<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    sink: Arc<Mutex<BangTailCapture>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = sink.lock() {
+                        guard.push(&chunk[..n]);
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn join_bang_reader(handle: Option<std::thread::JoinHandle<()>>, budget: Duration) {
+    let Some(h) = handle else {
+        return;
+    };
+    let deadline = Instant::now() + budget;
+    while !h.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if h.is_finished() {
+        let _ = h.join();
+    }
+}
+
+#[cfg(unix)]
+fn kill_bang_process_group(child: &mut Child) {
+    let pid = child.id();
+    if pid > 1 {
+        let _ = selt_shared::kill_process_group(pid, true);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_bang_process_group(child: &mut Child) {
+    let _ = child.kill();
+}
+
 pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> (bool, String) {
     let mut builder = Command::new("/bin/sh");
     builder
@@ -472,56 +557,63 @@ pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> 
             builder.env(k, v);
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        builder.process_group(0);
+    }
     let mut child = match builder.spawn() {
         Ok(c) => c,
         Err(err) => return (false, format!("failed to run `{cmd}`: {err}")),
     };
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
+    let stdout_cap = Arc::new(Mutex::new(BangTailCapture::default()));
+    let stderr_cap = Arc::new(Mutex::new(BangTailCapture::default()));
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_bang_reader(pipe, Arc::clone(&stdout_cap)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_bang_reader(pipe, Arc::clone(&stderr_cap)));
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
+            kill_bang_process_group(&mut child);
             let _ = child.wait();
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
+            join_bang_reader(stdout_handle, Duration::from_millis(250));
+            join_bang_reader(stderr_handle, Duration::from_millis(250));
             return (false, "[command cancelled]".to_string());
         }
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => break Err(e),
+            Err(e) => {
+                kill_bang_process_group(&mut child);
+                let _ = child.wait();
+                break Err(e);
+            }
         }
     };
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    join_bang_reader(stdout_handle, Duration::from_millis(1_500));
+    join_bang_reader(stderr_handle, Duration::from_millis(1_500));
+    let (stdout_str, stdout_trunc) = stdout_cap
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+        .into_string();
+    let (stderr_str, stderr_trunc) = stderr_cap
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+        .into_string();
     let (ok, mut output) = match status {
         Ok(st) => {
-            let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
-            if !stderr_bytes.is_empty() {
+            let mut combined = stdout_str;
+            if !stderr_str.is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {
                     combined.push('\n');
                 }
-                combined.push_str(&String::from_utf8_lossy(&stderr_bytes));
+                combined.push_str(&stderr_str);
             }
             if combined.trim().is_empty() {
                 combined = format!("exit {}", st.code().unwrap_or(-1));
@@ -530,12 +622,17 @@ pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> 
         }
         Err(err) => (false, format!("failed to run `{cmd}`: {err}")),
     };
+    let mut was_truncated = stdout_trunc || stderr_trunc;
     if output.len() > BANG_OUTPUT_CAP_BYTES {
         let mut start = output.len() - BANG_OUTPUT_CAP_BYTES;
         while start < output.len() && !output.is_char_boundary(start) {
             start += 1;
         }
-        output = format!("[truncated]\n{}", &output[start..]);
+        output = output[start..].to_string();
+        was_truncated = true;
+    }
+    if was_truncated {
+        output = format!("[truncated]\n{output}");
     }
     (ok, output)
 }
@@ -790,5 +887,92 @@ mod tests {
             &rep.messages[0].content,
             ReplayContent::Text(s) if s.contains("<local-shell-command>\necho hi\n</local-shell-command>")
         ));
+
+        // Bounded bang capture truncates large output safely without OOM.
+        let cancel = AtomicBool::new(false);
+        let (ok, out) = run_bang_command_blocking(
+            "i=0; while [ $i -lt 500 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'; i=$((i+1)); done",
+            &root,
+            &cancel,
+        );
+        assert!(ok);
+        assert!(out.starts_with("[truncated]\n"));
+        assert!(out.len() <= BANG_OUTPUT_CAP_BYTES + 32);
+    }
+
+    #[test]
+    fn run_compact_session_clears_injected_path_rules_for_cwd() {
+        use crate::tools::ToolContext;
+        use crate::tools::fs_tools::run_read_file;
+        use crate::tui::state::TuiSessionConfig;
+
+        let root = temp_dir("compact-path-rules");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let skill_dir = root.join(".agents/skills/rs-rule");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: rs-rule\npaths: [\"src/**/*.rs\"]\n---\nCOMPACT_RULE_BODY",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let skills = crate::skills::scan_skills(&[root.join(".agents/skills")]).skills;
+        let ctx = ToolContext {
+            cwd: root.clone(),
+            allow_paths: std::collections::BTreeSet::new(),
+            protected_paths: std::collections::BTreeSet::new(),
+            skills,
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: Default::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: Some("sess-compact-rules".to_string()),
+            provider: None,
+            worldline_candidate: false,
+        };
+
+        let first = run_read_file(&ctx, &serde_json::json!({ "path": "src/lib.rs" }));
+        assert!(first.content.contains("COMPACT_RULE_BODY"));
+        let second = run_read_file(&ctx, &serde_json::json!({ "path": "src/lib.rs" }));
+        assert!(!second.content.contains("COMPACT_RULE_BODY"));
+
+        let bundle = SessionBundle::new(root.join("sess"));
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: 1,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Text("hello".to_string()),
+                    sseq: 1,
+                    tokens: Some(10),
+                },
+            })
+            .unwrap();
+        let mut app = TuiApp::new(TuiSessionConfig {
+            provider: None,
+            model: "test-model".to_string(),
+            cwd: root.clone(),
+            effort: EffortLevel::Medium,
+            context_window: 100_000,
+            permission_mode: AgentPermissionMode::Always,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: crate::front_matter::InstructionLoad::NotLoaded,
+                project_instructions: crate::front_matter::InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        });
+        run_compact_session(&mut app, &bundle);
+
+        let third = run_read_file(&ctx, &serde_json::json!({ "path": "src/lib.rs" }));
+        assert!(third.content.contains("COMPACT_RULE_BODY"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

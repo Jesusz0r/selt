@@ -1,5 +1,7 @@
 //! Bash command safety classification, 3-pillar permission checks, and sensitive-path guards.
 
+use std::path::Path;
+
 use selt_shared::permissions::{
     AgentPermissionMode, ProjectPermissionRules, normalize_bash_prefix_rule,
 };
@@ -236,24 +238,101 @@ pub fn evaluate_bash_permission(
     }
 }
 
-/// True when a project-relative path touches sensitive configuration or credential directories.
+fn is_secret_credential_basename(base: &str) -> bool {
+    if matches!(
+        base,
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+    ) {
+        return false;
+    }
+    base == ".env" || base.starts_with(".env.") || base == ".npmrc" || base == ".netrc"
+}
+
+fn has_path_segment(lower_norm: &str, seg: &str) -> bool {
+    lower_norm == seg
+        || lower_norm.starts_with(&format!("{seg}/"))
+        || lower_norm.contains(&format!("/{seg}/"))
+        || lower_norm.ends_with(&format!("/{seg}"))
+}
+
+/// True when a project-relative path touches sensitive configuration or credential directories
+/// (used to guard writes/edits and in-project `@file` auto-attachments).
 pub fn is_sensitive_path(rel_path: &str) -> bool {
     let norm = rel_path.replace('\\', "/");
     let lower = norm.trim_start_matches("./").to_ascii_lowercase();
-    lower == ".git"
-        || lower.starts_with(".git/")
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    has_path_segment(&lower, ".git")
         || lower == ".gitmodules"
-        || lower == ".husky"
-        || lower.starts_with(".husky/")
-        || lower == ".env"
-        || lower.starts_with(".env.")
-        || lower.contains("/.env.")
-        || lower.ends_with("/.env")
-        || lower == ".npmrc"
-        || lower.ends_with("/.npmrc")
+        || has_path_segment(&lower, ".husky")
+        || base == ".env"
+        || base.starts_with(".env.")
+        || base == ".npmrc"
         || lower == ".netrc"
-        || lower.starts_with(".ssh/")
-        || lower.contains("/.ssh/")
-        || lower.starts_with(".aws/")
-        || lower.contains("/.aws/")
+        || has_path_segment(&lower, ".ssh")
+        || has_path_segment(&lower, ".aws")
+}
+
+/// True when a project-relative path points to a credential/env file that requires explicit
+/// approval before reading or grepping (allows non-secret `.env.example`/`.sample`/`.template`/`.dist`).
+pub fn is_secret_credential_read_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let lower = norm.trim_start_matches("./").to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    is_secret_credential_basename(base)
+        || has_path_segment(&lower, ".ssh")
+        || has_path_segment(&lower, ".aws")
+}
+
+/// Fail-closed sensitive credential/secret locations hard-blocked for reads outside project root
+/// (even in `Always` permission mode).
+pub fn is_blocked_external_read_path(canon: &Path) -> bool {
+    let norm = canon.to_string_lossy().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or("");
+
+    let blocked_dir = has_path_segment(&lower, ".ssh")
+        || has_path_segment(&lower, ".aws")
+        || has_path_segment(&lower, ".gnupg")
+        || has_path_segment(&lower, ".kube")
+        || has_path_segment(&lower, ".password-store")
+        || has_path_segment(&lower, ".azure")
+        || has_path_segment(&lower, "library/keychains")
+        || has_path_segment(&lower, ".config/gcloud")
+        || has_path_segment(&lower, ".selt/app/secrets");
+    if blocked_dir {
+        return true;
+    }
+
+    let blocked_file = lower.ends_with("/.docker/config.json")
+        || lower.ends_with("/.config/gh/hosts.yml")
+        || lower.ends_with("/.selt/agent/auth.json")
+        || lower.ends_with("/.selt/agent/mcp-auth.json")
+        || lower == "/etc/shadow"
+        || lower == "/etc/gshadow"
+        || lower == "/etc/master.passwd";
+    if blocked_file {
+        return true;
+    }
+
+    if is_secret_credential_basename(base) {
+        return true;
+    }
+
+    matches!(
+        base,
+        ".pypirc"
+            | ".git-credentials"
+            | ".vault-token"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+    ) || base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.ends_with(".p8")
+        || base.ends_with(".p12")
+        || base.ends_with(".pfx")
+        || base.ends_with(".jks")
+        || base.ends_with(".keystore")
+        || base.ends_with(".kdbx")
 }

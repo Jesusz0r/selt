@@ -1,11 +1,10 @@
 //! Snapshot-store identity, lifecycle, and durable file primitives.
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -490,19 +489,12 @@ pub(crate) fn bind_store_result(req: &Value, mut payload: Value) -> Result<Value
 }
 
 pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
-    fs::File::open(path)
-        .and_then(|dir| dir.sync_all())
+    selt_shared::fsync::sync_directory(path)
         .map_err(|e| format!("sync directory {} failed: {e}", path.display()))
 }
 
 pub(crate) fn sync_directory_nofollow(path: &Path) -> Result<(), String> {
-    let directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| format!("open directory {} for sync failed: {e}", path.display()))?;
-    directory
-        .sync_all()
+    selt_shared::fsync::sync_directory_nofollow(path)
         .map_err(|e| format!("sync directory {} failed: {e}", path.display()))
 }
 
@@ -532,35 +524,8 @@ pub(crate) fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .parent()
         .ok_or("durable file has no parent directory")?;
     fs::create_dir_all(parent).map_err(|e| format!("create durable directory failed: {e}"))?;
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or("durable file name is not valid UTF-8")?;
-    let suffix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temp = parent.join(format!(".{name}.tmp-{}-{suffix}", std::process::id()));
-    let result = (|| -> Result<(), String> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temp)
-            .map_err(|e| format!("create durable temp file failed: {e}"))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("write durable temp file failed: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("sync durable temp file failed: {e}"))?;
-        drop(file);
-        fs::rename(&temp, path).map_err(|e| format!("publish durable file failed: {e}"))?;
-        sync_directory(parent)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    selt_shared::durable_write::durable_atomic_write(path, bytes)
+        .map_err(|e| format!("publish durable file failed: {e}"))
 }
 
 pub(crate) fn read_regular_file_nofollow(path: &Path) -> Result<Vec<u8>, String> {

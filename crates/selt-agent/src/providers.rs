@@ -365,6 +365,9 @@ pub fn provider_protocol(
         }
         ProviderId::OpenAiCodex => ProviderProtocol::OpenAiCodexResponses,
         ProviderId::GithubCopilot => match supported_endpoints {
+            Some(eps) if model_looks_claude(model) && eps.contains(&"/v1/messages") => {
+                ProviderProtocol::AnthropicMessages
+            }
             Some(eps) if eps.contains(&"/responses") => ProviderProtocol::OpenAiResponses,
             Some(eps) if eps.contains(&"/chat/completions") => ProviderProtocol::OpenAiCompletions,
             Some(eps) if eps.contains(&"/v1/messages") => ProviderProtocol::AnthropicMessages,
@@ -532,9 +535,7 @@ pub fn provider_headers(
         ProviderId::Xai => {
             headers.insert("authorization".to_string(), format!("Bearer {token}"));
             headers.insert("user-agent".to_string(), "selt-agent-core/1".to_string());
-            if opts.protocol == Some(ProviderProtocol::OpenAiCompletions)
-                && let Some(conv) = opts.session_id.as_deref().filter(|s| !s.is_empty())
-            {
+            if let Some(conv) = opts.session_id.as_deref().filter(|s| !s.is_empty()) {
                 headers.insert("x-grok-conv-id".to_string(), conv.to_string());
             }
         }
@@ -579,4 +580,43 @@ pub fn provider_headers(
         headers.insert("x-goog-api-key".to_string(), token.to_string());
     }
     headers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copilot_claude_prefers_messages_and_xai_always_sends_conv_id() {
+        assert_eq!(
+            provider_protocol(
+                ProviderId::GithubCopilot,
+                "claude-sonnet-4-6",
+                Some(&["/chat/completions", "/v1/messages"])
+            ),
+            ProviderProtocol::AnthropicMessages
+        );
+        assert_eq!(
+            provider_protocol(
+                ProviderId::GithubCopilot,
+                "gpt-6.1-terra",
+                Some(&["/responses", "/chat/completions"])
+            ),
+            ProviderProtocol::OpenAiResponses
+        );
+
+        let xai_resp = provider_headers(
+            ProviderId::Xai,
+            "xai-tok",
+            &HeaderOptions {
+                session_id: Some("conv-42".into()),
+                protocol: Some(ProviderProtocol::OpenAiResponses),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            xai_resp.get("x-grok-conv-id").map(String::as_str),
+            Some("conv-42")
+        );
+    }
 }

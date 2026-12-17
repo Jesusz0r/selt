@@ -23,23 +23,33 @@ pub fn estimate_tokens(text: &str) -> u64 {
     (text.len() as u64).div_ceil(3)
 }
 
+fn estimate_block_tokens(block: &Value) -> u64 {
+    match block.get("type").and_then(Value::as_str) {
+        Some("image") => IMAGE_TOKEN_ESTIMATE,
+        Some("tool_result") => {
+            if let Some(items) = block.get("content").and_then(Value::as_array) {
+                items
+                    .iter()
+                    .map(estimate_block_tokens)
+                    .fold(16u64, u64::saturating_add)
+            } else {
+                (stable_json(block).len() as u64).div_ceil(3)
+            }
+        }
+        _ => (stable_json(block).len() as u64).div_ceil(3),
+    }
+}
+
 pub fn estimate_message_tokens(msg: &ReplayMessage) -> u64 {
     if let Some(t) = msg.tokens {
         return t;
     }
     match &msg.content {
         ReplayContent::Text(s) => estimate_tokens(s),
-        ReplayContent::Blocks(blocks) => {
-            let mut total = 0u64;
-            for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("image") {
-                    total = total.saturating_add(IMAGE_TOKEN_ESTIMATE);
-                } else {
-                    total = total.saturating_add((stable_json(block).len() as u64).div_ceil(3));
-                }
-            }
-            total
-        }
+        ReplayContent::Blocks(blocks) => blocks
+            .iter()
+            .map(estimate_block_tokens)
+            .fold(0u64, u64::saturating_add),
     }
 }
 
@@ -68,6 +78,22 @@ pub fn is_user_prompt(msg: &ReplayMessage) -> bool {
     }
 }
 
+/// True when `msg` is a user-role `tool_result` turn (not a human prompt).
+pub fn is_tool_result_message(msg: &ReplayMessage) -> bool {
+    if msg.role != MessageRole::User {
+        return false;
+    }
+    let ReplayContent::Blocks(blocks) = &msg.content else {
+        return false;
+    };
+    blocks.iter().any(|b| {
+        matches!(
+            b.get("type").and_then(Value::as_str),
+            Some("tool_result" | "web_search_tool_result")
+        )
+    })
+}
+
 /// Return index of the first protected message covering the newest `protect_turns` user prompts.
 pub fn protected_boundary(messages: &[ReplayMessage], protect_turns: usize) -> usize {
     if protect_turns == 0 {
@@ -78,6 +104,31 @@ pub fn protected_boundary(messages: &[ReplayMessage], protect_turns: usize) -> u
         if is_user_prompt(&messages[idx]) {
             prompts_seen += 1;
             if prompts_seen >= protect_turns {
+                return idx;
+            }
+        }
+    }
+    0
+}
+
+/// Return index of the first protected message covering the newest `protect_rounds`
+/// `(assistant, tool_result)` round-trips while keeping index `0` pinned when it is the active
+/// user task (returns `0` when fewer than `protect_rounds` rounds exist or only index `0`
+/// precedes the protected window).
+pub fn protected_tool_round_boundary(messages: &[ReplayMessage], protect_rounds: usize) -> usize {
+    if protect_rounds == 0 {
+        return messages.len();
+    }
+    let mut rounds_seen = 0usize;
+    for idx in (0..messages.len().saturating_sub(1)).rev() {
+        if messages[idx].role == MessageRole::Assistant
+            && is_tool_result_message(&messages[idx + 1])
+        {
+            rounds_seen += 1;
+            if rounds_seen >= protect_rounds {
+                if idx <= 1 && messages.first().is_some_and(is_user_prompt) {
+                    return 0;
+                }
                 return idx;
             }
         }
@@ -241,6 +292,72 @@ pub fn is_handoff_message(msg: &ReplayMessage) -> bool {
     }
 }
 
+fn format_tool_use_for_summary(name: &str, input: Option<&Value>) -> String {
+    const MAX_INPUT_CHARS: usize = 400;
+    if let Some(obj) = input.and_then(Value::as_object) {
+        if name == "write_file" {
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("?");
+            let content = obj.get("content").and_then(Value::as_str).unwrap_or("");
+            let lines = content.lines().count();
+            return format!(
+                "tool_use write_file(path={path:?}, bytes={}, lines={lines})",
+                content.len()
+            );
+        }
+        if matches!(name, "edit" | "edit_file") {
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("?");
+            if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+                let mut total_bytes = 0usize;
+                let mut total_lines = 0usize;
+                for item in edits {
+                    if let Some(s) = item.get("new_text").and_then(Value::as_str) {
+                        total_bytes += s.len();
+                        total_lines += s.lines().count();
+                    }
+                }
+                return format!(
+                    "tool_use {name}(path={path:?}, edits={}, new_bytes={total_bytes}, new_lines={total_lines})",
+                    edits.len()
+                );
+            }
+            let old_text = obj.get("old_text").and_then(Value::as_str).unwrap_or("");
+            let new_text = obj.get("new_text").and_then(Value::as_str).unwrap_or("");
+            return format!(
+                "tool_use {name}(path={path:?}, old_bytes={}, new_bytes={}, new_lines={})",
+                old_text.len(),
+                new_text.len(),
+                new_text.lines().count()
+            );
+        }
+    }
+    let raw = input.unwrap_or(&Value::Null).to_string();
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(MAX_INPUT_CHARS).collect();
+    if chars.next().is_some() {
+        format!("tool_use {name}({head}…)")
+    } else {
+        format!("tool_use {name}({head})")
+    }
+}
+
+fn extract_tool_result_text_for_summary(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if item.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(t) = item.get("text").and_then(Value::as_str)
+                {
+                    parts.push(t);
+                }
+            }
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
 /// Serialize evicted messages into a bounded plain-text transcript for summary compaction.
 pub fn serialize_for_summary(messages: &[ReplayMessage], max_chars: usize) -> String {
     let cap = if max_chars == 0 {
@@ -249,6 +366,7 @@ pub fn serialize_for_summary(messages: &[ReplayMessage], max_chars: usize) -> St
         max_chars
     };
     let mut out = String::new();
+    let mut out_chars = 0usize;
     for msg in messages {
         let role = match msg.role {
             MessageRole::User => "USER",
@@ -267,13 +385,10 @@ pub fn serialize_for_summary(messages: &[ReplayMessage], max_chars: usize) -> St
                         }
                         "tool_use" => {
                             let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
-                            lines.push(format!(
-                                "tool_use {name}({})",
-                                b.get("input").unwrap_or(&Value::Null)
-                            ));
+                            lines.push(format_tool_use_for_summary(name, b.get("input")));
                         }
                         "tool_result" => {
-                            let c = b.get("content").and_then(Value::as_str).unwrap_or("");
+                            let c = extract_tool_result_text_for_summary(b.get("content"));
                             let snippet: String = c.chars().take(600).collect();
                             lines.push(format!("tool_result: {snippet}"));
                         }
@@ -283,12 +398,14 @@ pub fn serialize_for_summary(messages: &[ReplayMessage], max_chars: usize) -> St
                 format!("[{role}]\n{}\n\n", lines.join("\n"))
             }
         };
-        if out.chars().count() + chunk.chars().count() > cap {
-            let rem = cap.saturating_sub(out.chars().count());
+        let chunk_chars = chunk.chars().count();
+        if out_chars + chunk_chars > cap {
+            let rem = cap.saturating_sub(out_chars);
             out.extend(chunk.chars().take(rem));
             break;
         }
         out.push_str(&chunk);
+        out_chars += chunk_chars;
     }
     out
 }
@@ -307,7 +424,7 @@ pub fn summary_prompt(serialized: &str, inventory: &FileInventory) -> String {
     };
     format!(
         "Summarize the following earlier conversation turns concisely for continuing the coding task.\n\
-         Preserve decisions, constraints, file paths, command results, errors, and open TODOs.\n\
+         Preserve the original user task, decisions, constraints, file paths, command results, errors, and open TODOs.\n\
          Do not invent facts. Files read: {read_list}. Files modified: {mod_list}.\n\n{serialized}"
     )
 }
@@ -360,7 +477,15 @@ pub fn plan_summarization_span(
         return None;
     }
 
-    let protected_start = protected_boundary(messages, PROTECT_TURNS);
+    let prompt_boundary = protected_boundary(messages, PROTECT_TURNS);
+    let single_prompt_mode = prompt_boundary == 0;
+    let protected_start = if prompt_boundary > 0 {
+        prompt_boundary
+    } else if messages.len() >= 6 {
+        protected_tool_round_boundary(messages, 2)
+    } else {
+        0
+    };
     if protected_start == 0 {
         return None;
     }
@@ -396,8 +521,14 @@ pub fn plan_summarization_span(
         }
         evict_count = idx + 1;
         if acc >= goal && idx + 1 < protected_start {
-            // Stop at a turn boundary so assistant tool_use isn't stranded before a user prompt.
-            if is_user_prompt(&messages[start_index + evict_count]) {
+            let next_msg = &messages[start_index + evict_count];
+            // Stop at a clean boundary so assistant tool_use isn't stranded before a user prompt
+            // or split from its paired tool_result.
+            let at_tool_round_cut = single_prompt_mode
+                && evict_count > 1
+                && next_msg.role == MessageRole::Assistant
+                && is_tool_result_message(&messages[start_index + evict_count - 1]);
+            if is_user_prompt(next_msg) || at_tool_round_cut {
                 break;
             }
         }

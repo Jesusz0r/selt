@@ -1,0 +1,984 @@
+//! Read-only `sessions` tool allowing the agent to list, search, and read
+//! saved sessions belonging to the current project.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::UNIX_EPOCH;
+
+use serde_json::{Value, json};
+
+use crate::session::{MessageRole, ReplayContent, ReplayMessage, SessionBundle};
+use crate::tool_dispatch::{SchemaType, ToolSchema};
+use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult};
+
+pub const SESSIONS_TOOL_NAME: &str = "sessions";
+
+const MAX_LIST_SESSIONS: usize = 50;
+const DEFAULT_LIST_LIMIT: usize = 20;
+const MAX_READ_MESSAGES: usize = 50;
+const DEFAULT_READ_LIMIT: usize = 20;
+const MAX_SEARCH_HITS: usize = 50;
+const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_SEARCH_LINES: usize = 10_000;
+const MAX_QUERY_CHARS: usize = 256;
+const MAX_SESSION_ID_CHARS: usize = 160;
+const MAX_OUTPUT_BYTES: usize = 24 * 1024;
+const SNIPPET_CHARS: usize = 160;
+const TOOL_RESULT_PREVIEW_CHARS: usize = 800;
+const TOOL_SEARCH_KEYS: [&str; 5] = ["command", "pattern", "query", "url", "path"];
+
+pub fn sessions_tool_definition() -> BuiltinToolDef {
+    let mut props = BTreeMap::new();
+    props.insert(
+        "action".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "session_id".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "query".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "limit".to_string(),
+        ToolSchema {
+            kind: SchemaType::Integer,
+            minimum: Some(1.0),
+            maximum: Some(50.0),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "offset".to_string(),
+        ToolSchema {
+            kind: SchemaType::Integer,
+            minimum: Some(0.0),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "include_tool_results".to_string(),
+        ToolSchema {
+            kind: SchemaType::Boolean,
+            ..Default::default()
+        },
+    );
+
+    BuiltinToolDef {
+        name: SESSIONS_TOOL_NAME,
+        wire_definition: json!({
+            "name": SESSIONS_TOOL_NAME,
+            "description": "List, search, or read saved Selt agent sessions in the current project. Use action='list' to see recent sessions, action='search' with query to find past decisions/discussions across sessions, or action='read' with session_id (defaults to the most recent messages; pass offset to paginate and include_tool_results=true to inspect tool outputs). Read-only and safe in /plan mode.",
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "search", "read"]
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Target session_id returned by list/search or a handoff notice (required for action='read')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Space-separated search terms (required for action='search')."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Max sessions, search hits, or messages to return (default 20)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based message index for action='read'. Omit to read the latest messages."
+                    },
+                    "include_tool_results": {
+                        "type": "boolean",
+                        "description": "For action='read', include truncated tool result bodies (default false)."
+                    }
+                }
+            }
+        }),
+        schema: ToolSchema {
+            kind: SchemaType::Object,
+            additional_properties: Some(false),
+            required: vec!["action".to_string()],
+            properties: props,
+            ..Default::default()
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredSession {
+    session_id: String,
+    bundle_dir: PathBuf,
+    segments: Vec<PathBuf>,
+    mtime_ms: u64,
+    is_bundle_dir: bool,
+}
+
+fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_CHARS
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+}
+
+fn mtime_ms_of(path: &Path) -> u64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn is_non_symlink_under(path: &Path, canon_root: &Path) -> bool {
+    if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    fs::canonicalize(path)
+        .map(|c| c.starts_with(canon_root))
+        .unwrap_or(false)
+}
+
+fn read_jsonl_lines_lossy(file: File, max_lines: usize, mut on_line: impl FnMut(&str) -> bool) {
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut count = 0usize;
+    while count < max_lines {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                count += 1;
+                if let Ok(line) = std::str::from_utf8(&buf)
+                    && !on_line(line)
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn tool_result_text(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                (item.get("type").and_then(Value::as_str) == Some("text"))
+                    .then(|| item.get("text").and_then(Value::as_str))
+                    .flatten()
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn discover_project_sessions(root: &Path) -> Vec<DiscoveredSession> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_non_symlink_under(&path, &canon_root) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if !is_valid_session_id(&name) {
+                continue;
+            }
+            let current_dir = path.join("current");
+            let scan_dir = if current_dir.exists() {
+                if !is_non_symlink_under(&current_dir, &canon_root) || !current_dir.is_dir() {
+                    continue;
+                }
+                current_dir
+            } else {
+                path.clone()
+            };
+            let Ok(segs_rd) = fs::read_dir(&scan_dir) else {
+                continue;
+            };
+            let mut segments: Vec<PathBuf> = segs_rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    is_non_symlink_under(p, &canon_root)
+                        && p.is_file()
+                        && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                })
+                .collect();
+            if segments.is_empty() {
+                continue;
+            }
+            segments.sort();
+            let newest = segments.iter().map(|p| mtime_ms_of(p)).max().unwrap_or(0);
+            found.push(DiscoveredSession {
+                session_id: name,
+                bundle_dir: path,
+                segments,
+                mtime_ms: newest,
+                is_bundle_dir: true,
+            });
+        } else if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+            let sid = name.strip_suffix(".jsonl").unwrap_or(&name).to_string();
+            if !is_valid_session_id(&sid) {
+                continue;
+            }
+            let mtime = mtime_ms_of(&path);
+            found.push(DiscoveredSession {
+                session_id: sid,
+                bundle_dir: path.clone(),
+                segments: vec![path],
+                mtime_ms: mtime,
+                is_bundle_dir: false,
+            });
+        }
+    }
+    found.sort_by(|a, b| {
+        b.mtime_ms
+            .cmp(&a.mtime_ms)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    found
+}
+
+fn collapse_ws(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        raw.to_string()
+    } else {
+        let mut s: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn bound_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[truncated session output]", &raw[..end])
+}
+
+fn extract_record_text(record: &Value) -> Option<(String, String, u64)> {
+    let seq = record
+        .get("storageSeq")
+        .or_else(|| record.get("storage_seq"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let msg = record.get("message").unwrap_or(record);
+    let role = msg
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if role.is_empty() {
+        return None;
+    }
+    let content = msg.get("content")?;
+    let mut texts = Vec::new();
+    match content {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                texts.push(truncate_chars(s, 2_000));
+            }
+        }
+        Value::Array(blocks) => {
+            for block in blocks {
+                let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(ty, "thinking" | "redacted_thinking" | "reasoning") {
+                    continue;
+                }
+                match ty {
+                    "text" => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str)
+                            && !t.trim_start().starts_with("[meter] ")
+                        {
+                            texts.push(truncate_chars(t, 2_000));
+                        }
+                    }
+                    "tool_use" => {
+                        if let Some(name) = block.get("name").and_then(Value::as_str) {
+                            texts.push(format!("[{name}]"));
+                        }
+                        if let Some(inp) = block.get("input").and_then(Value::as_object) {
+                            for key in TOOL_SEARCH_KEYS {
+                                if let Some(val) = inp.get(key).and_then(Value::as_str) {
+                                    texts.push(truncate_chars(val, 400));
+                                }
+                            }
+                        }
+                    }
+                    "tool_result" => {
+                        let c = tool_result_text(block);
+                        if !c.is_empty() {
+                            texts.push(truncate_chars(&c, 1_000));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => return None,
+    }
+    let joined = collapse_ws(&texts.join(" "));
+    if joined.is_empty() {
+        None
+    } else {
+        Some((role, joined, seq))
+    }
+}
+
+fn summarize_session_meta(
+    s: &DiscoveredSession,
+) -> (Option<String>, Option<String>, usize, String) {
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut msg_count = 0usize;
+    let mut first_user = String::new();
+    let mut lines_read = 0usize;
+
+    for seg in &s.segments {
+        if fs::metadata(seg)
+            .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let Ok(file) = File::open(seg) else {
+            continue;
+        };
+        read_jsonl_lines_lossy(file, MAX_SEARCH_LINES.saturating_sub(lines_read), |line| {
+            lines_read += 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                return true;
+            };
+            let ty = val.get("type").and_then(Value::as_str).unwrap_or("");
+            if ty == "settings" {
+                if let Some(m) = val.get("model").and_then(Value::as_str) {
+                    model = Some(m.to_string());
+                }
+                if let Some(e) = val.get("effort").and_then(Value::as_str) {
+                    effort = Some(e.to_string());
+                }
+            } else if ty == "message"
+                && let Some((role, text, _)) = extract_record_text(&val)
+            {
+                msg_count += 1;
+                if first_user.is_empty() && role == "user" {
+                    first_user = truncate_chars(&text, 140);
+                }
+            }
+            true
+        });
+    }
+    (model, effort, msg_count, first_user)
+}
+
+fn centered_snippet(haystack: &str, needle_lower: &str) -> String {
+    let lower = haystack.to_lowercase();
+    let Some(byte_idx) = lower.find(needle_lower) else {
+        return truncate_chars(haystack, SNIPPET_CHARS);
+    };
+    let char_idx = lower[..byte_idx].chars().count();
+    let chars: Vec<char> = haystack.chars().collect();
+    if chars.len() <= SNIPPET_CHARS {
+        return haystack.to_string();
+    }
+    let half = SNIPPET_CHARS / 2;
+    let start = char_idx.saturating_sub(half);
+    let end = (start + SNIPPET_CHARS).min(chars.len());
+    let start = end.saturating_sub(SNIPPET_CHARS);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn format_replay_message(msg: &ReplayMessage, include_tool_results: bool) -> Option<String> {
+    let role = match msg.role {
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+    };
+    let mut parts = Vec::new();
+    match &msg.content {
+        ReplayContent::Text(t) => {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                parts.push(truncate_chars(trimmed, 3_000));
+            }
+        }
+        ReplayContent::Blocks(blocks) => {
+            for block in blocks {
+                let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(ty, "thinking" | "redacted_thinking" | "reasoning") {
+                    continue;
+                }
+                match ty {
+                    "text" => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            let trimmed = t.trim();
+                            if !trimmed.is_empty() && !trimmed.starts_with("[meter] ") {
+                                parts.push(truncate_chars(trimmed, 3_000));
+                            }
+                        }
+                    }
+                    "tool_use" => {
+                        let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let summary_arg =
+                            block
+                                .get("input")
+                                .and_then(Value::as_object)
+                                .and_then(|obj| {
+                                    TOOL_SEARCH_KEYS
+                                        .iter()
+                                        .find_map(|k| {
+                                            obj.get(*k)
+                                                .and_then(Value::as_str)
+                                                .map(|v| format!("{k}={}", truncate_chars(v, 100)))
+                                        })
+                                        .or_else(|| {
+                                            obj.get("action")
+                                                .and_then(Value::as_str)
+                                                .map(|v| format!("action={v}"))
+                                        })
+                                });
+                        match summary_arg {
+                            Some(arg) => parts.push(format!("[tool_use: {name}({arg})]")),
+                            None => parts.push(format!("[tool_use: {name}]")),
+                        }
+                    }
+                    "tool_result" => {
+                        let is_err = block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let raw = tool_result_text(block);
+                        let tag = if is_err { "error" } else { "ok" };
+                        if include_tool_results && !raw.trim().is_empty() {
+                            parts.push(format!(
+                                "[tool_result ({tag})]: {}",
+                                truncate_chars(raw.trim(), TOOL_RESULT_PREVIEW_CHARS)
+                            ));
+                        } else {
+                            parts.push(format!(
+                                "[tool_result ({tag}, {} chars)]",
+                                raw.chars().count()
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "#{seq} [{role}]\n{}",
+        parts.join("\n"),
+        seq = msg.sseq
+    ))
+}
+
+fn load_messages_fallback(segments: &[PathBuf]) -> Vec<ReplayMessage> {
+    let mut out = Vec::new();
+    for seg in segments {
+        if fs::metadata(seg)
+            .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let Ok(file) = File::open(seg) else {
+            continue;
+        };
+        read_jsonl_lines_lossy(file, MAX_SEARCH_LINES, |line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                return true;
+            };
+            if val.get("type").and_then(Value::as_str) != Some("message") {
+                return true;
+            }
+            let seq = val.get("storageSeq").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(msg_val) = val.get("message")
+                && let Ok(mut msg) = serde_json::from_value::<ReplayMessage>(msg_val.clone())
+            {
+                if msg.sseq == 0 {
+                    msg.sseq = seq;
+                }
+                out.push(msg);
+            }
+            true
+        });
+    }
+    out
+}
+
+pub fn run_sessions(ctx: &ToolContext, input: &Value) -> ToolExecResult {
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return ToolExecResult::err("error: sessions cancelled");
+    }
+    let Some(root) = ctx.sessions_root.as_deref() else {
+        return ToolExecResult::err("error: project sessions directory is unavailable");
+    };
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    match action {
+        "list" => {
+            let limit = input
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, MAX_LIST_SESSIONS))
+                .unwrap_or(DEFAULT_LIST_LIMIT);
+            let discovered = discover_project_sessions(root);
+            let items: Vec<Value> = discovered
+                .iter()
+                .take(limit)
+                .map(|s| {
+                    let (model, effort, msg_count, preview) = summarize_session_meta(s);
+                    let is_current = ctx
+                        .current_session_id
+                        .as_deref()
+                        .is_some_and(|cur| cur == s.session_id);
+                    json!({
+                        "session_id": s.session_id,
+                        "is_current": is_current,
+                        "updated_at_ms": s.mtime_ms,
+                        "model": model,
+                        "effort": effort,
+                        "messages": msg_count,
+                        "preview": preview,
+                    })
+                })
+                .collect();
+            let payload = json!({
+                "total": discovered.len(),
+                "sessions": items,
+            });
+            ToolExecResult::ok(bound_utf8(
+                &serde_json::to_string(&payload).unwrap_or_default(),
+                MAX_OUTPUT_BYTES,
+            ))
+        }
+        "search" => {
+            let raw_query = input
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if raw_query.is_empty() {
+                return ToolExecResult::refused("error: sessions search requires non-empty query");
+            }
+            let capped_q: String = raw_query.chars().take(MAX_QUERY_CHARS).collect();
+            let terms: Vec<String> = capped_q
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .filter(|t| !t.is_empty())
+                .collect();
+            if terms.is_empty() {
+                return ToolExecResult::refused("error: sessions search requires non-empty query");
+            }
+            let limit = input
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, MAX_SEARCH_HITS))
+                .unwrap_or(DEFAULT_LIST_LIMIT);
+
+            let prefilter_terms: Vec<&str> = terms
+                .iter()
+                .map(String::as_str)
+                .filter(|t| t.is_ascii() && !t.contains(['"', '\\', '[', ']']))
+                .collect();
+            let discovered = discover_project_sessions(root);
+            let mut hits = Vec::new();
+            'outer: for s in &discovered {
+                let mut lines_scanned = 0usize;
+                for seg in &s.segments {
+                    if fs::metadata(seg)
+                        .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
+                        .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    let Ok(file) = File::open(seg) else {
+                        continue;
+                    };
+                    let mut hit_limit = false;
+                    read_jsonl_lines_lossy(
+                        file,
+                        MAX_SEARCH_LINES.saturating_sub(lines_scanned),
+                        |line| {
+                            lines_scanned += 1;
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                return true;
+                            }
+                            if !prefilter_terms.is_empty()
+                                && !trimmed.contains("\\u")
+                                && !prefilter_terms
+                                    .iter()
+                                    .all(|t| contains_ascii_icase(trimmed, t))
+                            {
+                                return true;
+                            }
+                            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                                return true;
+                            };
+                            let Some((role, text, seq)) = extract_record_text(&val) else {
+                                return true;
+                            };
+                            let lower = text.to_lowercase();
+                            if terms.iter().all(|t| lower.contains(t.as_str())) {
+                                hits.push(json!({
+                                    "session_id": s.session_id,
+                                    "storage_seq": seq,
+                                    "role": role,
+                                    "updated_at_ms": s.mtime_ms,
+                                    "snippet": centered_snippet(&text, &terms[0]),
+                                }));
+                                if hits.len() >= limit {
+                                    hit_limit = true;
+                                    return false;
+                                }
+                            }
+                            true
+                        },
+                    );
+                    if hit_limit {
+                        break 'outer;
+                    }
+                }
+            }
+            let payload = json!({
+                "query": capped_q,
+                "hits": hits,
+            });
+            ToolExecResult::ok(bound_utf8(
+                &serde_json::to_string(&payload).unwrap_or_default(),
+                MAX_OUTPUT_BYTES,
+            ))
+        }
+        "read" => {
+            let sid = input
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !is_valid_session_id(sid) {
+                return ToolExecResult::refused("error: invalid or missing session_id");
+            }
+            let discovered = discover_project_sessions(root);
+            let Some(target) = discovered.into_iter().find(|s| s.session_id == sid) else {
+                return ToolExecResult::err(format!(
+                    "error: session '{sid}' not found in current project"
+                ));
+            };
+            let include_tool_results = input
+                .get("include_tool_results")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let limit = input
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, MAX_READ_MESSAGES))
+                .unwrap_or(DEFAULT_READ_LIMIT);
+            let offset = input
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+
+            let (model, effort, messages) = if target.is_bundle_dir {
+                match SessionBundle::new(&target.bundle_dir).replay(None) {
+                    Ok(replayed) => (replayed.model, replayed.effort, replayed.messages),
+                    Err(_) => {
+                        let (m, e, _, _) = summarize_session_meta(&target);
+                        (m, e, load_messages_fallback(&target.segments))
+                    }
+                }
+            } else {
+                let (m, e, _, _) = summarize_session_meta(&target);
+                (m, e, load_messages_fallback(&target.segments))
+            };
+
+            let total = messages.len();
+            let start = match offset {
+                Some(off) => off.min(total),
+                None => total.saturating_sub(limit),
+            };
+            let end = (start + limit).min(total);
+            let formatted: Vec<String> = messages[start..end]
+                .iter()
+                .filter_map(|m| format_replay_message(m, include_tool_results))
+                .collect();
+
+            let header = format!(
+                "[Session {sid} — historical transcript | model={} | effort={} | messages {start}..{end} of {total}]",
+                model.as_deref().unwrap_or("unknown"),
+                effort.as_deref().unwrap_or("unknown"),
+            );
+            let body = if formatted.is_empty() {
+                format!("{header}\n(no messages in range)")
+            } else {
+                format!("{header}\n\n{}", formatted.join("\n\n"))
+            };
+            ToolExecResult::ok(bound_utf8(&body, MAX_OUTPUT_BYTES))
+        }
+        other => ToolExecResult::refused(format!(
+            "error: unsupported sessions action '{other}' (expected list, search, or read)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+
+    use crate::session::StoredSessionRecord;
+    use crate::tool_eligibility::{plan_turn_rejects_tool, read_only_rejects_tool};
+
+    fn test_ctx(root: PathBuf, current: Option<&str>) -> ToolContext {
+        ToolContext {
+            cwd: root.clone(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Ask,
+            permission_rules: ProjectPermissionRules::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: Some(root),
+            current_session_id: current.map(ToString::to_string),
+            provider: None,
+            worldline_candidate: false,
+        }
+    }
+
+    #[test]
+    fn sessions_list_search_read_and_guards_work() {
+        assert!(!plan_turn_rejects_tool(SESSIONS_TOOL_NAME));
+        assert!(!read_only_rejects_tool(SESSIONS_TOOL_NAME));
+
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-tool-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let b1 = SessionBundle::new(root.join("core-100"));
+        b1.append_record(&StoredSessionRecord::Settings {
+            storage_seq: 1,
+            effort: "high".into(),
+            model: Some("anthropic/claude-opus-4-6".into()),
+        })
+        .unwrap();
+        b1.append_record(&StoredSessionRecord::Message {
+            storage_seq: 2,
+            message: ReplayMessage {
+                role: MessageRole::User,
+                content: ReplayContent::Text("Refactor OAuth PKCE flow".into()),
+                sseq: 2,
+                tokens: None,
+            },
+        })
+        .unwrap();
+        b1.append_record(&StoredSessionRecord::Message {
+            storage_seq: 3,
+            message: ReplayMessage {
+                role: MessageRole::Assistant,
+                content: ReplayContent::Blocks(vec![
+                    json!({"type": "thinking", "thinking": "secret internal thought"}),
+                    json!({"type": "text", "text": "Updated oauth.rs with PKCE verifier."}),
+                    json!({"type": "tool_use", "id": "t1", "name": "edit", "input": {"path": "src/oauth.rs"}}),
+                ]),
+                sseq: 3,
+                tokens: None,
+            },
+        })
+        .unwrap();
+        b1.append_record(&StoredSessionRecord::Message {
+            storage_seq: 4,
+            message: ReplayMessage {
+                role: MessageRole::User,
+                content: ReplayContent::Blocks(vec![
+                    json!({"type": "tool_result", "tool_use_id": "t1", "content": "EDIT_OK_MARKER"}),
+                ]),
+                sseq: 4,
+                tokens: None,
+            },
+        })
+        .unwrap();
+
+        let ctx = test_ctx(root.clone(), Some("core-current"));
+
+        // list
+        let listed = run_sessions(&ctx, &json!({ "action": "list" }));
+        assert!(!listed.is_error, "list failed: {}", listed.content);
+        let parsed: Value = serde_json::from_str(&listed.content).unwrap();
+        assert_eq!(parsed["total"], 1);
+        assert_eq!(parsed["sessions"][0]["session_id"], "core-100");
+        assert_eq!(parsed["sessions"][0]["is_current"], false);
+        assert_eq!(parsed["sessions"][0]["model"], "anthropic/claude-opus-4-6");
+        assert!(
+            parsed["sessions"][0]["preview"]
+                .as_str()
+                .unwrap()
+                .contains("OAuth PKCE")
+        );
+
+        // search skips thinking blocks and matches text
+        let miss_thinking = run_sessions(
+            &ctx,
+            &json!({ "action": "search", "query": "secret internal" }),
+        );
+        assert!(!miss_thinking.is_error);
+        let miss_val: Value = serde_json::from_str(&miss_thinking.content).unwrap();
+        assert_eq!(miss_val["hits"].as_array().unwrap().len(), 0);
+
+        let hit = run_sessions(
+            &ctx,
+            &json!({ "action": "search", "query": "PKCE verifier" }),
+        );
+        assert!(!hit.is_error);
+        let hit_val: Value = serde_json::from_str(&hit.content).unwrap();
+        assert_eq!(hit_val["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(hit_val["hits"][0]["session_id"], "core-100");
+
+        // read omits tool result body by default, includes when requested, rejects traversal
+        let read_default =
+            run_sessions(&ctx, &json!({ "action": "read", "session_id": "core-100" }));
+        assert!(!read_default.is_error);
+        assert!(
+            read_default
+                .content
+                .contains("[Session core-100 — historical transcript")
+        );
+        assert!(
+            read_default
+                .content
+                .contains("Updated oauth.rs with PKCE verifier.")
+        );
+        assert!(!read_default.content.contains("secret internal thought"));
+        assert!(!read_default.content.contains("EDIT_OK_MARKER"));
+
+        let read_tools = run_sessions(
+            &ctx,
+            &json!({ "action": "read", "session_id": "core-100", "include_tool_results": true }),
+        );
+        assert!(!read_tools.is_error);
+        assert!(read_tools.content.contains("EDIT_OK_MARKER"));
+
+        let bad_id = run_sessions(
+            &ctx,
+            &json!({ "action": "read", "session_id": "../etc/passwd" }),
+        );
+        assert!(bad_id.is_error && !bad_id.executed);
+
+        // Pagination via offset + limit, and is_current flag when listing own session.
+        let paged = run_sessions(
+            &ctx,
+            &json!({ "action": "read", "session_id": "core-100", "offset": 0, "limit": 1 }),
+        );
+        assert!(!paged.is_error);
+        assert!(paged.content.contains("messages 0..1 of 3"));
+        assert!(paged.content.contains("Refactor OAuth PKCE flow"));
+        assert!(
+            !paged
+                .content
+                .contains("Updated oauth.rs with PKCE verifier.")
+        );
+
+        let cur_ctx = test_ctx(root.clone(), Some("core-100"));
+        let listed_cur = run_sessions(&cur_ctx, &json!({ "action": "list" }));
+        let parsed_cur: Value = serde_json::from_str(&listed_cur.content).unwrap();
+        assert_eq!(parsed_cur["sessions"][0]["is_current"], true);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

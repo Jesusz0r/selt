@@ -157,12 +157,12 @@ pub fn wrap_composer_with_cursor(
     let mut found_cursor = false;
 
     for (idx, ch) in text.chars().enumerate() {
-        if idx == cursor_chars {
-            cursor_row = rows.len();
-            cursor_col = cur_cols;
-            found_cursor = true;
-        }
         if ch == '\n' {
+            if idx == cursor_chars {
+                cursor_row = rows.len();
+                cursor_col = cur_cols;
+                found_cursor = true;
+            }
             rows.push(std::mem::take(&mut cur));
             cur_cols = 0;
             continue;
@@ -175,6 +175,11 @@ pub fn wrap_composer_with_cursor(
         if cur_cols + w > max_w && !cur.is_empty() {
             rows.push(std::mem::take(&mut cur));
             cur_cols = 0;
+        }
+        if idx == cursor_chars {
+            cursor_row = rows.len();
+            cursor_col = cur_cols;
+            found_cursor = true;
         }
         if ch == '\t' {
             cur.push_str("  ");
@@ -189,4 +194,31 @@ pub fn wrap_composer_with_cursor(
     }
     rows.push(cur);
     (rows, cursor_row, cursor_col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_composer_with_cursor_places_cursor_on_wrapped_line_boundary() {
+        // Exactly 10 chars at max_w=10 -> cursor at end stays on row 0 col 10.
+        let (rows, r, c) = wrap_composer_with_cursor("0123456789", 10, 10);
+        assert_eq!(rows, vec!["0123456789"]);
+        assert_eq!((r, c), (0, 10));
+
+        // 11th char wraps onto row 1 -> cursor pointing at index 10 ('a') lands on row 1 col 0!
+        let (rows, r, c) = wrap_composer_with_cursor("0123456789a", 10, 10);
+        assert_eq!(rows, vec!["0123456789", "a"]);
+        assert_eq!((r, c), (1, 0));
+
+        // Cursor at end after 'a' lands on row 1 col 1.
+        let (_, r_end, c_end) = wrap_composer_with_cursor("0123456789a", 11, 10);
+        assert_eq!((r_end, c_end), (1, 1));
+
+        // Cursor right before explicit newline stays at end of row 0.
+        let (rows_nl, r_nl, c_nl) = wrap_composer_with_cursor("abc\ndef", 3, 10);
+        assert_eq!(rows_nl, vec!["abc", "def"]);
+        assert_eq!((r_nl, c_nl), (0, 3));
+    }
 }

@@ -1,11 +1,11 @@
 //! Full Mineral Precision Settings modal backed by `AppPreferences` persistence.
 
 use rune::tok::{TextStyle, radius, type_};
-use rune::{Color, ColorScheme, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Color, ColorScheme, Cursor, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use selt_editor::kit::{SeltPalette, palette};
 use selt_shared::preferences::ThemeId;
 
-use crate::app::AppState;
+use crate::app::{ActiveModal, AppState};
 use crate::settings_companion::companion_tab;
 use crate::settings_mcp::mcp_tab;
 use crate::settings_tabs::{agent_alerts_tab, editor_terminal_tab, general_tab, shortcuts_tab};
@@ -89,6 +89,7 @@ fn nav_item(
         .center_y()
         .gap(8.0)
         .radius(7.0)
+        .cursor(Cursor::Pointer)
         .fill(if active {
             p.bg_raised
         } else {
@@ -134,6 +135,7 @@ pub(crate) fn choice_pill(
         .px(11.0)
         .center()
         .radius(radius::SM)
+        .cursor(Cursor::Pointer)
         .fill(if active { p.accent } else { p.bg_raised })
         .hover(if active { p.accent } else { p.bg_hover })
         .border(1.0, if active { p.accent } else { p.border })
@@ -176,6 +178,7 @@ pub(crate) fn theme_card(id: ThemeId, active: bool, p: SeltPalette) -> El {
         .padding(10.0)
         .gap(6.0)
         .radius(9.0)
+        .cursor(Cursor::Pointer)
         .fill(if active { p.accent.alpha(0.10) } else { p.bg })
         .hover(p.bg_hover)
         .border(1.0, if active { p.accent } else { p.border })
@@ -240,6 +243,7 @@ pub(crate) fn switch_row(
         .justify_between()
         .gap(12.0)
         .radius(radius::MD)
+        .cursor(Cursor::Pointer)
         .fill(p.bg)
         .hover(p.bg_hover)
         .border(1.0, p.border)
@@ -276,7 +280,8 @@ pub(crate) fn stepper_row(
 ) -> El {
     let [dec_key, inc_key] = keys;
     let btn = |key: &'static str, label: &'static str, disabled: bool| {
-        el().key(key)
+        let mut b = el()
+            .key(key)
             .role("button")
             .label(format!("{title} {label}"))
             .focusable(!disabled)
@@ -284,14 +289,17 @@ pub(crate) fn stepper_row(
             .center()
             .radius(radius::SM)
             .fill(p.bg_raised)
-            .hover(p.bg_hover)
             .border(1.0, p.border)
             .child(
                 text(label)
                     .font(TextStyle::new(13.0, 600.0).mono())
                     .color(if disabled { p.text_dim } else { p.text })
                     .a11y_hidden(),
-            )
+            );
+        if !disabled {
+            b = b.cursor(Cursor::Pointer).hover(p.bg_hover);
+        }
+        b
     };
     let dec = if size_px > 10 {
         btn(dec_key, "-", false).on_press(on_dec)
@@ -312,6 +320,7 @@ pub(crate) fn stepper_row(
         .justify_between()
         .gap(12.0)
         .radius(radius::MD)
+        .cursor(Cursor::Pointer)
         .fill(p.bg)
         .border(1.0, p.border)
         .child(
@@ -341,7 +350,7 @@ pub(crate) fn stepper_row(
 }
 
 pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
-    if !state.settings_open {
+    if state.active_modal != ActiveModal::Settings {
         return None;
     }
 
@@ -391,7 +400,9 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                             .px(12.0)
                             .center()
                             .radius(radius::SM)
+                            .cursor(Cursor::Pointer)
                             .fill(p.bg_raised)
+                            .hover(p.bg_hover)
                             .border(1.0, p.border)
                             .on_press(|s: &mut AppState, tx: &mut Tx| {
                                 match s.workspace.load_preferences_checked() {
@@ -426,7 +437,9 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                             .px(12.0)
                             .center()
                             .radius(radius::SM)
+                            .cursor(Cursor::Pointer)
                             .fill(p.red.alpha(0.18))
+                            .hover(p.red.alpha(0.28))
                             .border(1.0, p.red)
                             .on_press(|s: &mut AppState, tx: &mut Tx| s.reset_preferences(tx))
                             .child(
@@ -496,6 +509,7 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                         .size(26.0, 26.0)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .fill(p.bg_raised)
                         .hover(p.bg_hover)
                         .border(1.0, p.border)

@@ -193,6 +193,7 @@ fn terminal_view_publishes_ime_cursor_and_renders_preedit_overlay() {
             on_key: Rc::new(|_, _, _| false),
             on_paste: Rc::new(|_, _, _| {}),
             on_selection_drag: Rc::new(|_, _, _, _, _, _, _, _, _| {}),
+            on_selection_drag_cancel: Rc::new(|s, _| s.mgr.end_selection_drag()),
             on_copy: Rc::new(|_, _| {}),
             on_select_all: Rc::new(|_, _| {}),
             on_open_link: Rc::new(|_, _, _| {}),
@@ -248,5 +249,323 @@ fn terminal_view_publishes_ime_cursor_and_renders_preedit_overlay() {
     assert!(
         rt.ime_area.is_none(),
         "inactive terminal must release ime_cursor area"
+    );
+}
+
+#[test]
+fn manager_drains_osc52_clipboard_from_active_agent_pty_and_blocks_shell_tabs() {
+    let mut mgr = TerminalManager::new(None);
+    // 1. Untrusted Shell tab emitting OSC 52 must NOT overwrite the clipboard.
+    mgr.spawn_command(
+        "shell-osc52".into(),
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "printf '\\033]52;c;aGVsbG8gZnJvbSBvc2M1MgpsaW5lIDI=\\007'; exit 0".into(),
+        ],
+        std::env::temp_dir(),
+    )
+    .expect("spawn shell osc52 command");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        mgr.poll();
+        if mgr.active_tab().and_then(|t| t.exited_code).is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        mgr.take_clipboard_copy().is_none(),
+        "shell tabs must not silently overwrite OS clipboard via OSC 52"
+    );
+
+    // 2. Active Agent tab emitting OSC 52 ("hello from osc52\nline 2") succeeds.
+    mgr.spawn_agent(
+        std::env::temp_dir(),
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "printf '\\033]52;c;aGVsbG8gZnJvbSBvc2M1MgpsaW5lIDI=\\007'; exit 0".into(),
+        ],
+        Vec::new(),
+        None,
+        None,
+    )
+    .expect("spawn agent osc52 command");
+
+    let mut copied = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        mgr.poll();
+        if let Some(clip) = mgr.take_clipboard_copy() {
+            copied = Some(clip);
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    assert_eq!(copied.as_deref(), Some("hello from osc52\nline 2"));
+    assert!(mgr.take_clipboard_copy().is_none());
+}
+
+#[test]
+fn debounced_resize_wakes_and_flushes_when_idle() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut mgr = TerminalManager::new(None);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    mgr.set_waker(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    mgr.seed_demo_tab("idle", b"prompt> ");
+
+    // First resize applies immediately.
+    assert!(mgr.resize_active_to_pixels(600.0, 400.0));
+    let first_cols = mgr.active_tab().unwrap().cols;
+
+    // Second resize within 50ms debounce window defers and schedules idle wake.
+    assert!(!mgr.resize_active_to_pixels(900.0, 400.0));
+    assert!(mgr.has_pending_resize());
+    assert_eq!(mgr.active_tab().unwrap().cols, first_cols);
+
+    // Wait for the delayed wakeup to fire even with zero PTY output.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && wakes.load(Ordering::SeqCst) == 0 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 1,
+        "debounced resize must trigger waker when idle"
+    );
+    thread::sleep(Duration::from_millis(5));
+    assert!(mgr.poll());
+    assert!(!mgr.has_pending_resize());
+    assert!(mgr.active_tab().unwrap().cols > first_cols);
+}
+
+#[test]
+fn background_tab_output_does_not_trigger_active_ui_redraw() {
+    let mut mgr = TerminalManager::new(None);
+    // Tab 0: background tab emitting continuous output without exiting immediately.
+    mgr.spawn_command(
+        "bg-worker".into(),
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "printf 'bg-chunk-1\\n'; sleep 0.25; exit 0".into(),
+        ],
+        std::env::temp_dir(),
+    )
+    .expect("spawn bg tab");
+    // Tab 1 (active): static demo tab.
+    mgr.seed_demo_tab("active-tab", b"active\r\n");
+    assert_eq!(mgr.active, Some(1));
+
+    let mut bg_received_without_redraw = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let changed = mgr.poll();
+        let theme = terminal_theme(ThemeId::Dark, false);
+        let bg_snap = mgr.tabs[0].emulator.snapshot(&theme, None);
+        if bg_snap.lines.iter().any(|l| l.text.contains("bg-chunk-1")) {
+            if !changed && mgr.tabs[0].exited_code.is_none() {
+                bg_received_without_redraw = true;
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        bg_received_without_redraw,
+        "background tab plain output should be ingested without triggering an active UI redraw"
+    );
+}
+
+#[test]
+fn agent_alt_screen_plain_click_opens_osc8_file_link_and_ignores_composer_band() {
+    use rune::{Env, Runtime};
+    use selt_shared::preferences::ThemeId;
+    use selt_terminal::links::TerminalLinkTarget;
+    use selt_terminal::state::TerminalTabKind;
+    use selt_terminal::view::{TerminalHooks, terminal_pane};
+    use std::rc::Rc;
+
+    struct ClickApp {
+        mgr: TerminalManager,
+        opened: Vec<TerminalLinkTarget>,
+    }
+
+    fn click_hooks() -> TerminalHooks<ClickApp> {
+        TerminalHooks {
+            get: Rc::new(|s| &s.mgr),
+            get_find_mut: Rc::new(|s| &mut s.mgr.find.query),
+            has_project: Rc::new(|_| true),
+            on_new_tab: Rc::new(|_, _| {}),
+            on_new_agent: Rc::new(|_, _| {}),
+            on_new_shell: Rc::new(|_, _| {}),
+            on_open_folder: Rc::new(|_, _| {}),
+            on_activate_tab: Rc::new(|s, idx, _| s.mgr.activate_tab(idx)),
+            on_close_tab: Rc::new(|s, idx, _| s.mgr.close_tab(idx)),
+            on_move_tab: Rc::new(|s, from, to, _| s.mgr.move_tab(from, to)),
+            on_toggle_find: Rc::new(|_, _| {}),
+            on_find_step: Rc::new(|_, _, _| {}),
+            on_jump_bottom: Rc::new(|_, _| {}),
+            on_viewport_layout: Rc::new(|s, rect, _| {
+                s.mgr.resize_active_to_pixels(rect[2], rect[3]);
+            }),
+            on_wheel: Rc::new(|_, _, _| false),
+            on_key: Rc::new(|_, _, _| false),
+            on_paste: Rc::new(|_, _, _| {}),
+            on_selection_drag: Rc::new(|s, phase, x, y, _sx, _sy, clicks, _shift, _| match phase {
+                rune::Phase::Down => s.mgr.start_selection(x, y, clicks),
+                rune::Phase::Move => s.mgr.update_selection(x, y),
+                rune::Phase::Up => s.mgr.end_selection_drag(),
+            }),
+            on_selection_drag_cancel: Rc::new(|s, _| s.mgr.end_selection_drag()),
+            on_copy: Rc::new(|_, _| {}),
+            on_select_all: Rc::new(|_, _| {}),
+            on_open_link: Rc::new(|s, target, _| {
+                s.mgr.end_selection_drag();
+                s.opened.push(target);
+            }),
+            on_transcript_fold: Rc::new(|_, _, _| {}),
+            is_ime_active: Rc::new(|_| false),
+            is_drop_hover: Rc::new(|_| false),
+            on_drop_hover: Rc::new(|_, _, _| {}),
+            on_drop_files: Rc::new(|_, _, _| {}),
+            on_context_menu: Rc::new(|_, _, _| {}),
+            on_minimize: Rc::new(|_, _| {}),
+        }
+    }
+
+    // Enter alt-screen (`\x1b[?1049h`), place an OSC 8 markdown file link on row 1
+    // and a plain file path inside the bottom composer band (row 22).
+    let vt = concat!(
+        "\x1b[?1049h\x1b[2J\x1b[1;1H",
+        "| \x1b]8;;file://selt.local/?target=docs%2Fseo%2F01-base-tecnica.md\x1b\\",
+        "\x1b[36m\x1b[4mPlan de la Fase 1\x1b[0m\x1b]8;;\x1b\\ | Avance |",
+        "\x1b[22;1H│ @docs/seo/README.md │",
+    );
+    let mut mgr = TerminalManager::new(None);
+    mgr.seed_demo_tab("agent", vt.as_bytes());
+    mgr.active_tab_mut().unwrap().kind = TerminalTabKind::Agent {
+        session_id: Some("sess-click".into()),
+        session_file: None,
+    };
+
+    let mut rt = Runtime::new(
+        ClickApp {
+            mgr,
+            opened: Vec::new(),
+        },
+        |s, _| terminal_pane(s, ThemeId::Dark, &click_hooks()),
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(0.016);
+
+    let vp = rt.presented("terminal-viewport").expect("viewport rect").0;
+    let (cell_w, line_h) = rt.state.mgr.cell_metrics();
+
+    // Plain click on "Plan de la Fase 1" (row 0, col 5) opens the file in the editor.
+    let link_x = vp[0] + 12.0 + cell_w * 5.5;
+    let link_y = vp[1] + 10.0 + line_h * 0.5;
+    rt.pointer_down(link_x, link_y);
+    rt.pointer_up(link_x, link_y);
+    rt.frame(0.032);
+    assert_eq!(
+        rt.state.opened,
+        vec![TerminalLinkTarget::File {
+            path: "docs/seo/01-base-tecnica.md".into(),
+            line: None,
+            column: None,
+        }]
+    );
+
+    // Plain click inside the bottom composer band must NOT open file paths.
+    let comp_x = vp[0] + 12.0 + cell_w * 6.0;
+    let comp_y = vp[1] + vp[3] - line_h * 1.5;
+    rt.pointer_down(comp_x, comp_y);
+    rt.pointer_up(comp_x, comp_y);
+    rt.frame(0.048);
+    assert_eq!(
+        rt.state.opened.len(),
+        1,
+        "plain click in composer band must not trigger on_open_link"
+    );
+}
+
+#[test]
+fn dec_mode_2026_timeout_drains_dsr_osc11_title_and_osc52_replies() {
+    use selt_terminal::theme::color_to_rgb;
+
+    let mut mgr = TerminalManager::new(None);
+    mgr.set_theme_id(ThemeId::Light);
+
+    // Emit an unclosed DEC 2026 synchronized update containing Title, OSC 52 clipboard copy,
+    // DSR cursor-position query, and OSC 11 background-color query, then block reading stdin
+    // until both replies arrive after the 250ms DEC 2026 safety timeout flushes them.
+    let script = concat!(
+        "stty -echo -icanon min 1 time 0; ",
+        "printf '\\033[?2026h\\033]0;sync-timeout-title\\007\\033]52;c;c3luYy1jbGlw\\007\\033[6n\\033]11;?\\007'; ",
+        "reply=$(dd bs=1 count=30 2>/dev/null | tr '\\033\\007' 'EB'); ",
+        "printf 'REPLIED:%s\\n' \"$reply\"; ",
+        "exit 0"
+    );
+    mgr.spawn_agent(
+        std::env::temp_dir(),
+        "/bin/sh".into(),
+        vec!["-c".into(), script.into()],
+        Vec::new(),
+        None,
+        None,
+    )
+    .expect("spawn agent sync-timeout test");
+
+    let mut copied = None;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        mgr.poll();
+        if let Some(clip) = mgr.take_clipboard_copy() {
+            copied = Some(clip);
+        }
+        if mgr.active_tab().and_then(|t| t.exited_code).is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let tab = mgr.active_tab().unwrap();
+    assert_eq!(
+        tab.exited_code,
+        Some(0),
+        "child should receive DSR and OSC 11 replies after DEC 2026 timeout and exit 0"
+    );
+    assert_eq!(tab.title, "sync-timeout-title");
+    assert_eq!(copied.as_deref(), Some("sync-clip"));
+
+    let light_theme = terminal_theme(ThemeId::Light, true);
+    let expected_bg = color_to_rgb(light_theme.bg);
+    let expected_osc11 = format!(
+        "11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}",
+        expected_bg.r, expected_bg.r, expected_bg.g, expected_bg.g, expected_bg.b, expected_bg.b
+    );
+    let snap = tab.emulator.snapshot(&light_theme, None);
+    let joined: String = snap
+        .lines
+        .iter()
+        .map(|l| l.text.as_ref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("[1;1R"),
+        "expected DSR reply in child output, got:\n{joined}"
+    );
+    assert!(
+        joined.contains(&expected_osc11),
+        "expected Light theme OSC 11 reply ({expected_osc11}) in child output, got:\n{joined}"
     );
 }

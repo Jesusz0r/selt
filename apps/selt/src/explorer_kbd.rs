@@ -102,8 +102,20 @@ fn focus_tree_index(state: &mut AppState, index: usize, tx: &mut Tx) {
         let rel = node.rel_path.clone();
         let key = row_key_for(node);
         state.explorer_kbd.select(rel);
-        tx.scroll_into_view_in("explorer-tree", key.clone());
-        tx.focus(key, true);
+        let pitch = crate::explorer::EXPLORER_ROW_PITCH;
+        let row_top = index as f32 * pitch;
+        let row_bot = row_top + pitch;
+        let vp_h = if state.explorer_viewport_h <= 0.0 {
+            240.0
+        } else {
+            state.explorer_viewport_h
+        };
+        if row_top < state.explorer_scroll_y {
+            state.explorer_scroll_y = row_top;
+        } else if row_bot > state.explorer_scroll_y + vp_h {
+            state.explorer_scroll_y = (row_bot - vp_h).max(0.0);
+        }
+        tx.focus_when_shown(key, true);
     }
 }
 

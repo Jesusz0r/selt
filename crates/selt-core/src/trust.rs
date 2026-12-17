@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::util::{missing_path, opt_s, s};
+use crate::util::{missing_path, opt_s, s, sha256_digest_hex};
 
 /// The trust-hash walk fails closed after this many files.
 const TRUST_MAX_FILES: usize = 10_000;
@@ -283,28 +283,33 @@ fn hash_file(
     if !metadata.file_type().is_file() {
         return Err(format!("trust path {key} is not a regular file"));
     }
-    let read_cap = budget
-        .max_file_bytes
-        .checked_add(1)
-        .ok_or_else(|| format!("trust file {key} byte budget overflow"))?;
-    let mut content = Vec::new();
-    std::io::Read::take(&mut file, read_cap)
-        .read_to_end(&mut content)
-        .map_err(|error| format!("read trust file {key} failed: {error}"))?;
-    let read_len = u64::try_from(content.len())
-        .map_err(|_| format!("trust file {key} length does not fit u64"))?;
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut read_len = 0u64;
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|error| format!("read trust file {key} failed: {error}"))?;
+        if n == 0 {
+            break;
+        }
+        let n_u64 =
+            u64::try_from(n).map_err(|_| format!("trust file {key} length does not fit u64"))?;
+        read_len = read_len
+            .checked_add(n_u64)
+            .ok_or_else(|| format!("trust file {key} byte budget overflow"))?;
+        charge_budget(key, read_len, usage, budget)?;
+        hasher.update(&chunk[..n]);
+    }
     charge_budget(key, read_len, usage, budget)?;
 
     usage.files += 1;
     usage.bytes += read_len;
-    Ok((key.to_string(), hex_sha256(&content)))
+    Ok((key.to_string(), sha256_digest_hex(&hasher.finalize())))
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    sha256_digest_hex(&Sha256::digest(bytes))
 }
 
 #[cfg(test)]

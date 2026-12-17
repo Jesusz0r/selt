@@ -1,14 +1,14 @@
 //! Bounded Git tree walks, lookups, and state entry maps.
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Arc;
 
 use crate::util::{has_git_segment, is_safe_relative, oid_ext};
 use crate::{
-    BUDGET_MAX_FILE_BYTES, BUDGET_MAX_PATHS, PROMOTION_COMPONENT_MAX_BYTES,
-    PROMOTION_COPY_TREE_MAX_BYTES, PROMOTION_DIRECTORY_MAX_DEPTH,
-    PROMOTION_DIRECTORY_MAX_NAME_BYTES, PROMOTION_PATH_MAX_BYTES,
+    BUDGET_MAX_PATHS, PROMOTION_COMPONENT_MAX_BYTES, PROMOTION_COPY_TREE_MAX_BYTES,
+    PROMOTION_DIRECTORY_MAX_DEPTH, PROMOTION_DIRECTORY_MAX_NAME_BYTES, PROMOTION_PATH_MAX_BYTES,
 };
-use git2::{ObjectFormat, Oid, Repository};
+use git2::{ObjectFormat, Odb, Oid, Repository};
 
 use super::trees::FlatEntry;
 
@@ -67,14 +67,12 @@ impl GitTreeBudget {
     }
 }
 
-pub(crate) fn git_tree_object_bounded<'repo>(
+pub(crate) fn git_tree_object_bounded_with_odb<'repo>(
     repo: &'repo Repository,
+    odb: &Odb<'_>,
     tree_oid: Oid,
     budget: &mut GitTreeBudget,
 ) -> Result<git2::Tree<'repo>, String> {
-    let odb = repo
-        .odb()
-        .map_err(|error| format!("open Git object database failed: {error}"))?;
     let (size, kind) = odb
         .read_header(tree_oid)
         .map_err(|error| format!("read Git tree header failed: {error}"))?;
@@ -104,15 +102,23 @@ pub(crate) fn git_tree_object_bounded<'repo>(
         .map_err(|error| format!("read Git tree failed: {error}"))
 }
 
-pub(crate) fn git_blob_size_bounded(
-    repo: &Repository,
+pub(crate) fn git_tree_object_bounded<'repo>(
+    repo: &'repo Repository,
+    tree_oid: Oid,
+    budget: &mut GitTreeBudget,
+) -> Result<git2::Tree<'repo>, String> {
+    let odb = repo
+        .odb()
+        .map_err(|error| format!("open Git object database failed: {error}"))?;
+    git_tree_object_bounded_with_odb(repo, &odb, tree_oid, budget)
+}
+
+pub(crate) fn git_blob_size_bounded_with_odb(
+    odb: &Odb<'_>,
     oid: Oid,
     max_bytes: u64,
     field: &str,
 ) -> Result<u64, String> {
-    let odb = repo
-        .odb()
-        .map_err(|error| format!("open Git object database failed: {error}"))?;
     let (size, kind) = odb
         .read_header(oid)
         .map_err(|error| format!("read {field} header failed: {error}"))?;
@@ -126,21 +132,31 @@ pub(crate) fn git_blob_size_bounded(
     Ok(size)
 }
 
-/// Read one Git blob only after its ODB header has established a bounded
-/// logical size. The stream path keeps the destination allocation bounded in
-/// chunks; the libgit2 fallback is reached only for backends without read
-/// streams and is still protected by the header limit.
-pub(crate) fn git_blob_bytes_bounded(
+pub(crate) fn git_blob_size_bounded(
     repo: &Repository,
     oid: Oid,
     max_bytes: u64,
     field: &str,
+) -> Result<u64, String> {
+    let odb = repo
+        .odb()
+        .map_err(|error| format!("open Git object database failed: {error}"))?;
+    git_blob_size_bounded_with_odb(&odb, oid, max_bytes, field)
+}
+
+/// Read one Git blob only after its ODB header has established a bounded
+/// logical size. The stream path keeps the destination allocation bounded in
+/// chunks; the libgit2 fallback is reached only for backends without read
+/// streams and is still protected by the header limit.
+pub(crate) fn git_blob_bytes_bounded_with_odb(
+    repo: &Repository,
+    odb: &Odb<'_>,
+    oid: Oid,
+    max_bytes: u64,
+    field: &str,
 ) -> Result<Vec<u8>, String> {
-    let size = git_blob_size_bounded(repo, oid, max_bytes, field)?;
+    let size = git_blob_size_bounded_with_odb(odb, oid, max_bytes, field)?;
     let streamed = (|| -> Result<Option<Vec<u8>>, String> {
-        let odb = repo
-            .odb()
-            .map_err(|error| format!("open Git object database failed: {error}"))?;
         let Ok((mut reader, stream_size, stream_kind)) = odb.reader(oid) else {
             return Ok(None);
         };
@@ -188,6 +204,18 @@ pub(crate) fn git_blob_bytes_bounded(
     Ok(blob.content().to_vec())
 }
 
+pub(crate) fn git_blob_bytes_bounded(
+    repo: &Repository,
+    oid: Oid,
+    max_bytes: u64,
+    field: &str,
+) -> Result<Vec<u8>, String> {
+    let odb = repo
+        .odb()
+        .map_err(|error| format!("open Git object database failed: {error}"))?;
+    git_blob_bytes_bounded_with_odb(repo, &odb, oid, max_bytes, field)
+}
+
 pub(crate) fn git_tree_entry_path(prefix: &str, name: &str) -> Result<String, String> {
     if name.is_empty()
         || name == "."
@@ -215,18 +243,24 @@ pub(crate) fn git_tree_entry_path(prefix: &str, name: &str) -> Result<String, St
     Ok(path)
 }
 
-/// Walk a tree and collect every non-tree entry into a bounded flat map.
+/// Structurally walk a tree and collect every non-tree entry into a bounded
+/// flat map without reading individual blob headers from the ODB. Callers that
+/// read or materialize blobs enforce per-blob and aggregate byte limits via
+/// `git_blob_size_bounded_with_odb` / `git_blob_bytes_bounded_with_odb`.
 pub(crate) fn collect_tree_map(
     repo: &Repository,
     tree_oid: Oid,
 ) -> Result<HashMap<String, FlatEntry>, String> {
+    let odb = repo
+        .odb()
+        .map_err(|error| format!("open Git object database failed: {error}"))?;
     let mut out = HashMap::new();
     let mut budget = GitTreeBudget::new();
     let mut stack: Vec<(Oid, String, usize)> =
         Vec::with_capacity(PROMOTION_DIRECTORY_MAX_DEPTH + 1);
     stack.push((tree_oid, String::new(), 0));
     while let Some((current_oid, current_prefix, depth)) = stack.pop() {
-        let tree = git_tree_object_bounded(repo, current_oid, &mut budget)?;
+        let tree = git_tree_object_bounded_with_odb(repo, &odb, current_oid, &mut budget)?;
         for entry in tree.iter() {
             budget.charge_entry()?;
             let name = entry.name().map_err(|error| error.to_string())?;
@@ -252,18 +286,10 @@ pub(crate) fn collect_tree_map(
                 }
                 git2::ObjectType::Blob => {
                     let mode = entry.filemode() as u32;
-                    let max_blob = match mode {
-                        0o100644 | 0o100755 => BUDGET_MAX_FILE_BYTES,
-                        0o120000 => PROMOTION_PATH_MAX_BYTES as u64,
+                    match mode {
+                        0o100644 | 0o100755 | 0o120000 => {}
                         _ => return Err(format!("Git state entry {path} has an unsupported mode")),
-                    };
-                    let size = git_blob_size_bounded(
-                        repo,
-                        entry.id(),
-                        max_blob,
-                        &format!("Git state blob {path}"),
-                    )?;
-                    budget.charge_bytes(size)?;
+                    }
                     out.insert(path, (mode, entry.id()));
                 }
                 _ => {
@@ -288,14 +314,14 @@ pub(crate) fn resolve_tree(repo: &Repository, commit: Oid) -> Result<Oid, String
         .ok_or_else(|| "state is not a commit".to_string())
 }
 
-/// The flat entry map of a state commit.
+/// The cached flat entry map of a state commit.
 pub(crate) fn state_entries(
     repo: &Repository,
     state_commit: &str,
-) -> Result<HashMap<String, FlatEntry>, String> {
+) -> Result<Arc<HashMap<String, FlatEntry>>, String> {
     let commit = oid_ext(repo, state_commit)?;
     let tree = resolve_tree(repo, commit)?;
-    collect_tree_map(repo, tree)
+    super::tree_cache::collect_tree_map_cached(repo, tree)
 }
 
 #[derive(Clone, Copy)]
@@ -322,8 +348,11 @@ pub(crate) fn tree_lookup(
     if rel.len() > PROMOTION_PATH_MAX_BYTES {
         return Err("Git tree lookup path exceeds its bounded path budget".to_string());
     }
+    let odb = repo
+        .odb()
+        .map_err(|error| format!("open Git object database failed: {error}"))?;
     let mut budget = GitTreeBudget::new();
-    let mut current = git_tree_object_bounded(repo, tree_oid, &mut budget)?;
+    let mut current = git_tree_object_bounded_with_odb(repo, &odb, tree_oid, &mut budget)?;
     let mut parts = rel.split('/').peekable();
     let mut depth = 0usize;
     while let Some(part) = parts.next() {
@@ -363,7 +392,7 @@ pub(crate) fn tree_lookup(
         if found.2 != Some(git2::ObjectType::Tree) || found.1 != 0o040000 {
             return Ok(None);
         }
-        current = git_tree_object_bounded(repo, found.0, &mut budget)?;
+        current = git_tree_object_bounded_with_odb(repo, &odb, found.0, &mut budget)?;
     }
     Ok(None)
 }

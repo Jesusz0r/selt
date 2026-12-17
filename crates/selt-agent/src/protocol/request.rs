@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::cache::{
-    build_cached_prefix, count_anthropic_cache_markers, stamp_history_cache,
+    build_cached_prefix, count_anthropic_cache_markers, stamp_history_cache_with_budget,
     stamp_responses_cache_breakpoints,
 };
 use crate::cache_policy::CacheIdentity;
@@ -15,7 +15,10 @@ use crate::models::{
     opus45_composes_effort,
 };
 use crate::projection::WireMessage;
-use crate::providers::{ProviderId, ProviderProtocol};
+use crate::providers::{
+    ProviderId, ProviderProtocol, model_leaf, model_looks_claude, model_looks_gemini,
+    model_looks_openai,
+};
 use crate::session::MessageRole;
 
 #[derive(Debug, Clone)]
@@ -51,15 +54,67 @@ pub fn build_request_body(params: &TurnRequestParams<'_>) -> Value {
     }
 }
 
+fn sanitize_anthropic_content(role: MessageRole, content: &Value) -> Option<Value> {
+    if role != MessageRole::Assistant {
+        return Some(content.clone());
+    }
+    let Some(blocks) = content.as_array() else {
+        return Some(content.clone());
+    };
+    let mut kept = Vec::with_capacity(blocks.len());
+    let mut unsigned_thinking_texts: Vec<String> = Vec::new();
+    for block in blocks {
+        let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "thinking" {
+            // Drop OpenAI Responses reasoning items (carrying `reasoning_id`) to prevent
+            // cross-provider encrypted_content leakage into Anthropic `signature`.
+            let is_openai_responses_reasoning = block
+                .get("reasoning_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if is_openai_responses_reasoning {
+                continue;
+            }
+            let has_sig = block
+                .get("signature")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if has_sig {
+                kept.push(block.clone());
+            } else if let Some(text) = block
+                .get("thinking")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                unsigned_thinking_texts.push(text.to_string());
+            }
+        } else {
+            // Preserve signed thinking, redacted_thinking, text, tool_use, server blocks, etc.
+            kept.push(block.clone());
+        }
+    }
+    if kept.is_empty() {
+        if unsigned_thinking_texts.is_empty() {
+            return None;
+        }
+        kept.push(json!({
+            "type": "text",
+            "text": unsigned_thinking_texts.join("\n"),
+        }));
+    }
+    Some(Value::Array(kept))
+}
+
 fn build_anthropic_body(params: &TurnRequestParams<'_>) -> Value {
     let raw_messages: Vec<Value> = params
         .messages
         .iter()
-        .map(|m| {
-            json!({
+        .filter_map(|m| {
+            let content = sanitize_anthropic_content(m.role, &m.content)?;
+            Some(json!({
                 "role": match m.role { MessageRole::User => "user", MessageRole::Assistant => "assistant" },
-                "content": m.content,
-            })
+                "content": content,
+            }))
         })
         .collect();
     let (system_blocks, mut tools_blocks) = if params.anthropic_cache_markers {
@@ -78,10 +133,14 @@ fn build_anthropic_body(params: &TurnRequestParams<'_>) -> Value {
             "max_uses": 5,
         }));
     }
-    let messages = if params.anthropic_cache_markers
-        && count_anthropic_cache_markers(&system_blocks, &tools_blocks, &raw_messages) < 4
-    {
-        stamp_history_cache(&raw_messages)
+    let messages = if params.anthropic_cache_markers {
+        let used = count_anthropic_cache_markers(&system_blocks, &tools_blocks, &raw_messages);
+        let remaining = 4usize.saturating_sub(used);
+        if remaining > 0 {
+            stamp_history_cache_with_budget(&raw_messages, remaining)
+        } else {
+            raw_messages
+        }
     } else {
         raw_messages
     };
@@ -113,12 +172,19 @@ fn build_anthropic_body(params: &TurnRequestParams<'_>) -> Value {
             }
             ClaudeThinkingApi::Budget => {
                 if let Some(budget) = claude_budget_tokens(params.effort) {
+                    let effective_max_tokens = params.max_tokens.max(budget.saturating_add(4_096));
+                    obj.insert("max_tokens".into(), json!(effective_max_tokens));
                     obj.insert(
                         "thinking".into(),
                         json!({ "type": "enabled", "budget_tokens": budget }),
                     );
                     if opus45_composes_effort(params.model) {
-                        obj.insert("output_config".into(), json!({ "effort": wire_effort }));
+                        let opus45_effort = match params.effort {
+                            EffortLevel::Minimal => "low",
+                            EffortLevel::XHigh | EffortLevel::Max => "high",
+                            other => other.as_str(),
+                        };
+                        obj.insert("output_config".into(), json!({ "effort": opus45_effort }));
                     }
                 }
             }
@@ -165,7 +231,8 @@ fn build_responses_body(params: &TurnRequestParams<'_>) -> Value {
     let use_developer_item = matches!(
         params.provider,
         ProviderId::OpenAi | ProviderId::OpenAiCodex
-    ) || params.protocol == ProviderProtocol::OpenAiCodexResponses;
+    ) || params.protocol == ProviderProtocol::OpenAiCodexResponses
+        || (params.provider == ProviderId::OpenRouter && params.prompt_cache_breakpoints);
     let mut input = Vec::new();
     if use_developer_item {
         input.push(json!({
@@ -190,9 +257,15 @@ fn build_responses_body(params: &TurnRequestParams<'_>) -> Value {
                     let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
                     match ty {
                         "thinking" => {
+                            // Only replay thinking blocks carrying OpenAI Responses provenance (`reasoning_id`)
+                            // so Anthropic/Google thinking signatures never leak into Responses `reasoning` items.
                             if role == "assistant"
                                 && let Some(encrypted) = block
                                     .get("signature")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                && let Some(id) = block
+                                    .get("reasoning_id")
                                     .and_then(Value::as_str)
                                     .filter(|s| !s.is_empty())
                             {
@@ -206,15 +279,9 @@ fn build_responses_body(params: &TurnRequestParams<'_>) -> Value {
                                 };
                                 let mut reasoning = serde_json::Map::new();
                                 reasoning.insert("type".into(), json!("reasoning"));
+                                reasoning.insert("id".into(), json!(id));
                                 reasoning.insert("encrypted_content".into(), json!(encrypted));
                                 reasoning.insert("summary".into(), Value::Array(summary));
-                                if let Some(id) = block
-                                    .get("reasoning_id")
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    reasoning.insert("id".into(), json!(id));
-                                }
                                 input.push(Value::Object(reasoning));
                             }
                         }
@@ -275,9 +342,11 @@ fn build_responses_body(params: &TurnRequestParams<'_>) -> Value {
         }
     }
 
-    if params.prompt_cache_breakpoints {
-        stamp_responses_cache_breakpoints(&mut input, 4);
-    }
+    let stamped_breakpoints = if params.prompt_cache_breakpoints {
+        stamp_responses_cache_breakpoints(&mut input, 4)
+    } else {
+        0
+    };
 
     let tools: Vec<Value> = params
         .tools
@@ -303,7 +372,9 @@ fn build_responses_body(params: &TurnRequestParams<'_>) -> Value {
         obj.insert("tool_choice".into(), json!("auto"));
         obj.insert("parallel_tool_calls".into(), json!(true));
     }
-    if include_encrypted_reasoning(params.provider, params.model) {
+    let reasoning_disabled =
+        params.effort_control == EffortControl::Explicit && params.effort == EffortLevel::Off;
+    if include_encrypted_reasoning(params.provider, params.model) && !reasoning_disabled {
         obj.insert("include".into(), json!(["reasoning.encrypted_content"]));
     }
     if params.protocol == ProviderProtocol::OpenAiCodexResponses {
@@ -324,7 +395,7 @@ fn build_responses_body(params: &TurnRequestParams<'_>) -> Value {
             obj.insert("prompt_cache_key".into(), json!(k));
         }
     }
-    if params.prompt_cache_options {
+    if params.prompt_cache_options && params.prompt_cache_breakpoints && stamped_breakpoints > 0 {
         obj.insert("prompt_cache_options".into(), json!({ "mode": "explicit" }));
     }
     if params.effort_control == EffortControl::Explicit {
@@ -340,13 +411,47 @@ fn build_responses_body(params: &TurnRequestParams<'_>) -> Value {
     Value::Object(obj)
 }
 
+fn is_tool_result_user_msg(msg: &WireMessage) -> bool {
+    msg.role == MessageRole::User
+        && msg.content.as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        })
+}
+
+fn completions_accepts_reasoning_content(provider: ProviderId, model: &str) -> bool {
+    if !matches!(
+        provider,
+        ProviderId::OpenCodeGo | ProviderId::OpenCodeZen | ProviderId::OpenRouter
+    ) {
+        return false;
+    }
+    let leaf = model_leaf(model).to_ascii_lowercase();
+    if model_looks_openai(&leaf) || model_looks_gemini(&leaf) || model_looks_claude(&leaf) {
+        return false;
+    }
+    leaf.contains("deepseek")
+        || leaf.contains("glm")
+        || leaf.contains("kimi")
+        || leaf.contains("qwen")
+        || leaf.contains("qwq")
+}
+
 fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
+    let allow_reasoning_content =
+        completions_accepts_reasoning_content(params.provider, params.model);
+    let latest_user_prompt_idx = params
+        .messages
+        .iter()
+        .rposition(|m| m.role == MessageRole::User && !is_tool_result_user_msg(m));
     let mut messages = vec![json!({ "role": "system", "content": params.system })];
-    for m in params.messages {
+    for (msg_idx, m) in params.messages.iter().enumerate() {
         let role = match m.role {
             MessageRole::User => "user",
             MessageRole::Assistant => "assistant",
         };
+        let keep_reasoning = latest_user_prompt_idx.is_none_or(|prompt_idx| msg_idx > prompt_idx);
         match &m.content {
             Value::String(s) => messages.push(json!({ "role": role, "content": s })),
             Value::Array(blocks) => {
@@ -359,6 +464,8 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
                     match block.get("type").and_then(Value::as_str).unwrap_or("") {
                         "thinking" => {
                             if role == "assistant"
+                                && allow_reasoning_content
+                                && keep_reasoning
                                 && let Some(t) = block.get("thinking").and_then(Value::as_str)
                                 && !t.is_empty()
                             {
@@ -450,6 +557,13 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
                     parts.extend(image_parts);
                     messages.push(json!({ "role": role, "content": parts }));
                 } else {
+                    if role == "assistant"
+                        && text_parts.is_empty()
+                        && tool_calls.is_empty()
+                        && reasoning_parts.is_empty()
+                    {
+                        continue;
+                    }
                     let mut msg = json!({
                         "role": role,
                         "content": if text_parts.is_empty() { Value::Null } else { json!(text_parts.join("\n")) },
@@ -510,13 +624,11 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
     if params.effort_control == EffortControl::Explicit && params.effort != EffortLevel::Off {
         if params.provider == ProviderId::Google {
             obj.insert(
-                "extra_body".into(),
+                "google".into(),
                 json!({
-                    "google": {
-                        "thinking_config": {
-                            "thinking_level": params.effort.as_str(),
-                            "include_thoughts": true,
-                        }
+                    "thinking_config": {
+                        "thinking_level": params.effort.as_str(),
+                        "include_thoughts": true,
                     }
                 }),
             );
@@ -755,5 +867,540 @@ mod tests {
             prompt_cache_breakpoints: false,
         });
         assert_eq!(without_search["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn anthropic_budget_enforces_max_tokens_and_clamps_opus45_effort() {
+        let msgs = vec![WireMessage {
+            role: MessageRole::User,
+            content: json!("hi"),
+        }];
+        let base = TurnRequestParams {
+            provider: ProviderId::Anthropic,
+            protocol: ProviderProtocol::AnthropicMessages,
+            model: "claude-opus-4-5",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 4_096,
+            effort: EffortLevel::XHigh,
+            effort_control: EffortControl::Explicit,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        };
+        let xhigh = build_request_body(&base);
+        assert_eq!(xhigh["thinking"]["budget_tokens"], 16_384);
+        assert_eq!(xhigh["max_tokens"], 16_384 + 4_096);
+        assert_eq!(xhigh["output_config"]["effort"], "high");
+
+        let mut max_params = base.clone();
+        max_params.effort = EffortLevel::Max;
+        let max_body = build_request_body(&max_params);
+        assert_eq!(max_body["output_config"]["effort"], "high");
+    }
+
+    #[test]
+    fn per_protocol_thinking_handling_matches_wire_contracts() {
+        let msgs = vec![
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("prompt 1"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "old unsigned" },
+                    { "type": "thinking", "thinking": "signed", "signature": "sig_1" },
+                    { "type": "thinking", "thinking": "oai", "signature": "enc_oai_1", "reasoning_id": "rs_1" },
+                    { "type": "redacted_thinking", "data": "enc_redacted" },
+                    { "type": "text", "text": "answer 1" },
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("prompt 2"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "only unsigned" },
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("prompt 3"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "active tool thought" },
+                    { "type": "tool_use", "id": "tc_1", "name": "read_file", "input": {} },
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!([
+                    { "type": "tool_result", "tool_use_id": "tc_1", "content": "ok" },
+                    { "type": "text", "text": "[meter]" },
+                ]),
+            },
+        ];
+
+        // Anthropic: keeps signed + redacted_thinking, drops unsigned unless message would be empty.
+        let anth = build_request_body(&TurnRequestParams {
+            provider: ProviderId::Anthropic,
+            protocol: ProviderProtocol::AnthropicMessages,
+            model: "claude-sonnet-5",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 4096,
+            effort: EffortLevel::Medium,
+            effort_control: EffortControl::ProviderDefault,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        let a1 = anth["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(a1.len(), 3);
+        assert_eq!(a1[0]["type"], "thinking");
+        assert_eq!(a1[0]["signature"], "sig_1");
+        assert_eq!(a1[1]["type"], "redacted_thinking");
+        assert_eq!(a1[2]["type"], "text");
+        let a3 = anth["messages"][3]["content"].as_array().unwrap();
+        assert_eq!(a3.len(), 1);
+        assert_eq!(a3[0]["type"], "text");
+        assert_eq!(a3[0]["text"], "only unsigned");
+
+        // OpenAI Responses: keeps only reasoning_id-backed thinking as reasoning, drops Anthropic signatures and unsigned.
+        let resp = build_request_body(&TurnRequestParams {
+            provider: ProviderId::OpenAi,
+            protocol: ProviderProtocol::OpenAiResponses,
+            model: "gpt-6-sol",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 4096,
+            effort: EffortLevel::Medium,
+            effort_control: EffortControl::ProviderDefault,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        let resp_str = resp["input"].to_string();
+        assert!(resp_str.contains("enc_oai_1"));
+        assert!(resp_str.contains("rs_1"));
+        assert!(!resp_str.contains("sig_1"));
+        assert!(!resp_str.contains("only unsigned"));
+        assert!(!resp_str.contains("old unsigned"));
+
+        // OpenAI Completions: emits reasoning_content only after latest non-tool-result user prompt
+        // and omits empty assistant messages (prompt 2's thinking-only assistant is dropped).
+        let comp = build_request_body(&TurnRequestParams {
+            provider: ProviderId::OpenCodeGo,
+            protocol: ProviderProtocol::OpenAiCompletions,
+            model: "glm-5.4",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 4096,
+            effort: EffortLevel::Medium,
+            effort_control: EffortControl::ProviderDefault,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        let cmsgs = comp["messages"].as_array().unwrap();
+        // Earlier assistant message omits reasoning_content.
+        assert!(cmsgs[2].get("reasoning_content").is_none());
+        // Empty thinking-only assistant message after prompt 2 was omitted, so cmsgs[4] is prompt 3.
+        assert_eq!(cmsgs[4]["role"], "user");
+        assert_eq!(cmsgs[4]["content"], "prompt 3");
+        // Active trailing tool-call assistant message preserves reasoning_content.
+        assert_eq!(cmsgs[5]["reasoning_content"], "active tool thought");
+    }
+
+    #[test]
+    fn gemini_completions_emits_top_level_google_thinking_config() {
+        let msgs = vec![WireMessage {
+            role: MessageRole::User,
+            content: json!("hi"),
+        }];
+        let body = build_request_body(&TurnRequestParams {
+            provider: ProviderId::Google,
+            protocol: ProviderProtocol::OpenAiCompletions,
+            model: "gemini-4-neon",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 2048,
+            effort: EffortLevel::XHigh,
+            effort_control: EffortControl::Explicit,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        assert!(body.get("extra_body").is_none());
+        assert_eq!(body["google"]["thinking_config"]["thinking_level"], "xhigh");
+        assert_eq!(body["google"]["thinking_config"]["include_thoughts"], true);
+    }
+
+    #[test]
+    fn anthropic_fourth_breakpoint_and_openrouter_developer_breakpoints_and_include_gating() {
+        let msgs = vec![
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("turn 1"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "tool_use", "id": "t1", "name": "read_file", "input": {} }
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!([
+                    { "type": "tool_result", "tool_use_id": "t1", "content": "res1" }
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "text", "text": "done 1" }
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("<working-set>\nopen: a.rs\n</working-set>"),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("turn 2"),
+            },
+        ];
+        let tools = vec![json!({
+            "name": "read_file",
+            "description": "Read",
+            "input_schema": { "type": "object" },
+        })];
+        let anth = build_request_body(&TurnRequestParams {
+            provider: ProviderId::Anthropic,
+            protocol: ProviderProtocol::AnthropicMessages,
+            model: "claude-sonnet-5",
+            system: "sys",
+            messages: &msgs,
+            tools: &tools,
+            max_tokens: 4096,
+            effort: EffortLevel::Medium,
+            effort_control: EffortControl::Explicit,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: true,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        assert_eq!(
+            count_anthropic_cache_markers(
+                anth["system"].as_array().unwrap(),
+                anth["tools"].as_array().unwrap(),
+                anth["messages"].as_array().unwrap(),
+            ),
+            4
+        );
+        // Penultimate durable turn (idx 2 tool_result, skipping overlay at idx 4) and newest (idx 5) are stamped.
+        assert!(
+            anth["messages"][2]["content"][0]
+                .get("cache_control")
+                .is_some()
+        );
+        assert!(anth["messages"][4]["content"].is_string());
+        assert!(
+            anth["messages"][5]["content"][0]
+                .get("cache_control")
+                .is_some()
+        );
+
+        // OpenRouter Responses with breakpoints uses developer item and stamps function_call_output too.
+        let or_claude = build_request_body(&TurnRequestParams {
+            provider: ProviderId::OpenRouter,
+            protocol: ProviderProtocol::OpenAiResponses,
+            model: "anthropic/claude-sonnet-5",
+            system: "zone1 system",
+            messages: &msgs[..3],
+            tools: &[],
+            max_tokens: 4096,
+            effort: EffortLevel::Medium,
+            effort_control: EffortControl::Explicit,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: true,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: true,
+        });
+        assert!(or_claude.get("instructions").is_none());
+        assert!(or_claude.get("include").is_none());
+        let input = or_claude["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(
+            input[0]["content"][0]["prompt_cache_breakpoint"],
+            json!({ "mode": "explicit" })
+        );
+        assert_eq!(input.last().unwrap()["type"], "function_call_output");
+        assert!(
+            input
+                .last()
+                .unwrap()
+                .get("prompt_cache_breakpoint")
+                .is_none()
+        );
+        assert_eq!(
+            input.last().unwrap()["output"],
+            json!([{
+                "type": "input_text",
+                "text": "res1",
+                "prompt_cache_breakpoint": { "mode": "explicit" }
+            }])
+        );
+
+        // OpenAI Responses with EffortLevel::Off omits include: ["reasoning.encrypted_content"].
+        let off_body = build_request_body(&TurnRequestParams {
+            provider: ProviderId::OpenAi,
+            protocol: ProviderProtocol::OpenAiResponses,
+            model: "gpt-6-sol",
+            system: "sys",
+            messages: &msgs[..1],
+            tools: &[],
+            max_tokens: 4096,
+            effort: EffortLevel::Off,
+            effort_control: EffortControl::Explicit,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        assert!(off_body.get("include").is_none());
+    }
+
+    #[test]
+    fn completions_gates_reasoning_content_to_deepseek_dialect_and_excludes_google_openai_copilot()
+    {
+        let msgs = vec![
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("run tool"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "internal plan" },
+                    { "type": "tool_use", "id": "tc_1", "name": "read_file", "input": {} },
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!([
+                    { "type": "tool_result", "tool_use_id": "tc_1", "content": "ok" },
+                ]),
+            },
+        ];
+
+        for (provider, model) in [
+            (ProviderId::Google, "gemini-4-neon"),
+            (ProviderId::GithubCopilot, "gpt-6.1-terra"),
+            (ProviderId::GithubCopilot, "deepseek-r1"),
+            (ProviderId::OpenAi, "gpt-4o"),
+            (ProviderId::OpenRouter, "openai/gpt-5.4"),
+            (ProviderId::OpenRouter, "google/gemini-3-pro"),
+            (ProviderId::OpenRouter, "anthropic/claude-sonnet-5"),
+        ] {
+            let body = build_request_body(&TurnRequestParams {
+                provider,
+                protocol: ProviderProtocol::OpenAiCompletions,
+                model,
+                system: "sys",
+                messages: &msgs,
+                tools: &[],
+                max_tokens: 2048,
+                effort: EffortLevel::Medium,
+                effort_control: EffortControl::ProviderDefault,
+                session_id: "s1",
+                include_anthropic_web_search: false,
+                read_only: false,
+                cache_identity: None,
+                anthropic_cache_markers: false,
+                prompt_cache_key: false,
+                prompt_cache_options: false,
+                prompt_cache_breakpoints: false,
+            });
+            assert!(
+                body["messages"][2].get("reasoning_content").is_none(),
+                "must NOT emit reasoning_content for {:?}/{}",
+                provider,
+                model
+            );
+        }
+
+        for (provider, model) in [
+            (ProviderId::OpenCodeGo, "glm-5.4"),
+            (ProviderId::OpenCodeZen, "kimi-k2-thinking"),
+            (ProviderId::OpenRouter, "deepseek/deepseek-r1"),
+            (ProviderId::OpenRouter, "qwen/qwen3-235b-thinking"),
+        ] {
+            let body = build_request_body(&TurnRequestParams {
+                provider,
+                protocol: ProviderProtocol::OpenAiCompletions,
+                model,
+                system: "sys",
+                messages: &msgs,
+                tools: &[],
+                max_tokens: 2048,
+                effort: EffortLevel::Medium,
+                effort_control: EffortControl::ProviderDefault,
+                session_id: "s1",
+                include_anthropic_web_search: false,
+                read_only: false,
+                cache_identity: None,
+                anthropic_cache_markers: false,
+                prompt_cache_key: false,
+                prompt_cache_options: false,
+                prompt_cache_breakpoints: false,
+            });
+            assert_eq!(
+                body["messages"][2]["reasoning_content"],
+                json!("internal plan"),
+                "must emit reasoning_content for {:?}/{}",
+                provider,
+                model
+            );
+        }
+    }
+
+    #[test]
+    fn responses_never_emits_orphaned_explicit_prompt_cache_options() {
+        let msgs = vec![WireMessage {
+            role: MessageRole::User,
+            content: json!("hi"),
+        }];
+        let base = TurnRequestParams {
+            provider: ProviderId::OpenAi,
+            protocol: ProviderProtocol::OpenAiResponses,
+            model: "gpt-5.6-sol",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 1024,
+            effort: EffortLevel::Medium,
+            effort_control: EffortControl::ProviderDefault,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: true,
+            prompt_cache_breakpoints: false,
+        };
+        let without_bp = build_request_body(&base);
+        assert!(without_bp.get("prompt_cache_options").is_none());
+
+        let with_bp = build_request_body(&TurnRequestParams {
+            prompt_cache_breakpoints: true,
+            ..base.clone()
+        });
+        assert_eq!(with_bp["prompt_cache_options"]["mode"], "explicit");
+
+        // Even with both flags enabled, if 0 breakpoints were actually stamped, omit options.
+        let empty_msgs: Vec<WireMessage> = Vec::new();
+        let nothing_stampable = build_request_body(&TurnRequestParams {
+            system: "",
+            messages: &empty_msgs,
+            prompt_cache_breakpoints: true,
+            ..base
+        });
+        assert!(nothing_stampable.get("prompt_cache_options").is_none());
+    }
+
+    #[test]
+    fn anthropic_omits_empty_assistant_messages_after_sanitization() {
+        let msgs = vec![
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("hi"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "", "signature": "enc_oai", "reasoning_id": "rs_only" }
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("next"),
+            },
+        ];
+        let body = build_request_body(&TurnRequestParams {
+            provider: ProviderId::Anthropic,
+            protocol: ProviderProtocol::AnthropicMessages,
+            model: "claude-sonnet-5",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 1024,
+            effort: EffortLevel::Medium,
+            effort_control: EffortControl::ProviderDefault,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        let arr = body["messages"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["role"], "user");
+        assert_eq!(arr[1]["role"], "user");
     }
 }

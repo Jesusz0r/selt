@@ -71,6 +71,10 @@ pub struct CliResponseEnvelope {
     pub data: Option<Value>,
 }
 
+pub fn is_preview_available() -> bool {
+    discover_cli_target().is_some()
+}
+
 pub fn discover_cli_target() -> Option<CliDiscoveryTarget> {
     let sock = std::env::var("SELT_CLI_SOCK").ok()?;
     let tok = std::env::var("SELT_CLI_TOKEN").ok()?;
@@ -479,6 +483,9 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Ok(c) => c,
         Err(err) => return ToolExecResult::refused(format!("error: {err}")),
     };
+    let Some(target) = discover_cli_target() else {
+        return ToolExecResult::err("error: Web Preview is unavailable outside Selt desktop");
+    };
     let action = cmd
         .get("action")
         .and_then(Value::as_str)
@@ -499,6 +506,26 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     } else {
         None
     };
+    if matches!(action.as_str(), "fill" | "type")
+        && cmd
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("{{secret:"))
+        && ctx.permission_mode != AgentPermissionMode::Always
+    {
+        let selector = cmd.get("selector").and_then(Value::as_str).unwrap_or("?");
+        let approved = ctx.approve_bash.as_ref().is_some_and(|hook| {
+            hook(
+                &format!("secret {action}_preview -> {selector}"),
+                "injects a vaulted secret handle into a Web Preview input",
+            )
+        });
+        if !approved {
+            return ToolExecResult::refused(
+                "error: injecting a vaulted secret into Web Preview requires approval",
+            );
+        }
+    }
     if let Some(origin) = origin_to_gate
         && ctx.permission_mode != AgentPermissionMode::Always
     {
@@ -533,9 +560,6 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         }
     }
 
-    let Some(target) = discover_cli_target() else {
-        return ToolExecResult::err("error: Web Preview is unavailable outside Selt desktop");
-    };
     let timeout = if action == "handoff" {
         Duration::from_secs(300)
     } else {
@@ -575,7 +599,7 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 .message
                 .or_else(|| {
                     resp.data
-                        .map(|d| serde_json::to_string_pretty(&d).unwrap_or_default())
+                        .map(|d| serde_json::to_string(&d).unwrap_or_default())
                 })
                 .unwrap_or_else(|| "ok".to_string());
             let bounded = bound_preview_output(&raw_text);

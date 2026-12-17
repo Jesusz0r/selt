@@ -639,14 +639,41 @@ fn is_restricted_ipv6(ip: Ipv6Addr) -> bool {
         return true;
     }
     let segs = ip.segments();
+    // Unique local fc00::/7
     if (segs[0] & 0xfe00) == 0xfc00 {
         return true;
     }
+    // Link-local fe80::/10
     if (segs[0] & 0xffc0) == 0xfe80 {
         return true;
     }
+    // Deprecated site-local fec0::/10 (RFC 3879)
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // 6to4 prefix 2002::/16 (embeds IPv4 address)
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    // Teredo tunneling prefix 2001::/32 (embeds obfuscated IPv4)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
+    // IPv4-mapped ::ffff:0:0/96
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_restricted_ipv4(v4);
+    }
+    // Deprecated IPv4-compatible ::/96
+    if ip.to_ipv4().is_some() {
+        return true;
+    }
+    // RFC 2765 SIIT IPv4-translated prefix ::ffff:0:0:0/96
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        return true;
+    }
+    // RFC 8215 Local-Use NAT64 prefix 64:ff9b:1::/48
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return true;
     }
     // RFC 6052 NAT64 well-known prefix 64:ff9b::/96
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|&s| s == 0) {
@@ -736,73 +763,86 @@ fn looks_like_bare_local_host(value: &str) -> bool {
     norm == "0.0.0.0" || is_localhost_preview_hostname(&norm)
 }
 
-fn parse_authority(authority: &str) -> Result<(String, Option<u16>), String> {
+fn is_valid_hostname_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_port(port_str: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid port in preview URL".to_string());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "Invalid port in preview URL".to_string())?;
+    if port == 0 {
+        return Err("Invalid port in preview URL".to_string());
+    }
+    Ok(port)
+}
+
+pub(crate) fn parse_authority(authority: &str) -> Result<(String, Option<u16>), String> {
+    const INVALID_URL: &str =
+        "Enter a valid URL, for example http://localhost:3000 or https://example.com";
+
     if authority.is_empty() {
-        return Err(
-            "Enter a valid URL, for example http://localhost:3000 or https://example.com"
-                .to_string(),
-        );
+        return Err(INVALID_URL.to_string());
     }
     if authority.contains('@') {
         return Err("URL credentials are not allowed".to_string());
     }
+    if authority.contains('\\')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(INVALID_URL.to_string());
+    }
     if authority.starts_with('[') {
         let Some(end_bracket) = authority.find(']') else {
-            return Err(
-                "Enter a valid URL, for example http://localhost:3000 or https://example.com"
-                    .to_string(),
-            );
+            return Err(INVALID_URL.to_string());
         };
-        let host = &authority[..=end_bracket];
+        let inner = &authority[1..end_bracket];
         let rest = &authority[end_bracket + 1..];
-        let norm_inner = normalize_hostname(host);
-        if norm_inner.parse::<Ipv6Addr>().is_err() {
-            return Err(
-                "Enter a valid URL, for example http://localhost:3000 or https://example.com"
-                    .to_string(),
-            );
-        }
+        let Ok(v6) = inner.parse::<Ipv6Addr>() else {
+            return Err(INVALID_URL.to_string());
+        };
         let port = if rest.is_empty() {
             None
         } else if let Some(port_str) = rest.strip_prefix(':') {
-            let p: u16 = port_str
-                .parse()
-                .map_err(|_| "Invalid port in preview URL".to_string())?;
-            if p == 0 {
-                return Err("Invalid port in preview URL".to_string());
-            }
-            Some(p)
+            Some(parse_port(port_str)?)
         } else {
-            return Err(
-                "Enter a valid URL, for example http://localhost:3000 or https://example.com"
-                    .to_string(),
-            );
+            return Err(INVALID_URL.to_string());
         };
-        return Ok((format!("[{norm_inner}]"), port));
+        return Ok((format!("[{v6}]"), port));
     }
 
-    if let Some((host_raw, port_str)) = authority.rsplit_once(':') {
-        if host_raw.contains(':') {
+    if authority.contains('[') || authority.contains(']') {
+        return Err(INVALID_URL.to_string());
+    }
+
+    let (host_raw, port) = if let Some((host_part, port_str)) = authority.rsplit_once(':') {
+        if host_part.contains(':') {
             return Err("Invalid IPv6 host in preview URL".to_string());
         }
-        let port: u16 = port_str
-            .parse()
-            .map_err(|_| "Invalid port in preview URL".to_string())?;
-        if port == 0 {
-            return Err("Invalid port in preview URL".to_string());
-        }
-        let host = normalize_hostname(host_raw);
-        if host.is_empty() {
-            return Err("Preview URL host is not allowed".to_string());
-        }
-        Ok((host, Some(port)))
+        (host_part, Some(parse_port(port_str)?))
     } else {
-        let host = normalize_hostname(authority);
-        if host.is_empty() {
-            return Err("Preview URL host is not allowed".to_string());
-        }
-        Ok((host, None))
+        (authority, None)
+    };
+
+    let host_trimmed = host_raw.strip_suffix('.').unwrap_or(host_raw);
+    if host_trimmed.is_empty()
+        || host_trimmed.len() > 253
+        || !host_trimmed.split('.').all(is_valid_hostname_label)
+    {
+        return Err(INVALID_URL.to_string());
     }
+    Ok((host_trimmed.to_ascii_lowercase(), port))
 }
 
 pub fn normalize_preview_url(raw: &str) -> Result<NormalizedPreviewUrl, String> {
@@ -982,19 +1022,7 @@ pub fn sanitize_preview_url_for_prompt(raw: &str) -> String {
     sanitize_preview_text(&cleaned, MAX_PREVIEW_TEXT_CHARS)
 }
 
-pub fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
-    if max_bytes == 0 || raw.is_empty() {
-        return String::new();
-    }
-    if raw.len() <= max_bytes {
-        return raw.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    raw[..end].to_string()
-}
+pub use crate::truncate_utf8 as truncate_utf8_bytes;
 
 pub fn format_preview_error_line(
     source: PreviewErrorSource,
@@ -1199,6 +1227,31 @@ mod tests {
         assert!(normalize_preview_url("https://127.1/").is_err());
         assert!(normalize_preview_url("https://0177.0.0.1/").is_err());
         assert!(normalize_preview_url("https://017700000001/").is_err());
+        // Backslash and whitespace SSRF bypass attempts must be rejected.
+        assert!(normalize_preview_url(r"https://169.254.169.254\latest").is_err());
+        assert!(normalize_preview_url(r"https://10.0.0.1\admin").is_err());
+        assert!(normalize_preview_url("https://169.254.169.254 /latest").is_err());
+        assert!(normalize_preview_url("https://exa mple.com/").is_err());
+        assert!(normalize_preview_url("https://example.com..").is_err());
+        assert!(normalize_preview_url("https://-bad.example.com/").is_err());
+        assert!(normalize_preview_url("https://example.com:+443/").is_err());
+        // IPv6 transition, compatible, and site-local ranges must be blocked.
+        assert!(normalize_preview_url("https://[::169.254.169.254]/").is_err());
+        assert!(normalize_preview_url("https://[::127.0.0.1]/").is_err());
+        assert!(normalize_preview_url("https://[2002:7f00:0001::1]/").is_err());
+        assert!(normalize_preview_url("https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/").is_err());
+        assert!(normalize_preview_url("https://[fec0::1]/").is_err());
+        // RFC 8215 Local-Use NAT64 (64:ff9b:1::/48) and RFC 2765 SIIT (::ffff:0:0:0/96) must be blocked.
+        assert!(normalize_preview_url("https://[64:ff9b:1::127.0.0.1]/").is_err());
+        assert!(normalize_preview_url("https://[64:ff9b:1::8.8.8.8]/").is_err());
+        assert!(normalize_preview_url("https://[::ffff:0:127.0.0.1]/").is_err());
+        assert!(normalize_preview_url("https://[::ffff:0:169.254.169.254]/").is_err());
+        assert!(normalize_preview_url("https://[::ffff:0:8.8.8.8]/").is_err());
+        assert!(is_restricted_ip("64:ff9b:1::10.0.0.1".parse().unwrap()));
+        assert!(is_restricted_ip("::ffff:0:10.0.0.1".parse().unwrap()));
+        // Public IPv6 remains allowed over https.
+        assert!(normalize_preview_url("https://[2606:2800:220:1:248:1893:25c8:1946]/").is_ok());
+        assert!(normalize_preview_url("https://[2001:4860:4860::8888]/").is_ok());
     }
 
     #[test]

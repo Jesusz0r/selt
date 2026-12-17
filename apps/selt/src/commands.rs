@@ -7,7 +7,7 @@ use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::web_preview::PreviewEditAction;
 use selt_terminal::state::TerminalLayout;
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::explorer::NewEntryKind;
 use crate::palette::{PaletteItem, PaletteMode};
 
@@ -47,7 +47,7 @@ impl AppState {
                     self.editor.mark_saved(&rel_path, &content);
                     self.pending_draft_writes
                         .remove(&format!("{storage_key}::{rel_path}"));
-                    let _ = self.drafts.clear_draft(&storage_key, &rel_path);
+                    self.clear_draft_ordered(&storage_key, &rel_path);
                     self.lsp.did_save(&root, &rel_path, &language);
                     saved += 1;
                 }
@@ -66,21 +66,26 @@ impl AppState {
         self.terminal_fullscreen = !self.terminal_fullscreen;
         if self.terminal_fullscreen {
             self.show_terminal = true;
-            self.attention_open = false;
-            self.settings_open = false;
+            if matches!(
+                self.active_modal,
+                ActiveModal::Attention | ActiveModal::Settings
+            ) {
+                self.close_active_modal();
+            }
         }
     }
 
     pub(crate) fn minimize_terminal(&mut self) {
+        self.terminals.end_selection_drag();
         if self.terminal_fullscreen {
             self.terminal_fullscreen = false;
             return;
         }
         self.show_terminal = false;
         if !self.has_right_pane_open() {
-            self.show_editor = true;
+            self.set_right_pane(RightPane::Editor);
         }
-        self.active_pane = if self.show_preview {
+        self.active_pane = if self.right_pane == RightPane::Preview {
             ActivePane::Preview
         } else {
             ActivePane::Editor
@@ -100,52 +105,107 @@ impl AppState {
         self.save_layout_prefs();
     }
 
-    pub(crate) fn has_right_pane_overlay_open(&self) -> bool {
-        self.plan_board_ui.open
-            || self.worldlines_ui.open
-            || self.checks_ui.open
-            || self.review_ui.open
-    }
-
     pub(crate) fn has_right_pane_open(&self) -> bool {
-        self.show_preview || self.show_editor || self.has_right_pane_overlay_open()
+        self.right_pane != RightPane::None
     }
 
-    pub(crate) fn clear_right_pane_overlays(&mut self) {
-        self.show_preview = false;
-        self.plan_board_ui.open = false;
-        self.worldlines_ui.open = false;
-        self.checks_ui.open = false;
-        self.review_ui.open = false;
+    pub(crate) fn set_right_pane(&mut self, pane: RightPane) {
+        if self.right_pane != pane {
+            match self.right_pane {
+                RightPane::Schedules => self.schedules_ui.blur_inputs(),
+                RightPane::Preview => {
+                    self.preview_url_input.focused = false;
+                    self.preview_note_input.focused = false;
+                    self.preview_errors_note_input.focused = false;
+                }
+                RightPane::Checks => {
+                    self.checks_ui.custom_command.focused = false;
+                }
+                RightPane::PlanBoard => {
+                    self.plan_board_ui.new_task_input.focused = false;
+                }
+                RightPane::Worldlines => {
+                    self.worldlines_ui.challenge_input.focused = false;
+                }
+                RightPane::Editor => {
+                    self.editor.find_input.focused = false;
+                    if let Some(edit) = self.editor.active_text_edit_any_mut() {
+                        edit.focused = false;
+                    }
+                }
+                RightPane::None | RightPane::Review => {}
+            }
+        }
+        self.right_pane = pane;
     }
 
     /// Close the entire right-side pane (Checks, Plan Board, Worldlines, Review,
-    /// Snapshot, Preview, or Editor), leaving the terminal visible and active.
+    /// Snapshot, Schedules, Preview, or Editor), leaving the terminal visible and active.
     pub(crate) fn close_right_pane_completely(&mut self) {
-        self.clear_right_pane_overlays();
+        self.set_right_pane(RightPane::None);
         self.review_ui.snapshot_view = None;
         self.review_ui.cached_hunks.clear();
         self.review_ui.cached_error = None;
-        self.show_editor = false;
         if !self.show_terminal {
             self.show_terminal = true;
         }
         self.active_pane = ActivePane::Terminal;
     }
 
+    pub(crate) fn set_active_modal(&mut self, next: ActiveModal) {
+        if self.active_modal == next {
+            return;
+        }
+        match self.active_modal {
+            ActiveModal::Settings => {
+                self.shortcut_recorder.command = None;
+                self.perm_rule_input.focused = false;
+                self.mcp_ui.name_input.focused = false;
+                self.mcp_ui.target_input.focused = false;
+                self.mcp_ui.extra_input.focused = false;
+                self.mcp_ui.companion.port_input.focused = false;
+            }
+            ActiveModal::Palette => {
+                self.palette.close();
+            }
+            ActiveModal::TerminalChooser => {
+                self.terminal_chooser.close();
+            }
+            ActiveModal::Github => {
+                self.github_modal.ref_input.focused = false;
+                self.github_modal.note_input.focused = false;
+                self.github_modal.loading = false;
+                self.github_intake_rx = None;
+            }
+            ActiveModal::Commit => {
+                self.commit_modal.subject_input.focused = false;
+                self.commit_modal.body_input.focused = false;
+                self.commit_modal.loading = false;
+                self.commit_draft_rx = None;
+            }
+            ActiveModal::None | ActiveModal::Attention => {}
+        }
+        self.active_modal = next;
+    }
+
+    pub(crate) fn close_active_modal(&mut self) {
+        self.set_active_modal(ActiveModal::None);
+    }
+
     pub(crate) fn close_settings_modal(&mut self) {
-        self.settings_open = false;
-        self.shortcut_recorder.command = None;
+        if self.active_modal == ActiveModal::Settings {
+            self.set_active_modal(ActiveModal::None);
+        } else {
+            self.shortcut_recorder.command = None;
+        }
     }
 
     pub(crate) fn toggle_settings_modal(&mut self) {
-        self.attention_open = false;
-        self.terminal_chooser.close();
-        if self.settings_open {
+        if self.active_modal == ActiveModal::Settings {
             self.close_settings_modal();
             return;
         }
-        self.settings_open = true;
+        self.set_active_modal(ActiveModal::Settings);
         self.refresh_cli_install_status();
         self.refresh_mcp_inventory();
         self.refresh_project_permissions();
@@ -172,7 +232,11 @@ impl AppState {
     }
 
     pub(crate) fn run_command(&mut self, cmd: &str, tx: &mut Tx) {
-        self.palette.close();
+        if self.active_modal == ActiveModal::Palette {
+            self.close_active_modal();
+        } else {
+            self.palette.close();
+        }
         if let Some(num) = cmd.strip_prefix("project-")
             && let Ok(n) = num.parse::<usize>()
             && (1..=9).contains(&n)
@@ -184,26 +248,35 @@ impl AppState {
         match cmd {
             "open-settings" => self.toggle_settings_modal(),
             "attention" => {
-                self.close_settings_modal();
-                self.attention_open = !self.attention_open;
+                if self.active_modal == ActiveModal::Attention {
+                    self.close_active_modal();
+                } else {
+                    self.set_active_modal(ActiveModal::Attention);
+                }
             }
             "fullscreen" => self.toggle_terminal_fullscreen(),
             "toggle-explorer" => {
                 self.terminal_fullscreen = false;
                 self.show_explorer = !self.show_explorer;
+                if !self.show_explorer {
+                    self.explorer_filter.focused = false;
+                    self.new_entry_input.focused = false;
+                    self.rename_input.focused = false;
+                }
                 self.save_layout_prefs();
             }
             "toggle-terminal" => {
+                self.terminals.end_selection_drag();
                 self.terminal_fullscreen = false;
                 self.show_terminal = !self.show_terminal;
                 if !self.show_terminal && !self.has_right_pane_open() {
-                    self.show_editor = true;
+                    self.set_right_pane(RightPane::Editor);
                 }
                 if self.show_terminal {
                     self.active_pane = ActivePane::Terminal;
                     self.focus_terminal_if_visible(tx);
                 } else {
-                    self.active_pane = if self.show_preview {
+                    self.active_pane = if self.right_pane == RightPane::Preview {
                         ActivePane::Preview
                     } else {
                         ActivePane::Editor
@@ -214,16 +287,12 @@ impl AppState {
             "toggle-editor" => {
                 let was_fullscreen = self.terminal_fullscreen;
                 self.terminal_fullscreen = false;
-                if was_fullscreen || self.show_preview || self.has_right_pane_overlay_open() {
-                    self.clear_right_pane_overlays();
-                    self.show_editor = true;
+                if was_fullscreen || self.right_pane != RightPane::Editor {
+                    self.set_right_pane(RightPane::Editor);
                     self.active_pane = ActivePane::Editor;
-                } else if self.show_editor {
+                } else {
                     self.close_right_pane_completely();
                     self.focus_terminal_if_visible(tx);
-                } else {
-                    self.show_editor = true;
-                    self.active_pane = ActivePane::Editor;
                 }
                 self.save_layout_prefs();
             }
@@ -289,14 +358,16 @@ impl AppState {
             "refresh" => self.refresh_tree(),
             "new-terminal" => {
                 self.context_menu = None;
-                self.attention_open = false;
-                self.close_settings_modal();
-                self.palette.close();
+                self.set_active_modal(ActiveModal::TerminalChooser);
                 self.terminal_chooser.open();
                 tx.focus("terminal-chooser", false);
             }
             "terminal.new_agent" => {
-                self.terminal_chooser.close();
+                if self.active_modal == ActiveModal::TerminalChooser {
+                    self.close_active_modal();
+                } else {
+                    self.terminal_chooser.close();
+                }
                 self.spawn_core_agent();
                 self.focus_terminal_if_visible(tx);
             }
@@ -334,9 +405,7 @@ impl AppState {
             "layout-terminal-bottom" => self.set_terminal_layout(TerminalLayout::Bottom),
             "open-web-preview" => {
                 self.terminal_fullscreen = false;
-                self.clear_right_pane_overlays();
-                self.show_editor = false;
-                self.show_preview = true;
+                self.set_right_pane(RightPane::Preview);
                 self.active_pane = ActivePane::Preview;
                 if self.previews.active_session().is_none()
                     && self.preview_url_input.text.trim().is_empty()
@@ -345,7 +414,7 @@ impl AppState {
                 }
             }
             "open-review" => {
-                if self.review_ui.open {
+                if self.right_pane == RightPane::Review {
                     self.close_review_pane();
                 } else {
                     self.open_review_for_active_terminal();
@@ -357,6 +426,7 @@ impl AppState {
             "open-worldlines" => self.open_worldlines_panel(),
             "fork-worldline" => self.fork_worldline_for_active_project(),
             "open-plan-board" => self.open_plan_board_panel(),
+            "open-schedules" => self.open_schedules_panel(),
             "install-cli" => self.install_cli_command(),
             "prune-sessions" => self.prune_old_sessions_command(),
             "copy" | "cut" | "paste" | "select-all" | "undo" | "redo" | "find" => {
@@ -415,8 +485,7 @@ impl AppState {
     }
 
     pub(crate) fn open_palette(&mut self, mode: PaletteMode, tx: &mut Tx) {
-        self.attention_open = false;
-        self.close_settings_modal();
+        self.set_active_modal(ActiveModal::Palette);
         let root = self.active_root();
         let projects = self
             .workspace
@@ -426,8 +495,18 @@ impl AppState {
             .collect();
         self.palette
             .set_sessions_root(Some(self.sessions_root_for_active_project()));
-        self.palette.open_with(mode, root.as_deref(), projects);
+        let wake = self.bg_wake.clone();
+        self.palette
+            .open_with_waker(mode, root.as_deref(), projects, wake);
         tx.focus("palette-query", false);
+    }
+
+    pub(crate) fn close_palette(&mut self) {
+        if self.active_modal == ActiveModal::Palette {
+            self.close_active_modal();
+        } else {
+            self.palette.close();
+        }
     }
 
     pub(crate) fn activate_palette_item(&mut self, item: PaletteItem, tx: &mut Tx) {
@@ -437,14 +516,14 @@ impl AppState {
             }
             PaletteItem::File(m) => {
                 self.active_pane = ActivePane::Editor;
-                self.palette.close();
+                self.close_palette();
                 self.open_file(&m.rel_path, false);
             }
             PaletteItem::Command(def) => {
                 self.run_command(def.command, tx);
             }
             PaletteItem::Project { index, .. } => {
-                self.palette.close();
+                self.close_palette();
                 self.select_project_index(index);
                 self.focus_terminal_if_visible(tx);
             }
@@ -458,7 +537,7 @@ impl AppState {
     }
 
     pub(crate) fn open_session_hit(&mut self, hit: SessionHit) {
-        self.palette.close();
+        self.close_palette();
         let session_file = resolve_session_resume_file(&hit.session_dir);
         let session_id = hit.session_id.clone();
         if self.bg_wake.is_some() {
@@ -490,11 +569,12 @@ impl AppState {
             self.explorer_content
                 .show(query, true, hits, truncated, None);
             if truncated && let Some(root) = self.active_root() {
-                self.explorer_content.rerun(&root);
+                let wake = self.bg_wake.clone();
+                self.explorer_content.rerun_with_waker(&root, wake);
             }
             self.show_explorer = true;
         }
-        self.palette.close();
+        self.close_palette();
         self.open_file(&rel, false);
         self.editor.goto_line_col(line, col);
         self.editor.scroll_active_caret_into_view(tx);
@@ -509,6 +589,9 @@ impl AppState {
     }
 
     pub(crate) fn send_preview_edit_action(&mut self, action: PreviewEditAction) {
+        if self.guard_preview_busy() {
+            return;
+        }
         if let Some(id) = self.active_preview_id()
             && let Err(err) = self.previews.edit_action(&id, action)
         {
@@ -517,41 +600,91 @@ impl AppState {
     }
 
     fn focused_text_edit_mut(&mut self) -> Option<(&mut TextEdit, bool, bool)> {
-        if self.editor.find_input.focused {
+        let explorer_open = self.show_explorer && !self.terminal_fullscreen;
+        let right_open = !self.terminal_fullscreen;
+        let settings_open = self.active_modal == ActiveModal::Settings;
+        let github_open = self.active_modal == ActiveModal::Github;
+        let commit_open = self.active_modal == ActiveModal::Commit;
+        let terminal_open = self.show_terminal || self.terminal_fullscreen;
+        let preview_open = right_open && self.right_pane == RightPane::Preview;
+
+        if right_open
+            && self.right_pane == RightPane::Editor
+            && self.editor.find_open
+            && self.editor.find_input.focused
+        {
             return Some((&mut self.editor.find_input, false, false));
         }
-        let modal_inputs: [&mut TextEdit; 20] = [
-            &mut self.palette.query,
-            &mut self.explorer_filter,
-            &mut self.new_entry_input,
-            &mut self.rename_input,
-            &mut self.preview_url_input,
-            &mut self.preview_note_input,
-            &mut self.preview_errors_note_input,
-            &mut self.terminals.find.query,
-            &mut self.github_modal.ref_input,
-            &mut self.github_modal.note_input,
-            &mut self.commit_modal.subject_input,
-            &mut self.commit_modal.body_input,
-            &mut self.perm_rule_input,
-            &mut self.mcp_ui.name_input,
-            &mut self.mcp_ui.target_input,
-            &mut self.mcp_ui.extra_input,
-            &mut self.mcp_ui.companion.port_input,
-            &mut self.checks_ui.custom_command,
-            &mut self.plan_board_ui.new_task_input,
-            &mut self.worldlines_ui.challenge_input,
+        let modal_inputs: [(bool, &mut TextEdit); 20] = [
+            (self.palette.open, &mut self.palette.query),
+            (explorer_open, &mut self.explorer_filter),
+            (
+                explorer_open && self.new_entry_kind.is_some(),
+                &mut self.new_entry_input,
+            ),
+            (
+                explorer_open && self.rename_target.is_some(),
+                &mut self.rename_input,
+            ),
+            (preview_open, &mut self.preview_url_input),
+            (preview_open, &mut self.preview_note_input),
+            (
+                preview_open && self.preview_errors_open,
+                &mut self.preview_errors_note_input,
+            ),
+            (
+                terminal_open && self.terminals.find.open,
+                &mut self.terminals.find.query,
+            ),
+            (github_open, &mut self.github_modal.ref_input),
+            (github_open, &mut self.github_modal.note_input),
+            (commit_open, &mut self.commit_modal.subject_input),
+            (commit_open, &mut self.commit_modal.body_input),
+            (settings_open, &mut self.perm_rule_input),
+            (settings_open, &mut self.mcp_ui.name_input),
+            (settings_open, &mut self.mcp_ui.target_input),
+            (settings_open, &mut self.mcp_ui.extra_input),
+            (settings_open, &mut self.mcp_ui.companion.port_input),
+            (
+                right_open && self.right_pane == RightPane::Checks,
+                &mut self.checks_ui.custom_command,
+            ),
+            (
+                right_open && self.right_pane == RightPane::PlanBoard,
+                &mut self.plan_board_ui.new_task_input,
+            ),
+            (
+                right_open && self.right_pane == RightPane::Worldlines,
+                &mut self.worldlines_ui.challenge_input,
+            ),
         ];
-        for edit in modal_inputs {
-            if edit.focused {
+        for (visible, edit) in modal_inputs {
+            if visible && edit.focused {
                 return Some((edit, false, false));
             }
         }
-        let read_only = self.editor.active_tab().is_some_and(|t| t.read_only);
-        if let Some(edit) = self.editor.active_text_edit_any_mut()
-            && edit.focused
-        {
-            return Some((edit, true, read_only));
+        if right_open && self.right_pane == RightPane::Schedules && self.schedules_ui.form_open {
+            let schedule_inputs = [
+                &mut self.schedules_ui.title_input,
+                &mut self.schedules_ui.prompt_input,
+                &mut self.schedules_ui.date_input,
+                &mut self.schedules_ui.time_input,
+                &mut self.schedules_ui.interval_input,
+                &mut self.schedules_ui.model_input,
+            ];
+            for edit in schedule_inputs {
+                if edit.focused {
+                    return Some((edit, false, false));
+                }
+            }
+        }
+        if right_open && self.right_pane == RightPane::Editor {
+            let read_only = self.editor.active_tab().is_some_and(|t| t.read_only);
+            if let Some(edit) = self.editor.active_text_edit_any_mut()
+                && edit.focused
+            {
+                return Some((edit, true, read_only));
+            }
         }
         None
     }
@@ -625,7 +758,7 @@ impl AppState {
                 .is_some_and(|e| e.focused)
                 || self.editor.find_input.focused;
             if (editor_focused || self.active_pane == ActivePane::Editor)
-                && self.show_editor
+                && self.right_pane == RightPane::Editor
                 && !self.terminal_fullscreen
             {
                 self.editor.open_find();
@@ -634,7 +767,7 @@ impl AppState {
                 self.show_terminal = true;
                 self.terminals.open_find();
                 tx.focus("terminal-find-input", false);
-            } else if self.show_editor {
+            } else if self.right_pane == RightPane::Editor {
                 self.editor.open_find();
                 tx.focus("editor-find-input", false);
             }
@@ -689,7 +822,9 @@ impl AppState {
         }
 
         match self.active_pane {
-            ActivePane::Preview if self.show_preview && !self.terminal_fullscreen => {
+            ActivePane::Preview
+                if self.right_pane == RightPane::Preview && !self.terminal_fullscreen =>
+            {
                 let action = match cmd {
                     "copy" => Some(PreviewEditAction::Copy),
                     "cut" => Some(PreviewEditAction::Cut),
@@ -713,13 +848,17 @@ impl AppState {
                     }
                 }
             }
-            ActivePane::Editor if self.show_editor && !self.terminal_fullscreen => {
+            ActivePane::Editor
+                if self.right_pane == RightPane::Editor && !self.terminal_fullscreen =>
+            {
                 self.apply_code_editor_action(cmd, tx);
             }
             _ => match cmd {
                 "copy" => {
                     if let Some(sel) = self.terminals.selected_text() {
                         tx.copy(sel);
+                    } else {
+                        self.terminals.request_agent_copy();
                     }
                 }
                 "paste" => {
@@ -744,10 +883,10 @@ impl AppState {
     }
 
     pub(crate) fn handle_preview_canvas_key(&mut self, event: &KeyEvent, _tx: &mut Tx) -> bool {
-        if self.context_menu.is_some()
+        if self.bg_preview_rpc.is_busy()
+            || self.context_menu.is_some()
             || self.palette.open
-            || self.attention_open
-            || self.settings_open
+            || self.active_modal != ActiveModal::None
         {
             return false;
         }
@@ -962,7 +1101,7 @@ impl AppState {
                     }
                 } else if self.prefs.auto_open_agent_files {
                     bg_editor.open_text(&rel, &text, true);
-                    self.project_ui.entry(owner_key).or_default().show_editor = true;
+                    self.project_ui.entry(owner_key).or_default().right_pane = RightPane::Editor;
                 }
             }
         }

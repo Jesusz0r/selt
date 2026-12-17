@@ -3,7 +3,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use crate::app::AppState;
+use selt_terminal::state::TerminalTabKind;
+
+use crate::app::{ActiveModal, AppState};
 use crate::tests::{temp_dir, test_runtime_with};
 
 #[test]
@@ -15,7 +17,14 @@ fn settings_remote_companion_starts_pairs_receives_prompt_and_revokes() {
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.open_project_dir(&proj_dir).unwrap();
     let tid = state.terminals.seed_demo_tab("agent", b"ready\r\n");
-    state.settings_open = true;
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+        tab.kind = TerminalTabKind::Agent {
+            session_id: None,
+            session_file: None,
+        };
+    }
+    let shell_tid = state.terminals.seed_demo_tab("shell", b"$ ");
+    state.set_active_modal(ActiveModal::Settings);
 
     let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
@@ -84,13 +93,43 @@ fn settings_remote_companion_starts_pairs_receives_prompt_and_revokes() {
     let _ = s2.read_to_string(&mut resp2);
     assert!(resp2.starts_with("HTTP/1.1 200"));
 
-    // Poll companion server in app state -> prompt arrives cleanly.
+    // Poll companion server in app state -> prompt arrives cleanly for Agent tab.
     assert!(rt.state.poll_companion_server());
     assert_eq!(
         rt.state.last_preview_draft.as_deref(),
         Some("summarize git status")
     );
     assert_eq!(rt.state.mcp_ui.companion.status.active_sessions, 1);
+
+    // Sending a remote prompt targeting an interactive Shell tab must be rejected.
+    let shell_body = format!("{{\"terminalId\":\"{shell_tid}\",\"text\":\"rm -rf /tmp/nope\"}}");
+    let mut s3 = TcpStream::connect(addr).unwrap();
+    s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s3.write_all(
+        format!(
+            "POST /api/prompt HTTP/1.1\r\nHost: localhost\r\nOrigin: {url}\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{shell_body}",
+            shell_body.len()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut resp3 = String::new();
+    let _ = s3.read_to_string(&mut resp3);
+    assert!(rt.state.poll_companion_server());
+    assert_eq!(
+        rt.state.last_preview_draft.as_deref(),
+        Some("summarize git status"),
+        "remote companion must reject SendPrompt targeting Shell tabs"
+    );
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("agent tabs only"),
+        "expected rejection status message, got {:?}",
+        rt.state.status_message
+    );
 
     // Revoke all sessions & stop server via Settings UI buttons.
     rt.frame(1.0 / 60.0);
@@ -101,6 +140,50 @@ fn settings_remote_companion_starts_pairs_receives_prompt_and_revokes() {
     rt.click("companion-toggle-btn");
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.mcp_ui.companion.status.running);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn companion_send_prompt_rejects_shell_tab_and_allows_agent_tab() {
+    use selt_runtime::companion::CompanionCommand;
+
+    let data_dir = temp_dir("block-h-shell-guard-data");
+    let proj_dir = temp_dir("block-h-shell-guard-proj");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let agent_tid = state.terminals.seed_demo_tab("agent", b"ready\r\n");
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == agent_tid) {
+        tab.kind = TerminalTabKind::Agent {
+            session_id: None,
+            session_file: None,
+        };
+    }
+    let shell_tid = state.terminals.seed_demo_tab("shell", b"$ ");
+
+    // Shell tab MUST be rejected.
+    assert!(state.apply_companion_command(CompanionCommand::SendPrompt {
+        terminal_id: shell_tid.clone(),
+        text: "rm -rf /tmp/nope".into(),
+    }));
+    assert!(state.last_preview_draft.is_none());
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("agent tabs only")
+    );
+
+    // Agent tab MUST succeed.
+    assert!(state.apply_companion_command(CompanionCommand::SendPrompt {
+        terminal_id: agent_tid,
+        text: "summarize diff".into(),
+    }));
+    assert_eq!(state.last_preview_draft.as_deref(), Some("summarize diff"));
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

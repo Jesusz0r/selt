@@ -5,16 +5,15 @@
 //! to the active Agent terminal or directly into the Plan Board.
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Align, El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune::{Align, Cursor, El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text, text_input};
 use selt_runtime::github::{GithubIntakeResult, resolve_repo_for_root, spawn_github_intake};
 use selt_runtime::plan_board::{PlanTaskSource, parse_plan_tasks};
 use selt_shared::github_ref::parse_github_ref_or_url;
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActiveModal, ActivePane, AppState};
 use crate::theme::SeltPalette;
 
 pub(crate) struct GithubModalState {
-    pub(crate) open: bool,
     pub(crate) ref_input: TextEdit,
     pub(crate) note_input: TextEdit,
     pub(crate) loading: bool,
@@ -26,7 +25,6 @@ pub(crate) struct GithubModalState {
 impl Default for GithubModalState {
     fn default() -> Self {
         Self {
-            open: false,
             ref_input: TextEdit::new(""),
             note_input: TextEdit::new(""),
             loading: false,
@@ -39,10 +37,7 @@ impl Default for GithubModalState {
 
 impl AppState {
     pub(crate) fn open_github_modal(&mut self, initial_ref: Option<&str>, tx: &mut Tx) {
-        self.palette.close();
-        self.attention_open = false;
-        self.close_settings_modal();
-        self.github_modal.open = true;
+        self.set_active_modal(ActiveModal::Github);
         self.github_modal.error = None;
         self.github_modal.loading = false;
         self.github_modal.fetched = None;
@@ -57,7 +52,11 @@ impl AppState {
     }
 
     pub(crate) fn close_github_modal(&mut self) {
-        self.github_modal.open = false;
+        if self.active_modal == ActiveModal::Github {
+            self.active_modal = ActiveModal::None;
+        }
+        self.github_modal.ref_input.focused = false;
+        self.github_modal.note_input.focused = false;
         self.github_modal.loading = false;
         self.github_intake_rx = None;
     }
@@ -111,9 +110,7 @@ impl AppState {
         self.terminal_fullscreen = false;
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
-        self.github_modal.open = false;
-        self.github_modal.loading = false;
-        self.github_intake_rx = None;
+        self.close_github_modal();
         self.github_modal.note_input = TextEdit::new("");
         self.status_message = Some(format!("Sent GitHub {} to terminal", res.reference_label));
     }
@@ -164,9 +161,7 @@ impl AppState {
             task.source = Some(src.clone());
         }
         let added = parsed.len();
-        self.github_modal.open = false;
-        self.github_modal.loading = false;
-        self.github_intake_rx = None;
+        self.close_github_modal();
         self.open_plan_board_panel();
         self.plan_board_ui.tasks.extend(parsed);
         self.persist_plan_file();
@@ -178,7 +173,7 @@ impl AppState {
 }
 
 pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
-    if !state.github_modal.open {
+    if state.active_modal != ActiveModal::Github {
         return None;
     }
     let mono = TextStyle::new(11.5, 400.0).mono();
@@ -214,7 +209,9 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                     .px(12.0)
                     .center()
                     .radius(radius::SM)
+                    .cursor(Cursor::Pointer)
                     .fill(p.accent.alpha(0.16))
+                    .hover(p.accent.alpha(0.26))
                     .border(1.0, p.accent)
                     .on_press(|s: &mut AppState| s.fetch_github_modal())
                     .child(
@@ -299,6 +296,10 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                         .center_y()
                         .gap(6.0)
                         .py(2.0)
+                        .px(4.0)
+                        .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
+                        .hover(p.bg_hover)
                         .on_press(move |s: &mut AppState| {
                             if let Some(flag) = s.github_modal.selected_items.get_mut(idx) {
                                 *flag = !*flag;
@@ -356,7 +357,9 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                 .px(space::S3)
                 .center()
                 .radius(radius::SM)
+                .cursor(Cursor::Pointer)
                 .fill(p.bg_raised)
+                .hover(p.bg_hover)
                 .border(1.0, p.border)
                 .on_press(|s: &mut AppState| s.close_github_modal())
                 .child(
@@ -366,8 +369,9 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                         .a11y_hidden(),
                 ),
         )
-        .child(
-            el().key("github-import-plan-btn")
+        .child({
+            let mut btn = el()
+                .key("github-import-plan-btn")
                 .role("button")
                 .label("Import to Plan Board")
                 .focusable(has_result)
@@ -381,7 +385,6 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                     p.bg_raised
                 })
                 .border(1.0, if has_result { p.green } else { p.border })
-                .on_press(|s: &mut AppState| s.import_github_modal_to_plan_board())
                 .child(
                     text(if import_count > 0 {
                         format!("Import {import_count} to Plan Board")
@@ -391,10 +394,18 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                     .font(type_::LABEL)
                     .color(if has_result { p.green } else { p.text_dim })
                     .a11y_hidden(),
-                ),
-        )
-        .child(
-            el().key("github-send-btn")
+                );
+            if has_result {
+                btn = btn
+                    .cursor(Cursor::Pointer)
+                    .hover(p.green.alpha(0.26))
+                    .on_press(|s: &mut AppState| s.import_github_modal_to_plan_board());
+            }
+            btn
+        })
+        .child({
+            let mut btn = el()
+                .key("github-send-btn")
                 .role("button")
                 .label("Send to Agent Terminal")
                 .focusable(has_result)
@@ -408,14 +419,20 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                     p.bg_raised
                 })
                 .border(1.0, if has_result { p.accent } else { p.border })
-                .on_press(|s: &mut AppState| s.send_github_modal_to_terminal())
                 .child(
                     text("Send to Terminal")
                         .font(type_::LABEL)
                         .color(if has_result { p.accent } else { p.text_dim })
                         .a11y_hidden(),
-                ),
-        );
+                );
+            if has_result {
+                btn = btn
+                    .cursor(Cursor::Pointer)
+                    .hover(p.accent.alpha(0.28))
+                    .on_press(|s: &mut AppState| s.send_github_modal_to_terminal());
+            }
+            btn
+        });
 
     let card = col()
         .key("github-intake-modal")

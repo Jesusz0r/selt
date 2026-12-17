@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::io::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,6 +61,8 @@ pub struct HookServer {
     tokens: Arc<Mutex<HashMap<String, BoundToken>>>,
     inbox: Arc<Mutex<Vec<HookMessage>>>,
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_write: Option<OwnedFd>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -107,6 +111,8 @@ impl HookServer {
             tokens: Arc::new(Mutex::new(HashMap::new())),
             inbox: Arc::new(Mutex::new(Vec::new())),
             stop: Arc::new(AtomicBool::new(true)),
+            #[cfg(unix)]
+            wake_write: None,
             handle: None,
         }
     }
@@ -129,10 +135,9 @@ impl HookServer {
         let listener =
             UnixListener::bind(&socket_path).map_err(|e| format!("bind hook socket: {e}"))?;
         let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("nonblocking hook socket: {e}"))?;
 
+        let (wake_read, wake_write) = crate::cli_server::create_cloexec_pipe()
+            .map_err(|e| format!("create hook wake pipe: {e}"))?;
         let tokens = Arc::new(Mutex::new(HashMap::new()));
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -143,9 +148,13 @@ impl HookServer {
         let handle = std::thread::Builder::new()
             .name("selt-ext-hook-server".into())
             .spawn(move || {
-                while !s_ref.load(Ordering::Relaxed) {
+                while crate::cli_server::wait_for_accept_or_shutdown(&listener, &wake_read, &s_ref)
+                {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            if s_ref.load(Ordering::Acquire) {
+                                break;
+                            }
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
                             let mut buf = Vec::with_capacity(2048);
                             let mut chunk = [0u8; 4096];
@@ -158,6 +167,9 @@ impl HookServer {
                                             break;
                                         }
                                         buf.extend_from_slice(&chunk[..n]);
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
                                     }
                                     Err(_) => break,
                                 }
@@ -173,9 +185,7 @@ impl HookServer {
                                 }
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(25));
-                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -187,6 +197,7 @@ impl HookServer {
             tokens,
             inbox,
             stop,
+            wake_write: Some(wake_write),
             handle: Some(handle),
         })
     }
@@ -202,7 +213,9 @@ impl HookServer {
 
 impl Drop for HookServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake_write.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -302,5 +315,53 @@ mod tests {
 
         srv.revoke("term-1");
         assert!(srv.accept_raw(&ok).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_unix_socket_receives_delayed_hook_and_drops_cleanly() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let sock =
+            std::env::temp_dir().join(format!("selt-hook-test-{}.sock", Uuid::new_v4().simple()));
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_c = Arc::clone(&woke);
+        let srv = HookServer::start(
+            sock.clone(),
+            Some(Arc::new(move || {
+                woke_c.store(true, Ordering::SeqCst);
+            })),
+        )
+        .unwrap();
+        let tok = srv.issue("term-1", 1);
+
+        // Connect and pause briefly before writing to verify accepted socket is blocking
+        // (would fail with WouldBlock on macOS if listener had O_NONBLOCK).
+        let mut client = UnixStream::connect(srv.socket_path()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let payload = format!(
+            r#"{{"v":1,"token":"{tok}","terminalId":"term-1","generation":1,"cli":"claude","payload":"{{\"hook_event_name\":\"Stop\"}}"}}"#
+        );
+        client.write_all(payload.as_bytes()).unwrap();
+        drop(client);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut drained = Vec::new();
+        while std::time::Instant::now() < deadline {
+            drained = srv.drain();
+            if !drained.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].terminal_id, "term-1");
+        assert!(woke.load(Ordering::SeqCst));
+
+        // Drop must wake the blocking accept() and exit cleanly.
+        drop(srv);
+        assert!(!sock.exists());
     }
 }

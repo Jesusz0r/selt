@@ -274,7 +274,7 @@ pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit>
         let mut bytes_read = 0u64;
         let mut best_for_empty: Option<(String, String, u64)> = None;
 
-        for seg in &sess.segments {
+        'segments: for seg in &sess.segments {
             let Ok(file) = File::open(seg) else {
                 continue;
             };
@@ -293,7 +293,7 @@ pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit>
                 if bytes_read > MAX_SESSION_SEARCH_FILE_BYTES
                     || lines_read > MAX_SESSION_SEARCH_LINES
                 {
-                    break;
+                    break 'segments;
                 }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -310,7 +310,7 @@ pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit>
                     if role == "user" || best_for_empty.is_none() {
                         best_for_empty = Some((role, text, seq));
                         if best_for_empty.as_ref().is_some_and(|(r, _, _)| r == "user") {
-                            break;
+                            break 'segments;
                         }
                     }
                     continue;
@@ -329,7 +329,7 @@ pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit>
                     if hits.len() >= MAX_SESSION_SEARCH_HITS {
                         break 'sessions;
                     }
-                    break; // One best hit per session keeps results scannable.
+                    break 'segments; // One best hit per session keeps results scannable.
                 }
             }
         }
@@ -410,6 +410,29 @@ mod tests {
 
         // Thinking blocks are deliberately excluded from search (1:1 v0.1.80).
         assert!(search_sessions(&root, "secret-thought-only").is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_segment_session_emits_at_most_one_hit_per_session() {
+        let root = temp_root("multi-seg");
+        let cur = root.join("sess-multi").join("current");
+        fs::create_dir_all(&cur).unwrap();
+        fs::write(
+            cur.join("part-000001.jsonl"),
+            "{\"storageSeq\":1,\"message\":{\"role\":\"user\",\"content\":\"Needle match in part 1\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            cur.join("session.jsonl"),
+            "{\"storageSeq\":2,\"message\":{\"role\":\"user\",\"content\":\"Needle match in part 2\"}}\n",
+        )
+        .unwrap();
+
+        let hits = search_sessions(&root, "needle");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].storage_seq, 1);
 
         let _ = fs::remove_dir_all(&root);
     }

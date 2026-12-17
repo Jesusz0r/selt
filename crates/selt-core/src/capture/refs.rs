@@ -82,9 +82,18 @@ pub(crate) fn prepare_transaction_ref_path(
         selt.join("merge")
     };
     let mut created = false;
-    created |= ensure_real_directory(&refs, 0o755)?;
-    created |= ensure_real_directory(&selt, 0o755)?;
-    created |= ensure_real_directory(&namespace, 0o755)?;
+    if ensure_real_directory(&refs, 0o755)? {
+        sync_directory_nofollow(git_dir)?;
+        created = true;
+    }
+    if ensure_real_directory(&selt, 0o755)? {
+        sync_directory_nofollow(&refs)?;
+        created = true;
+    }
+    if ensure_real_directory(&namespace, 0o755)? {
+        sync_directory_nofollow(&selt)?;
+        created = true;
+    }
     Ok((git_dir.join(name), created))
 }
 
@@ -95,8 +104,18 @@ pub(crate) fn sync_exact_transaction_ref(
     repo: &Repository,
     name: &str,
     target: Oid,
+    ancestors_created: bool,
 ) -> Result<u64, String> {
-    let (ref_path, ancestors_created) = prepare_transaction_ref_path(repo, name, target)?;
+    validate_transaction_ref(repo, name, &target.to_string())?;
+    let git_dir = repo.path();
+    if !fs::symlink_metadata(git_dir)
+        .map_err(|e| format!("inspect store git directory failed: {e}"))?
+        .file_type()
+        .is_dir()
+    {
+        return Err("store git path is not a real directory".to_string());
+    }
+    let ref_path = git_dir.join(name);
     if exact_ref_target(repo, name) != Some(target) {
         return Err(format!(
             "transaction ref is not visible at exact target: {name}"
@@ -122,7 +141,6 @@ pub(crate) fn sync_exact_transaction_ref(
         .sync_all()
         .map_err(|e| format!("sync transaction ref {} failed: {e}", ref_path.display()))?;
 
-    let git_dir = repo.path();
     let mut current = ref_path
         .parent()
         .ok_or("transaction ref has no parent directory")?;
@@ -171,12 +189,14 @@ pub(crate) fn publish_transaction_ref(
     if !transaction.pending.is_empty() {
         return Err("cannot publish a transaction ref with pending objects".to_string());
     }
-    prepare_transaction_ref_path(repo, name, target).map(|_| ())?;
+    let (_, ancestors_created) = prepare_transaction_ref_path(repo, name, target)?;
+    let test_hooks_enabled = std::env::var_os("SELT_CORE_TEST").is_some();
     let mut publication = repo
         .reference(name, target, true, "")
         .map(|_| ())
         .map_err(|error| format!("{label} failed: {error}"));
-    if publication.is_ok()
+    if test_hooks_enabled
+        && publication.is_ok()
         && let Some(marker) = req
             .pointer(&format!("/hooks/{post_write_hook}/markerPath"))
             .and_then(Value::as_str)
@@ -190,15 +210,16 @@ pub(crate) fn publish_transaction_ref(
         Err(_) if exact_ref_target(repo, name) == Some(target) => {}
         Err(error) => return Err(error),
     }
-    if let Some(marker) = req
-        .pointer(&format!("/hooks/{durability_hook}/markerPath"))
-        .and_then(Value::as_str)
+    if test_hooks_enabled
+        && let Some(marker) = req
+            .pointer(&format!("/hooks/{durability_hook}/markerPath"))
+            .and_then(Value::as_str)
     {
         fs::write(marker, b"injected-before-ref-durability")
             .map_err(|error| format!("write {durability_hook} marker failed: {error}"))?;
         return Err(durability_error.to_string());
     }
-    let directory_count = sync_exact_transaction_ref(repo, name, target)?;
+    let directory_count = sync_exact_transaction_ref(repo, name, target, ancestors_created)?;
     transaction.record_ref_sync(directory_count);
     Ok(())
 }
@@ -224,6 +245,9 @@ pub(crate) fn update_state_ref(
 }
 
 pub(crate) fn fail_before_state_ref(req: &Value) -> Result<(), String> {
+    if std::env::var_os("SELT_CORE_TEST").is_none() {
+        return Ok(());
+    }
     if req
         .pointer("/hooks/failStateRef")
         .and_then(Value::as_bool)
@@ -232,4 +256,77 @@ pub(crate) fn fail_before_state_ref(req: &Value) -> Result<(), String> {
         return Err("injected state-ref failure".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixture::TestTempDir;
+    use crate::test_hooks::test_env::TestEnvGuard;
+    use serde_json::json;
+
+    #[test]
+    fn first_publish_syncs_all_new_ref_ancestors_and_subsequent_syncs_leaf_only() {
+        let _env = TestEnvGuard::cleared();
+        let dir = TestTempDir::new("ref-ancestors-sync");
+        let git_dir = dir.join("git");
+        let repo = Repository::init_bare(&git_dir).expect("init bare store");
+        let empty_tree = repo
+            .treebuilder(None)
+            .expect("treebuilder")
+            .write()
+            .expect("write empty tree");
+        let sig = Signature::now("selt", "dev@selt.local").expect("sig");
+        let tree_obj = repo.find_tree(empty_tree).expect("find tree");
+        let c1 = repo
+            .commit(None, &sig, &sig, "c1", &tree_obj, &[])
+            .expect("commit 1");
+        let c2 = repo
+            .commit(None, &sig, &sig, "c2", &tree_obj, &[])
+            .expect("commit 2");
+
+        let mut tx1 = StoreObjectTransaction::new(dir.path(), &json!({}));
+        update_state_ref(&mut tx1, &repo, c1, &json!({})).expect("first ref publish");
+        // refs/selt/state, refs/selt, refs, git_dir = 4 directories synced on creation.
+        assert_eq!(tx1.metrics.ref_directory_syncs, 4);
+        tx1.commit().expect("commit tx1");
+
+        let mut tx2 = StoreObjectTransaction::new(dir.path(), &json!({}));
+        update_state_ref(&mut tx2, &repo, c2, &json!({})).expect("second ref publish");
+        // Steady state: only leaf parent refs/selt/state is synced.
+        assert_eq!(tx2.metrics.ref_directory_syncs, 1);
+        tx2.commit().expect("commit tx2");
+    }
+
+    #[test]
+    fn ref_hooks_are_ignored_without_test_env() {
+        let _env = TestEnvGuard::cleared();
+        let dir = TestTempDir::new("ref-hooks-gated");
+        let git_dir = dir.join("git");
+        let repo = Repository::init_bare(&git_dir).expect("init bare store");
+        let empty_tree = repo
+            .treebuilder(None)
+            .expect("treebuilder")
+            .write()
+            .expect("write empty tree");
+        let sig = Signature::now("selt", "dev@selt.local").expect("sig");
+        let tree_obj = repo.find_tree(empty_tree).expect("find tree");
+        let c1 = repo
+            .commit(None, &sig, &sig, "c1", &tree_obj, &[])
+            .expect("commit 1");
+
+        let marker = dir.join("must-not-write");
+        let req = json!({
+            "hooks": {
+                "failStateRef": true,
+                "failStateRefAfterWrite": { "markerPath": marker.to_str().unwrap() },
+                "failStateRefDurability": { "markerPath": marker.to_str().unwrap() },
+            }
+        });
+        fail_before_state_ref(&req).expect("failStateRef ignored without test env");
+        let mut tx = StoreObjectTransaction::new(dir.path(), &req);
+        update_state_ref(&mut tx, &repo, c1, &req).expect("hooks ignored without test env");
+        assert!(!marker.exists());
+        tx.commit().expect("commit tx");
+    }
 }

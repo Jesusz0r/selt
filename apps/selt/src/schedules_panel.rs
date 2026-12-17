@@ -1,0 +1,1271 @@
+//! Scheduled Tasks right-side panel: create, edit, pause/resume, run now, and delete
+//! recurring or one-shot scheduled agent tasks. Zero FS I/O inside `view()`.
+
+use std::time::Instant;
+
+use rune::tok::{TextStyle, radius, space, type_};
+use rune::{Align, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use selt_runtime::scheduler::{
+    NewScheduledTask, ScheduledTask, ScheduledTaskStore, ScheduledTaskUpdate, TaskSchedule,
+    add_days, epoch_ms_to_local, format_relative_time, format_task_schedule, local_to_epoch_ms,
+    parse_hm, parse_interval_minutes, parse_ymd, weekday_short_label,
+};
+
+use crate::app::{ActivePane, AppState, RightPane};
+use crate::notifications::ToastTone;
+use crate::review_panel::{ButtonStyle, action_pill, action_pill_sized, panel_close_btn};
+use crate::schedules_runner::{now_epoch_ms, validate_schedule_model};
+use crate::theme::SeltPalette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ScheduleFormKind {
+    #[default]
+    Once,
+    Interval,
+    Daily,
+    Weekly,
+}
+
+impl ScheduleFormKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Once => "One-time",
+            Self::Interval => "Every",
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+        }
+    }
+}
+
+pub(crate) struct SchedulesUiState {
+    pub(crate) store: ScheduledTaskStore,
+    pub(crate) show_all_projects: bool,
+    pub(crate) form_open: bool,
+    pub(crate) editing_id: Option<String>,
+    pub(crate) kind: ScheduleFormKind,
+    pub(crate) title_input: TextEdit,
+    pub(crate) prompt_input: TextEdit,
+    pub(crate) date_input: TextEdit,
+    pub(crate) time_input: TextEdit,
+    pub(crate) interval_input: TextEdit,
+    pub(crate) weekdays: [bool; 7],
+    pub(crate) model_input: TextEdit,
+    pub(crate) form_error: Option<String>,
+    pub(crate) last_poll: Option<Instant>,
+    pub(crate) last_clock_minute: u64,
+}
+
+impl Default for SchedulesUiState {
+    fn default() -> Self {
+        let now = now_epoch_ms();
+        let default_dt = epoch_ms_to_local(now.saturating_add(30 * 60_000));
+        Self {
+            store: ScheduledTaskStore::in_memory(),
+            show_all_projects: false,
+            form_open: false,
+            editing_id: None,
+            kind: ScheduleFormKind::Once,
+            title_input: TextEdit::new(""),
+            prompt_input: TextEdit::new(""),
+            date_input: TextEdit::new(default_dt.format_date()),
+            time_input: TextEdit::new(default_dt.format_time()),
+            interval_input: TextEdit::new("30m"),
+            weekdays: [true, true, true, true, true, false, false],
+            model_input: TextEdit::new(""),
+            form_error: None,
+            last_poll: None,
+            last_clock_minute: now / 60_000,
+        }
+    }
+}
+
+impl SchedulesUiState {
+    pub(crate) fn blur_inputs(&mut self) {
+        self.title_input.focused = false;
+        self.prompt_input.focused = false;
+        self.date_input.focused = false;
+        self.time_input.focused = false;
+        self.interval_input.focused = false;
+        self.model_input.focused = false;
+    }
+
+    pub(crate) fn has_focused_input(&self, panel_open: bool) -> bool {
+        panel_open
+            && self.form_open
+            && (self.title_input.focused
+                || self.prompt_input.focused
+                || self.date_input.focused
+                || self.time_input.focused
+                || self.interval_input.focused
+                || self.model_input.focused)
+    }
+
+    fn reset_form_defaults(&mut self, now_ms: u64) {
+        let dt = epoch_ms_to_local(now_ms.saturating_add(30 * 60_000));
+        self.editing_id = None;
+        self.kind = ScheduleFormKind::Once;
+        self.title_input = TextEdit::new("");
+        self.prompt_input = TextEdit::new("");
+        self.date_input = TextEdit::new(dt.format_date());
+        self.time_input = TextEdit::new(dt.format_time());
+        self.interval_input = TextEdit::new("30m");
+        self.weekdays = [true, true, true, true, true, false, false];
+        self.model_input = TextEdit::new("");
+        self.form_error = None;
+    }
+
+    fn load_task_into_form(&mut self, task: &ScheduledTask) {
+        self.editing_id = Some(task.id.clone());
+        self.title_input = TextEdit::new(&task.title);
+        self.prompt_input = TextEdit::new(&task.prompt);
+        self.model_input = TextEdit::new(task.model.as_deref().unwrap_or(""));
+        self.form_error = None;
+        match &task.schedule {
+            TaskSchedule::Once { run_at_ms, .. } => {
+                self.kind = ScheduleFormKind::Once;
+                let dt = epoch_ms_to_local(*run_at_ms);
+                self.date_input = TextEdit::new(dt.format_date());
+                self.time_input = TextEdit::new(dt.format_time());
+            }
+            TaskSchedule::Interval { every_minutes } => {
+                self.kind = ScheduleFormKind::Interval;
+                let label = if every_minutes.is_multiple_of(1440) {
+                    format!("{}d", every_minutes / 1440)
+                } else if every_minutes.is_multiple_of(60) {
+                    format!("{}h", every_minutes / 60)
+                } else {
+                    format!("{every_minutes}m")
+                };
+                self.interval_input = TextEdit::new(label);
+            }
+            TaskSchedule::Daily { hour, minute } => {
+                self.kind = ScheduleFormKind::Daily;
+                self.time_input = TextEdit::new(format!("{hour:02}:{minute:02}"));
+            }
+            TaskSchedule::Weekly {
+                weekdays,
+                hour,
+                minute,
+            } => {
+                self.kind = ScheduleFormKind::Weekly;
+                self.weekdays = [false; 7];
+                for &d in weekdays {
+                    if let Some(slot) = self.weekdays.get_mut(usize::from(d)) {
+                        *slot = true;
+                    }
+                }
+                self.time_input = TextEdit::new(format!("{hour:02}:{minute:02}"));
+            }
+        }
+        self.form_open = true;
+    }
+}
+
+impl AppState {
+    pub(crate) fn open_schedules_panel(&mut self) {
+        self.set_right_pane(RightPane::Schedules);
+        if self.schedules_ui.store.tasks().is_empty() && !self.schedules_ui.form_open {
+            self.schedules_ui.reset_form_defaults(now_epoch_ms());
+            self.schedules_ui.form_open = true;
+        }
+        self.terminal_fullscreen = false;
+        self.active_pane = ActivePane::Editor;
+    }
+
+    pub(crate) fn close_schedules_panel(&mut self) {
+        self.close_right_pane_completely();
+    }
+
+    pub(crate) fn open_new_schedule_form(&mut self) {
+        self.schedules_ui.reset_form_defaults(now_epoch_ms());
+        self.schedules_ui.form_open = true;
+    }
+
+    pub(crate) fn edit_scheduled_task(&mut self, id: &str) {
+        if let Some(task) = self.schedules_ui.store.get(id).cloned() {
+            self.schedules_ui.load_task_into_form(&task);
+        }
+    }
+
+    pub(crate) fn cancel_schedule_form(&mut self) {
+        self.schedules_ui.blur_inputs();
+        self.schedules_ui.form_open = false;
+        self.schedules_ui.editing_id = None;
+        self.schedules_ui.form_error = None;
+    }
+
+    pub(crate) fn apply_schedule_quick_preset(&mut self, preset: &str) {
+        let now = now_epoch_ms();
+        self.schedules_ui.form_error = None;
+        match preset {
+            "+15m" => {
+                let dt = epoch_ms_to_local(now.saturating_add(15 * 60_000));
+                self.schedules_ui.kind = ScheduleFormKind::Once;
+                self.schedules_ui.date_input = TextEdit::new(dt.format_date());
+                self.schedules_ui.time_input = TextEdit::new(dt.format_time());
+            }
+            "+1h" => {
+                let dt = epoch_ms_to_local(now.saturating_add(60 * 60_000));
+                self.schedules_ui.kind = ScheduleFormKind::Once;
+                self.schedules_ui.date_input = TextEdit::new(dt.format_date());
+                self.schedules_ui.time_input = TextEdit::new(dt.format_time());
+            }
+            "tomorrow-9am" => {
+                let local = epoch_ms_to_local(now);
+                let (y, m, d) = add_days(local.year, local.month, local.day, 1);
+                self.schedules_ui.kind = ScheduleFormKind::Once;
+                self.schedules_ui.date_input = TextEdit::new(format!("{y:04}-{m:02}-{d:02}"));
+                self.schedules_ui.time_input = TextEdit::new("09:00");
+            }
+            "15m" | "30m" | "1h" | "6h" | "1d" => {
+                self.schedules_ui.kind = ScheduleFormKind::Interval;
+                self.schedules_ui.interval_input = TextEdit::new(preset);
+            }
+            "09:00" | "13:00" | "18:00" => {
+                self.schedules_ui.time_input = TextEdit::new(preset);
+            }
+            "weekdays" => {
+                self.schedules_ui.kind = ScheduleFormKind::Weekly;
+                self.schedules_ui.weekdays = [true, true, true, true, true, false, false];
+            }
+            "weekends" => {
+                self.schedules_ui.kind = ScheduleFormKind::Weekly;
+                self.schedules_ui.weekdays = [false, false, false, false, false, true, true];
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn submit_schedule_form(&mut self) {
+        let now = now_epoch_ms();
+        let schedule = match self.schedules_ui.kind {
+            ScheduleFormKind::Once => {
+                let Some((y, mo, d)) = parse_ymd(&self.schedules_ui.date_input.text) else {
+                    self.schedules_ui.form_error =
+                        Some("Enter a valid date as YYYY-MM-DD (e.g. 2026-12-20)".into());
+                    return;
+                };
+                let Some((h, m)) = parse_hm(&self.schedules_ui.time_input.text) else {
+                    self.schedules_ui.form_error =
+                        Some("Enter a valid 24h time as HH:MM (e.g. 14:30)".into());
+                    return;
+                };
+                let Some(run_at_ms) = local_to_epoch_ms(y, mo, d, h, m) else {
+                    self.schedules_ui.form_error =
+                        Some("Could not convert local date/time to timestamp".into());
+                    return;
+                };
+                TaskSchedule::Once {
+                    run_at_ms,
+                    display_local: format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}"),
+                }
+            }
+            ScheduleFormKind::Interval => {
+                let Some(every_minutes) =
+                    parse_interval_minutes(&self.schedules_ui.interval_input.text)
+                else {
+                    self.schedules_ui.form_error =
+                        Some("Enter an interval like 15m, 1h, 6h, or 1d".into());
+                    return;
+                };
+                TaskSchedule::Interval { every_minutes }
+            }
+            ScheduleFormKind::Daily => {
+                let Some((hour, minute)) = parse_hm(&self.schedules_ui.time_input.text) else {
+                    self.schedules_ui.form_error =
+                        Some("Enter a valid 24h time as HH:MM (e.g. 09:00)".into());
+                    return;
+                };
+                TaskSchedule::Daily { hour, minute }
+            }
+            ScheduleFormKind::Weekly => {
+                let weekdays: Vec<u8> = self
+                    .schedules_ui
+                    .weekdays
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, on)| on.then_some(i as u8))
+                    .collect();
+                if weekdays.is_empty() {
+                    self.schedules_ui.form_error =
+                        Some("Select at least one weekday (Mon-Sun)".into());
+                    return;
+                }
+                let Some((hour, minute)) = parse_hm(&self.schedules_ui.time_input.text) else {
+                    self.schedules_ui.form_error =
+                        Some("Enter a valid 24h time as HH:MM (e.g. 09:00)".into());
+                    return;
+                };
+                TaskSchedule::Weekly {
+                    weekdays,
+                    hour,
+                    minute,
+                }
+            }
+        };
+
+        let title = self.schedules_ui.title_input.text.clone();
+        let prompt = self.schedules_ui.prompt_input.text.clone();
+        let model_raw = self.schedules_ui.model_input.text.trim();
+        let model = if model_raw.is_empty() {
+            None
+        } else {
+            match validate_schedule_model(model_raw) {
+                Ok(valid) => Some(valid),
+                Err(err) => {
+                    self.schedules_ui.form_error = Some(err);
+                    return;
+                }
+            }
+        };
+
+        let res = if let Some(edit_id) = self.schedules_ui.editing_id.clone() {
+            let existing_effort = self
+                .schedules_ui
+                .store
+                .get(&edit_id)
+                .and_then(|t| t.effort.clone());
+            self.schedules_ui.store.update(
+                &edit_id,
+                ScheduledTaskUpdate {
+                    title,
+                    prompt,
+                    schedule,
+                    model,
+                    effort: existing_effort,
+                },
+                now,
+            )
+        } else {
+            let project_key = self.active_project_key();
+            let cwd = self.default_terminal_cwd().to_string_lossy().to_string();
+            self.schedules_ui.store.create(
+                NewScheduledTask {
+                    title,
+                    prompt,
+                    project_key,
+                    cwd,
+                    schedule,
+                    model,
+                    effort: None,
+                },
+                now,
+            )
+        };
+
+        match res {
+            Ok(task) => {
+                let verb = if self.schedules_ui.editing_id.is_some() {
+                    "Updated"
+                } else {
+                    "Scheduled"
+                };
+                if let Err(err) = self.schedules_ui.store.save() {
+                    self.push_toast(ToastTone::Warning, err);
+                }
+                self.schedules_ui.blur_inputs();
+                self.schedules_ui.form_open = false;
+                self.schedules_ui.editing_id = None;
+                self.schedules_ui.form_error = None;
+                self.push_toast(
+                    ToastTone::Info,
+                    format!(
+                        "{verb} '{}': {}",
+                        task.title,
+                        format_task_schedule(&task.schedule)
+                    ),
+                );
+            }
+            Err(err) => {
+                self.schedules_ui.form_error = Some(err);
+            }
+        }
+    }
+
+    pub(crate) fn toggle_all_schedules_enabled(&mut self) {
+        let next = !self.schedules_ui.store.global_enabled;
+        self.schedules_ui
+            .store
+            .set_global_enabled(next, now_epoch_ms());
+        if let Err(err) = self.schedules_ui.store.save() {
+            self.push_toast(ToastTone::Warning, err);
+        }
+        let label = if self.schedules_ui.store.global_enabled {
+            "enabled"
+        } else {
+            "paused"
+        };
+        self.status_message = Some(format!("Scheduled tasks {label}"));
+    }
+
+    pub(crate) fn toggle_scheduled_task_enabled(&mut self, id: &str) {
+        let now = now_epoch_ms();
+        let next = self
+            .schedules_ui
+            .store
+            .get(id)
+            .map(|t| !t.enabled)
+            .unwrap_or(false);
+        match self.schedules_ui.store.set_enabled(id, next, now) {
+            Ok(_) => {
+                if let Err(err) = self.schedules_ui.store.save() {
+                    self.push_toast(ToastTone::Warning, err);
+                }
+            }
+            Err(err) => {
+                self.push_toast(ToastTone::Warning, err);
+            }
+        }
+    }
+
+    pub(crate) fn dismiss_missed_scheduled_task(&mut self, id: &str) {
+        if self.schedules_ui.store.dismiss_missed(id).is_ok()
+            && let Err(err) = self.schedules_ui.store.save()
+        {
+            self.push_toast(ToastTone::Warning, err);
+        }
+    }
+
+    pub(crate) fn delete_scheduled_task(&mut self, id: &str) {
+        if self.schedules_ui.editing_id.as_deref() == Some(id) {
+            self.cancel_schedule_form();
+        }
+        if let Ok(task) = self.schedules_ui.store.delete(id) {
+            if let Err(err) = self.schedules_ui.store.save() {
+                self.push_toast(ToastTone::Warning, err);
+            }
+            self.status_message = Some(format!("Deleted scheduled task '{}'", task.title));
+        }
+    }
+}
+
+fn chip_btn(
+    key: impl Into<String>,
+    label: &'static str,
+    active: bool,
+    p: SeltPalette,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    el().key(key.into())
+        .role("button")
+        .label(label)
+        .checked(active)
+        .focusable(true)
+        .h(22.0)
+        .px(8.0)
+        .w_fit()
+        .shrink_by(0.0)
+        .center()
+        .radius(5.0)
+        .cursor(Cursor::Pointer)
+        .fill(if active {
+            p.accent.alpha(0.18)
+        } else {
+            p.bg_raised
+        })
+        .hover(p.bg_hover)
+        .border(1.0, if active { p.accent } else { p.border })
+        .on_press(move |s: &mut AppState| on_press(s))
+        .child(
+            text(label)
+                .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
+                .color(if active { p.accent } else { p.text_dim })
+                .a11y_hidden(),
+        )
+}
+
+fn project_label_for_key(state: &AppState, key: &str) -> String {
+    state
+        .workspace
+        .projects()
+        .iter()
+        .find(|p| p.storage_key == key)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| {
+            if key == crate::unsaved::GENERAL_WORKSPACE_KEY {
+                "General".to_string()
+            } else {
+                key.to_string()
+            }
+        })
+}
+
+pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
+    let mono = TextStyle::new(11.5, 400.0).mono();
+    let now = now_epoch_ms();
+    let local_now = epoch_ms_to_local(now).format_datetime();
+    let active_project = state.active_project_key();
+    let active_count = state.schedules_ui.store.active_count();
+    let missed_count = state.schedules_ui.store.missed_count();
+    let global_enabled = state.schedules_ui.store.global_enabled;
+
+    let global_label = if global_enabled {
+        format!("Active ({active_count})")
+    } else {
+        format!("Paused ({active_count})")
+    };
+    let global_dot = if global_enabled { p.green } else { p.yellow };
+
+    let header = row()
+        .key("schedules-header")
+        .w_full()
+        .h(38.0)
+        .px(10.0)
+        .center_y()
+        .gap(6.0)
+        .fill(p.bg_panel)
+        .child(
+            text("Scheduled Tasks")
+                .font(TextStyle::new(12.5, 600.0))
+                .color(p.text)
+                .shrink_by(0.0),
+        )
+        .child(spacer())
+        .child(action_pill(
+            "schedules-new-btn",
+            if state.schedules_ui.form_open && state.schedules_ui.editing_id.is_none() {
+                "Close Form"
+            } else {
+                "+ New"
+            },
+            ButtonStyle::Primary,
+            p,
+            |s| {
+                if s.schedules_ui.form_open && s.schedules_ui.editing_id.is_none() {
+                    s.cancel_schedule_form();
+                } else {
+                    s.open_new_schedule_form();
+                }
+            },
+        ))
+        .child(panel_close_btn(
+            "schedules-close",
+            "Close Scheduled Tasks",
+            p,
+            |s, tx| {
+                s.close_schedules_panel();
+                s.focus_terminal_if_visible(tx);
+            },
+        ));
+
+    let global_toggle = row()
+        .key("schedules-global-toggle")
+        .role("button")
+        .label(global_label.clone())
+        .focusable(true)
+        .h(24.0)
+        .px(9.0)
+        .w_fit()
+        .shrink_by(0.0)
+        .center_y()
+        .gap(6.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .fill(p.bg_raised)
+        .hover(p.bg_hover)
+        .border(1.0, p.border)
+        .on_press(|s: &mut AppState| s.toggle_all_schedules_enabled())
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(global_dot)
+                .a11y_hidden(),
+        )
+        .child(
+            text(global_label)
+                .font(TextStyle::new(11.5, 500.0))
+                .color(p.text_dim)
+                .a11y_hidden(),
+        );
+
+    let filter_bar = row()
+        .key("schedules-filter-bar")
+        .w_full()
+        .h(34.0)
+        .px(space::S2)
+        .center_y()
+        .gap(6.0)
+        .fill(p.bg_panel)
+        .child(global_toggle)
+        .child(chip_btn(
+            "schedules-scope-project",
+            "This project",
+            !state.schedules_ui.show_all_projects,
+            p,
+            |s| s.schedules_ui.show_all_projects = false,
+        ))
+        .child(chip_btn(
+            "schedules-scope-all",
+            "All projects",
+            state.schedules_ui.show_all_projects,
+            p,
+            |s| s.schedules_ui.show_all_projects = true,
+        ))
+        .child(spacer())
+        .child(
+            text(format!("Local {local_now}"))
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(p.text_dim)
+                .shrink_by(0.0),
+        );
+
+    let mut body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(space::S3)
+        .gap(10.0)
+        .scroll(ScrollSpec::default());
+
+    // Load error banner (refusing to overwrite corrupted schedules.json)
+    if let Some(load_err) = &state.schedules_ui.store.load_error {
+        body = body.child(
+            col()
+                .key("schedules-load-error-banner")
+                .w_full()
+                .padding(space::S2)
+                .gap(4.0)
+                .radius(radius::MD)
+                .fill(p.bg_raised)
+                .border(1.0, p.red.alpha(0.65))
+                .child(
+                    text("Schedules file could not be loaded (saves paused to prevent data loss)")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(p.red),
+                )
+                .child(text(load_err.clone()).font(mono).color(p.text_dim)),
+        );
+    }
+
+    // Missed tasks banner (surfaced immediately on reopen)
+    if missed_count > 0 {
+        let mut missed_box = col()
+            .key("schedules-missed-banner")
+            .w_full()
+            .padding(space::S2)
+            .gap(6.0)
+            .radius(radius::MD)
+            .fill(p.bg_raised)
+            .border(1.0, p.yellow.alpha(0.55))
+            .child(
+                text(format!("Missed while Selt was closed ({missed_count})"))
+                    .font(TextStyle::new(11.5, 600.0))
+                    .color(p.yellow),
+            );
+        for (idx, task) in state
+            .schedules_ui
+            .store
+            .tasks()
+            .iter()
+            .filter(|t| t.missed_at_ms.is_some())
+            .enumerate()
+        {
+            let id_run = task.id.clone();
+            let id_dismiss = task.id.clone();
+            let missed_when = task
+                .missed_at_ms
+                .map(|ms| epoch_ms_to_local(ms).format_datetime())
+                .unwrap_or_default();
+            missed_box = missed_box.child(
+                row()
+                    .key(format!("schedules-missed-row-{idx}"))
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text(format!("{} ({missed_when})", task.title))
+                            .font(mono)
+                            .color(p.text)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(action_pill(
+                        format!("schedules-missed-run-{idx}"),
+                        "Run now",
+                        ButtonStyle::Tinted(p.accent),
+                        p,
+                        move |s| {
+                            if let Err(err) = s.run_scheduled_task_now(&id_run, false) {
+                                s.push_toast(ToastTone::Warning, err);
+                            }
+                        },
+                    ))
+                    .child(action_pill(
+                        format!("schedules-missed-dismiss-{idx}"),
+                        "Dismiss",
+                        ButtonStyle::Ghost,
+                        p,
+                        move |s| s.dismiss_missed_scheduled_task(&id_dismiss),
+                    )),
+            );
+        }
+        body = body.child(missed_box);
+    }
+
+    // Create / Edit form
+    if state.schedules_ui.form_open {
+        body = body.child(schedule_form_card(state, p));
+    }
+
+    // Task list
+    let visible_tasks: Vec<&ScheduledTask> = state
+        .schedules_ui
+        .store
+        .tasks()
+        .iter()
+        .filter(|t| state.schedules_ui.show_all_projects || t.project_key == active_project)
+        .collect();
+
+    if visible_tasks.is_empty() {
+        body = body.child(
+            text(if state.schedules_ui.show_all_projects {
+                "No scheduled tasks yet. Create one above or ask the agent with /schedule."
+            } else {
+                "No scheduled tasks for this project. Create one above, switch to All projects, or use /schedule in chat."
+            })
+            .font(type_::BODY)
+            .color(p.text_dim),
+        );
+    } else {
+        for (idx, task) in visible_tasks.iter().enumerate() {
+            body = body.child(schedule_task_card(state, task, idx, now, p));
+        }
+    }
+
+    col()
+        .key("schedules-pane")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .radius(radius::LG)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(filter_bar)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(body)
+}
+
+fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
+    let mono = TextStyle::new(11.5, 400.0).mono();
+    let is_edit = state.schedules_ui.editing_id.is_some();
+    let kind = state.schedules_ui.kind;
+
+    let kind_row = row()
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(chip_btn(
+            "schedules-kind-once",
+            ScheduleFormKind::Once.label(),
+            kind == ScheduleFormKind::Once,
+            p,
+            |s| {
+                s.schedules_ui.blur_inputs();
+                s.schedules_ui.kind = ScheduleFormKind::Once;
+            },
+        ))
+        .child(chip_btn(
+            "schedules-kind-interval",
+            ScheduleFormKind::Interval.label(),
+            kind == ScheduleFormKind::Interval,
+            p,
+            |s| {
+                s.schedules_ui.blur_inputs();
+                s.schedules_ui.kind = ScheduleFormKind::Interval;
+            },
+        ))
+        .child(chip_btn(
+            "schedules-kind-daily",
+            ScheduleFormKind::Daily.label(),
+            kind == ScheduleFormKind::Daily,
+            p,
+            |s| {
+                s.schedules_ui.blur_inputs();
+                s.schedules_ui.kind = ScheduleFormKind::Daily;
+            },
+        ))
+        .child(chip_btn(
+            "schedules-kind-weekly",
+            ScheduleFormKind::Weekly.label(),
+            kind == ScheduleFormKind::Weekly,
+            p,
+            |s| {
+                s.schedules_ui.blur_inputs();
+                s.schedules_ui.kind = ScheduleFormKind::Weekly;
+            },
+        ));
+
+    let mut form = col()
+        .key("schedules-form")
+        .w_full()
+        .padding(space::S3)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border)
+        .child(
+            text(if is_edit {
+                "Edit scheduled task"
+            } else {
+                "New scheduled task"
+            })
+            .font(TextStyle::new(12.0, 600.0))
+            .color(p.text),
+        )
+        .child(
+            text_input(&state.schedules_ui.title_input, mono)
+                .key("schedules-title-input")
+                .label("Task title")
+                .single_line()
+                .align_y(Align::Center)
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(p.bg)
+                .border(1.0, p.border)
+                .color(p.text)
+                .placeholder("Title (e.g. Morning dependency audit)…", p.text_dim)
+                .on_edit(|s: &mut AppState| &mut s.schedules_ui.title_input),
+        )
+        .child(
+            text_input(&state.schedules_ui.prompt_input, mono)
+                .key("schedules-prompt-input")
+                .label("Agent prompt")
+                .w_full()
+                .h(62.0)
+                .padding(8.0)
+                .radius(6.0)
+                .fill(p.bg)
+                .border(1.0, p.border)
+                .color(p.text)
+                .placeholder(
+                    "Prompt for the agent (runs automatically in a new agent tab)…",
+                    p.text_dim,
+                )
+                .on_edit(|s: &mut AppState| &mut s.schedules_ui.prompt_input),
+        )
+        .child(kind_row);
+
+    match kind {
+        ScheduleFormKind::Once => {
+            form = form
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text_input(&state.schedules_ui.date_input, mono)
+                                .key("schedules-date-input")
+                                .label("Date (YYYY-MM-DD)")
+                                .single_line()
+                                .align_y(Align::Center)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .h(28.0)
+                                .px(8.0)
+                                .radius(6.0)
+                                .fill(p.bg)
+                                .border(1.0, p.border)
+                                .color(p.text)
+                                .placeholder("YYYY-MM-DD", p.text_dim)
+                                .on_edit(|s: &mut AppState| &mut s.schedules_ui.date_input),
+                        )
+                        .child(
+                            text_input(&state.schedules_ui.time_input, mono)
+                                .key("schedules-time-input")
+                                .label("Time (HH:MM)")
+                                .single_line()
+                                .align_y(Align::Center)
+                                .w(92.0)
+                                .h(28.0)
+                                .px(8.0)
+                                .radius(6.0)
+                                .fill(p.bg)
+                                .border(1.0, p.border)
+                                .color(p.text)
+                                .placeholder("HH:MM", p.text_dim)
+                                .on_edit(|s: &mut AppState| &mut s.schedules_ui.time_input),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(chip_btn("schedules-preset-15m", "+15m", false, p, |s| {
+                            s.apply_schedule_quick_preset("+15m")
+                        }))
+                        .child(chip_btn("schedules-preset-1h", "+1h", false, p, |s| {
+                            s.apply_schedule_quick_preset("+1h")
+                        }))
+                        .child(chip_btn(
+                            "schedules-preset-tmrw",
+                            "Tomorrow 09:00",
+                            false,
+                            p,
+                            |s| s.apply_schedule_quick_preset("tomorrow-9am"),
+                        )),
+                );
+        }
+        ScheduleFormKind::Interval => {
+            form = form
+                .child(
+                    text_input(&state.schedules_ui.interval_input, mono)
+                        .key("schedules-interval-input")
+                        .label("Repeat interval")
+                        .single_line()
+                        .align_y(Align::Center)
+                        .w_full()
+                        .h(28.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .fill(p.bg)
+                        .border(1.0, p.border)
+                        .color(p.text)
+                        .placeholder("Interval (e.g. 15m, 1h, 6h, 1d)", p.text_dim)
+                        .on_edit(|s: &mut AppState| &mut s.schedules_ui.interval_input),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(chip_btn("schedules-int-15m", "15m", false, p, |s| {
+                            s.apply_schedule_quick_preset("15m")
+                        }))
+                        .child(chip_btn("schedules-int-30m", "30m", false, p, |s| {
+                            s.apply_schedule_quick_preset("30m")
+                        }))
+                        .child(chip_btn("schedules-int-1h", "1h", false, p, |s| {
+                            s.apply_schedule_quick_preset("1h")
+                        }))
+                        .child(chip_btn("schedules-int-6h", "6h", false, p, |s| {
+                            s.apply_schedule_quick_preset("6h")
+                        }))
+                        .child(chip_btn("schedules-int-1d", "1d", false, p, |s| {
+                            s.apply_schedule_quick_preset("1d")
+                        })),
+                );
+        }
+        ScheduleFormKind::Daily => {
+            form = form.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text_input(&state.schedules_ui.time_input, mono)
+                            .key("schedules-time-input")
+                            .label("Daily time (HH:MM)")
+                            .single_line()
+                            .align_y(Align::Center)
+                            .w(96.0)
+                            .h(28.0)
+                            .px(8.0)
+                            .radius(6.0)
+                            .fill(p.bg)
+                            .border(1.0, p.border)
+                            .color(p.text)
+                            .placeholder("09:00", p.text_dim)
+                            .on_edit(|s: &mut AppState| &mut s.schedules_ui.time_input),
+                    )
+                    .child(chip_btn("schedules-daily-09", "09:00", false, p, |s| {
+                        s.apply_schedule_quick_preset("09:00")
+                    }))
+                    .child(chip_btn("schedules-daily-13", "13:00", false, p, |s| {
+                        s.apply_schedule_quick_preset("13:00")
+                    }))
+                    .child(chip_btn("schedules-daily-18", "18:00", false, p, |s| {
+                        s.apply_schedule_quick_preset("18:00")
+                    })),
+            );
+        }
+        ScheduleFormKind::Weekly => {
+            let mut days_row = row().w_full().center_y().gap(4.0);
+            for d in 0..7usize {
+                let on = state.schedules_ui.weekdays[d];
+                days_row = days_row.child(chip_btn(
+                    format!("schedules-day-{d}"),
+                    weekday_short_label(d as u8),
+                    on,
+                    p,
+                    move |s| s.schedules_ui.weekdays[d] = !s.schedules_ui.weekdays[d],
+                ));
+            }
+            form = form.child(days_row).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text_input(&state.schedules_ui.time_input, mono)
+                            .key("schedules-time-input")
+                            .label("Time (HH:MM)")
+                            .single_line()
+                            .align_y(Align::Center)
+                            .w(96.0)
+                            .h(28.0)
+                            .px(8.0)
+                            .radius(6.0)
+                            .fill(p.bg)
+                            .border(1.0, p.border)
+                            .color(p.text)
+                            .placeholder("09:00", p.text_dim)
+                            .on_edit(|s: &mut AppState| &mut s.schedules_ui.time_input),
+                    )
+                    .child(chip_btn(
+                        "schedules-wk-weekdays",
+                        "Weekdays",
+                        false,
+                        p,
+                        |s| s.apply_schedule_quick_preset("weekdays"),
+                    ))
+                    .child(chip_btn(
+                        "schedules-wk-weekends",
+                        "Weekends",
+                        false,
+                        p,
+                        |s| s.apply_schedule_quick_preset("weekends"),
+                    )),
+            );
+        }
+    }
+
+    form = form.child(
+        text_input(&state.schedules_ui.model_input, mono)
+            .key("schedules-model-input")
+            .label("Optional model override")
+            .single_line()
+            .align_y(Align::Center)
+            .w_full()
+            .h(26.0)
+            .px(8.0)
+            .radius(6.0)
+            .fill(p.bg)
+            .border(1.0, p.border)
+            .color(p.text)
+            .placeholder(
+                "Optional model (e.g. anthropic/claude-sonnet-4-6)",
+                p.text_dim,
+            )
+            .on_edit(|s: &mut AppState| &mut s.schedules_ui.model_input),
+    );
+
+    if let Some(err) = &state.schedules_ui.form_error {
+        form = form.child(
+            text(err.clone())
+                .font(TextStyle::new(11.0, 500.0))
+                .color(p.red),
+        );
+    }
+
+    form.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(action_pill_sized(
+                "schedules-submit-btn",
+                if is_edit {
+                    "Save changes"
+                } else {
+                    "Create schedule"
+                },
+                26.0,
+                ButtonStyle::Primary,
+                p,
+                |s| s.submit_schedule_form(),
+            ))
+            .child(action_pill_sized(
+                "schedules-cancel-btn",
+                "Cancel",
+                26.0,
+                ButtonStyle::Ghost,
+                p,
+                |s| s.cancel_schedule_form(),
+            )),
+    )
+}
+
+fn schedule_task_card(
+    state: &AppState,
+    task: &ScheduledTask,
+    idx: usize,
+    now_ms: u64,
+    p: SeltPalette,
+) -> El {
+    let mono = TextStyle::new(11.0, 400.0).mono();
+    let dot_color = if task.missed_at_ms.is_some() {
+        p.yellow
+    } else if task.enabled && !task.completed {
+        p.green
+    } else {
+        p.text_dim
+    };
+
+    let sched_badge = format_task_schedule(&task.schedule);
+    let mut meta = Vec::new();
+    if task.completed {
+        meta.push("Completed".to_string());
+    } else if !task.enabled {
+        meta.push("Paused".to_string());
+    } else if let Some(next_ms) = task.next_run_at_ms {
+        meta.push(format!(
+            "Next: {} ({})",
+            epoch_ms_to_local(next_ms).format_datetime(),
+            format_relative_time(next_ms, now_ms)
+        ));
+    } else if task.missed_at_ms.is_some() {
+        meta.push("Missed".to_string());
+    }
+    if task.run_count > 0 {
+        meta.push(format!("{} run(s)", task.run_count));
+    }
+    if let Some(m) = &task.model {
+        meta.push(m.clone());
+    }
+    if state.schedules_ui.show_all_projects {
+        meta.push(project_label_for_key(state, &task.project_key));
+    }
+
+    let id_run = task.id.clone();
+    let id_toggle = task.id.clone();
+    let id_edit = task.id.clone();
+    let id_del = task.id.clone();
+    let open_tid = task
+        .last_run_terminal_id
+        .clone()
+        .filter(|tid| state.terminals.tabs.iter().any(|t| &t.id == tid));
+
+    let mut actions = row()
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(action_pill(
+            format!("schedules-run-{idx}"),
+            "Run now",
+            ButtonStyle::Secondary,
+            p,
+            move |s| {
+                if let Err(err) = s.run_scheduled_task_now(&id_run, false) {
+                    s.push_toast(ToastTone::Warning, err);
+                }
+            },
+        ))
+        .child(action_pill(
+            format!("schedules-toggle-{idx}"),
+            if task.enabled { "Pause" } else { "Resume" },
+            ButtonStyle::Ghost,
+            p,
+            move |s| s.toggle_scheduled_task_enabled(&id_toggle),
+        ))
+        .child(action_pill(
+            format!("schedules-edit-{idx}"),
+            "Edit",
+            ButtonStyle::Ghost,
+            p,
+            move |s| s.edit_scheduled_task(&id_edit),
+        ));
+
+    if let Some(tid) = open_tid {
+        actions = actions.child(action_pill(
+            format!("schedules-open-run-{idx}"),
+            "Open run",
+            ButtonStyle::Tinted(p.accent),
+            p,
+            move |s| {
+                s.focus_attention_terminal(&tid);
+                s.pending_focus_terminal = true;
+            },
+        ));
+    }
+
+    actions = actions.child(spacer()).child(action_pill(
+        format!("schedules-delete-{idx}"),
+        "Delete",
+        ButtonStyle::Tinted(p.red),
+        p,
+        move |s| s.delete_scheduled_task(&id_del),
+    ));
+
+    let prompt_preview = task
+        .prompt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    col()
+        .key(format!("schedules-card-{idx}"))
+        .w_full()
+        .padding(space::S2)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(p.bg_panel)
+        .border(
+            1.0,
+            if task.missed_at_ms.is_some() {
+                p.yellow.alpha(0.5)
+            } else {
+                p.border
+            },
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(dot_color)
+                        .shrink_by(0.0),
+                )
+                .child(
+                    text(task.title.clone())
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(if task.enabled && !task.completed {
+                            p.text
+                        } else {
+                            p.text_dim
+                        })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    el().px(6.0)
+                        .h(18.0)
+                        .center()
+                        .radius(999.0)
+                        .fill(p.bg_raised)
+                        .border(1.0, p.border)
+                        .shrink_by(0.0)
+                        .child(
+                            text(sched_badge)
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(p.text_dim),
+                        ),
+                ),
+        )
+        .child(
+            text(prompt_preview)
+                .font(type_::BODY)
+                .color(p.text_dim)
+                .truncate(),
+        )
+        .child(
+            text(meta.join(" · "))
+                .font(mono)
+                .color(p.text_dim)
+                .truncate(),
+        )
+        .child(actions)
+}

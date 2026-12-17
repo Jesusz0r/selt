@@ -213,3 +213,46 @@ fn interrupted_promotion_journal_recovers_on_startup_and_challenge_registers_run
         let _ = fs::remove_dir_all(d);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn promote_rejects_ancestor_symlink_in_primary_root() {
+    use selt_runtime::worldline_journal::stage_promotion_journal;
+    use selt_runtime::worldlines::WorldlineChangedFile;
+    use std::os::unix::fs::symlink;
+
+    let data_dir = temp_dir("sym-data");
+    let repo_dir = temp_dir("sym-repo");
+    let outside_dir = temp_dir("sym-outside");
+    fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    init_git_repo(&repo_dir);
+
+    let mut mgr = WorldlineManager::new(data_dir.clone());
+    let cmp = mgr.fork_comparison(&repo_dir, None, None).unwrap();
+
+    // Primary has `sub` pointing outside the repo via symlink; staging a promotion
+    // targeting `sub/nested.txt` must fail closed before writing or backing up.
+    symlink(&outside_dir, repo_dir.join("sub")).unwrap();
+
+    let applied = vec![WorldlineChangedFile {
+        rel_path: "sub/nested.txt".into(),
+        status: WorldlineFileStatus::Created,
+    }];
+    let err = stage_promotion_journal(
+        &data_dir.join("worlds"),
+        &cmp,
+        WorldlineLabel::A,
+        "deadbeef",
+        &applied,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_ascii_lowercase().contains("symlink"),
+        "expected symlink rejection, got: {err}"
+    );
+    assert!(!outside_dir.join("nested.txt").exists());
+
+    for d in [data_dir, repo_dir, outside_dir] {
+        let _ = fs::remove_dir_all(d);
+    }
+}

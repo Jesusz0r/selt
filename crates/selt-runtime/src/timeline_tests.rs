@@ -317,3 +317,60 @@ fn timeline_filters_readonly_tools_dedups_watcher_echoes_and_coalesces_bursts() 
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn revert_hunk_rejects_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_root("hunk-symlink");
+    let outside = temp_root("hunk-symlink-outside");
+    let target = outside.join("secret.txt");
+    fs::write(&target, "line1\nline2\n").unwrap();
+    symlink(&target, root.join("link.txt")).unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    store.capture_baseline_if_missing("term-1", &root, "link.txt");
+    let hunks = compute_review_hunks("line1\nline2\n", "line1\nchanged\n");
+    let err = store
+        .revert_hunk(
+            "term-1",
+            &root,
+            "link.txt",
+            "line1\nchanged\n",
+            &hunks[0].spec,
+        )
+        .unwrap_err();
+    assert!(err.contains("symlink"), "got: {err}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "line1\nline2\n");
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn last_snapshot_cache_is_bounded_and_cleared_on_accept_all() {
+    let mut store = TimelineReviewStore::new();
+    let st = store.by_terminal.entry("term-1".into()).or_default();
+    for i in 0..320 {
+        st.record_last_snapshot(format!("src/f{i}.rs"), Some("x".repeat(128)));
+    }
+    assert!(
+        st.last_snapshot_by_path.len() <= MAX_LAST_SNAPSHOT_ENTRIES,
+        "len={}",
+        st.last_snapshot_by_path.len()
+    );
+    assert!(st.last_snapshot_bytes <= MAX_LAST_SNAPSHOT_TOTAL_BYTES);
+
+    // Byte cap evicts older large entries.
+    for i in 0..10 {
+        st.record_last_snapshot(format!("big/b{i}.txt"), Some("y".repeat(2 * 1024 * 1024)));
+    }
+    assert!(st.last_snapshot_bytes <= MAX_LAST_SNAPSHOT_TOTAL_BYTES);
+    assert!(st.last_snapshot_by_path.len() <= 5);
+
+    store.accept_all_files("term-1");
+    let st = store.by_terminal.get("term-1").unwrap();
+    assert!(st.last_snapshot_by_path.is_empty());
+    assert_eq!(st.last_snapshot_bytes, 0);
+}

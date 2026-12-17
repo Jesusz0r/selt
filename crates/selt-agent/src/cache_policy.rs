@@ -40,6 +40,7 @@ pub enum CacheFeature {
     PromptCacheBreakpoint,
     PromptCacheOptions,
     Ttl,
+    ReasoningEffort,
 }
 
 impl CacheFeature {
@@ -50,6 +51,7 @@ impl CacheFeature {
             Self::PromptCacheBreakpoint => "prompt-cache-breakpoint",
             Self::PromptCacheOptions => "prompt-cache-options",
             Self::Ttl => "ttl",
+            Self::ReasoningEffort => "reasoning-effort",
         }
     }
 }
@@ -265,6 +267,21 @@ pub fn documented_cache_capability(
         {
             return supported("direct xAI Responses documents prompt_cache_key");
         }
+        (
+            ProviderId::OpenCodeZen | ProviderId::OpenCodeGo | ProviderId::GithubCopilot,
+            ProviderProtocol::OpenAiResponses,
+        ) => match feature {
+            CacheFeature::PromptCacheKey if !model.trim().is_empty() => {
+                return supported("Responses proxy accepts prompt_cache_key");
+            }
+            CacheFeature::PromptCacheBreakpoint if is_gpt56_or_later_model(model) => {
+                return supported("GPT-5.6+ Responses proxy accepts prompt_cache_breakpoint");
+            }
+            CacheFeature::PromptCacheOptions if is_gpt56_or_later_model(model) => {
+                return supported("GPT-5.6+ Responses proxy accepts prompt_cache_options");
+            }
+            _ => {}
+        },
         _ => {}
     }
 
@@ -445,21 +462,9 @@ impl CacheCapabilityGate {
         provider: ProviderId,
         protocol: ProviderProtocol,
         route: &str,
-        model: &str,
+        _model: &str,
     ) -> Option<CacheIdentity> {
-        let identity = cache_identity_for(session_seed, role, provider, protocol, route)?;
-        if provider == ProviderId::Xai
-            && !self.supported(
-                provider,
-                protocol,
-                route,
-                model,
-                CacheFeature::PromptCacheKey,
-            )
-        {
-            return None;
-        }
-        Some(identity)
+        cache_identity_for(session_seed, role, provider, protocol, route)
     }
 }
 
@@ -491,6 +496,21 @@ impl CacheCapabilityGate {
                 )
                 .status
                 != CapabilityStatus::Rejected;
+        let prompt_cache_breakpoints = self.supported(
+            provider,
+            protocol,
+            route,
+            model,
+            CacheFeature::PromptCacheBreakpoint,
+        );
+        let prompt_cache_options = prompt_cache_breakpoints
+            && self.supported(
+                provider,
+                protocol,
+                route,
+                model,
+                CacheFeature::PromptCacheOptions,
+            );
         RouteCacheFlags {
             anthropic_cache_markers,
             prompt_cache_key: self.supported(
@@ -500,20 +520,8 @@ impl CacheCapabilityGate {
                 model,
                 CacheFeature::PromptCacheKey,
             ),
-            prompt_cache_options: self.supported(
-                provider,
-                protocol,
-                route,
-                model,
-                CacheFeature::PromptCacheOptions,
-            ),
-            prompt_cache_breakpoints: self.supported(
-                provider,
-                protocol,
-                route,
-                model,
-                CacheFeature::PromptCacheBreakpoint,
-            ),
+            prompt_cache_options,
+            prompt_cache_breakpoints,
         }
     }
 }
@@ -529,6 +537,23 @@ pub fn resolve_route_cache_flags(
     if let Some(g) = gate {
         return g.route_flags(provider, protocol, route, model);
     }
+    let prompt_cache_breakpoints = documented_cache_capability(
+        provider,
+        protocol,
+        route,
+        model,
+        CacheFeature::PromptCacheBreakpoint,
+    )
+    .supported;
+    let prompt_cache_options = prompt_cache_breakpoints
+        && documented_cache_capability(
+            provider,
+            protocol,
+            route,
+            model,
+            CacheFeature::PromptCacheOptions,
+        )
+        .supported;
     RouteCacheFlags {
         anthropic_cache_markers: protocol == ProviderProtocol::AnthropicMessages,
         prompt_cache_key: documented_cache_capability(
@@ -539,22 +564,8 @@ pub fn resolve_route_cache_flags(
             CacheFeature::PromptCacheKey,
         )
         .supported,
-        prompt_cache_options: documented_cache_capability(
-            provider,
-            protocol,
-            route,
-            model,
-            CacheFeature::PromptCacheOptions,
-        )
-        .supported,
-        prompt_cache_breakpoints: documented_cache_capability(
-            provider,
-            protocol,
-            route,
-            model,
-            CacheFeature::PromptCacheBreakpoint,
-        )
-        .supported,
+        prompt_cache_options,
+        prompt_cache_breakpoints,
     }
 }
 
@@ -641,5 +652,103 @@ mod tests {
             "gpt-5.6-sol",
             CacheFeature::PromptCacheBreakpoint,
         ));
+
+        // OpenCodeZen / OpenCodeGo / GithubCopilot Responses cache capabilities.
+        for prov in [
+            ProviderId::OpenCodeZen,
+            ProviderId::OpenCodeGo,
+            ProviderId::GithubCopilot,
+        ] {
+            assert!(gate.supported(
+                prov,
+                ProviderProtocol::OpenAiResponses,
+                "https://proxy.example/v1",
+                "gpt-5.6-sol",
+                CacheFeature::PromptCacheKey,
+            ));
+            assert!(gate.supported(
+                prov,
+                ProviderProtocol::OpenAiResponses,
+                "https://proxy.example/v1",
+                "gpt-5.6-sol",
+                CacheFeature::PromptCacheBreakpoint,
+            ));
+            assert!(gate.supported(
+                prov,
+                ProviderProtocol::OpenAiResponses,
+                "https://proxy.example/v1",
+                "gpt-5.6-sol",
+                CacheFeature::PromptCacheOptions,
+            ));
+            assert!(!gate.supported(
+                prov,
+                ProviderProtocol::OpenAiResponses,
+                "https://proxy.example/v1",
+                "gpt-4o",
+                CacheFeature::PromptCacheBreakpoint,
+            ));
+        }
+
+        // Custom XAI_BASE_URL still yields a CacheIdentity for x-grok-conv-id.
+        let xai_ident = gate.identity_for_role(
+            "durable:s1",
+            CacheRole::Main,
+            ProviderId::Xai,
+            ProviderProtocol::OpenAiResponses,
+            "https://custom-xai-proxy.example/v1",
+            "grok-4.7",
+        );
+        assert!(xai_ident.is_some());
+
+        // ReasoningEffort rejection sticks in the capability gate.
+        gate.record_rejected(
+            ProviderId::OpenRouter,
+            ProviderProtocol::OpenAiCompletions,
+            "https://openrouter.ai/api/v1",
+            "acme/no-reasoning",
+            CacheFeature::ReasoningEffort,
+            "unsupported reasoning_effort",
+        );
+        assert_eq!(
+            gate.observe(
+                ProviderId::OpenRouter,
+                ProviderProtocol::OpenAiCompletions,
+                "https://openrouter.ai/api/v1",
+                "acme/no-reasoning",
+                CacheFeature::ReasoningEffort,
+            )
+            .status,
+            CapabilityStatus::Rejected
+        );
+    }
+
+    #[test]
+    fn rejecting_breakpoints_disables_explicit_prompt_cache_options_in_route_flags() {
+        let gate = CacheCapabilityGate::new();
+        let before = gate.route_flags(
+            ProviderId::OpenAi,
+            ProviderProtocol::OpenAiResponses,
+            "https://api.openai.com/v1",
+            "gpt-5.6-sol",
+        );
+        assert!(before.prompt_cache_breakpoints);
+        assert!(before.prompt_cache_options);
+
+        gate.record_rejected(
+            ProviderId::OpenAi,
+            ProviderProtocol::OpenAiResponses,
+            "https://api.openai.com/v1",
+            "gpt-5.6-sol",
+            CacheFeature::PromptCacheBreakpoint,
+            "unknown field prompt_cache_breakpoint",
+        );
+        let after = gate.route_flags(
+            ProviderId::OpenAi,
+            ProviderProtocol::OpenAiResponses,
+            "https://api.openai.com/v1",
+            "gpt-5.6-sol",
+        );
+        assert!(!after.prompt_cache_breakpoints);
+        assert!(!after.prompt_cache_options);
     }
 }

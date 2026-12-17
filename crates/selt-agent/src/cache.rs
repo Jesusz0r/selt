@@ -57,82 +57,157 @@ pub fn build_cached_prefix(system: &str, tools: &[Value]) -> CachedPrefix {
     }
 }
 
-/// Stamp `cache_control` onto the newest eligible history block within the 20-block lookback.
-/// Coalesces consecutive `tool_use` or `tool_result` runs into one lookback step, skips
-/// `thinking`/`tool_use`, and never double-stamps an already-marked block.
-pub fn stamp_history_cache(messages: &[Value]) -> Vec<Value> {
+fn is_request_overlay_message(msg_obj: &Map<String, Value>) -> bool {
+    msg_obj.get("role").and_then(Value::as_str) == Some("user")
+        && msg_obj
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("<working-set>\n") && s.ends_with("\n</working-set>"))
+}
+
+enum StampOutcome {
+    Stamped(Value),
+    AlreadyMarked,
+    Exhausted,
+    NotEligible,
+}
+
+fn stamp_last_eligible_in_message(
+    msg_obj: &Map<String, Value>,
+    mark: &Value,
+    mut lookback: Option<&mut usize>,
+) -> StampOutcome {
+    match msg_obj.get("content") {
+        Some(Value::String(text)) => {
+            if let Some(lb) = lookback.as_deref_mut() {
+                if *lb == 0 {
+                    return StampOutcome::Exhausted;
+                }
+                *lb -= 1;
+            }
+            if text.is_empty() {
+                return StampOutcome::NotEligible;
+            }
+            let mut cloned = msg_obj.clone();
+            cloned.insert(
+                "content".to_string(),
+                Value::Array(vec![json!({
+                    "type": "text",
+                    "text": text,
+                    "cache_control": mark,
+                })]),
+            );
+            StampOutcome::Stamped(Value::Object(cloned))
+        }
+        Some(Value::Array(blocks)) => {
+            for block_idx in (0..blocks.len()).rev() {
+                let Some(block_obj) = blocks[block_idx].as_object() else {
+                    continue;
+                };
+                let b_type = block_obj.get("type").and_then(Value::as_str).unwrap_or("");
+                let prev_type = if block_idx > 0 {
+                    blocks[block_idx - 1]
+                        .as_object()
+                        .and_then(|o| o.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
+                let continues_run =
+                    (b_type == "tool_use" || b_type == "tool_result") && prev_type == b_type;
+                if !continues_run && let Some(lb) = lookback.as_deref_mut() {
+                    if *lb == 0 {
+                        return StampOutcome::Exhausted;
+                    }
+                    *lb -= 1;
+                }
+                let eligible = match b_type {
+                    "tool_result" | "image" => true,
+                    "text" => block_obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.is_empty()),
+                    _ => false,
+                };
+                if !eligible {
+                    continue;
+                }
+                if block_obj.contains_key("cache_control") {
+                    return StampOutcome::AlreadyMarked;
+                }
+                let mut updated_blocks = blocks.clone();
+                let mut updated_block = block_obj.clone();
+                updated_block.insert("cache_control".to_string(), mark.clone());
+                updated_blocks[block_idx] = Value::Object(updated_block);
+                let mut cloned_msg = msg_obj.clone();
+                cloned_msg.insert("content".to_string(), Value::Array(updated_blocks));
+                return StampOutcome::Stamped(Value::Object(cloned_msg));
+            }
+            StampOutcome::NotEligible
+        }
+        _ => StampOutcome::NotEligible,
+    }
+}
+
+/// Stamp `cache_control` onto up to `max_markers` history blocks (newest eligible block within
+/// the 20-block lookback, plus when `max_markers >= 2` the penultimate durable user/tool-result
+/// turn's last eligible block for rolling prefix hits).
+pub fn stamp_history_cache_with_budget(messages: &[Value], max_markers: usize) -> Vec<Value> {
     let mut next = messages.to_vec();
+    if max_markers == 0 || next.is_empty() {
+        return next;
+    }
     let mark = anthropic_cache_mark();
     let mut lookback = ANTHROPIC_HISTORY_LOOKBACK;
+    let mut first_stamped_msg: Option<usize> = None;
 
     for msg_idx in (0..next.len()).rev() {
         let Some(msg_obj) = next[msg_idx].as_object() else {
             continue;
         };
-        match msg_obj.get("content") {
-            Some(Value::String(text)) => {
-                if lookback == 0 {
-                    return next;
-                }
-                lookback -= 1;
-                if text.is_empty() {
-                    continue;
-                }
-                let mut cloned = msg_obj.clone();
-                cloned.insert(
-                    "content".to_string(),
-                    Value::Array(vec![json!({
-                        "type": "text",
-                        "text": text,
-                        "cache_control": mark,
-                    })]),
-                );
-                next[msg_idx] = Value::Object(cloned);
-                return next;
+        match stamp_last_eligible_in_message(msg_obj, &mark, Some(&mut lookback)) {
+            StampOutcome::Stamped(updated) => {
+                next[msg_idx] = updated;
+                first_stamped_msg = Some(msg_idx);
+                break;
             }
-            Some(Value::Array(blocks)) => {
-                for block_idx in (0..blocks.len()).rev() {
-                    let Some(block_obj) = blocks[block_idx].as_object() else {
-                        continue;
-                    };
-                    let b_type = block_obj.get("type").and_then(Value::as_str).unwrap_or("");
-                    let prev_type = if block_idx > 0 {
-                        blocks[block_idx - 1]
-                            .as_object()
-                            .and_then(|o| o.get("type"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                    } else {
-                        ""
-                    };
-                    let continues_run =
-                        (b_type == "tool_use" || b_type == "tool_result") && prev_type == b_type;
-                    if !continues_run {
-                        if lookback == 0 {
-                            return next;
-                        }
-                        lookback -= 1;
-                    }
-                    if !matches!(b_type, "text" | "tool_result" | "image") {
-                        continue;
-                    }
-                    if block_obj.contains_key("cache_control") {
-                        return next;
-                    }
-                    let mut updated_blocks = blocks.clone();
-                    let mut updated_block = block_obj.clone();
-                    updated_block.insert("cache_control".to_string(), mark);
-                    updated_blocks[block_idx] = Value::Object(updated_block);
-                    let mut cloned_msg = msg_obj.clone();
-                    cloned_msg.insert("content".to_string(), Value::Array(updated_blocks));
-                    next[msg_idx] = Value::Object(cloned_msg);
-                    return next;
-                }
-            }
-            _ => {}
+            StampOutcome::AlreadyMarked | StampOutcome::Exhausted => return next,
+            StampOutcome::NotEligible => {}
         }
     }
+
+    if max_markers >= 2
+        && let Some(first_idx) = first_stamped_msg
+    {
+        for msg_idx in (0..first_idx).rev() {
+            let Some(msg_obj) = next[msg_idx].as_object() else {
+                continue;
+            };
+            if msg_obj.get("role").and_then(Value::as_str) != Some("user")
+                || is_request_overlay_message(msg_obj)
+            {
+                continue;
+            }
+            match stamp_last_eligible_in_message(msg_obj, &mark, None) {
+                StampOutcome::Stamped(updated) => {
+                    next[msg_idx] = updated;
+                    return next;
+                }
+                StampOutcome::AlreadyMarked => return next,
+                StampOutcome::NotEligible | StampOutcome::Exhausted => {}
+            }
+        }
+    }
+
     next
+}
+
+/// Stamp `cache_control` onto the newest eligible history block(s) within the 20-block lookback.
+/// Coalesces consecutive `tool_use` or `tool_result` runs into one lookback step, skips
+/// `thinking`/`tool_use`, and never double-stamps an already-marked block.
+pub fn stamp_history_cache(messages: &[Value]) -> Vec<Value> {
+    stamp_history_cache_with_budget(messages, 2)
 }
 
 fn strip_blocks(blocks: &[Value]) -> Vec<Value> {
@@ -181,33 +256,53 @@ pub fn count_anthropic_cache_markers(
     count
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponsesBreakpointTarget {
+    Part(usize, usize),
+    FunctionOutputString(usize),
+    FunctionOutputPart(usize, usize),
+}
+
 /// Stamp explicit `prompt_cache_breakpoint: { mode: "explicit" }` onto the first developer/prefix
-/// `input_text` and up to `max_breakpoints - 1` newest `input_text` items in a Responses `input`
-/// array (`v0.1.80:openai-compat/responses.ts:markPrefixThenTail`).
+/// `input_text` and up to `max_breakpoints - 1` newest `input_text`, `input_image`, or
+/// `function_call_output` items in a Responses `input` array.
 pub fn stamp_responses_cache_breakpoints(input: &mut [Value], max_breakpoints: usize) -> usize {
     if max_breakpoints == 0 || input.is_empty() {
         return 0;
     }
-    let mut locations: Vec<(usize, usize)> = Vec::new();
+    let mut locations: Vec<ResponsesBreakpointTarget> = Vec::new();
     for (msg_idx, item) in input.iter().enumerate() {
+        if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+            match item.get("output") {
+                Some(Value::String(s)) if !s.is_empty() => {
+                    locations.push(ResponsesBreakpointTarget::FunctionOutputString(msg_idx));
+                }
+                Some(Value::Array(parts)) => {
+                    for (part_idx, part) in parts.iter().enumerate() {
+                        if is_eligible_responses_part(part) {
+                            locations.push(ResponsesBreakpointTarget::FunctionOutputPart(
+                                msg_idx, part_idx,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         let Some(parts) = item.get("content").and_then(Value::as_array) else {
             continue;
         };
         for (part_idx, part) in parts.iter().enumerate() {
-            if part.get("type").and_then(Value::as_str) == Some("input_text")
-                && part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| !t.is_empty())
-            {
-                locations.push((msg_idx, part_idx));
+            if is_eligible_responses_part(part) {
+                locations.push(ResponsesBreakpointTarget::Part(msg_idx, part_idx));
             }
         }
     }
     if locations.is_empty() {
         return 0;
     }
-    let mut chosen: Vec<(usize, usize)> = Vec::new();
+    let mut chosen: Vec<ResponsesBreakpointTarget> = Vec::new();
     chosen.push(locations[0]);
     if max_breakpoints > 1 && locations.len() > 1 {
         let tail_count = (max_breakpoints - 1).min(locations.len() - 1);
@@ -220,17 +315,65 @@ pub fn stamp_responses_cache_breakpoints(input: &mut [Value], max_breakpoints: u
     }
     let bp = json!({ "mode": "explicit" });
     let mut stamped = 0usize;
-    for (msg_idx, part_idx) in chosen {
-        if let Some(parts) = input[msg_idx]
-            .get_mut("content")
-            .and_then(Value::as_array_mut)
-            && let Some(part_obj) = parts.get_mut(part_idx).and_then(Value::as_object_mut)
-        {
-            part_obj.insert("prompt_cache_breakpoint".to_string(), bp.clone());
-            stamped += 1;
+    for target in chosen {
+        match target {
+            ResponsesBreakpointTarget::Part(msg_idx, part_idx) => {
+                if let Some(parts) = input[msg_idx]
+                    .get_mut("content")
+                    .and_then(Value::as_array_mut)
+                    && let Some(part_obj) = parts.get_mut(part_idx).and_then(Value::as_object_mut)
+                {
+                    part_obj.insert("prompt_cache_breakpoint".to_string(), bp.clone());
+                    stamped += 1;
+                }
+            }
+            ResponsesBreakpointTarget::FunctionOutputString(msg_idx) => {
+                if let Some(item_obj) = input[msg_idx].as_object_mut()
+                    && let Some(text) = item_obj
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                {
+                    item_obj.insert(
+                        "output".to_string(),
+                        Value::Array(vec![json!({
+                            "type": "input_text",
+                            "text": text,
+                            "prompt_cache_breakpoint": bp.clone(),
+                        })]),
+                    );
+                    stamped += 1;
+                }
+            }
+            ResponsesBreakpointTarget::FunctionOutputPart(msg_idx, part_idx) => {
+                if let Some(parts) = input[msg_idx]
+                    .get_mut("output")
+                    .and_then(Value::as_array_mut)
+                    && let Some(part_obj) = parts.get_mut(part_idx).and_then(Value::as_object_mut)
+                {
+                    part_obj.insert("prompt_cache_breakpoint".to_string(), bp.clone());
+                    stamped += 1;
+                }
+            }
         }
     }
     stamped
+}
+
+fn is_eligible_responses_part(part: &Value) -> bool {
+    let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+    match ptype {
+        "input_text" => part
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty()),
+        "input_image" => part
+            .get("image_url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| !u.is_empty()),
+        _ => false,
+    }
 }
 
 /// Remove rejected OpenAI/OpenRouter Responses cache fields for HTTP 400 fallback.
@@ -257,6 +400,8 @@ pub fn strip_responses_cache_fields(
                 let Some(m) = item.as_object() else {
                     return item.clone();
                 };
+                let mut cloned = m.clone();
+                cloned.remove("prompt_cache_breakpoint");
                 if let Some(Value::Array(parts)) = m.get("content") {
                     let stripped_parts: Vec<Value> = parts
                         .iter()
@@ -272,12 +417,39 @@ pub fn strip_responses_cache_fields(
                             Value::Object(c)
                         })
                         .collect();
-                    let mut cloned = m.clone();
                     cloned.insert("content".to_string(), Value::Array(stripped_parts));
-                    Value::Object(cloned)
-                } else {
-                    item.clone()
                 }
+                if let Some(Value::Array(parts)) = m.get("output") {
+                    let mut had_bp = false;
+                    let stripped_parts: Vec<Value> = parts
+                        .iter()
+                        .map(|p| {
+                            let Some(po) = p.as_object() else {
+                                return p.clone();
+                            };
+                            if !po.contains_key("prompt_cache_breakpoint") {
+                                return p.clone();
+                            }
+                            had_bp = true;
+                            let mut c = po.clone();
+                            c.remove("prompt_cache_breakpoint");
+                            Value::Object(c)
+                        })
+                        .collect();
+                    if had_bp
+                        && m.get("type").and_then(Value::as_str) == Some("function_call_output")
+                        && stripped_parts.len() == 1
+                        && let Some(only) = stripped_parts[0].as_object()
+                        && only.len() == 2
+                        && only.get("type").and_then(Value::as_str) == Some("input_text")
+                        && let Some(text) = only.get("text").and_then(Value::as_str)
+                    {
+                        cloned.insert("output".to_string(), Value::String(text.to_string()));
+                    } else {
+                        cloned.insert("output".to_string(), Value::Array(stripped_parts));
+                    }
+                }
+                Value::Object(cloned)
             })
             .collect();
         next.insert("input".to_string(), Value::Array(updated));
@@ -620,5 +792,100 @@ impl CacheUsageTracker {
             line.push_str(&format!(" · flips {}/{flip_evals}", flips.unexpected_flips));
         }
         line
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_breakpoints_cover_input_image_and_function_call_output_and_strip_cleanly() {
+        let mut input = vec![
+            json!({
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "system" }]
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "look" },
+                    { "type": "input_image", "image_url": "data:image/png;base64,AAAA" }
+                ]
+            }),
+            json!({
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": "tool output body"
+            }),
+        ];
+        let count = stamp_responses_cache_breakpoints(&mut input, 4);
+        assert_eq!(count, 4);
+        assert!(
+            input[0]["content"][0]
+                .get("prompt_cache_breakpoint")
+                .is_some()
+        );
+        assert!(
+            input[1]["content"][0]
+                .get("prompt_cache_breakpoint")
+                .is_some()
+        );
+        assert!(
+            input[1]["content"][1]
+                .get("prompt_cache_breakpoint")
+                .is_some()
+        );
+        assert!(input[2].get("prompt_cache_breakpoint").is_none());
+        assert_eq!(
+            input[2]["output"],
+            json!([{
+                "type": "input_text",
+                "text": "tool output body",
+                "prompt_cache_breakpoint": { "mode": "explicit" }
+            }])
+        );
+
+        let body = json!({
+            "prompt_cache_options": { "mode": "explicit" },
+            "prompt_cache_key": "k1",
+            "input": input
+        });
+        let stripped = strip_responses_cache_fields(&body, true, true, true);
+        assert!(stripped.get("prompt_cache_options").is_none());
+        assert!(stripped.get("prompt_cache_key").is_none());
+        assert!(!stripped.to_string().contains("prompt_cache_breakpoint"));
+        assert_eq!(stripped["input"][2]["output"], json!("tool output body"));
+    }
+
+    #[test]
+    fn responses_breakpoints_preserve_multi_part_function_call_output_array_on_strip() {
+        let mut input = vec![json!({
+            "type": "function_call_output",
+            "call_id": "c2",
+            "output": [
+                { "type": "input_text", "text": "part 1" },
+                { "type": "input_image", "image_url": "data:image/png;base64,BBBB" }
+            ]
+        })];
+        let count = stamp_responses_cache_breakpoints(&mut input, 4);
+        assert_eq!(count, 2);
+        assert!(input[0].get("prompt_cache_breakpoint").is_none());
+        assert!(
+            input[0]["output"][0]
+                .get("prompt_cache_breakpoint")
+                .is_some()
+        );
+        assert!(
+            input[0]["output"][1]
+                .get("prompt_cache_breakpoint")
+                .is_some()
+        );
+
+        let body = json!({ "input": input });
+        let stripped = strip_responses_cache_fields(&body, false, true, false);
+        assert!(!stripped.to_string().contains("prompt_cache_breakpoint"));
+        assert!(stripped["input"][0]["output"].is_array());
+        assert_eq!(stripped["input"][0]["output"].as_array().unwrap().len(), 2);
     }
 }

@@ -1,7 +1,7 @@
 //! Floating right-click context menus across Terminal, Editor, Tabs, and Web Preview.
 
 use rune::tok::{TextStyle, radius, space};
-use rune::{Color, El, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, Tx, col, el, row, text};
 use selt_editor::kit::SeltPalette;
 use selt_shared::web_preview::PreviewEditAction;
 
@@ -155,55 +155,56 @@ pub(crate) fn editor_code_context_menu(
     x: f32,
     y: f32,
 ) -> ContextMenuState {
+    let mac = cfg!(target_os = "macos");
     ContextMenuState {
         x,
         y,
         items: vec![
             item(
                 "Undo",
-                Some("Cmd+Z"),
+                Some(if mac { "Cmd+Z" } else { "Ctrl+Z" }),
                 false,
                 false,
                 ContextAction::EditorUndo,
             ),
             item(
                 "Redo",
-                Some("Cmd+Shift+Z"),
+                Some(if mac { "Cmd+Shift+Z" } else { "Ctrl+Shift+Z" }),
                 false,
                 false,
                 ContextAction::EditorRedo,
             ),
             item(
                 "Cut",
-                Some("Cmd+X"),
+                Some(if mac { "Cmd+X" } else { "Ctrl+X" }),
                 !has_selection,
                 true,
                 ContextAction::EditorCut,
             ),
             item(
                 "Copy",
-                Some("Cmd+C"),
+                Some(if mac { "Cmd+C" } else { "Ctrl+C" }),
                 !has_selection,
                 false,
                 ContextAction::EditorCopy,
             ),
             item(
                 "Paste",
-                Some("Cmd+V"),
+                Some(if mac { "Cmd+V" } else { "Ctrl+V" }),
                 false,
                 false,
                 ContextAction::EditorPaste,
             ),
             item(
                 "Select All",
-                Some("Cmd+A"),
+                Some(if mac { "Cmd+A" } else { "Ctrl+A" }),
                 false,
                 false,
                 ContextAction::EditorSelectAll,
             ),
             item(
                 "Find in File",
-                Some("Cmd+F"),
+                Some(if mac { "Cmd+F" } else { "Ctrl+F" }),
                 false,
                 true,
                 ContextAction::EditorFind,
@@ -306,34 +307,35 @@ pub(crate) fn preview_context_menu(
     x: f32,
     y: f32,
 ) -> ContextMenuState {
+    let mac = cfg!(target_os = "macos");
     ContextMenuState {
         x,
         y,
         items: vec![
             item(
                 "Cut",
-                Some("Cmd+X"),
+                Some(if mac { "Cmd+X" } else { "Ctrl+X" }),
                 false,
                 false,
                 ContextAction::PreviewCut,
             ),
             item(
                 "Copy",
-                Some("Cmd+C"),
+                Some(if mac { "Cmd+C" } else { "Ctrl+C" }),
                 false,
                 false,
                 ContextAction::PreviewCopy,
             ),
             item(
                 "Paste",
-                Some("Cmd+V"),
+                Some(if mac { "Cmd+V" } else { "Ctrl+V" }),
                 false,
                 false,
                 ContextAction::PreviewPaste,
             ),
             item(
                 "Select All",
-                Some("Cmd+A"),
+                Some(if mac { "Cmd+A" } else { "Ctrl+A" }),
                 false,
                 false,
                 ContextAction::PreviewSelectAll,
@@ -586,12 +588,12 @@ pub(crate) fn context_menu_overlay(
             .radius(radius::SM)
             .fill(Color::TRANSPARENT);
         if !entry.disabled {
-            btn = btn
-                .hover(p.bg_hover)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            btn = btn.cursor(Cursor::Pointer).hover(p.bg_hover).on_press(
+                move |s: &mut AppState, tx: &mut Tx| {
                     s.context_menu = None;
                     execute_context_action(s, action.clone(), tx);
-                });
+                },
+            );
         }
         btn = btn.child(
             text(entry.label.clone())
@@ -625,6 +627,8 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
         ContextAction::TerminalCopy => {
             if let Some(sel) = state.terminals.selected_text() {
                 tx.copy(sel);
+            } else {
+                state.terminals.request_agent_copy();
             }
         }
         ContextAction::TerminalPaste => {

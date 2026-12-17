@@ -258,7 +258,13 @@ impl SessionRetentionOwner {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            if now_ms.saturating_sub(mtime) > STALE_LOCK_AGE_MS {
+            let dead_owner = fs::read_to_string(&lock_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| v.get("pid").and_then(serde_json::Value::as_u64))
+                .and_then(|p| u32::try_from(p).ok())
+                .is_some_and(|pid| !is_pid_alive(pid));
+            if dead_owner || now_ms.saturating_sub(mtime) > STALE_LOCK_AGE_MS {
                 let _ = fs::remove_file(&lock_path);
             }
         }
@@ -278,9 +284,22 @@ impl SessionRetentionOwner {
         };
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
-            if let Some(id) = name.strip_suffix(".claim") {
-                out.insert(id.to_string());
+            let Some(id) = name.strip_suffix(".claim") else {
+                continue;
+            };
+            let claim_path = ent.path();
+            if let Ok(raw) = fs::read_to_string(&claim_path)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(pid) = val
+                    .get("pid")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|p| u32::try_from(p).ok())
+                && !is_pid_alive(pid)
+            {
+                let _ = fs::remove_file(&claim_path);
+                continue;
             }
+            out.insert(id.to_string());
         }
         out
     }
@@ -374,6 +393,29 @@ fn remove_session_descriptor_bound(sessions_root: &Path, entry: &SessionEntryMet
         }
     } else {
         fs::remove_file(&entry.path).is_ok()
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(p) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if p <= 0 {
+            return false;
+        }
+        // SAFETY: `libc::kill(pid, 0)` performs a liveness check without sending a signal.
+        let rc = unsafe { libc::kill(p, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
     }
 }
 
@@ -493,6 +535,51 @@ mod tests {
         assert!(!root.join(LOCK_FILE_NAME).exists());
 
         owner.release_claim("sess-claimed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prunes_session_and_reaps_stale_claim_owned_by_dead_pid() {
+        let root = temp_root("stale-claim");
+        for id in ["sess-live", "sess-stale"] {
+            let dir = root.join(id).join("current");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("session.jsonl"), "x".repeat(512)).unwrap();
+        }
+        // Obtain a guaranteed-dead PID by spawning and reaping a trivial child.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        assert!(!is_pid_alive(dead_pid));
+
+        let claims_dir = root.join(CLAIMS_DIR_NAME);
+        fs::create_dir_all(&claims_dir).unwrap();
+        let stale_claim = claims_dir.join("sess-stale.claim");
+        fs::write(
+            &stale_claim,
+            format!(
+                r#"{{"sessionId":"sess-stale","owner":"dead","pid":{dead_pid},"claimedAtMs":1}}"#
+            ),
+        )
+        .unwrap();
+
+        let owner = SessionRetentionOwner::new(&root);
+        let active = BTreeSet::from(["sess-live".to_string()]);
+        let policy = RetentionPolicy {
+            max_sessions: 1,
+            max_age_ms: 0,
+            max_total_bytes: 1024 * 1024,
+        };
+        let report = owner.prune(&active, &policy, 10_000);
+        assert_eq!(report.pruned, 1);
+        assert!(!stale_claim.exists(), "stale .claim must be reaped");
+        assert!(!root.join("sess-stale").exists());
+        assert!(root.join("sess-live").is_dir());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -6,13 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use selt_agent::auth::{
     ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED, AuthReadResult, AuthStore, CredentialSource,
     StoredCredential,
 };
+use selt_agent::catalog::CatalogRouteHints;
+use selt_agent::compaction::{IMAGE_TOKEN_ESTIMATE, estimate_message_tokens};
+use selt_agent::engine::{AgentConfig, AgentEngine, SubagentRuntimeConfig};
 use selt_agent::front_matter::{
     FROZEN_IDENTITY, FrontMatterOpts, InstructionLoad, PROJECT_AGENTS_CAP, USER_AGENTS_CAP,
     build_frozen_system,
@@ -22,18 +27,27 @@ use selt_agent::models::{
     GOOGLE_DEFAULT_CONTEXT_WINDOW, OPENAI_MODERN_CONTEXT_WINDOW, UNKNOWN_CONTEXT_FLOOR,
     XAI_DEFAULT_CONTEXT_WINDOW, clamp_effort, fallback_context_window, supported_effort_levels,
 };
+use selt_agent::projection::{
+    WireMessage, expand_image_refs, project_request_messages, validate_tool_sequences,
+};
+use selt_agent::protocol::client::ProviderTransport;
+use selt_agent::protocol::wire::{
+    ModelResponse, ResponseUsage, StopReason, StreamDelta, TurnRequestParams, build_request_body,
+};
 use selt_agent::providers::{
     ProviderId, ProviderProtocol, extract_codex_account_id, protocol_endpoint, provider_definition,
     provider_protocol, zen_wire_protocol,
 };
 use selt_agent::reclaim::{ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
 use selt_agent::session::{
-    MessageRole, ReplayContent, ReplayMessage, SessionBundle, SessionRevisionKind,
-    StoredSessionRecord, format_stub,
+    MAX_SESSION_RECORD_BYTES, MessageRole, ReplayContent, ReplayMessage, SessionBundle,
+    SessionRevisionKind, StoredSessionRecord, format_stub,
 };
+use selt_agent::sidecar::SidecarWriter;
 use selt_agent::skills::{
     ATTACHED_RULES_CAP_BYTES, format_skill_index, is_valid_path_rule, match_path_rules, scan_skills,
 };
+use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -554,4 +568,406 @@ fn skills_override_nested_and_instruction_caps_and_v0180_session_jsonl() {
     assert_eq!(replayed.last_seq, 7);
     assert_eq!(replayed.messages.len(), 1);
     assert_eq!(replayed.messages[0].sseq, 7);
+}
+
+#[test]
+fn session_externalizes_large_images_expands_on_wire_and_prunes_cleanly() {
+    let dir = TempDir::new("large-image-bundle");
+    let bundle = SessionBundle::new(dir.path().join("bundle"));
+
+    // 900 KiB raw PNG -> ~1.2 MiB base64, which would exceed MAX_SESSION_RECORD_BYTES (1 MiB) inline.
+    let mut raw_png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    raw_png.resize(900 * 1024, 0xAB);
+    let b64 = STANDARD.encode(&raw_png);
+    assert!(b64.len() > MAX_SESSION_RECORD_BYTES);
+
+    let mut tool_msg = ReplayMessage {
+        role: MessageRole::User,
+        content: ReplayContent::Blocks(vec![
+            json!({
+                "type": "tool_result",
+                "tool_use_id": "call_shot",
+                "is_error": false,
+                "content": [
+                    { "type": "text", "text": "{\"viewport\":\"mobile\"}" },
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": b64,
+                        }
+                    }
+                ]
+            }),
+            json!({ "type": "text", "text": "[meter] turn 1" }),
+        ]),
+        sseq: 2,
+        tokens: None,
+    };
+
+    let asst_msg = ReplayMessage {
+        role: MessageRole::Assistant,
+        content: ReplayContent::Blocks(vec![json!({
+            "type": "tool_use",
+            "id": "call_shot",
+            "name": "preview",
+            "input": { "action": "screenshot" }
+        })]),
+        sseq: 1,
+        tokens: None,
+    };
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 1,
+            message: asst_msg.clone(),
+        })
+        .unwrap();
+
+    bundle.externalize_message_images(&mut tool_msg).unwrap();
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 2,
+            message: tool_msg.clone(),
+        })
+        .unwrap();
+
+    // JSONL segment stayed tiny while full PNG bytes live under `<bundle>/images/`.
+    let seg_bytes = fs::read(bundle.active_file()).unwrap();
+    assert!(seg_bytes.len() < 8 * 1024);
+    let rel_path = match &tool_msg.content {
+        ReplayContent::Blocks(b) => b[0]["content"][1]["source"]["path"]
+            .as_str()
+            .expect("file ref path")
+            .to_string(),
+        _ => panic!("expected blocks"),
+    };
+    assert!(rel_path.starts_with("images/") && rel_path.ends_with(".png"));
+    assert_eq!(
+        fs::read(bundle.bundle_dir().join(&rel_path)).unwrap(),
+        raw_png
+    );
+
+    // Token estimator counts the nested image as IMAGE_TOKEN_ESTIMATE (not 300k, not 50).
+    let est = estimate_message_tokens(&tool_msg);
+    assert!((IMAGE_TOKEN_ESTIMATE..IMAGE_TOKEN_ESTIMATE + 200).contains(&est));
+
+    // Replay + projection + wire expansion restores exact base64 inside tool_result.
+    let replayed = bundle.replay(None).unwrap();
+    let mut projected = project_request_messages(&replayed.messages, &[]);
+    expand_image_refs(&mut projected.messages, bundle.bundle_dir());
+    let expanded_src =
+        &projected.messages[1].content.as_array().unwrap()[0]["content"][1]["source"];
+    assert_eq!(expanded_src["type"], "base64");
+    assert_eq!(expanded_src["media_type"], "image/png");
+    assert_eq!(expanded_src["data"].as_str().unwrap(), b64);
+
+    // Reclamation prunes nested-image tool_result behind protect_turns cleanly to a stub string.
+    let later_user = ReplayMessage {
+        role: MessageRole::User,
+        content: ReplayContent::Text("next question".into()),
+        sseq: 3,
+        tokens: None,
+    };
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 3,
+            message: later_user.clone(),
+        })
+        .unwrap();
+    let history = bundle.replay(None).unwrap().messages;
+    let picks = plan_reclamation(
+        &history,
+        &ReclaimPlanOptions {
+            usable_window: 2_000,
+            protect_turns: 1,
+            ..ReclaimPlanOptions::default()
+        },
+    );
+    assert_eq!(picks.len(), 1);
+    let receipt = build_reclaim_receipt("rev-img-1", &picks);
+    bundle
+        .append_record(&StoredSessionRecord::Revision {
+            storage_seq: 4,
+            revision: SessionRevisionKind::Prune {
+                revision_id: receipt.revision_id,
+                targets: receipt.targets,
+            },
+        })
+        .unwrap();
+    let pruned = bundle.replay(None).unwrap();
+    let pruned_content = &match &pruned.messages[1].content {
+        ReplayContent::Blocks(b) => b[0]["content"].clone(),
+        _ => panic!("expected blocks"),
+    };
+    assert!(
+        pruned_content
+            .as_str()
+            .is_some_and(|s| s.starts_with("[cleared:") && s.contains("preview")),
+        "expected stub string without image source, got {pruned_content}"
+    );
+
+    // Missing image file degrades gracefully to a text placeholder on wire expansion.
+    fs::remove_file(bundle.bundle_dir().join(&rel_path)).unwrap();
+    let mut projected_missing = project_request_messages(&replayed.messages, &[]);
+    expand_image_refs(&mut projected_missing.messages, bundle.bundle_dir());
+    let fallback = &projected_missing.messages[1].content.as_array().unwrap()[0]["content"][1];
+    assert_eq!(fallback["type"], "text");
+    assert!(
+        fallback["text"]
+            .as_str()
+            .unwrap()
+            .contains("image unavailable")
+    );
+}
+
+#[test]
+fn mid_history_orphan_tool_use_recovers_across_projection_and_responses_wire() {
+    let dir = TempDir::new("mid-history-orphan");
+    let bundle = SessionBundle::new(dir.path().join("bundle"));
+
+    // Reproduce the exact on-disk state when tool_result failed to persist before user typed `continua`.
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 100,
+            message: ReplayMessage {
+                role: MessageRole::Assistant,
+                content: ReplayContent::Blocks(vec![
+                    json!({
+                        "type": "tool_use",
+                        "id": "call_f8735e4b1a794b0698f86c27359fb680",
+                        "name": "preview",
+                        "input": { "action": "screenshot" }
+                    }),
+                    json!({
+                        "type": "tool_use",
+                        "id": "call_8ef328bb032d402b8be9e791dacb1c7f",
+                        "name": "bash",
+                        "input": { "command": "echo hi" }
+                    }),
+                ]),
+                sseq: 100,
+                tokens: Some(293),
+            },
+        })
+        .unwrap();
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 102,
+            message: ReplayMessage {
+                role: MessageRole::User,
+                content: ReplayContent::Text("continua".into()),
+                sseq: 102,
+                tokens: None,
+            },
+        })
+        .unwrap();
+
+    let replayed = bundle.replay(None).unwrap();
+    let projected = project_request_messages(&replayed.messages, &[]);
+    let body = build_request_body(&TurnRequestParams {
+        provider: ProviderId::OpenAiCodex,
+        protocol: ProviderProtocol::OpenAiCodexResponses,
+        model: "gpt-6.3-astra",
+        system: "sys",
+        messages: &projected.messages,
+        tools: &[],
+        max_tokens: 1024,
+        effort: EffortLevel::Medium,
+        effort_control: EffortControl::Explicit,
+        session_id: "sess-orphan",
+        include_anthropic_web_search: false,
+        read_only: false,
+        cache_identity: None,
+        anthropic_cache_markers: false,
+        prompt_cache_key: false,
+        prompt_cache_options: false,
+        prompt_cache_breakpoints: false,
+    });
+    let input = body["input"].as_array().expect("responses input array");
+    let output_ids: Vec<&str> = input
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| item["call_id"].as_str())
+        .collect();
+    assert_eq!(
+        output_ids,
+        vec![
+            "call_f8735e4b1a794b0698f86c27359fb680",
+            "call_8ef328bb032d402b8be9e791dacb1c7f",
+        ]
+    );
+    let last_user = input.last().expect("trailing user text");
+    assert_eq!(last_user["role"], "user");
+    assert_eq!(last_user["content"][0]["text"], "continua");
+
+    // Partial results + consecutive assistant turns also stay well-formed.
+    let repaired = validate_tool_sequences(vec![
+        WireMessage {
+            role: MessageRole::Assistant,
+            content: json!([
+                { "type": "tool_use", "id": "c1", "name": "bash", "input": {} },
+                { "type": "tool_use", "id": "c2", "name": "bash", "input": {} }
+            ]),
+        },
+        WireMessage {
+            role: MessageRole::User,
+            content: json!([
+                { "type": "tool_result", "tool_use_id": "c1", "content": "ok" },
+                { "type": "text", "text": "go on" }
+            ]),
+        },
+        WireMessage {
+            role: MessageRole::Assistant,
+            content: json!([{ "type": "tool_use", "id": "c3", "name": "bash", "input": {} }]),
+        },
+        WireMessage {
+            role: MessageRole::Assistant,
+            content: json!([{ "type": "text", "text": "done" }]),
+        },
+    ]);
+    let u1 = repaired[1].content.as_array().unwrap();
+    assert_eq!(u1[0]["tool_use_id"], "c1");
+    assert_eq!(u1[1]["tool_use_id"], "c2");
+    assert_eq!(u1[1]["is_error"], true);
+    assert_eq!(u1[2]["type"], "text");
+    assert_eq!(repaired[3].role, MessageRole::User);
+    assert_eq!(
+        repaired[3].content.as_array().unwrap()[0]["tool_use_id"],
+        "c3"
+    );
+    assert_eq!(repaired[4].role, MessageRole::Assistant);
+}
+
+struct CaptureTransport {
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl ProviderTransport for CaptureTransport {
+    fn stream_turn(
+        &self,
+        params: &TurnRequestParams<'_>,
+        _cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(StreamDelta),
+    ) -> Result<ModelResponse, String> {
+        let body = build_request_body(params);
+        self.requests.lock().unwrap().push(body);
+        on_delta(StreamDelta::Text("Listo.".into()));
+        Ok(ModelResponse {
+            blocks: vec![json!({ "type": "text", "text": "Listo." })],
+            stop_reason: StopReason::EndTurn,
+            usage: ResponseUsage {
+                uncached_input_tokens: Some(100),
+                output_tokens: 5,
+                cache_read_tokens: Some(0),
+                cache_write_tokens: Some(0),
+                reasoning_tokens: None,
+                reported_usd: None,
+            },
+        })
+    }
+}
+
+#[test]
+fn engine_persists_large_user_image_and_recovers_mid_history_orphan_session() {
+    let dir = TempDir::new("engine-large-img-orphan");
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let bundle = SessionBundle::new(dir.path().join("bundle"));
+
+    // Pre-seed a broken session ending with unanswered tool_use + `"continua"`.
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 1,
+            message: ReplayMessage {
+                role: MessageRole::Assistant,
+                content: ReplayContent::Blocks(vec![json!({
+                    "type": "tool_use",
+                    "id": "call_orphan_1",
+                    "name": "preview",
+                    "input": { "action": "screenshot" }
+                })]),
+                sseq: 1,
+                tokens: Some(20),
+            },
+        })
+        .unwrap();
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 3,
+            message: ReplayMessage {
+                role: MessageRole::User,
+                content: ReplayContent::Text("continua".into()),
+                sseq: 3,
+                tokens: None,
+            },
+        })
+        .unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::OpenAiCodex,
+            model: "gpt-6.3-astra".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "sess-engine-img".into(),
+            session_bundle: bundle.clone(),
+            sidecar: SidecarWriter::new(None, None, 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: Some(200_000),
+            catalog_hints: CatalogRouteHints::default(),
+            permission_mode: AgentPermissionMode::default(),
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        CaptureTransport {
+            requests: Arc::clone(&captured),
+        },
+    );
+    engine.replay_existing().unwrap();
+
+    // Attach a > 900 KiB PNG (base64 > MAX_SESSION_RECORD_BYTES) in a live user prompt.
+    let mut raw_png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    raw_png.resize(900 * 1024, 0x5A);
+    let b64 = STANDARD.encode(&raw_png);
+    let img_block = json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": b64,
+        }
+    });
+
+    let summary = engine
+        .run_prompt_with_images("revisa esta captura", &[img_block], None, &mut |_| {})
+        .expect("large image prompt + broken orphan session should succeed");
+    assert_eq!(summary.status, "success");
+
+    // Verify wire request had BOTH the synthesized function_call_output AND expanded data URI image.
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let input = reqs[0]["input"].as_array().unwrap();
+    assert!(input.iter().any(|item| {
+        item["type"] == "function_call_output" && item["call_id"] == "call_orphan_1"
+    }));
+    let expected_url = format!("data:image/png;base64,{b64}");
+    assert!(input.iter().any(|item| {
+        item["content"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|p| p["image_url"] == expected_url))
+    }));
+    // And session.jsonl remained compact (< 8 KiB) with image externalized to images/.
+    assert!(fs::read(bundle.active_file()).unwrap().len() < 8 * 1024);
 }

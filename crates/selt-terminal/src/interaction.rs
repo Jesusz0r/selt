@@ -3,15 +3,20 @@
 use std::time::Instant;
 
 use alacritty_terminal::term::TermMode;
+use rune::tok::TextStyle;
 use rune::{Ime, KeyEvent, Phase};
+use selt_editor::kit::code_font_family;
 
 use crate::input::{
     KeyEncodeResult, KeyboardEncodeContext, encode_key_event, encode_paste, encode_sgr_mouse,
 };
 use crate::links::TerminalLinkTarget;
-use crate::state::{DEFAULT_CELL_WIDTH, DEFAULT_LINE_HEIGHT, TerminalManager, TerminalTabKind};
+use crate::state::{
+    ActiveSelectionDrag, DEFAULT_CELL_WIDTH, DEFAULT_LINE_HEIGHT, TerminalManager, TerminalTabKind,
+};
 
 const WHEEL_IDLE_RESET_MS: u128 = 150;
+const AUTOSCROLL_INTERVAL_MS: u128 = 45;
 
 impl TerminalManager {
     pub fn send_key(&mut self, event: &KeyEvent) -> bool {
@@ -29,6 +34,7 @@ impl TerminalManager {
             KeyEncodeResult::ScrollPage(dir) => {
                 let page = (tab.rows as i32).saturating_sub(1).max(1);
                 tab.emulator.scroll_lines(-dir * page);
+                self.refresh_find();
                 true
             }
             KeyEncodeResult::Bytes(bytes) => {
@@ -36,7 +42,12 @@ impl TerminalManager {
                     && pty.write_bytes(&bytes).is_ok()
                 {
                     tab.emulator.clear_selection();
+                    // Preserve agent selection across PageUp/PageDown scrolling.
+                    if bytes != b"\x1b[5~" && bytes != b"\x1b[6~" {
+                        tab.agent_selection_active = false;
+                    }
                     tab.emulator.scroll_to_bottom();
+                    self.refresh_find();
                     true
                 } else {
                     false
@@ -61,6 +72,7 @@ impl TerminalManager {
                     && pty.write_bytes(text.as_bytes()).is_ok()
                 {
                     tab.emulator.clear_selection();
+                    tab.agent_selection_active = false;
                     tab.emulator.scroll_to_bottom();
                 }
                 true
@@ -74,12 +86,37 @@ impl TerminalManager {
     }
 
     pub fn cell_metrics(&self) -> (f32, f32) {
-        if self.font_size == 13 {
-            (DEFAULT_CELL_WIDTH, DEFAULT_LINE_HEIGHT)
+        let size = self.font_size.clamp(10, 20);
+        let f = f32::from(size);
+        let line_h = if size == 13 {
+            DEFAULT_LINE_HEIGHT
         } else {
-            let f = f32::from(self.font_size.clamp(10, 20));
-            (f * 0.60, (f * 1.38).round().max(12.0))
+            (f * 1.38).round().max(12.0)
+        };
+        let epoch = rune::text::font_epoch();
+        if let Some((cached_size, cached_family, cached_epoch, cached_w)) =
+            &*self.cached_cell_width.borrow()
+            && *cached_size == size
+            && *cached_family == self.font_family
+            && *cached_epoch == epoch
+        {
+            return (*cached_w, line_h);
         }
+        let mono = TextStyle::new(f, 400.0).family(code_font_family(&self.font_family));
+        let measured = rune::text::advance("MMMMMMMMMM", mono) / 10.0;
+        let fallback = if size == 13 {
+            DEFAULT_CELL_WIDTH
+        } else {
+            f * 0.60
+        };
+        let cell_w = if measured.is_finite() && measured >= 2.0 {
+            measured
+        } else {
+            fallback
+        };
+        *self.cached_cell_width.borrow_mut() =
+            Some((size, self.font_family.clone(), epoch, cell_w));
+        (cell_w, line_h)
     }
 
     pub fn last_viewport_width(&self) -> f32 {
@@ -102,8 +139,72 @@ impl TerminalManager {
         self.active_tab()?.emulator.link_at_viewport_cell(row, col)
     }
 
+    fn active_is_core_agent_alt(&self) -> bool {
+        self.active_tab().is_some_and(|t| {
+            matches!(t.kind, TerminalTabKind::Agent { .. })
+                && t.emulator.mode_flags().contains(TermMode::ALT_SCREEN)
+        })
+    }
+
+    pub(crate) fn is_in_agent_composer_band(&self, y: f32) -> bool {
+        if !self.active_is_core_agent_alt() {
+            return false;
+        }
+        let (_, line_h) = self.cell_metrics();
+        let top = 12.0_f32;
+        let viewport_h = self.last_viewport_px.map(|(_, h)| h).unwrap_or(480.0);
+        let bottom_margin = (10.0 + line_h * 4.0).min((viewport_h * 0.35).max(12.0));
+        let bottom = (viewport_h - bottom_margin).max(top + 20.0);
+        y > bottom
+    }
+
+    fn edge_scroll_delta(&self, y: f32) -> i32 {
+        let (_, line_h) = self.cell_metrics();
+        let top = 12.0_f32;
+        let viewport_h = self.last_viewport_px.map(|(_, h)| h).unwrap_or(480.0);
+        // In native Agent alt-screen, the bottom ~4 rows are the fixed composer + status bar,
+        // so dragging down into the composer should immediately auto-scroll the transcript.
+        let bottom_margin = if self.active_is_core_agent_alt() {
+            (10.0 + line_h * 4.0).min((viewport_h * 0.35).max(12.0))
+        } else {
+            12.0
+        };
+        let bottom = (viewport_h - bottom_margin).max(top + 20.0);
+        if y < top {
+            (((top - y) / 24.0).ceil() as i32).clamp(1, 4)
+        } else if y > bottom {
+            -(((y - bottom) / 24.0).ceil() as i32).clamp(1, 4)
+        } else {
+            0
+        }
+    }
+
     pub fn start_selection(&mut self, x: f32, y: f32, clicks: u32) {
         let (row, col, right_half) = self.pixel_to_cell(x, y);
+        let had_selection_at_down = self.has_any_selection();
+        let started_in_composer = self.is_in_agent_composer_band(y);
+        self.active_drag = Some(ActiveSelectionDrag {
+            start_x: x,
+            start_y: y,
+            x,
+            y,
+            edge_delta: 0,
+            did_scroll: false,
+            started_in_composer,
+            had_selection_at_down,
+        });
+        if self.active_is_core_agent_alt() {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.emulator.clear_selection();
+                tab.agent_selection_active = clicks >= 2 && !started_in_composer;
+                if let Some(pty) = tab.pty.as_mut() {
+                    let target_col = col + usize::from(right_half && clicks <= 1);
+                    let seq = format!("\x1b[?9003;{row};{target_col};{clicks}h");
+                    let _ = pty.write_bytes(seq.as_bytes());
+                }
+            }
+            return;
+        }
         if let Some(tab) = self.active_tab_mut() {
             tab.emulator.start_selection(row, col, right_half, clicks);
         }
@@ -111,21 +212,186 @@ impl TerminalManager {
 
     pub fn update_selection(&mut self, x: f32, y: f32) {
         let (row, col, right_half) = self.pixel_to_cell(x, y);
+        let (start_x, start_y, did_scroll, started_in_composer, had_selection_at_down) = self
+            .active_drag
+            .map(|d| {
+                (
+                    d.start_x,
+                    d.start_y,
+                    d.did_scroll,
+                    d.started_in_composer,
+                    d.had_selection_at_down,
+                )
+            })
+            .unwrap_or((x, y, false, false, false));
+        let moved_enough = (x - start_x).hypot(y - start_y) >= 3.0;
+        let edge_delta = if moved_enough && !started_in_composer {
+            self.edge_scroll_delta(y)
+        } else {
+            0
+        };
+        self.active_drag = Some(ActiveSelectionDrag {
+            start_x,
+            start_y,
+            x,
+            y,
+            edge_delta,
+            did_scroll,
+            started_in_composer,
+            had_selection_at_down,
+        });
+        if self.active_is_core_agent_alt() {
+            if started_in_composer && self.is_in_agent_composer_band(y) {
+                return;
+            }
+            if let Some(tab) = self.active_tab_mut() {
+                tab.agent_selection_active = true;
+                if let Some(pty) = tab.pty.as_mut() {
+                    let target_col = if y < 10.0 {
+                        0
+                    } else {
+                        col + usize::from(right_half)
+                    };
+                    let seq = format!("\x1b[?9004;{row};{target_col}h");
+                    let _ = pty.write_bytes(seq.as_bytes());
+                }
+            }
+            return;
+        }
         if let Some(tab) = self.active_tab_mut() {
-            tab.emulator.update_selection(row, col, right_half);
+            if y < 10.0 {
+                tab.emulator.update_selection(0, 0, false);
+            } else {
+                tab.emulator.update_selection(row, col, right_half);
+            }
         }
     }
 
+    pub fn drag_did_scroll(&self) -> bool {
+        self.active_drag.is_some_and(|d| d.did_scroll)
+    }
+
+    pub fn drag_had_selection(&self) -> bool {
+        self.active_drag.is_some_and(|d| d.had_selection_at_down)
+    }
+
+    pub fn end_selection_drag(&mut self) {
+        self.active_drag = None;
+        self.last_autoscroll_at = None;
+    }
+
     pub fn clear_selection(&mut self) {
+        self.active_drag = None;
+        self.last_autoscroll_at = None;
+        if self.active_is_core_agent_alt()
+            && let Some(tab) = self.active_tab_mut()
+        {
+            tab.agent_selection_active = false;
+            if let Some(pty) = tab.pty.as_mut() {
+                let _ = pty.write_bytes(b"\x1b[?9005h");
+            }
+        }
         if let Some(tab) = self.active_tab_mut() {
             tab.emulator.clear_selection();
         }
     }
 
     pub fn select_all(&mut self) {
+        if self.active_is_core_agent_alt() {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.emulator.clear_selection();
+                tab.agent_selection_active = true;
+                if let Some(pty) = tab.pty.as_mut() {
+                    let _ = pty.write_bytes(b"\x1b[?9007h");
+                }
+            }
+            return;
+        }
         if let Some(tab) = self.active_tab_mut() {
             tab.emulator.select_all();
         }
+    }
+
+    pub fn request_agent_copy(&mut self) -> bool {
+        if !self.active_is_core_agent_alt() {
+            return false;
+        }
+        if let Some(tab) = self.active_tab_mut()
+            && let Some(pty) = tab.pty.as_mut()
+        {
+            let _ = pty.write_bytes(b"\x1b[?9006h");
+            return true;
+        }
+        false
+    }
+
+    pub fn has_any_selection(&self) -> bool {
+        self.active_tab().is_some_and(|t| {
+            t.emulator.has_selection()
+                || (t.agent_selection_active && self.active_is_core_agent_alt())
+        })
+    }
+
+    /// Periodic auto-scroll step while the user drags past the top or bottom viewport edge.
+    pub fn tick_selection_autoscroll(&mut self) -> bool {
+        let Some(drag) = self.active_drag else {
+            return false;
+        };
+        if drag.edge_delta == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_autoscroll_at
+            && now.duration_since(prev).as_millis() < AUTOSCROLL_INTERVAL_MS
+        {
+            return false;
+        }
+        self.last_autoscroll_at = Some(now);
+        let (row, col, right_half) = self.pixel_to_cell(drag.x, drag.y);
+        if self.active_is_core_agent_alt() {
+            if let Some(d) = &mut self.active_drag {
+                d.did_scroll = true;
+            }
+            if let Some(tab) = self.active_tab_mut() {
+                tab.agent_selection_active = true;
+                if let Some(pty) = tab.pty.as_mut() {
+                    let btn = if drag.edge_delta > 0 { 64 } else { 65 };
+                    let reps = if drag.edge_delta.abs() >= 3 { 2 } else { 1 };
+                    let target_col = if drag.y < 10.0 {
+                        0
+                    } else {
+                        col + usize::from(right_half)
+                    };
+                    let mut seq = format!("\x1b[<{btn};1;1M").repeat(reps);
+                    seq.push_str(&format!("\x1b[?9004;{row};{target_col}h"));
+                    let _ = pty.write_bytes(seq.as_bytes());
+                }
+            }
+            return true;
+        }
+        if let Some(tab) = self.active_tab_mut() {
+            let before = tab.emulator.display_offset();
+            tab.emulator.scroll_lines(drag.edge_delta);
+            if drag.y < 10.0 {
+                tab.emulator.update_selection(0, 0, false);
+            } else {
+                tab.emulator.update_selection(row, col, right_half);
+            }
+            let moved = tab.emulator.display_offset() != before;
+            if let Some(d) = &mut self.active_drag {
+                if moved {
+                    d.did_scroll = true;
+                } else {
+                    // Hit scrollback limit: stop spinning the 45ms wake loop until pointer moves.
+                    d.edge_delta = 0;
+                }
+            }
+            if moved {
+                self.refresh_find();
+            }
+            return moved;
+        }
+        false
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -160,7 +426,7 @@ impl TerminalManager {
             && let Some(tab) = self.tabs.get(idx)
         {
             self.find
-                .refresh_if_needed(&tab.id, tab.emulator.generation(), &tab.emulator);
+                .refresh_if_needed(&tab.id, tab.emulator.content_revision(), &tab.emulator);
         }
     }
 
@@ -178,6 +444,7 @@ impl TerminalManager {
                 tab.emulator.scroll_to_grid_line(m.grid_line);
             }
         }
+        self.refresh_find();
     }
 
     pub fn send_thinking_toggle(&mut self, visible: bool) {
@@ -230,12 +497,21 @@ impl TerminalManager {
         let steps = raw_steps.clamp(-8, 8);
         let (row, col, _) = self.pixel_to_cell(x, y);
 
+        if let Some(d) = &mut self.active_drag {
+            d.did_scroll = true;
+        }
+        let active_drag = self.active_drag;
+        let drag_cell = active_drag.map(|d| self.pixel_to_cell(d.x, d.y));
         let Some(tab) = self.active_tab_mut() else {
             return true;
         };
         if matches!(tab.kind, TerminalTabKind::Agent { .. }) {
             let btn = if steps > 0 { 64 } else { 65 };
-            let seq = format!("\x1b[<{btn};1;1M").repeat(steps.unsigned_abs() as usize);
+            let mut seq = format!("\x1b[<{btn};1;1M").repeat(steps.unsigned_abs() as usize);
+            if let Some((drow, dcol, _)) = drag_cell {
+                tab.agent_selection_active = true;
+                seq.push_str(&format!("\x1b[?9004;{drow};{dcol}h"));
+            }
             if let Some(pty) = tab.pty.as_mut() {
                 let _ = pty.write_bytes(seq.as_bytes());
             }
@@ -275,6 +551,10 @@ impl TerminalManager {
             return true;
         }
         tab.emulator.scroll_lines(steps);
+        if let Some((drow, dcol, dright)) = drag_cell {
+            tab.emulator.update_selection(drow, dcol, dright);
+        }
+        self.refresh_find();
         true
     }
 
@@ -344,11 +624,180 @@ impl TerminalManager {
         if let Some(tab) = self.active_tab_mut() {
             tab.emulator.scroll_lines(delta_lines);
         }
+        self.refresh_find();
     }
 
     pub fn scroll_active_to_bottom(&mut self) {
         if let Some(tab) = self.active_tab_mut() {
             tab.emulator.scroll_to_bottom();
         }
+        self.refresh_find();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_past_top_edge_autoscrolls_and_expands_selection_across_scrollback() {
+        let mut mgr = TerminalManager::new(None);
+        let mut content = String::new();
+        for i in 1..=60 {
+            content.push_str(&format!("LINE_{i:02}_CONTENT\r\n"));
+        }
+        mgr.seed_demo_tab("shell", content.as_bytes());
+        mgr.resize_active_to_pixels(640.0, 200.0);
+
+        // Start selection near bottom of viewport, then drag above top edge (y = -20.0).
+        mgr.start_selection(100.0, 160.0, 1);
+        mgr.update_selection(20.0, -20.0);
+        assert!(mgr.is_selection_autoscrolling());
+
+        // Drive several auto-scroll ticks to scroll into history.
+        let mut scrolled_ticks = 0;
+        for _ in 0..8 {
+            mgr.last_autoscroll_at = None;
+            if mgr.tick_selection_autoscroll() {
+                scrolled_ticks += 1;
+            }
+        }
+        assert!(scrolled_ticks >= 3, "expected auto-scroll into scrollback");
+
+        let copied = mgr
+            .selected_text()
+            .expect("expanded multi-screen selection");
+        assert!(
+            copied.lines().count() > mgr.active_tab().unwrap().rows as usize,
+            "selection should span beyond a single viewport, got {} lines",
+            copied.lines().count()
+        );
+
+        mgr.end_selection_drag();
+        assert!(!mgr.is_selection_autoscrolling());
+    }
+
+    #[test]
+    fn agent_alt_screen_composer_band_triggers_downward_autoscroll_and_tracks_did_scroll() {
+        let mut mgr = TerminalManager::new(None);
+        mgr.seed_demo_tab("agent", b"\x1b[?1049hTranscript line 1\r\n");
+        if let Some(tab) = mgr.active_tab_mut() {
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some("sess-1".into()),
+                session_file: None,
+            };
+        }
+        mgr.resize_active_to_pixels(640.0, 400.0);
+
+        // Dragging into the bottom composer area (e.g. y = 360 in a 400px viewport)
+        // must immediately trigger downward auto-scroll (< 0) for Agent alt-screen tabs.
+        mgr.start_selection(40.0, 80.0, 1);
+        assert!(!mgr.drag_did_scroll());
+        mgr.update_selection(40.0, 360.0);
+        assert!(mgr.is_selection_autoscrolling());
+        assert!(mgr.edge_scroll_delta(360.0) < 0);
+
+        mgr.last_autoscroll_at = None;
+        assert!(mgr.tick_selection_autoscroll());
+        assert!(mgr.drag_did_scroll());
+        assert!(mgr.has_any_selection());
+
+        mgr.end_selection_drag();
+        assert!(!mgr.is_selection_autoscrolling());
+        assert!(!mgr.drag_did_scroll());
+    }
+
+    #[test]
+    fn capped_find_steps_monotonically_forward_and_refreshes_on_scroll() {
+        use rune::{Key, Mods};
+
+        let mut mgr = TerminalManager::new(None);
+        let mut content = String::new();
+        for i in 0..300 {
+            content.push_str(&format!("line-{i:03} needle\r\n"));
+        }
+        mgr.seed_demo_tab("shell", content.as_bytes());
+        mgr.open_find();
+        mgr.find.query.text = "needle".into();
+        mgr.refresh_find();
+
+        assert!(mgr.find.capped, "expected 300 matches to hit the 200 cap");
+        assert_eq!(
+            mgr.find.matches.len(),
+            crate::find::MAX_TERMINAL_FIND_MATCHES
+        );
+
+        // Repeatedly step forward through scrollback until reaching the final match before wrap.
+        // Every step must move strictly forward without ever jumping backwards when the capped
+        // window shifts on scroll.
+        let mut prev = mgr.find.active_match().cloned().expect("initial match");
+        let mut steps_forward = 0usize;
+        while prev.grid_line < 22 && steps_forward < 250 {
+            mgr.step_find(1);
+            let cur = mgr.find.active_match().cloned().expect("stepped match");
+            assert!(
+                (cur.grid_line, cur.col) > (prev.grid_line, prev.col),
+                "step {steps_forward} jumped backwards: prev={prev:?}, cur={cur:?}"
+            );
+            prev = cur;
+            steps_forward += 1;
+        }
+        assert!(
+            steps_forward >= 150,
+            "expected monotonic progression across scrollback, got {steps_forward} steps"
+        );
+
+        // Scrolling while Find is capped must immediately refresh visible matches (no stale idle state).
+        mgr.scroll_active_to_bottom();
+        assert!(
+            mgr.find.matches.iter().any(|m| m.grid_line >= 0),
+            "scroll_active_to_bottom must refresh capped matches for bottom viewport"
+        );
+
+        // Scroll far above the initial 200-match window via scroll_active.
+        mgr.scroll_active(260);
+        let top_vis = -(mgr.active_tab().unwrap().emulator.display_offset() as i32);
+        assert!(
+            mgr.find
+                .matches
+                .iter()
+                .any(|m| m.grid_line >= top_vis && m.grid_line < top_vis + 24),
+            "scroll_active must refresh capped matches for newly visible viewport rows"
+        );
+
+        // Wheel scroll back down refreshes immediately too.
+        assert!(mgr.handle_wheel(-100.0, 40.0, 40.0));
+        let wheel_vis = -(mgr.active_tab().unwrap().emulator.display_offset() as i32);
+        assert!(
+            mgr.find
+                .matches
+                .iter()
+                .any(|m| m.grid_line >= wheel_vis && m.grid_line < wheel_vis + 24),
+            "handle_wheel must refresh capped matches for newly visible viewport rows"
+        );
+
+        // Shift+PageUp (ScrollPage) refreshes immediately too.
+        let mut shift = Mods::NONE;
+        shift.shift = true;
+        let page_up = KeyEvent {
+            key: Key::PageUp,
+            mods: shift,
+        };
+        assert!(mgr.send_key(&page_up));
+        let pg_vis = -(mgr.active_tab().unwrap().emulator.display_offset() as i32);
+        assert!(
+            mgr.find
+                .matches
+                .iter()
+                .any(|m| m.grid_line >= pg_vis && m.grid_line < pg_vis + 24),
+            "ScrollPage must refresh capped matches for newly visible viewport rows"
+        );
+
+        // Direct emulator scroll without interaction wrapper is caught by poll() returning changed=true.
+        mgr.active_tab_mut().unwrap().emulator.scroll_lines(-50);
+        assert!(
+            mgr.poll(),
+            "poll() must return changed=true when capped find refreshes after scroll"
+        );
     }
 }

@@ -4,20 +4,23 @@
 //! `Open Terminal`, 3-way merge `Promote A` / `Promote B` (under workspace write lease),
 //! `Export Patch`, and `Discard`. Zero filesystem I/O inside `view()`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::mpsc;
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text};
+use rune::{Color, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text};
+use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::terminal::default_shell;
 use selt_runtime::workspace::WorkspaceManager;
 use selt_runtime::worldline_evidence::{EvidenceProfile, EvidenceVerdict};
 use selt_runtime::worldlines::{
-    CandidateInfo, WorldlineChangedFile, WorldlineComparison, WorldlineFileStatus, WorldlineLabel,
+    CandidateInfo, PromoteOutcome, WorldlineChangedFile, WorldlineComparison, WorldlineFileStatus,
+    WorldlineLabel, WorldlineManager,
 };
 use selt_terminal::state::TerminalTabKind;
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActivePane, AppState, RightPane};
 use crate::review_panel::{ButtonStyle, action_pill, panel_close_btn};
 use crate::theme::SeltPalette;
 use crate::worldlines_evidence_view::{
@@ -26,8 +29,35 @@ use crate::worldlines_evidence_view::{
 
 const WORLDLINE_PAIR_ROLES_LINE: &str = "A is the result · B is a retry";
 
+pub(crate) enum WorldlineBgOutcome {
+    Fork {
+        manager: WorldlineManager,
+        result: Result<WorldlineComparison, String>,
+    },
+    Challenge {
+        manager: WorldlineManager,
+        prompt: String,
+        result: Result<WorldlineComparison, String>,
+    },
+    Refresh {
+        manager: WorldlineManager,
+        refreshed: usize,
+    },
+    Promote {
+        manager: WorldlineManager,
+        root: PathBuf,
+        cmp_id: String,
+        label: WorldlineLabel,
+        result: Result<PromoteOutcome, String>,
+    },
+    Discard {
+        manager: WorldlineManager,
+        cmp_id: String,
+        result: Result<(), String>,
+    },
+}
+
 pub(crate) struct WorldlinesUiState {
-    pub(crate) open: bool,
     pub(crate) ab_diff: Option<(String, Vec<WorldlineChangedFile>)>,
     pub(crate) patch_preview: Option<(String, String)>,
     pub(crate) file_diff_preview: Option<(String, String)>,
@@ -36,6 +66,9 @@ pub(crate) struct WorldlinesUiState {
     pub(crate) evidence_by_cmp: BTreeMap<String, EvidenceVerdict>,
     pub(crate) pending_mine_override: Option<(String, WorldlineLabel)>,
     pub(crate) evaluating_cmp: Option<String>,
+    pub(crate) busy_op: Option<String>,
+    pub(crate) pending_promote_lease: Option<WriteLeaseId>,
+    pub(crate) bg_op_rx: Option<mpsc::Receiver<WorldlineBgOutcome>>,
     pub(crate) bg_evidence_rx: Option<mpsc::Receiver<Result<EvidenceVerdict, String>>>,
     pub(crate) bg_retention_rx: Option<mpsc::Receiver<crate::bg_ops::BgSearchResult>>,
     pub(crate) recovery_notified: bool,
@@ -44,7 +77,6 @@ pub(crate) struct WorldlinesUiState {
 impl Default for WorldlinesUiState {
     fn default() -> Self {
         Self {
-            open: false,
             ab_diff: None,
             patch_preview: None,
             file_diff_preview: None,
@@ -53,6 +85,9 @@ impl Default for WorldlinesUiState {
             evidence_by_cmp: BTreeMap::new(),
             pending_mine_override: None,
             evaluating_cmp: None,
+            busy_op: None,
+            pending_promote_lease: None,
+            bg_op_rx: None,
             bg_evidence_rx: None,
             bg_retention_rx: None,
             recovery_notified: false,
@@ -61,10 +96,39 @@ impl Default for WorldlinesUiState {
 }
 
 impl AppState {
+    pub(crate) fn worldlines_data_dir(&self) -> PathBuf {
+        self.worldlines
+            .worlds_root()
+            .parent()
+            .unwrap_or_else(|| self.worldlines.worlds_root())
+            .to_path_buf()
+    }
+
+    pub(crate) fn merge_worldlines_manager(&mut self, mut updated: WorldlineManager) {
+        // Preserve live terminal-id associations owned by the UI thread.
+        let term_links: Vec<(String, WorldlineLabel, String)> = self
+            .worldlines
+            .comparisons()
+            .into_iter()
+            .flat_map(|c| {
+                let mut out = Vec::new();
+                if let Some(tid) = &c.candidate_a.terminal_id {
+                    out.push((c.id.clone(), WorldlineLabel::A, tid.clone()));
+                }
+                if let Some(tid) = &c.candidate_b.terminal_id {
+                    out.push((c.id.clone(), WorldlineLabel::B, tid.clone()));
+                }
+                out
+            })
+            .collect();
+        for (cid, label, tid) in term_links {
+            updated.set_candidate_terminal(&cid, label, tid);
+        }
+        self.worldlines = updated;
+    }
+
     pub(crate) fn open_worldlines_panel(&mut self) {
-        self.clear_right_pane_overlays();
-        self.show_editor = false;
-        self.worldlines_ui.open = true;
+        self.set_right_pane(RightPane::Worldlines);
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
     }
@@ -101,11 +165,31 @@ impl AppState {
     }
 
     pub(crate) fn fork_worldline_for_active_project_through(&mut self, through_seq: Option<u64>) {
+        if self.worldlines_ui.busy_op.is_some() {
+            return;
+        }
         let Some(root) = self.active_root() else {
             self.status_message = Some("Open a Git project folder before forking".to_string());
             return;
         };
         let active_session = self.active_agent_session_bundle_dir();
+        if let Some(wake) = self.bg_wake.clone() {
+            let ddir = self.worldlines_data_dir();
+            let (tx, rx) = mpsc::channel();
+            self.worldlines_ui.busy_op = Some("Forking worldline pair…".into());
+            self.worldlines_ui.bg_op_rx = Some(rx);
+            self.status_message = Some("Forking worldline pair…".into());
+            std::thread::spawn(move || {
+                let mut mgr = WorldlineManager::new(ddir);
+                let result = mgr.fork_comparison(&root, active_session.as_deref(), through_seq);
+                let _ = tx.send(WorldlineBgOutcome::Fork {
+                    manager: mgr,
+                    result,
+                });
+                wake();
+            });
+            return;
+        }
         match self
             .worldlines
             .fork_comparison(&root, active_session.as_deref(), through_seq)
@@ -121,6 +205,9 @@ impl AppState {
     }
 
     pub(crate) fn refresh_worldlines_for_active_project(&mut self) {
+        if self.worldlines_ui.busy_op.is_some() {
+            return;
+        }
         let Some(root) = self.active_root() else {
             return;
         };
@@ -130,6 +217,27 @@ impl AppState {
             .into_iter()
             .map(|c| c.id.clone())
             .collect();
+        if let Some(wake) = self.bg_wake.clone() {
+            let ddir = self.worldlines_data_dir();
+            let (tx, rx) = mpsc::channel();
+            self.worldlines_ui.busy_op = Some("Refreshing worldlines…".into());
+            self.worldlines_ui.bg_op_rx = Some(rx);
+            std::thread::spawn(move || {
+                let mut mgr = WorldlineManager::new(ddir);
+                let mut refreshed = 0usize;
+                for id in ids {
+                    if mgr.refresh_comparison(&id).is_ok() {
+                        refreshed += 1;
+                    }
+                }
+                let _ = tx.send(WorldlineBgOutcome::Refresh {
+                    manager: mgr,
+                    refreshed,
+                });
+                wake();
+            });
+            return;
+        }
         let mut refreshed = 0usize;
         for id in ids {
             if self.worldlines.refresh_comparison(&id).is_ok() {
@@ -225,10 +333,13 @@ impl AppState {
     }
 
     pub(crate) fn promote_worldline_candidate(&mut self, cmp_id: &str, label: WorldlineLabel) {
+        if self.worldlines_ui.busy_op.is_some() {
+            return;
+        }
         let Some(root) = self.active_root() else {
             return;
         };
-        let mine_paths = self
+        let mine_paths: BTreeSet<String> = self
             .workspace
             .active_project()
             .map(|p| p.mine_paths.iter().cloned().collect())
@@ -242,18 +353,75 @@ impl AppState {
                 return;
             }
         };
+        if let Some(wake) = self.bg_wake.clone() {
+            let ddir = self.worldlines_data_dir();
+            let cid = cmp_id.to_string();
+            let (tx, rx) = mpsc::channel();
+            self.worldlines_ui.pending_promote_lease = Some(lease);
+            self.worldlines_ui.busy_op = Some(format!("Promoting Candidate {}…", label.as_str()));
+            self.worldlines_ui.bg_op_rx = Some(rx);
+            self.status_message = Some(format!("Promoting Candidate {}…", label.as_str()));
+            std::thread::spawn(move || {
+                let mut mgr = WorldlineManager::new(ddir);
+                let result = mgr.promote_candidate_checked(&cid, label, &mine_paths, allow_mine);
+                let _ = tx.send(WorldlineBgOutcome::Promote {
+                    manager: mgr,
+                    root,
+                    cmp_id: cid,
+                    label,
+                    result,
+                });
+                wake();
+            });
+            return;
+        }
         let res = self
             .worldlines
             .promote_candidate_checked(cmp_id, label, &mine_paths, allow_mine);
         self.leases.release(&lease);
+        self.apply_promote_worldline_result(&root, cmp_id, label, res);
+    }
+
+    pub(crate) fn apply_promote_worldline_result(
+        &mut self,
+        root: &std::path::Path,
+        cmp_id: &str,
+        label: WorldlineLabel,
+        res: Result<PromoteOutcome, String>,
+    ) {
         match res {
             Ok(outcome) => {
                 self.worldlines_ui.pending_mine_override = None;
-                for item in &outcome.applied_files {
-                    if let Ok(text) = WorkspaceManager::read_text_file(&root, &item.rel_path) {
-                        self.editor.apply_disk_change(&item.rel_path, &text);
+                let target_key = self
+                    .workspace
+                    .projects()
+                    .iter()
+                    .find(|p| p.root == root)
+                    .map(|p| p.storage_key.clone());
+                let updates: Vec<(String, Option<String>)> = outcome
+                    .applied_files
+                    .iter()
+                    .map(|item| {
+                        (
+                            item.rel_path.clone(),
+                            WorkspaceManager::read_text_file(root, &item.rel_path).ok(),
+                        )
+                    })
+                    .collect();
+                if let Some(key) = target_key {
+                    let target_editor = if self.editor_project_key == key {
+                        Some(&mut self.editor)
                     } else {
-                        self.editor.apply_disk_deleted(&item.rel_path);
+                        self.project_editors.get_mut(&key)
+                    };
+                    if let Some(editor) = target_editor {
+                        for (rel_path, text) in &updates {
+                            if let Some(body) = text {
+                                editor.apply_disk_change(rel_path, body);
+                            } else {
+                                editor.apply_disk_deleted(rel_path);
+                            }
+                        }
                     }
                 }
                 self.refresh_tree();
@@ -278,7 +446,34 @@ impl AppState {
     }
 
     pub(crate) fn discard_worldline(&mut self, cmp_id: &str) {
-        match self.worldlines.discard_comparison(cmp_id) {
+        if self.worldlines_ui.busy_op.is_some() {
+            return;
+        }
+        if let Some(wake) = self.bg_wake.clone() {
+            let ddir = self.worldlines_data_dir();
+            let cid = cmp_id.to_string();
+            let (tx, rx) = mpsc::channel();
+            self.worldlines_ui.busy_op = Some(format!("Discarding worldline {cmp_id}…"));
+            self.worldlines_ui.bg_op_rx = Some(rx);
+            self.status_message = Some(format!("Discarding worldline {cmp_id}…"));
+            std::thread::spawn(move || {
+                let mut mgr = WorldlineManager::new(ddir);
+                let result = mgr.discard_comparison(&cid);
+                let _ = tx.send(WorldlineBgOutcome::Discard {
+                    manager: mgr,
+                    cmp_id: cid,
+                    result,
+                });
+                wake();
+            });
+            return;
+        }
+        let res = self.worldlines.discard_comparison(cmp_id);
+        self.apply_discard_worldline_result(cmp_id, res);
+    }
+
+    pub(crate) fn apply_discard_worldline_result(&mut self, cmp_id: &str, res: Result<(), String>) {
+        match res {
             Ok(()) => {
                 if self
                     .worldlines_ui
@@ -540,6 +735,7 @@ fn candidate_card(
                     .w_full()
                     .gap(6.0)
                     .radius(radius::SM)
+                    .cursor(Cursor::Pointer)
                     .hover(p.bg_hover)
                     .on_press(move |s: &mut AppState| {
                         s.preview_worldline_file_diff(&cid_click, label, &rel_click);
@@ -721,6 +917,21 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         .scroll(ScrollSpec::default())
         .child(challenge_and_profile_bar(state, mono, p));
 
+    if let Some(busy_msg) = &state.worldlines_ui.busy_op {
+        body = body.child(
+            row()
+                .key("worldlines-busy-banner")
+                .w_full()
+                .padding(space::S2)
+                .center_y()
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(p.bg_raised)
+                .border(1.0, p.accent.alpha(0.55))
+                .child(text(busy_msg.clone()).font(mono).color(p.accent)),
+        );
+    }
+
     if pairs.is_empty() {
         body = body.child(
             text("No active worldline pairs. Click Fork A/B or start a Challenge above.")
@@ -788,6 +999,7 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                     .w_full()
                     .gap(6.0)
                     .radius(radius::SM)
+                    .cursor(Cursor::Pointer)
                     .hover(p.bg_hover)
                     .on_press(move |s: &mut AppState| {
                         s.preview_worldline_ab_file_diff(&cid_ab, &rel_ab);

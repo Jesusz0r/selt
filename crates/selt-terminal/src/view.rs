@@ -1,5 +1,8 @@
 //! Native Rune GPU view builder for `TerminalManager`.
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use alacritty_terminal::term::TermMode;
@@ -13,10 +16,82 @@ use selt_editor::kit::{SeltPalette, code_font_family, palette};
 use selt_runtime::activity::ActivityStatus;
 use selt_shared::preferences::ThemeId;
 
+use crate::emulator::RenderedLine;
 use crate::find::find_overlay;
 use crate::links::TerminalLinkTarget;
-use crate::state::{TerminalManager, TerminalTabKind};
+use crate::state::{CursorPrefixCacheKey, TerminalManager, TerminalTabKind};
 use crate::theme::terminal_theme;
+
+thread_local! {
+    static ROW_MEMO_KEYS: RefCell<Vec<Rc<str>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn row_memo_key(row_idx: usize) -> Rc<str> {
+    ROW_MEMO_KEYS.with(|cache| {
+        let mut keys = cache.borrow_mut();
+        while keys.len() <= row_idx {
+            let idx = keys.len();
+            keys.push(Rc::from(format!("term-row-{idx}")));
+        }
+        Rc::clone(&keys[row_idx])
+    })
+}
+
+fn measure_cursor_prefix(
+    mgr: &TerminalManager,
+    line: &RenderedLine,
+    byte_offset: usize,
+    mono: TextStyle,
+) -> f32 {
+    let end = byte_offset.min(line.text.len());
+    let end = line.text.floor_char_boundary(end);
+    let prefix = &line.text[..end];
+    if prefix.is_empty() {
+        return 0.0;
+    }
+    let font_size = mgr.font_size.clamp(10, 20);
+    let epoch = rune::text::font_epoch();
+    if let Some(cached) = mgr.cached_cursor_prefix.borrow().get(
+        font_size,
+        &mgr.font_family,
+        epoch,
+        line.content_hash,
+        end,
+    ) {
+        return cached;
+    }
+    let end_u32 = u32::try_from(end).unwrap_or(u32::MAX);
+    let has_styled_prefix = line
+        .spans
+        .iter()
+        .any(|sp| sp.start < end_u32 && (sp.weight.is_some() || sp.italic));
+    let width = if has_styled_prefix {
+        let clipped_spans: Vec<rune::Span> = line
+            .spans
+            .iter()
+            .filter(|sp| sp.start < end_u32 && (sp.weight.is_some() || sp.italic))
+            .map(|sp| {
+                let mut s = sp.clone();
+                s.end = s.end.min(end_u32);
+                s
+            })
+            .collect();
+        rune::text::measure(prefix, &clipped_spans, mono, None).0
+    } else {
+        rune::text::advance(prefix, mono)
+    };
+    mgr.cached_cursor_prefix.borrow_mut().insert(
+        CursorPrefixCacheKey {
+            font_size,
+            font_family: mgr.font_family.clone(),
+            font_epoch: epoch,
+            line_hash: line.content_hash,
+            byte_offset: end,
+        },
+        width,
+    );
+    width
+}
 
 pub type TerminalDragHook<S> = Rc<dyn Fn(&mut S, Phase, f32, f32, f32, f32, u32, bool, &mut Tx)>;
 pub type TerminalMenuHook<S> = Rc<dyn Fn(&mut S, PointerPress, &mut Tx)>;
@@ -46,6 +121,7 @@ pub struct TerminalHooks<S: 'static> {
     pub on_key: TerminalKeyHook<S>,
     pub on_paste: TerminalArgHook<S, String>,
     pub on_selection_drag: TerminalDragHook<S>,
+    pub on_selection_drag_cancel: TerminalTxHook<S>,
     pub on_copy: TerminalTxHook<S>,
     pub on_select_all: TerminalTxHook<S>,
     pub on_open_link: TerminalArgHook<S, TerminalLinkTarget>,
@@ -460,14 +536,19 @@ pub fn terminal_pane_with_footer<S: 'static>(
         .open
         .then_some((mgr.find.matches.as_slice(), mgr.find.active_index));
     let snap = tab.emulator.snapshot(&term_theme, highlights);
+    let effective_fg = snap.fg_override.unwrap_or(term_theme.fg);
+    let effective_bg = snap.bg_override.unwrap_or(term_theme.bg);
+    let cursor_color = snap.cursor_override.unwrap_or(term_theme.cursor);
     let (cell_w, line_h) = mgr.cell_metrics();
-    let mono = TextStyle::new(f32::from(mgr.font_size.clamp(10, 20)), 400.0)
-        .family(code_font_family(&mgr.font_family));
+    let font_size = mgr.font_size.clamp(10, 20);
+    let mono =
+        TextStyle::new(f32::from(font_size), 400.0).family(code_font_family(&mgr.font_family));
     let on_layout = hooks.on_viewport_layout.clone();
     let on_wheel = hooks.on_wheel.clone();
     let on_key = hooks.on_key.clone();
     let on_paste = hooks.on_paste.clone();
     let on_sel_drag = hooks.on_selection_drag.clone();
+    let on_sel_drag_cancel = hooks.on_selection_drag_cancel.clone();
     let on_copy = hooks.on_copy.clone();
     let on_select_all = hooks.on_select_all.clone();
     let on_open_link = hooks.on_open_link.clone();
@@ -480,32 +561,48 @@ pub fn terminal_pane_with_footer<S: 'static>(
     let get_mgr = hooks.get.clone();
     let get_mgr_key = hooks.get.clone();
 
+    let style_hash = {
+        let mut h = DefaultHasher::new();
+        font_size.hash(&mut h);
+        mgr.font_family.hash(&mut h);
+        std::mem::discriminant(&term_theme.theme_id).hash(&mut h);
+        term_theme.is_core_agent.hash(&mut h);
+        line_h.to_bits().hash(&mut h);
+        tab.id.hash(&mut h);
+        effective_fg.r.to_bits().hash(&mut h);
+        effective_fg.g.to_bits().hash(&mut h);
+        effective_fg.b.to_bits().hash(&mut h);
+        effective_fg.a.to_bits().hash(&mut h);
+        h.finish()
+    };
+
     let mut rows_col = col().w_full().px(12.0).py(10.0).gap(0.0);
-    for line in &snap.lines {
-        let mut t = text(line.text.clone())
-            .font(mono)
-            .color(term_theme.fg)
-            .a11y_hidden();
-        if !line.spans.is_empty() {
-            t = t.spans(line.spans.clone());
-        }
-        let mut row_el = el().w_full().h(line_h).child(t);
-        if !line.strikeout_cols.is_empty() {
-            for &(c_start, c_end, color) in &line.strikeout_cols {
-                let x = (c_start as f32) * cell_w;
-                let w = ((c_end.saturating_sub(c_start)).max(1) as f32) * cell_w;
-                row_el = row_el.child(
-                    el().absolute(x, (line_h * 0.52).round())
-                        .size(w, 1.0)
-                        .fill(color),
-                );
+    for (row_idx, line) in snap.lines.iter().enumerate() {
+        let row_key = row_memo_key(row_idx);
+        let row_ver = (style_hash, line.content_hash);
+        let row_el = rune::memo(row_key, row_ver, || {
+            let mut t = text(Rc::clone(&line.text))
+                .font(mono)
+                .color(effective_fg)
+                .nowrap()
+                .a11y_hidden();
+            if !line.spans.is_empty() {
+                t = t.spans_shared(Rc::clone(&line.spans));
             }
-        }
+            if !line.strikes.is_empty() {
+                t = t.strikes(line.strikes.iter().copied());
+            }
+            if !line.decorations.is_empty() {
+                t = t.text_decorations(line.decorations.iter().copied());
+            }
+            el().w_full().h(line_h).child(t)
+        });
         rows_col = rows_col.child(row_el);
     }
 
     let mut viewport = col()
         .key("terminal-viewport")
+        .instant_changes()
         .role("region")
         .label(format!("Terminal {}", tab.id))
         .focusable(true)
@@ -514,12 +611,17 @@ pub fn terminal_pane_with_footer<S: 'static>(
         .grow(1.0)
         .w_full()
         .min_h(0.0)
-        .clip_rounded(0.0)
+        .clip_rounded(0.0);
+    if snap.bg_override.is_some() {
+        viewport = viewport.fill(effective_bg);
+    }
+    viewport = viewport
         .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx: &mut Tx| {
             on_layout(s, rect, tx);
         })
         .on_drag(move |s: &mut S, drag, tx| {
             if drag.cancelled() {
+                on_sel_drag_cancel(s, tx);
                 return;
             }
             let press_mods = drag.press_mods();
@@ -536,22 +638,27 @@ pub fn terminal_pane_with_footer<S: 'static>(
             }
             let is_click = drag.phase == Phase::Up
                 && drag.clicks <= 1
-                && (drag.x - drag.start_x).hypot(drag.y - drag.start_y) < 3.0;
+                && (drag.x - drag.start_x).hypot(drag.y - drag.start_y) < 3.0
+                && !get_mgr(s).drag_did_scroll();
             if is_click {
                 let mgr_ref = get_mgr(s);
                 let plain_core_alt = !link_mod
                     && !press_mods.alt
                     && !press_mods.shift
-                    && mgr_ref.selected_text().is_none()
+                    && !mgr_ref.drag_had_selection()
                     && mgr_ref.active_tab().is_some_and(|t| {
                         matches!(t.kind, TerminalTabKind::Agent { .. })
                             && t.emulator.mode_flags().contains(TermMode::ALT_SCREEN)
                     });
                 if plain_core_alt
-                    && let Some(TerminalLinkTarget::TranscriptFold(id)) =
-                        mgr_ref.link_at_pixel(drag.x, drag.y)
+                    && !mgr_ref.is_in_agent_composer_band(drag.y)
+                    && let Some(target) = mgr_ref.link_at_pixel(drag.x, drag.y)
                 {
-                    on_transcript_fold(s, id, tx);
+                    if let TerminalLinkTarget::TranscriptFold(id) = target {
+                        on_transcript_fold(s, id, tx);
+                    } else {
+                        on_open_link(s, target, tx);
+                    }
                     return;
                 }
                 if link_mod && let Some(target) = mgr_ref.link_at_pixel(drag.x, drag.y) {
@@ -578,12 +685,30 @@ pub fn terminal_pane_with_footer<S: 'static>(
         .on_secondary_press(move |s: &mut S, press, tx| on_context(s, press, tx))
         .on_wheel(move |s: &mut S, ev: WheelEvent, tx: &mut Tx| on_wheel(s, ev, tx))
         .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            let has_selection = get_mgr_key(s).selected_text().is_some();
-            if has_selection && ev.is_command('c') && !ev.mods.shift && !ev.mods.alt {
-                on_copy(s, tx);
+            let has_selection = get_mgr_key(s).has_any_selection();
+            let is_letter = |target: char| {
+                matches!(&ev.key, rune::Key::Text(t) if t.len() == 1 && t.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&target)))
+                    || matches!(ev.key, rune::Key::Command(c) if c.eq_ignore_ascii_case(&target))
+            };
+            let copy_chord = !ev.mods.alt
+                && ((has_selection && ev.is_command('c') && !ev.mods.shift)
+                    || (!cfg!(target_os = "macos")
+                        && ev.mods.ctrl
+                        && ev.mods.shift
+                        && is_letter('c')));
+            if copy_chord {
+                if has_selection {
+                    on_copy(s, tx);
+                }
                 return true;
             }
-            if cfg!(target_os = "macos") && ev.is_command('a') && !ev.mods.shift && !ev.mods.alt {
+            let select_all_chord = !ev.mods.alt
+                && ((cfg!(target_os = "macos") && ev.is_command('a') && !ev.mods.shift)
+                    || (!cfg!(target_os = "macos")
+                        && ev.mods.ctrl
+                        && ev.mods.shift
+                        && is_letter('a')));
+            if select_all_chord {
                 on_select_all(s, tx);
                 return true;
             }
@@ -636,29 +761,71 @@ pub fn terminal_pane_with_footer<S: 'static>(
     }
 
     let preedit_anchor = if let Some(cursor) = snap.cursor {
-        let cx = 12.0 + (cursor.col as f32) * cell_w;
+        let prefix_w = snap
+            .lines
+            .get(cursor.row)
+            .map(|line| measure_cursor_prefix(mgr, line, cursor.byte_offset, mono))
+            .unwrap_or_else(|| (cursor.col as f32) * cell_w);
+        let cx = 12.0 + prefix_w + (cursor.trailing_cols as f32) * cell_w;
         let cy = 10.0 + (cursor.row as f32) * line_h;
+        let cw = if cursor.wide { cell_w * 2.0 } else { cell_w };
+        let cursor_glyph_color = if snap.cursor_override.is_some() {
+            let lum = 0.2126 * cursor_color.r + 0.7152 * cursor_color.g + 0.0722 * cursor_color.b;
+            if lum > 0.179 {
+                Color::srgb(0x000000)
+            } else {
+                Color::srgb(0xffffff)
+            }
+        } else {
+            term_theme.cursor_accent
+        };
         let mut cursor_el = match cursor.shape {
-            CursorShape::Block => el()
+            CursorShape::Block if ime_active => {
+                let mut block = el()
+                    .key("terminal-cursor")
+                    .instant_changes()
+                    .absolute(cx, cy)
+                    .size(cw, line_h)
+                    .fill(cursor_color);
+                if let Some(ch) = cursor.cell_char {
+                    let mut buf = [0u8; 4];
+                    let ch_str = ch.encode_utf8(&mut buf);
+                    block = block.child(
+                        text(ch_str)
+                            .font(mono)
+                            .color(cursor_glyph_color)
+                            .nowrap()
+                            .a11y_hidden(),
+                    );
+                }
+                block
+            }
+            CursorShape::Block | CursorShape::HollowBlock => el()
                 .key("terminal-cursor")
+                .instant_changes()
                 .absolute(cx, cy)
-                .size(cell_w, line_h)
-                .fill(term_theme.cursor.alpha(0.45)),
-            CursorShape::HollowBlock => el()
-                .key("terminal-cursor")
-                .absolute(cx, cy)
-                .size(cell_w, line_h)
-                .border(1.0, term_theme.cursor),
+                .size(cw, line_h)
+                .border(1.0, cursor_color),
             CursorShape::Underline => el()
                 .key("terminal-cursor")
+                .instant_changes()
                 .absolute(cx, cy + line_h - 2.0)
-                .size(cell_w, 2.0)
-                .fill(term_theme.cursor),
+                .size(cw, 2.0)
+                .fill(if ime_active {
+                    cursor_color
+                } else {
+                    cursor_color.alpha(0.5)
+                }),
             CursorShape::Beam | CursorShape::Hidden => el()
                 .key("terminal-cursor")
+                .instant_changes()
                 .absolute(cx, cy + 1.0)
                 .size(2.0, (line_h - 2.0).max(4.0))
-                .fill(term_theme.cursor),
+                .fill(if ime_active {
+                    cursor_color
+                } else {
+                    cursor_color.alpha(0.5)
+                }),
         };
         if ime_active {
             cursor_el = cursor_el.ime_cursor().ime_purpose(ImePurpose::Terminal);
@@ -684,12 +851,47 @@ pub fn terminal_pane_with_footer<S: 'static>(
     {
         viewport = viewport.child(
             el().key("terminal-ime-preedit")
+                .instant_changes()
                 .absolute(px, py)
                 .h(line_h)
-                .fill(term_theme.bg)
-                .border_sides([0.0, 0.0, 1.5, 0.0], term_theme.cursor)
-                .child(text(preedit).font(mono).color(term_theme.fg))
+                .fill(effective_bg)
+                .border_sides([0.0, 0.0, 1.5, 0.0], cursor_color)
+                .child(text(preedit).font(mono).color(effective_fg))
                 .a11y_hidden(),
+        );
+    }
+
+    if snap.history_size > 0 {
+        let total = (snap.history_size + snap.rows).max(1) as f32;
+        let viewport_h = mgr
+            .last_viewport_px
+            .map(|(_, h)| h)
+            .unwrap_or(snap.rows as f32 * line_h + 20.0);
+        let track_h = (viewport_h - 12.0).max(1.0);
+        let min_thumb_frac = (20.0 / track_h).clamp(0.06, 1.0);
+        let thumb_frac = (snap.rows as f32 / total).clamp(min_thumb_frac, 1.0);
+        let scroll_frac =
+            1.0 - (snap.display_offset as f32 / snap.history_size as f32).clamp(0.0, 1.0);
+        let top_frac = scroll_frac * (1.0 - thumb_frac);
+        let bottom_frac = (1.0 - top_frac - thumb_frac).max(0.0);
+        let thumb_color = if snap.display_offset > 0 {
+            p.accent.alpha(0.65)
+        } else {
+            p.text_dim.alpha(0.32)
+        };
+        viewport = viewport.child(
+            el().key("terminal-scrollbar-track")
+                .pin(None, Some(6.0), Some(3.0), Some(6.0))
+                .w(5.0)
+                .a11y_hidden()
+                .child(
+                    el().key("terminal-scrollbar-thumb")
+                        .pin_frac(Some(0.0), Some(top_frac), Some(0.0), Some(bottom_frac))
+                        .min_h(20.0_f32.min(track_h))
+                        .radius(2.5)
+                        .fill(thumb_color)
+                        .a11y_hidden(),
+                ),
         );
     }
 
@@ -700,17 +902,17 @@ pub fn terminal_pane_with_footer<S: 'static>(
                 .role("button")
                 .label("Jump to latest output")
                 .focusable(true)
-                .absolute(12.0, 12.0)
-                .h(22.0)
+                .pin(None, None, Some(14.0), Some(12.0))
+                .h(24.0)
                 .px(space::S2)
                 .center()
-                .radius(radius::SM)
+                .radius(radius::MD)
                 .fill(p.bg_raised)
                 .hover(p.bg_hover)
                 .border(1.0, p.accent)
                 .on_press(move |s: &mut S, tx: &mut Tx| on_bottom(s, tx))
                 .child(
-                    text(format!("↑ {} lines · Bottom", snap.display_offset))
+                    text(format!("↓ {} lines · Bottom", snap.display_offset))
                         .font(type_::LABEL)
                         .color(p.accent)
                         .a11y_hidden(),
@@ -790,6 +992,7 @@ mod tests {
                     Phase::Up => {}
                 }
             }),
+            on_selection_drag_cancel: Rc::new(|s, _| s.mgr.end_selection_drag()),
             on_copy: Rc::new(|_, _| {}),
             on_select_all: Rc::new(|s, _| s.mgr.select_all()),
             on_open_link: Rc::new(|_, _, _| {}),
@@ -829,5 +1032,203 @@ mod tests {
         rt.click("terminal-find-close");
         assert!(!rt.state.mgr.find.open);
         assert!(rt.find("terminal-find-bar").is_none());
+    }
+
+    #[test]
+    fn terminal_cursor_tracks_shaped_text_width_when_typing_and_deleting() {
+        let mut mgr = TerminalManager::new(None);
+        // Simulate a 40-char agent composer line with right border and cursor at end of text.
+        let typed = "probando el cursor escribiendo y borrando";
+        let line = format!("│ {typed}          │");
+        let col_1based = 3 + typed.chars().count(); // 1-based col right after `typed`
+        let vt = format!("\x1b[1;1H{line}\x1b[1;{col_1based}H\x1b[?25h");
+        mgr.seed_demo_tab("agent", vt.as_bytes());
+
+        let mut rt = Runtime::new(
+            TestApp { mgr },
+            |s, _| terminal_pane(s, ThemeId::Dark, &hooks()),
+            (720.0, 480.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let vp_rect = rt.presented("terminal-viewport").unwrap().0;
+        let cur_rect = rt.presented("terminal-cursor").unwrap().0;
+        let mono = TextStyle::new(13.0, 400.0).family(code_font_family(""));
+        let expected_prefix = format!("│ {typed}");
+        let expected_x = vp_rect[0] + 12.0 + rune::text::advance(&expected_prefix, mono);
+        assert!(
+            (cur_rect[0] - expected_x).abs() < 0.75,
+            "cursor x {} must match shaped prefix x {} (diff={})",
+            cur_rect[0],
+            expected_x,
+            cur_rect[0] - expected_x
+        );
+
+        // Now simulate deleting 10 chars with Backspace and verify cursor tracks back identically.
+        let shorter = &typed[..typed.len() - 10];
+        let shorter_col = 3 + shorter.chars().count();
+        let vt2 = format!("\x1b[1;1H│ {shorter}                    │\x1b[1;{shorter_col}H");
+        rt.update(|s, _| {
+            s.mgr
+                .active_tab_mut()
+                .unwrap()
+                .emulator
+                .feed_bytes(vt2.as_bytes());
+        });
+        rt.frame(0.016);
+
+        let cur_rect2 = rt.presented("terminal-cursor").unwrap().0;
+        let expected_prefix2 = format!("│ {shorter}");
+        let expected_x2 = vp_rect[0] + 12.0 + rune::text::advance(&expected_prefix2, mono);
+        assert!(
+            (cur_rect2[0] - expected_x2).abs() < 0.75,
+            "after backspace cursor x {} must match shaped prefix x {}",
+            cur_rect2[0],
+            expected_x2
+        );
+
+        // Edge cases: trailing spaces (no right border), accents, emoji, bold span, and 2x scale.
+        let vt_spaces = "\x1b[2J\x1b[1;1H$ echo   \x1b[1;10H";
+        rt.update(|s, _| {
+            s.mgr
+                .active_tab_mut()
+                .unwrap()
+                .emulator
+                .feed_bytes(vt_spaces.as_bytes());
+        });
+        rt.frame(0.032);
+        let cur_spaces = rt.presented("terminal-cursor").unwrap().0;
+        let (cell_w, _) = rt.state.mgr.cell_metrics();
+        let expected_spaces_x =
+            vp_rect[0] + 12.0 + rune::text::advance("$ echo", mono) + 3.0 * cell_w;
+        assert!(
+            (cur_spaces[0] - expected_spaces_x).abs() < 0.75,
+            "trailing spaces cursor x {} must match {}",
+            cur_spaces[0],
+            expected_spaces_x
+        );
+
+        // Emoji + Spanish accents + bold bash prefix on composer line (`│ !café 🚀 ok` = 13 cols -> 1-based col 14).
+        let vt_rich = "\x1b[2J\x1b[1;1H│ \x1b[1m!café 🚀 ok\x1b[0m        │\x1b[1;14H";
+        rt.update(|s, _| {
+            s.mgr
+                .active_tab_mut()
+                .unwrap()
+                .emulator
+                .feed_bytes(vt_rich.as_bytes());
+        });
+        rt.frame(0.048);
+        let cur_rich = rt.presented("terminal-cursor").unwrap().0;
+        let bold_start = "│ ".len();
+        let rich_prefix = "│ !café 🚀 ok";
+        let expected_rich_x = vp_rect[0]
+            + 12.0
+            + rune::text::measure(
+                rich_prefix,
+                &[rune::Span::new(bold_start, rich_prefix.len()).bold()],
+                mono,
+                None,
+            )
+            .0;
+        assert!(
+            (cur_rich[0] - expected_rich_x).abs() < 0.75,
+            "rich bold+emoji cursor x {} must match {}",
+            cur_rich[0],
+            expected_rich_x
+        );
+    }
+
+    #[test]
+    fn wide_cursor_uses_two_cells_and_scrollback_shows_thumb_and_bottom_right_pill() {
+        let mut mgr = TerminalManager::new(None);
+        let mut vt = String::new();
+        for i in 0..45 {
+            vt.push_str(&format!("history line {i:02}\r\n"));
+        }
+        // Place cursor directly on a 2-cell wide CJK glyph ('漢').
+        vt.push_str("ab漢cd\x1b[24;3H");
+        mgr.seed_demo_tab("zsh", vt.as_bytes());
+
+        let mut rt = Runtime::new(
+            TestApp { mgr },
+            |s, _| terminal_pane(s, ThemeId::Dark, &hooks()),
+            (640.0, 480.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let (cell_w, _) = rt.state.mgr.cell_metrics();
+        let cur_rect = rt.presented("terminal-cursor").unwrap().0;
+        assert!(
+            (cur_rect[2] - cell_w * 2.0).abs() < 0.5,
+            "cursor on wide glyph must be 2 cells wide: got {}, expected {}",
+            cur_rect[2],
+            cell_w * 2.0
+        );
+        assert!(
+            rt.presented("terminal-scrollbar-thumb").is_some(),
+            "scrollbar thumb must render when scrollback exists"
+        );
+        assert!(rt.presented("terminal-scroll-bottom").is_none());
+
+        // Scroll up into history -> bottom-right jump-to-bottom pill appears.
+        rt.update(|s, _| s.mgr.scroll_active(10));
+        rt.frame(0.016);
+        let vp_rect = rt.presented("terminal-viewport").unwrap().0;
+        let pill_rect = rt
+            .presented("terminal-scroll-bottom")
+            .expect("jump-to-bottom pill when scrolled up")
+            .0;
+        assert!(
+            pill_rect[0] > vp_rect[0] + vp_rect[2] * 0.5,
+            "jump-to-bottom pill should be on the right side: pill={pill_rect:?} vp={vp_rect:?}"
+        );
+        assert!(
+            pill_rect[1] > vp_rect[1] + vp_rect[3] * 0.5,
+            "jump-to-bottom pill should be near the bottom: pill={pill_rect:?} vp={vp_rect:?}"
+        );
+
+        // Clicking the pill jumps back to live bottom and hides the pill.
+        rt.click("terminal-scroll-bottom");
+        rt.frame(0.032);
+        assert_eq!(
+            rt.state.mgr.active_tab().unwrap().emulator.display_offset(),
+            0
+        );
+        assert!(rt.presented("terminal-scroll-bottom").is_none());
+    }
+
+    #[test]
+    fn scrollbar_thumb_never_overflows_small_track_height() {
+        let mut mgr = TerminalManager::new(None);
+        let mut vt = String::new();
+        for i in 0..200 {
+            vt.push_str(&format!("history line {i:03}\r\n"));
+        }
+        mgr.seed_demo_tab("zsh", vt.as_bytes());
+        mgr.resize_active_to_pixels(640.0, 90.0);
+
+        let mut rt = Runtime::new(
+            TestApp { mgr },
+            |s, _| terminal_pane(s, ThemeId::Dark, &hooks()),
+            (640.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let track = rt
+            .presented("terminal-scrollbar-track")
+            .expect("scrollbar track")
+            .0;
+        let thumb = rt
+            .presented("terminal-scrollbar-thumb")
+            .expect("scrollbar thumb")
+            .0;
+        assert!(
+            thumb[1] >= track[1] - 0.5 && thumb[1] + thumb[3] <= track[1] + track[3] + 0.5,
+            "scrollbar thumb {thumb:?} overflowed track {track:?}"
+        );
     }
 }

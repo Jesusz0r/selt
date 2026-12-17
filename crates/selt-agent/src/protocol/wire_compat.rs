@@ -13,7 +13,17 @@ impl StreamAccumulator {
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<(), String> {
         if let Some(err) = payload.pointer("/error/message").and_then(Value::as_str) {
-            return Err(err.to_string());
+            let code = payload
+                .pointer("/error/type")
+                .or_else(|| payload.pointer("/error/code"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            return Err(match code {
+                Some(c) if !err.to_ascii_lowercase().contains(&c.to_ascii_lowercase()) => {
+                    format!("{c}: {err}")
+                }
+                _ => err.to_string(),
+            });
         }
         if let Some(u) = payload.get("usage")
             && u.is_object()
@@ -24,9 +34,18 @@ impl StreamAccumulator {
             if let Some(cr) = cache_read {
                 self.usage.cache_read_tokens = Some(cr);
             }
+            let cache_write = u
+                .pointer("/prompt_tokens_details/cache_write_tokens")
+                .and_then(Value::as_u64);
+            if let Some(cw) = cache_write {
+                self.usage.cache_write_tokens = Some(cw);
+            }
             if let Some(total_in) = u.get("prompt_tokens").and_then(Value::as_u64) {
-                self.usage.uncached_input_tokens =
-                    Some(total_in.saturating_sub(cache_read.unwrap_or(0)));
+                self.usage.uncached_input_tokens = Some(
+                    total_in
+                        .saturating_sub(cache_read.unwrap_or(0))
+                        .saturating_sub(cache_write.unwrap_or(0)),
+                );
             }
             if let Some(out) = u.get("completion_tokens").and_then(Value::as_u64) {
                 self.usage.output_tokens = out;
@@ -147,22 +166,37 @@ impl StreamAccumulator {
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<(), String> {
         if let Some(err) = payload.pointer("/error/message").and_then(Value::as_str) {
-            return Err(err.to_string());
+            let status_code = payload
+                .pointer("/error/status")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            return Err(match status_code {
+                Some(s) if !err.to_ascii_lowercase().contains(&s.to_ascii_lowercase()) => {
+                    format!("{s}: {err}")
+                }
+                _ => err.to_string(),
+            });
         }
         if let Some(u) = payload.get("usageMetadata") {
-            let cache_read = u.get("cachedContentTokenCount").and_then(Value::as_u64);
-            if let Some(cr) = cache_read {
+            if let Some(cr) = u.get("cachedContentTokenCount").and_then(Value::as_u64) {
                 self.usage.cache_read_tokens = Some(cr);
             }
             if let Some(prompt) = u.get("promptTokenCount").and_then(Value::as_u64) {
                 self.usage.uncached_input_tokens =
-                    Some(prompt.saturating_sub(cache_read.unwrap_or(0)));
+                    Some(prompt.saturating_sub(self.usage.cache_read_tokens.unwrap_or(0)));
             }
-            if let Some(out) = u.get("candidatesTokenCount").and_then(Value::as_u64) {
-                self.usage.output_tokens = out;
+            let cand_out = u.get("candidatesTokenCount").and_then(Value::as_u64);
+            if let Some(co) = cand_out {
+                self.google_candidates_tokens = Some(co);
             }
-            if let Some(rt) = u.get("thoughtsTokenCount").and_then(Value::as_u64) {
+            let thoughts_out = u.get("thoughtsTokenCount").and_then(Value::as_u64);
+            if let Some(rt) = thoughts_out {
                 self.usage.reasoning_tokens = Some(rt);
+            }
+            if cand_out.is_some() || thoughts_out.is_some() {
+                let effective_cand = self.google_candidates_tokens.unwrap_or(0);
+                let effective_thoughts = self.usage.reasoning_tokens.unwrap_or(0);
+                self.usage.output_tokens = effective_cand.saturating_add(effective_thoughts);
             }
         }
         if let Some(parts) = payload

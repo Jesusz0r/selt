@@ -1,7 +1,7 @@
 //! Diff hunk cards (Unified & Side-by-Side) and Timeline Snapshot pane renderer.
 
-use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Color, El, ScrollSpec, col, el, row, spacer, text};
+use rune::tok::{TextStyle, radius, space};
+use rune::{Color, El, Tx, col, el, row, spacer, text};
 use selt_shared::review_hunk::{ReviewHunkView, split_review_lines};
 
 use crate::app::AppState;
@@ -10,7 +10,10 @@ use crate::theme::SeltPalette;
 use crate::timeline_bar::SnapshotPreview;
 
 const CONTEXT_LINES: usize = 2;
-const MAX_SNAPSHOT_RENDER_LINES: usize = 10_000;
+const SNAPSHOT_LINE_HEIGHT: f32 = 17.0;
+const SNAPSHOT_LINE_GAP: f32 = 2.0;
+const SNAPSHOT_ROW_PITCH: f32 = SNAPSHOT_LINE_HEIGHT + SNAPSHOT_LINE_GAP;
+const SNAPSHOT_OVERSCAN_LINES: usize = 12;
 
 pub(crate) fn render_review_hunks(
     hunks: &[ReviewHunkView],
@@ -330,7 +333,13 @@ fn split_cell(
         )
 }
 
-pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: SeltPalette) -> El {
+pub(crate) fn render_snapshot_pane(
+    snap: &SnapshotPreview,
+    scroll_y: f32,
+    viewport_h: f32,
+    mono: TextStyle,
+    p: SeltPalette,
+) -> El {
     let tid_ed = snap.terminal_id.clone();
     let tid_restore = snap.terminal_id.clone();
     let tid_fork = snap.terminal_id.clone();
@@ -416,36 +425,70 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         ));
     }
 
-    let mut lines_col = col()
+    let total_lines = snap.lines.len();
+    let total_height = (total_lines as f32) * SNAPSHOT_ROW_PITCH + space::S3 * 2.0;
+    let vp_h = if viewport_h <= 0.0 { 240.0 } else { viewport_h };
+    let max_scroll = (total_height - vp_h).max(0.0);
+    let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
+    let start_idx = ((clamped_scroll.saturating_sub_f32(space::S3) / SNAPSHOT_ROW_PITCH).floor()
+        as usize)
+        .saturating_sub(SNAPSHOT_OVERSCAN_LINES);
+    let visible_count =
+        ((vp_h / SNAPSHOT_ROW_PITCH).ceil() as usize) + SNAPSHOT_OVERSCAN_LINES * 2 + 1;
+    let end_idx = (start_idx + visible_count).min(total_lines);
+    let top_offset = space::S3 + (start_idx as f32) * SNAPSHOT_ROW_PITCH - clamped_scroll;
+
+    let mut visible_col = col()
+        .w_full()
+        .px(space::S3)
+        .gap(SNAPSHOT_LINE_GAP)
+        .absolute(0.0, top_offset);
+
+    for idx in start_idx..end_idx {
+        let line = &snap.lines[idx];
+        visible_col = visible_col.child(
+            row()
+                .key(format!("snapshot-line-{idx}"))
+                .w_full()
+                .h(SNAPSHOT_LINE_HEIGHT)
+                .center_y()
+                .gap(10.0)
+                .child(text(format!("{:>4}", idx + 1)).font(mono).color(p.text_dim))
+                .child(text(line.clone()).font(mono).color(p.text)),
+        );
+    }
+
+    let mut lines_viewport = el()
+        .key("snapshot-lines-viewport")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .padding(space::S3)
-        .gap(2.0)
-        .scroll(ScrollSpec::default());
-    let total_lines = snap.content.lines().count();
-    for (idx, line) in snap
-        .content
-        .lines()
-        .take(MAX_SNAPSHOT_RENDER_LINES)
-        .enumerate()
-    {
-        lines_col = lines_col.child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .child(text(format!("{:>4}", idx + 1)).font(mono).color(p.text_dim))
-                .child(text(line.to_string()).font(mono).color(p.text)),
-        );
-    }
-    if total_lines > MAX_SNAPSHOT_RENDER_LINES {
-        lines_col = lines_col.child(
-            text(format!(
-                "… truncated ({} more lines). Use \"Open in Editor\" to view full file.",
-                total_lines - MAX_SNAPSHOT_RENDER_LINES
-            ))
-            .font(type_::LABEL)
-            .color(p.text_dim),
+        .clip_rounded(0.0)
+        .on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
+            if (s.review_ui.snapshot_viewport_h - rect[3]).abs() >= 2.0 {
+                s.review_ui.snapshot_viewport_h = rect[3];
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_wheel(move |s: &mut AppState, ev, _| {
+            if max_scroll <= 0.0 || ev.dy.abs() < 0.01 {
+                return false;
+            }
+            s.review_ui.snapshot_scroll_y =
+                (s.review_ui.snapshot_scroll_y - ev.dy).clamp(0.0, max_scroll);
+            true
+        })
+        .child(visible_col);
+
+    if max_scroll > 0.0 && total_height > 0.0 {
+        let thumb_h = ((vp_h / total_height) * vp_h).clamp(24.0, vp_h);
+        let thumb_y = (clamped_scroll / max_scroll) * (vp_h - thumb_h).max(0.0);
+        lines_viewport = lines_viewport.child(
+            el().absolute(4.0, thumb_y)
+                .size(3.0, thumb_h)
+                .radius(1.5)
+                .fill(p.text_dim.alpha(0.35)),
         );
     }
 
@@ -462,5 +505,15 @@ pub(crate) fn render_snapshot_pane(snap: &SnapshotPreview, mono: TextStyle, p: S
         .child(el().w_full().h(1.0).fill(p.border))
         .child(actions_bar)
         .child(el().w_full().h(1.0).fill(p.border))
-        .child(lines_col)
+        .child(lines_viewport)
+}
+
+trait SaturatingSubF32 {
+    fn saturating_sub_f32(self, rhs: f32) -> f32;
+}
+
+impl SaturatingSubF32 for f32 {
+    fn saturating_sub_f32(self, rhs: f32) -> f32 {
+        (self - rhs).max(0.0)
+    }
 }

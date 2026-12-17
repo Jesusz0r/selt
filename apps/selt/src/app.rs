@@ -18,6 +18,7 @@ use selt_runtime::leases::LeaseManager;
 use selt_runtime::lsp::{LspDiagnosticSeverity, LspManager};
 use selt_runtime::preview::WebPreviewManager;
 use selt_runtime::roster::TerminalRosterStore;
+use selt_runtime::secret_vault::SecretVault;
 use selt_runtime::timeline::TimelineReviewStore;
 use selt_runtime::verify::VerifyManager;
 use selt_runtime::watcher::ProjectWatcher;
@@ -29,6 +30,7 @@ use selt_shared::preferences::{AppPreferences, default_app_preferences};
 use selt_terminal::state::{TerminalLayout, TerminalManager};
 
 use crate::activity_pane::ActivityUiState;
+use crate::bg_ops::{AsyncTreeHub, BgDraftWriter, BgPreviewRpcHub};
 use crate::checks_panel::ChecksUiState;
 use crate::commit_modal::CommitModalState;
 use crate::context_menu::ContextMenuState;
@@ -41,6 +43,8 @@ use crate::notifications::StackedToast;
 use crate::palette::PaletteState;
 use crate::plan_board_panel::PlanBoardUiState;
 use crate::review_panel::ReviewUiState;
+use crate::schedules_panel::SchedulesUiState;
+use crate::secret_broker::PendingSecretClipboardRead;
 use crate::settings::SettingsTab;
 use crate::settings_mcp::McpSettingsUiState;
 use crate::shortcuts::ShortcutRecorderState;
@@ -64,6 +68,33 @@ pub(crate) enum ActivePane {
     Terminal,
     Editor,
     Preview,
+}
+
+/// Mutually exclusive right-hand workbench pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RightPane {
+    #[default]
+    None,
+    Editor,
+    Preview,
+    Review,
+    Checks,
+    Worldlines,
+    PlanBoard,
+    Schedules,
+}
+
+/// Mutually exclusive floating modal / popover overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ActiveModal {
+    #[default]
+    None,
+    Settings,
+    Attention,
+    Palette,
+    TerminalChooser,
+    Github,
+    Commit,
 }
 
 const MAX_TREE_ENTRIES: usize = 2_000;
@@ -99,8 +130,12 @@ pub(crate) struct AppState {
     pub(crate) worldlines: WorldlineManager,
     pub(crate) worldlines_ui: WorldlinesUiState,
     pub(crate) plan_board_ui: PlanBoardUiState,
+    pub(crate) schedules_ui: SchedulesUiState,
     pub(crate) active_branch: Option<String>,
     pub(crate) cached_tree: Vec<TreeNode>,
+    pub(crate) bg_tree: AsyncTreeHub,
+    pub(crate) explorer_scroll_y: f32,
+    pub(crate) explorer_viewport_h: f32,
     pub(crate) explorer_filter: TextEdit,
     pub(crate) expanded_dirs: HashSet<String>,
     pub(crate) explorer_kbd: ExplorerKbdState,
@@ -114,6 +149,7 @@ pub(crate) struct AppState {
     pub(crate) pending_delete: Option<DeleteTarget>,
     pub(crate) palette: PaletteState,
     pub(crate) previews: WebPreviewManager,
+    pub(crate) bg_preview_rpc: BgPreviewRpcHub,
     pub(crate) preview_pixels: HashMap<String, Pixels>,
     pub(crate) preview_synced_gen: HashMap<String, u64>,
     pub(crate) preview_synced_url: Option<(String, String)>,
@@ -126,16 +162,14 @@ pub(crate) struct AppState {
     pub(crate) last_preview_draft: Option<String>,
     pub(crate) show_explorer: bool,
     pub(crate) show_terminal: bool,
-    pub(crate) show_editor: bool,
-    pub(crate) show_preview: bool,
+    pub(crate) right_pane: RightPane,
     pub(crate) terminal_fullscreen: bool,
     pub(crate) explorer_width: f32,
     pub(crate) split_ratio: f32,
     pub(crate) main_panes_span: [f32; 2],
     pub(crate) drag_start_explorer_w: f32,
     pub(crate) drag_start_split_ratio: f32,
-    pub(crate) attention_open: bool,
-    pub(crate) settings_open: bool,
+    pub(crate) active_modal: ActiveModal,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) cli_installed: bool,
     pub(crate) mcp_ui: McpSettingsUiState,
@@ -155,9 +189,14 @@ pub(crate) struct AppState {
     pub(crate) previously_working_terminals: HashSet<String>,
     pub(crate) os_notify_cooldowns: HashMap<String, Instant>,
     pub(crate) bg_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) bg_draft_writer: Option<BgDraftWriter>,
     pub(crate) hook_server: Option<HookServer>,
     pub(crate) cli_server: Option<CliControlServer>,
     pub(crate) pending_cli_handoffs: HashMap<String, Vec<mpsc::Sender<CliControlResponse>>>,
+    pub(crate) secret_vault: SecretVault,
+    pub(crate) pending_secret_clipboard_reads: Vec<PendingSecretClipboardRead>,
+    pub(crate) pending_secret_clipboard_writes: Vec<String>,
+    pub(crate) pending_focus_terminal: bool,
     pub(crate) github_intake_rx: Option<mpsc::Receiver<GithubIntakeResult>>,
     pub(crate) last_github_ref: Option<String>,
     pub(crate) active_pane: ActivePane,
@@ -183,7 +222,7 @@ impl AppState {
             .unwrap_or_else(|| data_dir.join("events"));
         let mut previews = WebPreviewManager::new(Some(data_dir.join("preview-shots")));
         previews.set_active_project(GENERAL_WORKSPACE_KEY);
-        Self {
+        let mut state = Self {
             prefs,
             workspace,
             leases: LeaseManager::new(),
@@ -207,8 +246,12 @@ impl AppState {
             worldlines: WorldlineManager::new(data_dir.clone()),
             worldlines_ui: WorldlinesUiState::default(),
             plan_board_ui: PlanBoardUiState::default(),
+            schedules_ui: SchedulesUiState::default(),
             active_branch: None,
             cached_tree: Vec::new(),
+            bg_tree: AsyncTreeHub::default(),
+            explorer_scroll_y: 0.0,
+            explorer_viewport_h: 600.0,
             explorer_filter: TextEdit::new(""),
             expanded_dirs: HashSet::new(),
             explorer_kbd: ExplorerKbdState::default(),
@@ -222,6 +265,7 @@ impl AppState {
             pending_delete: None,
             palette: PaletteState::default(),
             previews,
+            bg_preview_rpc: BgPreviewRpcHub::default(),
             preview_pixels: HashMap::new(),
             preview_synced_gen: HashMap::new(),
             preview_synced_url: None,
@@ -234,16 +278,14 @@ impl AppState {
             last_preview_draft: None,
             show_explorer: false,
             show_terminal: true,
-            show_editor: false,
-            show_preview: false,
+            right_pane: RightPane::None,
             terminal_fullscreen: false,
             explorer_width: 224.0,
             split_ratio: 0.50,
             main_panes_span: [1000.0, 700.0],
             drag_start_explorer_w: 224.0,
             drag_start_split_ratio: 0.50,
-            attention_open: false,
-            settings_open: false,
+            active_modal: ActiveModal::None,
             settings_tab: SettingsTab::General,
             cli_installed: false,
             mcp_ui: McpSettingsUiState::default(),
@@ -263,9 +305,14 @@ impl AppState {
             previously_working_terminals: HashSet::new(),
             os_notify_cooldowns: HashMap::new(),
             bg_wake: None,
+            bg_draft_writer: None,
             hook_server: None,
             cli_server: None,
             pending_cli_handoffs: HashMap::new(),
+            secret_vault: SecretVault::new(),
+            pending_secret_clipboard_reads: Vec::new(),
+            pending_secret_clipboard_writes: Vec::new(),
+            pending_focus_terminal: false,
             github_intake_rx: None,
             last_github_ref: None,
             active_pane: ActivePane::Terminal,
@@ -273,7 +320,9 @@ impl AppState {
             terminal_chooser: TerminalChooserState::default(),
             window_span: [1440.0, 900.0],
             status_message: None,
-        }
+        };
+        state.init_scheduled_tasks_store(&data_dir);
+        state
     }
 
     pub(crate) fn from_cli_args() -> Self {
@@ -326,7 +375,9 @@ impl AppState {
             && state.workspace.active_project().is_some()
         {
             state.show_explorer = layout.show_explorer;
-            state.show_editor = layout.show_editor;
+            if layout.show_editor {
+                state.right_pane = RightPane::Editor;
+            }
         }
 
         let mut args = std::env::args().skip(1);
@@ -343,6 +394,10 @@ impl AppState {
     pub(crate) fn attach_waker(&mut self, waker: Waker) {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker());
         self.bg_wake = Some(wake.clone());
+        self.bg_draft_writer = Some(BgDraftWriter::spawn(
+            self.workspace.data_dir().to_path_buf(),
+            wake.clone(),
+        ));
         self.watcher = ProjectWatcher::new(Some(wake.clone())).ok();
         self.lsp = LspManager::new(Some(wake.clone()));
         self.editor.set_waker(wake.clone());
@@ -377,8 +432,10 @@ impl AppState {
         self.editor.show_minimap = self.prefs.minimap;
         self.editor.font_size = self.prefs.editor_font_size;
         self.editor.font_family = self.prefs.font_family.clone();
+        self.terminals
+            .set_font_family(self.prefs.font_family.clone());
         self.terminals.set_font_size(self.prefs.terminal_font_size);
-        self.terminals.font_family = self.prefs.font_family.clone();
+        self.terminals.set_theme_id(self.prefs.theme);
     }
 
     pub(crate) fn persist_preferences_if_healthy(&mut self) {
@@ -401,7 +458,7 @@ impl AppState {
             self.workspace.data_dir(),
             &LayoutState {
                 show_explorer: self.show_explorer,
-                show_editor: self.show_editor,
+                show_editor: self.right_pane == RightPane::Editor,
                 explorer_width: self.explorer_width,
                 split_ratio: self.split_ratio,
                 terminal_layout: terminal_layout.to_string(),
@@ -475,11 +532,47 @@ impl AppState {
             .and_then(|root| WorkspaceManager::git_branch(&root));
     }
 
+    pub(crate) fn clamp_explorer_scroll(&mut self) {
+        let total_height = (self.cached_tree.len() as f32) * crate::explorer::EXPLORER_ROW_PITCH;
+        let vp_h = if self.explorer_viewport_h <= 0.0 {
+            240.0
+        } else {
+            self.explorer_viewport_h
+        };
+        let max_scroll = (total_height - vp_h).max(0.0);
+        self.explorer_scroll_y = self.explorer_scroll_y.clamp(0.0, max_scroll);
+    }
+
+    pub(crate) fn scroll_explorer_by(&mut self, dy: f32) {
+        let total_height = (self.cached_tree.len() as f32) * crate::explorer::EXPLORER_ROW_PITCH;
+        let vp_h = if self.explorer_viewport_h <= 0.0 {
+            240.0
+        } else {
+            self.explorer_viewport_h
+        };
+        let max_scroll = (total_height - vp_h).max(0.0);
+        self.explorer_scroll_y = (self.explorer_scroll_y - dy).clamp(0.0, max_scroll);
+    }
+
     pub(crate) fn refresh_tree(&mut self) {
         let Some(project) = self.workspace.active_project() else {
+            self.bg_tree.cancel();
             self.cached_tree.clear();
+            self.explorer_scroll_y = 0.0;
             return;
         };
+        if let Some(wake) = self.bg_wake.clone() {
+            self.bg_tree.dispatch(
+                project.storage_key.clone(),
+                project.root.clone(),
+                self.explorer_filter.text.clone(),
+                self.expanded_dirs.clone(),
+                project.mine_paths.clone(),
+                MAX_TREE_ENTRIES,
+                wake,
+            );
+            return;
+        }
         self.cached_tree = scan_tree(
             &project.root,
             &self.explorer_filter.text,
@@ -487,6 +580,7 @@ impl AppState {
             &project.mine_paths,
             MAX_TREE_ENTRIES,
         );
+        self.clamp_explorer_scroll();
     }
 
     pub(crate) fn open_project_dir(&mut self, dir: &Path) -> Result<(), String> {
@@ -511,6 +605,9 @@ impl AppState {
         if let Some(project) = self.workspace.active_project() {
             let key = project.storage_key.clone();
             let root = project.root.clone();
+            if let Some(writer) = &self.bg_draft_writer {
+                writer.flush_sync();
+            }
             let drafts = self.drafts.load_drafts(&key);
             self.terminals.set_active_project(key);
             for (rel_path, content) in drafts {
@@ -546,8 +643,7 @@ impl AppState {
                 Ok(bytes) => {
                     self.editor.open_image(rel_path, bytes);
                     self.terminal_fullscreen = false;
-                    self.clear_right_pane_overlays();
-                    self.show_editor = true;
+                    self.set_right_pane(RightPane::Editor);
                     self.active_pane = ActivePane::Editor;
                 }
                 Err(err) => self.status_message = Some(format!("Open image failed: {err}")),
@@ -556,8 +652,7 @@ impl AppState {
                 Ok(bytes) => {
                     self.editor.open_pdf(rel_path, bytes);
                     self.terminal_fullscreen = false;
-                    self.clear_right_pane_overlays();
-                    self.show_editor = true;
+                    self.set_right_pane(RightPane::Editor);
                     self.active_pane = ActivePane::Editor;
                 }
                 Err(err) => self.status_message = Some(format!("Open PDF failed: {err}")),
@@ -566,8 +661,7 @@ impl AppState {
                 Ok(text) => {
                     let idx = self.editor.open_text(rel_path, &text, preview);
                     self.terminal_fullscreen = false;
-                    self.clear_right_pane_overlays();
-                    self.show_editor = true;
+                    self.set_right_pane(RightPane::Editor);
                     self.active_pane = ActivePane::Editor;
                     if let Some(tab) = self.editor.tabs.get(idx)
                         && let EditorContent::Code {
@@ -584,20 +678,19 @@ impl AppState {
     }
 
     pub(crate) fn on_after_editor_edit(&mut self) {
-        let Some((rel_path, language, version, text)) = self.editor.sync_dirty_after_edit() else {
+        let Some((rel_path, language, version, is_dirty)) = self.editor.sync_dirty_after_edit()
+        else {
             return;
         };
-        let is_dirty = self.editor.active_tab().is_some_and(|t| t.dirty);
         if let Some(project) = self.workspace.active_project() {
             let root = project.root.clone();
             let storage_key = project.storage_key.clone();
-            self.queue_draft_update(
-                storage_key,
-                rel_path.clone(),
-                is_dirty.then(|| text.clone()),
-            );
-            self.lsp
-                .did_change(&root, &rel_path, &language, version, &text);
+            if let Some(text) = self.editor.active_code_text() {
+                self.lsp
+                    .did_change(&root, &rel_path, &language, version, text);
+                let draft_body = is_dirty.then(|| text.to_string());
+                self.queue_draft_update(storage_key, rel_path, draft_body);
+            }
         }
     }
 
@@ -636,7 +729,7 @@ impl AppState {
                 self.editor.mark_saved(&rel_path, &content);
                 self.pending_draft_writes
                     .remove(&format!("{storage_key}::{rel_path}"));
-                let _ = self.drafts.clear_draft(&storage_key, &rel_path);
+                self.clear_draft_ordered(&storage_key, &rel_path);
                 self.lsp.did_save(&root, &rel_path, &language);
                 self.status_message = Some(format!("Saved {rel_path}"));
             }
@@ -767,7 +860,36 @@ impl AppState {
                 }
             }
         }
-        if self.previews.poll_detailed().state_changed || self.sync_preview_pixels() {
+        if self.editor.poll_background() {
+            changed = true;
+        }
+        for ed in self.project_editors.values_mut() {
+            if ed.poll_background() {
+                changed = true;
+            }
+        }
+        if let Some((key, nodes)) = self.bg_tree.poll()
+            && key == self.active_project_key()
+        {
+            self.cached_tree = nodes;
+            self.clamp_explorer_scroll();
+            changed = true;
+        }
+        if self.explorer_content.poll_bg() {
+            changed = true;
+        }
+        if let Some(writer) = &self.bg_draft_writer
+            && let Some(err) = writer.poll_error()
+        {
+            self.status_message = Some(err);
+            changed = true;
+        }
+        if self.poll_bg_preview_rpc() {
+            changed = true;
+        }
+        if !self.bg_preview_rpc.is_busy()
+            && (self.previews.poll_detailed().state_changed || self.sync_preview_pixels())
+        {
             changed = true;
         }
         if self.poll_cli_commands() {
@@ -847,7 +969,7 @@ impl AppState {
             && let Ok(res) = rx.try_recv()
         {
             self.github_intake_rx = None;
-            if self.github_modal.open {
+            if self.active_modal == ActiveModal::Github {
                 self.apply_github_intake_result(res);
             } else {
                 if self.bg_wake.is_some() && self.terminals.tabs.is_empty() {

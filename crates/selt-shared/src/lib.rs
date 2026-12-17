@@ -13,4 +13,112 @@ pub mod project_keys;
 pub mod review_hunk;
 pub mod subagent_approval;
 pub mod subagent_wire;
+pub mod tty;
 pub mod web_preview;
+
+/// Canonical UTF-8 byte-budget truncation that never splits a multi-byte character.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || s.is_empty() {
+        return String::new();
+    }
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Canonical wall-clock epoch timestamp in milliseconds.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Overwrites every byte in `bytes` with zero using volatile writes and a
+/// compiler fence so the compiler cannot optimize away secret scrubbing.
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusively borrowed `&mut u8`.
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Sends `SIGTERM` (or `SIGKILL` when `force` is true) to the Unix process group `-pid`.
+///
+/// Rejects `pid <= 1` and values outside `pid_t` range so callers can never
+/// accidentally signal their own process group (`0`) or all user processes (`-1`).
+#[cfg(unix)]
+pub fn kill_process_group(pid: u32, force: bool) -> std::io::Result<()> {
+    let pid_t = libc::pid_t::try_from(pid).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "process group id out of range",
+        )
+    })?;
+    if pid_t <= 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to signal process group <= 1",
+        ));
+    }
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+    // SAFETY: `pid_t > 1`, so `-pid_t < -1` addresses only process group `pid_t`.
+    let rc = unsafe { libc::kill(-pid_t, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+pub fn kill_process_group(_pid: u32, _force: bool) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "process groups are not supported on this platform",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroize_bytes_clears_buffer() {
+        let mut secret = *b"super-secret-token";
+        zeroize_bytes(&mut secret);
+        assert!(secret.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn kill_process_group_rejects_dangerous_pids() {
+        assert_eq!(
+            kill_process_group(0, false).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kill_process_group(1, true).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kill_process_group(u32::MAX, false).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn now_ms_is_nonzero_and_truncate_utf8_respects_boundaries() {
+        assert!(now_ms() > 0);
+        assert_eq!(truncate_utf8("áéíóú", 3), "á");
+        assert_eq!(truncate_utf8("abc", 0), "");
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+    }
+}

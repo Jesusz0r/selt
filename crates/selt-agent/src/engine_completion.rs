@@ -6,11 +6,24 @@ use regex::Regex;
 use crate::host::visible_assistant_text;
 use crate::protocol::wire::{ModelResponse, StopReason};
 
+pub(crate) fn is_stream_interrupted(response: &ModelResponse) -> bool {
+    matches!(
+        response.stop_reason,
+        StopReason::Other(ref s) if s == "stream_interrupted"
+    )
+}
+
 pub(crate) fn incomplete_attempt(
     response: &ModelResponse,
     prompt: &str,
     plan_mode: bool,
 ) -> Option<(&'static str, String)> {
+    if is_stream_interrupted(response) {
+        return Some((
+            "stream-interrupted",
+            visible_assistant_text(&response.blocks),
+        ));
+    }
     if !matches!(
         response.stop_reason,
         StopReason::EndTurn | StopReason::MaxTokens

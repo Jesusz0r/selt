@@ -480,6 +480,14 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
+        command: "open-schedules",
+        label: "Open Scheduled Tasks",
+        category: CommandCategory::View,
+        description: "Create and manage recurring or one-shot scheduled agent tasks",
+        default_shortcut: "",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
         command: "install-cli",
         label: "Install selt CLI in PATH",
         category: CommandCategory::Settings,
@@ -526,11 +534,16 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 59);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 60);
         assert!(
             COMMAND_DEFINITIONS
                 .iter()
                 .any(|c| c.command == "terminal.new_agent")
+        );
+        assert!(
+            COMMAND_DEFINITIONS
+                .iter()
+                .any(|c| c.command == "open-schedules")
         );
         assert!(is_tui_owned_shortcut("Ctrl+P"));
         assert!(is_tui_owned_shortcut("ctrl+r"));

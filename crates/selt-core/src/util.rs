@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -79,11 +80,27 @@ pub(crate) fn object_oid(repo: &Repository, kind: &str, content: &[u8]) -> Oid {
     object_oid_for_format(repo.object_format(), kind, content)
 }
 
+/// Format a raw digest slice as lowercase hex without per-byte `format!`
+/// heap allocations.
+pub(crate) fn sha256_digest_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// The loose-object path of a blob in the store, or None when the oid
 /// length does not match the store format.
 pub(crate) fn loose_path(repo: &Repository, oid: Oid) -> Option<PathBuf> {
+    let expected_len = match repo.object_format() {
+        ObjectFormat::Sha1 => 40,
+        ObjectFormat::Sha256 => 64,
+    };
     let hex = oid.to_string();
-    if hex.len() < 3 {
+    if hex.len() != expected_len {
         return None;
     }
     Some(repo.path().join("objects").join(&hex[0..2]).join(&hex[2..]))
@@ -348,7 +365,7 @@ pub(crate) fn open_absolute_directory_nofollow_raw(
             }
             return Err(format!("{field} must not contain . or .. components"));
         };
-        let name = CString::new(name.to_string_lossy().as_bytes())
+        let name = CString::new(name.as_bytes())
             .map_err(|_| format!("{field} contains an invalid path component"))?;
         current = open_at(
             current.as_raw_fd(),
@@ -386,7 +403,7 @@ pub(crate) fn open_relative_directory(
             }
             return Err(format!("{field} contains an unsafe relative component"));
         };
-        let name = CString::new(name.to_string_lossy().as_bytes())
+        let name = CString::new(name.as_bytes())
             .map_err(|_| format!("{field} contains an invalid path component"))?;
         current = open_at(
             current.as_raw_fd(),
@@ -449,5 +466,31 @@ mod utf8_path_tests {
             require_utf8_path_bytes(b"ok.txt".to_vec(), "tracked").unwrap(),
             "ok.txt"
         );
+    }
+
+    #[test]
+    fn loose_path_validates_exact_format_length() {
+        let dir = crate::test_fixture::TestTempDir::new("loose-path-fmt");
+        let sha1_dir = dir.join("sha1");
+        let sha256_dir = dir.join("sha256");
+        let mut sha1_opts = git2::RepositoryInitOptions::new();
+        sha1_opts.bare(true).object_format(git2::ObjectFormat::Sha1);
+        let sha1_repo = git2::Repository::init_opts(&sha1_dir, &sha1_opts).expect("init sha1");
+
+        let mut sha256_opts = git2::RepositoryInitOptions::new();
+        sha256_opts
+            .bare(true)
+            .object_format(git2::ObjectFormat::Sha256);
+        let sha256_repo =
+            git2::Repository::init_opts(&sha256_dir, &sha256_opts).expect("init sha256");
+
+        let sha1_oid = super::object_oid(&sha1_repo, "blob", b"hello");
+        let sha256_oid = super::object_oid(&sha256_repo, "blob", b"hello");
+
+        assert!(super::loose_path(&sha1_repo, sha1_oid).is_some());
+        assert!(super::loose_path(&sha256_repo, sha256_oid).is_some());
+        // Cross-format OIDs must be rejected by exact length check.
+        assert!(super::loose_path(&sha1_repo, sha256_oid).is_none());
+        assert!(super::loose_path(&sha256_repo, sha1_oid).is_none());
     }
 }

@@ -1,6 +1,7 @@
 //! TUI application state: transcript folding, two-row status metrics, composer,
 //! secret input masking, slash menu state, and inline arrow-key choice overlay.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
@@ -22,14 +23,45 @@ use crate::tui::interactions::ReverseSearchState;
 use crate::tui::pickers::{
     catalog_model_rows, effort_picker_rows, handle_choice_key, matching_picker_items,
 };
+use crate::tui::render::TranscriptRenderCache;
+use crate::tui::selection::{
+    TranscriptPos, TranscriptSelection, TranscriptSelectionMode, TranscriptViewportMeta,
+    extract_selected_text,
+};
 use crate::tui::term::TuiKey;
-use crate::tui::text::{normalize_paste_text, parse_meter_input_tokens};
+use crate::tui::text::{
+    filter_tagged_files, index_project_files, normalize_paste_text, parse_meter_input_tokens,
+};
+
+#[derive(Debug, Default)]
+pub(crate) enum FileIndexState {
+    #[default]
+    Unprimed,
+    Loading,
+    Ready(Vec<String>),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlashPickerItem {
     pub name: String,
     pub description: String,
     pub submit: String,
+    pub cursor_chars: Option<usize>,
+}
+
+impl SlashPickerItem {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        submit: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            submit: submit.into(),
+            cursor_chars: None,
+        }
+    }
 }
 
 pub const SECRET_ECHO: &str = "********";
@@ -111,6 +143,7 @@ pub enum TuiAction {
     },
     Interrupt,
     PollPendingImages,
+    CopyClipboard(String),
     Exit,
 }
 
@@ -142,6 +175,8 @@ pub struct TuiApp {
     pub thinking_visible: bool,
     pub scroll_lines: usize,
     pub follow: bool,
+    pub transcript_selection: Option<TranscriptSelection>,
+    pub transcript_viewport: Cell<TranscriptViewportMeta>,
 
     pub composer: String,
     pub cursor_chars: usize,
@@ -169,6 +204,8 @@ pub struct TuiApp {
     pub attached_images: Vec<AttachedImage>,
     pub reverse_search: Option<ReverseSearchState>,
     pub(crate) next_entry_id: u64,
+    pub(crate) file_index: RefCell<FileIndexState>,
+    pub(crate) render_cache: RefCell<TranscriptRenderCache>,
 }
 
 impl TuiApp {
@@ -187,6 +224,8 @@ impl TuiApp {
             thinking_visible: true,
             scroll_lines: 0,
             follow: true,
+            transcript_selection: None,
+            transcript_viewport: Cell::new(TranscriptViewportMeta::default()),
             composer: String::new(),
             cursor_chars: 0,
             history: Vec::new(),
@@ -212,6 +251,33 @@ impl TuiApp {
             attached_images: Vec::new(),
             reverse_search: None,
             next_entry_id: 1,
+            file_index: RefCell::new(FileIndexState::Unprimed),
+            render_cache: RefCell::new(TranscriptRenderCache::default()),
+        }
+    }
+
+    pub(crate) fn set_file_index_loading(&self) {
+        let mut idx = self.file_index.borrow_mut();
+        if matches!(*idx, FileIndexState::Unprimed) {
+            *idx = FileIndexState::Loading;
+        }
+    }
+
+    pub(crate) fn set_file_index(&self, files: Vec<String>) {
+        *self.file_index.borrow_mut() = FileIndexState::Ready(files);
+    }
+
+    pub(crate) fn tagged_files_matching(&self, query: &str, limit: usize) -> Vec<String> {
+        let mut idx = self.file_index.borrow_mut();
+        match &*idx {
+            FileIndexState::Ready(files) => filter_tagged_files(files, query, limit),
+            FileIndexState::Loading => Vec::new(),
+            FileIndexState::Unprimed => {
+                let files = index_project_files(&self.cwd);
+                let out = filter_tagged_files(&files, query, limit);
+                *idx = FileIndexState::Ready(files);
+                out
+            }
         }
     }
 
@@ -220,12 +286,14 @@ impl TuiApp {
             text: text.into(),
             is_error,
         });
+        self.scroll_lines = 0;
         self.follow = true;
     }
 
     pub fn push_user(&mut self, text: impl Into<String>) {
         let t = text.into();
         self.entries.push(TranscriptEntry::User { text: t });
+        self.scroll_lines = 0;
         self.follow = true;
     }
 
@@ -310,6 +378,8 @@ impl TuiApp {
         if self.entries.len() > MAX_TRANSCRIPT_ENTRIES {
             let excess = self.entries.len() - MAX_TRANSCRIPT_ENTRIES;
             self.entries.drain(..excess);
+            self.render_cache.borrow_mut().drain_front(excess);
+            self.transcript_selection = None;
         }
     }
 
@@ -410,6 +480,125 @@ impl TuiApp {
 
     /// Process one decoded `TuiKey` and return any host/engine command to perform.
     pub fn handle_key(&mut self, key: TuiKey) -> TuiAction {
+        // Non-composer host protocol and scroll events must never clobber reverse-i-search.
+        match &key {
+            TuiKey::HostSetThinking(visible) => {
+                self.thinking_visible = *visible;
+                self.transcript_selection = None;
+                return TuiAction::None;
+            }
+            TuiKey::HostToggleFold(id) => {
+                let id = id.clone();
+                self.toggle_fold_by_id(&id);
+                self.transcript_selection = None;
+                return TuiAction::None;
+            }
+            TuiKey::HostSelectStart { row, col, clicks } => {
+                let vp = self.transcript_viewport.get();
+                if self.entries.is_empty() || vp.total == 0 || *row >= vp.height {
+                    self.transcript_selection = None;
+                    return TuiAction::None;
+                }
+                if let Some(pos) = vp.clamp_viewport_pos(*row, *col) {
+                    let mode = match *clicks {
+                        2 => TranscriptSelectionMode::Word,
+                        3.. => TranscriptSelectionMode::Line,
+                        _ => TranscriptSelectionMode::Char,
+                    };
+                    self.transcript_selection = Some(TranscriptSelection {
+                        anchor: pos,
+                        focus: pos,
+                        mode,
+                        width: vp.width.max(24),
+                    });
+                }
+                return TuiAction::None;
+            }
+            TuiKey::HostSelectUpdate { row, col } => {
+                let vp = self.transcript_viewport.get();
+                if self.entries.is_empty()
+                    || (self.transcript_selection.is_none() && *row >= vp.height)
+                {
+                    return TuiAction::None;
+                }
+                if let Some(pos) = vp.clamp_viewport_pos(*row, *col) {
+                    let cur_width = vp.width.max(24);
+                    if let Some(sel) = &mut self.transcript_selection {
+                        if sel.width != cur_width {
+                            sel.anchor = pos;
+                            sel.focus = pos;
+                            sel.width = cur_width;
+                        } else {
+                            sel.focus = pos;
+                        }
+                    } else {
+                        self.transcript_selection = Some(TranscriptSelection {
+                            anchor: pos,
+                            focus: pos,
+                            mode: TranscriptSelectionMode::Char,
+                            width: cur_width,
+                        });
+                    }
+                }
+                return TuiAction::None;
+            }
+            TuiKey::HostSelectClear => {
+                self.transcript_selection = None;
+                return TuiAction::None;
+            }
+            TuiKey::HostSelectAll => {
+                if self.entries.is_empty() {
+                    self.transcript_selection = None;
+                    return TuiAction::None;
+                }
+                let vp = self.transcript_viewport.get();
+                let width = vp.width.max(24);
+                let total = if vp.total > 0 {
+                    vp.total
+                } else {
+                    crate::tui::render::build_transcript_lines(self, width).len()
+                };
+                if total > 0 {
+                    self.transcript_selection = Some(TranscriptSelection {
+                        anchor: TranscriptPos { line: 0, col: 0 },
+                        focus: TranscriptPos {
+                            line: total - 1,
+                            col: usize::MAX / 2,
+                        },
+                        mode: TranscriptSelectionMode::Line,
+                        width,
+                    });
+                }
+                return TuiAction::None;
+            }
+            TuiKey::HostCopySelection => {
+                if let Some(text) = self.selected_transcript_text() {
+                    return TuiAction::CopyClipboard(text);
+                }
+                return TuiAction::None;
+            }
+            TuiKey::HostRefresh => {
+                return TuiAction::PollPendingImages;
+            }
+            TuiKey::ScrollUp(n) => {
+                self.scroll_transcript_by(*n as isize);
+                return TuiAction::None;
+            }
+            TuiKey::ScrollDown(n) => {
+                self.scroll_transcript_by(-(*n as isize));
+                return TuiAction::None;
+            }
+            TuiKey::PageUp => {
+                self.scroll_transcript_by(8);
+                return TuiAction::None;
+            }
+            TuiKey::PageDown => {
+                self.scroll_transcript_by(-8);
+                return TuiAction::None;
+            }
+            _ => {}
+        }
+
         if self.reverse_search.is_some() {
             return self.handle_reverse_search_key(key);
         }
@@ -450,35 +639,12 @@ impl TuiApp {
                 }
                 return TuiAction::None;
             }
-            TuiKey::HostSetThinking(visible) => {
-                self.thinking_visible = visible;
-                return TuiAction::None;
-            }
-            TuiKey::HostToggleFold(id) => {
-                self.toggle_fold_by_id(&id);
-                return TuiAction::None;
-            }
-            TuiKey::HostRefresh => {
-                return TuiAction::PollPendingImages;
-            }
             TuiKey::CtrlR => {
                 self.start_or_advance_reverse_search();
                 return TuiAction::None;
             }
             TuiKey::CycleModel => {
                 return self.cycle_next_model();
-            }
-            TuiKey::ScrollUp(n) => {
-                self.follow = false;
-                self.scroll_lines = self.scroll_lines.saturating_add(n);
-                return TuiAction::None;
-            }
-            TuiKey::ScrollDown(n) => {
-                self.scroll_lines = self.scroll_lines.saturating_sub(n);
-                if self.scroll_lines == 0 {
-                    self.follow = true;
-                }
-                return TuiAction::None;
             }
             TuiKey::ShiftTab => {
                 let rows = self.effort_picker_rows();
@@ -492,6 +658,7 @@ impl TuiApp {
             }
             TuiKey::ToggleThinking => {
                 self.thinking_visible = !self.thinking_visible;
+                self.transcript_selection = None;
                 self.push_system(
                     if self.thinking_visible {
                         "Thinking blocks shown."
@@ -500,18 +667,6 @@ impl TuiApp {
                     },
                     false,
                 );
-                return TuiAction::None;
-            }
-            TuiKey::PageUp => {
-                self.follow = false;
-                self.scroll_lines = self.scroll_lines.saturating_add(8);
-                return TuiAction::None;
-            }
-            TuiKey::PageDown => {
-                self.scroll_lines = self.scroll_lines.saturating_sub(8);
-                if self.scroll_lines == 0 {
-                    self.follow = true;
-                }
                 return TuiAction::None;
             }
             TuiKey::ModelPicker => {
@@ -588,10 +743,13 @@ impl TuiApp {
                 if let Some(cmd) = slash_matches.get(self.slash_index) {
                     if cmd.submit != cmd.name {
                         self.composer = cmd.submit.clone();
+                        self.cursor_chars = cmd
+                            .cursor_chars
+                            .unwrap_or_else(|| self.composer.chars().count());
                     } else {
                         self.composer = format!("{} ", cmd.name);
+                        self.cursor_chars = self.composer.chars().count();
                     }
-                    self.cursor_chars = self.composer.chars().count();
                     self.slash_index = 0;
                 }
             }
@@ -604,6 +762,8 @@ impl TuiApp {
                     self.picker_suppressed = false;
                 } else if !slash_matches.is_empty() {
                     self.picker_suppressed = true;
+                } else if self.transcript_selection.is_some() {
+                    self.transcript_selection = None;
                 } else if self.busy {
                     return TuiAction::Interrupt;
                 }
@@ -636,24 +796,36 @@ impl TuiApp {
                 if kill_to_line_end(&mut self.composer, self.cursor_chars) {
                     self.slash_index = 0;
                     self.picker_suppressed = false;
+                    if !self.composer.starts_with('/') {
+                        self.transcript_selection = None;
+                    }
                 }
             }
             TuiKey::CtrlU => {
                 if kill_to_line_start(&mut self.composer, &mut self.cursor_chars) {
                     self.slash_index = 0;
                     self.picker_suppressed = false;
+                    if !self.composer.starts_with('/') {
+                        self.transcript_selection = None;
+                    }
                 }
             }
             TuiKey::CtrlW | TuiKey::DeleteWordLeft => {
                 if delete_word_left(&mut self.composer, &mut self.cursor_chars) {
                     self.slash_index = 0;
                     self.picker_suppressed = false;
+                    if !self.composer.starts_with('/') {
+                        self.transcript_selection = None;
+                    }
                 }
             }
             TuiKey::DeleteWordRight => {
                 if delete_word_right(&mut self.composer, self.cursor_chars) {
                     self.slash_index = 0;
                     self.picker_suppressed = false;
+                    if !self.composer.starts_with('/') {
+                        self.transcript_selection = None;
+                    }
                 }
             }
             TuiKey::Newline => self.insert_str("\n"),
@@ -665,6 +837,9 @@ impl TuiApp {
                     self.cursor_chars -= 1;
                     self.slash_index = 0;
                     self.picker_suppressed = false;
+                    if !self.composer.starts_with('/') {
+                        self.transcript_selection = None;
+                    }
                 } else if self.composer.is_empty()
                     && let Some(removed) = self.pop_last_attached_image()
                 {
@@ -679,6 +854,9 @@ impl TuiApp {
                     self.composer.drain(byte_start..byte_end);
                     self.slash_index = 0;
                     self.picker_suppressed = false;
+                    if !self.composer.starts_with('/') {
+                        self.transcript_selection = None;
+                    }
                 }
             }
             TuiKey::Char(ch) => self.insert_str(&ch.to_string()),
@@ -705,7 +883,9 @@ impl TuiApp {
                         .unwrap_or(&slash_matches[0]);
                     if selected.name.starts_with('@') {
                         self.composer = selected.submit.clone();
-                        self.cursor_chars = self.composer.chars().count();
+                        self.cursor_chars = selected
+                            .cursor_chars
+                            .unwrap_or_else(|| self.composer.chars().count());
                         self.slash_index = 0;
                         return TuiAction::None;
                     }
@@ -763,5 +943,76 @@ impl TuiApp {
         self.cursor_chars += text.chars().count();
         self.slash_index = 0;
         self.picker_suppressed = false;
+        if !self.composer.starts_with('/') {
+            self.transcript_selection = None;
+        }
+    }
+
+    pub fn scroll_transcript_by(&mut self, delta_up: isize) {
+        let mut vp = self.transcript_viewport.get();
+        let max_scroll = vp.max_scroll();
+        let cur = if self.follow {
+            0
+        } else if vp.total > 0 {
+            self.scroll_lines.min(max_scroll)
+        } else {
+            self.scroll_lines
+        };
+        let next = if delta_up >= 0 {
+            self.follow = false;
+            let added = cur.saturating_add(delta_up as usize);
+            if vp.total > 0 {
+                added.min(max_scroll)
+            } else {
+                added
+            }
+        } else {
+            cur.saturating_sub(delta_up.unsigned_abs())
+        };
+        self.scroll_lines = next;
+        if self.scroll_lines == 0 {
+            self.follow = true;
+        }
+        if vp.total > 0 {
+            let end = vp.total.saturating_sub(self.scroll_lines.min(max_scroll));
+            vp.start = end.saturating_sub(vp.height);
+            self.transcript_viewport.set(vp);
+        }
+    }
+
+    pub fn selected_transcript_text(&self) -> Option<String> {
+        let sel = self.transcript_selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let width = sel.width.max(24);
+        let lines = crate::tui::render::build_transcript_lines(self, width);
+        extract_selected_text(&lines, &sel)
+    }
+
+    pub fn last_assistant_reply_text(&self) -> Option<String> {
+        self.entries.iter().rev().find_map(|entry| match entry {
+            TranscriptEntry::Assistant { text } => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => None,
+        })
+    }
+
+    pub fn full_transcript_copy_text(&self) -> Option<String> {
+        let mut sections = Vec::new();
+        for entry in &self.entries {
+            match entry {
+                TranscriptEntry::User { text } if !text.trim().is_empty() => {
+                    sections.push(format!("> {}", text.trim()));
+                }
+                TranscriptEntry::Assistant { text } if !text.trim().is_empty() => {
+                    sections.push(text.trim().to_string());
+                }
+                _ => {}
+            }
+        }
+        (!sections.is_empty()).then(|| sections.join("\n\n"))
     }
 }

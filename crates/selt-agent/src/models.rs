@@ -199,15 +199,12 @@ pub fn is_o_series_model(model: &str) -> bool {
     leaf.starts_with('o') && leaf.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
 }
 
-/// Grok rejects OpenAI encrypted-reasoning `include` on xAI, Zen, and OpenRouter.
+/// Only OpenAI/Codex reasoning models accept `include: ["reasoning.encrypted_content"]`.
 pub fn include_encrypted_reasoning(provider: ProviderId, model: &str) -> bool {
-    if provider == ProviderId::Xai {
+    if provider == ProviderId::Xai || model_looks_grok(model) {
         return false;
     }
-    if model_looks_grok(model) {
-        return false;
-    }
-    true
+    provider == ProviderId::OpenAiCodex || model_looks_openai(model)
 }
 
 fn openai_context_window(leaf: &str) -> Option<u64> {
@@ -267,6 +264,14 @@ fn gemini_supported_efforts(leaf: &str) -> Vec<EffortLevel> {
         vec![EffortLevel::Low, EffortLevel::High]
     } else if leaf.contains("gemini-3.7") && leaf.contains("flash") {
         vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
+    } else if leaf.contains("gemini-4") {
+        vec![
+            EffortLevel::Minimal,
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::XHigh,
+        ]
     } else {
         vec![
             EffortLevel::Minimal,
@@ -378,16 +383,42 @@ pub fn clamp_effort(
     (lower, EffortControl::Explicit)
 }
 
-/// Detect HTTP 400 responses that reject reasoning/effort request parameters.
+fn extract_error_text(detail: &str) -> String {
+    crate::protocol::client::parse_error_message(detail)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| detail.to_string())
+}
+
+const HISTORY_OR_SIGNATURE_EXCLUSIONS: [&str; 7] = [
+    "messages.",
+    "input[",
+    "redacted_thinking",
+    "signature",
+    "`thinking`",
+    "of type 'reasoning'",
+    "of type \"reasoning\"",
+];
+
+/// Detect HTTP 400 responses that reject reasoning/effort/thinking request parameters.
 pub fn is_reasoning_effort_rejected(status: u16, detail: &str) -> bool {
     if status != 400 || detail.is_empty() {
         return false;
     }
-    let lower = detail.to_ascii_lowercase();
+    let lower = extract_error_text(detail).to_ascii_lowercase();
+    if HISTORY_OR_SIGNATURE_EXCLUSIONS
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
     if lower.contains("reasoning_effort")
         || lower.contains("reasoning.effort")
         || lower.contains("thinking_level")
         || lower.contains("thinkinglevel")
+        || lower.contains("budget_tokens")
+        || lower.contains("thinking_config")
+        || lower.contains("thinkingconfig")
+        || lower.contains("output_config")
     {
         return true;
     }
@@ -412,8 +443,44 @@ pub fn is_reasoning_effort_rejected(status: u16, detail: &str) -> bool {
     let scrubbed = lower
         .replace("reasoning_content", "")
         .replace("reasoning_details", "")
-        .replace("reasoning_tokens", "");
-    scrubbed.contains("reasoning") || scrubbed.contains("effort")
+        .replace("reasoning_tokens", "")
+        .replace("thinking block", "")
+        .replace("thinking_block", "");
+    scrubbed.contains("reasoning") || scrubbed.contains("effort") || scrubbed.contains("thinking")
+}
+
+/// Detect HTTP 400 responses that reject `include: ["reasoning.encrypted_content"]`.
+pub fn is_include_encrypted_reasoning_rejected(status: u16, detail: &str) -> bool {
+    if status != 400 || detail.is_empty() {
+        return false;
+    }
+    let lower = extract_error_text(detail).to_ascii_lowercase();
+    if lower.contains("encrypted_content") {
+        return true;
+    }
+    let mentions_include_param = [
+        "'include'",
+        "\"include\"",
+        "`include`",
+        "parameter: include",
+        "unknown field include",
+        "unrecognized field include",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    mentions_include_param
+        && [
+            "unsupported",
+            "invalid",
+            "unknown",
+            "unrecognized",
+            "not supported",
+            "not allowed",
+            "unexpected",
+            "does not support",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
 }
 
 /// Strip protocol-specific reasoning/effort controls from a request body for 400 fallback retry.
@@ -429,6 +496,9 @@ pub fn strip_reasoning_effort_from_body(
             if obj.remove("reasoning").is_some() {
                 changed = true;
             }
+            if obj.remove("include").is_some() {
+                changed = true;
+            }
         }
         ProviderProtocol::OpenAiCompletions => {
             if obj.remove("reasoning_effort").is_some() {
@@ -437,11 +507,13 @@ pub fn strip_reasoning_effort_from_body(
             if obj.remove("reasoning").is_some() {
                 changed = true;
             }
-            if let Some(extra) = obj.get_mut("extra_body").and_then(|v| v.as_object_mut())
-                && let Some(google) = extra.get_mut("google").and_then(|v| v.as_object_mut())
+            if let Some(google) = obj.get_mut("google").and_then(|v| v.as_object_mut())
                 && google.remove("thinking_config").is_some()
             {
                 changed = true;
+                if google.is_empty() {
+                    obj.remove("google");
+                }
             }
         }
         ProviderProtocol::AnthropicMessages => {
@@ -503,4 +575,134 @@ pub fn estimate_turn_cost_usd(usage: TurnTokenUsage, rates: ModelRates) -> f64 {
 pub fn estimate_waste_cost_usd(missed_tokens: u64, rates: ModelRates) -> f64 {
     let delta_per_m = (rates.input_per_m - rates.cache_read_per_m).max(0.0);
     (missed_tokens as f64 * delta_per_m) / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn effort_rejection_detection_and_body_stripping_cover_thinking_google_and_include() {
+        assert!(is_reasoning_effort_rejected(
+            400,
+            "thinking.budget_tokens must be less than max_tokens"
+        ));
+        assert!(is_reasoning_effort_rejected(
+            400,
+            "thinking is not supported for this model"
+        ));
+        assert!(!is_reasoning_effort_rejected(
+            400,
+            "invalid signature in thinking block"
+        ));
+        assert!(is_include_encrypted_reasoning_rejected(
+            400,
+            "Unknown parameter: include"
+        ));
+        assert!(is_include_encrypted_reasoning_rejected(
+            400,
+            "reasoning.encrypted_content is not supported"
+        ));
+
+        let google_body = json!({
+            "model": "gemini-4-neon",
+            "google": { "thinking_config": { "thinking_level": "xhigh", "include_thoughts": true } }
+        });
+        let stripped =
+            strip_reasoning_effort_from_body(&google_body, ProviderProtocol::OpenAiCompletions)
+                .unwrap();
+        assert!(stripped.get("google").is_none());
+
+        let resp_body = json!({
+            "model": "gpt-6-sol",
+            "reasoning": { "effort": "high" },
+            "include": ["reasoning.encrypted_content"]
+        });
+        let stripped_resp =
+            strip_reasoning_effort_from_body(&resp_body, ProviderProtocol::OpenAiResponses)
+                .unwrap();
+        assert!(stripped_resp.get("reasoning").is_none());
+        assert!(stripped_resp.get("include").is_none());
+
+        assert!(include_encrypted_reasoning(ProviderId::OpenAi, "gpt-6-sol"));
+        assert!(include_encrypted_reasoning(
+            ProviderId::OpenRouter,
+            "openai/gpt-6-sol"
+        ));
+        assert!(!include_encrypted_reasoning(
+            ProviderId::OpenRouter,
+            "anthropic/claude-sonnet-5"
+        ));
+        assert!(!include_encrypted_reasoning(ProviderId::Xai, "grok-4.7"));
+
+        let g4 = supported_effort_levels(
+            ProviderId::Google,
+            "gemini-4-neon",
+            ProviderProtocol::OpenAiCompletions,
+            None,
+        );
+        assert!(g4.contains(&EffortLevel::XHigh));
+    }
+
+    #[test]
+    fn rejection_classifiers_avoid_json_envelope_and_history_false_positives() {
+        // JSON envelope with "invalid_request_error" must not trigger effort rejection on prose.
+        assert!(!is_reasoning_effort_rejected(
+            400,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Request failed while reasoning about tool schema"}}"#
+        ));
+        assert!(!is_reasoning_effort_rejected(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"messages.1.content.0: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified"}}"#
+        ));
+        assert!(!is_reasoning_effort_rejected(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"Item 'rs_1' of type 'reasoning' was provided without its required following item."}}"#
+        ));
+        assert!(!is_reasoning_effort_rejected(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"input[2]: unsupported reasoning item"}}"#
+        ));
+        assert!(!is_reasoning_effort_rejected(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"Invalid signature on thinking block"}}"#
+        ));
+        // True positives inside JSON envelopes still match.
+        assert!(is_reasoning_effort_rejected(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"Unsupported parameter: reasoning.effort"}}"#
+        ));
+        assert!(is_reasoning_effort_rejected(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"thinking is not supported for this model"}}"#
+        ));
+
+        // Bare English "include" must NOT trigger include rejection even inside invalid_request_error.
+        assert!(!is_include_encrypted_reasoning_rejected(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"Messages must include at least one user turn"}}"#
+        ));
+        assert!(!is_include_encrypted_reasoning_rejected(
+            400,
+            "Invalid request: tools array must include name"
+        ));
+        // Parameter-specific phrasings still match.
+        assert!(is_include_encrypted_reasoning_rejected(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"Unknown parameter: 'include'."}}"#
+        ));
+        assert!(is_include_encrypted_reasoning_rejected(
+            400,
+            r#"{"error":{"message":"unrecognized field \"include\""}}"#
+        ));
+        assert!(is_include_encrypted_reasoning_rejected(
+            400,
+            "unknown field include"
+        ));
+        assert!(is_include_encrypted_reasoning_rejected(
+            400,
+            "unrecognized field include"
+        ));
+    }
 }

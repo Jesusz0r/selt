@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rune::tok::{TextStyle, radius, space};
-use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use selt_runtime::external_cli::ExternalCli;
 use selt_runtime::external_cli::activity::{
     hook_facts, hook_facts_to_sidecar_events, parse_hook_payload,
@@ -16,7 +16,9 @@ use selt_runtime::external_cli::config::{
     HOOK_SCRIPT_NAME, hook_command, prepare_external_cli, resolve_hook_node, write_hook_script,
 };
 use selt_runtime::external_cli::server::{HookMessage, HookServer, hook_socket_path};
-use selt_runtime::external_cli::session::{external_cli_resume_args, hook_session_id};
+use selt_runtime::external_cli::session::{
+    external_cli_handoff_args, external_cli_resume_args, hook_session_id,
+};
 use selt_runtime::roster::RosterTerminalType;
 use selt_runtime::terminal::{
     available_shells, default_shell, external_cli_options, resolve_external_cli,
@@ -24,7 +26,7 @@ use selt_runtime::terminal::{
 use selt_terminal::links::{TerminalLinkTarget, is_allowed_preview_url};
 use selt_terminal::state::{TerminalLayout, TerminalTabKind};
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActiveModal, ActivePane, AppState};
 use crate::theme::SeltPalette;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,14 +102,6 @@ impl TerminalChooserState {
         self.selected = 0;
     }
 
-    pub(crate) fn toggle(&mut self) {
-        if self.open {
-            self.close();
-        } else {
-            self.open();
-        }
-    }
-
     pub(crate) fn close(&mut self) {
         self.open = false;
     }
@@ -137,6 +131,9 @@ impl TerminalChooserState {
 
 pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoice) {
     state.terminal_chooser.close();
+    if state.active_modal == ActiveModal::TerminalChooser {
+        state.active_modal = ActiveModal::None;
+    }
     match choice.kind {
         TerminalChoiceKind::CoreAgent => state.spawn_core_agent(),
         TerminalChoiceKind::ExternalCli {
@@ -281,7 +278,8 @@ pub(crate) fn open_terminal_link(state: &mut AppState, target: TerminalLinkTarge
                 return;
             };
             let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-            let raw_path = PathBuf::from(&path);
+            let clean_rel = path.strip_prefix("./").unwrap_or(&path);
+            let raw_path = PathBuf::from(clean_rel);
             let abs = if raw_path.is_absolute() {
                 raw_path
             } else {
@@ -331,8 +329,35 @@ fn spawn_external_cli_tab(
     session_id: Option<String>,
     announce: bool,
 ) {
+    let args = ExternalCli::from_id(cli_id)
+        .map(|cli| external_cli_resume_args(cli, session_id.as_deref()))
+        .unwrap_or_default();
+    let _ = spawn_external_cli_tab_with_args(
+        state, cwd, None, cli_id, label, program, args, session_id, None, true, announce,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_external_cli_tab_with_args(
+    state: &mut AppState,
+    cwd: PathBuf,
+    project_key_override: Option<String>,
+    cli_id: &str,
+    label: &str,
+    program: String,
+    args: Vec<String>,
+    session_id: Option<String>,
+    title_override: Option<&str>,
+    focus: bool,
+    announce: bool,
+) -> Result<String, String> {
+    let prev_active = state.terminals.active;
+    let active_proj_key = state.active_project_key();
+    let target_proj_key = project_key_override.unwrap_or_else(|| active_proj_key.clone());
+    let is_active_project = target_proj_key == active_proj_key;
+    let effective_focus = focus && is_active_project;
     let mut env = vec![("SELT_EXTERNAL_CLI".to_string(), cli_id.to_string())];
-    env.extend(state.cli_env_vars());
+    env.extend(state.cli_env_vars_for_project(&target_proj_key));
     let (next_id, next_gen) = state.terminals.next_tab_meta();
     let cli_kind = ExternalCli::from_id(cli_id);
     if let Some(cli) = cli_kind
@@ -353,32 +378,125 @@ fn spawn_external_cli_tab(
         env.push(("SELT_EXTERNAL_HOOK_TOKEN".to_string(), token));
         env.push(("SELT_TERMINAL_GENERATION".to_string(), next_gen.to_string()));
     }
-    let args = cli_kind
-        .map(|cli| external_cli_resume_args(cli, session_id.as_deref()))
-        .unwrap_or_default();
 
     match state
         .terminals
         .spawn_external_cli(cwd, cli_id, label, program, args, env, session_id)
     {
         Ok(term_id) => {
-            state.show_terminal = true;
-            if announce {
-                state.active_pane = ActivePane::Terminal;
-                state.terminal_fullscreen = false;
-                state.status_message = Some(format!("Opened {label} · {term_id}"));
-                save_active_roster(state);
+            if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == term_id) {
+                tab.project_key = target_proj_key;
+                if let Some(title) = title_override.filter(|t| !t.trim().is_empty()) {
+                    tab.title = title.trim().to_string();
+                }
             }
+            if !effective_focus && (!is_active_project || prev_active.is_some()) {
+                state.terminals.active = prev_active;
+            }
+            if is_active_project {
+                state.show_terminal = true;
+            }
+            if announce {
+                if effective_focus {
+                    state.active_pane = ActivePane::Terminal;
+                    state.terminal_fullscreen = false;
+                }
+                if is_active_project {
+                    state.status_message = Some(format!("Opened {label} · {term_id}"));
+                    save_active_roster(state);
+                } else {
+                    state.push_toast(
+                        crate::notifications::ToastTone::Info,
+                        format!("Handed off to {label} in background project"),
+                    );
+                }
+            }
+            Ok(term_id)
         }
         Err(err) => {
             if let Some(srv) = &state.hook_server {
                 srv.revoke(&next_id);
             }
-            if announce {
+            if announce && is_active_project {
                 state.status_message = Some(format!("{label} failed: {err}"));
             }
+            Err(err.to_string())
         }
     }
+}
+
+pub(crate) struct ExternalCliHandoff<'a> {
+    pub(crate) cwd: PathBuf,
+    pub(crate) project_key_override: Option<String>,
+    pub(crate) cli: ExternalCli,
+    pub(crate) prompt: &'a str,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) effort: Option<&'a str>,
+    pub(crate) title_override: Option<&'a str>,
+    pub(crate) focus: bool,
+}
+
+pub(crate) struct CoreAgentHandoffOpts {
+    pub(crate) cwd_override: Option<PathBuf>,
+    pub(crate) project_key_override: Option<String>,
+    pub(crate) source_terminal_id: Option<String>,
+    pub(crate) provider_override: Option<String>,
+    pub(crate) model_override: Option<String>,
+    pub(crate) effort_override: Option<String>,
+    pub(crate) initial_prompt: String,
+    pub(crate) title_override: Option<String>,
+    pub(crate) focus: bool,
+}
+
+pub(crate) fn spawn_external_cli_handoff(
+    state: &mut AppState,
+    handoff: ExternalCliHandoff<'_>,
+) -> Result<String, String> {
+    let ExternalCliHandoff {
+        cwd,
+        project_key_override,
+        cli,
+        prompt,
+        model,
+        effort,
+        title_override,
+        focus,
+    } = handoff;
+    let Some(program) = resolve_external_cli(cli.binary()) else {
+        let installed: Vec<&str> = external_cli_options()
+            .into_iter()
+            .filter(|opt| opt.resolved_path.is_some())
+            .map(|opt| opt.id)
+            .collect();
+        let avail = if installed.is_empty() {
+            "none (use target='agent' for Selt's native agent)".to_string()
+        } else {
+            installed.join(", ")
+        };
+        return Err(format!(
+            "External CLI '{}' (binary '{}') is not installed on PATH. Available external CLIs: {avail}",
+            cli.id(),
+            cli.binary()
+        ));
+    };
+    let args = external_cli_handoff_args(cli, prompt, model, effort);
+    let default_title = title_override
+        .filter(|t| !t.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{} · Handoff", cli.label()));
+    spawn_external_cli_tab_with_args(
+        state,
+        cwd,
+        project_key_override,
+        cli.id(),
+        cli.label(),
+        program,
+        args,
+        None,
+        Some(&default_title),
+        focus,
+        true,
+    )
 }
 
 pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessage) -> bool {
@@ -466,6 +584,9 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mu
     match &event.key {
         Key::Escape => {
             state.terminal_chooser.close();
+            if state.active_modal == ActiveModal::TerminalChooser {
+                state.active_modal = ActiveModal::None;
+            }
             state.focus_terminal_if_visible(tx);
         }
         Key::Down => {
@@ -577,12 +698,12 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
             },
         );
     if !is_missing_cli {
-        item = item
-            .hover(p.bg_hover)
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+        item = item.cursor(Cursor::Pointer).hover(p.bg_hover).on_press(
+            move |s: &mut AppState, tx: &mut Tx| {
                 launch_terminal_choice(s, owned.clone());
                 s.focus_terminal_if_visible(tx);
-            });
+            },
+        );
     }
     item.child(
         col()
@@ -671,6 +792,9 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
         .autofocus()
         .modal_tx(true, |s: &mut AppState, tx: &mut Tx| {
             s.terminal_chooser.close();
+            if s.active_modal == ActiveModal::TerminalChooser {
+                s.active_modal = ActiveModal::None;
+            }
             s.focus_terminal_if_visible(tx);
         })
         .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
@@ -705,11 +829,15 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
                         .px(6.0)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .fill(p.bg_raised)
                         .hover(p.bg_hover)
                         .border(1.0, p.border)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.terminal_chooser.close();
+                            if s.active_modal == ActiveModal::TerminalChooser {
+                                s.active_modal = ActiveModal::None;
+                            }
                             s.focus_terminal_if_visible(tx);
                         })
                         .child(
@@ -730,6 +858,9 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
             .fill(Color::TRANSPARENT)
             .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.terminal_chooser.close();
+                if s.active_modal == ActiveModal::TerminalChooser {
+                    s.active_modal = ActiveModal::None;
+                }
                 s.focus_terminal_if_visible(tx);
             })
             .child(card),
@@ -808,7 +939,7 @@ impl AppState {
         {
             extra_env.push(("SELT_INITIAL_PROMPT".to_string(), prompt.to_string()));
         }
-        extra_env.extend(self.cli_env_vars());
+        extra_env.extend(self.cli_env_vars_for_project(&proj_key));
         if let Some(recent) = self.prefs.recent_models.first() {
             extra_env.push(("SELT_CORE_PROVIDER".to_string(), recent.provider.clone()));
             extra_env.push(("SELT_CORE_MODEL".to_string(), recent.model.clone()));
@@ -851,15 +982,103 @@ impl AppState {
         resume_session_file: Option<PathBuf>,
         persist_roster: bool,
     ) {
+        let _ = self.spawn_core_agent_configured(
+            cwd_override,
+            None,
+            None,
+            resume_session_id,
+            resume_session_file,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            persist_roster,
+        );
+    }
+
+    pub(crate) fn spawn_core_agent_handoff(
+        &mut self,
+        opts: CoreAgentHandoffOpts,
+    ) -> Result<(String, String), String> {
+        self.spawn_core_agent_configured(
+            opts.cwd_override,
+            opts.project_key_override,
+            opts.source_terminal_id,
+            None,
+            None,
+            opts.provider_override,
+            opts.model_override,
+            opts.effort_override,
+            Some(opts.initial_prompt),
+            opts.title_override,
+            opts.focus,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_core_agent_configured(
+        &mut self,
+        cwd_override: Option<PathBuf>,
+        project_key_override: Option<String>,
+        source_terminal_id: Option<String>,
+        resume_session_id: Option<String>,
+        resume_session_file: Option<PathBuf>,
+        provider_override: Option<String>,
+        model_override: Option<String>,
+        effort_override: Option<String>,
+        initial_prompt: Option<String>,
+        title_override: Option<String>,
+        focus: bool,
+        persist_roster: bool,
+    ) -> Result<(String, String), String> {
         let Some(bin) = resolve_core_agent_bin() else {
-            self.status_message = Some(
-                "Could not locate selt-agent binary (build selt-agent or set SELT_CORE_BIN)"
-                    .to_string(),
-            );
-            return;
+            let err = "Could not locate selt-agent binary (build selt-agent or set SELT_CORE_BIN)"
+                .to_string();
+            self.status_message = Some(err.clone());
+            return Err(err);
         };
+        self.spawn_core_agent_with_bin(
+            bin,
+            cwd_override,
+            project_key_override,
+            source_terminal_id,
+            resume_session_id,
+            resume_session_file,
+            provider_override,
+            model_override,
+            effort_override,
+            initial_prompt,
+            title_override,
+            focus,
+            persist_roster,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_core_agent_with_bin(
+        &mut self,
+        bin: PathBuf,
+        cwd_override: Option<PathBuf>,
+        project_key_override: Option<String>,
+        source_terminal_id: Option<String>,
+        resume_session_id: Option<String>,
+        resume_session_file: Option<PathBuf>,
+        provider_override: Option<String>,
+        model_override: Option<String>,
+        effort_override: Option<String>,
+        initial_prompt: Option<String>,
+        title_override: Option<String>,
+        focus: bool,
+        persist_roster: bool,
+    ) -> Result<(String, String), String> {
         let cwd = cwd_override.unwrap_or_else(|| self.default_terminal_cwd());
-        let proj_key = self.active_project_key();
+        let active_proj_key = self.active_project_key();
+        let proj_key = project_key_override.unwrap_or_else(|| active_proj_key.clone());
+        let is_active_project = proj_key == active_proj_key;
+        let effective_focus = focus && is_active_project;
         static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let session_id = resume_session_id.unwrap_or_else(|| {
             let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -893,7 +1112,10 @@ impl AppState {
                 perms_file.to_string_lossy().into_owned(),
             ),
         ];
-        extra_env.extend(self.cli_env_vars());
+        extra_env.extend(self.cli_env_vars_for_project(&proj_key));
+        if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
+            extra_env.push(("SELT_INITIAL_PROMPT".to_string(), prompt));
+        }
         let resuming = session_file.as_ref().is_some_and(|f| f.is_file());
         if let Some(ref file) = session_file {
             extra_env.push((
@@ -904,14 +1126,22 @@ impl AppState {
                 extra_env.push(("SELT_CORE_RESUME".to_string(), "1".to_string()));
             }
         }
-        // Fresh sessions reuse the active agent tab's model/effort first (`copiedCoreModel`),
-        // falling back to the last remembered model/effort in `prefs` (`rememberedAgentSettings`).
+        // Fresh sessions honor explicit handoff overrides first, then reuse the source/active
+        // agent tab's model/effort (`copiedCoreModel`), falling back to `prefs`.
         if !resuming {
-            let active_agent_act = self
-                .terminals
-                .active_tab()
-                .filter(|t| matches!(t.kind, TerminalTabKind::Agent { .. }))
-                .and_then(|t| self.terminals.activity.activity_for(&t.id));
+            let active_agent_act = source_terminal_id
+                .as_deref()
+                .and_then(|tid| self.terminals.activity.activity_for(tid))
+                .or_else(|| {
+                    is_active_project
+                        .then(|| {
+                            self.terminals
+                                .active_tab()
+                                .filter(|t| matches!(t.kind, TerminalTabKind::Agent { .. }))
+                                .and_then(|t| self.terminals.activity.activity_for(&t.id))
+                        })
+                        .flatten()
+                });
             let inherited_model: Option<(String, String)> = active_agent_act
                 .and_then(|a| a.model.as_deref())
                 .and_then(|raw| raw.split_once('/'))
@@ -923,14 +1153,20 @@ impl AppState {
                         .first()
                         .map(|r| (r.provider.clone(), r.model.clone()))
                 });
-            if let Some((prov, model)) = inherited_model {
+            let resolved_provider =
+                provider_override.or_else(|| inherited_model.as_ref().map(|(p, _)| p.clone()));
+            let resolved_model =
+                model_override.or_else(|| inherited_model.as_ref().map(|(_, m)| m.clone()));
+            if let Some(prov) = resolved_provider {
                 extra_env.push(("SELT_CORE_PROVIDER".to_string(), prov));
+            }
+            if let Some(model) = resolved_model {
                 extra_env.push(("SELT_CORE_MODEL".to_string(), model));
             }
-            let inherited_effort = active_agent_act
-                .and_then(|a| a.thinking_level.clone())
+            let resolved_effort = effort_override
+                .or_else(|| active_agent_act.and_then(|a| a.thinking_level.clone()))
                 .or_else(|| self.prefs.default_effort.clone());
-            if let Some(eff) = inherited_effort {
+            if let Some(eff) = resolved_effort {
                 extra_env.push(("SELT_CORE_EFFORT".to_string(), eff));
             }
         }
@@ -944,24 +1180,52 @@ impl AppState {
         if !self.prefs.show_thinking {
             args.push("--hide-thinking".to_string());
         }
+        let prev_active = self.terminals.active;
         match self.terminals.spawn_agent(
             cwd,
             bin.to_string_lossy().into_owned(),
             args,
             extra_env,
-            Some(session_id),
+            Some(session_id.clone()),
             session_file,
         ) {
-            Ok(_) => {
-                self.show_terminal = true;
-                self.active_pane = ActivePane::Terminal;
-                self.terminal_fullscreen = false;
-                if persist_roster {
-                    save_active_roster(self);
+            Ok(term_id) => {
+                if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == term_id) {
+                    tab.project_key = proj_key;
+                    if let Some(title) = title_override.as_deref().filter(|t| !t.trim().is_empty())
+                    {
+                        tab.title = title.trim().to_string();
+                    }
                 }
+                if !effective_focus && (!is_active_project || prev_active.is_some()) {
+                    self.terminals.active = prev_active;
+                }
+                if is_active_project {
+                    self.show_terminal = true;
+                    if effective_focus {
+                        self.active_pane = ActivePane::Terminal;
+                        self.terminal_fullscreen = false;
+                    }
+                    if persist_roster {
+                        save_active_roster(self);
+                    }
+                } else if !title_override
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("⏰ "))
+                {
+                    self.push_toast(
+                        crate::notifications::ToastTone::Info,
+                        "Handed off new Agent session in background project",
+                    );
+                }
+                Ok((term_id, session_id))
             }
             Err(err) => {
-                self.status_message = Some(format!("Agent failed: {err}"));
+                let msg = format!("Agent failed: {err}");
+                if is_active_project {
+                    self.status_message = Some(msg.clone());
+                }
+                Err(msg)
             }
         }
     }

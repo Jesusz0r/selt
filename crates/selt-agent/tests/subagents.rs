@@ -24,21 +24,24 @@ use selt_agent::subagents::claims::{
     subagent_bash_sandbox, subagent_mutation_block, subagent_unconfined_tool_block,
 };
 use selt_agent::subagents::protocol::{
-    SubagentApprovalKind, append_subagent_inbox_message, append_subagent_outbox_message,
-    clear_subagent_approval_files, parse_subagent_approval_name, read_subagent_approval_request,
-    read_subagent_inbox, rewind_subagent_inbox_message, take_subagent_outbox_lines,
-    write_subagent_ack_file, write_subagent_approval_request,
+    append_subagent_inbox_message, append_subagent_outbox_message, read_subagent_inbox,
+    rewind_subagent_inbox_message, take_subagent_outbox_lines,
 };
 use selt_agent::subagents::{
-    MAX_SETTLED_SUBAGENT_RUNS, MAX_SUBAGENT_RUNS, SubagentOutcome, SubagentParent,
-    SubagentRegistry, SubagentSpawnRequest, format_subagent_brief, parse_subagent_result_frame,
-    resolve_subagent_permission_mode, scan_subagent_output,
+    MAX_SETTLED_SUBAGENT_RUNS, MAX_SUBAGENT_RESULT_CHARS, MAX_SUBAGENT_RUNS, SubagentOutcome,
+    SubagentParent, SubagentRegistry, SubagentSpawnRequest, format_subagent_brief,
+    parse_subagent_result_frame, resolve_subagent_permission_mode, scan_subagent_output,
 };
 use selt_agent::tools::{ToolContext, execute_builtin_tool};
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+use selt_shared::subagent_approval::{
+    SubagentApprovalRequest, list_pending_approvals, poll_approval_response,
+    write_approval_request, write_approval_response,
+};
 use selt_shared::subagent_wire::{
-    SubagentClaimSet, commit_subagent_admission, normalize_claim_path, read_subagent_task_file,
-    subagent_live_file_name, subagent_task_file_name, write_subagent_claims_file,
+    SubagentClaimSet, SubagentResultFile, commit_subagent_admission, normalize_claim_path,
+    read_subagent_task_file, subagent_cancel_file_name, subagent_live_file_name,
+    subagent_result_file_name, subagent_task_file_name, write_subagent_claims_file,
 };
 use serde_json::{Value, json};
 
@@ -61,6 +64,7 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
         provider: ProviderId::Anthropic,
         model: "claude-sonnet-5-5".into(),
         protocol: ProviderProtocol::AnthropicMessages,
+        effort: EffortLevel::High,
         permission_mode: AgentPermissionMode::Ask,
         depth: 0,
     };
@@ -83,6 +87,11 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
         .unwrap();
     assert_eq!(r1.id, "bg-1");
     assert!(r1.read_only);
+    assert_eq!(
+        r1.effort,
+        EffortLevel::Medium,
+        "read_only subagent with omitted effort should default to Medium clamped"
+    );
 
     // Overlapping sibling path rejected.
     let overlap = reg.spawn(
@@ -108,6 +117,11 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
             |_| Ok(()),
         )
         .unwrap();
+    assert_eq!(
+        r2.effort,
+        EffortLevel::High,
+        "write-capable subagent with omitted effort should inherit parent effort"
+    );
     let _r3 = reg
         .spawn(
             SubagentSpawnRequest {
@@ -142,9 +156,14 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
         .contains("at most 4")
     );
 
-    // Resume of read_only settled run preserves read_only = true even if caller passes false.
-    reg.settle_run(&r1.id, "done a", SubagentOutcome::Settled, None)
+    // Oversized settle_run result truncates via truncate_utf8 instead of rejecting with Err.
+    let huge_result = "R".repeat(MAX_SUBAGENT_RESULT_CHARS + 500);
+    let settled_r1 = reg
+        .settle_run(&r1.id, &huge_result, SubagentOutcome::Settled, None)
         .unwrap();
+    assert!(settled_r1.result.as_deref().unwrap().len() <= MAX_SUBAGENT_RESULT_CHARS);
+
+    // Resume of read_only settled run preserves read_only = true even if caller passes false.
     let r5 = reg
         .spawn(
             SubagentSpawnRequest {
@@ -164,11 +183,13 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
     assert!(brief.contains("Sibling path claims"));
     assert!(brief.contains("src/b.rs"));
 
-    // Settled retention evicts oldest beyond MAX_SETTLED_SUBAGENT_RUNS = 10.
+    // Settled retention evicts delivered runs before undelivered runs beyond MAX_SETTLED_SUBAGENT_RUNS = 10.
     reg.settle_run(&r2.id, "ok", SubagentOutcome::Settled, None)
         .unwrap();
+    reg.mark_result_delivered(&r2.id);
     reg.settle_run("bg-3", "ok", SubagentOutcome::Settled, None)
         .unwrap();
+    reg.mark_result_delivered("bg-3");
     reg.settle_run("bg-4", "ok", SubagentOutcome::Settled, None)
         .unwrap();
     reg.settle_run(&r5.id, "ok", SubagentOutcome::Settled, None)
@@ -186,8 +207,17 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
             .unwrap();
         reg.settle_run(&r.id, "ok", SubagentOutcome::Settled, None)
             .unwrap();
+        if i < 6 {
+            reg.mark_result_delivered(&r.id);
+        }
     }
-    assert!(reg.get(&r1.id).is_none());
+    // Delivered r2 and bg-3 were evicted before undelivered r1!
+    assert!(reg.get(&r2.id).is_none());
+    assert!(reg.get("bg-3").is_none());
+    assert!(
+        reg.get(&r1.id).is_some(),
+        "undelivered r1 must survive eviction while delivered runs can be evicted first"
+    );
     assert!(reg.get("bg-13").is_some());
     let _ = MAX_SETTLED_SUBAGENT_RUNS;
 
@@ -248,6 +278,10 @@ fn sibling_claims_block_fs_writes_mcp_and_macos_bash_sandbox() {
         cancel: Arc::new(AtomicBool::new(false)),
         approve_bash: None,
         subagent_claims_ctx: Some((events.clone(), "term-1".into(), Some("bg-2".into()))),
+        sessions_root: None,
+        current_session_id: None,
+        provider: None,
+        worldline_candidate: false,
     };
     let denied = execute_builtin_tool(
         &ctx,
@@ -298,23 +332,32 @@ fn sibling_claims_block_fs_writes_mcp_and_macos_bash_sandbox() {
 #[test]
 fn subagent_approval_inbox_and_outbox_protocol_round_trip() {
     let dir = temp_dir("proto");
-    let req_file = write_subagent_approval_request(
-        &dir,
-        "term-9",
-        "bg-1",
-        "req-1",
-        SubagentApprovalKind::Bash,
-        "rm -rf build",
-    )
-    .unwrap();
+    let req = SubagentApprovalRequest {
+        request_id: "req-1".into(),
+        parent_terminal_id: "term-9".into(),
+        run_id: "bg-1".into(),
+        command: "rm -rf build".into(),
+        reason: "bash tool requires approval".into(),
+        created_at: 100,
+    };
+    write_approval_request(&dir, &req).unwrap();
+    let pending = list_pending_approvals(&dir, Some("term-9"));
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].command, "rm -rf build");
+    write_approval_response(&dir, "term-9", "bg-1", "req-1", true).unwrap();
+    assert!(list_pending_approvals(&dir, Some("term-9")).is_empty());
+    let cancel = AtomicBool::new(false);
     assert_eq!(
-        parse_subagent_approval_name("term-9", &req_file),
-        Some(("bg-1".into(), "req-1".into()))
+        poll_approval_response(
+            &dir,
+            "term-9",
+            "bg-1",
+            "req-1",
+            Duration::from_millis(200),
+            &cancel
+        ),
+        Some(true)
     );
-    let parsed = read_subagent_approval_request(&dir.join(&req_file)).unwrap();
-    assert_eq!(parsed.text, "rm -rf build");
-    write_subagent_ack_file(&dir, "term-9", "req-1", true).unwrap();
-    assert_eq!(clear_subagent_approval_files(&dir, "term-9"), 1);
 
     let seq1 = append_subagent_inbox_message(&dir, "term-9", "bg-1", "focus on tests").unwrap();
     let seq2 = append_subagent_inbox_message(&dir, "term-9", "bg-1", "check edge case").unwrap();
@@ -369,8 +412,13 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
     fs::create_dir_all(&proj).unwrap();
     fs::create_dir_all(&events).unwrap();
 
-    // Background host mock thread watches for task file, commits admission, and marks live.
+    // Background host mock thread watches for task file, commits admission, marks live,
+    // waits for parent message in inbox, runs child engine to verify inbox draining, and writes result.
     let ev_bg = events.clone();
+    let proj_bg = proj.clone();
+    let child_sess_dir = dir.join("sess-child");
+    let child_captured = Arc::new(Mutex::new(Vec::new()));
+    let child_captured_bg = Arc::clone(&child_captured);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let admit_thread = std::thread::spawn(move || {
@@ -382,6 +430,85 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
             {
                 commit_subagent_admission(&ev_bg, "term-parent", "bg-1", task.created_at, Ok(()))
                     .unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // Wait for parent's message_subagent inbox write, then run child_engine and settle.
+        while !stop_bg.load(Ordering::Relaxed) {
+            if let Ok(Some(inbox)) = read_subagent_inbox(&ev_bg, "term-parent", "bg-1")
+                && !inbox.messages.is_empty()
+            {
+                assert!(
+                    ev_bg
+                        .join(subagent_live_file_name("term-parent", "bg-1").unwrap())
+                        .exists()
+                );
+                assert_eq!(inbox.messages[0].text, "Also check exports");
+                let mut child_engine = AgentEngine::new(
+                    AgentConfig {
+                        provider: ProviderId::Anthropic,
+                        model: "claude-sonnet-5-5".into(),
+                        cwd: proj_bg,
+                        user_agents_path: None,
+                        user_skill_dir: None,
+                        session_id: "s-child".into(),
+                        session_bundle: SessionBundle::new(child_sess_dir),
+                        sidecar: SidecarWriter::noop(),
+                        effort: EffortLevel::Off,
+                        max_tokens: 1024,
+                        context_window: None,
+                        catalog_hints: Default::default(),
+                        permission_mode: AgentPermissionMode::Ask,
+                        permission_rules: ProjectPermissionRules::default(),
+                        plan_mode: false,
+                        read_only: true,
+                        worldline_candidate: false,
+                        mcp_config_path: None,
+                        mcp_auth_path: None,
+                        allow_loopback_mcp: false,
+                        subagent: SubagentRuntimeConfig {
+                            depth: 1,
+                            events_dir: Some(ev_bg.clone()),
+                            terminal_id: Some("term-parent".into()),
+                            active_run_id: Some("bg-1".into()),
+                            admission_timeout_ms: None,
+                            fan_in_timeout_ms: None,
+                        },
+                        approve_bash: None,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    },
+                    ScriptedTransport {
+                        responses: Mutex::new(VecDeque::from([ModelResponse {
+                            blocks: vec![
+                                json!({"type": "text", "text": "Handled child brief and parent message."}),
+                            ],
+                            stop_reason: StopReason::EndTurn,
+                            usage: ResponseUsage::default(),
+                        }])),
+                        captured_prompts: Arc::clone(&child_captured_bg),
+                    },
+                );
+                let child_sum = child_engine
+                    .run_prompt("Initial brief", None, &mut |_| {})
+                    .unwrap();
+                assert_eq!(child_sum.status, "success");
+                let res_file = SubagentResultFile {
+                    version: selt_shared::subagent_wire::SUBAGENT_TASK_VERSION,
+                    run_id: "bg-1".into(),
+                    outcome: SubagentOutcome::Settled,
+                    result: child_sum.final_text,
+                    error: None,
+                    flags: Vec::new(),
+                    touched: Vec::new(),
+                    settled_at: 1,
+                };
+                let res_name = subagent_result_file_name("term-parent", "bg-1").unwrap();
+                fs::write(
+                    ev_bg.join(res_name),
+                    serde_json::to_string(&res_file).unwrap(),
+                )
+                .unwrap();
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
@@ -428,6 +555,15 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
                     ..Default::default()
                 },
             },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Synthesized bg-1 result."})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage {
+                    uncached_input_tokens: Some(160),
+                    output_tokens: 10,
+                    ..Default::default()
+                },
+            },
         ])),
         captured_prompts: Arc::clone(&captured),
     };
@@ -461,7 +597,7 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
                 terminal_id: Some("term-parent".into()),
                 active_run_id: None,
                 admission_timeout_ms: Some(3_000),
-                fan_in_timeout_ms: Some(0),
+                fan_in_timeout_ms: Some(5_000),
             },
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -475,70 +611,271 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
     stop.store(true, Ordering::Relaxed);
     admit_thread.join().unwrap();
     assert_eq!(sum.status, "success");
-    assert_eq!(sum.final_text, "Spawned and messaged bg-1.");
+    assert_eq!(sum.final_text, "Synthesized bg-1 result.");
     assert!(
-        events
-            .join(subagent_live_file_name("term-parent", "bg-1").unwrap())
-            .exists()
+        child_captured.lock().unwrap()[0].contains("Parent message (seq 1): Also check exports")
     );
-    let inbox = read_subagent_inbox(&events, "term-parent", "bg-1")
-        .unwrap()
-        .unwrap();
-    assert_eq!(inbox.messages[0].text, "Also check exports");
+    assert!(
+        captured
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("[Subagent results]")
+    );
+}
 
-    // Verify child inbox polling delivers parent message as user turn in child engine.
-    let child_captured = Arc::new(Mutex::new(Vec::new()));
-    let mut child_engine = AgentEngine::new(
+#[test]
+fn fan_in_timeout_cancels_active_runs_and_injects_failure_results() {
+    let dir = temp_dir("fanin-timeout");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+
+    let ev_bg = events.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let admit_thread = std::thread::spawn(move || {
+        let task_name = subagent_task_file_name("term-to", "bg-1").unwrap();
+        while !stop_bg.load(Ordering::Relaxed) {
+            let task_path = ev_bg.join(&task_name);
+            if task_path.exists()
+                && let Ok(task) = read_subagent_task_file(&task_path)
+            {
+                commit_subagent_admission(&ev_bg, "term-to", "bg-1", task.created_at, Ok(()))
+                    .unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "u1",
+                    "name": "spawn_subagent",
+                    "input": {"task": "Long hung work", "read_only": true}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Waiting on child."})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![
+                    json!({"type": "text", "text": "Child timed out; reporting blocker."}),
+                ],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
         AgentConfig {
             provider: ProviderId::Anthropic,
             model: "claude-sonnet-5-5".into(),
             cwd: proj,
             user_agents_path: None,
             user_skill_dir: None,
-            session_id: "s-child".into(),
-            session_bundle: SessionBundle::new(dir.join("sess-child")),
-            sidecar: SidecarWriter::noop(),
-            effort: EffortLevel::Off,
+            session_id: "s-timeout".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-to".into()), 1),
+            effort: EffortLevel::Medium,
             max_tokens: 1024,
             context_window: None,
             catalog_hints: Default::default(),
-            permission_mode: AgentPermissionMode::Ask,
+            permission_mode: AgentPermissionMode::Always,
             permission_rules: ProjectPermissionRules::default(),
             plan_mode: false,
-            read_only: true,
+            read_only: false,
             worldline_candidate: false,
             mcp_config_path: None,
             mcp_auth_path: None,
             allow_loopback_mcp: false,
             subagent: SubagentRuntimeConfig {
-                depth: 1,
-                events_dir: Some(events),
-                terminal_id: Some("term-parent".into()),
-                active_run_id: Some("bg-1".into()),
-                admission_timeout_ms: None,
-                fan_in_timeout_ms: None,
+                depth: 0,
+                events_dir: Some(events.clone()),
+                terminal_id: Some("term-to".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(2_000),
+                fan_in_timeout_ms: Some(50),
             },
             approve_bash: None,
             cancel: Arc::new(AtomicBool::new(false)),
         },
-        ScriptedTransport {
-            responses: Mutex::new(VecDeque::from([ModelResponse {
+        transport,
+    );
+
+    let sum = engine.run_prompt("Run work", None, &mut |_| {}).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    admit_thread.join().unwrap();
+    assert_eq!(
+        sum.turns, 3,
+        "parent must receive timeout failure turn instead of settling at turn 2"
+    );
+    assert_eq!(sum.final_text, "Child timed out; reporting blocker.");
+    assert!(
+        events
+            .join(subagent_cancel_file_name("term-to", "bg-1").unwrap())
+            .exists(),
+        "cancel marker must be written on fan-in timeout"
+    );
+    let sidecar_text = fs::read_to_string(events.join("term-to.jsonl")).unwrap();
+    assert!(sidecar_text.contains("subagent_cancel"));
+    let reqs = captured.lock().unwrap();
+    assert!(reqs[2].contains("[Subagent results]"));
+    assert!(reqs[2].contains("timed out waiting for subagent"));
+}
+
+#[test]
+fn spawn_subagent_rejects_unknown_schema_keys_and_batches_parallel_spawns() {
+    let dir = temp_dir("sub-batch");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+
+    // Background thread waits until BOTH bg-1 and bg-2 task files exist on disk before admitting either!
+    // If spawns were sequential, this would deadlock until admission timeout!
+    let ev_bg = events.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let admit_thread = std::thread::spawn(move || {
+        let t1 = subagent_task_file_name("term-batch", "bg-1").unwrap();
+        let t2 = subagent_task_file_name("term-batch", "bg-2").unwrap();
+        while !stop_bg.load(Ordering::Relaxed) {
+            let p1 = ev_bg.join(&t1);
+            let p2 = ev_bg.join(&t2);
+            if p1.exists() && p2.exists() {
+                let f1 = read_subagent_task_file(&p1).unwrap();
+                let f2 = read_subagent_task_file(&p2).unwrap();
+                commit_subagent_admission(&ev_bg, "term-batch", "bg-1", f1.created_at, Ok(()))
+                    .unwrap();
+                commit_subagent_admission(&ev_bg, "term-batch", "bg-2", f2.created_at, Ok(()))
+                    .unwrap();
+                for id in ["bg-1", "bg-2"] {
+                    let rf = SubagentResultFile {
+                        version: selt_shared::subagent_wire::SUBAGENT_TASK_VERSION,
+                        run_id: id.into(),
+                        outcome: SubagentOutcome::Settled,
+                        result: format!("done {id}"),
+                        error: None,
+                        flags: Vec::new(),
+                        touched: Vec::new(),
+                        settled_at: 1,
+                    };
+                    let rn = subagent_result_file_name("term-batch", id).unwrap();
+                    fs::write(ev_bg.join(rn), serde_json::to_string(&rf).unwrap()).unwrap();
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            // Turn 1: unknown key `path` (instead of `paths`) must be rejected by schema validation,
+            // while two valid spawns execute in one parallel wave!
+            ModelResponse {
                 blocks: vec![
-                    json!({"type": "text", "text": "Handled child brief and parent message."}),
+                    json!({
+                        "type": "tool_use",
+                        "id": "bad_1",
+                        "name": "spawn_subagent",
+                        "input": {"task": "Bad arg", "path": "src/a.rs"}
+                    }),
+                    json!({
+                        "type": "tool_use",
+                        "id": "ok_1",
+                        "name": "spawn_subagent",
+                        "input": {"task": "Task A", "paths": ["src/a.rs"]}
+                    }),
+                    json!({
+                        "type": "tool_use",
+                        "id": "ok_2",
+                        "name": "spawn_subagent",
+                        "input": {"task": "Task B", "paths": ["src/b.rs"]}
+                    }),
                 ],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Waiting for both."})],
                 stop_reason: StopReason::EndTurn,
                 usage: ResponseUsage::default(),
-            }])),
-            captured_prompts: Arc::clone(&child_captured),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Both finished."})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-batch".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-batch".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-batch".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(2_000),
+                fan_in_timeout_ms: Some(2_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         },
+        transport,
     );
-    let child_sum = child_engine
-        .run_prompt("Initial brief", None, &mut |_| {})
+
+    let sum = engine
+        .run_prompt("Parallel work", None, &mut |_| {})
         .unwrap();
-    assert_eq!(child_sum.status, "success");
+    stop.store(true, Ordering::Relaxed);
+    admit_thread.join().unwrap();
+    assert_eq!(sum.status, "success");
+    assert_eq!(sum.final_text, "Both finished.");
+    let reqs = captured.lock().unwrap();
     assert!(
-        child_captured.lock().unwrap()[0].contains("Parent message (seq 1): Also check exports")
+        reqs[1].contains("spawn_subagent.path is not a supported argument"),
+        "expected schema rejection for unknown key `path`, got: {}",
+        reqs[1]
     );
+    assert!(reqs[1].contains("bg-1") && reqs[1].contains("bg-2"));
 }
 
 #[test]

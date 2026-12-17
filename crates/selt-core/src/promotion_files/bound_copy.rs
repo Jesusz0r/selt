@@ -9,11 +9,11 @@ use crate::copy::{
 };
 use crate::promote_fs::{
     PromotionExpectedState, PromotionIdentity, PromotionObservedLeaf, PromotionObservedState,
-    issue_promotion_root_capability, observe_promotion_leaf, open_promotion_bound_root,
-    open_promotion_parent, parse_promotion_expected, promotion_components_for,
-    promotion_directory_identity_matches, promotion_directory_is_empty, promotion_expected_matches,
-    promotion_identity_from_value, promotion_mkdir_at, promotion_path_with_components,
-    promotion_set_mode, promotion_sha256_hex, promotion_test_pause, promotion_write_all,
+    issue_promotion_root_capability, open_promotion_bound_root, open_promotion_parent,
+    parse_promotion_expected, promotion_components_for, promotion_directory_identity_matches,
+    promotion_directory_is_empty, promotion_identity_from_value, promotion_mkdir_at,
+    promotion_path_with_components, promotion_set_mode, promotion_sha256_hex, promotion_test_pause,
+    promotion_write_all,
 };
 use crate::util::{missing_path, open_at, open_at_mode, s, stat_at, stat_file};
 use crate::{
@@ -76,8 +76,20 @@ pub(crate) fn op_promotion_bound_copy_file(req: &Value) -> Result<Value, String>
     let (_, destination_name) = destination_components
         .last()
         .expect("non-empty destination components");
-    let observed_source = observe_promotion_leaf(source_parent.as_raw_fd(), source_name)?;
-    if !promotion_expected_matches(&source_expected, observed_source.as_ref()) {
+    let (expected_mode, expected_size, expected_sha256) = match &source_expected.state {
+        PromotionExpectedState::File { mode, size, sha256 } => (*mode, *size, sha256.as_str()),
+        PromotionExpectedState::Symlink { .. } => {
+            return Err("promotion copy source is not a regular file".to_string());
+        }
+    };
+    let observed_stat = stat_at(source_parent.as_raw_fd(), source_name)
+        .map_err(|_| "promotion copy source changed before reading".to_string())?;
+    if !observed_stat.is_file()
+        || observed_stat.dev != source_expected.identity.dev
+        || observed_stat.ino != source_expected.identity.ino
+        || (observed_stat.mode & 0o777) != expected_mode
+        || observed_stat.len != expected_size
+    {
         return Err("promotion copy source changed before reading".to_string());
     }
     promotion_test_pause(req, "promotion-copy-source-observed")?;
@@ -92,13 +104,15 @@ pub(crate) fn op_promotion_bound_copy_file(req: &Value) -> Result<Value, String>
     if !source_stat.is_file()
         || source_stat.dev != source_expected.identity.dev
         || source_stat.ino != source_expected.identity.ino
+        || (source_stat.mode & 0o777) != expected_mode
+        || source_stat.len != expected_size
     {
         return Err("promotion copy source identity changed while opening".to_string());
     }
     let read_limit = BUDGET_MAX_FILE_BYTES
         .checked_add(1)
         .ok_or("promotion copy budget overflow")?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
     (&source_file)
         .take(read_limit)
         .read_to_end(&mut bytes)
@@ -106,17 +120,12 @@ pub(crate) fn op_promotion_bound_copy_file(req: &Value) -> Result<Value, String>
     if bytes.len() as u64 > BUDGET_MAX_FILE_BYTES {
         return Err("promotion copy source exceeds the file budget".to_string());
     }
-    if !matches!(source_expected.state, PromotionExpectedState::File { .. }) {
-        return Err("promotion copy source is not a regular file".to_string());
-    }
     let after_source = stat_file(&source_file)
         .map_err(|error| format!("fstat promotion copy source failed: {error}"))?;
+    let actual_sha256 = promotion_sha256_hex(&bytes);
     if after_source != source_stat
-        || promotion_sha256_hex(&bytes)
-            != match &source_expected.state {
-                PromotionExpectedState::File { sha256, .. } => sha256.clone(),
-                PromotionExpectedState::Symlink { .. } => String::new(),
-            }
+        || bytes.len() as u64 != expected_size
+        || actual_sha256 != expected_sha256
     {
         return Err("promotion copy source changed while reading".to_string());
     }
@@ -137,11 +146,7 @@ pub(crate) fn op_promotion_bound_copy_file(req: &Value) -> Result<Value, String>
     )
     .map_err(|error| format!("create promotion copy destination failed: {error}"))?;
     promotion_write_all(&mut destination_file, &bytes, "copy destination")?;
-    let mode = match source_expected.state {
-        PromotionExpectedState::File { mode, .. } => mode,
-        PromotionExpectedState::Symlink { .. } => 0o600,
-    };
-    promotion_set_mode(&destination_file, mode, "copy destination")?;
+    promotion_set_mode(&destination_file, expected_mode, "copy destination")?;
     destination_file
         .sync_all()
         .map_err(|error| format!("sync promotion copy destination failed: {error}"))?;
@@ -154,9 +159,6 @@ pub(crate) fn op_promotion_bound_copy_file(req: &Value) -> Result<Value, String>
             "promotion copy destination changed while writing; evidence retained".to_string(),
         );
     }
-    source_parent
-        .sync_all()
-        .map_err(|error| format!("sync promotion copy source parent failed: {error}"))?;
     destination_parent
         .sync_all()
         .map_err(|error| format!("sync promotion copy destination parent failed: {error}"))?;
@@ -186,7 +188,7 @@ pub(crate) fn op_promotion_bound_copy_file(req: &Value) -> Result<Value, String>
         state: PromotionObservedState::File {
             mode: final_descriptor.mode & 0o777,
             size: bytes.len() as u64,
-            sha256: promotion_sha256_hex(&bytes),
+            sha256: actual_sha256,
         },
     };
     Ok(json!({ "result": { "leaf": promotion_leaf_result(&observed) } }))
@@ -240,9 +242,6 @@ pub(crate) fn op_promotion_bound_copy_tree(req: &Value) -> Result<Value, String>
     };
     promotion_copy_tree_contents(&source_root, &destination_root, &mut budget, "", durability)?;
     if durability == CopyDurability::Strict {
-        source_root
-            .sync_all()
-            .map_err(|error| format!("sync promotion tree source failed: {error}"))?;
         destination_root
             .sync_all()
             .map_err(|error| format!("sync promotion tree destination failed: {error}"))?;
@@ -355,11 +354,12 @@ pub(crate) fn op_promotion_bound_clone_tree(req: &Value) -> Result<Value, String
         .get("forceFallback")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-        || req
-            .get("testHook")
-            .and_then(|hook| hook.get("stage"))
-            .and_then(Value::as_str)
-            == Some("promotion-clone-tree-force-fallback");
+        || (std::env::var_os("SELT_CORE_TEST").is_some()
+            && req
+                .get("testHook")
+                .and_then(|hook| hook.get("stage"))
+                .and_then(Value::as_str)
+                == Some("promotion-clone-tree-force-fallback"));
 
     let (_, source_name) = source_components
         .last()
@@ -404,6 +404,14 @@ pub(crate) fn op_promotion_bound_clone_tree(req: &Value) -> Result<Value, String
                     .map_err(|error| format!("stat cloned promotion directory failed: {error}"))?;
                 if !dest_stat.is_dir() || dest_stat.is_symlink() || dest_stat != dest_path_stat {
                     return Err("cloned promotion directory identity mismatch".to_string());
+                }
+                if durability == CopyDurability::Strict {
+                    dest_dir.sync_all().map_err(|error| {
+                        format!("sync cloned promotion directory failed: {error}")
+                    })?;
+                    destination_parent
+                        .sync_all()
+                        .map_err(|error| format!("sync cloned promotion parent failed: {error}"))?;
                 }
                 let identity = PromotionIdentity {
                     dev: dest_stat.dev,
@@ -480,6 +488,9 @@ pub(crate) fn op_promotion_bound_clone_tree(req: &Value) -> Result<Value, String
         dest_dir
             .sync_all()
             .map_err(|error| format!("sync clone destination failed: {error}"))?;
+        destination_parent
+            .sync_all()
+            .map_err(|error| format!("sync clone destination parent failed: {error}"))?;
     }
     let identity = PromotionIdentity {
         dev: dest_stat.dev,

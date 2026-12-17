@@ -104,7 +104,9 @@ fn eval_in_frame(frame: &Frame, js_code: &str) -> (bool, String) {
 }
 
 wrap_app! {
-    pub(crate) struct SeltCefApp;
+    pub(crate) struct SeltCefApp {
+        render_process_handler: RenderProcessHandler,
+    }
 
     impl App {
         fn on_before_command_line_processing(
@@ -127,7 +129,11 @@ wrap_app! {
         }
 
         fn render_process_handler(&self) -> Option<RenderProcessHandler> {
-            Some(SeltRenderProcessHandler::new())
+            Some(self.render_process_handler.clone())
         }
     }
+}
+
+pub(crate) fn create_cef_app() -> App {
+    SeltCefApp::new(SeltRenderProcessHandler::new())
 }

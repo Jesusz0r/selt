@@ -13,7 +13,7 @@ use selt_shared::durable_write::durable_atomic_write;
 use selt_shared::review_hunk::compute_review_hunks;
 use serde::{Deserialize, Serialize};
 
-use crate::candidate_sandbox::sandboxed_candidate_command;
+use crate::candidate_sandbox::sandboxed_candidate_command_strict;
 use crate::verify::{BenchmarkConfig, BenchmarkDirection, detect_test_command};
 use crate::worldline_journal::check_mine_conflicts;
 use crate::worldlines::{WorldlineComparison, WorldlineLabel, WorldlineManager};
@@ -263,8 +263,15 @@ fn run_verify_adapter(cand_root: &Path, opts: &EvidenceEvalOptions) -> VerifyEvi
     let total = opts.verify_runs.clamp(1, 5);
     let run_timeout = std::time::Duration::from_secs(120);
     for _ in 0..total {
-        let mut cmd =
-            sandboxed_candidate_command(cand_root, &program, &args, !opts.sandbox_offline);
+        let Ok(mut cmd) = sandboxed_candidate_command_strict(
+            cand_root,
+            &[],
+            &program,
+            &args,
+            !opts.sandbox_offline,
+        ) else {
+            break;
+        };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -307,11 +314,9 @@ fn run_benchmark_adapter(
     let mut samples = Vec::new();
     let sample_timeout = std::time::Duration::from_secs(30);
     for _ in 0..cfg.samples.clamp(1, 7) {
-        let mut cmd = if sandbox_offline {
-            sandboxed_candidate_command(cand_root, program, args, false)
-        } else {
-            sandboxed_candidate_command(cand_root, program, args, true)
-        };
+        let mut cmd =
+            sandboxed_candidate_command_strict(cand_root, &[], program, args, !sandbox_offline)
+                .ok()?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

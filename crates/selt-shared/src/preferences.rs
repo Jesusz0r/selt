@@ -372,8 +372,12 @@ fn sanitize_recent_files(raw: Option<&Value>) -> Vec<RecentFile> {
         let rel_path = rel_path.trim();
         if project_id.is_empty()
             || project_id.len() > MAX_PROVIDER_ID_LENGTH
+            || project_id.contains('\\')
+            || project_id.contains('\0')
             || rel_path.is_empty()
             || rel_path.len() > MAX_RECENT_PATH_LENGTH
+            || rel_path.contains('\\')
+            || rel_path.contains('\0')
             || rel_path.starts_with('/')
             || rel_path.split('/').any(|seg| seg == "..")
         {
@@ -557,7 +561,10 @@ mod tests {
             ],
             "recentFiles": [
                 {"projectId": "p1", "relPath": "src/main.rs"},
-                {"projectId": "p1", "relPath": "../etc/passwd"}
+                {"projectId": "p1", "relPath": "../etc/passwd"},
+                {"projectId": "p1", "relPath": "src\\..\\secret.txt"},
+                {"projectId": "p1", "relPath": "src/null\0byte.rs"},
+                {"projectId": "p1\0bad", "relPath": "src/a.rs"}
             ],
             "defaultEffort": "HIGH",
             "defaultPermissions": "always",

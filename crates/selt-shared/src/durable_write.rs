@@ -57,7 +57,8 @@ pub fn durable_atomic_write(path: &Path, content: &[u8]) -> Result<(), DurableAt
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
 
         let mut file = opts.open(&temp)?;
         file.write_all(content)?;

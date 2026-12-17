@@ -173,7 +173,7 @@ pub(crate) fn op_apply_state(req: &Value) -> Result<Value, String> {
         let flat = state_entries(&repo, &state_commit)?;
         materialize_state_bound(
             &repo,
-            &state_commit,
+            &flat,
             &target_path,
             &target,
             target_identity,
@@ -256,9 +256,10 @@ pub(crate) fn op_template(req: &Value) -> Result<Value, String> {
             "template alternates",
         )?;
 
+        let flat = state_entries(&store, &state_commit)?;
         materialize_state_bound(
             &store,
-            &state_commit,
+            &flat,
             &target_path,
             &target,
             target_identity,
@@ -267,7 +268,7 @@ pub(crate) fn op_template(req: &Value) -> Result<Value, String> {
             req,
         )?;
 
-        stage_workdir(&template, &state_entries(&store, &state_commit)?)?;
+        stage_workdir(&template, &flat)?;
         let commit = commit_index_if_changed(&template, "selt base")?
             .ok_or("template commit was not written")?;
 

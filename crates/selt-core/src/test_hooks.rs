@@ -133,41 +133,41 @@ mod tests {
 }
 
 #[cfg(test)]
-mod pause_at_hook_tests {
-    use super::*;
-    use crate::test_fixture::TestTempDir;
-    use serde_json::json;
+pub(crate) mod test_env {
     use std::ffi::OsString;
-    use std::fs;
+    use std::sync::{Mutex, MutexGuard};
 
-    /// Serializes the env-mutating tests below: Rust tests share one process,
-    /// so concurrent set/remove of SELT_CORE_TEST would flake them.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Serializes all env-mutating unit tests across the crate: Rust tests
+    /// share one process, so concurrent set/remove of `SELT_CORE_TEST` would
+    /// flake or race them.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Restores the process env on drop so a panic mid-test cannot leak
-    /// SELT_CORE_TEST into other tests.
-    struct EnvGuard {
+    /// Holds `ENV_LOCK` and restores `SELT_CORE_TEST` on drop so a panic
+    /// mid-test cannot leak env state into other tests.
+    pub(crate) struct TestEnvGuard {
+        _lock: MutexGuard<'static, ()>,
         prior: Option<OsString>,
     }
 
-    impl EnvGuard {
-        fn set() -> Self {
+    impl TestEnvGuard {
+        pub(crate) fn set() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let prior = std::env::var_os("SELT_CORE_TEST");
-            // SAFETY: ENV_LOCK serializes these tests against each other, and
-            // no other test in this binary touches this variable.
+            // SAFETY: ENV_LOCK serializes all tests that touch SELT_CORE_TEST.
             unsafe { std::env::set_var("SELT_CORE_TEST", "1") };
-            Self { prior }
+            Self { _lock: lock, prior }
         }
 
-        fn cleared() -> Self {
+        pub(crate) fn cleared() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let prior = std::env::var_os("SELT_CORE_TEST");
             // SAFETY: see set().
             unsafe { std::env::remove_var("SELT_CORE_TEST") };
-            Self { prior }
+            Self { _lock: lock, prior }
         }
     }
 
-    impl Drop for EnvGuard {
+    impl Drop for TestEnvGuard {
         fn drop(&mut self) {
             // SAFETY: see set().
             unsafe {
@@ -179,6 +179,15 @@ mod pause_at_hook_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod pause_at_hook_tests {
+    use super::test_env::TestEnvGuard;
+    use super::*;
+    use crate::test_fixture::TestTempDir;
+    use serde_json::json;
+    use std::fs;
 
     struct Fixture(TestTempDir);
 
@@ -190,10 +199,7 @@ mod pause_at_hook_tests {
 
     #[test]
     fn hook_payload_is_ignored_without_the_test_env() {
-        let _lock = ENV_LOCK
-            .lock()
-            .expect("hook test env lock is never poisoned");
-        let _env = EnvGuard::cleared();
+        let _env = TestEnvGuard::cleared();
         let dir = TestTempDir::new("capture-hook-missing");
         let marker = dir.join("must-not-exist.ready");
         let req = json!({ "hooks": { "probe": {
@@ -206,10 +212,7 @@ mod pause_at_hook_tests {
 
     #[test]
     fn relative_hook_paths_are_rejected_before_any_write() {
-        let _lock = ENV_LOCK
-            .lock()
-            .expect("hook test env lock is never poisoned");
-        let _env = EnvGuard::set();
+        let _env = TestEnvGuard::set();
         let req = json!({ "hooks": { "probe": {
             "readyPath": "relative-ready",
             "releasePath": "relative-release",
@@ -220,10 +223,7 @@ mod pause_at_hook_tests {
 
     #[test]
     fn absolute_hook_paths_pause_and_release() {
-        let _lock = ENV_LOCK
-            .lock()
-            .expect("hook test env lock is never poisoned");
-        let _env = EnvGuard::set();
+        let _env = TestEnvGuard::set();
         let root = Fixture::named("absolute");
         let ready = root.0.join("ready");
         let release = root.0.join("release");

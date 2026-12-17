@@ -6,7 +6,7 @@ use selt_shared::commands::{COMMAND_DEFINITIONS, default_shortcuts};
 use selt_shared::preferences::AppPreferences;
 use selt_terminal::state::TerminalTabKind;
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActiveModal, ActivePane, AppState};
 use crate::menu::matches_chord;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -305,8 +305,11 @@ pub(crate) fn dispatch_custom_shortcuts(
     if state.palette.open {
         return false;
     }
-    if state.settings_open || state.attention_open {
-        let allowed = if state.settings_open {
+    if matches!(
+        state.active_modal,
+        ActiveModal::Settings | ActiveModal::Attention
+    ) {
+        let allowed = if state.active_modal == ActiveModal::Settings {
             "open-settings"
         } else {
             "attention"

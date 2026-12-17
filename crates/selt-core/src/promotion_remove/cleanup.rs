@@ -429,11 +429,16 @@ pub(crate) fn create_promotion_quarantine_container(
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
     )
     .map_err(|error| format!("open promotion cleanup grandparent failed: {error}"))?;
-    let lock_result = unsafe { libc::flock(grandparent.as_raw_fd(), libc::LOCK_EX) };
-    if lock_result == -1 {
+    loop {
+        if unsafe { libc::flock(grandparent.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
         return Err(format!(
-            "lock promotion cleanup quarantine admission failed: {}",
-            io::Error::last_os_error()
+            "lock promotion cleanup quarantine admission failed: {error}"
         ));
     }
     let usage = promotion_quarantine_usage(&grandparent)?;

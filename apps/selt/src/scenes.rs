@@ -14,7 +14,7 @@ use selt_runtime::worldlines::{
 };
 use serde_json::Map;
 
-use crate::app::AppState;
+use crate::app::{AppState, RightPane};
 
 impl AppState {
     pub(crate) fn seed_preview_scene(&mut self) {
@@ -25,13 +25,13 @@ impl AppState {
             "http://localhost:3000/dashboard",
             "Selt Demo Preview",
         );
-        self.show_preview = true;
+        self.set_right_pane(RightPane::Preview);
         let _ = self.sync_preview_pixels();
     }
 
     pub(crate) fn seed_workspace_scene(&mut self) {
         self.show_explorer = true;
-        self.show_editor = true;
+        self.set_right_pane(RightPane::Editor);
         self.workspace
             .seed_demo_project("selt-demo", PathBuf::from("~/projects/selt-demo"));
         let key = crate::terminal_chooser::active_roster_key(self);
@@ -99,9 +99,8 @@ impl AppState {
 
     pub(crate) fn seed_launch_workspace_scene(&mut self) {
         self.show_explorer = true;
-        self.show_editor = true;
+        self.set_right_pane(RightPane::Editor);
         self.show_terminal = true;
-        self.show_preview = false;
         self.split_ratio = 0.47;
         self.workspace
             .seed_demo_project("api-service", PathBuf::from("~/projects/api-service"));

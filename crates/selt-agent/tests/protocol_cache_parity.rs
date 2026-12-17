@@ -394,8 +394,8 @@ fn completions_preserves_user_text_with_tool_results_and_google_thought_signatur
         prompt_cache_breakpoints: false,
     });
     let wire_msgs = body["messages"].as_array().unwrap();
-    // Assistant message replays reasoning_content + thought_signature.
-    assert_eq!(wire_msgs[1]["reasoning_content"], "plan");
+    // Google Gemini OpenAI-compat rejects reasoning_content, so it is omitted while preserving thought_signature.
+    assert!(wire_msgs[1].get("reasoning_content").is_none());
     assert_eq!(
         wire_msgs[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
         "ts_a"
@@ -404,10 +404,7 @@ fn completions_preserves_user_text_with_tool_results_and_google_thought_signatur
     assert_eq!(wire_msgs[2]["role"], "tool");
     assert_eq!(wire_msgs[3]["role"], "user");
     assert_eq!(wire_msgs[3]["content"], "[meter] turn 1");
-    assert_eq!(
-        body["extra_body"]["google"]["thinking_config"]["thinking_level"],
-        "high"
-    );
+    assert_eq!(body["google"]["thinking_config"]["thinking_level"], "high");
 }
 
 #[test]
@@ -499,7 +496,7 @@ fn provider_headers_effort_clamp_up_and_truncated_stream_detection_match_v0180()
     assert!(!zen_goog.contains_key("x-api-key"));
     assert!(!zen_goog.contains_key("anthropic-version"));
 
-    // xAI Responses omits x-grok-conv-id; Completions includes it.
+    // xAI sends x-grok-conv-id on both Responses and Completions.
     let xai_resp = provider_headers(
         ProviderId::Xai,
         "xai-tok",
@@ -509,7 +506,10 @@ fn provider_headers_effort_clamp_up_and_truncated_stream_detection_match_v0180()
             ..Default::default()
         },
     );
-    assert!(!xai_resp.contains_key("x-grok-conv-id"));
+    assert_eq!(
+        xai_resp.get("x-grok-conv-id").map(String::as_str),
+        Some("conv-1")
+    );
     let xai_comp = provider_headers(
         ProviderId::Xai,
         "xai-tok",
@@ -701,6 +701,13 @@ fn ureq_client_handles_http_400_cache_and_effort_fallbacks_and_codex_turn_state(
         role: MessageRole::User,
         content: json!("hi"),
     }];
+    let codex_cache_id = selt_agent::cache_policy::CacheIdentity {
+        key: "tc1_codex_main".into(),
+        role: CacheRole::Main,
+        provider: ProviderId::OpenAiCodex,
+        protocol: ProviderProtocol::OpenAiCodexResponses,
+        route: "codex-main".into(),
+    };
     let params = TurnRequestParams {
         provider: ProviderId::OpenAiCodex,
         protocol: ProviderProtocol::OpenAiCodexResponses,
@@ -714,11 +721,11 @@ fn ureq_client_handles_http_400_cache_and_effort_fallbacks_and_codex_turn_state(
         session_id: "sess-codex",
         include_anthropic_web_search: false,
         read_only: false,
-        cache_identity: None,
+        cache_identity: Some(&codex_cache_id),
         anthropic_cache_markers: false,
         prompt_cache_key: false,
         prompt_cache_options: true,
-        prompt_cache_breakpoints: false,
+        prompt_cache_breakpoints: true,
     };
 
     let r1 = client.stream_turn(&params, &cancel, &mut |_| {}).unwrap();

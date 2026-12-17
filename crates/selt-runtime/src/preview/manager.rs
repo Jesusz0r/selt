@@ -19,10 +19,11 @@ use selt_shared::web_preview::{
 };
 
 use crate::preview::codec::{crop_rgba, encode_jpeg, encode_png};
-use crate::preview::sidecar::BrowserEngineProcess;
+use crate::preview::sidecar::{BrowserEngineProcess, SidecarRecv};
 use crate::terminal::WakeCallback;
 
 const MAX_TEMP_IMAGES: usize = 64;
+const MAX_PENDING_DOM_ENTRIES: usize = 64;
 const DEFAULT_SIDECAR_WAIT: Duration = Duration::from_secs(12);
 static NEXT_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -82,7 +83,8 @@ pub struct WebPreviewManager {
     last_active_by_project: HashMap<String, String>,
     process: Option<BrowserEngineProcess>,
     waker: Option<WakeCallback>,
-    pending_dom: HashMap<String, (bool, Option<serde_json::Value>, Option<String>)>,
+    pending_dom: HashMap<String, (String, bool, Option<serde_json::Value>, Option<String>)>,
+    pending_dom_order: VecDeque<String>,
     temp_dir: PathBuf,
     cache_dir: PathBuf,
     temp_images: VecDeque<PathBuf>,
@@ -92,6 +94,7 @@ pub struct WebPreviewManager {
     last_desktop_resize: Option<(String, u32, u32, u32)>,
     last_hover: Option<(String, i32, i32, bool, Instant)>,
     mapped_readers: HashMap<String, MappedFrameReader>,
+    mapped_paths_by_session: HashMap<String, Vec<String>>,
 }
 
 impl Default for WebPreviewManager {
@@ -124,6 +127,7 @@ impl WebPreviewManager {
             process: None,
             waker: None,
             pending_dom: HashMap::new(),
+            pending_dom_order: VecDeque::new(),
             temp_dir: dir,
             cache_dir,
             temp_images: VecDeque::new(),
@@ -133,6 +137,7 @@ impl WebPreviewManager {
             last_desktop_resize: None,
             last_hover: None,
             mapped_readers: HashMap::new(),
+            mapped_paths_by_session: HashMap::new(),
         }
     }
 
@@ -679,21 +684,52 @@ impl WebPreviewManager {
     }
 
     pub fn close_preview(&mut self, idx: usize) {
+        self.remove_session_at(idx, true);
+    }
+
+    fn remove_session_at(&mut self, idx: usize, notify_sidecar: bool) {
         if idx >= self.sessions.len() {
             return;
         }
         let removed = self.sessions.remove(idx);
-        let removed_project = removed.state.project_id.clone();
-        self.desktop_logical_sizes.remove(&removed.state.preview_id);
-        if let Some(proc) = self.process.as_mut() {
+        let removed_id = removed.state.preview_id;
+        let removed_project = removed.state.project_id;
+        self.desktop_logical_sizes.remove(&removed_id);
+        if let Some(paths) = self.mapped_paths_by_session.remove(&removed_id) {
+            for path in paths {
+                self.mapped_readers.remove(&path);
+            }
+        }
+        self.pending_dom
+            .retain(|_, (pid, _, _, _)| pid != &removed_id);
+        self.pending_dom_order
+            .retain(|req_id| self.pending_dom.contains_key(req_id));
+        if self
+            .last_desktop_resize
+            .as_ref()
+            .is_some_and(|(pid, _, _, _)| pid == &removed_id)
+        {
+            self.last_desktop_resize = None;
+        }
+        if self
+            .last_hover
+            .as_ref()
+            .is_some_and(|(pid, _, _, _, _)| pid == &removed_id)
+        {
+            self.last_hover = None;
+        }
+        if notify_sidecar && let Some(proc) = self.process.as_mut() {
             let _ = proc.send(&BrowserEngineCommand::CloseSession {
-                preview_id: removed.state.preview_id,
+                preview_id: removed_id,
             });
         }
         if self.sessions.is_empty() {
             self.active = None;
             self.last_active_by_project.clear();
             self.mapped_readers.clear();
+            self.mapped_paths_by_session.clear();
+            self.pending_dom.clear();
+            self.pending_dom_order.clear();
             // Tear down sidecar cleanly when no preview remains open.
             self.process.take();
         } else {
@@ -730,6 +766,14 @@ impl WebPreviewManager {
                 self.last_active_by_project.remove(&self.active_project_key);
             }
         }
+    }
+
+    fn reset_dead_sidecar(&mut self) {
+        self.process.take();
+        self.mapped_readers.clear();
+        self.mapped_paths_by_session.clear();
+        self.pending_dom.clear();
+        self.pending_dom_order.clear();
     }
 
     pub fn set_region_selection(&mut self, preview_id: &str, rect: WebPreviewRect) {
@@ -877,10 +921,13 @@ impl WebPreviewManager {
     }
 
     pub fn poll_detailed(&mut self) -> PreviewPollOutcome {
-        let events = match self.process.as_mut() {
+        let (events, disconnected) = match self.process.as_mut() {
             Some(proc) => proc.drain_events(),
             None => return PreviewPollOutcome::default(),
         };
+        if disconnected {
+            self.reset_dead_sidecar();
+        }
         if events.is_empty() {
             return PreviewPollOutcome::default();
         }
@@ -976,13 +1023,17 @@ impl WebPreviewManager {
 
         let deadline = Instant::now() + DEFAULT_SIDECAR_WAIT;
         while Instant::now() < deadline {
-            self.pump_once(Duration::from_millis(25));
-            if let Some((ok, data, error)) = self.pending_dom.remove(&req_id) {
+            let connected = self.pump_once(Duration::from_millis(25));
+            if let Some((_, ok, data, error)) = self.pending_dom.remove(&req_id) {
+                self.pending_dom_order.retain(|id| id != &req_id);
                 return if ok {
                     Ok(data.unwrap_or(serde_json::Value::Null))
                 } else {
                     Err(error.unwrap_or_else(|| "DOM action failed".to_string()))
                 };
+            }
+            if !connected {
+                return Err("Browser engine sidecar exited unexpectedly".to_string());
             }
         }
         Err("Timed out waiting for preview DOM action".to_string())
@@ -1412,6 +1463,7 @@ impl WebPreviewManager {
 
     fn ensure_sidecar(&mut self) -> Result<(), String> {
         if !self.is_sidecar_running() {
+            self.reset_dead_sidecar();
             let proc =
                 BrowserEngineProcess::spawn(self.waker.clone(), Some(self.cache_dir.as_path()))?;
             self.process = Some(proc);
@@ -1420,38 +1472,62 @@ impl WebPreviewManager {
     }
 
     fn send_cmd(&mut self, cmd: &BrowserEngineCommand) -> Result<(), String> {
-        let proc = self
-            .process
-            .as_mut()
-            .ok_or_else(|| "Browser engine is not running".to_string())?;
-        proc.send(cmd)
+        let Some(proc) = self.process.as_mut() else {
+            return Err("Browser engine is not running".to_string());
+        };
+        let res = proc.send(cmd);
+        if res.is_err() && !proc.is_alive() {
+            self.reset_dead_sidecar();
+        }
+        res
     }
 
-    fn pump_once(&mut self, timeout: Duration) {
+    fn pump_once(&mut self, timeout: Duration) -> bool {
         let mut drained = Vec::new();
+        let mut disconnected;
         if let Some(proc) = self.process.as_mut() {
-            drained.extend(proc.drain_events());
-            if drained.is_empty()
-                && let Some(ev) = proc.recv_timeout(timeout)
-            {
-                drained.push(ev);
-                drained.extend(proc.drain_events());
+            let (evs, disc) = proc.drain_events();
+            drained.extend(evs);
+            disconnected = disc;
+            if drained.is_empty() && !disconnected {
+                match proc.recv_timeout(timeout) {
+                    SidecarRecv::Event(ev) => {
+                        drained.push(ev);
+                        let (more, disc2) = proc.drain_events();
+                        drained.extend(more);
+                        disconnected = disc2;
+                    }
+                    SidecarRecv::Timeout => {}
+                    SidecarRecv::Disconnected => {
+                        disconnected = true;
+                    }
+                }
             }
+        } else {
+            return false;
         }
         for ev in drained {
             self.apply_event(ev);
         }
+        if disconnected {
+            self.reset_dead_sidecar();
+            return false;
+        }
+        true
     }
 
     fn wait_until_settled(&mut self, preview_id: &str, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            self.pump_once(Duration::from_millis(20));
+            let connected = self.pump_once(Duration::from_millis(20));
             if let Some(s) = self.session_by_id(preview_id)
                 && !s.state.loading
                 && !s.awaiting_nav_frame
                 && s.frame.is_some()
             {
+                return;
+            }
+            if !connected {
                 return;
             }
         }
@@ -1460,12 +1536,15 @@ impl WebPreviewManager {
     fn wait_for_frame_size(&mut self, preview_id: &str, w: u32, h: u32, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            self.pump_once(Duration::from_millis(20));
+            let connected = self.pump_once(Duration::from_millis(20));
             if let Some(s) = self.session_by_id(preview_id)
                 && s.frame
                     .as_ref()
                     .is_some_and(|f| f.width == w && f.height == h)
             {
+                return;
+            }
+            if !connected {
                 return;
             }
         }
@@ -1567,6 +1646,26 @@ impl WebPreviewManager {
                 if expected == 0 {
                     return;
                 }
+                if self.session_by_id(&preview_id).is_none() {
+                    return;
+                }
+                let slot_paths = self
+                    .mapped_paths_by_session
+                    .entry(preview_id.clone())
+                    .or_default();
+                if let Some(pos) = slot_paths.iter().position(|p| p == &path) {
+                    // Keep the most recently used slot at the back so eviction drops the oldest slot.
+                    if pos + 1 < slot_paths.len() {
+                        let existing = slot_paths.remove(pos);
+                        slot_paths.push(existing);
+                    }
+                } else {
+                    slot_paths.push(path.clone());
+                    while slot_paths.len() > 2 {
+                        let evicted = slot_paths.remove(0);
+                        self.mapped_readers.remove(&evicted);
+                    }
+                }
                 if !self.mapped_readers.contains_key(&path)
                     && let Ok(reader) =
                         MappedFrameReader::open(std::path::Path::new(&path), expected)
@@ -1618,6 +1717,9 @@ impl WebPreviewManager {
                     }
                 } else {
                     self.mapped_readers.remove(&path);
+                    if let Some(paths) = self.mapped_paths_by_session.get_mut(&preview_id) {
+                        paths.retain(|p| p != &path);
+                    }
                     if let Ok(rgba) = std::fs::read(&path)
                         && rgba.len() >= expected
                         && let Some(s) = self.session_mut(&preview_id)
@@ -1667,17 +1769,42 @@ impl WebPreviewManager {
             }
             BrowserEngineEvent::DomActionResult {
                 request_id,
+                preview_id,
                 ok,
                 data,
                 error,
-                ..
             } => {
-                self.pending_dom.insert(request_id, (ok, data, error));
+                if self
+                    .pending_dom
+                    .insert(request_id.clone(), (preview_id, ok, data, error))
+                    .is_none()
+                {
+                    self.pending_dom_order.push_back(request_id);
+                }
+                while self.pending_dom.len() > MAX_PENDING_DOM_ENTRIES {
+                    let Some(oldest) = self.pending_dom_order.pop_front() else {
+                        break;
+                    };
+                    self.pending_dom.remove(&oldest);
+                }
             }
             BrowserEngineEvent::SessionClosed { preview_id } => {
-                self.sessions.retain(|s| s.state.preview_id != preview_id);
-                if self.sessions.is_empty() {
-                    self.active = None;
+                if let Some(idx) = self
+                    .sessions
+                    .iter()
+                    .position(|s| s.state.preview_id == preview_id)
+                {
+                    self.remove_session_at(idx, false);
+                } else {
+                    if let Some(paths) = self.mapped_paths_by_session.remove(&preview_id) {
+                        for path in paths {
+                            self.mapped_readers.remove(&path);
+                        }
+                    }
+                    self.pending_dom
+                        .retain(|_, (pid, _, _, _)| pid != &preview_id);
+                    self.pending_dom_order
+                        .retain(|req_id| self.pending_dom.contains_key(req_id));
                 }
             }
             BrowserEngineEvent::Fault {
@@ -1766,5 +1893,139 @@ fn push_bounded(buf: &mut Vec<String>, line: String, cap: usize) {
     if buf.len() > cap {
         let excess = buf.len() - cap;
         buf.drain(0..excess);
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn make_session(preview_id: &str, project_id: &str) -> PreviewSession {
+        PreviewSession {
+            state: WebPreviewState {
+                preview_id: preview_id.to_string(),
+                project_id: project_id.to_string(),
+                url: "http://127.0.0.1:3000/".to_string(),
+                title: "Test".to_string(),
+                viewport: WebPreviewViewport::Desktop,
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+                inspect: false,
+                persistent: false,
+                error_count: 0,
+                handoff: None,
+            },
+            errors: Vec::new(),
+            console_logs: Vec::new(),
+            network_logs: Vec::new(),
+            picked: None,
+            frame: None,
+            frame_generation: 0,
+            awaiting_nav_frame: false,
+        }
+    }
+
+    #[test]
+    fn double_buffered_shm_slots_stay_warm_and_clean_both_on_close() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-preview-shm-unit-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let slot0 = dir.join("preview-1.0.rgba");
+        let slot1 = dir.join("preview-1.1.rgba");
+        let slot2 = dir.join("preview-1.2.rgba");
+        let frame_a = vec![0xAAu8; 4 * 4 * 4];
+        let frame_b = vec![0xBBu8; 4 * 4 * 4];
+        let frame_c = vec![0xCCu8; 4 * 4 * 4];
+        std::fs::write(&slot0, &frame_a).unwrap();
+        std::fs::write(&slot1, &frame_b).unwrap();
+        std::fs::write(&slot2, &frame_c).unwrap();
+
+        let slot0_str = slot0.to_string_lossy().into_owned();
+        let slot1_str = slot1.to_string_lossy().into_owned();
+        let slot2_str = slot2.to_string_lossy().into_owned();
+
+        let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+        // Keep a second session alive so closing preview-1 exercises per-session cleanup
+        // rather than the all-sessions-empty clear path.
+        mgr.sessions.push(make_session("preview-1", "proj-1"));
+        mgr.sessions.push(make_session("preview-2", "proj-1"));
+
+        // Alternate slot 0 and slot 1 frames multiple times; both readers must remain mapped.
+        for _ in 0..4 {
+            mgr.apply_event(BrowserEngineEvent::FrameFile {
+                preview_id: "preview-1".to_string(),
+                width: 4,
+                height: 4,
+                path: slot0_str.clone(),
+                dirty_rects: Vec::new(),
+            });
+            assert_eq!(mgr.latest_frame("preview-1").unwrap().rgba[0], 0xAA);
+
+            mgr.apply_event(BrowserEngineEvent::FrameFile {
+                preview_id: "preview-1".to_string(),
+                width: 4,
+                height: 4,
+                path: slot1_str.clone(),
+                dirty_rects: Vec::new(),
+            });
+            assert_eq!(mgr.latest_frame("preview-1").unwrap().rgba[0], 0xBB);
+            assert!(mgr.mapped_readers.contains_key(&slot0_str));
+            assert!(mgr.mapped_readers.contains_key(&slot1_str));
+            assert_eq!(mgr.mapped_readers.len(), 2);
+            assert_eq!(
+                mgr.mapped_paths_by_session.get("preview-1").map(Vec::len),
+                Some(2)
+            );
+        }
+
+        // A 3rd distinct slot path evicts only the oldest slot (slot0), capping at 2.
+        mgr.apply_event(BrowserEngineEvent::FrameFile {
+            preview_id: "preview-1".to_string(),
+            width: 4,
+            height: 4,
+            path: slot2_str.clone(),
+            dirty_rects: Vec::new(),
+        });
+        assert!(!mgr.mapped_readers.contains_key(&slot0_str));
+        assert!(mgr.mapped_readers.contains_key(&slot1_str));
+        assert!(mgr.mapped_readers.contains_key(&slot2_str));
+        assert_eq!(mgr.mapped_readers.len(), 2);
+
+        // Closing preview-1 removes both active slot readers while preview-2 stays open.
+        mgr.remove_session_at(0, false);
+        assert!(mgr.mapped_readers.is_empty());
+        assert!(!mgr.mapped_paths_by_session.contains_key("preview-1"));
+        assert_eq!(mgr.sessions.len(), 1);
+
+        // SessionClosed for an already-removed session also clears all tracked slot readers.
+        let orphan0 = dir.join("preview-orphan.0.rgba");
+        let orphan1 = dir.join("preview-orphan.1.rgba");
+        std::fs::write(&orphan0, &frame_a).unwrap();
+        std::fs::write(&orphan1, &frame_b).unwrap();
+        let o0 = orphan0.to_string_lossy().into_owned();
+        let o1 = orphan1.to_string_lossy().into_owned();
+        mgr.mapped_readers.insert(
+            o0.clone(),
+            MappedFrameReader::open(&orphan0, frame_a.len()).unwrap(),
+        );
+        mgr.mapped_readers.insert(
+            o1.clone(),
+            MappedFrameReader::open(&orphan1, frame_b.len()).unwrap(),
+        );
+        mgr.mapped_paths_by_session
+            .insert("preview-orphan".to_string(), vec![o0.clone(), o1.clone()]);
+        mgr.apply_event(BrowserEngineEvent::SessionClosed {
+            preview_id: "preview-orphan".to_string(),
+        });
+        assert!(!mgr.mapped_readers.contains_key(&o0));
+        assert!(!mgr.mapped_readers.contains_key(&o1));
+        assert!(!mgr.mapped_paths_by_session.contains_key("preview-orphan"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

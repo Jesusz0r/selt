@@ -3,9 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use selt_shared::durable_write::durable_atomic_write;
 use selt_shared::fsync::sync_parent_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,8 +17,15 @@ use crate::hash::{sha256_hex, stable_json};
 pub const MAX_SESSION_SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SESSION_RECORD_BYTES: usize = 1024 * 1024;
 pub const MAX_SESSION_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SESSION_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const IMAGE_BLOB_SPILL_BYTES: usize = 128 * 1024;
+const MAX_SESSION_BLOB_ENCODED_BYTES: usize = (MAX_SESSION_IMAGE_BYTES * 4) / 3 + 16;
 pub const ACTIVE_NAME: &str = "session.jsonl";
 pub const CURRENT_DIR: &str = "current";
+pub const IMAGES_DIR: &str = "images";
+pub const BLOBS_DIR: &str = "blobs";
+pub const ORPHAN_TOOL_RESULT_ERROR: &str =
+    "error: interrupted before tool execution completed; outcome unknown (not replayed on resume)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -222,8 +231,251 @@ impl SessionBundle {
         self.bundle_dir.join(CURRENT_DIR)
     }
 
+    pub fn images_dir(&self) -> PathBuf {
+        self.bundle_dir.join(IMAGES_DIR)
+    }
+
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.bundle_dir.join(BLOBS_DIR)
+    }
+
     pub fn active_file(&self) -> PathBuf {
         self.current_dir().join(ACTIVE_NAME)
+    }
+
+    fn spill_large_base64_images_in_record(
+        &self,
+        record: &StoredSessionRecord,
+    ) -> Result<Option<StoredSessionRecord>, String> {
+        let mut cloned = match record {
+            StoredSessionRecord::Message { message, .. }
+                if message_has_large_base64_image(message) =>
+            {
+                record.clone()
+            }
+            StoredSessionRecord::Revision {
+                revision:
+                    SessionRevisionKind::Truncate {
+                        message: Some(message),
+                        ..
+                    },
+                ..
+            }
+            | StoredSessionRecord::Revision {
+                revision: SessionRevisionKind::Summarize { message, .. },
+                ..
+            } if message_has_large_base64_image(message) => record.clone(),
+            _ => return Ok(None),
+        };
+        match &mut cloned {
+            StoredSessionRecord::Message { message, .. }
+            | StoredSessionRecord::Revision {
+                revision:
+                    SessionRevisionKind::Truncate {
+                        message: Some(message),
+                        ..
+                    },
+                ..
+            }
+            | StoredSessionRecord::Revision {
+                revision: SessionRevisionKind::Summarize { message, .. },
+                ..
+            } => {
+                self.spill_message_image_blobs(message)?;
+            }
+            _ => {}
+        }
+        Ok(Some(cloned))
+    }
+
+    fn spill_message_image_blobs(&self, msg: &mut ReplayMessage) -> Result<(), String> {
+        let ReplayContent::Blocks(blocks) = &mut msg.content else {
+            return Ok(());
+        };
+        for block in blocks.iter_mut() {
+            let ty = block
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if ty == "image" {
+                self.spill_single_image_blob(block)?;
+            } else if ty == "tool_result"
+                && let Some(items) = block.get_mut("content").and_then(Value::as_array_mut)
+            {
+                for item in items.iter_mut() {
+                    if item.get("type").and_then(Value::as_str) == Some("image") {
+                        self.spill_single_image_blob(item)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn spill_single_image_blob(&self, block: &mut Value) -> Result<(), String> {
+        let Some(source) = block.get("source").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        if source.get("type").and_then(Value::as_str) != Some("base64") {
+            return Ok(());
+        }
+        let Some(data) = source.get("data").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        if data.len() <= IMAGE_BLOB_SPILL_BYTES {
+            return Ok(());
+        }
+        if data.len() > MAX_SESSION_BLOB_ENCODED_BYTES {
+            return Err(format!(
+                "image base64 payload size {} bytes exceeds session blob limit ({MAX_SESSION_BLOB_ENCODED_BYTES} bytes)",
+                data.len()
+            ));
+        }
+        let media_type = source
+            .get("media_type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let raw_bytes = data.as_bytes();
+        let raw_len = raw_bytes.len();
+        let hash = sha256_hex(raw_bytes);
+        let file_name = format!("{hash}.bin");
+        let rel_path = format!("{BLOBS_DIR}/{file_name}");
+        let dir = self.blobs_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("failed to create session blobs dir: {e}"))?;
+        let abs_path = dir.join(&file_name);
+        if !abs_path.exists() {
+            durable_atomic_write(&abs_path, raw_bytes)
+                .map_err(|e| format!("failed to write session blob {}: {e}", abs_path.display()))?;
+        }
+        if let Some(obj) = block.as_object_mut() {
+            obj.insert(
+                "source".to_string(),
+                json!({
+                    "type": "blob_ref",
+                    "media_type": media_type,
+                    "blob": rel_path,
+                    "bytes": raw_len,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    fn rehydrate_message_blobs(&self, msg: &mut ReplayMessage) {
+        let ReplayContent::Blocks(blocks) = &mut msg.content else {
+            return;
+        };
+        for block in blocks.iter_mut() {
+            self.rehydrate_block_blobs(block);
+        }
+    }
+
+    fn rehydrate_block_blobs(&self, block: &mut Value) {
+        let ty = block
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if ty == "image" {
+            rehydrate_single_image_blob(block, &self.bundle_dir);
+        } else if ty == "tool_result"
+            && let Some(items) = block.get_mut("content").and_then(Value::as_array_mut)
+        {
+            for item in items.iter_mut() {
+                if item.get("type").and_then(Value::as_str) == Some("image") {
+                    rehydrate_single_image_blob(item, &self.bundle_dir);
+                }
+            }
+        }
+    }
+
+    /// Persist inline base64 image blocks (top-level or nested inside `tool_result.content`)
+    /// into `<bundle_dir>/images/<sha256>.<ext>` and rewrite them as compact file refs so
+    /// session JSONL records stay well under `MAX_SESSION_RECORD_BYTES`.
+    pub fn externalize_message_images(&self, msg: &mut ReplayMessage) -> Result<(), String> {
+        let ReplayContent::Blocks(blocks) = &mut msg.content else {
+            return Ok(());
+        };
+        for block in blocks.iter_mut() {
+            let ty = block
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if ty == "image" {
+                self.externalize_image_block(block)?;
+            } else if ty == "tool_result"
+                && let Some(items) = block.get_mut("content").and_then(Value::as_array_mut)
+            {
+                for item in items.iter_mut() {
+                    if item.get("type").and_then(Value::as_str) == Some("image") {
+                        self.externalize_image_block(item)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn externalize_image_block(&self, block: &mut Value) -> Result<(), String> {
+        let Some(source) = block.get("source").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        if source.get("type").and_then(Value::as_str) != Some("base64") {
+            return Ok(());
+        }
+        let Some(media_type) = source
+            .get("media_type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
+            return Ok(());
+        };
+        let Some(data) = source
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| format!("failed to decode inline image base64: {e}"))?;
+        if raw.is_empty() || raw.len() > MAX_SESSION_IMAGE_BYTES {
+            return Err(format!(
+                "image payload size {} bytes exceeds session image limit",
+                raw.len()
+            ));
+        }
+        let hash = sha256_hex(&raw);
+        let ext = image_extension_for_mime(&media_type);
+        let file_name = format!("{hash}.{ext}");
+        let rel_path = format!("{IMAGES_DIR}/{file_name}");
+        let dir = self.images_dir();
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create session images dir: {e}"))?;
+        let abs_path = dir.join(&file_name);
+        if !abs_path.exists() {
+            durable_atomic_write(&abs_path, &raw).map_err(|e| {
+                format!("failed to write session image {}: {e}", abs_path.display())
+            })?;
+        }
+        if let Some(obj) = block.as_object_mut() {
+            obj.insert(
+                "source".to_string(),
+                json!({
+                    "type": "file",
+                    "media_type": media_type,
+                    "path": rel_path,
+                    "bytes": raw.len(),
+                }),
+            );
+        }
+        Ok(())
     }
 
     /// List existing `part-*.jsonl` segments sorted numerically, followed by `session.jsonl` if present.
@@ -263,7 +515,9 @@ impl SessionBundle {
 
     /// Append one JSONL record to `current/session.jsonl`, rotating to `part-NNNNNN.jsonl` when needed.
     pub fn append_record(&self, record: &StoredSessionRecord) -> Result<(), String> {
-        let mut line = serde_json::to_string(record)
+        let spilled = self.spill_large_base64_images_in_record(record)?;
+        let effective = spilled.as_ref().unwrap_or(record);
+        let mut line = serde_json::to_string(effective)
             .map_err(|e| format!("failed to encode session record: {e}"))?;
         line.push('\n');
         if line.len() > MAX_SESSION_RECORD_BYTES {
@@ -279,16 +533,24 @@ impl SessionBundle {
         }
 
         let active = self.active_file();
-        if let Ok(meta) = fs::metadata(&active)
-            && meta.len() > 0
-            && meta.len().saturating_add(line.len() as u64) > self.max_segment_bytes
-        {
-            let next_part = self.next_part_number()?;
-            let part_path = cur.join(part_file_name(next_part));
-            fs::rename(&active, &part_path)
-                .map_err(|e| format!("failed to rotate session segment: {e}"))?;
-            sync_parent_dir(&part_path)
-                .map_err(|e| format!("failed to sync rotated segment: {e}"))?;
+        let mut created_or_rotated = false;
+        match fs::metadata(&active) {
+            Ok(meta) => {
+                if meta.len() > 0
+                    && meta.len().saturating_add(line.len() as u64) > self.max_segment_bytes
+                {
+                    let next_part = self.next_part_number()?;
+                    let part_path = cur.join(part_file_name(next_part));
+                    fs::rename(&active, &part_path)
+                        .map_err(|e| format!("failed to rotate session segment: {e}"))?;
+                    sync_parent_dir(&part_path)
+                        .map_err(|e| format!("failed to sync rotated segment: {e}"))?;
+                    created_or_rotated = true;
+                }
+            }
+            Err(_) => {
+                created_or_rotated = true;
+            }
         }
 
         let mut file = OpenOptions::new()
@@ -299,7 +561,9 @@ impl SessionBundle {
         file.write_all(line.as_bytes())
             .and_then(|_| file.sync_data())
             .map_err(|e| format!("failed to write session record: {e}"))?;
-        sync_parent_dir(&active).map_err(|e| format!("failed to sync session dir: {e}"))?;
+        if created_or_rotated {
+            sync_parent_dir(&active).map_err(|e| format!("failed to sync session dir: {e}"))?;
+        }
         Ok(())
     }
 
@@ -317,25 +581,47 @@ impl SessionBundle {
         Ok(max_n + 1)
     }
 
-    /// Replay ordered segments (up to `through_seq` if provided) and synthesize error results
-    /// for any trailing unanswered assistant `tool_use` blocks without replaying them.
     /// Fast read of the highest `storageSeq` persisted on disk (0 if no segments exist).
+    /// Seeks to the trailing 64 KiB of the newest segment before falling back to a full scan.
     pub fn last_storage_seq(&self) -> Result<u64, String> {
+        const TAIL_WINDOW_BYTES: u64 = 65_536;
         let segments = self.list_segments()?;
-        let Some(last_seg) = segments.last() else {
-            return Ok(0);
-        };
-        let text = fs::read_to_string(last_seg)
-            .map_err(|e| format!("failed to read segment {}: {e}", last_seg.display()))?;
-        for line in text.lines().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+        for seg in segments.iter().rev() {
+            let mut file = File::open(seg)
+                .map_err(|e| format!("failed to open segment {}: {e}", seg.display()))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| format!("failed to stat segment {}: {e}", seg.display()))?
+                .len();
+            if file_len == 0 {
                 continue;
             }
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-                && let Some(seq) = val.get("storageSeq").and_then(Value::as_u64)
-            {
+            let tail_start = file_len.saturating_sub(TAIL_WINDOW_BYTES);
+            file.seek(SeekFrom::Start(tail_start))
+                .map_err(|e| format!("failed to seek segment {}: {e}", seg.display()))?;
+            let mut buf = Vec::with_capacity((file_len - tail_start) as usize);
+            file.read_to_end(&mut buf)
+                .map_err(|e| format!("failed to read segment {}: {e}", seg.display()))?;
+            let slice = if tail_start > 0 {
+                match buf.iter().position(|&b| b == b'\n') {
+                    Some(pos) => &buf[pos + 1..],
+                    None => &[],
+                }
+            } else {
+                &buf[..]
+            };
+            if let Some(seq) = scan_last_storage_seq(slice) {
                 return Ok(seq);
+            }
+            if tail_start > 0 {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("failed to rewind segment {}: {e}", seg.display()))?;
+                let mut full = Vec::with_capacity(file_len as usize);
+                file.read_to_end(&mut full)
+                    .map_err(|e| format!("failed to read segment {}: {e}", seg.display()))?;
+                if let Some(seq) = scan_last_storage_seq(&full) {
+                    return Ok(seq);
+                }
             }
         }
         Ok(0)
@@ -382,68 +668,41 @@ impl SessionBundle {
                     }
                     StoredSessionRecord::Message { mut message, .. } => {
                         message.sseq = seq;
+                        self.rehydrate_message_blobs(&mut message);
                         messages.push(message);
                     }
-                    StoredSessionRecord::Revision { revision, .. } => match revision {
-                        SessionRevisionKind::Prune {
-                            revision_id,
-                            targets,
-                        } => {
-                            if !seen_revisions.insert(revision_id) {
-                                return Err("duplicate recovery revision".to_string());
-                            }
-                            apply_prune_targets(&mut messages, &targets)?;
+                    StoredSessionRecord::Revision { mut revision, .. } => {
+                        if let SessionRevisionKind::Prune {
+                            ref revision_id, ..
+                        } = revision
+                            && !seen_revisions.insert(revision_id.clone())
+                        {
+                            return Err("duplicate recovery revision".to_string());
                         }
-                        SessionRevisionKind::Truncate {
-                            dropped, message, ..
-                        } => {
-                            if dropped > messages.len() {
-                                return Err(
-                                    "truncate revision exceeds visible messages".to_string()
-                                );
+                        match &mut revision {
+                            SessionRevisionKind::Truncate {
+                                message: Some(m), ..
                             }
-                            messages.drain(..dropped);
-                            if let Some(mut handoff) = message {
-                                handoff.sseq = seq;
-                                messages.insert(0, handoff);
+                            | SessionRevisionKind::Summarize { message: m, .. } => {
+                                self.rehydrate_message_blobs(m);
                             }
+                            _ => {}
                         }
-                        SessionRevisionKind::Summarize {
-                            evicted,
-                            mut message,
-                        } => {
-                            if evicted == 0 || evicted > messages.len() {
-                                return Err("invalid summarize revision count".to_string());
-                            }
-                            messages.drain(..evicted);
-                            message.sseq = seq;
-                            messages.insert(0, message);
-                        }
-                    },
+                        apply_revision_in_memory(&mut messages, seq, &revision)?;
+                    }
                 }
             }
         }
 
         let mut recovered = Vec::new();
-        if let Some(last) = messages.last()
-            && last.role == MessageRole::Assistant
-            && let ReplayContent::Blocks(blocks) = &last.content
-        {
-            let mut synthetic_results = Vec::new();
-            for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("tool_use")
-                    && let Some(id) = block.get("id").and_then(Value::as_str)
-                {
-                    recovered.push(id.to_string());
-                    synthetic_results.push(json!({
-                        "type": "tool_result",
-                        "tool_use_id": id,
-                        "is_error": true,
-                        "content": "error: interrupted before tool execution completed; outcome unknown (not replayed on resume)"
-                    }));
-                }
-            }
-            if !synthetic_results.is_empty() {
+        if let Some(last) = messages.last() {
+            let ids = trailing_tool_use_ids(last);
+            if !ids.is_empty() {
+                let synthetic_results: Vec<Value> = ids
+                    .iter()
+                    .map(|id| synthetic_orphan_tool_result(id))
+                    .collect();
+                recovered.extend(ids);
                 last_seq = last_seq.saturating_add(1);
                 messages.push(ReplayMessage {
                     role: MessageRole::User,
@@ -483,7 +742,9 @@ impl SessionBundle {
                 {
                     return match message.content {
                         ReplayContent::Blocks(mut blocks) if block_index < blocks.len() => {
-                            Ok(blocks.swap_remove(block_index))
+                            let mut blk = blocks.swap_remove(block_index);
+                            self.rehydrate_block_blobs(&mut blk);
+                            Ok(blk)
                         }
                         _ => Err(format!(
                             "block {block_index} not found at storageSeq {sseq}"
@@ -522,6 +783,90 @@ impl SessionBundle {
     }
 }
 
+/// Extract all `tool_use` call IDs from an assistant message, in declaration order.
+pub fn trailing_tool_use_ids(msg: &ReplayMessage) -> Vec<String> {
+    if msg.role != MessageRole::Assistant {
+        return Vec::new();
+    }
+    let ReplayContent::Blocks(blocks) = &msg.content else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter_map(|block| {
+            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Build the canonical synthetic error `tool_result` block for an unanswered `tool_use` ID.
+pub fn synthetic_orphan_tool_result(id: &str) -> Value {
+    json!({
+        "type": "tool_result",
+        "tool_use_id": id,
+        "is_error": true,
+        "content": ORPHAN_TOOL_RESULT_ERROR,
+    })
+}
+
+fn image_extension_for_mime(media_type: &str) -> &'static str {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "bin",
+    }
+}
+
+/// Safely read a bundle-local image referenced by `images/<name>` (rejecting traversal and symlinks).
+pub fn read_bundle_image_bytes(bundle_dir: &Path, rel_path: &str) -> Option<Vec<u8>> {
+    let prefix = format!("{IMAGES_DIR}/");
+    let name = rel_path.strip_prefix(&prefix)?;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return None;
+    }
+    let abs_path = bundle_dir.join(IMAGES_DIR).join(name);
+    let lmeta = fs::symlink_metadata(&abs_path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return None;
+    }
+    if lmeta.len() == 0 || lmeta.len() as usize > MAX_SESSION_IMAGE_BYTES {
+        return None;
+    }
+    let file = File::open(&abs_path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let fmeta = file.metadata().ok()?;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return None;
+        }
+    }
+    let mut buf = Vec::with_capacity(lmeta.len() as usize);
+    file.take((MAX_SESSION_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || buf.len() > MAX_SESSION_IMAGE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
 /// Optional helper when initializing an empty active session segment cleanly.
 pub fn touch_active_segment(bundle: &SessionBundle) -> Result<(), String> {
     let cur = bundle.current_dir();
@@ -530,6 +875,163 @@ pub fn touch_active_segment(bundle: &SessionBundle) -> Result<(), String> {
     if !active.exists() {
         File::create(&active).map_err(|e| format!("failed to create session.jsonl: {e}"))?;
         sync_parent_dir(&active).map_err(|e| format!("failed to sync session dir: {e}"))?;
+    }
+    Ok(())
+}
+
+fn scan_last_storage_seq(bytes: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(seq) = val.get("storageSeq").and_then(Value::as_u64)
+        {
+            return Some(seq);
+        }
+    }
+    None
+}
+
+fn block_has_large_base64_image(block: &Value) -> bool {
+    let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
+    if ty == "image" {
+        return block
+            .get("source")
+            .and_then(Value::as_object)
+            .is_some_and(|src| {
+                src.get("type").and_then(Value::as_str) == Some("base64")
+                    && src
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| d.len() > IMAGE_BLOB_SPILL_BYTES)
+            });
+    }
+    if ty == "tool_result"
+        && let Some(items) = block.get("content").and_then(Value::as_array)
+    {
+        return items.iter().any(block_has_large_base64_image);
+    }
+    false
+}
+
+fn message_has_large_base64_image(msg: &ReplayMessage) -> bool {
+    let ReplayContent::Blocks(blocks) = &msg.content else {
+        return false;
+    };
+    blocks.iter().any(block_has_large_base64_image)
+}
+
+fn read_bundle_blob_bytes(bundle_dir: &Path, rel_path: &str) -> Option<Vec<u8>> {
+    let prefix = format!("{BLOBS_DIR}/");
+    let name = rel_path.strip_prefix(&prefix)?;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return None;
+    }
+    let abs_path = bundle_dir.join(BLOBS_DIR).join(name);
+    let lmeta = fs::symlink_metadata(&abs_path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return None;
+    }
+    let max_encoded_bytes = MAX_SESSION_BLOB_ENCODED_BYTES;
+    if lmeta.len() == 0 || lmeta.len() as usize > max_encoded_bytes {
+        return None;
+    }
+    let file = File::open(&abs_path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let fmeta = file.metadata().ok()?;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return None;
+        }
+    }
+    let mut buf = Vec::with_capacity(lmeta.len() as usize);
+    file.take((max_encoded_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || buf.len() > max_encoded_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn rehydrate_single_image_blob(block: &mut Value, bundle_dir: &Path) {
+    let Some(source) = block.get("source").and_then(Value::as_object) else {
+        return;
+    };
+    if source.get("type").and_then(Value::as_str) != Some("blob_ref") {
+        return;
+    }
+    let media_type = source
+        .get("media_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/png")
+        .to_string();
+    let rel_path = source
+        .get("blob")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(raw) = read_bundle_blob_bytes(bundle_dir, &rel_path)
+        && let Ok(data) = String::from_utf8(raw)
+        && let Some(obj) = block.as_object_mut()
+    {
+        obj.insert(
+            "source".to_string(),
+            json!({
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            }),
+        );
+    } else {
+        *block = json!({
+            "type": "text",
+            "text": format!("[image unavailable: {rel_path}]"),
+        });
+    }
+}
+
+/// Apply one persisted compaction revision (`Prune`, `Truncate`, `Summarize`) directly to
+/// in-memory replay history without re-reading the entire bundle from disk.
+pub fn apply_revision_in_memory(
+    messages: &mut Vec<ReplayMessage>,
+    storage_seq: u64,
+    revision: &SessionRevisionKind,
+) -> Result<(), String> {
+    match revision {
+        SessionRevisionKind::Prune { targets, .. } => {
+            apply_prune_targets(messages, targets)?;
+        }
+        SessionRevisionKind::Truncate { dropped, message } => {
+            if *dropped > messages.len() {
+                return Err("truncate revision exceeds visible messages".to_string());
+            }
+            messages.drain(..*dropped);
+            if let Some(mut handoff) = message.clone() {
+                handoff.sseq = storage_seq;
+                messages.insert(0, handoff);
+            }
+        }
+        SessionRevisionKind::Summarize { evicted, message } => {
+            if *evicted == 0 || *evicted > messages.len() {
+                return Err("invalid summarize revision count".to_string());
+            }
+            messages.drain(..*evicted);
+            let mut handoff = message.clone();
+            handoff.sseq = storage_seq;
+            messages.insert(0, handoff);
+        }
     }
     Ok(())
 }
@@ -636,6 +1138,190 @@ fn apply_prune_targets(
             }
         }
         messages[msg_idx].content = ReplayContent::Blocks(blocks);
+        messages[msg_idx].tokens = None;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_base64_image_spills_to_blob_and_rehydrates_on_replay_and_fast_tail_seq_works() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-session-blob-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bundle = SessionBundle::new(&dir);
+
+        // Over 1 MiB inline base64 payload would previously fail MAX_SESSION_RECORD_BYTES!
+        let big_b64 = "A".repeat(1_200_000);
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: 1,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Blocks(vec![json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": big_b64,
+                        }
+                    })]),
+                    sseq: 1,
+                    tokens: None,
+                },
+            })
+            .expect("large base64 image must spill to blobs/<sha256>.bin instead of failing");
+
+        // Verify blob exists on disk and session.jsonl stayed tiny.
+        let blob_entries: Vec<_> = fs::read_dir(bundle.blobs_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(blob_entries.len(), 1);
+        assert!(fs::metadata(bundle.active_file()).unwrap().len() < 2_048);
+
+        // Replay transparently rehydrates the full base64 payload.
+        let replayed = bundle.replay(None).unwrap();
+        assert_eq!(replayed.messages.len(), 1);
+        let ReplayContent::Blocks(ref blocks) = replayed.messages[0].content else {
+            panic!("expected blocks");
+        };
+        assert_eq!(blocks[0]["source"]["type"], "base64");
+        assert_eq!(blocks[0]["source"]["data"].as_str().unwrap(), big_b64);
+
+        // Append > 80 KiB of normal records so last_storage_seq exercises the 64 KiB tail seek.
+        for seq in 2..=60u64 {
+            bundle
+                .append_record(&StoredSessionRecord::Message {
+                    storage_seq: seq,
+                    message: ReplayMessage {
+                        role: MessageRole::User,
+                        content: ReplayContent::Text("Z".repeat(2_000)),
+                        sseq: seq,
+                        tokens: None,
+                    },
+                })
+                .unwrap();
+        }
+        assert!(fs::metadata(bundle.active_file()).unwrap().len() > 65_536);
+        assert_eq!(bundle.last_storage_seq().unwrap(), 60);
+
+        // Also test a single > 80 KiB trailing record (exercises full-segment fallback).
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: 61,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Text("Y".repeat(90_000)),
+                    sseq: 61,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+        assert_eq!(bundle.last_storage_seq().unwrap(), 61);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_and_corrupt_spilled_blobs_degrade_to_text_and_oversized_spill_is_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-session-blob-missing-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bundle = SessionBundle::new(&dir);
+
+        let b64_one = "A".repeat(IMAGE_BLOB_SPILL_BYTES + 128);
+        let b64_two = "B".repeat(IMAGE_BLOB_SPILL_BYTES + 128);
+        let hash_one = sha256_hex(b64_one.as_bytes());
+        let hash_two = sha256_hex(b64_two.as_bytes());
+
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: 1,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Blocks(vec![
+                        json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": b64_one,
+                            }
+                        }),
+                        json!({
+                            "type": "tool_result",
+                            "tool_use_id": "call_img",
+                            "content": [{
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/jpeg",
+                                    "data": b64_two,
+                                }
+                            }]
+                        }),
+                    ]),
+                    sseq: 1,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+
+        // Remove first blob (missing) and corrupt second blob with invalid UTF-8.
+        fs::remove_file(bundle.blobs_dir().join(format!("{hash_one}.bin"))).unwrap();
+        fs::write(
+            bundle.blobs_dir().join(format!("{hash_two}.bin")),
+            [0xffu8, 0xfe, 0xfd],
+        )
+        .unwrap();
+
+        let replayed = bundle.replay(None).unwrap();
+        let ReplayContent::Blocks(ref blocks) = replayed.messages[0].content else {
+            panic!("expected blocks");
+        };
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(
+            blocks[0]["text"],
+            format!("[image unavailable: blobs/{hash_one}.bin]")
+        );
+        assert!(blocks[0].get("source").is_none());
+
+        let nested = &blocks[1]["content"][0];
+        assert_eq!(nested["type"], "text");
+        assert_eq!(
+            nested["text"],
+            format!("[image unavailable: blobs/{hash_two}.bin]")
+        );
+        assert!(nested.get("source").is_none());
+
+        // Oversized base64 payload exceeding read-back limit must be rejected at spill time.
+        let oversized = "C".repeat(MAX_SESSION_BLOB_ENCODED_BYTES + 1);
+        let err = bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: 2,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Blocks(vec![json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": oversized,
+                        }
+                    })]),
+                    sseq: 2,
+                    tokens: None,
+                },
+            })
+            .expect_err("oversized base64 blob must be rejected");
+        assert!(err.contains("exceeds session blob limit"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

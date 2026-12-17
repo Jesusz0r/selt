@@ -35,7 +35,10 @@ fn fuzzy_score(rel_path: &str, query: &str) -> Option<i32> {
     let mut score = 0i32;
     let mut prev_match_idx: Option<usize> = None;
 
-    let file_start = rel_path.rfind('/').map_or(0, |i| i + 1);
+    let file_start = path_chars
+        .iter()
+        .rposition(|&c| c == '/')
+        .map_or(0, |i| i + 1);
 
     for (pi, &ch) in path_chars.iter().enumerate() {
         if qi >= query_chars.len() {
@@ -59,7 +62,7 @@ fn fuzzy_score(rel_path: &str, query: &str) -> Option<i32> {
     if qi < query_chars.len() {
         return None;
     }
-    score -= (rel_path.len() as i32).min(120);
+    score -= (path_chars.len() as i32).min(120);
     Some(score)
 }
 
@@ -266,5 +269,13 @@ mod tests {
         assert_eq!(regex_hits[0].line, 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuzzy_score_uses_char_index_for_filename_bonus_with_multibyte_dirs() {
+        // Both directories have 3 characters before `/`, one ASCII and one multi-byte UTF-8.
+        let ascii_score = fuzzy_score("abc/foo.rs", "foo").unwrap();
+        let utf8_score = fuzzy_score("αβγ/foo.rs", "foo").unwrap();
+        assert_eq!(ascii_score, utf8_score);
     }
 }

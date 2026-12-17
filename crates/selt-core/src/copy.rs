@@ -285,18 +285,6 @@ pub(crate) fn promotion_copy_tree_contents(
                     "promotion tree symlink {child_relative} changed during copy"
                 ));
             }
-            if durability == CopyDurability::Strict {
-                stack
-                    .last()
-                    .expect("promotion copy frame exists")
-                    .destination
-                    .sync_all()
-                    .map_err(|error| {
-                        format!(
-                            "sync promotion tree symlink parent for {child_relative} failed: {error}"
-                        )
-                    })?;
-            }
             continue;
         }
         let mut source_file = open_at(
@@ -387,16 +375,6 @@ pub(crate) fn promotion_copy_tree_contents(
         }
         if copied != source_identity.len {
             return Err("promotion tree source file changed its length during copy".to_string());
-        }
-        if durability == CopyDurability::Strict {
-            stack
-                .last()
-                .expect("promotion copy frame exists")
-                .destination
-                .sync_all()
-                .map_err(|error| {
-                    format!("sync promotion tree parent for {child_relative} failed: {error}")
-                })?;
         }
     }
     Ok(())

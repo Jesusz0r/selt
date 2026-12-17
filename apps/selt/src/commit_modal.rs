@@ -2,16 +2,15 @@
 //! backed by `selt-agent --complete` with deterministic heuristic fallback.
 
 use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Align, El, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune::{Align, Cursor, El, TextEdit, Tx, col, el, row, spacer, text, text_input};
 use selt_runtime::commit_message::{
     CommitDiffFile, CommitMessageDraft, format_git_commit_command, spawn_commit_message_draft,
 };
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActiveModal, ActivePane, AppState};
 use crate::theme::SeltPalette;
 
 pub(crate) struct CommitModalState {
-    pub(crate) open: bool,
     pub(crate) loading: bool,
     pub(crate) source_label: String,
     pub(crate) subject_input: TextEdit,
@@ -23,7 +22,6 @@ pub(crate) struct CommitModalState {
 impl Default for CommitModalState {
     fn default() -> Self {
         Self {
-            open: false,
             loading: false,
             source_label: String::new(),
             subject_input: TextEdit::new(""),
@@ -45,7 +43,7 @@ impl AppState {
             return;
         }
         let immediate = selt_runtime::commit_message::suggest_commit_draft(&files);
-        self.commit_modal.open = true;
+        self.set_active_modal(ActiveModal::Commit);
         self.commit_modal.source_label = source_label.into();
         self.commit_modal.initial_subject = immediate.subject.clone();
         self.commit_modal.initial_body = immediate.body.clone();
@@ -72,7 +70,7 @@ impl AppState {
 
     pub(crate) fn apply_async_commit_draft(&mut self, draft: CommitMessageDraft) {
         self.commit_modal.loading = false;
-        if self.commit_modal.open
+        if self.active_modal == ActiveModal::Commit
             && self.commit_modal.subject_input.text == self.commit_modal.initial_subject
             && self.commit_modal.body_input.text == self.commit_modal.initial_body
         {
@@ -105,7 +103,11 @@ impl AppState {
     }
 
     pub(crate) fn close_commit_modal(&mut self) {
-        self.commit_modal.open = false;
+        if self.active_modal == ActiveModal::Commit {
+            self.active_modal = ActiveModal::None;
+        }
+        self.commit_modal.subject_input.focused = false;
+        self.commit_modal.body_input.focused = false;
         self.commit_modal.loading = false;
         self.commit_draft_rx = None;
     }
@@ -138,7 +140,7 @@ impl AppState {
 }
 
 pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
-    if !state.commit_modal.open {
+    if state.active_modal != ActiveModal::Commit {
         return None;
     }
     let mono = TextStyle::new(11.5, 400.0).mono();
@@ -247,7 +249,9 @@ pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option
                         .px(space::S3)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .fill(p.bg_raised)
+                        .hover(p.bg_hover)
                         .border(1.0, p.border)
                         .on_press(|s: &mut AppState| s.close_commit_modal())
                         .child(
@@ -266,7 +270,9 @@ pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option
                         .px(space::S3)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .fill(p.bg_raised)
+                        .hover(p.bg_hover)
                         .border(1.0, p.border)
                         .on_press(|s: &mut AppState, tx: &mut Tx| s.copy_commit_modal_message(tx))
                         .child(
@@ -285,7 +291,9 @@ pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option
                         .px(space::S3)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .fill(p.accent.alpha(0.18))
+                        .hover(p.accent.alpha(0.28))
                         .border(1.0, p.accent)
                         .on_press(|s: &mut AppState| s.send_commit_modal_to_terminal())
                         .child(
@@ -304,6 +312,6 @@ pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option
             .h_full()
             .center()
             .fill(p.bg.alpha(0.65))
-            .child(card.modal_tx(true, |s: &mut AppState, _| s.commit_modal.open = false)),
+            .child(card.modal_tx(true, |s: &mut AppState, _| s.close_commit_modal())),
     )
 }

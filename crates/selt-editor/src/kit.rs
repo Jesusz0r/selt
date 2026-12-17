@@ -1,6 +1,8 @@
 //! Theme palettes, `rune-kit-core::Kit` mapping, language detection, and
 //! media classification.
 
+use std::cell::RefCell;
+
 use rune::Color;
 use rune::tok::Family;
 use rune_kit_core::{Kit, PaletteFocus, PaletteSeed};
@@ -121,7 +123,16 @@ pub fn palette(theme: ThemeId) -> SeltPalette {
     }
 }
 
-pub fn selt_kit(theme: ThemeId) -> Kit {
+fn theme_cache_index(theme: ThemeId) -> usize {
+    match theme {
+        ThemeId::Dark => 0,
+        ThemeId::Light => 1,
+        ThemeId::HighContrast => 2,
+        ThemeId::Atom => 3,
+    }
+}
+
+fn build_selt_kit(theme: ThemeId) -> Kit {
     let p = palette(theme);
     let mut kit = Kit::from_palette_focus(
         PaletteSeed {
@@ -147,6 +158,24 @@ pub fn selt_kit(theme: ThemeId) -> Kit {
     kit.c.border_muted = p.border;
     kit.c.border_focus = p.accent;
     kit
+}
+
+thread_local! {
+    static SELT_KIT_CACHE: RefCell<[Option<Kit>; 4]> = const { RefCell::new([None, None, None, None]) };
+}
+
+/// Borrow a cached `Kit` for `theme` without rebuilding palette tokens on every frame.
+pub fn with_selt_kit<R>(theme: ThemeId, f: impl FnOnce(&Kit) -> R) -> R {
+    let idx = theme_cache_index(theme);
+    SELT_KIT_CACHE.with(|cache| {
+        let mut slots = cache.borrow_mut();
+        let kit = slots[idx].get_or_insert_with(|| build_selt_kit(theme));
+        f(kit)
+    })
+}
+
+pub fn selt_kit(theme: ThemeId) -> Kit {
+    build_selt_kit(theme)
 }
 
 pub fn classify_media(rel_path: &str) -> MediaKind {

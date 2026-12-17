@@ -5,13 +5,16 @@
 //! generation fences so stale events from previous processes never leak.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 
 use serde_json::Value;
 
 const MAX_READ_BYTES_PER_POLL: usize = 256 * 1024;
+const MAX_PARTIAL_LINE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarEventKind {
@@ -77,6 +80,23 @@ struct TailCursor {
     generation: u64,
     offset: u64,
     partial: Vec<u8>,
+    dropping_oversized_line: bool,
+    file: Option<File>,
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
+}
+
+impl TailCursor {
+    fn reset_stream(&mut self) {
+        self.offset = 0;
+        self.partial.clear();
+        self.dropping_oversized_line = false;
+        self.file = None;
+        #[cfg(unix)]
+        {
+            self.file_id = None;
+        }
+    }
 }
 
 pub struct SidecarTailer {
@@ -112,6 +132,10 @@ impl SidecarTailer {
                 generation,
                 offset: 0,
                 partial: Vec::new(),
+                dropping_oversized_line: false,
+                file: None,
+                #[cfg(unix)]
+                file_id: None,
             },
         );
     }
@@ -126,54 +150,173 @@ impl SidecarTailer {
         };
 
         let mut events = Vec::new();
+        let mut read_buf = vec![0u8; 64 * 1024];
         for (terminal_id, cursor) in &mut self.cursors {
             let path = dir.join(format!("{terminal_id}.jsonl"));
-            let Ok(mut file) = File::open(&path) else {
-                continue;
-            };
-            let Ok(meta) = file.metadata() else {
-                continue;
-            };
-            let file_len = meta.len();
-            if file_len < cursor.offset {
-                // File rotated/truncated: reset cleanly to start.
-                cursor.offset = 0;
-                cursor.partial.clear();
-            }
-            if file_len == cursor.offset {
-                continue;
-            }
-            if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
-                continue;
-            }
 
-            let to_read = usize::try_from(file_len - cursor.offset)
-                .unwrap_or(MAX_READ_BYTES_PER_POLL)
-                .min(MAX_READ_BYTES_PER_POLL);
-            let mut buf = vec![0u8; to_read];
-            let Ok(n) = file.read(&mut buf) else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            }
-            cursor.offset += n as u64;
-            cursor.partial.extend_from_slice(&buf[..n]);
-
-            while let Some(nl_idx) = cursor.partial.iter().position(|&b| b == b'\n') {
-                let raw_line: Vec<u8> = cursor.partial.drain(..=nl_idx).collect();
-                let line = String::from_utf8_lossy(&raw_line[..nl_idx])
-                    .trim()
-                    .to_string();
-                if line.is_empty() {
+            // Open lazily if we don't currently hold an active handle.
+            if cursor.file.is_none() {
+                let Ok(mut file) = File::open(&path) else {
                     continue;
+                };
+                #[cfg(unix)]
+                let fid = file.metadata().ok().map(|m| (m.dev(), m.ino()));
+                if cursor.offset > 0 {
+                    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    if file_len < cursor.offset {
+                        cursor.offset = 0;
+                        cursor.partial.clear();
+                        cursor.dropping_oversized_line = false;
+                    } else if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
+                        continue;
+                    }
                 }
-                if let Some(ev) = parse_line(terminal_id, cursor.generation, &line) {
-                    events.push(ev);
+                cursor.file = Some(file);
+                #[cfg(unix)]
+                {
+                    cursor.file_id = fid;
+                }
+            }
+
+            let mut total_read = 0usize;
+            let mut needs_reopen = false;
+            let mut saw_data = false;
+
+            while total_read < MAX_READ_BYTES_PER_POLL {
+                let Some(file) = cursor.file.as_mut() else {
+                    break;
+                };
+                let want = (MAX_READ_BYTES_PER_POLL - total_read).min(read_buf.len());
+                match file.read(&mut read_buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        saw_data = true;
+                        total_read += n;
+                        cursor.offset += n as u64;
+                        append_bounded_chunk(
+                            &mut cursor.partial,
+                            &mut cursor.dropping_oversized_line,
+                            &read_buf[..n],
+                            terminal_id,
+                            cursor.generation,
+                            &mut events,
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        needs_reopen = true;
+                        break;
+                    }
+                }
+            }
+
+            // Only check stat/inode rotation or truncation when at EOF (zero extra syscalls while streaming).
+            if !saw_data && !needs_reopen {
+                let truncated = cursor
+                    .file
+                    .as_ref()
+                    .and_then(|f| f.metadata().ok())
+                    .is_some_and(|m| m.len() < cursor.offset);
+                #[cfg(unix)]
+                let rotated = match fs::metadata(&path) {
+                    Ok(path_meta) => cursor.file_id != Some((path_meta.dev(), path_meta.ino())),
+                    Err(_) => true,
+                };
+                #[cfg(not(unix))]
+                let rotated = !path.exists();
+
+                if truncated || rotated {
+                    cursor.reset_stream();
+                    if let Ok(mut file) = File::open(&path) {
+                        #[cfg(unix)]
+                        {
+                            cursor.file_id = file.metadata().ok().map(|m| (m.dev(), m.ino()));
+                        }
+                        if let Ok(n) = file.read(&mut read_buf)
+                            && n > 0
+                        {
+                            cursor.offset += n as u64;
+                            append_bounded_chunk(
+                                &mut cursor.partial,
+                                &mut cursor.dropping_oversized_line,
+                                &read_buf[..n],
+                                terminal_id,
+                                cursor.generation,
+                                &mut events,
+                            );
+                        }
+                        cursor.file = Some(file);
+                    }
+                }
+            } else if needs_reopen {
+                cursor.file = None;
+                #[cfg(unix)]
+                {
+                    cursor.file_id = None;
                 }
             }
         }
         events
+    }
+}
+
+/// Process a newly read chunk in O(N) time (no per-line `Vec::drain` shifts) while bounding
+/// `partial` to `MAX_PARTIAL_LINE_BYTES` so an unterminated huge line can never cause OOM.
+fn append_bounded_chunk(
+    partial: &mut Vec<u8>,
+    dropping_oversized_line: &mut bool,
+    chunk: &[u8],
+    terminal_id: &str,
+    generation: u64,
+    events: &mut Vec<SidecarEvent>,
+) {
+    let mut pos = 0usize;
+    while pos < chunk.len() {
+        if *dropping_oversized_line {
+            if let Some(rel_nl) = chunk[pos..].iter().position(|&b| b == b'\n') {
+                *dropping_oversized_line = false;
+                pos += rel_nl + 1;
+            } else {
+                return;
+            }
+            continue;
+        }
+        if let Some(rel_nl) = chunk[pos..].iter().position(|&b| b == b'\n') {
+            let slice = &chunk[pos..pos + rel_nl];
+            if partial.is_empty() {
+                if slice.len() <= MAX_PARTIAL_LINE_BYTES {
+                    let line = String::from_utf8_lossy(slice);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty()
+                        && let Some(ev) = parse_line(terminal_id, generation, trimmed)
+                    {
+                        events.push(ev);
+                    }
+                }
+            } else if partial.len().saturating_add(slice.len()) <= MAX_PARTIAL_LINE_BYTES {
+                partial.extend_from_slice(slice);
+                let line = String::from_utf8_lossy(partial);
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && let Some(ev) = parse_line(terminal_id, generation, trimmed)
+                {
+                    events.push(ev);
+                }
+                partial.clear();
+            } else {
+                partial.clear();
+            }
+            pos += rel_nl + 1;
+        } else {
+            let rem = &chunk[pos..];
+            if partial.len().saturating_add(rem.len()) > MAX_PARTIAL_LINE_BYTES {
+                partial.clear();
+                *dropping_oversized_line = true;
+            } else {
+                partial.extend_from_slice(rem);
+            }
+            break;
+        }
     }
 }
 
@@ -465,6 +608,77 @@ mod tests {
         assert_eq!(act.status, ActivityStatus::Idle);
         assert!(!act.run_active);
         assert!(act.active_tool.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_tailer_handles_inode_rotation_and_bounds_oversized_partial_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-sidecar-rot-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("term-1.jsonl");
+        fs::write(
+            &file_path,
+            "{\"type\":\"agent_start\",\"runId\":\"r1\",\"generation\":1}\n",
+        )
+        .unwrap();
+
+        let mut tailer = SidecarTailer::new(Some(dir.clone()));
+        tailer.register_terminal("term-1", 1);
+        let evs = tailer.poll();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(
+            evs[0].kind,
+            SidecarEventKind::AgentStart {
+                run_id: Some("r1".into()),
+            }
+        );
+
+        // Rotate/replace the file with a new inode: tailer detects it and reads from offset 0.
+        fs::remove_file(&file_path).unwrap();
+        fs::write(
+            &file_path,
+            "{\"type\":\"agent_settled\",\"outcome\":\"ok\",\"generation\":1}\n",
+        )
+        .unwrap();
+        let evs2 = tailer.poll();
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(
+            evs2[0].kind,
+            SidecarEventKind::AgentSettled {
+                outcome: Some("ok".into()),
+            }
+        );
+
+        // An oversized unterminated line is dropped without unbounded buffering, and the next line parses.
+        let mut big = vec![b'x'; MAX_PARTIAL_LINE_BYTES + 1024];
+        big.push(b'\n');
+        big.extend_from_slice(b"{\"type\":\"agent_start\",\"runId\":\"r2\",\"generation\":1}\n");
+        let mut f = OpenOptions::new().append(true).open(&file_path).unwrap();
+        f.write_all(&big).unwrap();
+        drop(f);
+
+        let mut got_r2 = false;
+        for _ in 0..8 {
+            for ev in tailer.poll() {
+                if ev.kind
+                    == (SidecarEventKind::AgentStart {
+                        run_id: Some("r2".into()),
+                    })
+                {
+                    got_r2 = true;
+                }
+            }
+        }
+        assert!(
+            got_r2,
+            "expected recovery on line after oversized partial line"
+        );
+        assert!(tailer.cursors["term-1"].partial.len() <= MAX_PARTIAL_LINE_BYTES);
 
         let _ = fs::remove_dir_all(&dir);
     }

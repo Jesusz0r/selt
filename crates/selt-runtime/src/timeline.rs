@@ -100,6 +100,9 @@ pub struct FileRevertOutcome {
     pub baseline: Option<String>,
 }
 
+const MAX_LAST_SNAPSHOT_ENTRIES: usize = 256;
+const MAX_LAST_SNAPSHOT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Default)]
 struct TerminalTimelineState {
     next_seq: u64,
@@ -111,9 +114,66 @@ struct TerminalTimelineState {
     last_tool_at: BTreeMap<String, u64>,
     /// Last recorded snapshot content per `rel_path` to suppress duplicate/no-op watcher echoes.
     last_snapshot_by_path: BTreeMap<String, Option<String>>,
+    /// Insertion order for bounded FIFO eviction of `last_snapshot_by_path`.
+    last_snapshot_order: VecDeque<String>,
+    /// Running byte footprint of cached strings in `last_snapshot_by_path`.
+    last_snapshot_bytes: usize,
 }
 
 impl TerminalTimelineState {
+    fn snapshot_len(snap: &Option<String>) -> usize {
+        snap.as_ref().map_or(0, String::len)
+    }
+
+    fn record_last_snapshot(&mut self, rel_path: String, snapshot: Option<String>) {
+        let new_len = Self::snapshot_len(&snapshot);
+        if let Some(prev) = self
+            .last_snapshot_by_path
+            .insert(rel_path.clone(), snapshot)
+        {
+            self.last_snapshot_bytes = self
+                .last_snapshot_bytes
+                .saturating_sub(Self::snapshot_len(&prev));
+            if let Some(pos) = self.last_snapshot_order.iter().position(|p| p == &rel_path) {
+                self.last_snapshot_order.remove(pos);
+            }
+        }
+        self.last_snapshot_bytes = self.last_snapshot_bytes.saturating_add(new_len);
+        self.last_snapshot_order.push_back(rel_path);
+
+        while self.last_snapshot_by_path.len() > MAX_LAST_SNAPSHOT_ENTRIES
+            || (self.last_snapshot_bytes > MAX_LAST_SNAPSHOT_TOTAL_BYTES
+                && self.last_snapshot_by_path.len() > 1)
+        {
+            let Some(oldest) = self.last_snapshot_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.last_snapshot_by_path.remove(&oldest) {
+                self.last_snapshot_bytes = self
+                    .last_snapshot_bytes
+                    .saturating_sub(Self::snapshot_len(&evicted));
+            }
+        }
+    }
+
+    fn remove_last_snapshot(&mut self, rel_path: &str) {
+        if let Some(removed) = self.last_snapshot_by_path.remove(rel_path) {
+            self.last_snapshot_bytes = self
+                .last_snapshot_bytes
+                .saturating_sub(Self::snapshot_len(&removed));
+            if let Some(pos) = self.last_snapshot_order.iter().position(|p| p == rel_path) {
+                self.last_snapshot_order.remove(pos);
+            }
+        }
+    }
+
+    fn clear_last_snapshots(&mut self) {
+        self.last_snapshot_by_path.clear();
+        self.last_snapshot_order.clear();
+        self.last_snapshot_bytes = 0;
+        self.last_tool_at.clear();
+    }
+
     fn push_event(&mut self, mut ev: TimelineEvent) -> u64 {
         self.next_seq += 1;
         ev.seq = self.next_seq;
@@ -311,8 +371,7 @@ impl TimelineReviewStore {
                     .or_default();
                 if let Some(rel) = rel_path.as_deref() {
                     st.last_tool_at.insert(rel.to_string(), now);
-                    st.last_snapshot_by_path
-                        .insert(rel.to_string(), snapshot.clone());
+                    st.record_last_snapshot(rel.to_string(), snapshot.clone());
                 }
                 if *ok && let Some(rel) = rel_path.as_deref() {
                     let baseline = st.baselines.entry(rel.to_string()).or_insert(None).clone();
@@ -422,11 +481,10 @@ impl TimelineReviewStore {
         {
             last.snapshot_content = snapshot.clone();
             last.state_id = Some(compute_event_state_id(last));
-            st.last_snapshot_by_path.insert(norm, snapshot);
+            st.record_last_snapshot(norm, snapshot);
             return;
         }
-        st.last_snapshot_by_path
-            .insert(norm.clone(), snapshot.clone());
+        st.record_last_snapshot(norm.clone(), snapshot.clone());
         // Burst coalescing (`v0.1.80:CHANGE_BURST_MS`): a build or install writing many files
         // refreshes the latest disk-change dot instead of spraying hundreds of timeline items.
         if let Some(last) = st.events.back_mut()
@@ -513,7 +571,9 @@ impl TimelineReviewStore {
         disk_text: &str,
         hunk: &ReviewHunkSpec,
     ) -> Result<HunkRevertOutcome, String> {
-        let full = project_root.join(validate_rel_path(rel_path).map_err(|e| e.to_string())?);
+        let validated = validate_rel_path(rel_path).map_err(|e| e.to_string())?;
+        reject_symlinks_under(project_root, &validated)?;
+        let full = project_root.join(&validated);
         let st = self
             .by_terminal
             .get_mut(terminal_id)
@@ -531,6 +591,7 @@ impl TimelineReviewStore {
             }
             st.baselines.remove(rel_path);
             st.modified.remove(rel_path);
+            st.remove_last_snapshot(rel_path);
             return Ok(HunkRevertOutcome {
                 next_disk,
                 fully_reverted: true,
@@ -540,6 +601,7 @@ impl TimelineReviewStore {
         if next_disk == baseline {
             st.baselines.remove(rel_path);
             st.modified.remove(rel_path);
+            st.remove_last_snapshot(rel_path);
             return Ok(HunkRevertOutcome {
                 next_disk,
                 fully_reverted: true,
@@ -556,6 +618,7 @@ impl TimelineReviewStore {
         if let Some(st) = self.by_terminal.get_mut(terminal_id) {
             st.modified.remove(rel_path);
             st.baselines.remove(rel_path);
+            st.remove_last_snapshot(rel_path);
         }
     }
 
@@ -567,6 +630,7 @@ impl TimelineReviewStore {
         let count = st.modified.len();
         st.modified.clear();
         st.baselines.clear();
+        st.clear_last_snapshots();
         count
     }
 
@@ -688,6 +752,7 @@ impl TimelineReviewStore {
         }
         st.baselines.remove(rel_path);
         st.modified.remove(rel_path);
+        st.remove_last_snapshot(rel_path);
         Ok(FileRevertOutcome {
             rel_path: rel_path.to_string(),
             previous_disk,

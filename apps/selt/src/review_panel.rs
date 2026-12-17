@@ -11,7 +11,7 @@ use selt_runtime::timeline::{ReviewFileStatus, content_sha256_hex};
 use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::review_hunk::{ReviewHunkSpec, ReviewHunkView};
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActivePane, AppState, RightPane};
 use crate::review_diff::{render_review_hunks, render_snapshot_pane};
 use crate::theme::SeltPalette;
 use crate::timeline_bar::SnapshotPreview;
@@ -24,20 +24,40 @@ pub(crate) struct UndoRevertBanner {
     pub(crate) baseline: Option<String>,
 }
 
-#[derive(Default)]
 pub(crate) struct ReviewUiState {
-    pub(crate) open: bool,
     pub(crate) terminal_id: Option<String>,
     pub(crate) active_path: Option<String>,
     pub(crate) side_by_side: bool,
     pub(crate) active_hunk_idx: usize,
     pub(crate) undo_revert: Option<UndoRevertBanner>,
     pub(crate) snapshot_view: Option<SnapshotPreview>,
+    pub(crate) snapshot_scroll_y: f32,
+    pub(crate) snapshot_viewport_h: f32,
     pub(crate) cached_baseline: String,
     pub(crate) cached_current: String,
     pub(crate) cached_disk_hash: Option<String>,
     pub(crate) cached_hunks: Vec<ReviewHunkView>,
     pub(crate) cached_error: Option<String>,
+}
+
+impl Default for ReviewUiState {
+    fn default() -> Self {
+        Self {
+            terminal_id: None,
+            active_path: None,
+            side_by_side: false,
+            active_hunk_idx: 0,
+            undo_revert: None,
+            snapshot_view: None,
+            snapshot_scroll_y: 0.0,
+            snapshot_viewport_h: 600.0,
+            cached_baseline: String::new(),
+            cached_current: String::new(),
+            cached_disk_hash: None,
+            cached_hunks: Vec::new(),
+            cached_error: None,
+        }
+    }
 }
 
 impl AppState {
@@ -47,7 +67,7 @@ impl AppState {
         self.review_ui.cached_current.clear();
         self.review_ui.cached_disk_hash = None;
         self.review_ui.cached_error = None;
-        if !self.review_ui.open || self.review_ui.snapshot_view.is_some() {
+        if self.right_pane != RightPane::Review || self.review_ui.snapshot_view.is_some() {
             return;
         }
         let Some(tid) = self
@@ -133,10 +153,9 @@ impl AppState {
             .as_deref()
             .filter(|p| files.iter().any(|f| f.rel_path == *p))
             .map(ToString::to_string);
-        self.clear_right_pane_overlays();
-        self.show_editor = false;
-        self.review_ui.open = true;
+        self.set_right_pane(RightPane::Review);
         self.review_ui.snapshot_view = None;
+        self.review_ui.snapshot_scroll_y = 0.0;
         self.review_ui.terminal_id = Some(tid);
         self.review_ui.active_path = keep_active.or(first_path);
         self.terminal_fullscreen = false;
@@ -467,7 +486,13 @@ fn status_badge_color(status: ReviewFileStatus, p: SeltPalette) -> Color {
 pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
     let mono = TextStyle::new(12.0, 400.0).mono();
     if let Some(snap) = &state.review_ui.snapshot_view {
-        return render_snapshot_pane(snap, mono, p);
+        return render_snapshot_pane(
+            snap,
+            state.review_ui.snapshot_scroll_y,
+            state.review_ui.snapshot_viewport_h,
+            mono,
+            p,
+        );
     }
 
     let tid = state

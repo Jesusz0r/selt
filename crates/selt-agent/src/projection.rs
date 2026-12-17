@@ -5,11 +5,16 @@
 //! View-only fields (`chars`, `tool`, `repro`, `stubbed`) are stripped cleanly.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
+use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use crate::hash::sha256_hex;
-use crate::session::{MessageRole, ReplayContent, ReplayMessage};
+use crate::session::{
+    MessageRole, ReplayContent, ReplayMessage, read_bundle_image_bytes,
+    synthetic_orphan_tool_result,
+};
 
 pub const DEFAULT_OVERLAY_BYTES: usize = 64 * 1024;
 const VIEW_KEYS: [&str; 4] = ["chars", "tool", "repro", "stubbed"];
@@ -158,21 +163,6 @@ fn clean_wire_block(block: &Value) -> Option<Value> {
     let Some(obj) = block.as_object() else {
         return Some(block.clone());
     };
-    let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
-    // Unsigned thinking blocks are rejected by Anthropic Messages; downgrade to plain text.
-    if ty == "thinking" {
-        let has_sig = obj
-            .get("signature")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if !has_sig {
-            let text = obj.get("thinking").and_then(Value::as_str).unwrap_or("");
-            if text.is_empty() {
-                return None;
-            }
-            return Some(json!({ "type": "text", "text": text }));
-        }
-    }
     let mut cleaned = Map::new();
     for (k, v) in obj {
         if !VIEW_KEYS.contains(&k.as_str()) {
@@ -191,22 +181,41 @@ fn wire_content(content: &ReplayContent) -> Value {
     }
 }
 
-/// Strip orphan `tool_result` blocks whose `tool_use_id` was not declared by the preceding assistant turn,
-/// as well as duplicate `tool_result` IDs within one turn (`v0.1.80:request-projection.ts`).
+/// Normalize tool call/result sequences before sending to any provider:
+/// - Strips orphan `tool_result` blocks whose `tool_use_id` was not declared by the preceding assistant turn,
+///   as well as duplicate `tool_result` IDs within one turn.
+/// - Synthesizes error `tool_result` blocks for any declared `tool_use` ID that is missing an output
+///   (whether mid-history from an interrupted turn or trailing at the end).
 pub fn validate_tool_sequences(messages: Vec<WireMessage>) -> Vec<WireMessage> {
     let mut out: Vec<WireMessage> = Vec::with_capacity(messages.len());
-    let mut open_tool_ids: BTreeSet<String> = BTreeSet::new();
+    let mut open_tool_ids: Vec<String> = Vec::new();
+    let mut open_tool_set: BTreeSet<String> = BTreeSet::new();
 
     for mut msg in messages {
         match msg.role {
             MessageRole::Assistant => {
+                if !open_tool_ids.is_empty() {
+                    let synthetic = open_tool_ids
+                        .iter()
+                        .map(|id| synthetic_orphan_tool_result(id))
+                        .collect();
+                    out.push(WireMessage {
+                        role: MessageRole::User,
+                        content: Value::Array(synthetic),
+                    });
+                }
                 open_tool_ids.clear();
+                open_tool_set.clear();
                 if let Value::Array(ref blocks) = msg.content {
                     for b in blocks {
                         if b.get("type").and_then(Value::as_str) == Some("tool_use")
-                            && let Some(id) = b.get("id").and_then(Value::as_str)
+                            && let Some(id) = b
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            && open_tool_set.insert(id.to_string())
                         {
-                            open_tool_ids.insert(id.to_string());
+                            open_tool_ids.push(id.to_string());
                         }
                     }
                 }
@@ -215,32 +224,134 @@ pub fn validate_tool_sequences(messages: Vec<WireMessage>) -> Vec<WireMessage> {
             MessageRole::User => {
                 if let Value::Array(blocks) = msg.content {
                     let mut seen_results: BTreeSet<String> = BTreeSet::new();
-                    let mut filtered = Vec::with_capacity(blocks.len());
+                    let mut tool_results = Vec::new();
+                    let mut other_blocks = Vec::new();
                     for b in blocks {
                         if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                             let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                             if id.is_empty()
-                                || !open_tool_ids.contains(id)
+                                || !open_tool_set.contains(id)
                                 || !seen_results.insert(id.to_string())
                             {
                                 continue;
                             }
+                            tool_results.push(b);
+                        } else {
+                            other_blocks.push(b);
                         }
-                        filtered.push(b);
+                    }
+                    for id in &open_tool_ids {
+                        if !seen_results.contains(id) {
+                            tool_results.push(synthetic_orphan_tool_result(id));
+                        }
                     }
                     open_tool_ids.clear();
-                    if !filtered.is_empty() {
-                        msg.content = Value::Array(filtered);
+                    open_tool_set.clear();
+                    tool_results.extend(other_blocks);
+                    if !tool_results.is_empty() {
+                        msg.content = Value::Array(tool_results);
                         out.push(msg);
                     }
                 } else {
+                    if !open_tool_ids.is_empty() {
+                        let mut blocks: Vec<Value> = open_tool_ids
+                            .iter()
+                            .map(|id| synthetic_orphan_tool_result(id))
+                            .collect();
+                        if let Value::String(text) = &msg.content
+                            && !text.is_empty()
+                        {
+                            blocks.push(json!({ "type": "text", "text": text }));
+                        }
+                        msg.content = Value::Array(blocks);
+                    }
                     open_tool_ids.clear();
+                    open_tool_set.clear();
                     out.push(msg);
                 }
             }
         }
     }
+
+    if !open_tool_ids.is_empty() {
+        let synthetic = open_tool_ids
+            .iter()
+            .map(|id| synthetic_orphan_tool_result(id))
+            .collect();
+        out.push(WireMessage {
+            role: MessageRole::User,
+            content: Value::Array(synthetic),
+        });
+    }
+
     out
+}
+
+/// Expand bundle-local file image refs (`source.type == "file"`) into inline base64
+/// blocks on the wire, covering both top-level `image` blocks and images nested inside
+/// `tool_result.content` arrays. Missing or unreadable files downgrade to text placeholders.
+pub fn expand_image_refs(messages: &mut [WireMessage], bundle_dir: &Path) {
+    for msg in messages.iter_mut() {
+        let Value::Array(blocks) = &mut msg.content else {
+            continue;
+        };
+        for block in blocks.iter_mut() {
+            let ty = block
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if ty == "image" {
+                expand_single_image_block(block, bundle_dir);
+            } else if ty == "tool_result"
+                && let Some(items) = block.get_mut("content").and_then(Value::as_array_mut)
+            {
+                for item in items.iter_mut() {
+                    if item.get("type").and_then(Value::as_str) == Some("image") {
+                        expand_single_image_block(item, bundle_dir);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn expand_single_image_block(block: &mut Value, bundle_dir: &Path) {
+    let Some(source) = block.get("source").and_then(Value::as_object) else {
+        return;
+    };
+    if source.get("type").and_then(Value::as_str) != Some("file") {
+        return;
+    }
+    let media_type = source
+        .get("media_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/png")
+        .to_string();
+    let rel_path = source
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(raw) = read_bundle_image_bytes(bundle_dir, &rel_path) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        if let Some(obj) = block.as_object_mut() {
+            obj.insert(
+                "source".to_string(),
+                json!({
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": b64,
+                }),
+            );
+        }
+    } else {
+        *block = json!({
+            "type": "text",
+            "text": format!("[image unavailable: {rel_path}]"),
+        });
+    }
 }
 
 /// Project durable session messages into provider-ready wire messages, inserting

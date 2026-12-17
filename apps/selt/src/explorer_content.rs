@@ -4,16 +4,19 @@
 
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, mpsc};
 
 use rune::tok::{TextStyle, radius, space};
-use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use selt_runtime::search::{ContentMatch, content_search};
 
 use crate::theme::SeltPalette;
 
 pub const MAX_EXPLORER_CONTENT_HITS: usize = 200;
 
-#[derive(Clone, Debug, Default)]
+type BgContentSearchMsg = (u64, String, bool, Result<Vec<ContentMatch>, String>);
+
+#[derive(Debug, Default)]
 pub(crate) struct ExplorerContentState {
     pub(crate) pattern: String,
     pub(crate) use_regex: bool,
@@ -22,6 +25,8 @@ pub(crate) struct ExplorerContentState {
     pub(crate) error: Option<String>,
     pub(crate) selected_hit: usize,
     pub(crate) generation: u64,
+    pub(crate) searching: bool,
+    bg_rx: Option<mpsc::Receiver<BgContentSearchMsg>>,
 }
 
 impl ExplorerContentState {
@@ -43,6 +48,7 @@ impl ExplorerContentState {
         self.truncated = truncated;
         self.error = error;
         self.selected_hit = 0;
+        self.searching = false;
     }
 
     pub(crate) fn clear(&mut self) {
@@ -52,15 +58,40 @@ impl ExplorerContentState {
         self.truncated = false;
         self.error = None;
         self.selected_hit = 0;
+        self.searching = false;
+        self.bg_rx = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
-    pub(crate) fn rerun(&mut self, root: &Path) {
+    pub(crate) fn rerun_with_waker(
+        &mut self,
+        root: &Path,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         if self.pattern.trim().is_empty() {
             return;
         }
         let pattern = self.pattern.clone();
         let use_regex = self.use_regex;
+        if let Some(wake) = waker {
+            self.generation = self.generation.wrapping_add(1);
+            let generation = self.generation;
+            let (tx, rx) = mpsc::channel();
+            self.bg_rx = Some(rx);
+            self.searching = true;
+            let root_buf = root.to_path_buf();
+            std::thread::spawn(move || {
+                let res = content_search(
+                    &root_buf,
+                    &pattern,
+                    use_regex,
+                    MAX_EXPLORER_CONTENT_HITS + 1,
+                );
+                let _ = tx.send((generation, pattern, use_regex, res));
+                wake();
+            });
+            return;
+        }
         match content_search(root, &pattern, use_regex, MAX_EXPLORER_CONTENT_HITS + 1) {
             Ok(mut matches) => {
                 let truncated = matches.len() > MAX_EXPLORER_CONTENT_HITS;
@@ -73,6 +104,49 @@ impl ExplorerContentState {
                 self.show(pattern, use_regex, Vec::new(), false, Some(err));
             }
         }
+    }
+
+    pub(crate) fn poll_bg(&mut self) -> bool {
+        let Some(rx) = &self.bg_rx else {
+            return false;
+        };
+        let mut latest = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    if msg.0 == self.generation {
+                        latest = Some(msg);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.bg_rx = None;
+            self.searching = false;
+        }
+        if let Some((_, pattern, use_regex, res)) = latest {
+            self.bg_rx = None;
+            match res {
+                Ok(mut matches) => {
+                    let truncated = matches.len() > MAX_EXPLORER_CONTENT_HITS;
+                    if truncated {
+                        matches.truncate(MAX_EXPLORER_CONTENT_HITS);
+                    }
+                    self.show(pattern, use_regex, matches, truncated, None);
+                }
+                Err(err) => {
+                    self.show(pattern, use_regex, Vec::new(), false, Some(err));
+                }
+            }
+            return true;
+        }
+        false
     }
 
     pub(crate) fn handle_key(&mut self, ev: &KeyEvent) -> Option<Option<(String, usize, usize)>> {
@@ -137,6 +211,7 @@ fn mini_btn<S: 'static>(
         .size(20.0, 20.0)
         .center()
         .radius(4.0)
+        .cursor(Cursor::Pointer)
         .fill(Color::TRANSPARENT)
         .hover(p.bg_raised)
         .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
@@ -157,7 +232,9 @@ pub(crate) fn explorer_content_section<S: 'static>(
         return None;
     }
 
-    let title_text = if state.error.is_some() {
+    let title_text = if state.searching {
+        format!("Searching for \"{}\"…", state.pattern)
+    } else if state.error.is_some() {
         format!("Could not search for \"{}\"", state.pattern)
     } else {
         let count = state.hits.len();
@@ -242,6 +319,7 @@ pub(crate) fn explorer_content_section<S: 'static>(
                     .center_y()
                     .gap(6.0)
                     .radius(4.0)
+                    .cursor(Cursor::Pointer)
                     .fill(if selected {
                         p.accent.alpha(0.14)
                     } else {

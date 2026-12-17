@@ -6,7 +6,6 @@ use selt_runtime::verify::VerifyState;
 use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActivePane, AppState, ToastNotice};
-use crate::notifications;
 use crate::theme::SeltPalette;
 
 pub(crate) fn explorer_divider(p: SeltPalette) -> El {
@@ -113,7 +112,7 @@ fn restore_btn(
         .child(text(label).font(type_::LABEL).color(p.text).a11y_hidden())
 }
 
-pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
+pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> El {
     let mono = TextStyle::new(11.0, 400.0).mono();
     let mut left = row().grow(1.0).min_w(0.0).center_y().gap(6.0);
 
@@ -157,7 +156,6 @@ pub(crate) fn status_bar(state: &AppState, p: SeltPalette) -> El {
     }
 
     let working = state.terminals.activity.working_count();
-    let attention = notifications::collect_attention_entries(state).len();
     let activity_label = if attention > 0 {
         format!("{attention} attention")
     } else if working > 0 {
@@ -372,6 +370,7 @@ pub(crate) fn notification_toast(
                         .size(20.0, 20.0)
                         .center()
                         .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
                         .hover(p.bg_hover)
                         .on_press(|s: &mut AppState| s.toast_notice = None)
                         .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
@@ -388,7 +387,9 @@ pub(crate) fn notification_toast(
                     .px(space::S2)
                     .center()
                     .radius(radius::SM)
+                    .cursor(Cursor::Pointer)
                     .fill(p.accent)
+                    .hover(p.accent.alpha(0.85))
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         s.focus_attention_terminal(&tid);
                         s.focus_terminal_if_visible(tx);

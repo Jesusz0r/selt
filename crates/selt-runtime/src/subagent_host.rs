@@ -1,12 +1,12 @@
 //! Host supervisor for headless background `--subagent-task` child runs
 //! (`v0.1.80:electron/subagents.ts`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selt_shared::durable_write::durable_atomic_write;
@@ -23,6 +23,7 @@ pub const MAX_SUBAGENT_HOST_CHILDREN: usize = 4;
 pub const SUBAGENT_MAX_ATTEMPTS: usize = 3;
 pub const SUBAGENT_STDOUT_CAP_BYTES: usize = 256 * 1024;
 pub const SUBAGENT_STDERR_CAP_BYTES: usize = 8 * 1024;
+const MAX_SETTLED_RUNS: usize = 256;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -64,12 +65,29 @@ struct LiveHostRun {
 struct HostState {
     runs: BTreeMap<String, LiveHostRun>,
     settled: BTreeMap<String, SubagentResultFile>,
+    settled_order: VecDeque<String>,
     unseen_settled: Vec<(String, SubagentResultFile)>,
+}
+
+impl HostState {
+    fn record_settled(&mut self, key: String, res: SubagentResultFile) {
+        if self.settled.insert(key.clone(), res).is_none() {
+            self.settled_order.push_back(key);
+        }
+        while self.settled.len() > MAX_SETTLED_RUNS {
+            let Some(oldest) = self.settled_order.pop_front() else {
+                break;
+            };
+            self.settled.remove(&oldest);
+        }
+    }
 }
 
 pub struct SubagentHost {
     config: SubagentHostConfig,
     state: Arc<Mutex<HostState>>,
+    settled_cv: Arc<Condvar>,
+    claims_io_lock: Arc<Mutex<()>>,
 }
 
 impl SubagentHost {
@@ -77,6 +95,8 @@ impl SubagentHost {
         Self {
             config,
             state: Arc::new(Mutex::new(HostState::default())),
+            settled_cv: Arc::new(Condvar::new()),
+            claims_io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -238,13 +258,11 @@ impl SubagentHost {
                         child_pid: Arc::clone(&child_pid),
                     },
                 );
-                let claims = owner_claim_sets(&st, parent_tid);
-                let _ = write_subagent_claims_file(events_dir, parent_tid, &claims);
                 Ok(())
             }
         };
 
-        if let Err(ref reason) = proposal {
+        if let Err(reason) = proposal {
             let _ = commit_subagent_admission(
                 events_dir,
                 parent_tid,
@@ -252,9 +270,10 @@ impl SubagentHost {
                 task.created_at,
                 Err(reason.clone()),
             );
-            write_failed_result_best_effort(events_dir, parent_tid, run_id, reason);
-            return Err(reason.clone());
+            write_failed_result_best_effort(events_dir, parent_tid, run_id, &reason);
+            return Err(reason);
         }
+        self.publish_owner_claims(events_dir, parent_tid);
 
         if let Err(reason) =
             commit_subagent_admission(events_dir, parent_tid, run_id, task.created_at, Ok(()))
@@ -266,6 +285,8 @@ impl SubagentHost {
 
         let cfg = self.config.clone();
         let state_arc = Arc::clone(&self.state);
+        let settled_cv = Arc::clone(&self.settled_cv);
+        let claims_io_lock = Arc::clone(&self.claims_io_lock);
         let dir_owned = events_dir.to_path_buf();
         let tid_owned = parent_tid.to_string();
         let run_owned = run_id.to_string();
@@ -291,16 +312,22 @@ impl SubagentHost {
                 &dir_owned,
                 subagent_live_file_name(&tid_owned, &run_owned).as_deref(),
             );
-            if let Ok(mut st) = state_arc.lock() {
+            let sibling_conflicts = if let Ok(mut st) = state_arc.lock() {
                 let sibling_conflicts =
                     detect_sibling_conflicts(&st, &tid_owned, &run_owned, &res_file.touched);
                 st.runs.remove(&key);
-                st.settled.insert(key, res_file.clone());
+                st.record_settled(key, res_file.clone());
                 st.unseen_settled
                     .push((tid_owned.clone(), res_file.clone()));
-                let claims = owner_claim_sets(&st, &tid_owned);
-                let _ = write_subagent_claims_file(&dir_owned, &tid_owned, &claims);
                 drop(st);
+                settled_cv.notify_all();
+                Some(sibling_conflicts)
+            } else {
+                settled_cv.notify_all();
+                None
+            };
+            if let Some(sibling_conflicts) = sibling_conflicts {
+                publish_owner_claims_with(&claims_io_lock, &state_arc, &dir_owned, &tid_owned);
                 let note = format_owner_mailbox_note(&res_file, &sibling_conflicts);
                 let _ = append_owner_mailbox(&dir_owned, &tid_owned, &note);
             }
@@ -328,13 +355,19 @@ impl SubagentHost {
         if let Ok(mut r) = kill_reason.lock() {
             *r = Some(reason.to_string());
         }
-        killed.store(true, Ordering::Release);
+        // Synchronize `killed` publication with `child_pid` so `run_supervised_child`
+        // cannot miss a kill signal between `spawn()` and blocking `wait()`.
+        let pid_opt = {
+            let g = pid_arc.lock().ok();
+            killed.store(true, Ordering::Release);
+            g.and_then(|v| *v)
+        };
         write_subagent_marker(
             &events_dir,
             subagent_settling_file_name(parent_tid, run_id).as_deref(),
         );
-        if let Some(pid) = pid_arc.lock().ok().and_then(|g| *g) {
-            crate::terminal::kill_process_group(pid, false);
+        if let Some(pid) = pid_opt {
+            crate::terminal::kill_process_group(pid, true);
         }
         true
     }
@@ -355,31 +388,64 @@ impl SubagentHost {
     ) -> Option<SubagentResultFile> {
         let key = format!("{parent_tid}/{run_id}");
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            let mut still_running = false;
-            if let Ok(st) = self.state.lock() {
-                if let Some(res) = st.settled.get(&key) {
-                    return Some(res.clone());
+        let mut st = self.state.lock().ok()?;
+        loop {
+            if let Some(res) = st.settled.get(&key) {
+                return Some(res.clone());
+            }
+            let still_running = st.runs.contains_key(&key);
+            if !still_running {
+                drop(st);
+                if let Ok(Some(res)) = read_subagent_result_file(events_dir, parent_tid, run_id) {
+                    return Some(res);
                 }
-                still_running = st.runs.contains_key(&key);
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+                st = self.state.lock().ok()?;
+                continue;
             }
-            if !still_running
-                && let Ok(Some(res)) = read_subagent_result_file(events_dir, parent_tid, run_id)
-            {
-                return Some(res);
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            let wait_dur = (deadline - now).min(Duration::from_millis(250));
+            let (guard, _) = self.settled_cv.wait_timeout(st, wait_dur).ok()?;
+            st = guard;
         }
-        None
+    }
+
+    fn publish_owner_claims(&self, events_dir: &Path, parent_tid: &str) {
+        publish_owner_claims_with(&self.claims_io_lock, &self.state, events_dir, parent_tid);
     }
 
     fn remove_and_publish_claims(&self, key: &str, parent_tid: &str, events_dir: &Path) {
         if let Ok(mut st) = self.state.lock() {
             st.runs.remove(key);
-            let claims = owner_claim_sets(&st, parent_tid);
-            let _ = write_subagent_claims_file(events_dir, parent_tid, &claims);
         }
+        self.publish_owner_claims(events_dir, parent_tid);
     }
+}
+
+/// Publishes the authoritative live claims snapshot for `parent_tid`.
+///
+/// Strict lock order: `claims_io_lock -> state` (and `state` is dropped before disk I/O),
+/// preventing a delayed publisher from overwriting the file with a stale snapshot.
+fn publish_owner_claims_with(
+    claims_io_lock: &Mutex<()>,
+    state: &Mutex<HostState>,
+    events_dir: &Path,
+    parent_tid: &str,
+) {
+    let Ok(_io) = claims_io_lock.lock() else {
+        return;
+    };
+    let Ok(claims) = state.lock().map(|st| owner_claim_sets(&st, parent_tid)) else {
+        return;
+    };
+    let _ = write_subagent_claims_file(events_dir, parent_tid, &claims);
 }
 
 fn owner_claim_sets(st: &HostState, parent_tid: &str) -> Vec<SubagentClaimSet> {
@@ -562,9 +628,12 @@ fn run_supervised_child(
         };
 
         let child_id = child.id();
-        if let Ok(mut g) = child_pid.lock() {
-            *g = Some(child_id);
-        }
+        let killed_before_publish = {
+            if let Ok(mut g) = child_pid.lock() {
+                *g = Some(child_id);
+            }
+            killed.load(Ordering::Acquire)
+        };
         let h_out = child
             .stdout
             .take()
@@ -574,19 +643,13 @@ fn run_supervised_child(
             .take()
             .map(|e| spawn_tail_reader(e, SUBAGENT_STDERR_CAP_BYTES));
 
-        let mut killed_group = false;
-        let status = loop {
-            if killed.load(Ordering::Acquire) && !killed_group {
-                killed_group = true;
-                crate::terminal::kill_process_group(child_id, true);
-                let _ = child.kill();
-            }
-            match child.try_wait() {
-                Ok(Some(s)) => break Ok(s),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => break Err(e),
-            }
-        };
+        if killed_before_publish {
+            crate::terminal::kill_process_group(child_id, true);
+            let _ = child.kill();
+        }
+        // Block directly in `wait()` instead of 50 Hz `try_wait()` polling;
+        // `kill_run` signals the child process group directly to unblock `wait()`.
+        let status = child.wait();
         if let Ok(mut g) = child_pid.lock() {
             *g = None;
         }
@@ -753,6 +816,12 @@ fn format_owner_mailbox_note(res: &SubagentResultFile, conflicts: &[String]) -> 
 /// observes child subagent completions and sibling conflict warnings on its next turn.
 pub fn append_owner_mailbox(events_dir: &Path, parent_tid: &str, note: &str) -> Result<(), String> {
     const MAX_MAILBOX_BYTES: usize = 32 * 1024;
+    static MAILBOX_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = MAILBOX_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "mailbox lock poisoned".to_string())?;
+
     let path = events_dir.join(format!("mailbox-{parent_tid}.txt"));
     let mut content = fs::read_to_string(&path).unwrap_or_default();
     if !content.is_empty() && !content.ends_with('\n') {
@@ -768,4 +837,78 @@ pub fn append_owner_mailbox(events_dir: &Path, parent_tid: &str, note: &str) -> 
         content = content[cut..].to_string();
     }
     durable_atomic_write(&path, content.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selt_shared::subagent_wire::read_subagent_claims_file;
+    use uuid::Uuid;
+
+    fn dummy_run(parent_tid: &str, run_id: &str, paths: &[&str], dir: &Path) -> LiveHostRun {
+        LiveHostRun {
+            parent_tid: parent_tid.to_string(),
+            run_id: run_id.to_string(),
+            paths: paths.iter().map(|s| (*s).to_string()).collect(),
+            events_dir: dir.to_path_buf(),
+            killed: Arc::new(AtomicBool::new(false)),
+            kill_reason: Arc::new(Mutex::new(None)),
+            child_pid: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[test]
+    fn publish_owner_claims_never_overwrites_with_stale_snapshot() {
+        let dir = std::env::temp_dir().join(format!("selt-claims-race-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let host = Arc::new(SubagentHost::new(SubagentHostConfig::new("/bin/false")));
+        // Hold claims_io_lock to stall an earlier publisher before it writes to disk.
+        let io_guard = host.claims_io_lock.lock().unwrap();
+
+        {
+            let mut st = host.state.lock().unwrap();
+            st.runs.insert(
+                "term-1/bg-stale".to_string(),
+                dummy_run("term-1", "bg-stale", &["src/old.rs"], &dir),
+            );
+        }
+
+        let host_bg = Arc::clone(&host);
+        let dir_bg = dir.clone();
+        let stalled_publisher = std::thread::spawn(move || {
+            host_bg.publish_owner_claims(&dir_bg, "term-1");
+        });
+
+        // Give the background thread a moment to block on claims_io_lock.
+        std::thread::sleep(Duration::from_millis(30));
+
+        // While the publisher is blocked on claims_io_lock, bg-stale settles and bg-fresh starts.
+        {
+            let mut st = host.state.lock().unwrap();
+            st.runs.remove("term-1/bg-stale");
+            st.runs.insert(
+                "term-1/bg-fresh".to_string(),
+                dummy_run("term-1", "bg-fresh", &["src/new.rs"], &dir),
+            );
+        }
+
+        // Release claims_io_lock; the previously stalled publisher must read fresh state inside the lock.
+        drop(io_guard);
+        stalled_publisher.join().unwrap();
+
+        let on_disk = read_subagent_claims_file(&dir, "term-1")
+            .unwrap()
+            .expect("claims file should exist");
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk[0].run_id, "bg-fresh");
+        assert_eq!(on_disk[0].paths, vec!["src/new.rs"]);
+
+        // Removing the last run publishes an empty claim set cleanly.
+        host.remove_and_publish_claims("term-1/bg-fresh", "term-1", &dir);
+        let after = read_subagent_claims_file(&dir, "term-1").unwrap();
+        assert!(after.is_none() || after.as_ref().is_some_and(Vec::is_empty));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

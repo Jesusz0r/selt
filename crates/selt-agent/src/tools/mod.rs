@@ -6,10 +6,17 @@ pub mod browser;
 pub mod desktop;
 pub mod fs_edit;
 pub mod fs_tools;
+pub mod handoff;
 pub mod net;
 pub mod preview;
+pub mod schedule;
+pub mod secret;
+pub mod sessions;
 
-pub use fs_tools::{FILE_TAG_ATTACH_CAP, expand_file_tags, parse_file_tags};
+pub use fs_tools::{
+    FILE_TAG_ATTACH_CAP, FILE_TAG_TOTAL_CAP_BYTES, expand_file_tags, expand_file_tags_scoped,
+    parse_file_tags,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -19,6 +26,7 @@ use std::sync::atomic::AtomicBool;
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::{Value, json};
 
+use crate::providers::ProviderId;
 use crate::skills::SkillIndexSkill;
 use crate::tool_dispatch::{SchemaType, ToolSchema};
 
@@ -35,6 +43,10 @@ pub struct ToolContext {
     pub cancel: Arc<AtomicBool>,
     pub approve_bash: Option<BashApprovalHook>,
     pub subagent_claims_ctx: Option<(PathBuf, String, Option<String>)>,
+    pub sessions_root: Option<PathBuf>,
+    pub current_session_id: Option<String>,
+    pub provider: Option<ProviderId>,
+    pub worldline_candidate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,7 +143,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "read_file",
             wire_definition: json!({
                 "name": "read_file",
-                "description": "Read a project or allowed file with optional start_line/end_line or byte offset.",
+                "description": "Read a file or list a directory (project-relative or external path; sensitive credential paths outside the project are blocked) with optional start_line/end_line or byte offset.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -363,7 +375,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: preview::PREVIEW_TOOL_NAME,
             wire_definition: json!({
                 "name": preview::PREVIEW_TOOL_NAME,
-                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, get, scroll, hover, back, forward, logs, handoff, close). Close the preview (action: \"close\") once your inspection or verification is finished unless keeping it open is useful for the user (e.g., to review a visual change, test the page, or complete a handoff).",
+                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, get, scroll, hover, back, forward, logs, handoff, close). Close the preview (action: \"close\") once your inspection or verification is finished unless keeping it open is useful for the user (e.g., to review a visual change, test the page, or complete a handoff). For API keys or secrets displayed on a page, use the `secret` tool (`capture_preview` or `capture_clipboard`) instead of `get` or `screenshot`, and pass `{{secret:sec_...}}` handles to `fill`/`type` so raw secrets never enter context.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": true,
@@ -401,6 +413,10 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
         },
         browser::browser_tool_definition(),
         desktop::desktop_tool_definition(),
+        sessions::sessions_tool_definition(),
+        handoff::handoff_tool_definition(),
+        schedule::schedule_tool_definition(),
+        secret::secret_tool_definition(),
     ]
 }
 
@@ -418,6 +434,10 @@ pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> Too
         "preview" => preview::run_preview(ctx, input),
         "browser" => browser::run_browser(ctx, input),
         "desktop" => desktop::run_desktop(ctx, input),
+        "sessions" => sessions::run_sessions(ctx, input),
+        "handoff" => handoff::run_handoff(ctx, input),
+        "schedule" => schedule::run_schedule(ctx, input),
+        "secret" => secret::run_secret(ctx, input),
         other => ToolExecResult::refused(format!("error: unknown tool '{other}'")),
     }
 }

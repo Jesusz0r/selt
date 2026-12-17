@@ -197,3 +197,375 @@ fn external_cli_three_consecutive_tool_failures_trigger_blocked_attention() {
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn cli_handoff_validates_payload_and_dispatches_targets() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("cli-handoff");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({ "type": "handoff", "prompt": "   " }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert!(resp.error.unwrap_or_default().contains("prompt"));
+
+    let (tx2, rx2) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({ "type": "handoff", "target": "unknown_cli", "prompt": "hello" }),
+        reply_tx: tx2,
+    });
+    let resp2 = rx2.recv().unwrap();
+    assert!(!resp2.ok);
+    assert!(resp2.error.unwrap_or_default().contains("Unsupported"));
+
+    // End-to-end PTY handoff spawn verifying env propagation, focus control, and project isolation.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let proj_a = data_dir.join("proj-a");
+        let proj_b = data_dir.join("proj-b");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        state.open_project_dir(&proj_a).unwrap();
+        let proj_a_key = state.active_project_key();
+        state.open_project_dir(&proj_b).unwrap();
+        let proj_b_key = state.active_project_key();
+        assert_ne!(proj_a_key, proj_b_key);
+
+        let dump_file = data_dir.join("handoff-env.txt");
+        let dump_tmp = data_dir.join("handoff-env.tmp");
+        let mock_agent = data_dir.join("mock-selt-agent.sh");
+        fs::write(
+            &mock_agent,
+            format!(
+                "#!/bin/sh\nprintf 'PROV=%s\\nMODEL=%s\\nEFF=%s\\nPROMPT=%s\\nSFILE=%s\\n' \"$SELT_CORE_PROVIDER\" \"$SELT_CORE_MODEL\" \"$SELT_CORE_EFFORT\" \"$SELT_INITIAL_PROMPT\" \"$SELT_CORE_SESSION_FILE\" > '{}' && mv '{}' '{}'\n",
+                dump_tmp.display(),
+                dump_tmp.display(),
+                dump_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_agent).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_agent, perms).unwrap();
+
+        // 1. Background-project handoff (proj_a while proj_b is active): stays isolated to proj_a.
+        let prev_active = state.terminals.active;
+        let (bg_tid, bg_sid) = state
+            .spawn_core_agent_with_bin(
+                mock_agent.clone(),
+                Some(proj_a.clone()),
+                Some(proj_a_key.clone()),
+                None,
+                None,
+                None,
+                Some("openai".into()),
+                Some("gpt-5.4".into()),
+                Some("high".into()),
+                Some("Finish PKCE handoff".into()),
+                Some("PKCE Handoff".into()),
+                true,
+                false,
+            )
+            .expect("background handoff spawn");
+        assert_eq!(state.terminals.active, prev_active);
+        let bg_tab = state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == bg_tid)
+            .unwrap();
+        assert_eq!(bg_tab.project_key, proj_a_key);
+        assert_eq!(bg_tab.title, "PKCE Handoff");
+        assert!(!bg_sid.is_empty());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !dump_file.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let dumped = fs::read_to_string(&dump_file).expect("mock agent env dump");
+        assert!(dumped.contains("PROV=openai"), "got: {dumped}");
+        assert!(dumped.contains("MODEL=gpt-5.4"), "got: {dumped}");
+        assert!(dumped.contains("EFF=high"), "got: {dumped}");
+        assert!(
+            dumped.contains("PROMPT=Finish PKCE handoff"),
+            "got: {dumped}"
+        );
+        assert!(
+            dumped.contains(&proj_a_key),
+            "expected proj_a session dir, got: {dumped}"
+        );
+
+        // 2. Active-project handoff with focus=true focuses new tab; focus=false preserves it.
+        let (fg_tid, _) = state
+            .spawn_core_agent_with_bin(
+                mock_agent.clone(),
+                Some(proj_b.clone()),
+                Some(proj_b_key.clone()),
+                None,
+                None,
+                None,
+                Some("anthropic".into()),
+                Some("claude-opus-4-6".into()),
+                Some("medium".into()),
+                Some("Continue active project".into()),
+                Some("Active Handoff".into()),
+                true,
+                false,
+            )
+            .expect("foreground handoff spawn");
+        let fg_idx = state
+            .terminals
+            .tabs
+            .iter()
+            .position(|t| t.id == fg_tid)
+            .unwrap();
+        assert_eq!(state.terminals.active, Some(fg_idx));
+
+        let (no_focus_tid, _) = state
+            .spawn_core_agent_with_bin(
+                mock_agent,
+                Some(proj_b),
+                Some(proj_b_key),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("Background tab in active project".into()),
+                Some("Quiet Tab".into()),
+                false,
+                false,
+            )
+            .expect("focus=false handoff spawn");
+        assert_ne!(no_focus_tid, fg_tid);
+        assert_eq!(state.terminals.active, Some(fg_idx));
+    }
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn cli_secret_broker_keeps_secrets_blind_across_env_auth_and_exec() {
+    use selt_agent::auth::{AuthReadResult, AuthStore, StoredCredential};
+    use selt_runtime::cli_server::PendingCliCommand;
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("cli-secret-data");
+    let proj_dir = temp_dir("cli-secret-proj");
+    fs::write(proj_dir.join(".gitignore"), ".env*\n").unwrap();
+    fs::write(proj_dir.join(".env.local"), "# existing\nPORT=3000\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+
+    let raw_stripe = "selt_test_51BlindSecretValue99887766";
+    let meta = state
+        .secret_vault
+        .store("Stripe test key", "preview", raw_stripe, 1_000)
+        .unwrap();
+
+    // 1. `list` returns metadata ONLY — never the raw secret.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({ "type": "secret", "action": "list" }),
+        reply_tx: tx,
+    });
+    let list_resp = rx.recv().unwrap();
+    assert!(list_resp.ok);
+    let list_json = serde_json::to_string(&list_resp.data).unwrap();
+    assert!(list_json.contains(&meta.handle));
+    assert!(!list_json.contains(raw_stripe));
+
+    // 2. `set_env` writes the raw secret to `.env.local` (preserving PORT=3000) without echoing it.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "secret",
+            "action": "set_env",
+            "handle": meta.handle,
+            "key": "STRIPE_SECRET_KEY",
+            "file": ".env.local",
+            "cwd": proj_dir.to_string_lossy(),
+        }),
+        reply_tx: tx,
+    });
+    let env_resp = rx.recv().unwrap();
+    assert!(env_resp.ok, "set_env failed: {:?}", env_resp.error);
+    assert!(
+        !env_resp
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(raw_stripe)
+    );
+    let env_disk = fs::read_to_string(proj_dir.join(".env.local")).unwrap();
+    assert!(env_disk.contains("PORT=3000"));
+    assert!(env_disk.contains(&format!("STRIPE_SECRET_KEY={raw_stripe}")));
+
+    // 3. `save_provider_key` writes directly into temp auth.json (never host ~/.selt/agent!).
+    let auth_path = data_dir.join("auth.json");
+    let auth_resp =
+        state.save_secret_provider_key_to(&meta.handle, "opencode-go", auth_path.clone());
+    assert!(
+        auth_resp.ok,
+        "save_provider_key failed: {:?}",
+        auth_resp.error
+    );
+    assert!(
+        !auth_resp
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(raw_stripe)
+    );
+    let AuthReadResult::Ok(map) = AuthStore::new(auth_path).read() else {
+        panic!("expected valid temp auth.json");
+    };
+    assert!(matches!(
+        StoredCredential::parse(map.get("opencode-go").unwrap()),
+        Some(StoredCredential::ApiKey { ref key, .. }) if key == raw_stripe
+    ));
+
+    // 4. `exec` injects the real secret into child env while scrubbing raw AND base64 leaks from stdout/stderr.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "secret",
+            "action": "exec",
+            "command": "printf 'len=%d raw=%s b64=%s\\n' \"${#STRIPE_SECRET_KEY}\" \"$STRIPE_SECRET_KEY\" \"$(printf '%s' \"$STRIPE_SECRET_KEY\" | base64)\"; printf 'err=%s\\n' \"$STRIPE_SECRET_KEY\" >&2",
+            "env": { "STRIPE_SECRET_KEY": meta.handle },
+            "cwd": proj_dir.to_string_lossy(),
+            "timeout_s": 10,
+        }),
+        reply_tx: tx,
+    });
+    let exec_resp = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(exec_resp.ok, "secret exec failed: {:?}", exec_resp.error);
+    let combined = format!(
+        "{}\n{}",
+        exec_resp.message.as_deref().unwrap_or(""),
+        serde_json::to_string(&exec_resp.data).unwrap_or_default()
+    );
+    assert!(
+        combined.contains(&format!("len={}", raw_stripe.len())),
+        "child process must receive real secret env var, got: {combined}"
+    );
+    assert!(
+        !combined.contains(raw_stripe),
+        "raw secret must NEVER leak in exec output: {combined}"
+    );
+    assert!(
+        combined.contains(&format!("[REDACTED:{}]", meta.handle)),
+        "expected redaction marker in exec output: {combined}"
+    );
+
+    // 5. Generic `capture_env` -> `write_file` -> `replace_in_file` work blindly for ANY file format.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "secret",
+            "action": "capture_env",
+            "file": ".env.local",
+            "key": "STRIPE_SECRET_KEY",
+            "cwd": proj_dir.to_string_lossy(),
+        }),
+        reply_tx: tx,
+    });
+    let cap_env_resp = rx.recv().unwrap();
+    assert!(
+        cap_env_resp.ok,
+        "capture_env failed: {:?}",
+        cap_env_resp.error
+    );
+    let cap_token = cap_env_resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("token"))
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    assert!(
+        !cap_env_resp
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(raw_stripe)
+    );
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "secret",
+            "action": "write_file",
+            "file": "config/local.toml",
+            "content": format!("api_token = \"{cap_token}\"\nother = \"PLACEHOLDER\"\n"),
+            "cwd": proj_dir.to_string_lossy(),
+        }),
+        reply_tx: tx,
+    });
+    let wr_resp = rx.recv().unwrap();
+    assert!(wr_resp.ok, "write_file failed: {:?}", wr_resp.error);
+    assert!(
+        !wr_resp
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(raw_stripe)
+    );
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "secret",
+            "action": "replace_in_file",
+            "file": "config/local.toml",
+            "target": "PLACEHOLDER",
+            "replacement": cap_token,
+            "cwd": proj_dir.to_string_lossy(),
+        }),
+        reply_tx: tx,
+    });
+    let rep_resp = rx.recv().unwrap();
+    assert!(rep_resp.ok, "replace_in_file failed: {:?}", rep_resp.error);
+    let toml_disk = fs::read_to_string(proj_dir.join("config/local.toml")).unwrap();
+    assert_eq!(
+        toml_disk,
+        format!("api_token = \"{raw_stripe}\"\nother = \"{raw_stripe}\"\n")
+    );
+
+    // 6. `copy_to_clipboard` queues copy cleanly, and `clear` wipes the RAM vault.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "secret",
+            "action": "copy_to_clipboard",
+            "handle": meta.handle,
+        }),
+        reply_tx: tx,
+    });
+    assert!(rx.recv().unwrap().ok);
+    assert_eq!(state.pending_secret_clipboard_writes.len(), 1);
+    assert_eq!(state.pending_secret_clipboard_writes[0], raw_stripe);
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({ "type": "secret", "action": "clear" }),
+        reply_tx: tx,
+    });
+    assert!(rx.recv().unwrap().ok);
+    assert!(state.secret_vault.is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

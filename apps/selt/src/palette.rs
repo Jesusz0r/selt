@@ -1,5 +1,6 @@
 //! Unified Omnibar, Quick Open, Command Palette, and Content Search state.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -75,6 +76,13 @@ impl PaletteItem {
     }
 }
 
+struct PaletteItemsCache {
+    mode: PaletteMode,
+    source_version: u64,
+    query: String,
+    items: Vec<PaletteItem>,
+}
+
 pub struct PaletteState {
     pub open: bool,
     pub mode: PaletteMode,
@@ -82,6 +90,7 @@ pub struct PaletteState {
     pub selected: usize,
     pub projects: Vec<(String, String)>,
     pub cached_files: Vec<String>,
+    pub cached_files_root: Option<PathBuf>,
     pub file_matches: Vec<QuickOpenMatch>,
     pub content_matches: Vec<ContentMatch>,
     pub sessions_root: Option<PathBuf>,
@@ -90,6 +99,8 @@ pub struct PaletteState {
     pub content_truncated: bool,
     pub search_error: Option<String>,
     pub(crate) bg_search: AsyncSearchHub,
+    source_version: u64,
+    items_cache: RefCell<Option<PaletteItemsCache>>,
 }
 
 impl Default for PaletteState {
@@ -101,6 +112,7 @@ impl Default for PaletteState {
             selected: 0,
             projects: Vec::new(),
             cached_files: Vec::new(),
+            cached_files_root: None,
             file_matches: Vec::new(),
             content_matches: Vec::new(),
             sessions_root: None,
@@ -109,6 +121,8 @@ impl Default for PaletteState {
             content_truncated: false,
             search_error: None,
             bg_search: AsyncSearchHub::default(),
+            source_version: 0,
+            items_cache: RefCell::new(None),
         }
     }
 }
@@ -132,6 +146,10 @@ fn matches_all_terms(haystack: &str, terms: &[String]) -> bool {
 }
 
 impl PaletteState {
+    fn bump_source_version(&mut self) {
+        self.source_version = self.source_version.wrapping_add(1);
+    }
+
     pub fn set_sessions_root(&mut self, root: Option<PathBuf>) {
         self.sessions_root = root;
     }
@@ -142,15 +160,84 @@ impl PaletteState {
         project_root: Option<&Path>,
         projects: Vec<(String, String)>,
     ) {
+        self.open_with_waker(mode, project_root, projects, None);
+    }
+
+    pub fn open_with_waker(
+        &mut self,
+        mode: PaletteMode,
+        project_root: Option<&Path>,
+        projects: Vec<(String, String)>,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         self.open = true;
         self.mode = mode;
         self.query = TextEdit::new("");
         self.selected = 0;
         self.projects = projects;
+        self.search_error = None;
+        self.bg_search.cancel();
+        let root_changed = self.cached_files_root.as_deref() != project_root;
+        if root_changed {
+            self.cached_files.clear();
+            self.cached_files_root = project_root.map(Path::to_path_buf);
+        }
+        if let Some(wake) = waker {
+            match mode {
+                PaletteMode::All | PaletteMode::QuickOpen => {
+                    if let Some(root) = project_root {
+                        self.bg_search.dispatch_project_files(
+                            root.to_path_buf(),
+                            MAX_INDEXED_FILES,
+                            wake,
+                        );
+                    }
+                    // Score whatever is already cached (empty on fresh root) immediately,
+                    // then update seamlessly when the background file listing finishes.
+                    self.score_cached_files("");
+                    self.bump_source_version();
+                    return;
+                }
+                PaletteMode::Sessions => {
+                    if let Some(sroot) = self.sessions_root.clone() {
+                        self.bg_search
+                            .dispatch_session_search(sroot, String::new(), wake);
+                    } else {
+                        self.session_matches.clear();
+                    }
+                    self.bump_source_version();
+                    return;
+                }
+                PaletteMode::ContentSearch => {
+                    self.content_matches.clear();
+                    self.content_truncated = false;
+                    self.bump_source_version();
+                    return;
+                }
+                PaletteMode::Commands => {
+                    self.bump_source_version();
+                    return;
+                }
+            }
+        }
         self.cached_files = project_root
             .map(|root| list_project_files(root, MAX_INDEXED_FILES))
             .unwrap_or_default();
         self.refresh_results(project_root);
+    }
+
+    fn score_cached_files(&mut self, query: &str) {
+        self.file_truncated = false;
+        if detect_github_omnibar_ref(query).is_some_and(|g| g.is_url) {
+            self.file_matches.clear();
+            return;
+        }
+        let mut hits = score_project_files(&self.cached_files, query, MAX_PALETTE_RESULTS + 1);
+        if hits.len() > MAX_PALETTE_RESULTS {
+            hits.truncate(MAX_PALETTE_RESULTS);
+            self.file_truncated = true;
+        }
+        self.file_matches = hits;
     }
 
     pub fn switch_mode(
@@ -162,14 +249,17 @@ impl PaletteState {
         if self.mode == mode {
             return;
         }
+        self.bg_search.cancel();
         self.mode = mode;
         self.selected = 0;
+        self.bump_source_version();
         self.refresh_results_with_waker(project_root, wake);
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.query.focused = false;
+        self.bg_search.cancel();
     }
 
     pub fn refresh_results_with_waker(
@@ -180,10 +270,28 @@ impl PaletteState {
         if let Some(wake) = waker {
             let query = self.query.text.clone();
             match self.mode {
+                PaletteMode::All | PaletteMode::QuickOpen => {
+                    if self.cached_files.is_empty()
+                        && let Some(root) = project_root
+                    {
+                        if !self.bg_search.searching {
+                            self.bg_search.dispatch_project_files(
+                                root.to_path_buf(),
+                                MAX_INDEXED_FILES,
+                                wake,
+                            );
+                        }
+                    } else {
+                        self.score_cached_files(&query);
+                    }
+                    self.bump_source_version();
+                    return;
+                }
                 PaletteMode::ContentSearch => {
                     self.search_error = None;
                     self.content_truncated = false;
                     if query.trim().is_empty() {
+                        self.bg_search.cancel();
                         self.content_matches.clear();
                     } else if let Some(root) = project_root {
                         self.bg_search.dispatch_content_search(
@@ -195,6 +303,7 @@ impl PaletteState {
                     } else {
                         self.content_matches.clear();
                     }
+                    self.bump_source_version();
                     return;
                 }
                 PaletteMode::Sessions => {
@@ -203,9 +312,13 @@ impl PaletteState {
                     } else {
                         self.session_matches.clear();
                     }
+                    self.bump_source_version();
                     return;
                 }
-                _ => {}
+                PaletteMode::Commands => {
+                    self.bump_source_version();
+                    return;
+                }
             }
         }
         self.refresh_results(project_root);
@@ -218,6 +331,12 @@ impl PaletteState {
         }
         for msg in msgs {
             match msg {
+                BgSearchResult::ProjectFiles { root, files, .. } => {
+                    self.cached_files_root = Some(root);
+                    self.cached_files = files;
+                    let query = self.query.text.clone();
+                    self.score_cached_files(&query);
+                }
                 BgSearchResult::Content { result, .. } => match result {
                     Ok(mut hits) => {
                         self.search_error = None;
@@ -237,7 +356,8 @@ impl PaletteState {
                 BgSearchResult::Retention(_) => {}
             }
         }
-        let len = self.items().len();
+        self.bump_source_version();
+        let len = self.with_items(|items| items.len());
         if self.selected >= len {
             self.selected = len.saturating_sub(1);
         }
@@ -260,14 +380,9 @@ impl PaletteState {
                         && let Some(root) = project_root
                     {
                         self.cached_files = list_project_files(root, MAX_INDEXED_FILES);
+                        self.cached_files_root = Some(root.to_path_buf());
                     }
-                    let mut hits =
-                        score_project_files(&self.cached_files, &query, MAX_PALETTE_RESULTS + 1);
-                    if hits.len() > MAX_PALETTE_RESULTS {
-                        hits.truncate(MAX_PALETTE_RESULTS);
-                        self.file_truncated = true;
-                    }
-                    self.file_matches = hits;
+                    self.score_cached_files(&query);
                 }
             }
             PaletteMode::ContentSearch => {
@@ -299,11 +414,13 @@ impl PaletteState {
                     .unwrap_or_default();
             }
         }
-        let items = self.items();
-        self.selected = prev_selected
-            .as_ref()
-            .and_then(|prev| items.iter().position(|cur| cur.same_target(prev)))
-            .unwrap_or(0);
+        self.bump_source_version();
+        self.selected = self.with_items(|items| {
+            prev_selected
+                .as_ref()
+                .and_then(|prev| items.iter().position(|cur| cur.same_target(prev)))
+                .unwrap_or(0)
+        });
     }
 
     fn matching_commands(&self, terms: &[String]) -> Vec<&'static CommandDefinition> {
@@ -334,7 +451,7 @@ impl PaletteState {
             .collect()
     }
 
-    pub fn items(&self) -> Vec<PaletteItem> {
+    fn compute_items(&self) -> Vec<PaletteItem> {
         let q = self.query.text.trim();
         let terms: Vec<String> = q
             .to_ascii_lowercase()
@@ -452,8 +569,34 @@ impl PaletteState {
         }
     }
 
+    /// Borrow the cached palette items slice (recomputed only when `(mode, source_version, query)` changes).
+    pub fn with_items<R>(&self, f: impl FnOnce(&[PaletteItem]) -> R) -> R {
+        let mut cache = self.items_cache.borrow_mut();
+        let hit = cache.as_ref().is_some_and(|c| {
+            c.mode == self.mode
+                && c.source_version == self.source_version
+                && c.query == self.query.text
+        });
+        if !hit {
+            let items = self.compute_items();
+            *cache = Some(PaletteItemsCache {
+                mode: self.mode,
+                source_version: self.source_version,
+                query: self.query.text.clone(),
+                items,
+            });
+        }
+        let items = &cache.as_ref().expect("palette cache populated").items;
+        f(items)
+    }
+
+    #[cfg(test)]
+    pub fn items(&self) -> Vec<PaletteItem> {
+        self.with_items(|items| items.to_vec())
+    }
+
     pub fn navigate(&mut self, nav: PaletteNav) {
-        let len = self.items().len();
+        let len = self.with_items(|items| items.len());
         if len == 0 {
             self.selected = 0;
             return;
@@ -468,19 +611,21 @@ impl PaletteState {
     }
 
     pub fn selected_item(&self) -> Option<PaletteItem> {
-        let items = self.items();
-        if items.is_empty() {
-            return None;
-        }
-        items.get(self.selected.min(items.len() - 1)).cloned()
+        self.with_items(|items| {
+            if items.is_empty() {
+                return None;
+            }
+            items.get(self.selected.min(items.len() - 1)).cloned()
+        })
     }
 
     pub fn selected_row_key(&self) -> Option<String> {
-        let items = self.items();
-        if items.is_empty() {
-            return None;
-        }
-        let idx = self.selected.min(items.len() - 1);
-        Some(items[idx].row_key(idx))
+        self.with_items(|items| {
+            if items.is_empty() {
+                return None;
+            }
+            let idx = self.selected.min(items.len() - 1);
+            Some(items[idx].row_key(idx))
+        })
     }
 }

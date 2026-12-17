@@ -197,10 +197,6 @@ fn stall_and_quiet_wins_safety_guards() {
         monitor.record_turn(std::slice::from_ref(&read_call)),
         StallVerdict::Continue
     );
-    assert_eq!(
-        monitor.record_turn(std::slice::from_ref(&read_call)),
-        StallVerdict::Continue
-    );
     assert!(matches!(
         monitor.record_turn(std::slice::from_ref(&read_call)),
         StallVerdict::Stop(_)
@@ -356,10 +352,10 @@ fn tool_eligibility_decoding_validation_and_batch_planning() {
         },
     ];
     let waves = plan_tool_waves(&calls).unwrap();
-    assert_eq!(waves[0].len(), 2);
-    assert_eq!(waves[1][0].duplicate_of, Some(0));
-    assert!(waves[1][0].reuse_result);
-    assert_eq!(waves[2][0].index, 3);
-    assert_eq!(waves[3][0].duplicate_of, Some(3));
-    assert!(!waves[3][0].reuse_result);
+    assert_eq!(waves[0].len(), 3);
+    assert_eq!(waves[0][2].duplicate_of, Some(0));
+    assert!(waves[0][2].reuse_result);
+    assert_eq!(waves[1][0].index, 3);
+    assert_eq!(waves[2][0].duplicate_of, Some(3));
+    assert!(!waves[2][0].reuse_result);
 }

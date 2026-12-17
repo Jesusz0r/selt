@@ -10,7 +10,7 @@ use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
 
 use super::{handle_global_key, view};
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActivePane, AppState, RightPane};
 use crate::explorer::NewEntryKind;
 use crate::palette::PaletteMode;
 
@@ -45,7 +45,7 @@ fn test_runtime_all_panes() -> Runtime<AppState> {
     let data_dir = temp_dir("state-all");
     let mut state = AppState::with_data_dir(data_dir);
     state.show_explorer = true;
-    state.show_editor = true;
+    state.right_pane = RightPane::Editor;
     test_runtime_with(state)
 }
 
@@ -119,13 +119,13 @@ fn minimize_and_restore_editor_and_terminal_panes() {
     let mut rt = test_runtime_all_panes();
 
     rt.click("editor-minimize");
-    assert!(!rt.state.show_editor);
+    assert_ne!(rt.state.right_pane, RightPane::Editor);
     assert!(rt.find("editor-pane").is_none());
     assert!(rt.find("main-split-divider").is_none());
     assert!(rt.find("restore-editor").is_none());
 
     rt.click("topbar-toggle-editor");
-    assert!(rt.state.show_editor);
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
     assert!(rt.presented("editor-pane").is_some());
     assert!(rt.presented("main-split-divider").is_some());
 
@@ -462,7 +462,7 @@ fn command_palette_opens_web_preview() {
     });
     rt.frame(1.0 / 60.0);
     rt.click("palette-cmd-open-web-preview");
-    assert!(rt.state.show_preview);
+    assert_eq!(rt.state.right_pane, RightPane::Preview);
     assert!(rt.presented("web-preview-pane").is_some());
 }
 
@@ -490,14 +490,13 @@ fn opening_file_while_preview_active_switches_back_to_editor() {
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.show_explorer = true;
     state.open_project_dir(&proj).unwrap();
-    state.show_preview = true;
+    state.right_pane = RightPane::Preview;
 
     let mut rt = test_runtime_with(state);
     assert!(rt.presented("web-preview-pane").is_some());
 
     rt.click("tree-file-app.rs");
-    assert!(!rt.state.show_preview);
-    assert!(rt.state.show_editor);
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
     assert!(rt.presented("editor-pane").is_some());
 
     let _ = fs::remove_dir_all(&data_dir);

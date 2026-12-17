@@ -1,15 +1,18 @@
 //! Multi-terminal tab manager owning PTY sessions, `TerminalEmulator` grids,
 //! sidecar tailing, and structured agent activity reduction.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selt_runtime::activity::ActivityReducer;
 use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind, SidecarTailer};
 use selt_runtime::terminal::{PtyEvent, PtySession, PtySpawnSpec, default_shell};
+use selt_shared::preferences::ThemeId;
 use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
 
 use crate::emulator::{EmulatorEvent, TerminalEmulator};
@@ -18,6 +21,86 @@ use crate::find::TerminalFindState;
 pub const DEFAULT_CELL_WIDTH: f32 = 7.8;
 pub const DEFAULT_LINE_HEIGHT: f32 = 18.0;
 const RESIZE_DEBOUNCE_MS: u128 = 50;
+const MAX_POLL_BYTES_GLOBAL: usize = 256 * 1024;
+const MAX_POLL_BYTES_BACKGROUND_TAB: usize = 64 * 1024;
+const MAX_POLL_EVENTS_PER_TAB: usize = 16;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CursorPrefixCacheKey {
+    pub font_size: u8,
+    pub font_family: String,
+    pub font_epoch: u64,
+    pub line_hash: u64,
+    pub byte_offset: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct CursorPrefixCache {
+    entries: Vec<(CursorPrefixCacheKey, f32)>,
+}
+
+impl CursorPrefixCache {
+    pub fn get(
+        &self,
+        font_size: u8,
+        font_family: &str,
+        font_epoch: u64,
+        line_hash: u64,
+        byte_offset: usize,
+    ) -> Option<f32> {
+        self.entries.iter().find_map(|(k, v)| {
+            (k.font_size == font_size
+                && k.font_epoch == font_epoch
+                && k.line_hash == line_hash
+                && k.byte_offset == byte_offset
+                && k.font_family == font_family)
+                .then_some(*v)
+        })
+    }
+
+    pub fn insert(&mut self, key: CursorPrefixCacheKey, width: f32) {
+        if let Some(slot) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = width;
+            return;
+        }
+        if self.entries.len() >= 8 {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, width));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn schedule_delayed_wake(
+    armed: &Arc<AtomicBool>,
+    waker: &Option<Arc<dyn Fn() + Send + Sync>>,
+    delay: Duration,
+) {
+    let Some(wake) = waker.clone() else {
+        return;
+    };
+    if armed
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let armed_thread = Arc::clone(armed);
+    if std::thread::Builder::new()
+        .name("selt-term-wake".into())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            armed_thread.store(false, Ordering::Release);
+            wake();
+        })
+        .is_err()
+    {
+        armed.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TerminalLayout {
@@ -56,6 +139,18 @@ pub enum TerminalTabKind {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveSelectionDrag {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub x: f32,
+    pub y: f32,
+    pub edge_delta: i32,
+    pub did_scroll: bool,
+    pub started_in_composer: bool,
+    pub had_selection_at_down: bool,
+}
+
 pub struct TerminalTab {
     pub id: String,
     pub title: String,
@@ -68,6 +163,7 @@ pub struct TerminalTab {
     pub exited_code: Option<i32>,
     pub cols: u16,
     pub rows: u16,
+    pub agent_selection_active: bool,
 }
 
 pub struct TerminalManager {
@@ -77,6 +173,9 @@ pub struct TerminalManager {
     pub layout: TerminalLayout,
     pub font_size: u8,
     pub font_family: String,
+    theme_id: ThemeId,
+    pub(crate) cached_cell_width: RefCell<Option<(u8, String, u64, f32)>>,
+    pub(crate) cached_cursor_prefix: RefCell<CursorPrefixCache>,
     pub find: TerminalFindState,
     pub ime_preedit: Option<String>,
     pub sidecar: SidecarTailer,
@@ -85,9 +184,14 @@ pub struct TerminalManager {
     restored_projects: HashSet<String>,
     pending_edited_paths: Vec<(String, PathBuf)>,
     pending_sidecar_events: Vec<SidecarEvent>,
+    pending_clipboard_copy: Option<String>,
+    pub(crate) active_drag: Option<ActiveSelectionDrag>,
+    pub(crate) last_autoscroll_at: Option<Instant>,
     pub(crate) last_viewport_px: Option<(f32, f32)>,
     pending_resize_px: Option<(f32, f32)>,
     last_pty_resize_at: Option<Instant>,
+    resize_wake_armed: Arc<AtomicBool>,
+    sync_wake_armed: Arc<AtomicBool>,
     pub(crate) wheel_accum_px: f32,
     pub(crate) wheel_last_at: Option<Instant>,
     next_seq: u64,
@@ -111,6 +215,9 @@ impl TerminalManager {
             layout: TerminalLayout::Left,
             font_size: 13,
             font_family: String::new(),
+            theme_id: ThemeId::Dark,
+            cached_cell_width: RefCell::new(None),
+            cached_cursor_prefix: RefCell::new(CursorPrefixCache::default()),
             find: TerminalFindState::default(),
             ime_preedit: None,
             sidecar: SidecarTailer::new(events_dir.clone()),
@@ -119,9 +226,14 @@ impl TerminalManager {
             restored_projects: HashSet::new(),
             pending_edited_paths: Vec::new(),
             pending_sidecar_events: Vec::new(),
+            pending_clipboard_copy: None,
+            active_drag: None,
+            last_autoscroll_at: None,
             last_viewport_px: None,
             pending_resize_px: None,
             last_pty_resize_at: None,
+            resize_wake_armed: Arc::new(AtomicBool::new(false)),
+            sync_wake_armed: Arc::new(AtomicBool::new(false)),
             wheel_accum_px: 0.0,
             wheel_last_at: None,
             next_seq: 1,
@@ -136,6 +248,14 @@ impl TerminalManager {
 
     pub fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
         self.waker = Some(waker);
+    }
+
+    pub fn set_theme_id(&mut self, theme_id: ThemeId) {
+        self.theme_id = theme_id;
+        for tab in &self.tabs {
+            let is_core_agent = matches!(tab.kind, TerminalTabKind::Agent { .. });
+            tab.emulator.set_theme_context(theme_id, is_core_agent);
+        }
     }
 
     pub fn events_dir(&self) -> Option<&PathBuf> {
@@ -203,6 +323,9 @@ impl TerminalManager {
         self.sidecar.register_terminal(&id, generation);
         self.activity.ensure_terminal(&id);
 
+        let emulator =
+            TerminalEmulator::new_with_osc52(usize::from(cols), usize::from(rows), false);
+        emulator.set_theme_context(self.theme_id, false);
         self.tabs.push(TerminalTab {
             id: id.clone(),
             title,
@@ -210,11 +333,12 @@ impl TerminalManager {
             generation,
             project_key: self.active_project_key.clone(),
             kind: TerminalTabKind::Shell { program },
-            emulator: TerminalEmulator::new(usize::from(cols), usize::from(rows)),
+            emulator,
             pty: Some(pty),
             exited_code: None,
             cols,
             rows,
+            agent_selection_active: false,
         });
         self.active = Some(self.tabs.len() - 1);
         Ok(id)
@@ -240,6 +364,13 @@ impl TerminalManager {
                 session_id,
                 session_file,
             };
+            let emulator = TerminalEmulator::new_with_osc52(
+                usize::from(tab.cols),
+                usize::from(tab.rows),
+                true,
+            );
+            emulator.set_theme_context(self.theme_id, true);
+            tab.emulator = emulator;
         }
         Ok(id)
     }
@@ -325,6 +456,8 @@ impl TerminalManager {
         if self.active_project_key == next_key {
             return;
         }
+        self.active_drag = None;
+        self.last_autoscroll_at = None;
         if let Some(tab) = self.active_tab()
             && tab.project_key == self.active_project_key
         {
@@ -356,6 +489,8 @@ impl TerminalManager {
     }
 
     pub fn close_project_tabs(&mut self, project_key: &str) {
+        self.active_drag = None;
+        self.last_autoscroll_at = None;
         self.last_active_by_project.remove(project_key);
         self.restored_projects.remove(project_key);
         let active_id = self.active_tab().map(|t| t.id.clone());
@@ -444,6 +579,7 @@ impl TerminalManager {
     pub fn seed_demo_tab(&mut self, title: &str, vt_bytes: &[u8]) -> String {
         let (id, generation) = self.alloc_tab_meta();
         let mut emulator = TerminalEmulator::new(80, 24);
+        emulator.set_theme_context(self.theme_id, false);
         emulator.feed_bytes(vt_bytes);
         self.sidecar.register_terminal(&id, generation);
         self.activity.ensure_terminal(&id);
@@ -461,6 +597,7 @@ impl TerminalManager {
             exited_code: None,
             cols: 80,
             rows: 24,
+            agent_selection_active: false,
         });
         self.active = Some(self.tabs.len() - 1);
         id
@@ -470,6 +607,7 @@ impl TerminalManager {
         if index < self.tabs.len() {
             if self.active != Some(index) {
                 self.ime_preedit = None;
+                self.active_drag = None;
             }
             self.active = Some(index);
             if let Some((w, h)) = self.last_viewport_px {
@@ -498,7 +636,25 @@ impl TerminalManager {
     }
 
     pub fn set_font_size(&mut self, size: u8) {
-        self.font_size = size.clamp(10, 20);
+        let next = size.clamp(10, 20);
+        if self.font_size == next {
+            return;
+        }
+        self.font_size = next;
+        *self.cached_cell_width.borrow_mut() = None;
+        self.cached_cursor_prefix.borrow_mut().clear();
+        if let Some((w, h)) = self.last_viewport_px {
+            self.apply_resize_now(w, h);
+        }
+    }
+
+    pub fn set_font_family(&mut self, family: String) {
+        if self.font_family == family {
+            return;
+        }
+        self.font_family = family;
+        *self.cached_cell_width.borrow_mut() = None;
+        self.cached_cursor_prefix.borrow_mut().clear();
         if let Some((w, h)) = self.last_viewport_px {
             self.apply_resize_now(w, h);
         }
@@ -535,6 +691,7 @@ impl TerminalManager {
             return;
         }
         self.ime_preedit = None;
+        self.active_drag = None;
         let removed = self.tabs.remove(index);
         self.unregister_tab(&removed.id);
         let vis = self.visible_tab_indices();
@@ -561,6 +718,14 @@ impl TerminalManager {
         std::mem::take(&mut self.pending_sidecar_events)
     }
 
+    pub fn take_clipboard_copy(&mut self) -> Option<String> {
+        self.pending_clipboard_copy.take()
+    }
+
+    pub fn is_selection_autoscrolling(&self) -> bool {
+        self.active_drag.is_some_and(|d| d.edge_delta != 0)
+    }
+
     pub fn grid_size_for_pixels(&self, width_px: f32, height_px: f32) -> (u16, u16) {
         let (cell_w, line_h) = self.cell_metrics();
         let cols = ((width_px - 24.0).max(16.0) / cell_w).floor() as u16;
@@ -574,6 +739,10 @@ impl TerminalManager {
             .unwrap_or((80, 24))
     }
 
+    pub fn has_pending_resize(&self) -> bool {
+        self.pending_resize_px.is_some()
+    }
+
     pub fn resize_active_to_pixels(&mut self, width_px: f32, height_px: f32) -> bool {
         if width_px < 40.0 || height_px < 24.0 {
             return false;
@@ -584,6 +753,10 @@ impl TerminalManager {
             && now.duration_since(prev).as_millis() < RESIZE_DEBOUNCE_MS
         {
             self.pending_resize_px = Some((width_px, height_px));
+            let remaining = Duration::from_millis(RESIZE_DEBOUNCE_MS as u64)
+                .saturating_sub(now.duration_since(prev))
+                .max(Duration::from_millis(2));
+            schedule_delayed_wake(&self.resize_wake_armed, &self.waker, remaining);
             return false;
         }
         self.apply_resize_now(width_px, height_px)
@@ -599,6 +772,9 @@ impl TerminalManager {
             return false;
         }
         let prev_offset = tab.emulator.display_offset();
+        if tab.cols != cols {
+            tab.agent_selection_active = false;
+        }
         tab.cols = cols;
         tab.rows = rows;
         tab.emulator.resize(usize::from(cols), usize::from(rows));
@@ -617,59 +793,157 @@ impl TerminalManager {
         true
     }
 
-    /// Drains bounded PTY output, emulator DSR/DA responses, and sidecar activity events.
+    /// Drains bounded PTY output, emulator DSR/DA/OSC responses, and sidecar activity events.
+    ///
+    /// Enforces a global per-tick byte budget (prioritizing the active tab) and suppresses UI
+    /// redraw signals for inert background tab output that does not change visible UI state.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        if let Some((w, h)) = self.pending_resize_px
-            && self
+        if let Some((w, h)) = self.pending_resize_px {
+            let ready = self
                 .last_pty_resize_at
-                .is_none_or(|t| t.elapsed().as_millis() >= RESIZE_DEBOUNCE_MS)
-            && self.apply_resize_now(w, h)
-        {
-            changed = true;
+                .is_none_or(|t| t.elapsed().as_millis() >= RESIZE_DEBOUNCE_MS);
+            if ready {
+                if self.apply_resize_now(w, h) {
+                    changed = true;
+                }
+            } else if let Some(prev) = self.last_pty_resize_at {
+                let remaining = Duration::from_millis(RESIZE_DEBOUNCE_MS as u64)
+                    .saturating_sub(prev.elapsed())
+                    .max(Duration::from_millis(2));
+                schedule_delayed_wake(&self.resize_wake_armed, &self.waker, remaining);
+            }
         }
 
-        let mut more_pending = false;
-        for tab in &mut self.tabs {
-            let Some(pty) = tab.pty.as_mut() else {
-                continue;
-            };
-            let (events, has_more) = pty.drain_events_bounded(256 * 1024, 16);
-            if has_more {
-                more_pending = true;
-            }
-            if events.is_empty() {
-                continue;
-            }
-            changed = true;
-            for ev in events {
-                match ev {
-                    PtyEvent::Output(bytes) => {
-                        tab.emulator.feed_bytes(&bytes);
-                    }
-                    PtyEvent::Exited(code) => {
-                        tab.exited_code = Some(code.unwrap_or(0));
-                        self.activity.on_process_exit(&tab.id, code);
-                    }
-                }
-            }
-            for emu_ev in tab.emulator.drain_events() {
-                match emu_ev {
-                    EmulatorEvent::Title(title) if !title.trim().is_empty() => {
-                        tab.title = title;
-                    }
-                    EmulatorEvent::PtyWrite(reply) => {
-                        let _ = pty.write_bytes(reply.as_bytes());
-                    }
-                    EmulatorEvent::Bell | EmulatorEvent::Exit | EmulatorEvent::Title(_) => {}
-                }
+        let active_idx = self.active;
+        let active_project = self.active_project_key.clone();
+        let tab_count = self.tabs.len();
+        let mut order = Vec::with_capacity(tab_count);
+        if let Some(a) = active_idx
+            && a < tab_count
+        {
+            order.push(a);
+        }
+        for i in 0..tab_count {
+            if active_idx != Some(i) {
+                order.push(i);
             }
         }
+
+        let mut remaining_budget = MAX_POLL_BYTES_GLOBAL;
+        let mut more_pending = false;
+        let mut earliest_sync_deadline: Option<Instant> = None;
+
+        for tab_idx in order {
+            let is_active = active_idx == Some(tab_idx);
+            let tab = &mut self.tabs[tab_idx];
+
+            let flushed_sync = tab.emulator.flush_expired_sync();
+            if flushed_sync && is_active {
+                changed = true;
+            }
+
+            let mut drained_pty_events = false;
+            if let Some(pty) = tab.pty.as_mut() {
+                if remaining_budget == 0 {
+                    more_pending = true;
+                } else {
+                    let tab_budget = if is_active {
+                        remaining_budget
+                    } else {
+                        remaining_budget.min(MAX_POLL_BYTES_BACKGROUND_TAB)
+                    };
+                    let (events, has_more) =
+                        pty.drain_events_bounded(tab_budget, MAX_POLL_EVENTS_PER_TAB);
+                    if has_more {
+                        more_pending = true;
+                    }
+                    if !events.is_empty() {
+                        drained_pty_events = true;
+                        let gen_before = tab.emulator.generation();
+                        let mut drained_bytes = 0usize;
+                        let mut tab_exited = false;
+                        for ev in events {
+                            match ev {
+                                PtyEvent::Output(bytes) => {
+                                    drained_bytes += bytes.len();
+                                    tab.emulator.feed_bytes(&bytes);
+                                }
+                                PtyEvent::Exited(code) => {
+                                    tab.emulator.stop_sync();
+                                    tab.exited_code = Some(code.unwrap_or(0));
+                                    self.activity.on_process_exit(&tab.id, code);
+                                    tab_exited = true;
+                                }
+                            }
+                        }
+                        remaining_budget = remaining_budget.saturating_sub(drained_bytes);
+                        if tab_exited || (is_active && tab.emulator.generation() != gen_before) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            if flushed_sync || drained_pty_events {
+                for emu_ev in tab.emulator.drain_events() {
+                    match emu_ev {
+                        EmulatorEvent::Title(title) if !title.trim().is_empty() => {
+                            if tab.title != title {
+                                tab.title = title;
+                                if tab.project_key == active_project {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        EmulatorEvent::PtyWrite(reply) => {
+                            if let Some(pty) = tab.pty.as_mut() {
+                                let _ = pty.write_bytes(reply.as_bytes());
+                            }
+                        }
+                        EmulatorEvent::ClipboardStore(text) => {
+                            if is_active
+                                && matches!(tab.kind, TerminalTabKind::Agent { .. })
+                                && !text.is_empty()
+                                && text.len() <= crate::emulator::MAX_CLIPBOARD_BYTES
+                            {
+                                self.pending_clipboard_copy = Some(text);
+                                changed = true;
+                            }
+                        }
+                        EmulatorEvent::Bell | EmulatorEvent::Exit | EmulatorEvent::Title(_) => {}
+                    }
+                }
+            }
+
+            if let Some(deadline) = tab.emulator.sync_deadline() {
+                earliest_sync_deadline = Some(match earliest_sync_deadline {
+                    Some(prev) => prev.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
+
         if more_pending && let Some(wake) = &self.waker {
             wake();
         }
-        if self.find.open {
+        if let Some(deadline) = earliest_sync_deadline {
+            let delay = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(5));
+            schedule_delayed_wake(&self.sync_wake_armed, &self.waker, delay);
+        }
+
+        if self.find.open
+            && let Some(tab) = self.active_tab()
+            && self.find.needs_refresh(
+                &tab.id,
+                tab.emulator.content_revision(),
+                tab.emulator.display_offset(),
+            )
+        {
             self.refresh_find();
+            changed = true;
         }
 
         let sidecar_events = self.sidecar.poll();

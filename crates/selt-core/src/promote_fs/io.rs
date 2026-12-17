@@ -196,9 +196,7 @@ pub(crate) fn promotion_write_all(
     field: &str,
 ) -> Result<(), String> {
     file.write_all(bytes)
-        .map_err(|error| format!("write promotion {field} failed: {error}"))?;
-    file.sync_all()
-        .map_err(|error| format!("sync promotion {field} failed: {error}"))
+        .map_err(|error| format!("write promotion {field} failed: {error}"))
 }
 
 pub(crate) fn promotion_set_mode(file: &fs::File, mode: u32, field: &str) -> Result<(), String> {

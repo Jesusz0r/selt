@@ -15,7 +15,7 @@ use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::Value;
 
 use crate::auth::AuthStore;
-use crate::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
+use crate::cache_policy::{CacheCapabilityGate, CacheRole, cache_identity_for, cache_session_seed};
 use crate::catalog::{CatalogRouteHints, ModelInfo, find_catalog_model, load_provider_models};
 use crate::engine::{
     AgentConfig, AgentEngine, EngineEvent, RunSummary, SteeringQueue, SubagentRuntimeConfig,
@@ -36,11 +36,33 @@ use crate::tui::mcp_ops;
 use crate::tui::ops;
 use crate::tui::state::TuiApp;
 
+pub(super) enum LoopEvent {
+    KeyBytes(Vec<u8>),
+    StdinEof,
+    #[allow(dead_code)]
+    Resize,
+    Bg(BgWorkerMsg),
+}
+
+#[derive(Clone)]
+pub(super) struct BgSender(mpsc::Sender<LoopEvent>);
+
+impl BgSender {
+    pub(super) fn new(tx: mpsc::Sender<LoopEvent>) -> Self {
+        Self(tx)
+    }
+
+    pub(super) fn send(&self, msg: BgWorkerMsg) -> Result<(), Box<mpsc::SendError<LoopEvent>>> {
+        self.0.send(LoopEvent::Bg(msg)).map_err(Box::new)
+    }
+}
+
 pub(super) enum BgWorkerMsg {
     EngineEvent(EngineEvent),
     Finished(Result<RunSummary, String>),
     CompactFinished(Result<CompactOutcome, String>),
     RatesLoaded(Arc<RateCatalog>),
+    FileIndexLoaded(Vec<String>),
     PromptBashApproval {
         request_id: String,
         command: String,
@@ -85,6 +107,7 @@ struct RunPromptJob {
     model: String,
     effort: EffortLevel,
     context_window: u64,
+    output_limit: Option<u64>,
     catalog_hints: CatalogRouteHints,
     permission_mode: AgentPermissionMode,
     permission_rules: ProjectPermissionRules,
@@ -95,8 +118,13 @@ struct RunPromptJob {
 struct CompactJob {
     provider: ProviderId,
     model: String,
+    effort: EffortLevel,
     context_window: u64,
+    output_limit: Option<u64>,
     catalog_hints: CatalogRouteHints,
+    permission_mode: AgentPermissionMode,
+    permission_rules: ProjectPermissionRules,
+    plan_mode: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -120,7 +148,7 @@ impl EngineActorHandle {
     pub(super) fn spawn(
         auth_store: AuthStore,
         opts: InteractiveLaunchOpts,
-        bg_tx: mpsc::Sender<BgWorkerMsg>,
+        bg_tx: BgSender,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
         let steering = SteeringQueue::default();
@@ -162,17 +190,25 @@ impl EngineActorHandle {
         let cancel = Arc::new(AtomicBool::new(false));
         *active_cancel = Some(Arc::clone(&cancel));
         app.busy = true;
-        let catalog_hints = app
+        let matched_model = app
             .catalogs
             .get(&provider)
-            .and_then(|list| find_catalog_model(list, &app.model))
+            .and_then(|list| find_catalog_model(list, &app.model));
+        let output_limit = matched_model.and_then(|m| m.output_limit);
+        let catalog_hints = matched_model
             .map(CatalogRouteHints::from_model)
             .unwrap_or_default();
+        let permission_rules = ops::load_project_permission_rules(&app.cwd);
         let _ = self.cmd_tx.send(EngineCmd::CompactNow(Box::new(CompactJob {
             provider,
             model: app.model.clone(),
+            effort: app.effort,
             context_window: app.context_window,
+            output_limit,
             catalog_hints,
+            permission_mode: app.permission_mode,
+            permission_rules,
+            plan_mode: app.plan_mode,
             cancel,
         })));
         true
@@ -193,6 +229,7 @@ struct EngineBuildParams {
     model: String,
     effort: EffortLevel,
     context_window: u64,
+    output_limit: Option<u64>,
     catalog_hints: CatalogRouteHints,
     permission_mode: AgentPermissionMode,
     permission_rules: ProjectPermissionRules,
@@ -203,9 +240,10 @@ struct EngineBuildParams {
 fn build_engine_for_route(
     auth_store: &AuthStore,
     opts: &InteractiveLaunchOpts,
-    bg_tx: &mpsc::Sender<BgWorkerMsg>,
+    bg_tx: &BgSender,
     steering: &SteeringQueue,
     rate_catalog: Option<&Arc<RateCatalog>>,
+    cache_gate: &Arc<CacheCapabilityGate>,
     p: EngineBuildParams,
 ) -> Result<(AgentEngine<UreqProviderClient>, RouteKey), String> {
     let EngineBuildParams {
@@ -213,6 +251,7 @@ fn build_engine_for_route(
         model,
         effort,
         context_window,
+        output_limit,
         catalog_hints,
         permission_mode,
         permission_rules,
@@ -241,14 +280,16 @@ fn build_engine_for_route(
         },
     );
     let route_key = (provider, auth.base_url.clone(), proto);
-    let client = UreqProviderClient::new(provider, auth.base_url, headers).with_auth_refresh(
-        auth_store.clone(),
-        auth.env_name,
-        cache_key,
-        proto,
-        auth.account_id,
-        auth.expires_at,
-    );
+    let client = UreqProviderClient::new(provider, auth.base_url, headers)
+        .with_cache_gate(Arc::clone(cache_gate))
+        .with_auth_refresh(
+            auth_store.clone(),
+            auth.env_name,
+            cache_key,
+            proto,
+            auth.account_id,
+            auth.expires_at,
+        );
 
     let req_seq = AtomicU64::new(1);
     let tx_hook = bg_tx.clone();
@@ -269,6 +310,10 @@ fn build_engine_for_route(
         r_rx.recv().unwrap_or(false)
     });
 
+    let max_tokens = output_limit
+        .map(|lim| lim.clamp(4_096, 32_768))
+        .unwrap_or(16_384);
+
     let mut engine = AgentEngine::new(
         AgentConfig {
             provider,
@@ -284,14 +329,14 @@ fn build_engine_for_route(
                 opts.generation,
             ),
             effort,
-            max_tokens: 8192,
+            max_tokens,
             context_window: Some(context_window),
             catalog_hints,
             permission_mode,
             permission_rules,
             plan_mode,
             read_only: false,
-            worldline_candidate: false,
+            worldline_candidate: std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1"),
             mcp_config_path: Some(mcp_ops::mcp_config_file_for(auth_store)),
             mcp_auth_path: Some(mcp_ops::mcp_auth_file_for(auth_store)),
             allow_loopback_mcp: allow_loopback_mcp(),
@@ -320,13 +365,14 @@ fn run_engine_actor(
     cmd_rx: mpsc::Receiver<EngineCmd>,
     auth_store: AuthStore,
     opts: InteractiveLaunchOpts,
-    bg_tx: mpsc::Sender<BgWorkerMsg>,
+    bg_tx: BgSender,
     steering: SteeringQueue,
     turn_active: Arc<AtomicBool>,
 ) {
     let mut engine: Option<AgentEngine<UreqProviderClient>> = None;
     let mut active_route: Option<(ProviderId, String, ProviderProtocol)> = None;
     let mut rate_catalog: Option<Arc<RateCatalog>> = None;
+    let cache_gate = Arc::new(CacheCapabilityGate::new());
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -348,26 +394,33 @@ fn run_engine_actor(
             }
             EngineCmd::CompactNow(job) => {
                 let want_proto = job.catalog_hints.resolve_protocol(job.provider, &job.model);
-                let reuse = active_route
-                    .as_ref()
-                    .is_some_and(|(p, _, pr)| *p == job.provider && *pr == want_proto);
-                if !reuse || engine.is_none() {
+                let base_matches = auth_store
+                    .resolve_credential(job.provider, |k| std::env::var(k).ok())
+                    .ok()
+                    .is_some_and(|cred| {
+                        active_route.as_ref().is_some_and(|(p, b, pr)| {
+                            *p == job.provider && *b == cred.base_url && *pr == want_proto
+                        })
+                    });
+                if !base_matches || engine.is_none() {
                     match build_engine_for_route(
                         &auth_store,
                         &opts,
                         &bg_tx,
                         &steering,
                         rate_catalog.as_ref(),
+                        &cache_gate,
                         EngineBuildParams {
                             provider: job.provider,
-                            model: job.model.clone(),
-                            effort: EffortLevel::Medium,
+                            model: job.model,
+                            effort: job.effort,
                             context_window: job.context_window,
-                            catalog_hints: job.catalog_hints.clone(),
-                            permission_mode: AgentPermissionMode::Ask,
-                            permission_rules: ProjectPermissionRules::default(),
-                            plan_mode: false,
-                            cancel: Arc::clone(&job.cancel),
+                            output_limit: job.output_limit,
+                            catalog_hints: job.catalog_hints,
+                            permission_mode: job.permission_mode,
+                            permission_rules: job.permission_rules,
+                            plan_mode: job.plan_mode,
+                            cancel: job.cancel,
                         },
                     ) {
                         Ok((eng, rk)) => {
@@ -379,6 +432,22 @@ fn run_engine_actor(
                             continue;
                         }
                     }
+                } else if let Some(ref mut eng) = engine {
+                    let max_tokens = job
+                        .output_limit
+                        .map(|lim| lim.clamp(4_096, 32_768))
+                        .unwrap_or(16_384);
+                    eng.set_max_tokens(max_tokens);
+                    eng.update_turn_config(TurnConfigUpdate {
+                        model: job.model,
+                        effort: job.effort,
+                        context_window: Some(job.context_window),
+                        catalog_hints: job.catalog_hints,
+                        permission_mode: job.permission_mode,
+                        permission_rules: job.permission_rules,
+                        plan_mode: job.plan_mode,
+                        cancel: job.cancel,
+                    });
                 }
                 let res = engine
                     .as_mut()
@@ -387,6 +456,12 @@ fn run_engine_actor(
                         eng.sync_bundle_if_newer()?;
                         eng.compact_now()
                     });
+                if res.is_ok() {
+                    crate::tools::fs_tools::clear_injected_path_rules(
+                        Some(&opts.session_id),
+                        Some(&opts.cwd),
+                    );
+                }
                 let _ = bg_tx.send(BgWorkerMsg::CompactFinished(res));
             }
             EngineCmd::RunPrompt(job) => {
@@ -408,11 +483,13 @@ fn run_engine_actor(
                         &bg_tx,
                         &steering,
                         rate_catalog.as_ref(),
+                        &cache_gate,
                         EngineBuildParams {
                             provider: job.provider,
                             model: job.model,
                             effort: job.effort,
                             context_window: job.context_window,
+                            output_limit: job.output_limit,
                             catalog_hints: job.catalog_hints,
                             permission_mode: job.permission_mode,
                             permission_rules: job.permission_rules,
@@ -431,6 +508,11 @@ fn run_engine_actor(
                         }
                     }
                 } else if let Some(ref mut eng) = engine {
+                    let max_tokens = job
+                        .output_limit
+                        .map(|lim| lim.clamp(4_096, 32_768))
+                        .unwrap_or(16_384);
+                    eng.set_max_tokens(max_tokens);
                     eng.update_turn_config(TurnConfigUpdate {
                         model: job.model,
                         effort: job.effort,
@@ -496,10 +578,12 @@ pub(super) fn submit_turn_to_actor(
     let cancel = Arc::new(AtomicBool::new(false));
     *active_cancel = Some(Arc::clone(&cancel));
 
-    let catalog_hints = app
+    let matched_model = app
         .catalogs
         .get(&provider)
-        .and_then(|list| find_catalog_model(list, &app.model))
+        .and_then(|list| find_catalog_model(list, &app.model));
+    let output_limit = matched_model.and_then(|m| m.output_limit);
+    let catalog_hints = matched_model
         .map(CatalogRouteHints::from_model)
         .unwrap_or_default();
     let permission_rules = ops::load_project_permission_rules(&app.cwd);
@@ -513,6 +597,7 @@ pub(super) fn submit_turn_to_actor(
             model: app.model.clone(),
             effort: app.effort,
             context_window: app.context_window,
+            output_limit,
             catalog_hints,
             permission_mode: app.permission_mode,
             permission_rules,
@@ -550,7 +635,16 @@ pub(super) fn submit_or_steer_prompt(
     submit_turn_to_actor(app, prompt, actor, active_cancel);
 }
 
-pub(super) fn spawn_rate_catalog_fetch(bg_tx: &mpsc::Sender<BgWorkerMsg>) {
+pub(super) fn spawn_file_index_scan(cwd: &Path, bg_tx: &BgSender) {
+    let dir = cwd.to_path_buf();
+    let tx = bg_tx.clone();
+    std::thread::spawn(move || {
+        let files = crate::tui::text::index_project_files(&dir);
+        let _ = tx.send(BgWorkerMsg::FileIndexLoaded(files));
+    });
+}
+
+pub(super) fn spawn_rate_catalog_fetch(bg_tx: &BgSender) {
     let tx = bg_tx.clone();
     std::thread::spawn(move || {
         if let Ok(cat) = fetch_models_dev_catalog(Duration::from_secs(5), "runtime") {
@@ -562,7 +656,7 @@ pub(super) fn spawn_rate_catalog_fetch(bg_tx: &mpsc::Sender<BgWorkerMsg>) {
 pub(super) fn spawn_provider_catalog_fetch(
     auth_store: &AuthStore,
     provider: ProviderId,
-    bg_tx: &mpsc::Sender<BgWorkerMsg>,
+    bg_tx: &BgSender,
 ) {
     let auth_bg = auth_store.clone();
     let tx_cat = bg_tx.clone();
@@ -586,7 +680,7 @@ pub(super) fn spawn_oauth_login_bg(
     auth_store: &AuthStore,
     provider: ProviderId,
     mode: LoginMode,
-    bg_tx: &mpsc::Sender<BgWorkerMsg>,
+    bg_tx: &BgSender,
     active_cancel: &mut Option<Arc<AtomicBool>>,
 ) {
     app.busy = true;
@@ -607,7 +701,7 @@ pub(super) fn spawn_bang_bg(
     app: &mut TuiApp,
     cmd: String,
     cwd: &Path,
-    bg_tx: &mpsc::Sender<BgWorkerMsg>,
+    bg_tx: &BgSender,
     active_cancel: &mut Option<Arc<AtomicBool>>,
 ) {
     app.busy = true;
@@ -625,7 +719,7 @@ pub(super) fn spawn_mcp_connect_bg(
     app: &mut TuiApp,
     auth_store: &AuthStore,
     project_root: &Path,
-    bg_tx: &mpsc::Sender<BgWorkerMsg>,
+    bg_tx: &BgSender,
 ) {
     app.busy = true;
     let user_file = mcp_ops::mcp_config_file_for(auth_store);
@@ -656,7 +750,7 @@ pub(super) fn spawn_mcp_auth_bg(
     auth_store: &AuthStore,
     name: String,
     url: String,
-    bg_tx: &mpsc::Sender<BgWorkerMsg>,
+    bg_tx: &BgSender,
     active_cancel: &mut Option<Arc<AtomicBool>>,
 ) {
     app.busy = true;

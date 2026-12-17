@@ -90,6 +90,10 @@ fn browser_and_desktop_schemas_parsers_and_guards_work() {
         cancel: Arc::new(AtomicBool::new(false)),
         approve_bash: None,
         subagent_claims_ctx: None,
+        sessions_root: None,
+        current_session_id: None,
+        provider: None,
+        worldline_candidate: false,
     };
     let denied_b = execute_builtin_tool(&ctx_ask, "browser", &json!({ "action": "snapshot" }));
     assert!(denied_b.is_error && denied_b.content.contains("denied"));

@@ -6,6 +6,7 @@
 //! directly to the active agent terminal. Zero FS I/O inside `view()`.
 
 use std::collections::BTreeMap;
+use std::sync::mpsc;
 use std::time::Instant;
 
 use rune::tok::{TextStyle, radius, space, type_};
@@ -20,7 +21,7 @@ use selt_runtime::subagent_host::SubagentHost;
 use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::subagent_approval::SubagentApprovalRequest;
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActivePane, AppState, RightPane};
 use crate::plan_board_workers::{DispatchedWorker, default_subagent_host};
 use crate::review_panel::{ButtonStyle, action_pill, action_pill_sized, panel_close_btn};
 use crate::theme::SeltPalette;
@@ -109,7 +110,6 @@ fn update_plan_markdown_preserving_prose(existing: &str, tasks: &[PlanTask]) -> 
 }
 
 pub(crate) struct PlanBoardUiState {
-    pub(crate) open: bool,
     pub(crate) source_file: Option<String>,
     pub(crate) tasks: Vec<PlanTask>,
     pub(crate) new_task_input: TextEdit,
@@ -119,6 +119,7 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) agent_leases: BTreeMap<String, WriteLeaseId>,
     pub(crate) terminal_tool_outcomes: BTreeMap<String, BTreeMap<String, bool>>,
     pub(crate) pending_approvals: Vec<SubagentApprovalRequest>,
+    pub(crate) bg_approvals_rx: Option<mpsc::Receiver<Vec<SubagentApprovalRequest>>>,
     pub(crate) next_worker_seq: u64,
     pub(crate) markers_swept: bool,
     pub(crate) last_approval_poll: Option<Instant>,
@@ -128,7 +129,6 @@ pub(crate) struct PlanBoardUiState {
 impl Default for PlanBoardUiState {
     fn default() -> Self {
         Self {
-            open: false,
             source_file: None,
             tasks: Vec::new(),
             new_task_input: TextEdit::new(""),
@@ -138,6 +138,7 @@ impl Default for PlanBoardUiState {
             agent_leases: BTreeMap::new(),
             terminal_tool_outcomes: BTreeMap::new(),
             pending_approvals: Vec::new(),
+            bg_approvals_rx: None,
             next_worker_seq: 0,
             markers_swept: false,
             last_approval_poll: None,
@@ -177,9 +178,7 @@ impl AppState {
         if self.plan_board_ui.tasks.is_empty() {
             self.refresh_plan_board();
         }
-        self.clear_right_pane_overlays();
-        self.show_editor = false;
-        self.plan_board_ui.open = true;
+        self.set_right_pane(RightPane::PlanBoard);
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
     }

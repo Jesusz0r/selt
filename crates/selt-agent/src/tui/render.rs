@@ -7,7 +7,14 @@
 //! 4. Single-row bottom status bar (`▸ selt  ·  <provider>/<model> · <effort>  ·  perm <mode>`)
 //! 5. Real hardware cursor placed inside composer (`\x1b[<row>;<col>H\x1b[?25h`).
 
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
+
 use crate::tui::composer::wrap_composer_with_cursor;
+use crate::tui::selection::{
+    TranscriptViewportMeta, highlight_ansi_range, selection_range_on_line, strip_ansi,
+};
 use crate::tui::state::{TranscriptEntry, TuiApp};
 use crate::tui::text::{
     EMPTY_STATE_LINES, render_markdown_lines, sanitize_terminal_text, truncate_ansi_line,
@@ -33,8 +40,236 @@ const SPIN_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦"
 const COMPOSER_PLACEHOLDER: &str = "Type a task…  @ files  ·  / commands  ·  ! bash";
 const MAX_COMPOSER_ROWS: usize = 6;
 
-/// Render the full TUI screen with exact height `rows` and real hardware cursor placement.
-pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EntryCacheKey {
+    kind: u8,
+    entry_id: u64,
+    text_len: usize,
+    hash_a: u64,
+    hash_b: u64,
+    flag_a: bool,
+    flag_b: bool,
+}
+
+struct CachedEntryLines {
+    key: EntryCacheKey,
+    lines: Vec<String>,
+}
+
+/// Per-entry wrapped line cache avoiding full transcript re-rendering on streaming deltas,
+/// spinner ticks, and composer keystrokes.
+#[derive(Default)]
+pub(crate) struct TranscriptRenderCache {
+    width: usize,
+    thinking_visible: bool,
+    entries: Vec<CachedEntryLines>,
+}
+
+impl TranscriptRenderCache {
+    pub(crate) fn drain_front(&mut self, count: usize) {
+        let n = count.min(self.entries.len());
+        if n > 0 {
+            self.entries.drain(..n);
+        }
+    }
+
+    fn sync(&mut self, entries: &[TranscriptEntry], width: usize, thinking_visible: bool) -> usize {
+        if self.width != width || self.thinking_visible != thinking_visible {
+            self.width = width;
+            self.thinking_visible = thinking_visible;
+            self.entries.clear();
+        }
+        if self.entries.len() > entries.len() {
+            self.entries.truncate(entries.len());
+        }
+        let mut total = 0usize;
+        for (idx, entry) in entries.iter().enumerate() {
+            let key = entry_cache_key(entry);
+            let hit = self.entries.get(idx).is_some_and(|c| c.key == key);
+            if !hit {
+                let rendered = render_single_entry(entry, width, thinking_visible);
+                let item = CachedEntryLines {
+                    key,
+                    lines: rendered,
+                };
+                if idx < self.entries.len() {
+                    self.entries[idx] = item;
+                } else {
+                    self.entries.push(item);
+                }
+            }
+            total += self.entries[idx].lines.len();
+        }
+        total
+    }
+
+    fn collect_range(&self, start: usize, end: usize) -> Vec<String> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(end - start);
+        let mut offset = 0usize;
+        for cached in &self.entries {
+            let len = cached.lines.len();
+            let entry_end = offset + len;
+            if entry_end <= start {
+                offset = entry_end;
+                continue;
+            }
+            if offset >= end {
+                break;
+            }
+            let local_start = start.saturating_sub(offset);
+            let local_end = end.saturating_sub(offset).min(len);
+            out.extend_from_slice(&cached.lines[local_start..local_end]);
+            offset = entry_end;
+        }
+        out
+    }
+
+    fn collect_all(&self) -> Vec<String> {
+        let total: usize = self.entries.iter().map(|c| c.lines.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for cached in &self.entries {
+            out.extend_from_slice(&cached.lines);
+        }
+        out
+    }
+}
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Full-content dual 64-bit hash so `TranscriptRenderCache` keys never collide on
+/// identical head/mid/tail slices or across `cap_transcript()` shifts.
+fn full_str_hashes(s: &str) -> (u64, u64) {
+    let bytes = s.as_bytes();
+    let mut h1 = DefaultHasher::new();
+    bytes.len().hash(&mut h1);
+    bytes.hash(&mut h1);
+    let h2 = fnv1a_update(0xcbf29ce484222325, bytes);
+    (h1.finish(), h2)
+}
+
+fn entry_cache_key(entry: &TranscriptEntry) -> EntryCacheKey {
+    match entry {
+        TranscriptEntry::User { text } => {
+            let (hash_a, hash_b) = full_str_hashes(text);
+            EntryCacheKey {
+                kind: 0,
+                entry_id: 0,
+                text_len: text.len(),
+                hash_a,
+                hash_b,
+                flag_a: false,
+                flag_b: false,
+            }
+        }
+        TranscriptEntry::Thinking {
+            entry_id,
+            text,
+            expanded,
+            ..
+        } => {
+            let (hash_a, hash_b) = full_str_hashes(text);
+            EntryCacheKey {
+                kind: 1,
+                entry_id: *entry_id,
+                text_len: text.len(),
+                hash_a,
+                hash_b,
+                flag_a: *expanded,
+                flag_b: false,
+            }
+        }
+        TranscriptEntry::Tool {
+            entry_id,
+            name,
+            path,
+            output,
+            ok,
+            expanded,
+            ..
+        } => {
+            let mut h1 = DefaultHasher::new();
+            name.hash(&mut h1);
+            path.hash(&mut h1);
+            output.hash(&mut h1);
+            let mut h2 = 0xcbf29ce484222325u64;
+            h2 = fnv1a_update(h2, &(name.len() as u64).to_le_bytes());
+            h2 = fnv1a_update(h2, name.as_bytes());
+            if let Some(p) = path {
+                h2 = fnv1a_update(h2, &[1]);
+                h2 = fnv1a_update(h2, &(p.len() as u64).to_le_bytes());
+                h2 = fnv1a_update(h2, p.as_bytes());
+            } else {
+                h2 = fnv1a_update(h2, &[0]);
+            }
+            h2 = fnv1a_update(h2, &(output.len() as u64).to_le_bytes());
+            h2 = fnv1a_update(h2, output.as_bytes());
+            EntryCacheKey {
+                kind: 2,
+                entry_id: *entry_id,
+                text_len: output.len(),
+                hash_a: h1.finish(),
+                hash_b: h2,
+                flag_a: *expanded,
+                flag_b: *ok,
+            }
+        }
+        TranscriptEntry::Assistant { text } => {
+            let (hash_a, hash_b) = full_str_hashes(text);
+            EntryCacheKey {
+                kind: 3,
+                entry_id: 0,
+                text_len: text.len(),
+                hash_a,
+                hash_b,
+                flag_a: false,
+                flag_b: false,
+            }
+        }
+        TranscriptEntry::System { text, is_error } => {
+            let (hash_a, hash_b) = full_str_hashes(text);
+            EntryCacheKey {
+                kind: 4,
+                entry_id: 0,
+                text_len: text.len(),
+                hash_a,
+                hash_b,
+                flag_a: *is_error,
+                flag_b: false,
+            }
+        }
+    }
+}
+
+/// Previous rendered screen rows for ANSI row-diffing in interactive TTY loops.
+#[derive(Debug, Default)]
+pub struct ScreenDiffState {
+    cols: usize,
+    rows: Vec<String>,
+    cursor: Option<(usize, usize)>,
+    force_full: bool,
+}
+
+impl ScreenDiffState {
+    pub fn invalidate(&mut self) {
+        self.force_full = true;
+    }
+}
+
+struct RenderedScreen {
+    rows: Vec<String>,
+    cursor: Option<(usize, usize)>,
+}
+
+fn render_screen_rows(app: &TuiApp, cols: usize, rows: usize) -> RenderedScreen {
     let w = cols.max(24);
     let h = rows.max(8);
 
@@ -207,89 +442,190 @@ pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
     }
     box_lines.push(box_bot);
 
-    // 3. Single-row bottom status bar (`v0.1.80:titleLine`).
-    let status_bar = build_status_bar(app, w);
-
-    // 4. Compute exact transcript viewport height so total output is always exactly `h` rows.
+    // 3. Compute exact transcript viewport height so total output is always exactly `h` rows.
     // +1 blank breathing row +1 status_bar row.
     let chrome_rows = box_lines.len() + picker_lines.len() + 2;
     let transcript_height = h.saturating_sub(chrome_rows).max(1);
 
-    let mut transcript_lines = build_transcript_lines(app, w);
-    if transcript_lines.is_empty() {
-        for empty in EMPTY_STATE_LINES {
-            transcript_lines.push(format!("{DIM}{empty}{RESET}"));
+    let (total, start, visible) = {
+        let mut cache = app.render_cache.borrow_mut();
+        let entry_total = cache.sync(&app.entries, w, app.thinking_visible);
+        if entry_total == 0 {
+            let empty_lines: Vec<String> = EMPTY_STATE_LINES
+                .iter()
+                .map(|empty| format!("{DIM}{empty}{RESET}"))
+                .collect();
+            let t = empty_lines.len();
+            let max_s = t.saturating_sub(transcript_height);
+            let s = if app.follow {
+                0
+            } else {
+                app.scroll_lines.min(max_s)
+            };
+            let end = t.saturating_sub(s);
+            let start = end.saturating_sub(transcript_height);
+            (t, start, empty_lines[start..end].to_vec())
+        } else {
+            let max_s = entry_total.saturating_sub(transcript_height);
+            let s = if app.follow {
+                0
+            } else {
+                app.scroll_lines.min(max_s)
+            };
+            let end = entry_total.saturating_sub(s);
+            let start = end.saturating_sub(transcript_height);
+            (entry_total, start, cache.collect_range(start, end))
         }
-    }
+    };
 
-    let total = transcript_lines.len();
     let max_scroll = total.saturating_sub(transcript_height);
     let scroll = if app.follow {
         0
     } else {
         app.scroll_lines.min(max_scroll)
     };
-    let end = total.saturating_sub(scroll);
-    let start = end.saturating_sub(transcript_height);
-    let visible = &transcript_lines[start..end];
+    app.transcript_viewport.set(TranscriptViewportMeta {
+        width: w,
+        start,
+        height: transcript_height,
+        total,
+    });
 
-    let mut screen = String::with_capacity(4096);
-    screen.push_str(SYNC_BEGIN);
-    screen.push_str("\x1b[H");
-    let mut rendered_rows = 0usize;
-    let push_bounded = |out: &mut String, text: &str, count: &mut usize, is_last: bool| {
-        let clipped = truncate_ansi_line(text, w);
-        out.push_str(&clipped);
-        out.push_str(RESET);
-        out.push_str(CLEAR_EOL);
-        if !is_last {
-            out.push_str("\r\n");
-        }
-        *count += 1;
-    };
+    // 4. Single-row bottom status bar (`v0.1.80:titleLine`), with context % and scroll indicator.
+    let status_bar = build_status_bar(app, w, scroll);
 
-    for line in visible {
-        if rendered_rows + chrome_rows >= h {
+    let mut out_rows: Vec<String> = Vec::with_capacity(h);
+
+    for (rel_idx, line) in visible.iter().enumerate() {
+        if out_rows.len() + chrome_rows >= h {
             break;
         }
-        push_bounded(&mut screen, line, &mut rendered_rows, false);
+        let abs_idx = start + rel_idx;
+        let display_line: Cow<'_, str> = if let Some(sel) = app.transcript_selection
+            && sel.width == w
+            && !sel.is_empty()
+        {
+            let plain = strip_ansi(line);
+            if let Some((sc, ec)) = selection_range_on_line(&sel, abs_idx, &plain) {
+                Cow::Owned(highlight_ansi_range(line, sc, ec))
+            } else {
+                Cow::Borrowed(line.as_str())
+            }
+        } else {
+            Cow::Borrowed(line.as_str())
+        };
+        out_rows.push(truncate_ansi_line(&display_line, w));
     }
-    while rendered_rows < transcript_height && rendered_rows + chrome_rows < h {
-        push_bounded(&mut screen, "", &mut rendered_rows, false);
+    while out_rows.len() < transcript_height && out_rows.len() + chrome_rows < h {
+        out_rows.push(String::new());
     }
 
-    let composer_top_row_1based = rendered_rows + 1;
+    let composer_top_row_1based = out_rows.len() + 1;
     for bl in &box_lines {
-        if rendered_rows + 1 >= h {
+        if out_rows.len() + 1 >= h {
             break;
         }
-        push_bounded(&mut screen, bl, &mut rendered_rows, false);
+        out_rows.push(truncate_ansi_line(bl, w));
     }
     for pl in &picker_lines {
-        if rendered_rows + 2 >= h {
+        if out_rows.len() + 2 >= h {
             break;
         }
-        push_bounded(&mut screen, pl, &mut rendered_rows, false);
+        out_rows.push(truncate_ansi_line(pl, w));
     }
-    if rendered_rows + 1 < h {
-        push_bounded(&mut screen, "", &mut rendered_rows, false);
+    while out_rows.len() + 1 < h {
+        out_rows.push(String::new());
     }
-    while rendered_rows + 1 < h {
-        push_bounded(&mut screen, "", &mut rendered_rows, false);
-    }
-    push_bounded(&mut screen, &status_bar, &mut rendered_rows, true);
+    out_rows.push(truncate_ansi_line(&status_bar, w));
 
-    if show_cursor {
+    let cursor = if show_cursor {
         let img_offset = usize::from(!app.attached_images.is_empty());
         let cur_row = (composer_top_row_1based + 1 + img_offset + cursor_rel_row).min(h);
         let cur_col = (3 + cursor_rel_col).min(w.saturating_sub(1).max(1));
-        screen.push_str(&format!("\x1b[{cur_row};{cur_col}H\x1b[?25h"));
+        Some((cur_row, cur_col))
+    } else {
+        None
+    };
+
+    RenderedScreen {
+        rows: out_rows,
+        cursor,
     }
-    screen.push_str(SYNC_END);
-    screen
 }
 
-fn build_status_bar(app: &TuiApp, w: usize) -> String {
+fn emit_full_screen(screen: &RenderedScreen) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str(SYNC_BEGIN);
+    out.push_str("\x1b[H");
+    let last_idx = screen.rows.len().saturating_sub(1);
+    for (idx, row) in screen.rows.iter().enumerate() {
+        out.push_str(row);
+        out.push_str(RESET);
+        out.push_str(CLEAR_EOL);
+        if idx != last_idx {
+            out.push_str("\r\n");
+        }
+    }
+    if let Some((cur_row, cur_col)) = screen.cursor {
+        out.push_str(&format!("\x1b[{cur_row};{cur_col}H\x1b[?25h"));
+    }
+    out.push_str(SYNC_END);
+    out
+}
+
+/// Render the full TUI screen with exact height `rows` and real hardware cursor placement.
+pub fn render_frame(app: &TuiApp, cols: usize, rows: usize) -> String {
+    let screen = render_screen_rows(app, cols, rows);
+    emit_full_screen(&screen)
+}
+
+/// Render only changed rows relative to `prev`, emitting an empty string when nothing changed.
+pub fn render_frame_diff(
+    app: &TuiApp,
+    cols: usize,
+    rows: usize,
+    prev: &mut ScreenDiffState,
+) -> String {
+    let screen = render_screen_rows(app, cols, rows);
+    let w = cols.max(24);
+    if prev.force_full || prev.cols != w || prev.rows.len() != screen.rows.len() {
+        let full = emit_full_screen(&screen);
+        prev.cols = w;
+        prev.rows = screen.rows;
+        prev.cursor = screen.cursor;
+        prev.force_full = false;
+        return full;
+    }
+
+    let mut changed: Vec<usize> = Vec::new();
+    for (idx, row) in screen.rows.iter().enumerate() {
+        if prev.rows[idx] != *row {
+            changed.push(idx);
+        }
+    }
+    if changed.is_empty() && prev.cursor == screen.cursor {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(changed.len() * 128 + 64);
+    out.push_str(SYNC_BEGIN);
+    for idx in changed {
+        let row_1based = idx + 1;
+        out.push_str(&format!("\x1b[{row_1based};1H"));
+        out.push_str(&screen.rows[idx]);
+        out.push_str(RESET);
+        out.push_str(CLEAR_EOL);
+        prev.rows[idx] = screen.rows[idx].clone();
+    }
+    if let Some((cur_row, cur_col)) = screen.cursor {
+        out.push_str(&format!("\x1b[{cur_row};{cur_col}H\x1b[?25h"));
+    }
+    out.push_str(SYNC_END);
+    prev.cursor = screen.cursor;
+    out
+}
+
+fn build_status_bar(app: &TuiApp, w: usize, scroll_up: usize) -> String {
     let prov = app.provider.map(|p| p.as_str()).unwrap_or("no-provider");
     let spin = if app.busy {
         format!("{} ", SPIN_FRAMES[app.spin_tick % SPIN_FRAMES.len()])
@@ -298,6 +634,15 @@ fn build_status_bar(app: &TuiApp, w: usize) -> String {
     };
     let perm_label = format!("perm {}", app.permission_mode.as_str());
     let mut extras: Vec<String> = vec![perm_label];
+    if app.estimated_context_tokens > 0 && app.context_window > 0 {
+        let pct = ((app.estimated_context_tokens as f64 / app.context_window as f64) * 100.0)
+            .round()
+            .clamp(0.0, 999.0) as u64;
+        extras.push(format!("ctx {pct}%"));
+    }
+    if !app.follow && scroll_up > 0 {
+        extras.push(format!("↑{scroll_up}"));
+    }
     if app.plan_mode {
         extras.push("plan".to_string());
     }
@@ -320,12 +665,17 @@ fn build_status_bar(app: &TuiApp, w: usize) -> String {
         extras.push(format!("${cost:.3}"));
     }
     let sep = "  ·  ";
+    let sep_w = visible_width(sep);
     let model_suffix = format!(" · {}", app.effort.as_str());
-    let fixed_cells = "▸ selt".len()
-        + sep.len()
-        + model_suffix.len()
-        + extras.iter().map(|e| sep.len() + e.len()).sum::<usize>()
-        + 3;
+    let fixed_cells = 1
+        + visible_width("▸ selt")
+        + sep_w
+        + visible_width(&model_suffix)
+        + extras
+            .iter()
+            .map(|e| sep_w + visible_width(e))
+            .sum::<usize>()
+        + 1;
     let model_max = w.saturating_sub(fixed_cells).max(12);
     let model_ref = truncate_middle(&format!("{spin}{prov}/{}", app.model), model_max);
     let mut parts = vec![format!("{model_ref}{model_suffix}")];
@@ -336,83 +686,144 @@ fn build_status_bar(app: &TuiApp, w: usize) -> String {
     )
 }
 
-fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
+fn render_single_entry(
+    entry: &TranscriptEntry,
+    width: usize,
+    thinking_visible: bool,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let wrap_w = width.saturating_sub(4).max(16);
-    for entry in &app.entries {
-        match entry {
-            TranscriptEntry::User { text } => {
-                let clean = sanitize_terminal_text(text);
-                for (i, line) in wrap_plain_cols(&clean, wrap_w).into_iter().enumerate() {
-                    if i == 0 {
-                        lines.push(format!("{BLUE_BOLD}you>{RESET} {line}"));
-                    } else {
-                        lines.push(format!("     {line}"));
-                    }
+    match entry {
+        TranscriptEntry::User { text } => {
+            let clean = sanitize_terminal_text(text);
+            for (i, line) in wrap_plain_cols(&clean, wrap_w).into_iter().enumerate() {
+                if i == 0 {
+                    lines.push(format!("{BLUE_BOLD}you>{RESET} {line}"));
+                } else {
+                    lines.push(format!("     {line}"));
                 }
             }
-            TranscriptEntry::Thinking {
-                entry_id,
-                text,
-                expanded,
-                ..
-            } => {
-                if !app.thinking_visible {
-                    continue;
-                }
-                let glyph = if *expanded { "▾" } else { "▸" };
-                let chars = text.chars().count();
-                let header = format!("{glyph} thinking ({chars} chars)");
-                lines.push(format!(
-                    "{THINK_STYLE}\x1b]8;;selt-transcript://{entry_id}\x07{header}\x1b]8;;\x07{RESET}"
-                ));
-                if *expanded {
-                    let clean = sanitize_terminal_text(text);
-                    for line in wrap_plain_cols(&clean, wrap_w) {
-                        lines.push(format!("  {THINK_STYLE}{line}{RESET}"));
-                    }
-                }
+        }
+        TranscriptEntry::Thinking {
+            entry_id,
+            text,
+            expanded,
+            ..
+        } => {
+            if !thinking_visible {
+                return lines;
             }
-            TranscriptEntry::Tool {
-                entry_id,
-                name,
-                path,
-                output,
-                ok,
-                expanded,
-                ..
-            } => {
-                let glyph = if *expanded { "▾" } else { "▸" };
-                let color = if *ok { GREEN } else { RED };
-                let bg = if *ok { TOOL_BG_OK } else { TOOL_BG_ERR };
-                let path_part = path
-                    .as_deref()
-                    .map(|p| format!(" {}", sanitize_terminal_text(p)))
-                    .unwrap_or_default();
-                let preview =
-                    truncate_middle(&sanitize_terminal_text(output).replace('\n', " "), 44);
-                let title = format!("{glyph} ◆ {name}{path_part}");
-                lines.push(format!(
-                    "{bg}{color}\x1b]8;;selt-transcript://{entry_id}\x07{title}\x1b]8;;\x07{RESET}{bg} {DIM}({preview}){RESET}"
-                ));
-                if *expanded {
-                    let clean = sanitize_terminal_text(output);
-                    for line in wrap_plain_cols(&clean, wrap_w) {
-                        lines.push(format!("  {DIM}{line}{RESET}"));
-                    }
-                }
-            }
-            TranscriptEntry::Assistant { text } => {
-                lines.extend(render_markdown_lines(text, width.saturating_sub(2).max(16)));
-            }
-            TranscriptEntry::System { text, is_error } => {
-                let col = if *is_error { RED } else { CYAN };
+            let glyph = if *expanded { "▾" } else { "▸" };
+            let chars = text.chars().count();
+            let header = format!("{glyph} thinking ({chars} chars)");
+            lines.push(format!(
+                "{THINK_STYLE}\x1b]8;;selt-transcript://{entry_id}\x07{header}\x1b]8;;\x07{RESET}"
+            ));
+            if *expanded {
                 let clean = sanitize_terminal_text(text);
                 for line in wrap_plain_cols(&clean, wrap_w) {
-                    lines.push(format!("{col}{line}{RESET}"));
+                    lines.push(format!("  {THINK_STYLE}{line}{RESET}"));
                 }
+            }
+        }
+        TranscriptEntry::Tool {
+            entry_id,
+            name,
+            path,
+            output,
+            ok,
+            expanded,
+            ..
+        } => {
+            let glyph = if *expanded { "▾" } else { "▸" };
+            let color = if *ok { GREEN } else { RED };
+            let bg = if *ok { TOOL_BG_OK } else { TOOL_BG_ERR };
+            let path_part = path
+                .as_deref()
+                .map(|p| format!(" {}", sanitize_terminal_text(p)))
+                .unwrap_or_default();
+            let preview = truncate_middle(&sanitize_terminal_text(output).replace('\n', " "), 44);
+            let title = format!("{glyph} ◆ {name}{path_part}");
+            lines.push(format!(
+                "{bg}{color}\x1b]8;;selt-transcript://{entry_id}\x07{title}\x1b]8;;\x07{RESET}{bg} {DIM}({preview}){RESET}"
+            ));
+            if *expanded {
+                let clean = sanitize_terminal_text(output);
+                for line in wrap_plain_cols(&clean, wrap_w) {
+                    lines.push(format!("  {DIM}{line}{RESET}"));
+                }
+            }
+        }
+        TranscriptEntry::Assistant { text } => {
+            lines.extend(render_markdown_lines(text, width.saturating_sub(2).max(16)));
+        }
+        TranscriptEntry::System { text, is_error } => {
+            let col = if *is_error { RED } else { CYAN };
+            let clean = sanitize_terminal_text(text);
+            for line in wrap_plain_cols(&clean, wrap_w) {
+                lines.push(format!("{col}{line}{RESET}"));
             }
         }
     }
     lines
+}
+
+pub(crate) fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
+    let mut cache = app.render_cache.borrow_mut();
+    cache.sync(&app.entries, width, app.thinking_visible);
+    cache.collect_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front_matter::{FrontMatterDiagnostics, InstructionLoad};
+    use crate::models::EffortLevel;
+    use crate::tui::state::TuiSessionConfig;
+    use selt_shared::permissions::AgentPermissionMode;
+    use std::path::PathBuf;
+
+    #[test]
+    fn transcript_render_cache_never_collides_on_same_head_mid_tail_after_shift() {
+        let mut app = TuiApp::new(TuiSessionConfig {
+            provider: None,
+            model: "test-model".to_string(),
+            cwd: PathBuf::from("."),
+            effort: EffortLevel::Medium,
+            context_window: 100_000,
+            permission_mode: AgentPermissionMode::Ask,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: InstructionLoad::NotLoaded,
+                project_instructions: InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        });
+        let head = "H".repeat(32);
+        let mid = "M".repeat(32);
+        let tail = "T".repeat(32);
+        let msg_a = format!("{head}AAAA{mid}XXXX{tail}");
+        let msg_b = format!("{head}BBBB{mid}YYYY{tail}");
+        assert_eq!(msg_a.len(), msg_b.len());
+
+        app.entries.push(TranscriptEntry::Assistant { text: msg_a });
+        app.entries.push(TranscriptEntry::Assistant { text: msg_b });
+
+        let before = build_transcript_lines(&app, 120).join("\n");
+        assert!(before.contains("AAAA"));
+        assert!(before.contains("BBBB"));
+
+        // Shift entries (as `cap_transcript()` does) without manually clearing the cache.
+        app.entries.remove(0);
+        let after = build_transcript_lines(&app, 120).join("\n");
+        assert!(
+            !after.contains("AAAA"),
+            "stale cache hit returned old entry"
+        );
+        assert!(after.contains("BBBB"));
+        assert!(after.contains("YYYY"));
+    }
 }

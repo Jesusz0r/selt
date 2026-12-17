@@ -4,14 +4,14 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, space, type_};
 use rune::{
-    Align, Color, El, Icon, Key, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row,
-    spacer, text, text_input,
+    Align, Color, Cursor, El, Icon, Key, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el,
+    icon, row, spacer, text, text_input,
 };
 use rune_kit_core::diff::{DiffState, DiffView};
 use rune_kit_core::{CodeEditor, Kit, file_icon};
 use selt_shared::preferences::ThemeId;
 
-use crate::kit::{SeltPalette, code_font_family, palette, selt_kit};
+use crate::kit::{SeltPalette, code_font_family, palette, with_selt_kit};
 use crate::model::{EditorContent, EditorTab};
 use crate::tabs::EditorState;
 
@@ -51,11 +51,23 @@ fn toolbar_button<S: 'static>(
     p: SeltPalette,
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    el().key(key)
+    toolbar_button_ex(key, label, label, active, false, p, on_press)
+}
+
+fn toolbar_button_ex<S: 'static>(
+    key: &'static str,
+    display: &'static str,
+    a11y_label: &'static str,
+    active: bool,
+    disabled: bool,
+    p: SeltPalette,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let mut btn = el()
+        .key(key)
         .role("button")
-        .label(label)
+        .label(a11y_label)
         .checked(active)
-        .focusable(true)
         .h(24.0)
         .px(space::S2)
         .center()
@@ -65,15 +77,27 @@ fn toolbar_button<S: 'static>(
         } else {
             Color::TRANSPARENT
         })
-        .hover(p.bg_hover)
         .border(1.0, if active { p.accent } else { Color::TRANSPARENT })
-        .on_press(on_press)
         .child(
-            text(label)
+            text(display)
                 .font(type_::LABEL)
-                .color(if active { p.accent } else { p.text_dim })
+                .color(if disabled {
+                    p.text_dim.alpha(0.4)
+                } else if active {
+                    p.accent
+                } else {
+                    p.text_dim
+                })
                 .a11y_hidden(),
-        )
+        );
+    if !disabled {
+        btn = btn
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover(p.bg_hover)
+            .on_press(on_press);
+    }
+    btn
 }
 
 fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<S>) -> El {
@@ -104,6 +128,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
             .center_y()
             .gap(6.0)
             .radius(7.0)
+            .cursor(Cursor::Pointer)
             .fill(if is_active {
                 p.bg_raised
             } else {
@@ -171,6 +196,7 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
                 .size(16.0, 16.0)
                 .center()
                 .radius(4.0)
+                .cursor(Cursor::Pointer)
                 .hover(p.bg_hover)
                 .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
                 .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
@@ -244,14 +270,17 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
                 .size(24.0, 24.0)
                 .center()
                 .radius(6.0)
+                .cursor(Cursor::Pointer)
                 .fill(Color::TRANSPARENT)
                 .hover(p.bg_raised)
                 .on_press(move |s: &mut S, tx: &mut Tx| on_open_preview(s, tx))
                 .child(icon(&BROWSER_ICON, 14.0).color(p.text_dim).a11y_hidden()),
         )
-        .child(toolbar_button(
+        .child(toolbar_button_ex(
             "editor-minimize",
             "–",
+            "Minimize editor",
+            false,
             false,
             p,
             move |s: &mut S, tx: &mut Tx| on_min(s, tx),
@@ -326,9 +355,17 @@ fn diagnostics_strip(tab: &EditorTab, p: SeltPalette) -> Option<El> {
     )
 }
 
+fn platform_shortcut_chip(letter: char) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{letter}")
+    } else {
+        format!("Ctrl+{letter}")
+    }
+}
+
 fn empty_editor(p: SeltPalette) -> El {
     let mono = TextStyle::new(11.0, 500.0).mono();
-    let hint_chip = |key: &str, label: &str| -> El {
+    let hint_chip = |key: String, label: &str| -> El {
         row()
             .center_y()
             .gap(4.0)
@@ -361,10 +398,10 @@ fn empty_editor(p: SeltPalette) -> El {
                 .pt(4.0)
                 .gap(12.0)
                 .center_y()
-                .child(hint_chip("⌘O", "open folder"))
-                .child(hint_chip("⌘K", "commands"))
-                .child(hint_chip("⌘P", "files"))
-                .child(hint_chip("⌘T", "terminal")),
+                .child(hint_chip(platform_shortcut_chip('O'), "open folder"))
+                .child(hint_chip(platform_shortcut_chip('K'), "commands"))
+                .child(hint_chip(platform_shortcut_chip('P'), "files"))
+                .child(hint_chip(platform_shortcut_chip('T'), "terminal")),
         )
 }
 
@@ -378,13 +415,16 @@ fn code_body<S: 'static>(
 ) -> El {
     let EditorContent::Code {
         edit,
+        version,
         language,
         show_diff,
+        minimap_cache,
         ..
     } = &tab.content
     else {
         unreachable!("code_body called for non-code tab");
     };
+    let doc_version = *version;
     let show_diff = *show_diff;
     let word_wrap = state.word_wrap;
     let font_size = state.font_size;
@@ -456,16 +496,28 @@ fn code_body<S: 'static>(
         .on_secondary_press(move |s: &mut S, press, tx| on_code_menu(s, press.x, press.y, tx))
         .child(editor);
     let get_mut_jump = hooks.get_mut.clone();
+    let get_mut_height = hooks.get_mut.clone();
     crate::minimap::with_optional_minimap(
         code_area,
         state.show_minimap,
         &edit.text,
+        doc_version,
+        state.minimap_height,
         &tab.diagnostics,
+        minimap_cache,
         p,
         move |s: &mut S, line, tx: &mut Tx| {
             let st = get_mut_jump(s);
             st.goto_line_col(line + 1, 1);
             st.scroll_active_caret_into_view(tx);
+        },
+        move |s: &mut S, h, tx: &mut Tx| {
+            let st = get_mut_height(s);
+            if (st.minimap_height - h).abs() >= 10.0 {
+                st.minimap_height = h;
+            } else {
+                tx.live_only();
+            }
         },
     )
 }
@@ -534,9 +586,11 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
                 .font(TextStyle::new(11.0, 500.0).mono())
                 .color(p.text_dim),
         )
-        .child(toolbar_button(
+        .child(toolbar_button_ex(
             "editor-find-prev",
             "↑",
+            "Previous match",
+            false,
             false,
             p,
             move |s: &mut S, tx: &mut Tx| {
@@ -545,9 +599,11 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
                 st.scroll_active_caret_into_view(tx);
             },
         ))
-        .child(toolbar_button(
+        .child(toolbar_button_ex(
             "editor-find-next",
             "↓",
+            "Next match",
+            false,
             false,
             p,
             move |s: &mut S, tx: &mut Tx| {
@@ -556,9 +612,11 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
                 st.scroll_active_caret_into_view(tx);
             },
         ))
-        .child(toolbar_button(
+        .child(toolbar_button_ex(
             "editor-find-close",
             "×",
+            "Close find",
+            false,
             false,
             p,
             move |s: &mut S, _| get_mut_close(s).close_find(),
@@ -589,69 +647,125 @@ fn image_body<S: 'static>(
                 .color(p.text_dim),
         )
         .child(spacer())
-        .child(toolbar_button(
+        .child(toolbar_button_ex(
             "img-zoom-out",
             "-",
+            "Zoom out",
             false,
+            zoom <= 0.251,
             p,
             move |s: &mut S, _| {
                 get_mut_out(s).adjust_image_zoom(0.8);
             },
         ))
-        .child(toolbar_button(
+        .child(toolbar_button_ex(
             "img-zoom-fit",
             "100%",
+            "Reset zoom",
+            false,
             false,
             p,
             move |s: &mut S, _| {
                 get_mut_fit(s).adjust_image_zoom(0.0);
             },
         ))
-        .child(toolbar_button(
+        .child(toolbar_button_ex(
             "img-zoom-in",
             "+",
+            "Zoom in",
             false,
+            zoom >= 3.99,
             p,
             move |s: &mut S, _| {
                 get_mut_in(s).adjust_image_zoom(1.25);
             },
         ));
 
-    let canvas = el()
-        .grow(1.0)
-        .w_full()
-        .min_h(0.0)
-        .scale(zoom)
-        .pixels_fit(image.pixels(), SurfaceFit::Fit);
+    let (iw, ih) = image.pixels().size();
+    let viewport = if (zoom - 1.0).abs() > 0.01 && iw > 0 && ih > 0 {
+        col()
+            .key("editor-image-scroll")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .scroll_xy()
+            .child(
+                el().size((iw as f32 * zoom).max(1.0), (ih as f32 * zoom).max(1.0))
+                    .shrink_by(0.0)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit),
+            )
+    } else {
+        let canvas = el()
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .pixels_fit(image.pixels(), SurfaceFit::Fit);
+        col()
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .center()
+            .clip_rounded(0.0)
+            .child(canvas)
+    };
 
+    let get_focus = hooks.get.clone();
+    let on_focus = hooks.on_activate_tab.clone();
     col()
         .key("editor-image-view")
+        .focusable(true)
+        .focus_on_press()
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(idx) = get_focus(s).active {
+                on_focus(s, idx, tx);
+            }
+        })
         .grow(1.0)
         .min_h(0.0)
         .w_full()
         .child(controls)
-        .child(
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .center()
-                .clip_rounded(0.0)
-                .child(canvas),
-        )
+        .child(viewport)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pdf_body<S: 'static>(
     tab: &EditorTab,
     page: usize,
     page_count: usize,
     rendered_page: Option<&rune::Pixels>,
+    loading: bool,
+    zoom: f32,
     error: Option<&str>,
     p: SeltPalette,
     hooks: &EditorHooks<S>,
 ) -> El {
     let get_mut_prev = hooks.get_mut.clone();
     let get_mut_next = hooks.get_mut.clone();
+    let get_mut_zoom_out = hooks.get_mut.clone();
+    let get_mut_zoom_fit = hooks.get_mut.clone();
+    let get_mut_zoom_in = hooks.get_mut.clone();
+    let get_mut_key = hooks.get_mut.clone();
+    let prev_disabled = loading || page == 0;
+    let next_disabled = loading || page_count == 0 || page + 1 >= page_count;
+    let status_text = if loading && page_count == 0 {
+        format!("{} · Loading PDF…", tab.rel_path)
+    } else if loading {
+        format!(
+            "{} · Page {}/{} · Rendering… · {:.0}%",
+            tab.rel_path,
+            page + 1,
+            page_count.max(1),
+            zoom * 100.0
+        )
+    } else {
+        format!(
+            "{} · Page {}/{} · {:.0}%",
+            tab.rel_path,
+            page + 1,
+            page_count.max(1),
+            zoom * 100.0
+        )
+    };
     let controls = row()
         .w_full()
         .h(30.0)
@@ -660,30 +774,58 @@ fn pdf_body<S: 'static>(
         .gap(space::S2)
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(
-            text(format!(
-                "{} · Page {}/{}",
-                tab.rel_path,
-                page + 1,
-                page_count.max(1)
-            ))
-            .font(type_::LABEL)
-            .color(p.text_dim),
-        )
+        .child(text(status_text).font(type_::LABEL).color(p.text_dim))
         .child(spacer())
-        .child(toolbar_button(
+        .child(toolbar_button_ex(
+            "pdf-zoom-out",
+            "-",
+            "Zoom out PDF",
+            false,
+            zoom <= 0.251,
+            p,
+            move |s: &mut S, _| {
+                get_mut_zoom_out(s).adjust_pdf_zoom(0.8);
+            },
+        ))
+        .child(toolbar_button_ex(
+            "pdf-zoom-fit",
+            "100%",
+            "Reset PDF zoom",
+            false,
+            false,
+            p,
+            move |s: &mut S, _| {
+                get_mut_zoom_fit(s).adjust_pdf_zoom(0.0);
+            },
+        ))
+        .child(toolbar_button_ex(
+            "pdf-zoom-in",
+            "+",
+            "Zoom in PDF",
+            false,
+            zoom >= 3.99,
+            p,
+            move |s: &mut S, _| {
+                get_mut_zoom_in(s).adjust_pdf_zoom(1.25);
+            },
+        ))
+        .child(toolbar_button_ex(
             "pdf-prev",
             "Prev",
+            "Previous PDF page",
             false,
+            prev_disabled,
             p,
             move |s: &mut S, _| {
                 get_mut_prev(s).step_pdf_page(-1);
             },
         ))
-        .child(toolbar_button(
+        .child(toolbar_button_ex(
             "pdf-next",
             "Next",
+            "Next PDF page",
             false,
+            next_disabled,
             p,
             move |s: &mut S, _| {
                 get_mut_next(s).step_pdf_page(1);
@@ -691,10 +833,31 @@ fn pdf_body<S: 'static>(
         ));
 
     let body = if let Some(pixels) = rendered_page {
-        el().grow(1.0)
+        let (pw, ph) = pixels.size();
+        if (zoom - 1.0).abs() > 0.01 && pw > 0 && ph > 0 {
+            col()
+                .key("editor-pdf-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll_xy()
+                .child(
+                    el().size((pw as f32 * zoom).max(1.0), (ph as f32 * zoom).max(1.0))
+                        .shrink_by(0.0)
+                        .pixels_fit(pixels, SurfaceFit::Fit),
+                )
+        } else {
+            el().grow(1.0)
+                .w_full()
+                .min_h(0.0)
+                .pixels_fit(pixels, SurfaceFit::Fit)
+        }
+    } else if loading {
+        col()
+            .grow(1.0)
             .w_full()
-            .min_h(0.0)
-            .pixels_fit(pixels, SurfaceFit::Fit)
+            .center()
+            .child(text("Loading PDF…").font(type_::BODY).color(p.text_dim))
     } else {
         col().grow(1.0).w_full().center().child(
             text(error.unwrap_or("Unable to preview PDF").to_string())
@@ -703,8 +866,33 @@ fn pdf_body<S: 'static>(
         )
     };
 
+    let get_focus = hooks.get.clone();
+    let on_focus = hooks.on_activate_tab.clone();
     col()
         .key("editor-pdf-view")
+        .focusable(true)
+        .focus_on_press()
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(idx) = get_focus(s).active {
+                on_focus(s, idx, tx);
+            }
+        })
+        .on_key(move |s: &mut S, ev, _| {
+            if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+                return false;
+            }
+            match ev.key {
+                Key::Left | Key::PageUp => {
+                    get_mut_key(s).step_pdf_page(-1);
+                    true
+                }
+                Key::Right | Key::PageDown => {
+                    get_mut_key(s).step_pdf_page(1);
+                    true
+                }
+                _ => false,
+            }
+        })
         .grow(1.0)
         .min_h(0.0)
         .w_full()
@@ -714,7 +902,6 @@ fn pdf_body<S: 'static>(
 
 pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) -> El {
     let p = palette(theme);
-    let kit = selt_kit(theme);
     let state = (hooks.get)(s);
 
     let mut root = col()
@@ -744,12 +931,16 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
 
     if let Some(tab) = state.active_tab() {
         let body = match &tab.content {
-            EditorContent::Code { .. } => code_body(s, state, tab, p, &kit, hooks),
+            EditorContent::Code { .. } => {
+                with_selt_kit(theme, |kit| code_body(s, state, tab, p, kit, hooks))
+            }
             EditorContent::Image { image, zoom } => image_body(tab, image, *zoom, p, hooks),
             EditorContent::Pdf {
                 page,
                 page_count,
                 rendered_page,
+                loading,
+                zoom,
                 error,
                 ..
             } => pdf_body(
@@ -757,6 +948,8 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
                 *page,
                 *page_count,
                 rendered_page.as_ref(),
+                *loading,
+                *zoom,
                 error.as_deref(),
                 p,
                 hooks,

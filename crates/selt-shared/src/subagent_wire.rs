@@ -204,16 +204,7 @@ pub fn subagent_claims_file_name(tid: &str) -> Option<String> {
     is_valid_terminal_id(tid).then(|| format!("subagent-{tid}.claims.json"))
 }
 
-pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
-}
+pub use crate::truncate_utf8;
 
 pub fn normalize_claim_path(raw: &str) -> Result<String, String> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -294,7 +285,6 @@ fn neutralize_control_tags(raw: &str) -> (String, bool) {
     let mut out = String::with_capacity(raw.len());
     let mut flagged = false;
     let mut pos = 0usize;
-    let bytes = raw.as_bytes();
     while let Some(rel) = raw[pos..].find('<') {
         let start = pos + rel;
         out.push_str(&raw[pos..start]);
@@ -313,7 +303,6 @@ fn neutralize_control_tags(raw: &str) -> (String, bool) {
         }
         out.push('<');
         pos = start + 1;
-        let _ = bytes;
     }
     out.push_str(&raw[pos..]);
     (out, flagged)
@@ -385,19 +374,29 @@ pub fn atomic_write_json_0600(dir: &Path, name: &str, body: &str) -> Result<(), 
 }
 
 pub fn read_bounded_file(path: &Path, max_bytes: usize) -> BoundedRead {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = match opts.open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return BoundedRead::Missing,
         Err(_) => return BoundedRead::Invalid("file is unreadable".to_string()),
+    };
+    let Ok(meta) = f.metadata() else {
+        return BoundedRead::Invalid("file is unreadable".to_string());
     };
     if !meta.is_file() {
         return BoundedRead::Invalid("not a regular file".to_string());
     }
-    let Ok(f) = fs::File::open(path) else {
-        return BoundedRead::Invalid("file is unreadable".to_string());
-    };
+    if meta.len() > max_bytes as u64 {
+        return BoundedRead::Invalid("file exceeds byte budget".to_string());
+    }
     let mut buf = Vec::new();
-    if f.take((max_bytes + 1) as u64)
+    if f.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .is_err()
     {
@@ -643,6 +642,127 @@ pub fn read_subagent_decision_file(
     }
 }
 
+/// Exclusively publishes `body` to `dir.join(name)` without overwriting an
+/// existing file. Uses a synced temp file + `hard_link` so readers never observe
+/// partial JSON and concurrent writers cannot overwrite each other.
+fn atomic_publish_new_json_0600(dir: &Path, name: &str, body: &str) -> Result<bool, String> {
+    use std::io::Write as _;
+
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create subagent dir: {e}"))?;
+    let target = dir.join(name);
+    let mut temp_os = target.as_os_str().to_os_string();
+    temp_os.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let temp = std::path::PathBuf::from(temp_os);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&temp)
+        .map_err(|e| format!("failed to create temp file: {e}"))?;
+    if let Err(e) = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(format!("failed to write temp file: {e}"));
+    }
+    drop(file);
+
+    let published = match fs::hard_link(&temp, &target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&temp);
+            let _ = crate::fsync::sync_parent_dir(&target);
+            true
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&temp);
+            false
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&temp);
+            let mut create_opts = OpenOptions::new();
+            create_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                create_opts.mode(0o600);
+            }
+            match create_opts.open(&target) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(body.as_bytes()).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = fs::remove_file(&target);
+                        return Err(format!("failed to write decision file: {e}"));
+                    }
+                    let _ = crate::fsync::sync_parent_dir(&target);
+                    true
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+                Err(e) => return Err(format!("failed to publish decision file: {e}")),
+            }
+        }
+    };
+    Ok(published)
+}
+
+#[cfg(unix)]
+struct SubagentCommitLock {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl SubagentCommitLock {
+    fn acquire(events_dir: &Path, lock_name: &str) -> Result<Self, String> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        fs::create_dir_all(events_dir)
+            .map_err(|e| format!("failed to create subagent dir: {e}"))?;
+        let path = events_dir.join(lock_name);
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = opts
+            .open(&path)
+            .map_err(|e| format!("failed to open subagent commit lock: {e}"))?;
+        loop {
+            // SAFETY: `file` is a valid open file descriptor for the duration of `flock`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("failed to acquire subagent commit lock: {err}"));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct SubagentCommitLock;
+
+#[cfg(not(unix))]
+impl SubagentCommitLock {
+    fn acquire(_events_dir: &Path, _lock_name: &str) -> Result<Self, String> {
+        Ok(Self)
+    }
+}
+
 pub fn commit_subagent_admission(
     events_dir: &Path,
     parent_tid: &str,
@@ -650,6 +770,11 @@ pub fn commit_subagent_admission(
     created_at: u64,
     proposal: Result<(), String>,
 ) -> Result<(), String> {
+    let _commit_lock = match subagent_commit_lock_name(parent_tid, run_id) {
+        Some(lock_name) => Some(SubagentCommitLock::acquire(events_dir, &lock_name)?),
+        None => None,
+    };
+
     match read_subagent_decision_file(events_dir, parent_tid, run_id, Some(created_at)) {
         SubagentDecisionRead::Admitted => {
             write_subagent_marker(
@@ -681,9 +806,7 @@ pub fn commit_subagent_admission(
         Err(e) => Some(e),
     };
 
-    if let Some(name) = subagent_decision_file_name(parent_tid, run_id)
-        && !events_dir.join(&name).exists()
-    {
+    if let Some(name) = subagent_decision_file_name(parent_tid, run_id) {
         let payload = json!({
             "version": 1,
             "runId": run_id,
@@ -691,7 +814,22 @@ pub fn commit_subagent_admission(
             "error": final_err,
             "createdAt": created_at,
         });
-        let _ = atomic_write_json_0600(events_dir, &name, &payload.to_string());
+        let published = atomic_publish_new_json_0600(events_dir, &name, &payload.to_string())?;
+        if !published {
+            match read_subagent_decision_file(events_dir, parent_tid, run_id, Some(created_at)) {
+                SubagentDecisionRead::Admitted => {
+                    write_subagent_marker(
+                        events_dir,
+                        subagent_live_file_name(parent_tid, run_id).as_deref(),
+                    );
+                    return Ok(());
+                }
+                SubagentDecisionRead::Rejected(e) | SubagentDecisionRead::Invalid(e) => {
+                    return Err(e);
+                }
+                SubagentDecisionRead::Missing | SubagentDecisionRead::Stale => {}
+            }
+        }
     }
 
     match final_err {
@@ -703,5 +841,183 @@ pub fn commit_subagent_admission(
             Ok(())
         }
         Some(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_file_rejects_symlinks_directories_and_oversized() {
+        let dir = std::env::temp_dir().join(format!("selt-wire-read-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let real = dir.join("real.json");
+        fs::write(&real, "hello").unwrap();
+        assert_eq!(
+            read_bounded_file(&real, 10),
+            BoundedRead::Ok("hello".into())
+        );
+        assert!(matches!(
+            read_bounded_file(&real, 4),
+            BoundedRead::Invalid(_)
+        ));
+        assert_eq!(
+            read_bounded_file(&dir.join("missing.json"), 10),
+            BoundedRead::Missing
+        );
+        assert!(matches!(
+            read_bounded_file(&dir, 10),
+            BoundedRead::Invalid(_)
+        ));
+
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(
+            matches!(read_bounded_file(&link, 10), BoundedRead::Invalid(_)),
+            "symlink must be rejected by O_NOFOLLOW"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_subagent_admission_concurrent_callers_agree_without_overwrite() {
+        let dir = std::env::temp_dir().join(format!("selt-wire-race-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        for i in 0..20u64 {
+            let run_id = format!("bg-{i}");
+            let barrier = Arc::new(Barrier::new(2));
+            let dir_a = dir.clone();
+            let dir_b = dir.clone();
+            let b_a = Arc::clone(&barrier);
+            let b_b = Arc::clone(&barrier);
+            let r_a = run_id.clone();
+            let r_b = run_id.clone();
+
+            let t1 = std::thread::spawn(move || {
+                b_a.wait();
+                commit_subagent_admission(&dir_a, "term-1", &r_a, 1234, Ok(()))
+            });
+            let t2 = std::thread::spawn(move || {
+                b_b.wait();
+                commit_subagent_admission(
+                    &dir_b,
+                    "term-1",
+                    &r_b,
+                    1234,
+                    Err("denied by host".into()),
+                )
+            });
+
+            let res1 = t1.join().unwrap();
+            let res2 = t2.join().unwrap();
+            assert_eq!(
+                res1, res2,
+                "both racing callers must observe the single winning decision"
+            );
+            let disk = read_subagent_decision_file(&dir, "term-1", &run_id, Some(1234));
+            match res1 {
+                Ok(()) => assert_eq!(disk, SubagentDecisionRead::Admitted),
+                Err(e) => assert_eq!(disk, SubagentDecisionRead::Rejected(e)),
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_subagent_admission_serializes_stale_decision_unlink_and_publish() {
+        let dir =
+            std::env::temp_dir().join(format!("selt-wire-stale-race-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        for i in 0..30u64 {
+            let run_id = format!("bg-{i}");
+            let decision_name = subagent_decision_file_name("term-1", &run_id).unwrap();
+            let stale_payload = json!({
+                "version": 1,
+                "runId": run_id,
+                "admitted": true,
+                "error": null,
+                "createdAt": 1000,
+            });
+            fs::write(dir.join(&decision_name), stale_payload.to_string()).unwrap();
+
+            let barrier = Arc::new(Barrier::new(2));
+            let dir_a = dir.clone();
+            let dir_b = dir.clone();
+            let b_a = Arc::clone(&barrier);
+            let b_b = Arc::clone(&barrier);
+            let r_a = run_id.clone();
+            let r_b = run_id.clone();
+
+            let t1 = std::thread::spawn(move || {
+                b_a.wait();
+                commit_subagent_admission(&dir_a, "term-1", &r_a, 2000, Ok(()))
+            });
+            let t2 = std::thread::spawn(move || {
+                b_b.wait();
+                commit_subagent_admission(
+                    &dir_b,
+                    "term-1",
+                    &r_b,
+                    2000,
+                    Err("denied by host".into()),
+                )
+            });
+
+            let res1 = t1.join().unwrap();
+            let res2 = t2.join().unwrap();
+            assert_eq!(
+                res1, res2,
+                "racing stale-decision commits must serialize and agree on one winner"
+            );
+            let disk = read_subagent_decision_file(&dir, "term-1", &run_id, Some(2000));
+            match res1 {
+                Ok(()) => assert_eq!(disk, SubagentDecisionRead::Admitted),
+                Err(e) => assert_eq!(disk, SubagentDecisionRead::Rejected(e)),
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_subagent_admission_propagates_io_errors() {
+        let dir = std::env::temp_dir().join(format!("selt-wire-err-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // A regular file as events_dir must fail cleanly instead of swallowing errors into Ok(()).
+        let not_a_dir = dir.join("file-not-dir");
+        fs::write(&not_a_dir, b"x").unwrap();
+        let err = commit_subagent_admission(&not_a_dir, "term-1", "bg-1", 1234, Ok(()))
+            .expect_err("non-directory events_dir must propagate Err");
+        assert!(!err.is_empty());
+
+        // Read-only events_dir (when non-root on Unix) must fail publish rather than return Ok(()).
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let ro_dir = dir.join("readonly-events");
+            fs::create_dir_all(&ro_dir).unwrap();
+            // Pre-create commit lock so lock acquisition succeeds if read-only dir blocks decision publish.
+            let lock_name = subagent_commit_lock_name("term-1", "bg-2").unwrap();
+            fs::write(ro_dir.join(&lock_name), b"").unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+            let err = commit_subagent_admission(&ro_dir, "term-1", "bg-2", 1234, Ok(()))
+                .expect_err("read-only events_dir must propagate publish Err");
+            assert!(!err.is_empty());
+
+            let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

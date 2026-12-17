@@ -253,6 +253,26 @@ pub fn check_mine_conflicts(
         .collect()
 }
 
+/// Reject any symlink component (ancestor directory or final path) under `root`.
+pub(crate) fn reject_symlinks_under_root(root: &Path, validated_rel: &Path) -> Result<(), String> {
+    let mut cur = root.to_path_buf();
+    for comp in validated_rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing to traverse or overwrite symlink during promotion: {}",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 /// Stage a crash-safe promotion journal and pre-promotion backups before mutating `primary_root`.
 pub fn stage_promotion_journal(
     worlds_root: &Path,
@@ -262,6 +282,19 @@ pub fn stage_promotion_journal(
     applied: &[WorldlineChangedFile],
 ) -> Result<PromotionJournal, String> {
     let cmp_dir = worlds_root.join(&cmp.id);
+    let journal_path = cmp_dir.join(PROMOTION_JOURNAL_FILE_NAME);
+    if let Ok(raw) = fs::read(&journal_path)
+        && let Ok(existing) = serde_json::from_slice::<PromotionJournal>(&raw)
+        && matches!(
+            existing.phase,
+            PromotionPhase::Staged | PromotionPhase::Applying
+        )
+    {
+        return Err(
+            "Uncommitted promotion journal already exists; recover it before starting a new promotion"
+                .to_string(),
+        );
+    }
     let backup_dir = cmp_dir.join("promotion-backups");
     let _ = fs::remove_dir_all(&backup_dir);
     fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
@@ -269,6 +302,7 @@ pub fn stage_promotion_journal(
     let mut entries = Vec::with_capacity(applied.len());
     for (idx, item) in applied.iter().enumerate() {
         let rel = validate_rel_path(&item.rel_path).map_err(|e| e.to_string())?;
+        reject_symlinks_under_root(&cmp.primary_root, &rel)?;
         let dest = cmp.primary_root.join(&rel);
         let meta = fs::symlink_metadata(&dest).ok();
         let existed_before = meta.is_some();
@@ -337,39 +371,64 @@ pub fn finalize_promotion_journal(
 }
 
 /// Restore every already-applied entry in `journal` from its pre-promotion backup.
+/// Preserves rollback backups until all restores and the `RolledBack` journal write succeed.
 pub fn rollback_promotion_journal(
     worlds_root: &Path,
     journal: &mut PromotionJournal,
 ) -> Result<usize, String> {
     let mut restored = 0usize;
+    let mut all_ok = true;
     for entry in journal.entries.iter().rev() {
         if !entry.applied {
             continue;
         }
         let Ok(rel) = validate_rel_path(&entry.rel_path) else {
+            all_ok = false;
             continue;
         };
+        if reject_symlinks_under_root(&journal.primary_root, &rel).is_err() {
+            all_ok = false;
+            continue;
+        }
         let dest = journal.primary_root.join(rel);
         if entry.existed_before {
             if let Some(bpath) = &entry.backup_path
                 && let Ok(bytes) = fs::read(bpath)
             {
-                if let Some(parent) = dest.parent() {
-                    let _ = fs::create_dir_all(parent);
+                if let Some(parent) = dest.parent()
+                    && fs::create_dir_all(parent).is_err()
+                {
+                    all_ok = false;
+                    continue;
                 }
                 if durable_atomic_write(&dest, &bytes).is_ok() {
                     restored += 1;
+                } else {
+                    all_ok = false;
                 }
+            } else {
+                all_ok = false;
             }
-        } else if fs::remove_file(&dest).is_ok() {
-            restored += 1;
+        } else {
+            match fs::remove_file(&dest) {
+                Ok(()) => restored += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => all_ok = false,
+            }
         }
     }
-    journal.phase = PromotionPhase::RolledBack;
-    let _ = write_promotion_journal(worlds_root, journal);
-    let cmp_dir = worlds_root.join(&journal.comparison_id);
-    let _ = fs::remove_dir_all(cmp_dir.join("promotion-backups"));
-    Ok(restored)
+    if all_ok {
+        journal.phase = PromotionPhase::RolledBack;
+        write_promotion_journal(worlds_root, journal)?;
+        let cmp_dir = worlds_root.join(&journal.comparison_id);
+        let _ = fs::remove_dir_all(cmp_dir.join("promotion-backups"));
+        Ok(restored)
+    } else {
+        Err(
+            "Rollback could not restore all entries; preserving promotion-backups for recovery"
+                .to_string(),
+        )
+    }
 }
 
 /// Scan `<worlds_root>/*/promotion-journal.json` on startup and roll back any
@@ -393,13 +452,23 @@ pub fn recover_interrupted_promotions(worlds_root: &Path) -> Vec<PromotionRecove
                 for e in &mut journal.entries {
                     e.applied = true;
                 }
-                let restored = rollback_promotion_journal(worlds_root, &mut journal).unwrap_or(0);
-                let _ = fs::remove_file(&jpath);
-                reports.push(PromotionRecoveryReport {
-                    comparison_id: journal.comparison_id,
-                    action: "rolled-back".to_string(),
-                    restored_files: restored,
-                });
+                match rollback_promotion_journal(worlds_root, &mut journal) {
+                    Ok(restored) => {
+                        let _ = fs::remove_file(&jpath);
+                        reports.push(PromotionRecoveryReport {
+                            comparison_id: journal.comparison_id,
+                            action: "rolled-back".to_string(),
+                            restored_files: restored,
+                        });
+                    }
+                    Err(_) => {
+                        reports.push(PromotionRecoveryReport {
+                            comparison_id: journal.comparison_id,
+                            action: "rollback-incomplete".to_string(),
+                            restored_files: 0,
+                        });
+                    }
+                }
             }
             PromotionPhase::Committed | PromotionPhase::RolledBack => {
                 let _ = fs::remove_dir_all(ent.path().join("promotion-backups"));

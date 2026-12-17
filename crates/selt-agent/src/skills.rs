@@ -1,10 +1,13 @@
 //! Skill discovery, bounded XML skill index, and on-demand path-scoped rule matching.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
-use globset::GlobBuilder;
+use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 
 pub const SKILL_XML_CAP: usize = 8_192;
@@ -92,43 +95,153 @@ fn parse_skill_front_matter(text: &str) -> FrontMatterMeta {
     else {
         return meta;
     };
-    let Some(end) = rest
-        .find("\n---\n")
-        .or_else(|| rest.find("\r\n---\r\n"))
-        .or_else(|| rest.find("\n---"))
-    else {
+
+    // Terminate front-matter ONLY on a full `---` line.
+    let mut header_lines: Vec<&str> = Vec::new();
+    let mut closed = false;
+    for raw_line in rest.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "---" {
+            closed = true;
+            break;
+        }
+        header_lines.push(line);
+    }
+    if !closed {
         return meta;
-    };
-    let header = &rest[..end];
-    for raw_line in header.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    }
+
+    let mut i = 0usize;
+    while i < header_lines.len() {
+        let raw_line = header_lines[i];
+        let trimmed_line = raw_line.trim();
+        if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+            i += 1;
             continue;
         }
-        let Some((key, val)) = line.split_once(':') else {
+        let Some((key, val)) = raw_line.split_once(':') else {
+            i += 1;
             continue;
         };
         let k = key.trim();
         let v = val.trim();
         match k {
-            "name" => meta.name = Some(unquote_yaml_scalar(v)),
-            "description" => meta.description = Some(unquote_yaml_scalar(v)),
+            "name" => {
+                meta.name = Some(unquote_yaml_scalar(v));
+                i += 1;
+            }
+            "description" => {
+                if matches!(v, ">" | "|-" | ">-" | "|" | ">+" | "|+") {
+                    let folded = v.starts_with('>');
+                    i += 1;
+                    let mut block_lines: Vec<&str> = Vec::new();
+                    let mut block_indent: Option<usize> = None;
+                    while i < header_lines.len() {
+                        let cand = header_lines[i];
+                        if cand.trim().is_empty() {
+                            block_lines.push("");
+                            i += 1;
+                            continue;
+                        }
+                        let indent = cand
+                            .bytes()
+                            .take_while(|b| *b == b' ' || *b == b'\t')
+                            .count();
+                        if indent == 0 {
+                            break;
+                        }
+                        let base = *block_indent.get_or_insert(indent);
+                        let strip = indent.min(base);
+                        block_lines.push(&cand[strip..]);
+                        i += 1;
+                    }
+                    while block_lines.last().is_some_and(|l| l.is_empty()) {
+                        block_lines.pop();
+                    }
+                    let combined = if folded {
+                        block_lines
+                            .into_iter()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        block_lines.join("\n")
+                    };
+                    meta.description = Some(combined);
+                } else {
+                    meta.description = Some(unquote_yaml_scalar(v));
+                    i += 1;
+                }
+            }
             "disable-model-invocation" | "disable_model_invocation" => {
                 meta.disable_model_invocation = matches!(v, "true" | "TRUE" | "True" | "1");
+                i += 1;
             }
             "paths" => {
-                if let Ok(items) = serde_json::from_str::<Vec<String>>(v) {
+                if v.is_empty() || v.starts_with('#') {
+                    // YAML block-list:
+                    // paths:
+                    //   - "crates/**"
+                    i += 1;
+                    let mut items = Vec::new();
+                    while i < header_lines.len() {
+                        let cand = header_lines[i];
+                        let ct = cand.trim();
+                        if ct.is_empty() || ct.starts_with('#') {
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(after_dash) = ct.strip_prefix("- ") {
+                            let item = unquote_yaml_scalar(after_dash.trim());
+                            if is_valid_path_rule(&item) && items.len() < MAX_PATH_RULES_PER_SKILL {
+                                items.push(item);
+                            }
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    meta.paths = items;
+                } else if let Ok(items) = serde_json::from_str::<Vec<String>>(v) {
                     meta.paths = items
                         .into_iter()
                         .filter(|p| is_valid_path_rule(p))
                         .take(MAX_PATH_RULES_PER_SKILL)
                         .collect();
+                    i += 1;
+                } else if v.starts_with('[') && v.ends_with(']') {
+                    // Tolerate single-quoted or unquoted YAML flow sequences: `['src/**', "lib/**"]`
+                    let inner = &v[1..v.len() - 1];
+                    meta.paths = inner
+                        .split(',')
+                        .map(|seg| unquote_yaml_scalar(seg.trim()))
+                        .filter(|p| is_valid_path_rule(p))
+                        .take(MAX_PATH_RULES_PER_SKILL)
+                        .collect();
+                    i += 1;
+                } else {
+                    i += 1;
                 }
             }
-            _ => {}
+            _ => {
+                i += 1;
+            }
         }
     }
     meta
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn unquote_yaml_scalar(raw: &str) -> String {
@@ -162,7 +275,7 @@ pub fn scan_skills(skill_dirs: &[PathBuf]) -> SkillScanResult {
             if !meta_fs.is_file() || meta_fs.len() as usize > MAX_SKILL_MD_BYTES {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(&canon_file) else {
+            let Some(text) = read_bounded_utf8_file(&canon_file, MAX_SKILL_MD_BYTES) else {
                 continue;
             };
             let fm = parse_skill_front_matter(&text);
@@ -302,23 +415,23 @@ fn xml_escape_attr(raw: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn render_skill_xml(
-    skills: &[SkillIndexSkill],
-    max_trigger_chars: usize,
+fn render_skill_xml_tiered(
+    skills: &[(&SkillIndexSkill, usize)],
     include_header: bool,
     capped: bool,
+    omitted_count: usize,
 ) -> String {
     let mut lines = Vec::new();
     lines.push("<skill-index>".to_string());
     if include_header {
         lines.push("<!-- Read applicable SKILL.md with read_file on demand -->".to_string());
     }
-    let mut by_root: Vec<(&PathBuf, Vec<&SkillIndexSkill>)> = Vec::new();
-    for skill in skills {
+    let mut by_root: Vec<(&PathBuf, Vec<(&SkillIndexSkill, usize)>)> = Vec::new();
+    for &(skill, trig_chars) in skills {
         if let Some((_, list)) = by_root.iter_mut().find(|(r, _)| *r == &skill.root_dir) {
-            list.push(skill);
+            list.push((skill, trig_chars));
         } else {
-            by_root.push((&skill.root_dir, vec![skill]));
+            by_root.push((&skill.root_dir, vec![(skill, trig_chars)]));
         }
     }
     for (root, group) in by_root {
@@ -326,7 +439,7 @@ fn render_skill_xml(
             "<skill-root path=\"{}\">",
             xml_escape_attr(&root.to_string_lossy())
         ));
-        for entry in group {
+        for (entry, max_trigger_chars) in group {
             let mut fields = vec![line_safe(&entry.name)];
             if entry.rel_path != format!("{}/SKILL.md", entry.name) {
                 fields.push(line_safe(&entry.rel_path));
@@ -339,6 +452,9 @@ fn render_skill_xml(
         }
         lines.push("</skill-root>".to_string());
     }
+    if omitted_count > 0 {
+        lines.push(format!("<!-- {omitted_count} skills omitted -->"));
+    }
     if capped {
         lines.push("<!-- skill scan capped -->".to_string());
     }
@@ -349,6 +465,19 @@ fn render_skill_xml(
 /// Format discovered skills into deterministic `<skill-index>` XML within `cap_bytes`.
 pub fn format_skill_index(
     skills: &[SkillIndexSkill],
+    cap_bytes: usize,
+    scan_capped: bool,
+) -> SkillIndexOutput {
+    format_skill_index_prioritized(skills, &[], cap_bytes, scan_capped)
+}
+
+/// Format discovered skills into `<skill-index>` XML within `cap_bytes`, budgeting skills
+/// under `priority_roots` (project-local `<cwd>/.agents/skills`) first with full triggers,
+/// then fitting remaining skills in the remaining budget, and falling back to greedy partial
+/// inclusion with `<!-- N skills omitted -->` rather than collapsing to `<skill-index/>`.
+pub fn format_skill_index_prioritized(
+    skills: &[SkillIndexSkill],
+    priority_roots: &[PathBuf],
     cap_bytes: usize,
     scan_capped: bool,
 ) -> SkillIndexOutput {
@@ -365,13 +494,119 @@ pub fn format_skill_index(
         };
     }
 
-    // Binary search largest trigger hint length that keeps complete XML within `cap_bytes`.
+    // Fast path: all skills fit with full default trigger length.
+    let all_full: Vec<(&SkillIndexSkill, usize)> = skills
+        .iter()
+        .map(|s| (s, DEFAULT_SKILL_TRIGGER_CHARS))
+        .collect();
+    let full_xml = render_skill_xml_tiered(&all_full, true, scan_capped, 0);
+    if full_xml.len() <= cap_bytes {
+        return SkillIndexOutput {
+            text: full_xml,
+            omitted: 0,
+        };
+    }
+
+    let is_priority = |s: &SkillIndexSkill| priority_roots.iter().any(|r| r == &s.root_dir);
+    let priority_skills: Vec<&SkillIndexSkill> = skills.iter().filter(|s| is_priority(s)).collect();
+    let secondary_skills: Vec<&SkillIndexSkill> =
+        skills.iter().filter(|s| !is_priority(s)).collect();
+
+    // When priority (project-local) roots exist alongside secondary (user) roots,
+    // protect project-local triggers first before shrinking or omitting user skills.
+    if !priority_skills.is_empty() && !secondary_skills.is_empty() {
+        let mut prio_trig = DEFAULT_SKILL_TRIGGER_CHARS;
+        let prio_only_full: Vec<(&SkillIndexSkill, usize)> =
+            priority_skills.iter().map(|&s| (s, prio_trig)).collect();
+        if render_skill_xml_tiered(&prio_only_full, true, scan_capped, secondary_skills.len()).len()
+            <= cap_bytes
+        {
+            // Project-local skills fit with full triggers; binary search trigger length for secondary skills.
+            let mut low = 0usize;
+            let mut high = DEFAULT_SKILL_TRIGGER_CHARS;
+            let mut best_all: Option<String> = None;
+            while low <= high {
+                let mid = (low + high) / 2;
+                let items: Vec<(&SkillIndexSkill, usize)> = skills
+                    .iter()
+                    .map(|s| (s, if is_priority(s) { prio_trig } else { mid }))
+                    .collect();
+                let cand = render_skill_xml_tiered(&items, true, scan_capped, 0);
+                if cand.len() <= cap_bytes {
+                    best_all = Some(cand);
+                    low = mid + 1;
+                } else {
+                    if mid == 0 {
+                        break;
+                    }
+                    high = mid - 1;
+                }
+            }
+            if let Some(text) = best_all {
+                return SkillIndexOutput { text, omitted: 0 };
+            }
+
+            // Try without header before omitting any secondary skills.
+            let no_hdr_items: Vec<(&SkillIndexSkill, usize)> = skills
+                .iter()
+                .map(|s| (s, if is_priority(s) { prio_trig } else { 0 }))
+                .collect();
+            let no_hdr = render_skill_xml_tiered(&no_hdr_items, false, scan_capped, 0);
+            if no_hdr.len() <= cap_bytes {
+                return SkillIndexOutput {
+                    text: no_hdr,
+                    omitted: 0,
+                };
+            }
+
+            // Greedily include as many secondary skills (names only) as fit after all priority skills.
+            let mut chosen: Vec<(&SkillIndexSkill, usize)> =
+                priority_skills.iter().map(|&s| (s, prio_trig)).collect();
+            let mut best_partial =
+                render_skill_xml_tiered(&chosen, true, scan_capped, secondary_skills.len());
+            let mut omitted = secondary_skills.len();
+            for &sec in &secondary_skills {
+                chosen.push((sec, 0));
+                let next_omitted = omitted.saturating_sub(1);
+                let cand = render_skill_xml_tiered(&chosen, true, scan_capped, next_omitted);
+                if cand.len() <= cap_bytes {
+                    best_partial = cand;
+                    omitted = next_omitted;
+                } else {
+                    chosen.pop();
+                    break;
+                }
+            }
+            return SkillIndexOutput {
+                text: best_partial,
+                omitted,
+            };
+        } else {
+            // Even priority skills alone exceed cap_bytes at full trigger length; fall through
+            // ordering priority skills ahead of secondary skills in greedy/binary search below.
+            prio_trig = 0;
+            let _ = prio_trig;
+        }
+    }
+
+    // Order priority skills first so greedy truncation always keeps project-local skills first.
+    let ordered: Vec<&SkillIndexSkill> = if priority_skills.is_empty() {
+        skills.iter().collect()
+    } else {
+        priority_skills
+            .into_iter()
+            .chain(secondary_skills)
+            .collect()
+    };
+
+    // Binary search largest uniform trigger hint length that keeps complete XML within `cap_bytes`.
     let mut low = 0usize;
     let mut high = DEFAULT_SKILL_TRIGGER_CHARS;
     let mut best: Option<String> = None;
     while low <= high {
         let mid = (low + high) / 2;
-        let cand = render_skill_xml(skills, mid, true, scan_capped);
+        let items: Vec<(&SkillIndexSkill, usize)> = ordered.iter().map(|&s| (s, mid)).collect();
+        let cand = render_skill_xml_tiered(&items, true, scan_capped, 0);
         if cand.len() <= cap_bytes {
             best = Some(cand);
             low = mid + 1;
@@ -386,12 +621,32 @@ pub fn format_skill_index(
         return SkillIndexOutput { text, omitted: 0 };
     }
 
-    let compact_no_header = render_skill_xml(skills, 0, false, scan_capped);
+    let names_only: Vec<(&SkillIndexSkill, usize)> = ordered.iter().map(|&s| (s, 0)).collect();
+    let compact_no_header = render_skill_xml_tiered(&names_only, false, scan_capped, 0);
     if compact_no_header.len() <= cap_bytes {
         return SkillIndexOutput {
             text: compact_no_header,
             omitted: 0,
         };
+    }
+
+    // Greedily include entries up to `cap_bytes` with `<!-- N skills omitted -->` instead of
+    // collapsing everything to `<skill-index/>`.
+    let mut chosen: Vec<(&SkillIndexSkill, usize)> = Vec::new();
+    let mut best_greedy: Option<(String, usize)> = None;
+    for (idx, &skill) in ordered.iter().enumerate() {
+        chosen.push((skill, 0));
+        let omitted = ordered.len().saturating_sub(idx + 1);
+        let cand = render_skill_xml_tiered(&chosen, false, scan_capped, omitted);
+        if cand.len() <= cap_bytes {
+            best_greedy = Some((cand, omitted));
+        } else {
+            chosen.pop();
+            break;
+        }
+    }
+    if let Some((text, omitted)) = best_greedy {
+        return SkillIndexOutput { text, omitted };
     }
 
     let minimal = "<skill-index/>";
@@ -406,6 +661,105 @@ pub fn format_skill_index(
             omitted: skills.len(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FileStamp {
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub len: u64,
+}
+
+pub(crate) fn file_freshness_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let dur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    Some(FileStamp {
+        mtime_secs: dur.as_secs(),
+        mtime_nanos: dur.subsec_nanos(),
+        len: meta.len(),
+    })
+}
+
+struct CachedRuleBody {
+    stamp: FileStamp,
+    body: String,
+}
+
+#[derive(Default)]
+struct PathRuleCache {
+    globs: HashMap<String, Option<GlobMatcher>>,
+    bodies: HashMap<PathBuf, CachedRuleBody>,
+}
+
+const MAX_CACHED_GLOBS: usize = 1_024;
+const MAX_CACHED_RULE_BODIES: usize = 256;
+
+fn path_rule_cache() -> &'static Mutex<PathRuleCache> {
+    static CACHE: OnceLock<Mutex<PathRuleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PathRuleCache::default()))
+}
+
+fn glob_matches_cached(pattern: &str, rel_str: &str) -> bool {
+    if !is_valid_path_rule(pattern) {
+        return false;
+    }
+    let mut guard = match path_rule_cache().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(entry) = guard.globs.get(pattern) {
+        return entry.as_ref().is_some_and(|m| m.is_match(rel_str));
+    }
+    if guard.globs.len() >= MAX_CACHED_GLOBS {
+        guard.globs.clear();
+    }
+    let compiled = GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .ok()
+        .map(|g| g.compile_matcher());
+    let matched = compiled.as_ref().is_some_and(|m| m.is_match(rel_str));
+    guard.globs.insert(pattern.to_string(), compiled);
+    matched
+}
+
+fn read_rule_body_cached(path: &Path) -> Option<String> {
+    let stamp = file_freshness_stamp(path)?;
+    if stamp.len as usize > MAX_SKILL_MD_BYTES {
+        return None;
+    }
+    {
+        let guard = match path_rule_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(cached) = guard.bodies.get(path)
+            && cached.stamp == stamp
+        {
+            return Some(cached.body.clone());
+        }
+    }
+    let body = read_bounded_utf8_file(path, MAX_SKILL_MD_BYTES)?;
+    if let Ok(mut guard) = path_rule_cache().lock() {
+        if guard.bodies.len() >= MAX_CACHED_RULE_BODIES {
+            guard.bodies.clear();
+        }
+        guard.bodies.insert(
+            path.to_path_buf(),
+            CachedRuleBody {
+                stamp,
+                body: body.clone(),
+            },
+        );
+    }
+    Some(body)
 }
 
 /// Match `canonical_file` against indexed skills' `paths` front-matter globs,
@@ -435,20 +789,14 @@ pub fn match_path_rules(
         if skill.paths.is_empty() {
             continue;
         }
-        let matched = skill.paths.iter().any(|pattern| {
-            if !is_valid_path_rule(pattern) {
-                return false;
-            }
-            GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .build()
-                .map(|g| g.compile_matcher().is_match(&rel_str))
-                .unwrap_or(false)
-        });
+        let matched = skill
+            .paths
+            .iter()
+            .any(|pattern| glob_matches_cached(pattern, &rel_str));
         if !matched {
             continue;
         }
-        let Ok(body) = fs::read_to_string(&skill.abs_path) else {
+        let Some(body) = read_rule_body_cached(&skill.abs_path) else {
             continue;
         };
         if used_bytes + body.len() > ATTACHED_RULES_CAP_BYTES {
@@ -464,4 +812,67 @@ pub fn match_path_rules(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn front_matter_supports_yaml_block_lists_multiline_desc_and_exact_fence() {
+        let doc = "---\nname: rust-rules\ndescription: >-\n  Enforce safe Rust patterns\n  --- not a fence line\n  across crates.\npaths:\n  - \"crates/**/*.rs\"\n  - 'apps/**/*.rs'\n---\n# Body\n";
+        let fm = parse_skill_front_matter(doc);
+        assert_eq!(fm.name.as_deref(), Some("rust-rules"));
+        assert_eq!(
+            fm.description.as_deref(),
+            Some("Enforce safe Rust patterns --- not a fence line across crates.")
+        );
+        assert_eq!(fm.paths, vec!["crates/**/*.rs", "apps/**/*.rs"]);
+
+        let literal = "---\nname: lit\ndescription: |\n  line one\n  line two\npaths: [\"src/**\"]\n---\nbody\n";
+        let fm2 = parse_skill_front_matter(literal);
+        assert_eq!(fm2.description.as_deref(), Some("line one\nline two"));
+        assert_eq!(fm2.paths, vec!["src/**"]);
+    }
+
+    #[test]
+    fn format_skill_index_prioritizes_project_skills_and_greedily_packs_without_cliff() {
+        let proj_root = PathBuf::from("/proj/.agents/skills");
+        let user_root = PathBuf::from("/home/.agents/skills");
+        let mut skills = vec![SkillIndexSkill {
+            name: "project-critical".into(),
+            description: "Critical project governance trigger text".into(),
+            abs_path: proj_root.join("project-critical/SKILL.md"),
+            root_dir: proj_root.clone(),
+            rel_path: "project-critical/SKILL.md".into(),
+            paths: Vec::new(),
+        }];
+        for i in 0..30 {
+            skills.push(SkillIndexSkill {
+                name: format!("user-skill-{i:02}"),
+                description: format!(
+                    "User global skill description number {i:02} with extra words"
+                ),
+                abs_path: user_root.join(format!("user-skill-{i:02}/SKILL.md")),
+                root_dir: user_root.clone(),
+                rel_path: format!("user-skill-{i:02}/SKILL.md"),
+                paths: Vec::new(),
+            });
+        }
+
+        // Tight budget that fits project skill + some user skills, but not all 31 names.
+        let out = format_skill_index_prioritized(&skills, &[proj_root], 480, false);
+        assert!(out.text.len() <= 480, "len={} > 480", out.text.len());
+        assert!(out.text.contains("project-critical"));
+        assert!(
+            out.text
+                .contains("Critical project governance trigger text")
+        );
+        assert!(out.omitted > 0 && out.omitted < 30);
+        assert!(
+            out.text
+                .contains(&format!("<!-- {} skills omitted -->", out.omitted))
+        );
+        assert_ne!(out.text, "<skill-index/>");
+    }
 }

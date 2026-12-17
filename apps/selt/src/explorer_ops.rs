@@ -235,7 +235,7 @@ impl AppState {
                     if let Some(key) = &storage_key {
                         self.pending_draft_writes
                             .remove(&format!("{key}::{rel_path}"));
-                        let _ = self.drafts.clear_draft(key, &rel_path);
+                        self.clear_draft_ordered(key, &rel_path);
                     }
                     self.lsp.did_close(&root, &rel_path, &language);
                 }
@@ -454,12 +454,12 @@ impl AppState {
             .map(|p| p.storage_key.clone());
         for (old_rel, new_rel, old_lang, dirty_text) in &affected {
             self.lsp.did_close(root, old_rel, old_lang);
-            if let Some(key) = &storage_key {
+            if let Some(key) = storage_key.as_deref() {
                 self.pending_draft_writes
                     .remove(&format!("{key}::{old_rel}"));
-                let _ = self.drafts.clear_draft(key, old_rel);
+                self.clear_draft_ordered(key, old_rel);
                 if let Some(text) = dirty_text {
-                    let _ = self.drafts.save_draft(key, new_rel, text);
+                    self.save_draft_ordered(key, new_rel, text);
                 }
             }
         }

@@ -7,15 +7,17 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::durable_write::durable_atomic_write;
-use crate::subagent_wire::{is_valid_run_id, is_valid_terminal_id};
+use crate::now_ms;
+use crate::subagent_wire::{BoundedRead, is_valid_run_id, is_valid_terminal_id, read_bounded_file};
 
 pub const APPROVAL_REQ_PREFIX: &str = "subagent-approval-req-";
 pub const APPROVAL_RESP_PREFIX: &str = "subagent-approval-resp-";
+const MAX_APPROVAL_FILE_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,13 +36,6 @@ pub struct SubagentApprovalResponse {
     pub request_id: String,
     pub approved: bool,
     pub decided_at: u64,
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn is_valid_req_id(s: &str) -> bool {
@@ -114,13 +109,10 @@ pub fn list_pending_approvals(
         if !fname.starts_with(APPROVAL_REQ_PREFIX) || !fname.ends_with(".json") {
             continue;
         }
-        let Ok(raw) = fs::read(entry.path()) else {
+        let BoundedRead::Ok(raw) = read_bounded_file(&entry.path(), MAX_APPROVAL_FILE_BYTES) else {
             continue;
         };
-        if raw.len() > 32 * 1024 {
-            continue;
-        }
-        let Ok(req) = serde_json::from_slice::<SubagentApprovalRequest>(&raw) else {
+        let Ok(req) = serde_json::from_str::<SubagentApprovalRequest>(&raw) else {
             continue;
         };
         if let Some(tid) = parent_tid
@@ -153,8 +145,8 @@ pub fn poll_approval_response(
             }
             return Some(false);
         }
-        if let Ok(raw) = fs::read(&resp_path)
-            && let Ok(resp) = serde_json::from_slice::<SubagentApprovalResponse>(&raw)
+        if let BoundedRead::Ok(raw) = read_bounded_file(&resp_path, MAX_APPROVAL_FILE_BYTES)
+            && let Ok(resp) = serde_json::from_str::<SubagentApprovalResponse>(&raw)
             && resp.request_id == req_id
         {
             let _ = fs::remove_file(&resp_path);
@@ -211,6 +203,15 @@ mod tests {
             &cancel,
         );
         assert_eq!(decided, Some(true));
+
+        // Oversized approval request files must be skipped without unbounded reads.
+        let big_name = approval_req_file_name("term-1", "bg-2", "req-big").unwrap();
+        fs::write(
+            dir.join(&big_name),
+            vec![b'a'; MAX_APPROVAL_FILE_BYTES + 64],
+        )
+        .unwrap();
+        assert!(list_pending_approvals(&dir, Some("term-1")).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

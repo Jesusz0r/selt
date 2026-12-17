@@ -8,7 +8,16 @@ use serde_json::Value;
 use crate::hash::stable_json;
 
 pub const TOOL_CONCURRENCY: usize = 4;
-pub const READ_TOOLS: [&str; 5] = ["read_file", "read_files", "grep", "glob", "fetch"];
+pub const READ_TOOL_CONCURRENCY: usize = 8;
+pub const SUBAGENT_SPAWN_BATCH_CAP: usize = 4;
+pub const READ_TOOLS: [&str; 6] = [
+    "read_file",
+    "read_files",
+    "grep",
+    "glob",
+    "fetch",
+    "sessions",
+];
 pub const FILE_WRITE_TOOLS: [&str; 3] = ["write_file", "edit", "edit_file"];
 pub const TOOL_CALL_ARGUMENT_ERROR: &str =
     "provider protocol error: tool call arguments must be a JSON object";
@@ -284,9 +293,19 @@ pub struct ToolExecutionEntry {
     pub reuse_result: bool,
 }
 
-/// Partition tool calls into bounded concurrent waves (`READ_TOOLS` <= 4 with
-/// within-segment dedup, disjoint `FILE_WRITE_TOOLS` <= 4, adjacent duplicates refused).
+/// Partition tool calls into bounded concurrent waves (`READ_TOOLS` + read-only MCP <= 8 with
+/// within-wave dedup without splitting, disjoint `FILE_WRITE_TOOLS` <= 4, consecutive
+/// `spawn_subagent` batched <= 4, adjacent duplicates refused).
 pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecutionEntry>>, String> {
+    plan_tool_waves_with_read_only(calls, &BTreeSet::new())
+}
+
+/// Same as `plan_tool_waves`, additionally treating any tool name in `extra_read_only`
+/// (such as read-only MCP tools) as batchable in read waves.
+pub fn plan_tool_waves_with_read_only(
+    calls: &[ToolDispatchCall],
+    extra_read_only: &BTreeSet<String>,
+) -> Result<Vec<Vec<ToolExecutionEntry>>, String> {
     let mut seen_ids = BTreeSet::new();
     for call in calls {
         if call.id.trim().is_empty() {
@@ -305,6 +324,7 @@ pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecuti
     let mut read_keys: BTreeMap<String, usize> = BTreeMap::new();
     let mut writes: Vec<ToolExecutionEntry> = Vec::new();
     let mut write_targets: BTreeSet<String> = BTreeSet::new();
+    let mut spawns: Vec<ToolExecutionEntry> = Vec::new();
     let mut previous_action_key: Option<String> = None;
     let mut previous_action_index: usize = 0;
 
@@ -322,21 +342,30 @@ pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecuti
             write_targets.clear();
         }
     };
+    let flush_spawns = |spawns: &mut Vec<ToolExecutionEntry>,
+                        waves: &mut Vec<Vec<ToolExecutionEntry>>| {
+        if !spawns.is_empty() {
+            waves.push(std::mem::take(spawns));
+        }
+    };
 
     for (index, call) in calls.iter().enumerate() {
         let key = format!("{}:{}", call.name, stable_json(&call.input));
-        if READ_TOOLS.contains(&call.name.as_str()) {
+        let is_read = READ_TOOLS.contains(&call.name.as_str())
+            || extra_read_only.contains(call.name.as_str());
+        if is_read {
             flush_writes(&mut writes, &mut write_targets, &mut waves);
+            flush_spawns(&mut spawns, &mut waves);
             previous_action_key = None;
             if let Some(&first_idx) = read_keys.get(&key) {
-                flush_reads(&mut reads, &mut waves);
-                waves.push(vec![ToolExecutionEntry {
+                reads.push(ToolExecutionEntry {
                     index,
                     duplicate_of: Some(first_idx),
                     reuse_result: true,
-                }]);
+                });
             } else {
-                if reads.len() == TOOL_CONCURRENCY {
+                let active_reads = reads.iter().filter(|e| e.duplicate_of.is_none()).count();
+                if active_reads == READ_TOOL_CONCURRENCY {
                     flush_reads(&mut reads, &mut waves);
                 }
                 reads.push(ToolExecutionEntry {
@@ -348,6 +377,7 @@ pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecuti
             }
         } else if FILE_WRITE_TOOLS.contains(&call.name.as_str()) {
             flush_reads(&mut reads, &mut waves);
+            flush_spawns(&mut spawns, &mut waves);
             read_keys.clear();
             if previous_action_key.as_ref() == Some(&key) {
                 flush_writes(&mut writes, &mut write_targets, &mut waves);
@@ -387,9 +417,33 @@ pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecuti
                 previous_action_key = Some(key);
                 previous_action_index = index;
             }
+        } else if call.name == "spawn_subagent" {
+            flush_reads(&mut reads, &mut waves);
+            flush_writes(&mut writes, &mut write_targets, &mut waves);
+            read_keys.clear();
+            if previous_action_key.as_ref() == Some(&key) {
+                flush_spawns(&mut spawns, &mut waves);
+                waves.push(vec![ToolExecutionEntry {
+                    index,
+                    duplicate_of: Some(previous_action_index),
+                    reuse_result: false,
+                }]);
+            } else {
+                if spawns.len() == SUBAGENT_SPAWN_BATCH_CAP {
+                    flush_spawns(&mut spawns, &mut waves);
+                }
+                spawns.push(ToolExecutionEntry {
+                    index,
+                    duplicate_of: None,
+                    reuse_result: false,
+                });
+                previous_action_key = Some(key);
+                previous_action_index = index;
+            }
         } else {
             flush_reads(&mut reads, &mut waves);
             flush_writes(&mut writes, &mut write_targets, &mut waves);
+            flush_spawns(&mut spawns, &mut waves);
             read_keys.clear();
             let dup = if previous_action_key.as_ref() == Some(&key) {
                 Some(previous_action_index)
@@ -410,6 +464,7 @@ pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecuti
 
     flush_reads(&mut reads, &mut waves);
     flush_writes(&mut writes, &mut write_targets, &mut waves);
+    flush_spawns(&mut spawns, &mut waves);
     Ok(waves)
 }
 

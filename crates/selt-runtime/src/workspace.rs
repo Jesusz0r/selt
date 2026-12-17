@@ -1,7 +1,7 @@
 //! Project management, safe relative file operations, `.gitignore`-aware
 //! file tree scanning, and preferences persistence.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -155,7 +155,7 @@ pub struct WorkspaceManager {
 
 impl WorkspaceManager {
     pub fn new(data_dir: PathBuf) -> Self {
-        selt_shared::durable_write::reap_write_temps(&data_dir.join("prefs.json"));
+        selt_shared::durable_write::reap_write_temps(&data_dir.join("preferences.json"));
         selt_shared::durable_write::reap_write_temps(&data_dir.join("project-keys.json"));
         let key_registry = ProjectKeyRegistry::new(data_dir.join("project-keys.json"));
         Self {
@@ -543,72 +543,53 @@ pub fn scan_tree(
     mine_paths: &BTreeSet<String>,
     max_entries: usize,
 ) -> Vec<TreeNode> {
-    let filter_lower = filter.trim().to_ascii_lowercase();
-    let mut children_by_parent: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
-    let mut all_entries: Vec<(String, String, bool)> = Vec::new();
-
-    let walker = WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-
-    for dent in walker.flatten() {
-        if dent.depth() == 0 {
-            continue;
-        }
-        let Ok(rel) = dent.path().strip_prefix(root) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.is_empty() {
-            continue;
-        }
-        let is_dir = dent.file_type().is_some_and(|ft| ft.is_dir());
-        let name = dent.file_name().to_string_lossy().to_string();
-        let parent = rel
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-
-        children_by_parent
-            .entry(parent)
-            .or_default()
-            .push((rel_str.clone(), name.clone(), is_dir));
-        all_entries.push((rel_str, name, is_dir));
+    if max_entries == 0 {
+        return Vec::new();
     }
+    let filter_lower = filter.trim().to_ascii_lowercase();
 
     if !filter_lower.is_empty() {
-        let mut matched: Vec<TreeNode> = all_entries
-            .into_iter()
-            .filter(|(rel, _, _)| rel.to_ascii_lowercase().contains(&filter_lower))
-            .map(|(rel_path, name, is_dir)| TreeNode {
-                is_mine: mine_paths.contains(&rel_path),
-                rel_path,
+        let mut matched: Vec<TreeNode> = Vec::new();
+        let walker = WalkBuilder::new(root)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .filter_entry(|e| e.file_name() != ".git")
+            .build();
+
+        for dent in walker.flatten() {
+            if dent.depth() == 0 {
+                continue;
+            }
+            let Ok(rel) = dent.path().strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.is_empty() || !rel_str.to_ascii_lowercase().contains(&filter_lower) {
+                continue;
+            }
+            let is_dir = dent.file_type().is_some_and(|ft| ft.is_dir());
+            let name = dent.file_name().to_string_lossy().to_string();
+            matched.push(TreeNode {
+                is_mine: mine_paths.contains(&rel_str),
+                rel_path: rel_str,
                 name,
                 is_dir,
                 depth: 0,
-            })
-            .collect();
+            });
+        }
         matched.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         matched.truncate(max_entries);
         return matched;
     }
 
-    for list in children_by_parent.values_mut() {
-        list.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
-        });
-    }
-
-    let mut out = Vec::new();
-    fn visit(
-        parent: &str,
+    // Prune collapsed directories completely: only read immediate children of `root`
+    // and directories that are actively expanded along an expanded ancestor chain.
+    fn scan_expanded_dir(
+        root: &Path,
+        dir_abs: &Path,
         depth: usize,
-        children_by_parent: &BTreeMap<String, Vec<(String, String, bool)>>,
         expanded_dirs: &HashSet<String>,
         mine_paths: &BTreeSet<String>,
         max_entries: usize,
@@ -617,25 +598,54 @@ pub fn scan_tree(
         if out.len() >= max_entries {
             return;
         }
-        let Some(children) = children_by_parent.get(parent) else {
-            return;
-        };
-        for (rel_path, name, is_dir) in children {
+        let walker = WalkBuilder::new(dir_abs)
+            .max_depth(Some(1))
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+            .build();
+
+        // Precompute lowercase sort key once per entry to avoid O(N log N) allocations.
+        let mut children: Vec<(String, String, String, bool, PathBuf)> = Vec::new();
+        for dent in walker.flatten() {
+            if dent.depth() == 0 {
+                continue;
+            }
+            let Ok(rel) = dent.path().strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.is_empty() {
+                continue;
+            }
+            let is_dir = dent.file_type().is_some_and(|ft| ft.is_dir());
+            let name = dent.file_name().to_string_lossy().to_string();
+            let sort_key = name.to_ascii_lowercase();
+            children.push((rel_str, name, sort_key, is_dir, dent.into_path()));
+        }
+
+        children.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.2.cmp(&b.2)));
+
+        for (rel_path, name, _, is_dir, child_abs) in children {
             if out.len() >= max_entries {
                 return;
             }
+            let is_mine = mine_paths.contains(&rel_path);
+            let should_expand = is_dir && expanded_dirs.contains(&rel_path);
             out.push(TreeNode {
-                rel_path: rel_path.clone(),
-                name: name.clone(),
-                is_dir: *is_dir,
+                rel_path,
+                name,
+                is_dir,
                 depth,
-                is_mine: mine_paths.contains(rel_path),
+                is_mine,
             });
-            if *is_dir && expanded_dirs.contains(rel_path) {
-                visit(
-                    rel_path,
+            if should_expand {
+                scan_expanded_dir(
+                    root,
+                    &child_abs,
                     depth + 1,
-                    children_by_parent,
                     expanded_dirs,
                     mine_paths,
                     max_entries,
@@ -645,10 +655,11 @@ pub fn scan_tree(
         }
     }
 
-    visit(
-        "",
+    let mut out = Vec::new();
+    scan_expanded_dir(
+        root,
+        root,
         0,
-        &children_by_parent,
         expanded_dirs,
         mine_paths,
         max_entries,
@@ -812,5 +823,20 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn workspace_manager_reaps_preferences_json_crash_temps() {
+        let data_dir = make_temp_dir("ws-reap-prefs");
+        let stale_tmp = data_dir.join(format!("preferences.json.9999999.{}.tmp", Uuid::new_v4()));
+        fs::write(&stale_tmp, b"partial").unwrap();
+        assert!(stale_tmp.exists());
+
+        let _mgr = WorkspaceManager::new(data_dir.clone());
+        assert!(
+            !stale_tmp.exists(),
+            "WorkspaceManager::new must reap preferences.json crash temp files"
+        );
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

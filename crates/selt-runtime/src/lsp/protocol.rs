@@ -176,11 +176,25 @@ pub fn encode_rpc_message(payload: &Value) -> Vec<u8> {
     out
 }
 
-pub fn read_rpc_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
+pub(super) const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(super) enum RpcReadError {
+    /// Exact `Content-Length` payload bytes were consumed so framing remains
+    /// synchronized, but the payload was not valid JSON.
+    MalformedJson(io::Error),
+    /// Framing is lost (missing `Content-Length`, oversized `> 64 MiB` frame whose
+    /// body was not consumed, or transport I/O error); reader must stop.
+    Fatal(io::Error),
+}
+
+pub(super) fn read_rpc_message_checked(
+    reader: &mut impl BufRead,
+) -> Result<Option<Value>, RpcReadError> {
     let mut content_length: Option<usize> = None;
     loop {
         let mut line = String::new();
-        let bytes = reader.read_line(&mut line)?;
+        let bytes = reader.read_line(&mut line).map_err(RpcReadError::Fatal)?;
         if bytes == 0 {
             return Ok(None);
         }
@@ -196,22 +210,29 @@ pub fn read_rpc_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> 
         }
     }
     let Some(len) = content_length else {
-        return Err(io::Error::new(
+        return Err(RpcReadError::Fatal(io::Error::new(
             io::ErrorKind::InvalidData,
             "missing Content-Length header",
-        ));
+        )));
     };
-    if len > 64 * 1024 * 1024 {
-        return Err(io::Error::new(
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(RpcReadError::Fatal(io::Error::new(
             io::ErrorKind::InvalidData,
             "LSP message exceeds 64 MiB limit",
-        ));
+        )));
     }
     let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
-    let val =
-        serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    reader.read_exact(&mut body).map_err(RpcReadError::Fatal)?;
+    let val = serde_json::from_slice(&body)
+        .map_err(|e| RpcReadError::MalformedJson(io::Error::new(io::ErrorKind::InvalidData, e)))?;
     Ok(Some(val))
+}
+
+pub fn read_rpc_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
+    match read_rpc_message_checked(reader) {
+        Ok(val) => Ok(val),
+        Err(RpcReadError::MalformedJson(e) | RpcReadError::Fatal(e)) => Err(e),
+    }
 }
 
 pub(super) fn parse_diagnostics(rel_path: &str, raw: Option<&Value>) -> Vec<LspDiagnostic> {

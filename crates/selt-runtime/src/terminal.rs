@@ -30,6 +30,7 @@ const AGENT_ENV_DENY_EXACT: &[&str] = &[
     "SELT_CORE_READ_ONLY",
     "SELT_CORE_COMPANION",
     "SELT_PERMISSIONS_FILE",
+    "SELT_INITIAL_PROMPT",
 ];
 
 const AGENT_ENV_DENY_PREFIX: &[&str] = &["PI_", "SELT_CORE_SESSION_", "DYLD_", "ELECTRON_"];
@@ -258,14 +259,16 @@ pub fn sanitize_child_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
 pub(crate) fn kill_process_group(pid: u32, force: bool) {
     #[cfg(unix)]
     {
-        let sig = if force { "-KILL" } else { "-TERM" };
-        let pgid = format!("-{pid}");
-        let _ = std::process::Command::new("kill")
-            .args([sig, &pgid])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        if let Ok(pgid) = libc::pid_t::try_from(pid)
+            && pgid > 0
+        {
+            let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+            // SAFETY: `libc::kill` with a strictly positive negated pid targets only that
+            // child process group (never 0 or -1).
+            unsafe {
+                libc::kill(-pgid, sig);
+            }
+        }
     }
     #[cfg(not(unix))]
     {

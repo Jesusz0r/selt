@@ -19,7 +19,6 @@ pub struct SearchMatch {
     pub grid_line: i32,
     pub col: usize,
     pub len_cols: usize,
-    pub preview: String,
 }
 
 #[derive(Clone, Debug)]
@@ -29,6 +28,7 @@ pub struct TerminalFindState {
     pub cached_tab_id: String,
     pub cached_gen: u64,
     pub cached_query: String,
+    cached_display_offset: usize,
     pub matches: Vec<SearchMatch>,
     pub active_index: usize,
     pub capped: bool,
@@ -42,6 +42,7 @@ impl Default for TerminalFindState {
             cached_tab_id: String::new(),
             cached_gen: u64::MAX,
             cached_query: String::new(),
+            cached_display_offset: usize::MAX,
             matches: Vec::new(),
             active_index: 0,
             capped: false,
@@ -68,18 +69,45 @@ impl TerminalFindState {
 
     pub fn invalidate(&mut self) {
         self.cached_gen = u64::MAX;
+        self.cached_display_offset = usize::MAX;
     }
 
-    pub fn refresh_if_needed(&mut self, tab_id: &str, generation: u64, emu: &TerminalEmulator) {
-        if self.cached_tab_id == tab_id
-            && self.cached_gen == generation
-            && self.cached_query == self.query.text
+    pub fn needs_refresh(
+        &self,
+        tab_id: &str,
+        content_revision: u64,
+        display_offset: usize,
+    ) -> bool {
+        if self.cached_tab_id != tab_id
+            || self.cached_gen != content_revision
+            || self.cached_query != self.query.text
         {
+            return true;
+        }
+        // Only re-scan on scroll when the 200-match cap was hit so visible viewport rows
+        // always stay prioritized.
+        self.capped && self.cached_display_offset != display_offset
+    }
+
+    pub fn refresh_if_needed(
+        &mut self,
+        tab_id: &str,
+        content_revision: u64,
+        emu: &TerminalEmulator,
+    ) {
+        let display_offset = emu.display_offset();
+        if !self.needs_refresh(tab_id, content_revision, display_offset) {
             return;
         }
+        let same_search = self.cached_tab_id == tab_id && self.cached_query == self.query.text;
+        let prev_active = same_search
+            .then(|| self.matches.get(self.active_index).cloned())
+            .flatten();
+
         self.cached_tab_id = tab_id.to_string();
-        self.cached_gen = generation;
+        self.cached_gen = content_revision;
         self.cached_query = self.query.text.clone();
+        self.cached_display_offset = display_offset;
 
         if self.query.text.trim().is_empty() {
             self.matches.clear();
@@ -90,7 +118,19 @@ impl TerminalFindState {
         let (matches, capped) = emu.search_all(&self.query.text, MAX_TERMINAL_FIND_MATCHES);
         self.matches = matches;
         self.capped = capped;
-        if self.matches.is_empty() || self.active_index >= self.matches.len() {
+        if self.matches.is_empty() {
+            self.active_index = 0;
+        } else if let Some(prev) = prev_active {
+            self.active_index = self
+                .matches
+                .iter()
+                .position(|m| *m == prev)
+                .unwrap_or_else(|| {
+                    self.matches
+                        .partition_point(|m| (m.grid_line, m.col) < (prev.grid_line, prev.col))
+                        .min(self.matches.len().saturating_sub(1))
+                });
+        } else {
             self.active_index = 0;
         }
     }

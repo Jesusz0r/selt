@@ -42,6 +42,94 @@ mod unix_mmap {
 
     use super::*;
 
+    fn zero_fill_extend(file: &mut File, current_len: u64, target: u64) -> io::Result<()> {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        file.seek(SeekFrom::Start(current_len))?;
+        let zeros = [0u8; 64 * 1024];
+        let mut remaining = target.saturating_sub(current_len);
+        while remaining > 0 {
+            let chunk = (remaining as usize).min(zeros.len());
+            file.write_all(&zeros[..chunk])?;
+            remaining -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    /// Preallocates physical backing blocks up to `target` before `mmap` so a
+    /// subsequent `copy_from_slice` cannot trigger `SIGBUS` when disk is full.
+    fn preallocate_file(file: &mut File, current_len: u64, target: u64) -> io::Result<()> {
+        if target <= current_len {
+            return Ok(());
+        }
+        let delta = target - current_len;
+
+        #[cfg(target_os = "macos")]
+        {
+            let fd = file.as_raw_fd();
+            let delta_off = libc::off_t::try_from(delta).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "frame allocation size overflow",
+                )
+            })?;
+            let mut store = libc::fstore_t {
+                fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+                fst_posmode: libc::F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: delta_off,
+                fst_bytesalloc: 0,
+            };
+            // SAFETY: `fd` is a valid open file descriptor and `&mut store` is a valid `fstore_t`.
+            let mut rc = unsafe { libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) };
+            if rc == -1 {
+                store.fst_flags = libc::F_ALLOCATEALL;
+                // SAFETY: `fd` is a valid open file descriptor and `&mut store` is a valid `fstore_t`.
+                rc = unsafe { libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) };
+            }
+            if rc == 0 {
+                return file.set_len(target);
+            }
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL)
+            ) {
+                return zero_fill_extend(file, current_len, target);
+            }
+            Err(err)
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let fd = file.as_raw_fd();
+            let off = libc::off_t::try_from(current_len).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "frame offset overflow")
+            })?;
+            let len = libc::off_t::try_from(delta).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "frame allocation size overflow",
+                )
+            })?;
+            // SAFETY: `fd` is a valid open file descriptor.
+            let rc = unsafe { libc::posix_fallocate(fd, off, len) };
+            if rc == 0 {
+                return Ok(());
+            }
+            if matches!(rc, libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) {
+                return zero_fill_extend(file, current_len, target);
+            }
+            Err(io::Error::from_raw_os_error(rc))
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = delta;
+            zero_fill_extend(file, current_len, target)
+        }
+    }
+
     /// Writable memory-mapped frame slot backed by a grow-only file.
     pub struct MappedFrameWriter {
         path: PathBuf,
@@ -65,6 +153,7 @@ mod unix_mmap {
                 .create(true)
                 .truncate(false)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&path)?;
             let mut this = Self {
                 path,
@@ -109,7 +198,7 @@ mod unix_mmap {
                     .saturating_mul(align)
                     .max(current_len);
                 if target > current_len {
-                    self.file.set_len(target as u64)?;
+                    preallocate_file(&mut self.file, current_len as u64, target as u64)?;
                 }
                 // SAFETY: `self.file` is open read/write and has length >= `target`.
                 let mapped = unsafe {
@@ -175,7 +264,10 @@ mod unix_mmap {
 
     impl MappedFrameReader {
         pub fn open(path: &Path, needed: usize) -> io::Result<Self> {
-            let file = File::open(path)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
             let mut this = Self {
                 file,
                 ptr: std::ptr::null(),
@@ -352,6 +444,36 @@ mod tests {
         assert_eq!(reader.slice(big.len()).unwrap(), big.as_slice());
 
         drop(reader);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_writer_rejects_symlinks_and_preallocates_blocks() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = std::env::temp_dir().join(format!("selt-shm-nofollow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim.txt");
+        std::fs::write(&target, b"untouched").unwrap();
+        let link = dir.join("slot-link.rgba");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(
+            MappedFrameWriter::open(link, 4096).is_err(),
+            "MappedFrameWriter::open must reject symlinks via O_NOFOLLOW"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+
+        let real_slot = dir.join("slot-real.rgba");
+        let writer = MappedFrameWriter::open(real_slot.clone(), 4096).unwrap();
+        let meta = std::fs::metadata(&real_slot).unwrap();
+        assert!(meta.len() >= 1024 * 1024);
+        assert!(
+            meta.blocks() > 0,
+            "backing blocks should be preallocated before mmap"
+        );
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -24,6 +24,7 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "cmd", "json", "jsonl", "json5", "yaml", "yml", "toml", "html", "htm", "css", "scss", "sass",
     "less", "sql", "md", "markdown", "mdx", "txt", "xml", "svg", "env", "lock", "vue", "svelte",
     "astro", "graphql", "gql", "proto", "ini", "cfg", "conf", "diff", "patch", "log", "csv", "tsv",
+    "png", "jpg", "jpeg", "gif", "webp", "pdf",
 ];
 
 const KNOWN_FILENAMES: &[&str] = &[
@@ -69,12 +70,19 @@ fn strip_trailing_punctuation(raw: &str) -> &str {
     s
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 fn is_host_port_prefix(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
     for prefix in ["localhost:", "127.0.0.1:", "0.0.0.0:", "[::1]:"] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
+        if starts_with_ignore_ascii_case(s, prefix) {
+            let rest = &s[prefix.len()..];
             let port_end = rest
-                .find(|c: char| !c.is_ascii_digit())
+                .as_bytes()
+                .iter()
+                .position(|b| !b.is_ascii_digit())
                 .unwrap_or(rest.len());
             if (2..=5).contains(&port_end)
                 && (port_end == rest.len() || rest.as_bytes()[port_end] == b'/')
@@ -92,27 +100,18 @@ pub fn terminal_web_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let candidate = if is_host_port_prefix(trimmed) {
-        format!("http://{trimmed}")
+    let (candidate, after_scheme) = if is_host_port_prefix(trimmed) {
+        let with_scheme = format!("http://{trimmed}");
+        let authority_start = "http://".len();
+        (with_scheme, authority_start)
+    } else if starts_with_ignore_ascii_case(trimmed, "https://") {
+        ("https://".len() < trimmed.len()).then(|| (trimmed.to_string(), "https://".len()))?
+    } else if starts_with_ignore_ascii_case(trimmed, "http://") {
+        ("http://".len() < trimmed.len()).then(|| (trimmed.to_string(), "http://".len()))?
     } else {
-        trimmed.to_string()
+        return None;
     };
-    let lower = candidate.to_ascii_lowercase();
-    let after_scheme = if let Some(rest) = lower.strip_prefix("https://") {
-        let offset = "https://".len();
-        if rest.is_empty() {
-            return None;
-        }
-        &candidate[offset..]
-    } else {
-        let rest = lower.strip_prefix("http://")?;
-        let offset = "http://".len();
-        if rest.is_empty() {
-            return None;
-        }
-        &candidate[offset..]
-    };
-    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let authority = candidate[after_scheme..].split(['/', '?', '#']).next()?;
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
@@ -128,11 +127,16 @@ pub fn is_recognized_terminal_path(clean_path: &str) -> bool {
     let ext = base_name
         .rfind('.')
         .filter(|&dot| dot > 0)
-        .map(|dot| base_name[dot + 1..].to_ascii_lowercase())
-        .unwrap_or_default();
+        .map(|dot| &base_name[dot + 1..])
+        .unwrap_or("");
     let has_dir = clean_path.contains('/') || clean_path.contains('\\');
-    (!ext.is_empty() && KNOWN_EXTENSIONS.contains(&ext.as_str()))
-        || KNOWN_FILENAMES.contains(&base_name.to_ascii_lowercase().as_str())
+    (!ext.is_empty()
+        && KNOWN_EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known)))
+        || KNOWN_FILENAMES
+            .iter()
+            .any(|known| base_name.eq_ignore_ascii_case(known))
         || (has_dir
             && (1..=10).contains(&ext.len())
             && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -171,6 +175,14 @@ fn parse_line_col_suffix(s: &str) -> (&str, Option<usize>, Option<usize>) {
             return (&s[..hash], Some(line), None);
         }
     }
+    // Strip markdown heading fragments such as `docs/seo/README.md#fase-1`.
+    let s = if let Some(hash) = s.find('#')
+        && hash > 0
+    {
+        &s[..hash]
+    } else {
+        s
+    };
     // `path(line[, col])`
     if s.ends_with(')')
         && let Some(open) = s.rfind('(')
@@ -257,10 +269,7 @@ fn push_if_non_overlapping(
     if start >= end {
         return;
     }
-    if links
-        .iter()
-        .any(|(s, e, _)| (start >= *s && start < *e) || (end > *s && end <= *e))
-    {
+    if links.iter().any(|(s, e, _)| start < *e && end > *s) {
         return;
     }
     links.push((start, end, target));
@@ -291,10 +300,11 @@ pub fn parse_terminal_links(line: &str) -> Vec<TerminalLink> {
     let mut i = 0;
     while i < bytes.len() {
         let rest = &line[i..];
-        let lower_rest = rest.to_ascii_lowercase();
-        if lower_rest.starts_with("https://")
-            || lower_rest.starts_with("http://")
-            || is_host_port_prefix(rest)
+        let b = bytes[i];
+        if matches!(b, b'h' | b'H' | b'l' | b'L' | b'1' | b'0' | b'[')
+            && (starts_with_ignore_ascii_case(rest, "https://")
+                || starts_with_ignore_ascii_case(rest, "http://")
+                || is_host_port_prefix(rest))
         {
             let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
             let clean = strip_trailing_punctuation(&rest[..token_len]);
@@ -583,8 +593,64 @@ mod tests {
                 column: None,
             })
         );
+        assert_eq!(
+            parse_osc8_hyperlink("file://selt.local/?target=docs%2Fseo%2F01-base-tecnica.md"),
+            Some(TerminalLinkTarget::File {
+                path: "docs/seo/01-base-tecnica.md".into(),
+                line: None,
+                column: None,
+            })
+        );
+        assert_eq!(
+            parse_osc8_hyperlink("file://selt.local/?target=docs%2Fseo%2FREADME.md%23fase-1"),
+            Some(TerminalLinkTarget::File {
+                path: "docs/seo/README.md".into(),
+                line: None,
+                column: None,
+            })
+        );
         assert!(is_allowed_preview_url("http://localhost:5173/app"));
         assert!(is_allowed_preview_url("http://127.0.0.1:3000"));
         assert!(!is_allowed_preview_url("https://example.com"));
+    }
+
+    #[test]
+    fn parses_case_insensitive_urls_on_large_wrapped_lines_without_quadratic_scan() {
+        let mut long_line = "x".repeat(16_000);
+        long_line.push_str(" HTTPS://Example.COM/path LOCALHOST:8080/api");
+        let links = parse_terminal_links(&long_line);
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            links[0].target,
+            TerminalLinkTarget::WebUrl("HTTPS://Example.COM/path".into())
+        );
+        assert_eq!(
+            links[1].target,
+            TerminalLinkTarget::WebUrl("http://LOCALHOST:8080/api".into())
+        );
+    }
+
+    #[test]
+    fn push_if_non_overlapping_rejects_strict_containment() {
+        let mut raw = Vec::new();
+        push_if_non_overlapping(
+            &mut raw,
+            5,
+            15,
+            TerminalLinkTarget::WebUrl("https://a.test".into()),
+        );
+        // Strictly containing span [0, 20) must be rejected as overlapping [5, 15).
+        push_if_non_overlapping(
+            &mut raw,
+            0,
+            20,
+            TerminalLinkTarget::File {
+                path: "src/lib.rs".into(),
+                line: None,
+                column: None,
+            },
+        );
+        assert_eq!(raw.len(), 1);
+        assert_eq!((raw[0].0, raw[0].1), (5, 15));
     }
 }

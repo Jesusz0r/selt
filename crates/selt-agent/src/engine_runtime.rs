@@ -8,20 +8,23 @@ use std::sync::atomic::AtomicBool;
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::{Value, json};
 
+use crate::cache_policy::{
+    CacheRole, cache_identity_for, cache_session_seed, resolve_route_cache_flags,
+};
 use crate::catalog::CatalogRouteHints;
 use crate::compaction::{
-    build_handoff_message, estimate_message_tokens, estimate_tokens, plan_summarization_span,
-    serialize_for_summary,
+    FileInventory, build_handoff_message, estimate_message_tokens, estimate_tokens,
+    plan_summarization_span, serialize_for_summary, summary_prompt,
 };
 use crate::engine::{AgentEngine, EngineEvent};
 use crate::engine_compaction::run_builtin_batch;
 use crate::engine_subagents::{
-    execute_message_subagent, execute_spawn_subagent, prepare_mcp_tool_call,
+    execute_message_subagent, execute_spawn_subagent_batch, prepare_mcp_tool_call,
 };
 use crate::host::{
     admit_host_mutation, read_context_files, read_protected_paths, visible_assistant_text,
 };
-use crate::models::{EffortControl, EffortLevel, fallback_context_window};
+use crate::models::{EffortLevel, clamp_effort, fallback_context_window, supported_effort_levels};
 use crate::projection::{DEFAULT_OVERLAY_BYTES, WireMessage};
 use crate::protocol::client::ProviderTransport;
 use crate::protocol::wire::{ResponseUsage, TurnRequestParams};
@@ -31,12 +34,16 @@ use crate::rates::{
 };
 use crate::reclaim::{ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
 use crate::session::{
-    MessageRole, ReplayContent, ReplayMessage, SessionRevisionKind, StoredSessionRecord,
+    MAX_SESSION_RECORD_BYTES, MessageRole, ReplayContent, ReplayMessage, SessionRevisionKind,
+    StoredSessionRecord, apply_revision_in_memory, synthetic_orphan_tool_result,
+    trailing_tool_use_ids,
 };
 use crate::tool_dispatch::{
     ToolExecutionEntry, ToolSchema, decode_tool_call_arguments, validate_builtin_input,
 };
-use crate::tool_eligibility::{plan_turn_rejects_tool, read_only_rejects_tool};
+use crate::tool_eligibility::{
+    plan_turn_rejects_tool, read_only_rejects_tool, session_omits_tool_for_mode,
+};
 use crate::tools::{ToolContext, ToolExecResult, execute_builtin_tool};
 use crate::trace::{TRACE_SCHEMA_VERSION, TraceRecord, TraceToolOutcome};
 
@@ -86,6 +93,19 @@ pub(crate) fn compute_main_turn_cost(
         route: "direct".to_string(),
         role: RateRole::Main,
     };
+    if let Some(reported) = usage.reported_usd.filter(|v| v.is_finite() && *v >= 0.0) {
+        return TraceCostResult {
+            role: RateRole::Main,
+            scope,
+            usd: Some(reported),
+            source: Some("provider-reported".to_string()),
+            version: None,
+            looked_up_at: None,
+            known_fields: Vec::new(),
+            unknown_fields: Vec::new(),
+            components: Default::default(),
+        };
+    }
     let tokens = UsageTokens {
         input: usage.uncached_input_tokens.unwrap_or(0),
         cache_read: usage.cache_read_tokens.unwrap_or(0),
@@ -94,14 +114,7 @@ pub(crate) fn compute_main_turn_cost(
         reasoning: usage.reasoning_tokens,
     };
     let snapshot = catalog.and_then(|c| c.rates.get(&catalog_key(provider, model, RateRole::Main)));
-    let mut res = compute_trace_cost(RateRole::Main, scope, &tokens, snapshot);
-    if res.usd.is_none()
-        && let Some(reported) = usage.reported_usd.filter(|v| v.is_finite() && *v >= 0.0)
-    {
-        res.usd = Some(reported);
-        res.source = Some("provider-reported".to_string());
-    }
-    res
+    compute_trace_cost(RateRole::Main, scope, &tokens, snapshot)
 }
 
 /// Call the provider's summary model through `transport` to synthesize a concise handoff
@@ -113,19 +126,38 @@ pub(crate) fn summarize_evicted_with_transport<T: ProviderTransport>(
     session_id: &str,
     cancel: &AtomicBool,
     evicted: &[ReplayMessage],
+    inventory: &FileInventory,
 ) -> Option<(String, u64, u64)> {
-    let transcript = serialize_for_summary(evicted, 16_000);
+    let transcript = serialize_for_summary(evicted, 48_000);
     if transcript.trim().is_empty() {
         return None;
     }
     let summary_model = provider_definition(provider).default_models.summary;
     let _ = catalog_hints;
     let protocol = crate::providers::provider_protocol(provider, summary_model, None);
+    let route_url = transport
+        .base_url()
+        .unwrap_or_else(|| provider_definition(provider).base_url);
+    let cache_seed = cache_session_seed(Some(session_id));
+    let cache_identity = cache_identity_for(
+        &cache_seed,
+        CacheRole::Summary,
+        provider,
+        protocol,
+        route_url,
+    );
+    let cache_flags = resolve_route_cache_flags(
+        transport.cache_gate(),
+        provider,
+        protocol,
+        route_url,
+        summary_model,
+    );
+    let supported = supported_effort_levels(provider, summary_model, protocol, None);
+    let (effort, effort_control) = clamp_effort(EffortLevel::Off, &supported);
     let prompt_msg = WireMessage {
         role: MessageRole::User,
-        content: Value::String(format!(
-            "Summarize this earlier conversation span into a compact working handoff:\n\n{transcript}"
-        )),
+        content: Value::String(summary_prompt(&transcript, inventory)),
     };
     let msgs = [prompt_msg];
     let params = TurnRequestParams {
@@ -135,19 +167,22 @@ pub(crate) fn summarize_evicted_with_transport<T: ProviderTransport>(
         system: SUMMARY_SYSTEM_PROMPT,
         messages: &msgs,
         tools: &[],
-        max_tokens: 1_024,
-        effort: EffortLevel::Off,
-        effort_control: EffortControl::ProviderDefault,
+        max_tokens: 2_048,
+        effort,
+        effort_control,
         session_id,
         include_anthropic_web_search: false,
         read_only: true,
-        cache_identity: None,
-        anthropic_cache_markers: false,
-        prompt_cache_key: false,
-        prompt_cache_options: false,
-        prompt_cache_breakpoints: false,
+        cache_identity: cache_identity.as_ref(),
+        anthropic_cache_markers: cache_flags.anthropic_cache_markers,
+        prompt_cache_key: cache_flags.prompt_cache_key,
+        prompt_cache_options: cache_flags.prompt_cache_options,
+        prompt_cache_breakpoints: cache_flags.prompt_cache_breakpoints,
     };
     let resp = transport.stream_turn(&params, cancel, &mut |_| {}).ok()?;
+    if crate::engine_completion::is_stream_interrupted(&resp) {
+        return None;
+    }
     let summary = visible_assistant_text(&resp.blocks).trim().to_string();
     if summary.is_empty() {
         return None;
@@ -172,8 +207,61 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.config.cancel = upd.cancel;
     }
 
+    pub fn set_max_tokens(&mut self, max_tokens: u64) {
+        self.config.max_tokens = max_tokens;
+    }
+
     pub fn estimated_context_tokens(&self) -> u64 {
         self.history.iter().map(estimate_message_tokens).sum()
+    }
+
+    pub(crate) fn persist_message(
+        &mut self,
+        mut msg: ReplayMessage,
+        bound_tool_results: bool,
+    ) -> Result<u64, String> {
+        let sseq = self.next_seq;
+        msg.sseq = sseq;
+        self.config
+            .session_bundle
+            .externalize_message_images(&mut msg)?;
+        if bound_tool_results {
+            bound_tool_message_record(sseq, &mut msg)?;
+        }
+        self.config
+            .session_bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: sseq,
+                message: msg.clone(),
+            })?;
+        self.next_seq = sseq + 1;
+        self.history.push(msg);
+        Ok(sseq)
+    }
+
+    /// If an earlier turn failed after persisting an assistant `tool_use` turn and before
+    /// persisting its `tool_result` turn, synthesize and persist error tool results first
+    /// so subsequent user turns never create an invalid tool sequence on disk or in memory.
+    pub(crate) fn heal_trailing_orphan_tool_use(&mut self) -> Result<(), String> {
+        let Some(last) = self.history.last() else {
+            return Ok(());
+        };
+        let ids = trailing_tool_use_ids(last);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let blocks: Vec<Value> = ids
+            .iter()
+            .map(|id| synthetic_orphan_tool_result(id))
+            .collect();
+        let synthetic = ReplayMessage {
+            role: MessageRole::User,
+            content: ReplayContent::Blocks(blocks),
+            sseq: 0,
+            tokens: None,
+        };
+        self.persist_message(synthetic, false)?;
+        Ok(())
     }
 
     pub(crate) fn append_user_prompt_blocks(
@@ -182,7 +270,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         images: &[Value],
         host_context: Option<&str>,
     ) -> Result<u64, String> {
-        let sseq = self.alloc_seq();
+        self.heal_trailing_orphan_tool_use()?;
         let disk_host_ctx = self
             .config
             .subagent
@@ -197,8 +285,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
             (_, Some(b)) => Some(b),
             _ => None,
         };
-        self.overlays
-            .capture(sseq, merged_ctx.as_deref(), DEFAULT_OVERLAY_BYTES);
         let content = if images.is_empty() {
             ReplayContent::Text(text.to_string())
         } else {
@@ -212,16 +298,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let msg = ReplayMessage {
             role: MessageRole::User,
             content,
-            sseq,
+            sseq: 0,
             tokens: None,
         };
-        self.config
-            .session_bundle
-            .append_record(&StoredSessionRecord::Message {
-                storage_seq: sseq,
-                message: msg.clone(),
-            })?;
-        self.history.push(msg);
+        let sseq = self.persist_message(msg, false)?;
+        self.overlays
+            .capture(sseq, merged_ctx.as_deref(), DEFAULT_OVERLAY_BYTES);
         Ok(sseq)
     }
 
@@ -258,18 +340,23 @@ impl<T: ProviderTransport> AgentEngine<T> {
             let sseq = self.alloc_seq();
             let rev_id = format!("compact-{sseq}");
             let receipt = build_reclaim_receipt(rev_id, &picks);
+            let revision = SessionRevisionKind::Prune {
+                revision_id: receipt.revision_id,
+                targets: receipt.targets,
+            };
             self.config
                 .session_bundle
                 .append_record(&StoredSessionRecord::Revision {
                     storage_seq: sseq,
-                    revision: SessionRevisionKind::Prune {
-                        revision_id: receipt.revision_id,
-                        targets: receipt.targets,
-                    },
+                    revision: revision.clone(),
                 })?;
-            self.history = self.config.session_bundle.replay(None)?.messages;
+            apply_revision_in_memory(&mut self.history, sseq, &revision)?;
             let keep: BTreeSet<u64> = self.history.iter().map(|m| m.sseq).collect();
             self.overlays.retain_sseqs(&keep);
+            crate::tools::fs_tools::clear_injected_path_rules(
+                Some(&self.config.session_id),
+                Some(&self.config.cwd),
+            );
         }
 
         let mut summarized = false;
@@ -285,6 +372,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     &self.config.session_id,
                     &self.config.cancel,
                     evicted,
+                    &plan.inventory,
                 ) {
                 used_summary_model = true;
                 self.usage_tracker.record_summary(s_in, s_out);
@@ -297,19 +385,30 @@ impl<T: ProviderTransport> AgentEngine<T> {
             if let ReplayContent::Text(ref body) = msg.content {
                 msg.tokens = Some(estimate_tokens(body));
             }
+            let revision = SessionRevisionKind::Summarize {
+                evicted: plan.evict_count,
+                message: msg,
+            };
             self.config
                 .session_bundle
                 .append_record(&StoredSessionRecord::Revision {
                     storage_seq: sseq,
-                    revision: SessionRevisionKind::Summarize {
-                        evicted: plan.evict_count,
-                        message: msg,
-                    },
+                    revision: revision.clone(),
                 })?;
-            self.history = self.config.session_bundle.replay(None)?.messages;
+            apply_revision_in_memory(&mut self.history, sseq, &revision)?;
             let keep: BTreeSet<u64> = self.history.iter().map(|m| m.sseq).collect();
             self.overlays.retain_sseqs(&keep);
+            crate::tools::fs_tools::clear_injected_path_rules(
+                Some(&self.config.session_id),
+                Some(&self.config.cwd),
+            );
             summarized = true;
+        }
+
+        if reclaimed > 0 || summarized {
+            self.last_billed_input = None;
+            self.pending_post_revision = true;
+            self.consecutive_low_cache_share = 0;
         }
 
         Ok(CompactOutcome {
@@ -395,6 +494,19 @@ impl<T: ProviderTransport> AgentEngine<T> {
             .zip(self.config.subagent.terminal_id.as_deref())
             .map(|(dir, tid)| read_protected_paths(dir, tid))
             .unwrap_or_default();
+        let sessions_root = self
+            .config
+            .session_bundle
+            .bundle_dir()
+            .parent()
+            .filter(|parent| {
+                let tmp = std::env::temp_dir();
+                let p_canon =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                let tmp_canon = std::fs::canonicalize(&tmp).unwrap_or(tmp);
+                p_canon != tmp_canon
+            })
+            .map(std::path::Path::to_path_buf);
         let tool_ctx = ToolContext {
             cwd: self.config.cwd.clone(),
             allow_paths: self.allow_paths.clone(),
@@ -405,27 +517,35 @@ impl<T: ProviderTransport> AgentEngine<T> {
             cancel: Arc::clone(&self.config.cancel),
             approve_bash: self.config.approve_bash.clone(),
             subagent_claims_ctx: subagent_claims_ctx.clone(),
+            sessions_root,
+            current_session_id: Some(self.config.session_id.clone()),
+            provider: Some(self.config.provider),
+            worldline_candidate: self.config.worldline_candidate,
         };
 
         let mut steered_now: Vec<String> = Vec::new();
         let mut ui_halted = false;
         for (wave_idx, wave) in waves.iter().enumerate() {
-            if wave_idx > 0 && !self.steering.is_empty() {
+            if !self.steering.is_empty() {
                 steered_now = self.steering.drain_all();
                 break;
             }
 
             let mut runnable_builtins = Vec::new();
             let mut runnable_mcp = Vec::new();
-            let mut runnable_subagents = Vec::new();
+            let mut runnable_spawns = Vec::new();
+            let mut runnable_messages = Vec::new();
+            let mut deferred_reuses: Vec<(usize, usize)> = Vec::new();
             for entry in wave {
                 let (_, name, raw_input) = &tool_uses[entry.index];
                 if let Some(orig_idx) = entry.duplicate_of {
                     if entry.reuse_result {
                         if let Some(prev) = &exec_results[orig_idx] {
                             exec_results[entry.index] = Some(prev.clone());
-                            continue;
+                        } else {
+                            deferred_reuses.push((entry.index, orig_idx));
                         }
+                        continue;
                     } else {
                         exec_results[entry.index] = Some(ToolExecResult::refused(
                             "error: adjacent duplicate action refused; inspect prior result instead",
@@ -442,7 +562,17 @@ impl<T: ProviderTransport> AgentEngine<T> {
                             continue;
                         }
                     };
-                    runnable_subagents.push((entry.index, name.clone(), input_obj));
+                    if let Some(schema) = schema_by_name.get(name.as_str())
+                        && let Some(err) = validate_builtin_input(name, &input_obj, schema)
+                    {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(err));
+                        continue;
+                    }
+                    if name == "spawn_subagent" {
+                        runnable_spawns.push((entry.index, input_obj));
+                    } else {
+                        runnable_messages.push((entry.index, input_obj));
+                    }
                     continue;
                 }
 
@@ -468,6 +598,18 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 if self.config.read_only && read_only_rejects_tool(name) {
                     exec_results[entry.index] = Some(ToolExecResult::refused(format!(
                         "error: read-only mode refuses '{name}'"
+                    )));
+                    continue;
+                }
+                let scope = crate::tool_eligibility::SessionToolScope {
+                    worldline_candidate: self.config.worldline_candidate,
+                    subagent_tools_visible: self.config.subagent.depth
+                        < crate::subagents::MAX_SUBAGENT_DEPTH
+                        && !self.config.read_only,
+                };
+                if session_omits_tool_for_mode(name, scope, self.config.read_only) {
+                    exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                        "error: tool '{name}' is not available in this session scope"
                     )));
                     continue;
                 }
@@ -512,11 +654,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 runnable_builtins.push((entry.index, name.clone(), input_obj));
             }
 
-            for (idx, name, inp) in runnable_builtins
-                .iter()
-                .chain(runnable_mcp.iter())
-                .chain(runnable_subagents.iter())
-            {
+            for (idx, name, inp) in runnable_builtins.iter().chain(runnable_mcp.iter()) {
                 let call_id = tool_uses[*idx].0.clone();
                 let path_hint = inp
                     .get("path")
@@ -529,6 +667,26 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     call_id,
                     name: name.clone(),
                     path: path_hint,
+                });
+            }
+            for (idx, _) in &runnable_spawns {
+                let call_id = tool_uses[*idx].0.clone();
+                self.config.sidecar.emit_tool_start("spawn_subagent", None);
+                on_event(EngineEvent::ToolStart {
+                    call_id,
+                    name: "spawn_subagent".to_string(),
+                    path: None,
+                });
+            }
+            for (idx, _) in &runnable_messages {
+                let call_id = tool_uses[*idx].0.clone();
+                self.config
+                    .sidecar
+                    .emit_tool_start("message_subagent", None);
+                on_event(EngineEvent::ToolStart {
+                    call_id,
+                    name: "message_subagent".to_string(),
+                    path: None,
                 });
             }
 
@@ -558,16 +716,32 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 });
             }
 
-            for (idx, name, inp) in runnable_subagents {
-                let res = if name == "spawn_subagent" {
-                    execute_spawn_subagent(&self.config, &mut self.subagent_registry, &inp)
-                } else {
-                    execute_message_subagent(&self.config, &mut self.subagent_registry, &inp)
-                };
+            if !runnable_spawns.is_empty() {
+                let batch_results = execute_spawn_subagent_batch(
+                    &self.config,
+                    &mut self.subagent_registry,
+                    &runnable_spawns,
+                );
+                on_event(EngineEvent::SubagentCount(
+                    self.subagent_registry.active_runs().len(),
+                ));
+                for (idx, res) in batch_results {
+                    exec_results[idx] = Some(res);
+                }
+            }
+
+            for (idx, inp) in runnable_messages {
+                let res = execute_message_subagent(&self.config, &mut self.subagent_registry, &inp);
                 on_event(EngineEvent::SubagentCount(
                     self.subagent_registry.active_runs().len(),
                 ));
                 exec_results[idx] = Some(res);
+            }
+
+            for (dup_idx, orig_idx) in deferred_reuses {
+                if let Some(prev) = &exec_results[orig_idx] {
+                    exec_results[dup_idx] = Some(prev.clone());
+                }
             }
 
             if !self.steering.is_empty() && wave_idx + 1 < waves.len() {
@@ -584,5 +758,390 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
         }
         (exec_results, steered_now)
+    }
+}
+
+const TOOL_RECORD_TRUNCATE_MARKER: &str = "\n… [truncated to fit session record limit]";
+
+fn serialized_message_record_len(storage_seq: u64, msg: &ReplayMessage) -> Result<usize, String> {
+    let record = StoredSessionRecord::Message {
+        storage_seq,
+        message: msg.clone(),
+    };
+    let encoded = serde_json::to_string(&record)
+        .map_err(|e| format!("failed to encode session record: {e}"))?;
+    Ok(encoded.len() + 1)
+}
+
+fn truncate_str_to_max_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let keep = max_bytes.saturating_sub(TOOL_RECORD_TRUNCATE_MARKER.len());
+    let mut cut = keep.min(s.len());
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = String::with_capacity(cut + TOOL_RECORD_TRUNCATE_MARKER.len());
+    out.push_str(&s[..cut]);
+    out.push_str(TOOL_RECORD_TRUNCATE_MARKER);
+    out
+}
+
+/// Ensure a tool-result `ReplayMessage` fits within `MAX_SESSION_RECORD_BYTES` even when
+/// multiple parallel tools emit large text payloads in a single turn.
+fn bound_tool_message_record(storage_seq: u64, msg: &mut ReplayMessage) -> Result<(), String> {
+    let mut cur_len = serialized_message_record_len(storage_seq, msg)?;
+    if cur_len <= MAX_SESSION_RECORD_BYTES {
+        return Ok(());
+    }
+    for _ in 0..32 {
+        if cur_len <= MAX_SESSION_RECORD_BYTES {
+            break;
+        }
+        let excess = cur_len.saturating_sub(MAX_SESSION_RECORD_BYTES);
+        let changed = {
+            let ReplayContent::Blocks(blocks) = &mut msg.content else {
+                return Ok(());
+            };
+            let mut best_target: Option<(usize, Option<usize>, usize)> = None;
+            for (bi, block) in blocks.iter().enumerate() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                match block.get("content") {
+                    Some(Value::String(s)) => {
+                        if s.len() > TOOL_RECORD_TRUNCATE_MARKER.len() + 64
+                            && best_target.is_none_or(|(_, _, len)| s.len() > len)
+                        {
+                            best_target = Some((bi, None, s.len()));
+                        }
+                    }
+                    Some(Value::Array(items)) => {
+                        for (ii, item) in items.iter().enumerate() {
+                            if item.get("type").and_then(Value::as_str) == Some("text")
+                                && let Some(s) = item.get("text").and_then(Value::as_str)
+                                && s.len() > TOOL_RECORD_TRUNCATE_MARKER.len() + 64
+                                && best_target.is_none_or(|(_, _, len)| s.len() > len)
+                            {
+                                best_target = Some((bi, Some(ii), s.len()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((bi, maybe_ii, len)) = best_target {
+                let cut = (excess + 4_096)
+                    .min(len.saturating_sub(TOOL_RECORD_TRUNCATE_MARKER.len() + 64));
+                let target_len = len.saturating_sub(cut.max(1));
+                if let Some(ii) = maybe_ii {
+                    if let Some(Value::Array(items)) = blocks[bi].get_mut("content")
+                        && let Some(obj) = items.get_mut(ii).and_then(Value::as_object_mut)
+                        && let Some(s) = obj.get("text").and_then(Value::as_str)
+                    {
+                        let shrunk = truncate_str_to_max_bytes(s, target_len);
+                        obj.insert("text".to_string(), Value::String(shrunk));
+                    }
+                } else if let Some(obj) = blocks[bi].as_object_mut()
+                    && let Some(s) = obj.get("content").and_then(Value::as_str)
+                {
+                    let shrunk = truncate_str_to_max_bytes(s, target_len);
+                    obj.insert("content".to_string(), Value::String(shrunk));
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !changed {
+            break;
+        }
+        cur_len = serialized_message_record_len(storage_seq, msg)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_tool_message_record_truncates_oversized_multi_tool_text_under_limit() {
+        let huge = "á".repeat(400_000); // ~800 KB UTF-8 each -> 1.6 MB total > 1 MiB limit.
+        let mut msg = ReplayMessage {
+            role: MessageRole::User,
+            content: ReplayContent::Blocks(vec![
+                json!({
+                    "type": "tool_result",
+                    "tool_use_id": "c1",
+                    "is_error": false,
+                    "content": huge,
+                }),
+                json!({
+                    "type": "tool_result",
+                    "tool_use_id": "c2",
+                    "is_error": false,
+                    "content": [{ "type": "text", "text": huge }],
+                }),
+            ]),
+            sseq: 10,
+            tokens: None,
+        };
+        assert!(serialized_message_record_len(10, &msg).unwrap() > MAX_SESSION_RECORD_BYTES);
+        bound_tool_message_record(10, &mut msg).unwrap();
+        assert!(serialized_message_record_len(10, &msg).unwrap() <= MAX_SESSION_RECORD_BYTES);
+        let ReplayContent::Blocks(blocks) = &msg.content else {
+            panic!("expected blocks");
+        };
+        let s1 = blocks[0]["content"].as_str().unwrap();
+        let s2 = blocks[1]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            s1.contains("truncated to fit session record limit")
+                || s2.contains("truncated to fit session record limit")
+        );
+    }
+
+    #[test]
+    fn compute_main_turn_cost_prefers_authoritative_reported_usd_over_catalog() {
+        let mut catalog = RateCatalog::default();
+        let scope = RateScope {
+            provider: "openrouter".into(),
+            protocol: "openai-completions".into(),
+            model: "anthropic/claude-sonnet-4".into(),
+            route: "direct".into(),
+            role: RateRole::Main,
+        };
+        catalog.rates.insert(
+            catalog_key(
+                ProviderId::OpenRouter,
+                "anthropic/claude-sonnet-4",
+                RateRole::Main,
+            ),
+            crate::rates::RateSnapshot {
+                scope: scope.clone(),
+                source: "models.dev".into(),
+                version: Some("1".into()),
+                looked_up_at: "2026-01-01T00:00:00Z".into(),
+                cache_write_ttl_class: None,
+                reasoning_billing: None,
+                rates: crate::rates::RateValues {
+                    input: Some(3.0),
+                    cache_read: Some(0.3),
+                    cache_write: Some(3.75),
+                    output: Some(15.0),
+                    reasoning: None,
+                    storage: None,
+                },
+            },
+        );
+        let usage = ResponseUsage {
+            uncached_input_tokens: Some(1_000_000),
+            output_tokens: 100_000,
+            reported_usd: Some(0.1234),
+            ..Default::default()
+        };
+        let cost = compute_main_turn_cost(
+            Some(&catalog),
+            ProviderId::OpenRouter,
+            ProviderProtocol::OpenAiCompletions,
+            "anthropic/claude-sonnet-4",
+            &usage,
+        );
+        assert_eq!(cost.usd, Some(0.1234));
+        assert_eq!(cost.source.as_deref(), Some("provider-reported"));
+    }
+
+    struct StubTransport {
+        response: std::sync::Mutex<Option<crate::protocol::wire::ModelResponse>>,
+        seen_max_tokens: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl ProviderTransport for StubTransport {
+        fn stream_turn(
+            &self,
+            params: &TurnRequestParams<'_>,
+            _cancel: &AtomicBool,
+            _on_delta: &mut dyn FnMut(crate::protocol::wire::StreamDelta),
+        ) -> Result<crate::protocol::wire::ModelResponse, String> {
+            self.seen_max_tokens.lock().unwrap().push(params.max_tokens);
+            Ok(self.response.lock().unwrap().clone().unwrap_or_else(|| {
+                crate::protocol::wire::ModelResponse {
+                    blocks: vec![json!({ "type": "text", "text": "ok" })],
+                    stop_reason: crate::protocol::wire::StopReason::EndTurn,
+                    usage: ResponseUsage::default(),
+                }
+            }))
+        }
+    }
+
+    #[test]
+    fn summarize_evicted_returns_none_on_stream_interrupted() {
+        let transport = StubTransport {
+            response: std::sync::Mutex::new(Some(crate::protocol::wire::ModelResponse {
+                blocks: vec![json!({ "type": "text", "text": "partial truncated summary" })],
+                stop_reason: crate::protocol::wire::StopReason::Other(
+                    "stream_interrupted".to_string(),
+                ),
+                usage: ResponseUsage::default(),
+            })),
+            seen_max_tokens: std::sync::Mutex::new(Vec::new()),
+        };
+        let evicted = vec![ReplayMessage {
+            role: MessageRole::User,
+            content: ReplayContent::Text("fix the bug in src/lib.rs".to_string()),
+            sseq: 1,
+            tokens: None,
+        }];
+        let inv = FileInventory::default();
+        let cancel = AtomicBool::new(false);
+        let res = summarize_evicted_with_transport(
+            &transport,
+            ProviderId::Anthropic,
+            &CatalogRouteHints::default(),
+            "sess-summary-int",
+            &cancel,
+            &evicted,
+            &inv,
+        );
+        assert!(
+            res.is_none(),
+            "stream_interrupted summary response must return None"
+        );
+    }
+
+    #[test]
+    fn compact_now_clears_injected_path_rules_and_set_max_tokens_updates_requests() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-compact-now-rules-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let skill_dir = dir.join(".agents/skills/rust-rule");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: rust-rule\npaths: [\"src/**/*.rs\"]\n---\nCOMPACT_NOW_RULE_SENTINEL\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn demo() {}\n").unwrap();
+
+        let sid = format!("sess-compact-now-{}", uuid::Uuid::new_v4().simple());
+        let bundle = crate::session::SessionBundle::new(dir.join("bundle"));
+        let transport = StubTransport {
+            response: std::sync::Mutex::new(None),
+            seen_max_tokens: std::sync::Mutex::new(Vec::new()),
+        };
+        let cfg = crate::engine::AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-4-5".to_string(),
+            cwd: dir.clone(),
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: sid.clone(),
+            session_bundle: bundle,
+            sidecar: crate::sidecar::SidecarWriter::new(None, None, 0),
+            effort: EffortLevel::Off,
+            max_tokens: 16_384,
+            context_window: Some(8_000),
+            catalog_hints: CatalogRouteHints::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: crate::engine::SubagentRuntimeConfig::default(),
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let mut engine = AgentEngine::new(cfg, transport);
+
+        // Verify set_max_tokens propagates to TurnRequestParams.
+        engine.set_max_tokens(4_096);
+        let _ = engine.run_prompt("hi", None, &mut |_| {}).unwrap();
+        assert_eq!(
+            *engine.transport.seen_max_tokens.lock().unwrap(),
+            vec![4_096]
+        );
+
+        // Inject path rule via read_file and verify deduplication.
+        let tool_ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills: engine.skills.clone(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: Default::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: Some(sid.clone()),
+            provider: Some(ProviderId::Anthropic),
+            worldline_candidate: false,
+        };
+        let r1 = execute_builtin_tool(&tool_ctx, "read_file", &json!({ "path": "src/lib.rs" }));
+        assert!(r1.content.contains("<path_rule "));
+        let r2 = execute_builtin_tool(&tool_ctx, "read_file", &json!({ "path": "src/lib.rs" }));
+        assert!(!r2.content.contains("<path_rule "));
+
+        // Append bulky tool rounds so compact_now reclaims/summarizes.
+        for i in 1..=3 {
+            engine
+                .persist_message(
+                    ReplayMessage {
+                        role: MessageRole::User,
+                        content: ReplayContent::Text(format!("turn {i}")),
+                        sseq: 0,
+                        tokens: None,
+                    },
+                    false,
+                )
+                .unwrap();
+            engine
+                .persist_message(
+                    ReplayMessage {
+                        role: MessageRole::Assistant,
+                        content: ReplayContent::Blocks(vec![json!({
+                            "type": "tool_use",
+                            "id": format!("c{i}"),
+                            "name": "read_file",
+                            "input": { "path": "src/lib.rs" }
+                        })]),
+                        sseq: 0,
+                        tokens: None,
+                    },
+                    false,
+                )
+                .unwrap();
+            engine
+                .persist_message(
+                    ReplayMessage {
+                        role: MessageRole::User,
+                        content: ReplayContent::Blocks(vec![json!({
+                            "type": "tool_result",
+                            "tool_use_id": format!("c{i}"),
+                            "content": "x".repeat(6_000)
+                        })]),
+                        sseq: 0,
+                        tokens: None,
+                    },
+                    false,
+                )
+                .unwrap();
+        }
+        let outcome = engine.compact_now().unwrap();
+        assert!(outcome.reclaimed > 0 || outcome.summarized);
+
+        let r3 = execute_builtin_tool(&tool_ctx, "read_file", &json!({ "path": "src/lib.rs" }));
+        assert!(
+            r3.content.contains("<path_rule "),
+            "compact_now must clear injected_path_rules"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

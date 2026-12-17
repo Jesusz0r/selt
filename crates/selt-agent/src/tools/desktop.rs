@@ -337,6 +337,10 @@ fn resolve_desktop_binary() -> Option<PathBuf> {
     None
 }
 
+pub fn is_desktop_available() -> bool {
+    resolve_desktop_binary().is_some()
+}
+
 pub fn run_desktop(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     if ctx.cancel.load(Ordering::Relaxed) {
         return ToolExecResult::refused("error: desktop cancelled by user");
@@ -344,6 +348,14 @@ pub fn run_desktop(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let req = match parse_desktop_request(input) {
         Ok(r) => r,
         Err(e) => return ToolExecResult::refused(format!("error: {e}")),
+    };
+    if ctx.permission_mode != AgentPermissionMode::Always && ctx.approve_bash.is_none() {
+        return ToolExecResult::refused("error: desktop action denied");
+    }
+    let Some(bin) = resolve_desktop_binary() else {
+        return ToolExecResult::refused(
+            "error: 'agent-desktop' CLI is not installed on PATH (set SELT_AGENT_DESKTOP_BIN or install agent-desktop)",
+        );
     };
     if ctx.permission_mode != AgentPermissionMode::Always {
         let summary = format!("desktop {}", input["action"].as_str().unwrap_or(""));
@@ -355,11 +367,6 @@ pub fn run_desktop(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             return ToolExecResult::refused("error: desktop action denied");
         }
     }
-    let Some(bin) = resolve_desktop_binary() else {
-        return ToolExecResult::refused(
-            "error: 'agent-desktop' CLI is not installed on PATH (set SELT_AGENT_DESKTOP_BIN or install agent-desktop)",
-        );
-    };
     let args = build_desktop_cli_args(&req);
     run_bounded_cli(
         &bin,

@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::compaction::{
-    HIGH_WATER, PROTECT_TURNS, build_handoff_message, compaction_pressure, estimate_message_tokens,
+    FileInventory, HIGH_WATER, LOW_WATER, PROTECT_TURNS, build_handoff_message,
+    compaction_pressure, estimate_message_tokens, is_tool_result_message, is_user_prompt,
     overflow_protect_turns, plan_emergency_overflow_stub, plan_last_resort_truncation,
     plan_summarization_span, serialize_for_summary, should_compact_for_cache_cost_ext,
 };
@@ -14,7 +15,8 @@ use crate::projection::RequestOverlays;
 use crate::reclaim::{PruneCooldown, ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
 use crate::session::{
     MessageRole, PruneAction, ReclaimOriginal, ReclaimRecovery, ReclaimTarget, ReplayContent,
-    ReplayMessage, SessionBundle, SessionRevisionKind, StoredSessionRecord, session_block_metrics,
+    ReplayMessage, SessionBundle, SessionRevisionKind, StoredSessionRecord,
+    apply_revision_in_memory, session_block_metrics,
 };
 
 pub struct CompactionCtx<'a> {
@@ -30,6 +32,9 @@ pub struct CompactionCtx<'a> {
     pub last_billed: Option<u64>,
     pub cache_share: Option<f64>,
     pub followed_revision: bool,
+    pub suppress_cache_cost_compact: bool,
+    pub session_id: Option<&'a str>,
+    pub cwd: Option<&'a std::path::Path>,
 }
 
 fn alloc(next_seq: &mut u64) -> u64 {
@@ -38,14 +43,20 @@ fn alloc(next_seq: &mut u64) -> u64 {
     s
 }
 
-fn replay_and_retain(
-    bundle: &SessionBundle,
+fn apply_revision_and_retain(
     history: &mut Vec<ReplayMessage>,
     overlays: &mut RequestOverlays,
+    storage_seq: u64,
+    revision: &SessionRevisionKind,
+    session_id: Option<&str>,
+    cwd: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    *history = bundle.replay(None)?.messages;
+    apply_revision_in_memory(history, storage_seq, revision)?;
     let keep: BTreeSet<u64> = history.iter().map(|m| m.sseq).collect();
     overlays.retain_sseqs(&keep);
+    if let (Some(sid), Some(root)) = (session_id, cwd) {
+        crate::tools::fs_tools::clear_injected_path_rules(Some(sid), Some(root));
+    }
     Ok(())
 }
 
@@ -56,7 +67,7 @@ fn estimated_fill(history: &[ReplayMessage], system_tokens: u64, tool_schema_tok
         .saturating_add(msg_tok)
 }
 
-pub type SummaryFn<'a> = &'a mut dyn FnMut(&[ReplayMessage]) -> Option<String>;
+pub type SummaryFn<'a> = &'a mut dyn FnMut(&[ReplayMessage], &FileInventory) -> Option<String>;
 
 /// Run the 3-stage pre-request compaction pipeline:
 /// 1) Reclaim (hysteresis 80% -> 60%, gated by `PruneCooldown`),
@@ -88,14 +99,22 @@ pub fn pre_request_compact_with_summarizer(
             let sseq = alloc(ctx.next_seq);
             let rev_id = format!("rev-{sseq}");
             let receipt = build_reclaim_receipt(rev_id, &picks);
+            let revision = SessionRevisionKind::Prune {
+                revision_id: receipt.revision_id,
+                targets: receipt.targets,
+            };
             ctx.bundle.append_record(&StoredSessionRecord::Revision {
                 storage_seq: sseq,
-                revision: SessionRevisionKind::Prune {
-                    revision_id: receipt.revision_id,
-                    targets: receipt.targets,
-                },
+                revision: revision.clone(),
             })?;
-            replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+            apply_revision_and_retain(
+                ctx.history,
+                ctx.overlays,
+                sseq,
+                &revision,
+                ctx.session_id,
+                ctx.cwd,
+            )?;
             ctx.cooldown.record_prune(ctx.turn);
             revised = true;
         }
@@ -113,7 +132,7 @@ pub fn pre_request_compact_with_summarizer(
         ctx.last_billed,
         ctx.cache_share,
         Some(ctx.usable_window),
-        ctx.followed_revision || revised,
+        ctx.followed_revision || ctx.suppress_cache_cost_compact || revised,
     );
     if (fill_after > high_mark || cost_trigger)
         && let Some(plan) = plan_summarization_span(
@@ -125,19 +144,27 @@ pub fn pre_request_compact_with_summarizer(
     {
         let evicted_slice = &ctx.history[plan.start_index..plan.start_index + plan.evict_count];
         let digest = summarizer
-            .and_then(|f| f(evicted_slice))
+            .and_then(|f| f(evicted_slice, &plan.inventory))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| serialize_for_summary(evicted_slice, 4_000));
         let sseq = alloc(ctx.next_seq);
         let handoff = build_handoff_message(&digest, &plan.inventory, sseq);
+        let revision = SessionRevisionKind::Summarize {
+            evicted: plan.evict_count,
+            message: handoff,
+        };
         ctx.bundle.append_record(&StoredSessionRecord::Revision {
             storage_seq: sseq,
-            revision: SessionRevisionKind::Summarize {
-                evicted: plan.evict_count,
-                message: handoff,
-            },
+            revision: revision.clone(),
         })?;
-        replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+        apply_revision_and_retain(
+            ctx.history,
+            ctx.overlays,
+            sseq,
+            &revision,
+            ctx.session_id,
+            ctx.cwd,
+        )?;
         revised = true;
     }
 
@@ -147,14 +174,22 @@ pub fn pre_request_compact_with_summarizer(
         let drop_n = plan_last_resort_truncation(ctx.history, ctx.usable_window, est_ceil);
         if drop_n > 0 {
             let sseq = alloc(ctx.next_seq);
+            let revision = SessionRevisionKind::Truncate {
+                dropped: drop_n,
+                message: None,
+            };
             ctx.bundle.append_record(&StoredSessionRecord::Revision {
                 storage_seq: sseq,
-                revision: SessionRevisionKind::Truncate {
-                    dropped: drop_n,
-                    message: None,
-                },
+                revision: revision.clone(),
             })?;
-            replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+            apply_revision_and_retain(
+                ctx.history,
+                ctx.overlays,
+                sseq,
+                &revision,
+                ctx.session_id,
+                ctx.cwd,
+            )?;
             revised = true;
         }
     }
@@ -180,14 +215,22 @@ pub fn recover_from_context_overflow(ctx: &mut CompactionCtx<'_>) -> Result<bool
         let sseq = alloc(ctx.next_seq);
         let rev_id = format!("rev-overflow-{sseq}");
         let receipt = build_reclaim_receipt(rev_id, &picks);
+        let revision = SessionRevisionKind::Prune {
+            revision_id: receipt.revision_id,
+            targets: receipt.targets,
+        };
         ctx.bundle.append_record(&StoredSessionRecord::Revision {
             storage_seq: sseq,
-            revision: SessionRevisionKind::Prune {
-                revision_id: receipt.revision_id,
-                targets: receipt.targets,
-            },
+            revision: revision.clone(),
         })?;
-        replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+        apply_revision_and_retain(
+            ctx.history,
+            ctx.overlays,
+            sseq,
+            &revision,
+            ctx.session_id,
+            ctx.cwd,
+        )?;
         return Ok(true);
     }
 
@@ -200,45 +243,156 @@ pub fn recover_from_context_overflow(ctx: &mut CompactionCtx<'_>) -> Result<bool
     {
         let sseq = alloc(ctx.next_seq);
         let rev_id = format!("rev-emerg-{sseq}");
+        let revision = SessionRevisionKind::Prune {
+            revision_id: rev_id,
+            targets: vec![ReclaimTarget {
+                sseq: target.sseq,
+                block_index: target.block_index,
+                action: PruneAction::Stub,
+                original: ReclaimOriginal {
+                    bytes,
+                    chars,
+                    sha256,
+                },
+                recovery: ReclaimRecovery {
+                    tool: "tool".to_string(),
+                    repro: None,
+                },
+            }],
+        };
         ctx.bundle.append_record(&StoredSessionRecord::Revision {
             storage_seq: sseq,
-            revision: SessionRevisionKind::Prune {
-                revision_id: rev_id,
-                targets: vec![ReclaimTarget {
-                    sseq: target.sseq,
-                    block_index: target.block_index,
-                    action: PruneAction::Stub,
-                    original: ReclaimOriginal {
-                        bytes,
-                        chars,
-                        sha256,
-                    },
-                    recovery: ReclaimRecovery {
-                        tool: "tool".to_string(),
-                        repro: None,
-                    },
-                }],
-            },
+            revision: revision.clone(),
         })?;
-        replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+        apply_revision_and_retain(
+            ctx.history,
+            ctx.overlays,
+            sseq,
+            &revision,
+            ctx.session_id,
+            ctx.cwd,
+        )?;
         return Ok(true);
     }
 
-    // Last resort: drop oldest turn(s) when at least 2 messages exist.
-    if ctx.history.len() > 2 {
+    // Last resort: drop whole (assistant, tool_result) pairs / turns until below LOW_WATER,
+    // never splitting a pair or dropping only 1 tiny message.
+    if let Some((dropped, preserved)) = plan_overflow_truncate(
+        ctx.history,
+        ctx.system_tokens,
+        ctx.tool_schema_tokens,
+        ctx.usable_window,
+    ) {
         let sseq = alloc(ctx.next_seq);
+        let revision = SessionRevisionKind::Truncate {
+            dropped,
+            message: preserved,
+        };
         ctx.bundle.append_record(&StoredSessionRecord::Revision {
             storage_seq: sseq,
-            revision: SessionRevisionKind::Truncate {
-                dropped: 1,
-                message: None,
-            },
+            revision: revision.clone(),
         })?;
-        replay_and_retain(ctx.bundle, ctx.history, ctx.overlays)?;
+        apply_revision_and_retain(
+            ctx.history,
+            ctx.overlays,
+            sseq,
+            &revision,
+            ctx.session_id,
+            ctx.cwd,
+        )?;
         return Ok(true);
     }
 
     Ok(false)
+}
+
+fn plan_overflow_truncate(
+    history: &[ReplayMessage],
+    system_tokens: u64,
+    tool_schema_tokens: u64,
+    usable_window: u64,
+) -> Option<(usize, Option<ReplayMessage>)> {
+    if history.len() <= 2 {
+        return None;
+    }
+    let low_mark = (usable_window as f64 * LOW_WATER).floor() as u64;
+    let keep_tail = if history.len() >= 2
+        && history[history.len() - 2].role == MessageRole::Assistant
+        && is_tool_result_message(&history[history.len() - 1])
+    {
+        2
+    } else {
+        1
+    };
+    let max_drop = history.len().saturating_sub(keep_tail);
+    let mut cursor = 0usize;
+    let mut drop_n = 0usize;
+
+    while cursor < max_drop {
+        let next_cursor = if cursor + 1 < history.len()
+            && history[cursor].role == MessageRole::Assistant
+            && is_tool_result_message(&history[cursor + 1])
+        {
+            cursor + 2
+        } else if is_user_prompt(&history[cursor]) {
+            if cursor + 2 < history.len()
+                && history[cursor + 1].role == MessageRole::Assistant
+                && is_tool_result_message(&history[cursor + 2])
+            {
+                cursor + 3
+            } else if cursor + 1 < history.len()
+                && history[cursor + 1].role == MessageRole::Assistant
+            {
+                cursor + 2
+            } else {
+                cursor + 1
+            }
+        } else {
+            cursor + 1
+        };
+
+        if next_cursor > max_drop {
+            break;
+        }
+        cursor = next_cursor;
+        drop_n = cursor;
+
+        let keep_first = drop_n > 1
+            && drop_n < history.len()
+            && !is_user_prompt(&history[drop_n])
+            && is_user_prompt(&history[0]);
+        let mut remaining = estimated_fill(&history[drop_n..], system_tokens, tool_schema_tokens);
+        if keep_first {
+            remaining = remaining.saturating_add(estimate_message_tokens(&history[0]));
+        }
+        if remaining <= low_mark {
+            break;
+        }
+    }
+
+    if drop_n == 0 {
+        // E.g. len == 3: [User, Asst(tool_use), User(tool_result)] -> drop the whole pair while
+        // preserving the active user prompt so history shrinks without stranding a half-pair.
+        if history.len() == 3
+            && is_user_prompt(&history[0])
+            && history[1].role == MessageRole::Assistant
+            && is_tool_result_message(&history[2])
+        {
+            return Some((3, Some(history[0].clone())));
+        }
+        return None;
+    }
+
+    let preserved = if drop_n > 1
+        && drop_n < history.len()
+        && !is_user_prompt(&history[drop_n])
+        && is_user_prompt(&history[0])
+    {
+        Some(history[0].clone())
+    } else {
+        None
+    };
+    Some((drop_n, preserved))
 }
 
 /// True when the latest assistant turn contains an Anthropic `server_tool_use`
@@ -358,6 +512,10 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
         let mut projected = crate::projection::project_request_messages(
             compact_ctx.history,
             compact_ctx.overlays.entries(),
+        );
+        crate::projection::expand_image_refs(
+            &mut projected.messages,
+            compact_ctx.bundle.bundle_dir(),
         );
         if let Some(kind) = stream_ctx.retry_recovery {
             // Request-only: never store engine guidance as a user instruction.
@@ -540,6 +698,9 @@ mod tests {
                 last_billed: Some(3_600),
                 cache_share: None,
                 followed_revision: false,
+                suppress_cache_cost_compact: false,
+                session_id: None,
+                cwd: None,
             },
             None,
         )
@@ -570,6 +731,9 @@ mod tests {
                 last_billed: Some(3_600),
                 cache_share: None,
                 followed_revision: false,
+                suppress_cache_cost_compact: false,
+                session_id: None,
+                cwd: None,
             },
             None,
         )
@@ -595,12 +759,403 @@ mod tests {
             last_billed: None,
             cache_share: None,
             followed_revision: false,
+            suppress_cache_cost_compact: false,
+            session_id: None,
+            cwd: None,
         })
         .expect("overflow recovery after resume must succeed");
         assert!(shrunk);
         bundle
             .replay(None)
             .expect("final replay after multiple resumed revisions must succeed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_prompt_tool_loop_reclaims_summarizes_and_overflow_truncates_whole_pairs() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-agent-single-prompt-compact-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bundle = SessionBundle::new(&dir);
+        let mut next_seq = 1u64;
+
+        // Single user prompt followed by 4 tool rounds (9 messages total).
+        let u_seq = alloc(&mut next_seq);
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: u_seq,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Text("Implement the full feature".into()),
+                    sseq: u_seq,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+        for i in 1..=4 {
+            let a_seq = alloc(&mut next_seq);
+            bundle
+                .append_record(&StoredSessionRecord::Message {
+                    storage_seq: a_seq,
+                    message: ReplayMessage {
+                        role: MessageRole::Assistant,
+                        content: ReplayContent::Blocks(vec![
+                            json!({ "type": "thinking", "thinking": "T".repeat(3_000), "signature": "sig1" }),
+                            json!({ "type": "thinking", "thinking": "U".repeat(3_000), "signature": "sig2" }),
+                            json!({
+                                "type": "tool_use",
+                                "id": format!("call_{i}"),
+                                "name": "read_file",
+                                "input": { "path": format!("src/f{i}.rs"), "start_line": 10, "end_line": 40 }
+                            }),
+                        ]),
+                        sseq: a_seq,
+                        tokens: Some(4_000),
+                    },
+                })
+                .unwrap();
+            let tr_seq = alloc(&mut next_seq);
+            bundle
+                .append_record(&StoredSessionRecord::Message {
+                    storage_seq: tr_seq,
+                    message: ReplayMessage {
+                        role: MessageRole::User,
+                        content: ReplayContent::Blocks(vec![json!({
+                            "type": "tool_result",
+                            "tool_use_id": format!("call_{i}"),
+                            "content": "X".repeat(5_000)
+                        })]),
+                        sseq: tr_seq,
+                        tokens: None,
+                    },
+                })
+                .unwrap();
+        }
+
+        let mut history = bundle.replay(None).unwrap().messages;
+        let mut overlays = RequestOverlays::default();
+        let mut cooldown = PruneCooldown::default();
+
+        // Stage 1: single-prompt loop must reclaim rounds 1-2 (including BOTH thinking blocks in round 1)
+        // while leaving rounds 3-4 protected, and clear stale msg.tokens on pruned assistant messages.
+        // With usable_window = 26_000: high_mark = 20_800, low_mark = 15_600; est_fill ~= 23_300 so
+        // Stage 1 reclaims rounds 1-2 down below 20_800 without immediately running Stage 2.
+        let revised = pre_request_compact_with_summarizer(
+            &mut CompactionCtx {
+                bundle: &bundle,
+                history: &mut history,
+                overlays: &mut overlays,
+                next_seq: &mut next_seq,
+                cooldown: &mut cooldown,
+                system_tokens: 500,
+                tool_schema_tokens: 0,
+                usable_window: 26_000,
+                turn: 1,
+                last_billed: None,
+                cache_share: None,
+                followed_revision: false,
+                suppress_cache_cost_compact: true,
+                session_id: None,
+                cwd: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(revised);
+        // Assistant message at index 1 had both thinking blocks dropped and stale tokens cleared.
+        assert_eq!(history[1].tokens, None);
+        if let ReplayContent::Blocks(ref blocks) = history[1].content {
+            assert_eq!(
+                blocks.len(),
+                1,
+                "both thinking blocks should be reclaimed in one pass"
+            );
+        } else {
+            panic!("expected blocks");
+        }
+        // Round 1 tool_result stub includes start_line/end_line in repro command.
+        if let ReplayContent::Blocks(ref blocks) = history[2].content {
+            let content = blocks[0]["content"].as_str().unwrap();
+            assert!(
+                content.contains("read_file src/f1.rs lines 10-40"),
+                "{content}"
+            );
+        }
+        // In-memory revision state must match full disk replay exactly.
+        assert_eq!(history, bundle.replay(None).unwrap().messages);
+
+        // Stage 2: single-prompt loop with >= 6 messages still over high water summarizes [0..cut]
+        // into <context-handoff> while preserving newest 2 tool rounds.
+        let mut summarized_called = false;
+        let mut summ = |_ev: &[ReplayMessage], inv: &FileInventory| {
+            summarized_called = true;
+            assert!(inv.files_read.iter().any(|p| p == "src/f1.rs"));
+            Some("Preserved user task and early reads.".to_string())
+        };
+        let revised2 = pre_request_compact_with_summarizer(
+            &mut CompactionCtx {
+                bundle: &bundle,
+                history: &mut history,
+                overlays: &mut overlays,
+                next_seq: &mut next_seq,
+                cooldown: &mut cooldown,
+                system_tokens: 500,
+                tool_schema_tokens: 0,
+                usable_window: 12_000,
+                turn: 2,
+                last_billed: None,
+                cache_share: None,
+                followed_revision: false,
+                suppress_cache_cost_compact: true,
+                session_id: None,
+                cwd: None,
+            },
+            Some(&mut summ),
+        )
+        .unwrap();
+        assert!(revised2);
+        assert!(summarized_called);
+        assert!(crate::compaction::is_handoff_message(&history[0]));
+        assert_eq!(
+            history.len(),
+            5,
+            "handoff + 2 protected tool rounds (4 msgs)"
+        );
+        assert_eq!(history, bundle.replay(None).unwrap().messages);
+
+        // Overflow Truncate: after stubbing tail tool results, drop whole (assistant, tool_result)
+        // pair while preserving index 0 user/handoff message so no half-pair is ever stranded.
+        // First stub the remaining unstubbed tool results via overflow recovery or construct a
+        // already-stubbed 5-message history directly to hit the Truncate path.
+        let mut stub_history = vec![
+            ReplayMessage {
+                role: MessageRole::User,
+                content: ReplayContent::Text("Keep this task".into()),
+                sseq: 1,
+                tokens: None,
+            },
+            ReplayMessage {
+                role: MessageRole::Assistant,
+                content: ReplayContent::Blocks(vec![json!({
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "bash",
+                    "input": { "command": "echo 1" }
+                })]),
+                sseq: 2,
+                tokens: Some(3_000),
+            },
+            ReplayMessage {
+                role: MessageRole::User,
+                content: ReplayContent::Blocks(vec![json!({
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "stubbed": true,
+                    "content": "[cleared]"
+                })]),
+                sseq: 3,
+                tokens: None,
+            },
+            ReplayMessage {
+                role: MessageRole::Assistant,
+                content: ReplayContent::Blocks(vec![json!({
+                    "type": "tool_use",
+                    "id": "t2",
+                    "name": "bash",
+                    "input": { "command": "echo 2" }
+                })]),
+                sseq: 4,
+                tokens: Some(500),
+            },
+            ReplayMessage {
+                role: MessageRole::User,
+                content: ReplayContent::Blocks(vec![json!({
+                    "type": "tool_result",
+                    "tool_use_id": "t2",
+                    "stubbed": true,
+                    "content": "[cleared]"
+                })]),
+                sseq: 5,
+                tokens: None,
+            },
+        ];
+        let dir2 = std::env::temp_dir().join(format!(
+            "selt-agent-overflow-trunc-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bundle2 = SessionBundle::new(&dir2);
+        for m in &stub_history {
+            bundle2
+                .append_record(&StoredSessionRecord::Message {
+                    storage_seq: m.sseq,
+                    message: m.clone(),
+                })
+                .unwrap();
+        }
+        let mut next_seq2 = 6u64;
+        let mut overlays2 = RequestOverlays::default();
+        let mut cooldown2 = PruneCooldown::default();
+        let shrunk = recover_from_context_overflow(&mut CompactionCtx {
+            bundle: &bundle2,
+            history: &mut stub_history,
+            overlays: &mut overlays2,
+            next_seq: &mut next_seq2,
+            cooldown: &mut cooldown2,
+            system_tokens: 100,
+            tool_schema_tokens: 0,
+            usable_window: 2_000,
+            turn: 3,
+            last_billed: None,
+            cache_share: None,
+            followed_revision: false,
+            suppress_cache_cost_compact: true,
+            session_id: None,
+            cwd: None,
+        })
+        .unwrap();
+        assert!(shrunk);
+        assert_eq!(
+            stub_history.len(),
+            3,
+            "must drop whole (assistant, tool_result) pair while preserving user task at index 0"
+        );
+        assert!(is_user_prompt(&stub_history[0]));
+        assert_eq!(stub_history[1].role, MessageRole::Assistant);
+        assert!(is_tool_result_message(&stub_history[2]));
+        assert_eq!(stub_history, bundle2.replay(None).unwrap().messages);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn compaction_and_overflow_recovery_clear_injected_path_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-compact-rules-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let skill_dir = dir.join(".agents/skills/rust-rule");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: rust-rule\npaths: [\"src/**/*.rs\"]\n---\nRULE_REINJECT_SENTINEL\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn demo() {}\n").unwrap();
+
+        let skills = crate::skills::scan_skills(&[dir.join(".agents/skills")]).skills;
+        let sid = format!("sess-compact-rules-{}", uuid::Uuid::new_v4().simple());
+        let tool_ctx = crate::tools::ToolContext {
+            cwd: dir.clone(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills,
+            permission_mode: selt_shared::permissions::AgentPermissionMode::Always,
+            permission_rules: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: Some(sid.clone()),
+            provider: None,
+            worldline_candidate: false,
+        };
+
+        // First read injects the path rule; second read deduplicates it.
+        let r1 = crate::tools::execute_builtin_tool(
+            &tool_ctx,
+            "read_file",
+            &json!({ "path": "src/lib.rs" }),
+        );
+        assert!(r1.content.contains("<path_rule "));
+        let r2 = crate::tools::execute_builtin_tool(
+            &tool_ctx,
+            "read_file",
+            &json!({ "path": "src/lib.rs" }),
+        );
+        assert!(!r2.content.contains("<path_rule "));
+
+        // Build bulky history and run pre_request_compact_with_summarizer (Prune).
+        let bundle = SessionBundle::new(dir.join("bundle"));
+        let mut next_seq = 1u64;
+        for i in 1..=4 {
+            append_turn(&bundle, &mut next_seq, &format!("c{i}"), 4_000);
+        }
+        let mut history = bundle.replay(None).unwrap().messages;
+        let mut overlays = RequestOverlays::default();
+        let mut cooldown = PruneCooldown::default();
+        let revised = pre_request_compact_with_summarizer(
+            &mut CompactionCtx {
+                bundle: &bundle,
+                history: &mut history,
+                overlays: &mut overlays,
+                next_seq: &mut next_seq,
+                cooldown: &mut cooldown,
+                system_tokens: 1_000,
+                tool_schema_tokens: 0,
+                usable_window: 4_000,
+                turn: 1,
+                last_billed: Some(3_600),
+                cache_share: None,
+                followed_revision: false,
+                suppress_cache_cost_compact: true,
+                session_id: Some(&sid),
+                cwd: Some(&dir),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(revised);
+
+        // Next read must re-inject <path_rule>; the read after that deduplicates again.
+        let r3 = crate::tools::execute_builtin_tool(
+            &tool_ctx,
+            "read_file",
+            &json!({ "path": "src/lib.rs" }),
+        );
+        assert!(
+            r3.content.contains("<path_rule "),
+            "pre_request_compact must clear injected_path_rules"
+        );
+        let r4 = crate::tools::execute_builtin_tool(
+            &tool_ctx,
+            "read_file",
+            &json!({ "path": "src/lib.rs" }),
+        );
+        assert!(!r4.content.contains("<path_rule "));
+
+        // Trigger recover_from_context_overflow and verify <path_rule> is cleared again.
+        let shrunk = recover_from_context_overflow(&mut CompactionCtx {
+            bundle: &bundle,
+            history: &mut history,
+            overlays: &mut overlays,
+            next_seq: &mut next_seq,
+            cooldown: &mut cooldown,
+            system_tokens: 1_000,
+            tool_schema_tokens: 0,
+            usable_window: 2_000,
+            turn: 2,
+            last_billed: None,
+            cache_share: None,
+            followed_revision: false,
+            suppress_cache_cost_compact: true,
+            session_id: Some(&sid),
+            cwd: Some(&dir),
+        })
+        .unwrap();
+        assert!(shrunk);
+        let r5 = crate::tools::execute_builtin_tool(
+            &tool_ctx,
+            "read_file",
+            &json!({ "path": "src/lib.rs" }),
+        );
+        assert!(
+            r5.content.contains("<path_rule "),
+            "recover_from_context_overflow must clear injected_path_rules"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

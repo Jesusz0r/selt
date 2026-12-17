@@ -275,15 +275,37 @@ pub fn normalize_copied_terminal_text(text: &str) -> String {
         .replace('\r', "\n")
 }
 
+/// Strips all bracketed-paste control sequences (`ESC[201~`, `ESC[200~`, and C1 `CSI 201~`/`200~`)
+/// in a single O(N) pass so nested or crafted payloads (e.g. `\x1b[\x1b[201~201~`) can never
+/// reassemble into an escape sequence that breaks out of bracketed paste mode.
+fn strip_bracketed_paste_markers(input: &str) -> String {
+    const MARKERS: &[&[u8]] = &[
+        b"\x1b[201~",
+        b"\x1b[200~",
+        "\u{9b}201~".as_bytes(),
+        "\u{9b}200~".as_bytes(),
+    ];
+    let mut out = Vec::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        out.push(b);
+        if b == b'~' {
+            while let Some(matched) = MARKERS.iter().find(|m| out.ends_with(m)) {
+                out.truncate(out.len() - matched.len());
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Clamps pasted text at `MAX_CLIPBOARD_BYTES` on a UTF-8 boundary, normalizes line endings,
-/// strips embedded `ESC[201~`, and wraps in bracketed paste markers when enabled.
+/// strips embedded/nested bracketed-paste markers, and wraps in bracketed paste markers when enabled.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     let mut end = text.len().min(MAX_CLIPBOARD_BYTES);
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
     let normalized = normalize_copied_terminal_text(&text[..end]);
-    let cleaned = normalized.replace("\x1b[201~", "");
+    let cleaned = strip_bracketed_paste_markers(&normalized);
     if bracketed {
         let mut out = Vec::with_capacity(cleaned.len() + 12);
         out.extend_from_slice(b"\x1b[200~");
@@ -480,5 +502,16 @@ mod tests {
             ),
             KeyEncodeResult::Bytes(b"\x1b[112;6u".to_vec())
         );
+    }
+
+    #[test]
+    fn bracketed_paste_strips_nested_and_c1_breakout_sequences_in_single_pass() {
+        let nested = "safe\x1b[\x1b[201~201~evil\x1b[20\x1b[201~1~more\u{9b}201~end";
+        let encoded = encode_paste(nested, true);
+        assert_eq!(encoded, b"\x1b[200~safeevilmoreend\x1b[201~".to_vec());
+        // Inner payload must never contain ESC[201~ or C1 CSI 201~.
+        let inner = &encoded[6..encoded.len() - 6];
+        assert!(!inner.windows(6).any(|w| w == b"\x1b[201~"));
+        assert!(!inner.windows(6).any(|w| w == "\u{9b}201~".as_bytes()));
     }
 }

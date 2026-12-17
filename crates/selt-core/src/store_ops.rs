@@ -68,11 +68,10 @@ pub(crate) fn op_store_create(req: &Value) -> Result<Value, String> {
     // Read-only object access to the source repository.
     let alt_dir = git_dir.join("objects").join("info");
     fs::create_dir_all(&alt_dir).map_err(|e| e.to_string())?;
-    fs::write(
-        alt_dir.join("alternates"),
-        format!("{}\n", source_git_dir.join("objects").display()),
-    )
-    .map_err(|e| e.to_string())?;
+    crate::store::durable_write(
+        &alt_dir.join("alternates"),
+        format!("{}\n", source_git_dir.join("objects").display()).as_bytes(),
+    )?;
     let generation = fresh_store_generation()?;
     write_store_generation(&store_dir, &generation)?;
     pause_at_hook(req, "pauseAfterStoreGeneration")?;

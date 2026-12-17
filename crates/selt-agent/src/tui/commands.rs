@@ -72,6 +72,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Toggle read-only /plan execution gate",
     },
     SlashCommand {
+        name: "/copy",
+        description: "Copy selection, last reply, or full transcript (/copy [last|all])",
+    },
+    SlashCommand {
+        name: "/schedule",
+        description: "Create or manage scheduled tasks (/schedule [in|at|every|daily|weekly|list])",
+    },
+    SlashCommand {
         name: "/compact",
         description: "Request conversation context compaction",
     },
@@ -200,6 +208,7 @@ pub enum SlashOutcome {
     ClearSession,
     ResumeSession,
     ResetPermissions,
+    CopyClipboard(String),
 }
 
 /// Execute one submitted slash command against `app`, `auth_store`, and `bundle`.
@@ -221,11 +230,74 @@ pub fn execute_slash_command(
                 lines.push(format!("  {:<14} {}", c.name, c.description));
             }
             lines.push("  !<cmd>         Run a shell command and record output in session".into());
-            lines.push("Keys: Ctrl+L model picker · Ctrl+P cycle model · Ctrl+R history search · Ctrl+H thinking · Enter fold/submit · Tab complete · PgUp/PgDn scroll · Ctrl+C cancel/quit".to_string());
+            lines.push("Keys: Ctrl+L model picker · Ctrl+P cycle model · Ctrl+R history search · Ctrl+Shift+H thinking · Enter fold/submit · Tab complete · PgUp/PgDn scroll · Ctrl+C cancel/quit".to_string());
             app.push_system(lines.join("\n"), false);
             SlashOutcome::Handled
         }
         "/quit" | "/exit" => SlashOutcome::Quit,
+        "/copy" => {
+            let mode = args.first().copied().unwrap_or("").to_ascii_lowercase();
+            let (label, text) = match mode.as_str() {
+                "all" => ("full transcript", app.full_transcript_copy_text()),
+                "last" => ("last assistant reply", app.last_assistant_reply_text()),
+                "" => {
+                    if let Some(sel) = app.selected_transcript_text() {
+                        ("selection", Some(sel))
+                    } else {
+                        ("last assistant reply", app.last_assistant_reply_text())
+                    }
+                }
+                other => {
+                    app.push_system(
+                        format!("Usage: /copy [last|all] (unknown argument '{other}')"),
+                        true,
+                    );
+                    return SlashOutcome::Handled;
+                }
+            };
+            match text {
+                Some(mut body) => {
+                    const MAX_COPY_BYTES: usize = 4 * 1024 * 1024;
+                    let truncated = if body.len() > MAX_COPY_BYTES {
+                        let mut end = MAX_COPY_BYTES;
+                        while end > 0 && !body.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        body.truncate(end);
+                        true
+                    } else {
+                        false
+                    };
+                    app.transcript_selection = None;
+                    let chars = body.chars().count();
+                    let note = if truncated {
+                        " (truncated to 4 MiB clipboard limit)"
+                    } else {
+                        ""
+                    };
+                    app.push_system(
+                        format!("Copied {label} ({chars} chars) to clipboard{note}."),
+                        false,
+                    );
+                    SlashOutcome::CopyClipboard(body)
+                }
+                None => {
+                    app.push_system("(nothing to copy)", true);
+                    SlashOutcome::Handled
+                }
+            }
+        }
+        "/schedule" => {
+            if app.busy {
+                app.push_system("(engine busy)", true);
+                return SlashOutcome::Handled;
+            }
+            match crate::tools::schedule::run_slash_schedule(args, project_root) {
+                Ok(msg) => app.push_system(msg, false),
+                Err(err) => app.push_system(err, true),
+            }
+            SlashOutcome::Handled
+        }
         "/doctor" => {
             app.push_system(
                 format_doctor(&app.diagnostics, project_root, &app.mcp_reports),
@@ -598,12 +670,14 @@ pub fn execute_slash_command(
             match bundle.archive_current(stamp) {
                 Ok(_) => {
                     app.entries.clear();
+                    app.transcript_selection = None;
                     app.tokens_in = 0;
                     app.tokens_out = 0;
                     app.cache_share = None;
                     app.estimated_context_tokens = 0;
                     app.last_call_cost_usd = None;
                     app.single_turn_plan = false;
+                    crate::tools::fs_tools::clear_injected_path_rules(None, Some(project_root));
                     app.push_system("(session cleared)", false);
                     SlashOutcome::ClearSession
                 }

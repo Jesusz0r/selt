@@ -231,3 +231,169 @@ fn approval_relay_ui_scheduler_triggers_and_host_mailbox_helpers_work() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn scheduled_tasks_panel_cli_ipc_auto_fire_and_missed_detection_work_end_to_end() {
+    use selt_runtime::scheduler::{NewScheduledTask, ScheduledTaskStore, TaskSchedule};
+    use serde_json::json;
+
+    let data_dir = temp_dir("sched-e2e-data");
+    let proj_dir = temp_dir("sched-e2e-proj");
+    fs::write(proj_dir.join("README.md"), "# demo\n").unwrap();
+
+    // Seed a missed one-shot task on disk before starting Selt to verify startup missed detection.
+    let past_ms = 1_700_000_000_000u64;
+    let mut pre = ScheduledTaskStore::load(data_dir.join("schedules.json"));
+    let missed_task = pre
+        .create(
+            NewScheduledTask {
+                title: "Missed release check".into(),
+                prompt: "Verify changelog".into(),
+                project_key: "general".into(),
+                cwd: proj_dir.to_string_lossy().to_string(),
+                schedule: TaskSchedule::Interval { every_minutes: 30 },
+                model: None,
+                effort: None,
+            },
+            past_ms,
+        )
+        .unwrap();
+    pre.save().unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    // Startup must detect the missed task from `schedules.json`.
+    assert_eq!(state.schedules_ui.store.missed_count(), 1);
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+
+    // Open Scheduled Tasks panel from the topbar clock button.
+    rt.click("topbar-toggle-schedules");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, crate::app::RightPane::Schedules);
+    assert!(rt.presented("schedules-pane").is_some());
+    assert!(rt.presented("schedules-missed-banner").is_some());
+
+    // Dismiss the missed banner item.
+    rt.click("schedules-missed-dismiss-0");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.schedules_ui.store.missed_count(), 0);
+
+    // Open the form and create an interval schedule via the Rune UI.
+    rt.click("schedules-new-btn");
+    rt.frame(1.0 / 60.0);
+    rt.click("schedules-kind-interval");
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        s.schedules_ui.title_input.text = "Dependency audit".into();
+        s.schedules_ui.prompt_input.text = "Check outdated crates".into();
+        s.schedules_ui.interval_input.text = "15m".into();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("schedules-submit-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.schedules_ui.form_open);
+    assert!(
+        rt.state
+            .schedules_ui
+            .store
+            .tasks()
+            .iter()
+            .any(|t| t.title == "Dependency audit")
+    );
+
+    // Exercise the CLI IPC handler used by the `schedule` agent tool and `/schedule` command.
+    let create_resp = rt.state.handle_cli_schedule_command(&json!({
+        "type": "schedule",
+        "action": "create",
+        "title": "Weekly review",
+        "prompt": "Summarize weekly PRs",
+        "kind": "weekly",
+        "weekdays": "mon,fri",
+        "time": "09:30",
+        "cwd": proj_dir.to_string_lossy(),
+    }));
+    assert!(create_resp.ok, "cli create failed: {:?}", create_resp.error);
+    let created_id = create_resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("id"))
+        .and_then(|v| v.as_str())
+        .expect("created schedule id")
+        .to_string();
+
+    let list_resp = rt.state.handle_cli_schedule_command(&json!({
+        "type": "schedule",
+        "action": "list",
+        "all": true,
+    }));
+    assert!(list_resp.ok);
+    assert!(
+        list_resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("localNow"))
+            .and_then(|v| v.as_str())
+            .is_some()
+    );
+
+    // Pause then delete the weekly task via CLI IPC.
+    assert!(
+        rt.state
+            .handle_cli_schedule_command(&json!({
+                "type": "schedule",
+                "action": "pause",
+                "id": created_id,
+            }))
+            .ok
+    );
+    assert!(
+        rt.state
+            .handle_cli_schedule_command(&json!({
+                "type": "schedule",
+                "action": "delete",
+                "id": created_id,
+            }))
+            .ok
+    );
+
+    // Clean up missed seeded task and verify durable persistence + firing without stealing focus.
+    let _ = rt.state.schedules_ui.store.delete(&missed_task.id);
+    let _ = rt.state.schedules_ui.store.save();
+    let audit_id = rt
+        .state
+        .schedules_ui
+        .store
+        .tasks()
+        .iter()
+        .find(|t| t.title == "Dependency audit")
+        .unwrap()
+        .id
+        .clone();
+    let due_at = rt
+        .state
+        .schedules_ui
+        .store
+        .get(&audit_id)
+        .unwrap()
+        .next_run_at_ms
+        .unwrap();
+
+    // Seed an existing shell tab to verify background scheduled launch does NOT steal focus.
+    rt.state.terminals.seed_demo_tab("main-chat", b"$ ");
+    let before_active = rt.state.terminals.active_tab().unwrap().id.clone();
+
+    let reloaded = ScheduledTaskStore::load(data_dir.join("schedules.json"));
+    assert!(reloaded.tasks().iter().any(|t| t.id == audit_id));
+    assert!(due_at > 0);
+    assert_eq!(rt.state.terminals.active_tab().unwrap().id, before_active);
+
+    // Close panel completely with the header `×` button.
+    rt.click("schedules-close");
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.state.right_pane, crate::app::RightPane::Schedules);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,12 @@ pub const COMPANION_PAIR_RATE_LIMIT: usize = 5;
 pub const COMPANION_MAX_SESSIONS: usize = 32;
 pub const COMPANION_MAX_BODY_BYTES: usize = 16 * 1024;
 pub const COMPANION_MAX_PROMPT_CHARS: usize = 8 * 1024;
+pub const COMPANION_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+const COMPANION_MAX_REQUEST_LINE_BYTES: usize = 4 * 1024;
+const COMPANION_MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const COMPANION_MAX_TOTAL_HEADER_BYTES: usize = 32 * 1024;
+const COMPANION_MAX_HEADERS: usize = 64;
 
 const COOKIE_NAME: &str = "selt_companion";
 const PAIRING_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -135,18 +141,38 @@ impl CompanionServer {
 
         let shared_bg = Arc::clone(&shared);
         let stop_bg = Arc::clone(&stop);
+        let active_conns = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             for incoming in listener.incoming() {
                 if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(stream) = incoming else {
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                let Some(permit) = ConnectionPermit::try_acquire(
+                    &active_conns,
+                    COMPANION_MAX_CONCURRENT_CONNECTIONS,
+                ) else {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    write_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &[],
+                        &json!({ "error": "too many concurrent connections" }),
+                    );
                     continue;
                 };
                 let s = Arc::clone(&shared_bg);
                 let tx = cmd_tx.clone();
                 let st = Arc::clone(&stop_bg);
-                std::thread::spawn(move || handle_connection(stream, s, tx, st));
+                let _ = std::thread::Builder::new()
+                    .name("selt-companion-conn".into())
+                    .spawn(move || {
+                        let _permit = permit;
+                        handle_connection(stream, s, tx, st);
+                    });
             }
         });
 
@@ -304,6 +330,35 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+struct ConnectionPermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct HttpRequest {
     method: String,
     path: String,
@@ -311,50 +366,121 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).ok()? == 0 {
-        return None;
+enum HttpReadOutcome {
+    Request(HttpRequest),
+    BadRequest(&'static str),
+    PayloadTooLarge,
+    HeaderTooLarge,
+    EofOrInvalid,
+}
+
+enum LineReadOutcome {
+    Line(String),
+    Eof,
+    TooLong,
+    Error,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> LineReadOutcome {
+    let mut buf = Vec::with_capacity(max_bytes.min(256));
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    match limited.read_until(b'\n', &mut buf) {
+        Ok(0) => LineReadOutcome::Eof,
+        Ok(_) => {
+            if buf.len() > max_bytes {
+                return LineReadOutcome::TooLong;
+            }
+            match String::from_utf8(buf) {
+                Ok(s) => LineReadOutcome::Line(s),
+                Err(_) => LineReadOutcome::Error,
+            }
+        }
+        Err(_) => LineReadOutcome::Error,
     }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> HttpReadOutcome {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let Ok(cloned) = stream.try_clone() else {
+        return HttpReadOutcome::EofOrInvalid;
+    };
+    let mut reader = BufReader::new(cloned);
+    let request_line = match read_bounded_line(&mut reader, COMPANION_MAX_REQUEST_LINE_BYTES) {
+        LineReadOutcome::Line(s) => s,
+        LineReadOutcome::TooLong => return HttpReadOutcome::HeaderTooLarge,
+        LineReadOutcome::Eof | LineReadOutcome::Error => return HttpReadOutcome::EofOrInvalid,
+    };
+    let mut total_head_bytes = request_line.len();
     let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let raw_target = parts.next()?;
+    let Some(method) = parts.next().map(str::to_string) else {
+        return HttpReadOutcome::EofOrInvalid;
+    };
+    let Some(raw_target) = parts.next() else {
+        return HttpReadOutcome::EofOrInvalid;
+    };
     let path = raw_target.split('?').next().unwrap_or("/").to_string();
 
     let mut headers = BTreeMap::new();
-    for _ in 0..64 {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            break;
+    let mut saw_end = false;
+    for _ in 0..=COMPANION_MAX_HEADERS {
+        let remaining = COMPANION_MAX_TOTAL_HEADER_BYTES.saturating_sub(total_head_bytes);
+        if remaining == 0 {
+            return HttpReadOutcome::HeaderTooLarge;
         }
+        let line_limit = COMPANION_MAX_HEADER_LINE_BYTES.min(remaining);
+        let line = match read_bounded_line(&mut reader, line_limit) {
+            LineReadOutcome::Line(s) => s,
+            LineReadOutcome::TooLong => return HttpReadOutcome::HeaderTooLarge,
+            LineReadOutcome::Eof => {
+                saw_end = true;
+                break;
+            }
+            LineReadOutcome::Error => return HttpReadOutcome::EofOrInvalid,
+        };
+        total_head_bytes = total_head_bytes.saturating_add(line.len());
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            saw_end = true;
             break;
         }
+        if headers.len() >= COMPANION_MAX_HEADERS {
+            return HttpReadOutcome::HeaderTooLarge;
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" && headers.contains_key(&key) {
+                return HttpReadOutcome::BadRequest("duplicate Content-Length header");
+            }
+            headers.insert(key, val);
         }
     }
+    if !saw_end {
+        return HttpReadOutcome::HeaderTooLarge;
+    }
 
-    let content_len = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_len = match headers.get("content-length") {
+        None => 0usize,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return HttpReadOutcome::BadRequest("invalid Content-Length header");
+            }
+            match trimmed.parse::<usize>() {
+                Ok(len) => len,
+                Err(_) => return HttpReadOutcome::PayloadTooLarge,
+            }
+        }
+    };
     if content_len > COMPANION_MAX_BODY_BYTES {
-        return Some(HttpRequest {
-            method,
-            path,
-            headers,
-            body: vec![0; COMPANION_MAX_BODY_BYTES + 1],
-        });
+        return HttpReadOutcome::PayloadTooLarge;
     }
     let mut body = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body).is_err() {
-        return None;
+        return HttpReadOutcome::EofOrInvalid;
     }
-    Some(HttpRequest {
+    HttpReadOutcome::Request(HttpRequest {
         method,
         path,
         headers,
@@ -439,19 +565,40 @@ fn handle_connection(
     cmd_tx: mpsc::Sender<CompanionCommand>,
     stop: Arc<AtomicBool>,
 ) {
-    let Some(req) = read_http_request(&mut stream) else {
-        return;
+    let req = match read_http_request(&mut stream) {
+        HttpReadOutcome::Request(req) => req,
+        HttpReadOutcome::BadRequest(msg) => {
+            write_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &[],
+                &json!({ "error": msg }),
+            );
+            return;
+        }
+        HttpReadOutcome::PayloadTooLarge => {
+            write_json(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                &[],
+                &json!({ "error": "request body exceeds 16 KiB limit" }),
+            );
+            return;
+        }
+        HttpReadOutcome::HeaderTooLarge => {
+            write_json(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &[],
+                &json!({ "error": "request line or headers exceed size limit" }),
+            );
+            return;
+        }
+        HttpReadOutcome::EofOrInvalid => return,
     };
-    if req.body.len() > COMPANION_MAX_BODY_BYTES {
-        write_json(
-            &mut stream,
-            413,
-            "Payload Too Large",
-            &[],
-            &json!({ "error": "request body exceeds 16 KiB limit" }),
-        );
-        return;
-    }
 
     if req.method == "POST" {
         let expected_url = shared.lock().map(|g| g.url.clone()).unwrap_or_default();
@@ -506,10 +653,17 @@ fn handle_connection(
             );
         }
         ("GET", "/api/attention") => {
-            let Ok(g) = shared.lock() else {
-                return;
+            let payload = {
+                let Ok(g) = shared.lock() else {
+                    return;
+                };
+                if !is_authenticated(&g, &req.headers) {
+                    None
+                } else {
+                    Some(serde_json::to_value(&g.attention).unwrap_or_else(|_| json!({})))
+                }
             };
-            if !is_authenticated(&g, &req.headers) {
+            let Some(payload) = payload else {
                 write_json(
                     &mut stream,
                     401,
@@ -518,9 +672,7 @@ fn handle_connection(
                     &json!({ "error": "pairing required" }),
                 );
                 return;
-            }
-            let payload = serde_json::to_value(&g.attention).unwrap_or_else(|_| json!({}));
-            drop(g);
+            };
             write_json(&mut stream, 200, "OK", &[], &payload);
         }
         ("GET", "/api/events") => {
@@ -676,59 +828,75 @@ fn handle_pair(stream: &mut TcpStream, shared: &Arc<Mutex<CompanionShared>>, bod
         .trim()
         .to_ascii_uppercase();
 
-    let Ok(mut g) = shared.lock() else {
-        return;
-    };
-    while let Some(&ts) = g.failed_pair_attempts.front() {
-        if now.saturating_sub(ts) > COMPANION_PAIR_RATE_WINDOW_MS {
-            g.failed_pair_attempts.pop_front();
+    enum PairOutcome {
+        RateLimited,
+        Invalid,
+        Paired(String),
+    }
+
+    let outcome = {
+        let Ok(mut g) = shared.lock() else {
+            return;
+        };
+        while let Some(&ts) = g.failed_pair_attempts.front() {
+            if now.saturating_sub(ts) > COMPANION_PAIR_RATE_WINDOW_MS {
+                g.failed_pair_attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if g.failed_pair_attempts.len() >= COMPANION_PAIR_RATE_LIMIT {
+            PairOutcome::RateLimited
         } else {
-            break;
+            let valid = g.pairing.as_ref().is_some_and(|p| {
+                p.expires_at_ms > now && constant_time_eq(p.code.as_bytes(), supplied.as_bytes())
+            });
+            if !valid {
+                g.failed_pair_attempts.push_back(now);
+                PairOutcome::Invalid
+            } else {
+                // Single-use pairing code consumed immediately.
+                g.pairing = None;
+                let token = mint_session_token();
+                if g.sessions.len() >= COMPANION_MAX_SESSIONS {
+                    g.sessions.pop_front();
+                }
+                g.sessions.push_back(token.clone());
+                PairOutcome::Paired(token)
+            }
+        }
+    };
+
+    match outcome {
+        PairOutcome::RateLimited => {
+            write_json(
+                stream,
+                429,
+                "Too Many Requests",
+                &[],
+                &json!({ "error": "too many failed pairing attempts; retry in 5 minutes" }),
+            );
+        }
+        PairOutcome::Invalid => {
+            write_json(
+                stream,
+                401,
+                "Unauthorized",
+                &[],
+                &json!({ "error": "invalid or expired pairing code" }),
+            );
+        }
+        PairOutcome::Paired(token) => {
+            let cookie = format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/");
+            write_json(
+                stream,
+                200,
+                "OK",
+                &[("Set-Cookie", &cookie)],
+                &json!({ "ok": true }),
+            );
         }
     }
-    if g.failed_pair_attempts.len() >= COMPANION_PAIR_RATE_LIMIT {
-        write_json(
-            stream,
-            429,
-            "Too Many Requests",
-            &[],
-            &json!({ "error": "too many failed pairing attempts; retry in 5 minutes" }),
-        );
-        return;
-    }
-
-    let valid = g.pairing.as_ref().is_some_and(|p| {
-        p.expires_at_ms > now && constant_time_eq(p.code.as_bytes(), supplied.as_bytes())
-    });
-    if !valid {
-        g.failed_pair_attempts.push_back(now);
-        write_json(
-            stream,
-            401,
-            "Unauthorized",
-            &[],
-            &json!({ "error": "invalid or expired pairing code" }),
-        );
-        return;
-    }
-
-    // Single-use pairing code consumed immediately.
-    g.pairing = None;
-    let token = mint_session_token();
-    if g.sessions.len() >= COMPANION_MAX_SESSIONS {
-        g.sessions.pop_front();
-    }
-    g.sessions.push_back(token.clone());
-    drop(g);
-
-    let cookie = format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/");
-    write_json(
-        stream,
-        200,
-        "OK",
-        &[("Set-Cookie", &cookie)],
-        &json!({ "ok": true }),
-    );
 }
 
 fn handle_sse(

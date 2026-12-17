@@ -21,6 +21,7 @@ pub mod preview;
 pub mod roster;
 pub mod scheduler;
 pub mod search;
+pub mod secret_vault;
 pub mod session_retention;
 pub mod session_search;
 pub mod sidecar;

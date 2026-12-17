@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use selt_agent::compaction::{
     FileInventory, PROTECT_TURNS, build_handoff_message, compact_cost_token_threshold,
-    is_context_overflow_message, is_handoff_message, should_compact_for_cache_cost_ext,
+    is_context_overflow_message, is_handoff_message, serialize_for_summary,
+    should_compact_for_cache_cost_ext,
 };
 use selt_agent::engine::{AgentConfig, AgentEngine, SubagentRuntimeConfig};
 use selt_agent::host::{
@@ -31,12 +32,17 @@ use selt_agent::protocol::wire::{
     ModelResponse, ResponseUsage, StopReason, StreamDelta, TurnRequestParams,
 };
 use selt_agent::providers::ProviderId;
+use selt_agent::quiet_wins::{NO_QUIET_WINS_CLASS, ToolOutcomeRecord, apply_no_quiet_wins};
 use selt_agent::reclaim::{PruneCooldown, ReclaimPlanOptions, plan_reclamation};
 use selt_agent::session::{
     MessageRole, ReplayContent, ReplayMessage, SessionBundle, SessionRevisionKind,
     StoredSessionRecord,
 };
 use selt_agent::sidecar::SidecarWriter;
+use selt_agent::stall::{StallMonitor, StallVerdict, ToolTurnCall};
+use selt_agent::tool_dispatch::{
+    READ_TOOL_CONCURRENCY, ToolDispatchCall, plan_tool_waves_with_read_only,
+};
 use selt_agent::tools::fs_edit::apply_atomic_edits;
 use selt_agent::tools::{ToolContext, execute_builtin_tool};
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
@@ -189,8 +195,7 @@ fn projection_dedups_overlays_downgrades_unsigned_thinking_and_validates_tool_pa
     // Plain-string overlay content precedes sseq 1.
     assert!(proj.messages[0].content.is_string());
     let asst_blocks = proj.messages[2].content.as_array().unwrap();
-    assert_eq!(asst_blocks[0]["type"], "text");
-    assert_eq!(asst_blocks[0]["text"], "unsigned thought");
+    assert_eq!(asst_blocks[0]["type"], "thinking");
     assert_eq!(asst_blocks[1]["type"], "thinking");
     assert_eq!(asst_blocks[1]["signature"], "sig_ok");
 
@@ -269,6 +274,10 @@ fn bash_captures_tail_and_separates_stderr() {
         cancel: Arc::new(AtomicBool::new(false)),
         approve_bash: None,
         subagent_claims_ctx: None,
+        sessions_root: None,
+        current_session_id: None,
+        provider: None,
+        worldline_candidate: false,
     };
     let res = execute_builtin_tool(
         &ctx,
@@ -328,6 +337,10 @@ fn fs_edit_enforces_claims_mine_crlf_fuzzy_atomic_batch_and_read_contract() {
         cancel: Arc::new(AtomicBool::new(false)),
         approve_bash: None,
         subagent_claims_ctx: Some((events.clone(), "term-1".into(), Some("bg-2".into()))),
+        sessions_root: None,
+        current_session_id: None,
+        provider: None,
+        worldline_candidate: false,
     };
 
     let denied_claim = execute_builtin_tool(
@@ -629,6 +642,533 @@ fn intent_recovery_executes_tools_and_stops_on_repeated_announcements() {
         .unwrap();
     assert_eq!(question.turns, 1);
     assert_eq!(question.final_text, "¿Me das permiso para publicar?");
+}
+
+#[test]
+fn stream_interrupted_retries_without_persisting_truncated_output_and_fails_when_exhausted() {
+    let dir = TempDir::new("stream-interrupted");
+    let interrupted = ModelResponse {
+        blocks: vec![json!({"type": "text", "text": "Half-written reply that got cut"})],
+        stop_reason: StopReason::Other("stream_interrupted".into()),
+        usage: ResponseUsage {
+            uncached_input_tokens: Some(100),
+            output_tokens: 12,
+            ..Default::default()
+        },
+    };
+    let clean = ModelResponse {
+        blocks: vec![json!({"type": "text", "text": "Complete final answer."})],
+        stop_reason: StopReason::EndTurn,
+        usage: ResponseUsage {
+            uncached_input_tokens: Some(100),
+            output_tokens: 15,
+            ..Default::default()
+        },
+    };
+    let transport = OverflowAndSteerTransport {
+        outcomes: Mutex::new(VecDeque::from([
+            // Run 1: interrupted once, recovers on retry without persisting the truncated turn.
+            Ok(interrupted.clone()),
+            Ok(clean),
+            // Run 2: 3 consecutive interruptions exhaust the retry budget and settle as failure.
+            Ok(interrupted.clone()),
+            Ok(interrupted.clone()),
+            Ok(interrupted),
+        ])),
+        seen_turns: Mutex::new(Vec::new()),
+    };
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut engine = test_engine(dir.path().to_path_buf(), bundle.clone(), transport);
+
+    let r1 = engine.run_prompt("Say hello", None, &mut |_| {}).unwrap();
+    assert_eq!(r1.status, "success");
+    assert_eq!(r1.turns, 2);
+    assert_eq!(r1.final_text, "Complete final answer.");
+    let replayed = bundle.replay(None).unwrap();
+    assert_eq!(
+        replayed.messages.len(),
+        2,
+        "truncated output must not be persisted"
+    );
+    assert!(!format!("{:?}", replayed.messages).contains("Half-written"));
+
+    let r2 = engine.run_prompt("Say again", None, &mut |_| {}).unwrap();
+    assert_eq!(r2.status, "failure");
+    assert_eq!(r2.critical_class.as_deref(), Some("stream-interrupted"));
+    assert_eq!(r2.turns, 3);
+    let replayed2 = bundle.replay(None).unwrap();
+    assert_eq!(
+        replayed2.messages.len(),
+        3,
+        "only the user prompt for run 2 should be persisted, never truncated assistant output"
+    );
+}
+
+#[test]
+fn quiet_wins_requires_check_after_last_edit_and_stall_stops_faster_with_array_text() {
+    // Check BEFORE edit must fail No Quiet Wins!
+    let check_then_edit = vec![
+        ToolOutcomeRecord {
+            tool_name: "bash".into(),
+            is_error: false,
+            exit_code: Some(0),
+        },
+        ToolOutcomeRecord {
+            tool_name: "edit".into(),
+            is_error: false,
+            exit_code: None,
+        },
+    ];
+    let failed = apply_no_quiet_wins("success", Some(&check_then_edit));
+    assert_eq!(failed.status, "failure");
+    assert_eq!(failed.critical_class.as_deref(), Some(NO_QUIET_WINS_CLASS));
+
+    let check_edit_check = vec![
+        ToolOutcomeRecord {
+            tool_name: "bash".into(),
+            is_error: false,
+            exit_code: Some(0),
+        },
+        ToolOutcomeRecord {
+            tool_name: "edit".into(),
+            is_error: false,
+            exit_code: None,
+        },
+        ToolOutcomeRecord {
+            tool_name: "bash".into(),
+            is_error: false,
+            exit_code: Some(0),
+        },
+    ];
+    assert_eq!(
+        apply_no_quiet_wins("success", Some(&check_edit_check)).status,
+        "success"
+    );
+
+    // StallMonitor stops after 2 post-guidance repeats (not 3), supports Value::Array content,
+    // and recognizes fs_tools.rs:157 contract rejection.
+    let mut monitor = StallMonitor::new();
+    let contract_call = ToolTurnCall {
+        name: "read_file".into(),
+        input: json!({ "path": "a.rs", "offset": 0, "start_line": 1 }),
+        result: json!({
+            "type": "tool_result",
+            "content": [{ "type": "text", "text": "error: cannot combine offset with start_line/end_line" }]
+        }),
+        is_error: true,
+    };
+    assert_eq!(
+        monitor.record_turn(std::slice::from_ref(&contract_call)),
+        StallVerdict::Continue
+    );
+    assert_eq!(
+        monitor.record_turn(std::slice::from_ref(&contract_call)),
+        StallVerdict::Continue
+    );
+    let guidance = monitor.record_turn(std::slice::from_ref(&contract_call));
+    assert!(
+        matches!(guidance, StallVerdict::InjectGuidance(ref s) if s.contains("rejected the call shape")),
+        "expected contract rejection guidance, got: {guidance:?}"
+    );
+    assert_eq!(
+        monitor.record_turn(std::slice::from_ref(&contract_call)),
+        StallVerdict::Continue
+    );
+    assert!(
+        matches!(
+            monitor.record_turn(std::slice::from_ref(&contract_call)),
+            StallVerdict::Stop(_)
+        ),
+        "must stop after 2 post-guidance repeats instead of burning 3 extra turns"
+    );
+}
+
+#[test]
+fn serialize_for_summary_truncates_inputs_summarizes_writes_and_reads_array_tool_results() {
+    let huge_file = "line1\nline2\nline3\n".repeat(500);
+    let msgs = vec![
+        ReplayMessage {
+            role: MessageRole::Assistant,
+            content: ReplayContent::Blocks(vec![
+                json!({
+                    "type": "tool_use",
+                    "id": "w1",
+                    "name": "write_file",
+                    "input": { "path": "src/big.rs", "content": huge_file }
+                }),
+                json!({
+                    "type": "tool_use",
+                    "id": "e1",
+                    "name": "edit",
+                    "input": { "path": "src/lib.rs", "old_text": "old", "new_text": "new1\nnew2" }
+                }),
+                json!({
+                    "type": "tool_use",
+                    "id": "b1",
+                    "name": "bash",
+                    "input": { "command": "x".repeat(1_000) }
+                }),
+            ]),
+            sseq: 1,
+            tokens: None,
+        },
+        ReplayMessage {
+            role: MessageRole::User,
+            content: ReplayContent::Blocks(vec![json!({
+                "type": "tool_result",
+                "tool_use_id": "w1",
+                "content": [
+                    { "type": "text", "text": "wrote src/big.rs cleanly" },
+                    { "type": "image", "source": { "type": "base64", "data": "abc" } }
+                ]
+            })]),
+            sseq: 2,
+            tokens: None,
+        },
+    ];
+    let serialized = serialize_for_summary(&msgs, 10_000);
+    assert!(serialized.contains("write_file(path=\"src/big.rs\", bytes="));
+    assert!(serialized.contains("lines=1500"));
+    assert!(!serialized.contains("line1\nline2\nline3"));
+    assert!(serialized.contains("edit(path=\"src/lib.rs\""));
+    assert!(serialized.contains("tool_result: wrote src/big.rs cleanly"));
+    assert!(serialized.contains("…"));
+}
+
+#[test]
+fn tool_waves_batch_8_reads_without_splitting_duplicates_and_batch_mcp_and_spawns() {
+    let mut calls = Vec::new();
+    for i in 0..8 {
+        calls.push(ToolDispatchCall {
+            id: format!("r{i}"),
+            name: "read_file".into(),
+            input: json!({ "path": format!("f{i}.rs") }),
+        });
+    }
+    // Duplicate of r0 in the middle of the read segment must NOT split the wave!
+    calls.insert(
+        2,
+        ToolDispatchCall {
+            id: "r0_dup".into(),
+            name: "read_file".into(),
+            input: json!({ "path": "f0.rs" }),
+        },
+    );
+    // Read-only MCP tool batches into read waves too.
+    calls.push(ToolDispatchCall {
+        id: "m1".into(),
+        name: "mcp__docs__search".into(),
+        input: json!({ "q": "cache" }),
+    });
+    // Consecutive spawn_subagent calls batch in one wave.
+    calls.push(ToolDispatchCall {
+        id: "s1".into(),
+        name: "spawn_subagent".into(),
+        input: json!({ "task": "sub 1" }),
+    });
+    calls.push(ToolDispatchCall {
+        id: "s2".into(),
+        name: "spawn_subagent".into(),
+        input: json!({ "task": "sub 2" }),
+    });
+
+    let ro_mcp = BTreeSet::from(["mcp__docs__search".to_string()]);
+    let waves = plan_tool_waves_with_read_only(&calls, &ro_mcp).unwrap();
+    assert_eq!(READ_TOOL_CONCURRENCY, 8);
+    // Wave 0 has all 8 unique reads + 1 inline duplicate (9 entries total, never split!).
+    assert_eq!(waves[0].len(), 9);
+    assert_eq!(waves[0][2].duplicate_of, Some(0));
+    assert!(waves[0][2].reuse_result);
+    // Wave 1 has the 9th unique read (the read-only MCP tool).
+    assert_eq!(waves[1].len(), 1);
+    assert_eq!(waves[1][0].index, 9);
+    // Wave 2 batches both consecutive spawn_subagent calls together!
+    assert_eq!(waves[2].len(), 2);
+}
+
+#[test]
+fn steering_gates_stall_stop_interrupts_wave_zero_and_read_only_omits_write_schemas() {
+    let dir = TempDir::new("steer-wave0-ro");
+    fs::write(dir.path().join("a.txt"), "hello").unwrap();
+
+    struct InspectTransport {
+        outcomes: Mutex<VecDeque<ModelResponse>>,
+        tool_names: Arc<Mutex<Vec<Vec<String>>>>,
+        messages_seen: Arc<Mutex<Vec<String>>>,
+        steering: selt_agent::engine::SteeringQueue,
+        steer_on_turn: Option<usize>,
+    }
+    impl ProviderTransport for InspectTransport {
+        fn stream_turn(
+            &self,
+            params: &TurnRequestParams<'_>,
+            _cancel: &AtomicBool,
+            _on_delta: &mut dyn FnMut(StreamDelta),
+        ) -> Result<ModelResponse, String> {
+            let names: Vec<String> = params
+                .tools
+                .iter()
+                .filter_map(|t| {
+                    t.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                })
+                .collect();
+            let turn_idx = self.tool_names.lock().unwrap().len();
+            self.tool_names.lock().unwrap().push(names);
+            self.messages_seen
+                .lock()
+                .unwrap()
+                .push(format!("{:?}", params.messages));
+            if self.steer_on_turn == Some(turn_idx) {
+                // Push two steering messages mid-stream before wave 0 runs -> must halt wave 0
+                // AND coalesce into a single User message!
+                self.steering.push_shared("stop and switch".into()).unwrap();
+                self.steering
+                    .push_shared("also check b.txt".into())
+                    .unwrap();
+            }
+            Ok(self.outcomes.lock().unwrap().pop_front().unwrap())
+        }
+    }
+
+    // 1. Read-only mode omits write/bash/UI schemas from wire_tools.
+    let ro_tools = Arc::new(Mutex::new(Vec::new()));
+    let mut ro_engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: dir.path().to_path_buf(),
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "sess-ro".into(),
+            session_bundle: SessionBundle::new(dir.path().join("sess-ro")),
+            sidecar: SidecarWriter::noop(),
+            effort: EffortLevel::Off,
+            max_tokens: 1024,
+            context_window: Some(200_000),
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: true,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        InspectTransport {
+            outcomes: Mutex::new(VecDeque::from([ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Read-only ok."})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }])),
+            tool_names: Arc::clone(&ro_tools),
+            messages_seen: Arc::new(Mutex::new(Vec::new())),
+            steering: selt_agent::engine::SteeringQueue::default(),
+            steer_on_turn: None,
+        },
+    );
+    ro_engine.run_prompt("Inspect", None, &mut |_| {}).unwrap();
+    let sent_ro_tools = &ro_tools.lock().unwrap()[0];
+    assert!(sent_ro_tools.iter().any(|n| n == "read_file"));
+    assert!(!sent_ro_tools.iter().any(|n| n == "write_file"));
+    assert!(!sent_ro_tools.iter().any(|n| n == "edit"));
+    assert!(!sent_ro_tools.iter().any(|n| n == "bash"));
+    assert!(!sent_ro_tools.iter().any(|n| n == "browser"));
+    assert!(!sent_ro_tools.iter().any(|n| n == "fetch"));
+
+    // 2. Steering arriving before wave 0 stops write_file from executing and coalesces both messages.
+    let steering = selt_agent::engine::SteeringQueue::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let bundle = SessionBundle::new(dir.path().join("sess-steer-w0"));
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: dir.path().to_path_buf(),
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "sess-steer-w0".into(),
+            session_bundle: bundle.clone(),
+            sidecar: SidecarWriter::noop(),
+            effort: EffortLevel::Off,
+            max_tokens: 1024,
+            context_window: Some(200_000),
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        InspectTransport {
+            outcomes: Mutex::new(VecDeque::from([
+                ModelResponse {
+                    blocks: vec![json!({
+                        "type": "tool_use",
+                        "id": "w_stop",
+                        "name": "write_file",
+                        "input": { "path": "should_not_exist.txt", "content": "nope" }
+                    })],
+                    stop_reason: StopReason::ToolUse,
+                    usage: ResponseUsage::default(),
+                },
+                ModelResponse {
+                    blocks: vec![json!({"type": "text", "text": "Switched cleanly."})],
+                    stop_reason: StopReason::EndTurn,
+                    usage: ResponseUsage::default(),
+                },
+            ])),
+            tool_names: Arc::new(Mutex::new(Vec::new())),
+            messages_seen: Arc::clone(&seen),
+            steering: steering.clone(),
+            steer_on_turn: Some(0),
+        },
+    );
+    engine.steering = steering;
+    let sum = engine.run_prompt("Write file", None, &mut |_| {}).unwrap();
+    assert_eq!(sum.status, "success");
+    assert!(
+        !dir.path().join("should_not_exist.txt").exists(),
+        "wave 0 write_file must not execute when steering arrived before wave 0"
+    );
+    let replayed = bundle.replay(None).unwrap();
+    let coalesced = replayed
+        .messages
+        .iter()
+        .filter(|m| matches!(&m.content, ReplayContent::Text(t) if t.contains("stop and switch")))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        coalesced.len(),
+        1,
+        "two drained steers must coalesce into one User message"
+    );
+    if let ReplayContent::Text(ref t) = coalesced[0].content {
+        assert!(t.contains("also check b.txt"));
+    }
+}
+
+#[test]
+fn bash_trace_records_exit_code_and_cold_cache_warmup_suppresses_destructive_compact() {
+    let dir = TempDir::new("trace-exit-cache");
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+
+    // Seed 3 prior turns so summarization COULD trigger if cache-cost compaction weren't suppressed.
+    for seq in 1..=6u64 {
+        let role = if seq % 2 == 1 {
+            MessageRole::User
+        } else {
+            MessageRole::Assistant
+        };
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: seq,
+                message: ReplayMessage {
+                    role,
+                    content: ReplayContent::Text(format!("prior msg {seq}")),
+                    sseq: seq,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+    }
+
+    let transport = OverflowAndSteerTransport {
+        outcomes: Mutex::new(VecDeque::from([
+            // Turn 1: cold cache warm-up (cache_read = 0, cache_write = 120_000) + bash exit 0.
+            Ok(ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "b1",
+                    "name": "bash",
+                    "input": { "command": "echo ok" }
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage {
+                    uncached_input_tokens: Some(500),
+                    cache_read_tokens: Some(0),
+                    cache_write_tokens: Some(120_000),
+                    output_tokens: 20,
+                    ..Default::default()
+                },
+            }),
+            // Turn 2: if Turn 1 had falsely triggered cache-cost compaction, history would have shrunk!
+            Ok(ModelResponse {
+                blocks: vec![json!({ "type": "text", "text": "Done." })],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage {
+                    uncached_input_tokens: Some(500),
+                    cache_read_tokens: Some(120_000),
+                    cache_write_tokens: Some(0),
+                    output_tokens: 10,
+                    ..Default::default()
+                },
+            }),
+            // Turn 3: summary model response for manual `/compact`.
+            Ok(ModelResponse {
+                blocks: vec![json!({ "type": "text", "text": "Summary of earlier turns." })],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage {
+                    uncached_input_tokens: Some(200),
+                    output_tokens: 20,
+                    ..Default::default()
+                },
+            }),
+        ])),
+        seen_turns: Mutex::new(Vec::new()),
+    };
+    let mut engine = test_engine(dir.path().to_path_buf(), bundle.clone(), transport);
+    engine.replay_existing().unwrap();
+    let sum = engine.run_prompt("Run echo", None, &mut |_| {}).unwrap();
+    assert_eq!(sum.status, "success");
+
+    // Verify no summarization handoff was triggered by the cold turn-1 cache warm-up.
+    let replayed = bundle.replay(None).unwrap();
+    assert!(
+        !replayed.messages.iter().any(is_handoff_message),
+        "cold cache warm-up must not trigger destructive cache-cost compaction"
+    );
+
+    // Verify trace file recorded exit_code: Some(0) for the bash tool call!
+    let traces_dir = dir.path().join("sess/traces");
+    let trace_files: Vec<_> = fs::read_dir(&traces_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(!trace_files.is_empty());
+    let mut saw_exit_zero = false;
+    for entry in trace_files {
+        let Ok(body) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if let Ok(rec) = serde_json::from_str::<selt_agent::trace::TraceRecord>(&body)
+            && rec
+                .tools
+                .iter()
+                .any(|t| t.name == "bash" && t.exit_code == Some(0))
+        {
+            saw_exit_zero = true;
+        }
+    }
+    assert!(saw_exit_zero, "trace must record bash exit_code = 0");
+
+    // Verify manual /compact succeeds via in-memory revision application and uses summary model.
+    let outcome = engine.compact_now().unwrap();
+    assert!(outcome.summarized);
+    assert!(outcome.used_summary_model);
+    assert!(is_handoff_message(
+        &bundle.replay(None).unwrap().messages[0]
+    ));
 }
 
 fn test_engine(

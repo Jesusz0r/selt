@@ -20,11 +20,12 @@ use selt_agent::session::{
 use selt_agent::sidecar::SidecarWriter;
 use selt_agent::skills::SkillIndexSkill;
 use selt_agent::tui::{
-    ChoiceItem, ChoiceKind, ChoiceOverlay, ParsedAuthCmd, SlashOutcome, TranscriptEntry, TuiAction,
-    TuiApp, TuiKey, TuiSessionConfig, apply_choice_selection, apply_list_models,
-    apply_model_switch, apply_resume_session, emit_bash_intervention, execute_slash_command,
-    parse_auth_command, parse_bang_command, parse_key_bytes, persist_bang_to_session, render_frame,
-    run_compact_session, run_logout, save_api_key_credential,
+    ChoiceItem, ChoiceKind, ChoiceOverlay, ParsedAuthCmd, ScreenDiffState, SlashOutcome,
+    TranscriptEntry, TuiAction, TuiApp, TuiKey, TuiSessionConfig, apply_choice_selection,
+    apply_list_models, apply_model_switch, apply_resume_session, emit_bash_intervention,
+    execute_slash_command, parse_auth_command, parse_bang_command, parse_key_bytes,
+    persist_bang_to_session, render_frame, render_frame_diff, run_compact_session, run_logout,
+    save_api_key_credential,
 };
 
 static TUI_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -148,13 +149,14 @@ fn tui_renders_two_row_header_folds_and_toggles_thinking() {
     assert!(!frame_hidden.contains("▾ thinking ("));
     assert!(frame_hidden.contains("thinking (off)"));
 
-    // ANSI key decoding covers arrows, Ctrl+H, and bracketed paste.
-    let decoded = parse_key_bytes(b"\x1b[A\t\x08\x1b[200~hello\x1b[201~\r");
+    // ANSI key decoding covers arrows, 0x08 Backspace, Kitty Ctrl+Shift+H ToggleThinking, and bracketed paste.
+    let decoded = parse_key_bytes(b"\x1b[A\t\x08\x1b[72;6u\x1b[200~hello\x1b[201~\r");
     assert_eq!(
         decoded,
         vec![
             TuiKey::Up,
             TuiKey::Tab,
+            TuiKey::Backspace,
             TuiKey::ToggleThinking,
             TuiKey::Paste("hello".into()),
             TuiKey::Enter
@@ -1001,4 +1003,261 @@ fn default_model_picks_live_catalog_and_sidecar_emits_agent_settings() {
     assert!(raw.contains("\"type\":\"agent_settings\""));
     assert!(raw.contains("\"model\":\"openai-codex/gpt-6.3-astra\""));
     assert!(raw.contains("\"thinkingLevel\":\"high\""));
+}
+
+#[test]
+fn tui_transcript_selection_survives_scroll_and_copy_command_works() {
+    use selt_agent::tui::term::KeyDecoder;
+
+    let dir = TempDir::new("tui-select-copy");
+    let auth_store = AuthStore::new(dir.path().join("auth.json"));
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut app = demo_app(dir.path().to_path_buf());
+
+    app.push_user("Generate a long numbered list");
+    let mut long_reply = String::new();
+    for i in 1..=50 {
+        long_reply.push_str(&format!("ITEM_{i:02}_PAYLOAD\n"));
+    }
+    app.entries.push(TranscriptEntry::Assistant {
+        text: long_reply.trim_end().to_string(),
+    });
+
+    // Render at 80x18 so the 50-line reply spans multiple screens.
+    let _frame0 = render_frame(&app, 80, 18);
+    let vp0 = app.transcript_viewport.get();
+    assert!(vp0.total > vp0.height, "expected multi-screen transcript");
+
+    // Verify KeyDecoder parses host selection & copy CSI sequences.
+    let mut dec = KeyDecoder::default();
+    let decoded = dec.push_bytes(
+        b"\x1b[?9003;2;0;1h\x1b[<64;1;1M\x1b[?9004;0;15h\x1b[?9006h\x1b[?9007h\x1b[?9005h",
+    );
+    assert_eq!(
+        decoded,
+        vec![
+            TuiKey::HostSelectStart {
+                row: 2,
+                col: 0,
+                clicks: 1
+            },
+            TuiKey::ScrollUp(3),
+            TuiKey::HostSelectUpdate { row: 0, col: 15 },
+            TuiKey::HostCopySelection,
+            TuiKey::HostSelectAll,
+            TuiKey::HostSelectClear,
+        ]
+    );
+
+    // Start selection near the bottom, scroll up 25 lines, and extend selection to top row.
+    let start_row = vp0.height.saturating_sub(2);
+    app.handle_key(TuiKey::HostSelectStart {
+        row: start_row,
+        col: 20,
+        clicks: 1,
+    });
+    for _ in 0..8 {
+        app.handle_key(TuiKey::ScrollUp(3));
+        app.handle_key(TuiKey::HostSelectUpdate { row: 0, col: 0 });
+    }
+    let frame_sel = render_frame(&app, 80, 18);
+    assert!(
+        frame_sel.contains("\x1b[7m"),
+        "expected reverse-video highlight on selected transcript lines"
+    );
+
+    // Copy produces all lines spanning across the scrolled range (far more than one viewport!).
+    let action = app.handle_key(TuiKey::HostCopySelection);
+    let copied = match action {
+        TuiAction::CopyClipboard(text) => text,
+        other => panic!("expected CopyClipboard, got {other:?}"),
+    };
+    assert!(
+        copied.lines().count() > vp0.height,
+        "selection must span multiple screens after scrolling, got {} lines",
+        copied.lines().count()
+    );
+    assert!(copied.contains("ITEM_49_PAYLOAD") || copied.contains("ITEM_50_PAYLOAD"));
+
+    // Typing `/copy` preserves active selection, while toggling thinking clears it so line indices
+    // cannot go stale.
+    for ch in "/copy".chars() {
+        app.handle_key(TuiKey::Char(ch));
+    }
+    assert!(
+        app.transcript_selection.is_some(),
+        "typing /copy must keep active transcript selection"
+    );
+    app.composer.clear();
+    app.cursor_chars = 0;
+
+    // `/copy` with active selection copies selection; `/copy last` copies full last assistant reply;
+    // `/copy all` includes user prompt and assistant reply.
+    match execute_slash_command(&mut app, "/copy", &auth_store, &bundle, dir.path()) {
+        SlashOutcome::CopyClipboard(t) => assert_eq!(t, copied),
+        other => panic!("expected CopyClipboard for /copy with selection, got {other:?}"),
+    }
+
+    // Toggling thinking clears transcript selection so absolute indices never go stale.
+    app.handle_key(TuiKey::HostSetThinking(false));
+    assert!(app.transcript_selection.is_none());
+
+    // Clicking & dragging horizontally inside the composer area must not create a phantom selection.
+    let composer_row = vp0.height + 1;
+    app.handle_key(TuiKey::HostSelectStart {
+        row: composer_row,
+        col: 2,
+        clicks: 1,
+    });
+    app.handle_key(TuiKey::HostSelectUpdate {
+        row: composer_row,
+        col: 12,
+    });
+    assert!(app.transcript_selection.is_none());
+
+    app.handle_key(TuiKey::HostSelectClear);
+    match execute_slash_command(&mut app, "/copy", &auth_store, &bundle, dir.path()) {
+        SlashOutcome::CopyClipboard(t) => {
+            assert!(t.contains("ITEM_01_PAYLOAD"));
+            assert!(t.contains("ITEM_50_PAYLOAD"));
+        }
+        other => panic!("expected CopyClipboard for /copy without selection, got {other:?}"),
+    }
+    match execute_slash_command(&mut app, "/copy all", &auth_store, &bundle, dir.path()) {
+        SlashOutcome::CopyClipboard(t) => {
+            assert!(t.contains("> Generate a long numbered list"));
+            assert!(t.contains("ITEM_50_PAYLOAD"));
+        }
+        other => panic!("expected CopyClipboard for /copy all, got {other:?}"),
+    }
+}
+
+#[test]
+fn tui_row_diffing_status_bar_metrics_and_markdown_word_wrap_work() {
+    use selt_agent::tui::text::render_markdown_lines;
+
+    let dir = TempDir::new("diff-md-status");
+    let mut app = demo_app(dir.path().to_path_buf());
+    app.estimated_context_tokens = 250_000;
+    app.context_window = 1_000_000;
+    for i in 1..=30 {
+        app.entries.push(TranscriptEntry::Assistant {
+            text: format!("Line {i:02} with **bold wrapped phrase** across boundary"),
+        });
+    }
+
+    let mut diff = ScreenDiffState::default();
+    let full = render_frame_diff(&app, 80, 18, &mut diff);
+    assert!(full.contains("ctx 25%"));
+    assert_eq!(full.matches("\r\n").count(), 17);
+
+    // Identical state emits 0 bytes on diff render.
+    let noop = render_frame_diff(&app, 80, 18, &mut diff);
+    assert!(
+        noop.is_empty(),
+        "expected empty diff, got {} bytes",
+        noop.len()
+    );
+
+    // Typing a single character only repaints the changed composer row, not all 18 rows.
+    app.handle_key(TuiKey::Char('a'));
+    let partial = render_frame_diff(&app, 80, 18, &mut diff);
+    assert!(!partial.is_empty());
+    assert!(!partial.contains("\r\n"));
+    assert!(partial.len() < full.len() / 2);
+
+    // Scrolling up surfaces scroll indicator `↑` in status bar.
+    app.handle_key(TuiKey::ScrollUp(5));
+    let scrolled = render_frame(&app, 80, 18);
+    assert!(scrolled.contains("↑5"), "expected ↑5 in status bar");
+
+    // Inline markdown parsed before word-wrapping keeps bold intact without literal `**`.
+    let md_lines = render_markdown_lines("Check **very important bold phrase** here", 20);
+    assert!(md_lines.len() >= 2);
+    for l in &md_lines {
+        assert!(!l.contains("**"), "raw ** leaked into wrapped line: {l:?}");
+    }
+
+    // Markdown file links (including inside tables and wrapped across lines) become OSC 8 file links.
+    let table_md = "| [Plan de la Fase 1](docs/seo/01-base-tecnica.md) | Avance |\n\
+                    | [`README.md`](docs/seo/README.md#fase-1) | `src/main.rs:42` |\n\
+                    | [mail](mailto:hi@example.com) | [anchor](#top) |";
+    let rendered = render_markdown_lines(table_md, 24);
+    let joined = rendered.join("\n");
+    assert!(
+        joined.contains("file://selt.local/?target=docs%2Fseo%2F01-base-tecnica.md"),
+        "expected OSC 8 file link for relative markdown link: {joined:?}"
+    );
+    assert!(
+        !joined.contains("[Plan de la Fase 1]("),
+        "raw markdown link syntax should not leak: {joined:?}"
+    );
+    assert!(
+        joined.contains("file://selt.local/?target=docs%2Fseo%2FREADME.md%23fase-1"),
+        "expected OSC 8 file link with heading fragment: {joined:?}"
+    );
+    assert!(
+        joined.contains("file://selt.local/?target=src%2Fmain.rs%3A42"),
+        "expected OSC 8 file link for inline-code file path: {joined:?}"
+    );
+    assert!(
+        !joined.contains("mailto%3A"),
+        "non-file schemes must not become selt file links: {joined:?}"
+    );
+    assert!(
+        !joined.contains("target=%23top"),
+        "pure heading anchors must not become selt file links: {joined:?}"
+    );
+
+    // Bold spanning wrapped lines and links nested inside `**...**` render cleanly without raw `**` or `[...](...)`.
+    let nested_md = "**Con esos datos podremos tomar decisiones basadas en las búsquedas reales de Xalli**, y entra en **[Google Search Console — Xalli](https://search.google.com/search-console?resource_id=sc-domain%3Axalli.app)** o **[Plan](docs/seo/01-base-tecnica.md)**.";
+    let nested_lines = render_markdown_lines(nested_md, 60);
+    let nested_joined = nested_lines.join("\n");
+    assert!(nested_lines.len() >= 3);
+    assert!(
+        !nested_joined.contains("**"),
+        "raw ** leaked into wrapped bold: {nested_joined:?}"
+    );
+    assert!(
+        !nested_joined.contains("](https://") && !nested_joined.contains("](docs/"),
+        "raw markdown link leaked inside bold: {nested_joined:?}"
+    );
+    assert!(
+        nested_joined
+            .contains("https://search.google.com/search-console?resource_id=sc-domain%3Axalli.app"),
+        "expected OSC 8 web link inside bold: {nested_joined:?}"
+    );
+    assert!(
+        nested_joined.contains("file://selt.local/?target=docs%2Fseo%2F01-base-tecnica.md"),
+        "expected OSC 8 file link inside bold: {nested_joined:?}"
+    );
+}
+
+#[test]
+fn file_picker_quotes_special_paths_and_preserves_mid_line_cursor() {
+    let dir = TempDir::new("at-picker");
+    fs::create_dir_all(dir.path().join("docs")).unwrap();
+    fs::write(dir.path().join("docs/Informe anual.csv"), "a,b\n1,2\n").unwrap();
+    fs::write(dir.path().join("docs/foo@bar.txt"), "at\n").unwrap();
+
+    let mut app = demo_app(dir.path().to_path_buf());
+    app.composer = "revisa @Inf porfa".to_string();
+    app.cursor_chars = "revisa @Inf".chars().count();
+
+    // Accepting mid-line @file completion avoids double spaces and lands cursor right before `porfa`.
+    let action = app.handle_key(TuiKey::Tab);
+    assert_eq!(action, TuiAction::None);
+    assert_eq!(app.composer, "revisa @'docs/Informe anual.csv' porfa");
+    assert_eq!(
+        app.cursor_chars,
+        "revisa @'docs/Informe anual.csv' ".chars().count()
+    );
+
+    // Filenames containing `@` are also quoted and parenthesized `(@...` triggers the picker.
+    app.composer = "(@foo)".to_string();
+    app.cursor_chars = "(@foo".chars().count();
+    let action2 = app.handle_key(TuiKey::Enter);
+    assert_eq!(action2, TuiAction::None);
+    assert_eq!(app.composer, "(@'docs/foo@bar.txt' )");
+    assert_eq!(app.cursor_chars, "(@'docs/foo@bar.txt' ".chars().count());
 }

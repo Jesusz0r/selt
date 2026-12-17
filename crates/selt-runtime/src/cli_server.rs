@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader, Read as _, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 #[cfg(unix)]
+use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -233,11 +235,78 @@ pub(crate) fn reap_stale_unix_sockets(dir: &Path, prefix: &str) {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn create_cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array of `c_int`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: Both descriptors were just created by `pipe`; set `FD_CLOEXEC` so child
+    // processes never inherit our internal wake pipe, then wrap in `OwnedFd`.
+    unsafe {
+        libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+        Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
+    }
+}
+
+/// Block with zero idle wakeups until either `listener` has a pending connection (`Ok(true)`)
+/// or `wake_read` signals shutdown (`Ok(false)`). `listener` remains blocking so accepted
+/// sockets on macOS never inherit `O_NONBLOCK`.
+#[cfg(unix)]
+pub(crate) fn wait_for_accept_or_shutdown(
+    listener: &UnixListener,
+    wake_read: &OwnedFd,
+    stop: &AtomicBool,
+) -> bool {
+    let mut pfds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    while !stop.load(Ordering::Acquire) {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        // SAFETY: `pfds` points to 2 valid `pollfd` entries for live descriptors.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if stop.load(Ordering::Acquire)
+            || (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
+        {
+            return false;
+        }
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            return true;
+        }
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return false;
+        }
+    }
+    false
+}
+
 pub struct CliControlServer {
     socket_path: PathBuf,
     discovery_path: Option<PathBuf>,
     token: String,
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_write: Option<OwnedFd>,
     inbox: Arc<Mutex<Vec<PendingCliCommand>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -258,9 +327,6 @@ impl CliControlServer {
         let listener = UnixListener::bind(&socket_path)
             .map_err(|e| format!("Failed to bind CLI control socket: {e}"))?;
         let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("Failed to set CLI socket nonblocking: {e}"))?;
 
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let discovery_path = discovery_dir.map(|dir| {
@@ -277,6 +343,8 @@ impl CliControlServer {
             p
         });
 
+        let (wake_read, wake_write) =
+            create_cloexec_pipe().map_err(|e| format!("Failed to create CLI wake pipe: {e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let inbox: Arc<Mutex<Vec<PendingCliCommand>>> = Arc::new(Mutex::new(Vec::new()));
         let stop_bg = Arc::clone(&stop);
@@ -286,20 +354,22 @@ impl CliControlServer {
         let thread = thread::Builder::new()
             .name("selt-cli-control".to_string())
             .spawn(move || {
-                while !stop_bg.load(Ordering::Relaxed) {
+                while wait_for_accept_or_shutdown(&listener, &wake_read, &stop_bg) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
                             let tok_c = tok_bg.clone();
                             let inbox_c = Arc::clone(&inbox_bg);
                             let waker_c = waker.clone();
-                            thread::spawn(move || {
-                                handle_cli_client(stream, &tok_c, &inbox_c, waker_c.as_ref());
-                            });
+                            let _ = thread::Builder::new()
+                                .name("selt-cli-client".to_string())
+                                .spawn(move || {
+                                    handle_cli_client(stream, &tok_c, &inbox_c, waker_c.as_ref());
+                                });
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(15));
-                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -311,6 +381,7 @@ impl CliControlServer {
             discovery_path,
             token,
             stop,
+            wake_write: Some(wake_write),
             inbox,
             thread: Some(thread),
         })
@@ -343,12 +414,19 @@ impl CliControlServer {
 
 impl Drop for CliControlServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake_write.take();
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
         let _ = fs::remove_file(&self.socket_path);
-        if let Some(ref disc) = self.discovery_path {
+        if let Some(ref disc) = self.discovery_path
+            && let Ok(raw) = fs::read_to_string(disc)
+            && let Ok(parsed) = serde_json::from_str::<CliDiscoveryFile>(&raw)
+            && parsed.socket_path == self.socket_path.to_string_lossy()
+            && constant_time_eq(parsed.token.as_bytes(), self.token.as_bytes())
+        {
             let _ = fs::remove_file(disc);
         }
     }
@@ -420,6 +498,17 @@ fn handle_cli_client(
             && env.command.get("wait").and_then(Value::as_bool) == Some(true));
     let timeout = if is_long_wait {
         HANDOFF_CLI_TIMEOUT
+    } else if env.command.get("type").and_then(Value::as_str) == Some("secret")
+        && env.command.get("action").and_then(Value::as_str) == Some("exec")
+    {
+        let secs = env
+            .command
+            .get("timeoutS")
+            .or_else(|| env.command.get("timeout_s"))
+            .and_then(Value::as_u64)
+            .unwrap_or(60)
+            .clamp(1, 300);
+        Duration::from_secs(secs + 15)
     } else {
         DEFAULT_CLI_TIMEOUT
     };
@@ -703,6 +792,29 @@ mod tests {
         assert!(parse_cli_subcommand(&["--snap".into(), "/tmp/a.png".into()]).is_none());
 
         drop(srv);
+        assert!(!cli_discovery_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_server_drop_preserves_newer_discovery_file() {
+        let dir = std::env::temp_dir().join(format!("selt-cli-disc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let sock1 = PathBuf::from(format!("/tmp/selt-cli-ut-1-{}.sock", std::process::id()));
+        let sock2 = PathBuf::from(format!("/tmp/selt-cli-ut-2-{}.sock", std::process::id()));
+
+        let srv1 = CliControlServer::bind(sock1, Some(&dir), None).unwrap();
+        let srv2 = CliControlServer::bind(sock2.clone(), Some(&dir), None).unwrap();
+
+        // Dropping the older server must NOT unlink the newer server's cli-control.json.
+        drop(srv1);
+        let (disc_sock, disc_tok) =
+            discover_cli_control(Some(&dir)).expect("newer discovery file must remain intact");
+        assert_eq!(disc_sock, sock2);
+        assert_eq!(disc_tok, srv2.token());
+
+        // Dropping the owning server unlinks its own cli-control.json.
+        drop(srv2);
         assert!(!cli_discovery_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
