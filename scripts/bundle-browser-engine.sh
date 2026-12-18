@@ -54,7 +54,7 @@ VERSION="$(awk '
         exit
     }
 ' FS='=' Cargo.toml)"
-VERSION="${VERSION:-0.3.3}"
+VERSION="${VERSION:-0.3.4}"
 
 build_args=(build)
 [[ -n "$OFFLINE_FLAG" ]] && build_args+=("$OFFLINE_FLAG")
