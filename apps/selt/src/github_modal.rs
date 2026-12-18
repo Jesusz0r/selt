@@ -459,6 +459,9 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
             .h_full()
             .center()
             .fill(p.bg.alpha(0.65))
-            .child(card.modal_tx(true, |s: &mut AppState, _| s.close_github_modal())),
+            .child(
+                card.modal_tx(true, |s: &mut AppState, _| s.close_github_modal())
+                    .modal_scope("app-modal-host"),
+            ),
     )
 }

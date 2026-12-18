@@ -100,6 +100,7 @@ fn plan_sidecar_extraction_merges_github_tasks_and_enforces_review_and_batch_dis
             generation: 1,
             kind: SidecarEventKind::AgentSettled {
                 outcome: Some("success".into()),
+                critical_class: None,
             },
         });
     });
@@ -448,18 +449,23 @@ fn subagent_spawn_inherits_parent_terminal_always_permissions_and_project_rules_
 
     use selt_runtime::subagent_host::{SubagentHost, SubagentHostConfig};
     use selt_shared::permissions::AgentPermissionMode;
-    use selt_shared::subagent_wire::{SubagentTaskFile, write_subagent_task_file};
+    use selt_shared::subagent_wire::{
+        SUBAGENT_RESULT_PREFIX, SubagentOutcome, SubagentTaskFile, write_subagent_task_file,
+    };
 
     let data_dir = temp_dir("subagent-perm-inherit-data");
     let proj_dir = temp_dir("subagent-perm-inherit-proj");
     fs::write(proj_dir.join("README.md"), "# perm inherit\n").unwrap();
 
-    // Fake selt-agent binary that dumps SELT_CORE_APPROVE and SELT_PERMISSIONS_FILE to a file.
+    // Fake selt-agent binary that dumps SELT_CORE_APPROVE and SELT_PERMISSIONS_FILE atomically.
     let env_dump = data_dir.join("child-env.txt");
+    let env_tmp = data_dir.join("child-env.txt.tmp");
     let mock_bin = data_dir.join("mock-selt-agent.sh");
     let script = format!(
-        "#!/bin/sh\nprintf 'APPROVE=%s\\nPERMS=%s\\n' \"$SELT_CORE_APPROVE\" \"$SELT_PERMISSIONS_FILE\" > '{}'\nprintf '__SELT_SUBAGENT_RESULT__{{\"ok\":true,\"result\":\"done\"}}\\n'\n",
-        env_dump.display()
+        "#!/bin/sh\nprintf 'APPROVE=%s\\nPERMS=%s\\n' \"$SELT_CORE_APPROVE\" \"$SELT_PERMISSIONS_FILE\" > '{}' && mv '{}' '{}'\nprintf '{SUBAGENT_RESULT_PREFIX}{{\"ok\":true,\"result\":\"done\"}}\\n'\n",
+        env_tmp.display(),
+        env_tmp.display(),
+        env_dump.display(),
     );
     fs::write(&mock_bin, script).unwrap();
     let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
@@ -470,7 +476,10 @@ fn subagent_spawn_inherits_parent_terminal_always_permissions_and_project_rules_
     // Global default stays Ask — only the parent terminal was upgraded to Always!
     state.prefs.default_permissions = AgentPermissionMode::Ask;
     state.open_project_dir(&proj_dir).unwrap();
-    let tid = state.terminals.spawn_shell(proj_dir.clone()).unwrap();
+    let tid = state.terminals.seed_demo_tab("agent", b"ready\r\n");
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+        tab.cwd = proj_dir.clone();
+    }
     state.plan_board_ui.subagent_host = SubagentHost::new(SubagentHostConfig::new(mock_bin));
 
     // Parent terminal emits agent_settings with permissions: "always".
@@ -517,14 +526,16 @@ fn subagent_spawn_inherits_parent_terminal_always_permissions_and_project_rules_
         },
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !env_dump.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "mock subagent did not write env dump in time"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let res = state
+        .plan_board_ui
+        .subagent_host
+        .wait_for_run(&tid, "bg-1", &events_dir, Duration::from_secs(10))
+        .expect("mock subagent did not settle in time");
+    assert_eq!(
+        res.outcome,
+        SubagentOutcome::Settled,
+        "expected mock subagent to settle cleanly, got: {res:?}"
+    );
     let dumped = fs::read_to_string(&env_dump).unwrap();
     assert!(
         dumped.contains("APPROVE=all"),
@@ -548,15 +559,20 @@ fn subagent_spawn_works_in_general_workspace_without_open_project() {
     use std::os::unix::fs::PermissionsExt as _;
 
     use selt_runtime::subagent_host::{SubagentHost, SubagentHostConfig};
-    use selt_shared::subagent_wire::{SubagentTaskFile, write_subagent_task_file};
+    use selt_shared::subagent_wire::{
+        SUBAGENT_RESULT_PREFIX, SubagentOutcome, SubagentTaskFile, write_subagent_task_file,
+    };
 
     let data_dir = temp_dir("subagent-general-ws-data");
     let work_dir = temp_dir("subagent-general-ws-cwd");
     let env_dump = data_dir.join("general-child-env.txt");
+    let env_tmp = data_dir.join("general-child-env.txt.tmp");
     let mock_bin = data_dir.join("mock-selt-agent-general.sh");
     let script = format!(
-        "#!/bin/sh\nprintf 'CWD=%s\\nAPPROVE=%s\\n' \"$PWD\" \"$SELT_CORE_APPROVE\" > '{}'\nprintf '__SELT_SUBAGENT_RESULT__{{\"ok\":true,\"result\":\"ok\"}}\\n'\n",
-        env_dump.display()
+        "#!/bin/sh\nprintf 'CWD=%s\\nAPPROVE=%s\\n' \"$PWD\" \"$SELT_CORE_APPROVE\" > '{}' && mv '{}' '{}'\nprintf '{SUBAGENT_RESULT_PREFIX}{{\"ok\":true,\"result\":\"ok\"}}\\n'\n",
+        env_tmp.display(),
+        env_tmp.display(),
+        env_dump.display(),
     );
     fs::write(&mock_bin, script).unwrap();
     let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
@@ -566,7 +582,10 @@ fn subagent_spawn_works_in_general_workspace_without_open_project() {
     // No project opened: stays in General workspace (__general__), with terminal cwd = work_dir.
     let mut state = AppState::with_data_dir(data_dir.clone());
     assert!(state.active_root().is_none());
-    let tid = state.terminals.spawn_shell(work_dir.clone()).unwrap();
+    let tid = state.terminals.seed_demo_tab("agent", b"ready\r\n");
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+        tab.cwd = work_dir.clone();
+    }
     state.plan_board_ui.subagent_host = SubagentHost::new(SubagentHostConfig::new(mock_bin));
     state.terminals.activity.apply_sidecar_event(&SidecarEvent {
         terminal_id: tid.clone(),
@@ -602,7 +621,7 @@ fn subagent_spawn_works_in_general_workspace_without_open_project() {
     let task_path = write_subagent_task_file(&events_dir, &task).unwrap();
 
     state.handle_sidecar_workflow_event(&SidecarEvent {
-        terminal_id: tid,
+        terminal_id: tid.clone(),
         generation: 1,
         kind: SidecarEventKind::SubagentSpawn {
             run_id: "bg-1".into(),
@@ -611,15 +630,23 @@ fn subagent_spawn_works_in_general_workspace_without_open_project() {
         },
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !env_dump.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "general workspace subagent did not spawn or write env dump in time"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let res = state
+        .plan_board_ui
+        .subagent_host
+        .wait_for_run(&tid, "bg-1", &events_dir, Duration::from_secs(10))
+        .expect("general workspace subagent did not settle in time");
+    assert_eq!(
+        res.outcome,
+        SubagentOutcome::Settled,
+        "expected general workspace subagent to settle cleanly, got: {res:?}"
+    );
     let dumped = fs::read_to_string(&env_dump).unwrap();
+    let canon_work_dir = fs::canonicalize(&work_dir).unwrap();
+    assert!(
+        dumped.contains(&format!("CWD={}", canon_work_dir.display())),
+        "expected subagent cwd {}, got: {dumped}",
+        canon_work_dir.display()
+    );
     assert!(
         dumped.contains("APPROVE=all"),
         "expected subagent to run in General workspace with inherited always mode, got: {dumped}"

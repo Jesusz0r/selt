@@ -1,13 +1,15 @@
 //! Worldlines Challenge bar, Evidence profile selector, 6-adapter Verdict Card,
 //! and clickable per-file diff preview.
 
-use std::collections::BTreeSet;
 use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::app::AppState;
+use crate::notifications::ToastTone;
+use crate::review_panel::{ButtonStyle, action_pill, action_pill_sized, panel_close_btn};
+use crate::theme::SeltPalette;
+use crate::worldlines_panel::WorldlineBgOutcome;
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Align, El, TextEdit, col, row, spacer, text, text_input};
-use selt_runtime::session_retention::RetentionPolicy;
 use selt_runtime::verify::benchmark_config_from_pkg_text;
 use selt_runtime::worldline_evidence::{
     CandidateEvidence, EvidenceEvalOptions, EvidenceHomeStore, EvidenceProfile, EvidenceVerdict,
@@ -15,14 +17,6 @@ use selt_runtime::worldline_evidence::{
 };
 use selt_runtime::worldlines::{WorldlineLabel, WorldlineManager};
 use selt_shared::review_hunk::compute_review_hunks;
-use selt_terminal::state::TerminalTabKind;
-
-use crate::app::AppState;
-use crate::bg_ops::AsyncSearchHub;
-use crate::notifications::ToastTone;
-use crate::review_panel::{ButtonStyle, action_pill, action_pill_sized, panel_close_btn};
-use crate::theme::SeltPalette;
-use crate::worldlines_panel::WorldlineBgOutcome;
 
 impl AppState {
     pub(crate) fn start_worldline_challenge(&mut self) {
@@ -199,7 +193,7 @@ impl AppState {
                     label.as_str(),
                     dir.display()
                 );
-                self.push_info_toast(msg.clone());
+                self.push_success_toast(msg.clone());
                 self.status_message = Some(msg);
             }
             Err(err) => self.status_message = Some(format!("Bundle export failed: {err}")),
@@ -287,30 +281,6 @@ impl AppState {
         let mut changed = false;
         if !self.worldlines_ui.recovery_notified {
             self.worldlines_ui.recovery_notified = true;
-            let sroot = self.sessions_root_for_active_project();
-            if sroot.is_dir() && self.bg_wake.is_some() {
-                let active_ids: BTreeSet<String> = self
-                    .terminals
-                    .tabs
-                    .iter()
-                    .filter_map(|t| match &t.kind {
-                        TerminalTabKind::Agent { session_id, .. } => session_id.clone(),
-                        _ => None,
-                    })
-                    .collect();
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let rx = AsyncSearchHub::dispatch_retention_prune(
-                    sroot,
-                    active_ids,
-                    RetentionPolicy::default(),
-                    now,
-                    self.bg_wake.clone(),
-                );
-                self.worldlines_ui.bg_retention_rx = Some(rx);
-            }
             for rep in self.worldlines.take_recovery_reports() {
                 if rep.action == "rolled-back" {
                     self.push_toast(

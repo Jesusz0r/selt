@@ -18,7 +18,7 @@ use crate::explorer_kbd::ExplorerKbdState;
 use crate::theme::SeltPalette;
 
 pub(crate) use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
-const DRAFT_DEBOUNCE_MS: u64 = 300;
+const DRAFT_DEBOUNCE_MS: u64 = 1500;
 
 pub(crate) struct ProjectUiState {
     pub(crate) show_explorer: bool,
@@ -997,7 +997,10 @@ pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Optio
             .h_full()
             .center()
             .fill(p.bg.alpha(0.65))
-            .child(card.modal_tx(true, |s: &mut AppState, _| s.pending_unsaved = None)),
+            .child(
+                card.modal_tx(true, |s: &mut AppState, _| s.pending_unsaved = None)
+                    .modal_scope("app-modal-host"),
+            ),
     )
 }
 

@@ -23,6 +23,65 @@ fn pending_profile_shutdowns() -> &'static Mutex<HashMap<PathBuf, ShutdownSignal
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn active_profile_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mark_profile_active(dir: &Path) {
+    if let Ok(mut map) = active_profile_counts().lock() {
+        *map.entry(dir.to_path_buf()).or_insert(0) += 1;
+    }
+}
+
+fn unmark_profile_active(dir: &Path) {
+    if let Ok(mut map) = active_profile_counts().lock()
+        && let Some(count) = map.get_mut(dir)
+    {
+        if *count <= 1 {
+            map.remove(dir);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+/// Process-wide per-profile mutex serializing sidecar spawn against background cache pruning.
+pub(crate) fn profile_cache_lock(cache_dir: &Path) -> Arc<Mutex<()>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(cache_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+/// Returns `true` when this process currently owns an active sidecar or a pending
+/// reaper shutdown barrier for `cache_dir`.
+pub(crate) fn is_profile_active_or_stopping(cache_dir: &Path) -> bool {
+    let active = active_profile_counts()
+        .lock()
+        .is_ok_and(|m| m.get(cache_dir).copied().unwrap_or(0) > 0);
+    if active {
+        return true;
+    }
+    pending_profile_shutdowns()
+        .lock()
+        .is_ok_and(|m| m.contains_key(cache_dir))
+}
+
+struct ActiveProfileGuard(Option<PathBuf>);
+
+impl Drop for ActiveProfileGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            unmark_profile_active(&dir);
+        }
+    }
+}
+
 fn wait_for_profile_shutdown(cache_dir: Option<&Path>) {
     let Some(dir) = cache_dir else {
         return;
@@ -86,6 +145,13 @@ impl BrowserEngineProcess {
             cmd.env("SELT_PREVIEW_CACHE_DIR", dir);
         }
 
+        let cache_lock = cache_dir.map(profile_cache_lock);
+        let _cache_guard = cache_lock.as_ref().and_then(|l| l.lock().ok());
+        let mut active_guard = ActiveProfileGuard(cache_dir.map(|dir| {
+            mark_profile_active(dir);
+            dir.to_path_buf()
+        }));
+
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to launch {}: {e}", bin.display()))?;
@@ -144,6 +210,7 @@ impl BrowserEngineProcess {
             })
             .map_err(|e| format!("Failed to spawn sidecar reader thread: {e}"))?;
 
+        active_guard.0 = None;
         Ok(Self {
             child: Some(child),
             cache_dir: cache_dir.map(Path::to_path_buf),
@@ -247,6 +314,9 @@ impl Drop for BrowserEngineProcess {
         // Drop sender so the writer thread closes stdin after flushing Shutdown.
         self.stdin_tx.take();
         let Some(mut child) = self.child.take() else {
+            if let Some(dir) = self.cache_dir.take() {
+                unmark_profile_active(&dir);
+            }
             return;
         };
         let writer = self.writer_thread.take();
@@ -259,6 +329,9 @@ impl Drop for BrowserEngineProcess {
             }
             if let Some(h) = reader {
                 let _ = h.join();
+            }
+            if let Some(dir) = self.cache_dir.take() {
+                unmark_profile_active(&dir);
             }
             return;
         }
@@ -281,12 +354,15 @@ impl Drop for BrowserEngineProcess {
                     *done = true;
                 }
                 sig.1.notify_all();
-                if let Some(dir) = dir
+                if let Some(ref dir) = dir
                     && let Ok(mut map) = pending_profile_shutdowns().lock()
-                    && map.get(&dir).is_some_and(|cur| Arc::ptr_eq(cur, &sig))
+                    && map.get(dir).is_some_and(|cur| Arc::ptr_eq(cur, &sig))
                 {
-                    map.remove(&dir);
+                    map.remove(dir);
                 }
+            }
+            if let Some(ref dir) = dir {
+                unmark_profile_active(dir);
             }
         };
 

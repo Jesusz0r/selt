@@ -883,10 +883,12 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
     }
 
     let (emitter_guard, emitter_tx) = EventEmitter::new()?;
+    let fallback_frames_dir = create_private_temp_dir("selt-frames", &CACHE_SEQ)?;
     let idle_init = Instant::now() - Duration::from_secs(5);
     let shared = Arc::new(Mutex::new(SharedState {
         emitter: emitter_tx,
         root_cache_dir: root_cache_dir.clone(),
+        fallback_frames_dir: fallback_frames_dir.clone(),
         sessions: HashMap::new(),
         ephemeral_contexts: HashMap::new(),
         persistent_contexts: HashMap::new(),
@@ -974,6 +976,7 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
     if cleanup_cache_on_exit {
         let _ = std::fs::remove_dir_all(&root_cache_dir);
     }
+    let _ = std::fs::remove_dir_all(&fallback_frames_dir);
     Ok(())
 }
 

@@ -225,8 +225,8 @@ impl AsyncTreeHub {
     }
 }
 
-/// Single FIFO background worker for crash-durable (`fsync`) editor draft saves
-/// so periodic draft debounces never stall the Rune UI thread.
+/// Single FIFO background worker for atomic (no-`fsync`) editor draft saves
+/// so periodic draft debounces never stall the Rune UI thread or amplify SSD writes.
 pub(crate) struct BgDraftWriter {
     tx: mpsc::Sender<DraftJob>,
     err_rx: mpsc::Receiver<String>,
@@ -415,6 +415,7 @@ pub(crate) struct BgPreviewRpcHub {
     rx: Option<mpsc::Receiver<(WebPreviewManager, PreviewRpcCompletion)>>,
     queue: VecDeque<QueuedPreviewRpc>,
     pending_active_project: Option<String>,
+    pending_activate_preview_id: Option<String>,
     pending_closed_projects: Vec<String>,
     pending_canvas_span: Option<[f32; 2]>,
     pending_canvas_resize: Option<(u32, u32, f32)>,
@@ -453,6 +454,18 @@ impl BgPreviewRpcHub {
         }
     }
 
+    pub(crate) fn defer_activate_preview_id(&mut self, preview_id: String) {
+        self.pending_activate_preview_id = Some(preview_id.clone());
+        if let Some(shadow) = self.shadow.as_mut()
+            && let Some(idx) = shadow
+                .sessions
+                .iter()
+                .position(|s| s.state.preview_id == preview_id)
+        {
+            shadow.active = Some(idx);
+        }
+    }
+
     pub(crate) fn defer_canvas_span(&mut self, span: [f32; 2], resize: Option<(u32, u32, f32)>) {
         self.pending_canvas_span = Some(span);
         if let Some(r) = resize {
@@ -469,6 +482,14 @@ impl BgPreviewRpcHub {
         }
         if let Some(project_key) = self.pending_active_project.take() {
             previews.set_active_project(project_key);
+        }
+        if let Some(preview_id) = self.pending_activate_preview_id.take()
+            && let Some(idx) = previews
+                .sessions()
+                .iter()
+                .position(|s| s.state.preview_id == preview_id)
+        {
+            previews.activate_tab(idx);
         }
         if let Some(span) = self.pending_canvas_span.take() {
             previews.set_canvas_span(span);

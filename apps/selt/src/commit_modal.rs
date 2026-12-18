@@ -99,7 +99,7 @@ impl AppState {
             format!("{}\n\n{}", draft.subject, draft.body)
         };
         tx.copy(msg);
-        self.push_info_toast("Commit message copied to clipboard");
+        self.push_success_toast("Commit message copied to clipboard");
     }
 
     pub(crate) fn close_commit_modal(&mut self) {
@@ -312,6 +312,9 @@ pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option
             .h_full()
             .center()
             .fill(p.bg.alpha(0.65))
-            .child(card.modal_tx(true, |s: &mut AppState, _| s.close_commit_modal())),
+            .child(
+                card.modal_tx(true, |s: &mut AppState, _| s.close_commit_modal())
+                    .modal_scope("app-modal-host"),
+            ),
     )
 }

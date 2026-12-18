@@ -1,11 +1,11 @@
-//! Crash-durable per-project unsaved editor drafts.
+//! Best-effort atomic (no-`fsync`) per-project unsaved editor drafts.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::durable_write::atomic_write_no_sync;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -50,7 +50,7 @@ impl DraftStore {
             content: content.to_string(),
         })
         .map_err(io::Error::other)?;
-        durable_atomic_write(&file, payload.as_bytes()).map_err(|e| e.source)
+        atomic_write_no_sync(&file, payload.as_bytes()).map_err(|e| e.source)
     }
 
     pub fn load_drafts(&self, storage_key: &str) -> BTreeMap<String, String> {

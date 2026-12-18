@@ -211,7 +211,7 @@ impl AppState {
                     }
                 }
             }
-            SidecarEventKind::AgentSettled { outcome } => {
+            SidecarEventKind::AgentSettled { outcome, .. } => {
                 self.release_agent_lease(&ev.terminal_id);
                 let clean = outcome.as_deref().unwrap_or("success") == "success";
                 let interrupted = outcome.as_deref() == Some("interrupted");
@@ -269,6 +269,7 @@ impl AppState {
 
     pub(crate) fn poll_block_f_workflows(&mut self) -> bool {
         let mut changed = false;
+        let mut attention_changed = false;
 
         if !self.plan_board_ui.markers_swept {
             self.plan_board_ui.markers_swept = true;
@@ -306,6 +307,7 @@ impl AppState {
                     if next != self.plan_board_ui.pending_approvals {
                         self.plan_board_ui.pending_approvals = next;
                         changed = true;
+                        attention_changed = true;
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -335,6 +337,7 @@ impl AppState {
                     if next != self.plan_board_ui.pending_approvals {
                         self.plan_board_ui.pending_approvals = next;
                         changed = true;
+                        attention_changed = true;
                     }
                 }
             }
@@ -354,6 +357,10 @@ impl AppState {
         }
         if self.poll_scheduled_tasks() {
             changed = true;
+            attention_changed = true;
+        }
+        if attention_changed {
+            self.sync_attention_and_notifications();
         }
 
         if self.poll_worldlines_background() {
@@ -395,38 +402,51 @@ impl AppState {
         fired
     }
 
-    pub(crate) fn decide_subagent_approval(&mut self, idx: usize, approved: bool) {
-        if idx >= self.plan_board_ui.pending_approvals.len() {
-            return;
-        }
-        let req = self.plan_board_ui.pending_approvals.remove(idx);
-        let Some(dir) = self.terminals.events_dir().cloned() else {
-            return;
+    pub(crate) fn decide_subagent_approval_by_id(
+        &mut self,
+        request_id: &str,
+        approved: bool,
+    ) -> bool {
+        let Some(idx) = self
+            .plan_board_ui
+            .pending_approvals
+            .iter()
+            .position(|r| r.request_id == request_id)
+        else {
+            return false;
         };
-        match write_approval_response(
-            &dir,
-            &req.parent_terminal_id,
-            &req.run_id,
-            &req.request_id,
-            approved,
-        ) {
-            Ok(()) => {
-                let verb = if approved { "Approved" } else { "Denied" };
-                let cmd_preview: String = req.command.chars().take(72).collect();
-                let suffix = if req.command.chars().count() > 72 {
-                    "…"
-                } else {
-                    ""
-                };
-                self.status_message = Some(format!(
-                    "{verb} subagent {} command: {cmd_preview}{suffix}",
-                    req.run_id
-                ));
-            }
-            Err(err) => {
-                self.status_message = Some(format!("Approval relay failed: {err}"));
+        let req = self.plan_board_ui.pending_approvals.remove(idx);
+        if self.plan_board_ui.selected_approval_request_id.as_deref() == Some(request_id) {
+            self.plan_board_ui.selected_approval_request_id = None;
+        }
+        if let Some(dir) = self.terminals.events_dir().cloned() {
+            match write_approval_response(
+                &dir,
+                &req.parent_terminal_id,
+                &req.run_id,
+                &req.request_id,
+                approved,
+            ) {
+                Ok(()) => {
+                    let verb = if approved { "Approved" } else { "Denied" };
+                    let cmd_preview: String = req.command.chars().take(72).collect();
+                    let suffix = if req.command.chars().count() > 72 {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    self.status_message = Some(format!(
+                        "{verb} subagent {} command: {cmd_preview}{suffix}",
+                        req.run_id
+                    ));
+                }
+                Err(err) => {
+                    self.status_message = Some(format!("Approval relay failed: {err}"));
+                }
             }
         }
+        self.sync_attention_and_notifications();
+        true
     }
 
     pub(crate) fn finalize_plan_after_verify(&mut self, terminal_id: &str) {

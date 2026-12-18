@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::durable_write::{atomic_write_no_sync, durable_atomic_write};
 use selt_shared::preferences::{
     AppPreferences, default_app_preferences, normalize_app_preferences,
 };
@@ -75,7 +75,7 @@ pub fn save_layout_state(data_dir: &Path, layout: &LayoutState) -> io::Result<()
     fs::create_dir_all(data_dir)?;
     let path = data_dir.join("layout.json");
     let json = serde_json::to_string_pretty(layout).map_err(io::Error::other)?;
-    durable_atomic_write(&path, format!("{json}\n").as_bytes()).map_err(|e| e.source)
+    atomic_write_no_sync(&path, format!("{json}\n").as_bytes()).map_err(|e| e.source)
 }
 
 #[cfg(test)]

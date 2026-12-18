@@ -2,7 +2,7 @@
 //! native app auto-updater.
 
 use rune::Tx;
-use selt_runtime::app_update::AppUpdateState;
+use selt_runtime::app_update::{AppUpdateErrorPhase, AppUpdateState};
 use selt_runtime::lsp::LspManager;
 use selt_runtime::preview::WebPreviewManager;
 
@@ -22,34 +22,46 @@ impl AppState {
         match &next {
             AppUpdateState::Ready { version } => {
                 self.manual_update_check_pending = false;
+                self.show_update_check_error_pill = false;
                 if self.notified_update_ready_version.as_deref() != Some(version.as_str()) {
                     self.notified_update_ready_version = Some(version.clone());
                     self.push_toast(
-                        ToastTone::Info,
+                        ToastTone::Success,
                         format!(
-                            "Selt v{version} is ready — click Update in the top bar to restart"
+                            "Selt v{version} is ready — click Update in the status bar to restart"
                         ),
                     );
                 }
             }
             AppUpdateState::Current => {
+                self.show_update_check_error_pill = false;
                 if self.manual_update_check_pending {
                     self.manual_update_check_pending = false;
                     let msg = format!("Selt v{} is up to date", self.app_updater.current_version());
-                    self.push_toast(ToastTone::Info, msg.clone());
+                    self.push_toast(ToastTone::Success, msg.clone());
                     self.status_message = Some(msg);
                 }
             }
-            AppUpdateState::Error { message } => {
-                if self.manual_update_check_pending {
-                    self.manual_update_check_pending = false;
-                    let msg = format!("Update check failed: {message}");
-                    self.push_toast(ToastTone::Warning, msg.clone());
+            AppUpdateState::Error { phase, message } => {
+                let is_manual = std::mem::take(&mut self.manual_update_check_pending);
+                let is_stage = *phase == AppUpdateErrorPhase::Stage;
+                if is_manual || is_stage {
+                    self.show_update_check_error_pill = true;
+                    let prefix = if is_stage {
+                        "Update failed"
+                    } else {
+                        "Update check failed"
+                    };
+                    let msg = format!("{prefix}: {message}");
+                    self.push_toast(ToastTone::Error, msg.clone());
                     self.status_message = Some(msg);
+                } else {
+                    self.show_update_check_error_pill = false;
                 }
             }
             AppUpdateState::Available { .. } | AppUpdateState::Downloading { .. } => {
                 self.manual_update_check_pending = false;
+                self.show_update_check_error_pill = false;
             }
             AppUpdateState::Disabled | AppUpdateState::Checking => {}
         }
@@ -57,13 +69,13 @@ impl AppState {
     }
 
     pub(crate) fn check_for_updates_command(&mut self) {
-        self.app_update_state = self.app_updater.state();
+        self.poll_app_update();
         match self.app_update_state.clone() {
             AppUpdateState::Ready { version } => {
-                let msg = format!(
-                    "Selt v{version} is ready to install — click Update in the top bar to restart"
-                );
-                self.push_toast(ToastTone::Info, msg.clone());
+                self.notified_update_ready_version = Some(version.clone());
+                let msg =
+                    format!("Selt v{version} is ready — click Update in the status bar to restart");
+                self.push_toast(ToastTone::Success, msg.clone());
                 self.status_message = Some(msg);
                 return;
             }
@@ -94,13 +106,14 @@ impl AppState {
             }
             Err(err) => {
                 self.manual_update_check_pending = false;
-                self.push_toast(ToastTone::Warning, err.clone());
+                self.push_toast(ToastTone::Error, err.clone());
                 self.status_message = Some(err);
             }
         }
     }
 
     pub(crate) fn handle_app_update_pill_press(&mut self, tx: &mut Tx) {
+        self.poll_app_update();
         match self.app_update_state.clone() {
             AppUpdateState::Ready { .. } => {
                 self.request_install_app_update(tx);
@@ -114,19 +127,18 @@ impl AppState {
                     format!("Downloading Selt v{version} ({percent}%)…"),
                 );
             }
-            AppUpdateState::Error { message } => {
-                self.push_toast(ToastTone::Warning, format!("Update failed: {message}"));
-                match self.app_updater.check_now() {
-                    Ok(()) => {
-                        self.manual_update_check_pending = true;
-                        self.app_update_state = self.app_updater.state();
-                    }
-                    Err(err) => {
-                        self.manual_update_check_pending = false;
-                        self.status_message = Some(err);
-                    }
+            AppUpdateState::Error { .. } => match self.app_updater.check_now() {
+                Ok(()) => {
+                    self.manual_update_check_pending = true;
+                    self.app_update_state = self.app_updater.state();
+                    self.push_toast(ToastTone::Info, "Retrying Selt update…");
                 }
-            }
+                Err(err) => {
+                    self.manual_update_check_pending = false;
+                    self.push_toast(ToastTone::Error, err.clone());
+                    self.status_message = Some(err);
+                }
+            },
             _ => {
                 self.check_for_updates_command();
             }
@@ -153,7 +165,7 @@ impl AppState {
             }
             Err(err) => {
                 self.app_update_state = self.app_updater.state();
-                self.push_toast(ToastTone::Warning, err.clone());
+                self.push_toast(ToastTone::Error, err.clone());
                 self.status_message = Some(err);
             }
         }
@@ -180,6 +192,24 @@ impl AppState {
         }
         // Replace preview manager so `BrowserEngineProcess::drop` tears down the CEF sidecar now.
         self.previews = WebPreviewManager::new(None);
+        // Release cross-process session retention claims before clearing tabs.
+        let claims: Vec<_> = self
+            .terminals
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                selt_terminal::state::TerminalTabKind::Agent {
+                    session_id: Some(sid),
+                    session_file,
+                } => self
+                    .session_claim_root(session_file.as_deref())
+                    .map(|root| (root, sid.clone())),
+                _ => None,
+            })
+            .collect();
+        for (root, sid) in claims {
+            selt_runtime::session_retention::SessionRetentionOwner::new(root).release_claim(&sid);
+        }
         // Clear terminal tabs so every `PtySession::drop` kills its child process group now.
         self.terminals.tabs.clear();
         self.terminals.active = None;
@@ -202,14 +232,20 @@ pub(crate) fn app_update_status_summary(state: &AppUpdateState) -> String {
         AppUpdateState::Ready { version } => {
             format!("Selt v{version} is downloaded and ready — restart to apply.")
         }
-        AppUpdateState::Error { message } => format!("Update failed: {message}"),
+        AppUpdateState::Error { phase, message } => {
+            let prefix = match phase {
+                AppUpdateErrorPhase::Check => "Update check failed",
+                AppUpdateErrorPhase::Stage => "Update failed",
+            };
+            format!("{prefix}: {message}")
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use rune::{Env, Runtime};
-    use selt_runtime::app_update::AppUpdateState;
+    use selt_runtime::app_update::{AppUpdateErrorPhase, AppUpdateState};
     use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 
     use crate::app::AppState;
@@ -338,15 +374,41 @@ mod tests {
         state.stacked_toasts.clear();
         state.manual_update_check_pending = true;
         state.apply_app_update_transition(AppUpdateState::Error {
+            phase: AppUpdateErrorPhase::Check,
             message: "network down".into(),
         });
         assert!(!state.manual_update_check_pending);
-        assert!(
-            state
-                .stacked_toasts
-                .iter()
-                .any(|t| t.message.contains("network down"))
-        );
+        assert!(state.show_update_check_error_pill);
+        assert!(state.stacked_toasts.iter().any(|t| {
+            t.tone == crate::notifications::ToastTone::Error && t.message.contains("network down")
+        }));
+
+        // Background download/verification failure surfaces immediately even without a manual check.
+        state.stacked_toasts.clear();
+        state.manual_update_check_pending = false;
+        state.app_update_state = AppUpdateState::Downloading {
+            version: "0.3.2".into(),
+            percent: 100,
+        };
+        state.apply_app_update_transition(AppUpdateState::Error {
+            phase: AppUpdateErrorPhase::Stage,
+            message: "signature mismatch".into(),
+        });
+        assert!(state.stacked_toasts.iter().any(|t| {
+            t.tone == crate::notifications::ToastTone::Error
+                && t.message.contains("Update failed: signature mismatch")
+        }));
+
+        // Silent background check failure does not spam toasts or show the footer pill.
+        state.stacked_toasts.clear();
+        state.manual_update_check_pending = false;
+        state.app_update_state = AppUpdateState::Checking;
+        state.apply_app_update_transition(AppUpdateState::Error {
+            phase: AppUpdateErrorPhase::Check,
+            message: "offline".into(),
+        });
+        assert!(state.stacked_toasts.is_empty());
+        assert!(!state.show_update_check_error_pill);
 
         state.stacked_toasts.clear();
         state.apply_app_update_transition(AppUpdateState::Ready {
@@ -355,12 +417,41 @@ mod tests {
         state.apply_app_update_transition(AppUpdateState::Ready {
             version: "0.3.1".into(),
         });
-        let ready_toasts = state
+        let ready_toasts: Vec<_> = state
             .stacked_toasts
             .iter()
             .filter(|t| t.message.contains("0.3.1 is ready"))
-            .count();
-        assert_eq!(ready_toasts, 1);
+            .collect();
+        assert_eq!(ready_toasts.len(), 1);
+        assert_eq!(
+            ready_toasts[0].tone,
+            crate::notifications::ToastTone::Success
+        );
+        assert!(
+            ready_toasts[0].message.contains("status bar"),
+            "ready toast should reference status bar, got: {}",
+            ready_toasts[0].message
+        );
+        assert!(!ready_toasts[0].message.contains("top bar"));
+
+        // Clicking the Error footer pill must NOT re-emit the stale "Update failed" toast.
+        let mut rt = test_runtime_with(state);
+        rt.update(|s, _| {
+            s.stacked_toasts.clear();
+            s.app_update_state = AppUpdateState::Error {
+                phase: AppUpdateErrorPhase::Stage,
+                message: "stale prior failure".into(),
+            };
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("status-app-update-pill");
+        assert!(
+            !rt.state
+                .stacked_toasts
+                .iter()
+                .any(|t| t.message.contains("stale prior failure")),
+            "clicking Retry update must not echo the stale prior error"
+        );
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -524,6 +615,41 @@ mod tests {
             omnibar_rect[0] + omnibar_rect[2],
             att_rect[0]
         );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn background_check_error_hides_footer_pill_while_stage_error_shows_it() {
+        let data_dir = temp_dir("app-update-phase-pill");
+        let mut rt = test_runtime_with(AppState::with_data_dir(data_dir.clone()));
+
+        // Silent background check error -> pill stays hidden.
+        rt.update(|s, _| {
+            s.manual_update_check_pending = false;
+            s.apply_app_update_transition(AppUpdateState::Error {
+                phase: AppUpdateErrorPhase::Check,
+                message: "offline".into(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("status-app-update-pill").is_none());
+
+        // Stage error -> pill appears and toast is emitted even without manual check.
+        rt.update(|s, _| {
+            s.apply_app_update_transition(AppUpdateState::Error {
+                phase: AppUpdateErrorPhase::Stage,
+                message: "SHA-256 mismatch".into(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("status-app-update-pill").is_some());
+        assert!(
+            rt.state
+                .stacked_toasts
+                .iter()
+                .any(|t| t.message.contains("Update failed: SHA-256 mismatch"))
+        );
+
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

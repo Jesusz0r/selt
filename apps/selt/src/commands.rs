@@ -213,7 +213,21 @@ impl AppState {
     }
 
     pub(crate) fn close_terminal_tab_by_index(&mut self, idx: usize) {
-        if let Some(tid) = self.terminals.tabs.get(idx).map(|t| t.id.clone()) {
+        if let Some(tab) = self.terminals.tabs.get(idx) {
+            let tid = tab.id.clone();
+            let claim_info = match &tab.kind {
+                selt_terminal::state::TerminalTabKind::Agent {
+                    session_id: Some(sid),
+                    session_file,
+                } => self
+                    .session_claim_root(session_file.as_deref())
+                    .map(|root| (root, sid.clone())),
+                _ => None,
+            };
+            if let Some((root, sid)) = claim_info {
+                selt_runtime::session_retention::SessionRetentionOwner::new(root)
+                    .release_claim(&sid);
+            }
             if let Some(srv) = &self.hook_server {
                 srv.revoke(&tid);
             }
@@ -229,6 +243,7 @@ impl AppState {
         }
         self.terminals.close_tab(idx);
         crate::terminal_chooser::save_active_roster(self);
+        self.sync_attention_and_notifications();
     }
 
     pub(crate) fn run_command(&mut self, cmd: &str, tx: &mut Tx) {

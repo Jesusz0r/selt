@@ -1,6 +1,6 @@
 //! Durable per-project terminal roster (`v0.1.80:electron/terminal-roster.ts` & `roster-store.ts`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -133,6 +133,53 @@ impl TerminalRosterStore {
             .map_err(io::Error::other)?;
         payload.push('\n');
         durable_atomic_write(&path, payload.as_bytes()).map_err(|e| e.source)
+    }
+
+    /// Read-only scan of all persisted non-symlink `*.json` rosters under
+    /// `<base_dir>/terminal-rosters/`, returning every referenced session ID so
+    /// background retention never prunes sessions belonging to inactive projects.
+    pub fn all_rostered_session_ids(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        let dir = self.base_dir.join("terminal-rosters");
+        let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+            return ids;
+        };
+        if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
+            return ids;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return ids;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file()
+                || meta.file_type().is_symlink()
+                || meta.len() > MAX_ROSTER_FILE_BYTES
+            {
+                continue;
+            }
+            let Ok(raw_text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(raw_val) = serde_json::from_str::<Value>(&raw_text) else {
+                continue;
+            };
+            for item in parse_terminal_roster(&raw_val) {
+                if let Some(sid) = item.session_id {
+                    ids.insert(sid);
+                }
+                if let Some(cid) = item.cli_session {
+                    ids.insert(cid);
+                }
+            }
+        }
+        ids
     }
 }
 
@@ -370,6 +417,62 @@ mod tests {
         assert!(corrupt.set_aside.as_ref().is_some_and(|p| p.is_file()));
         assert!(!corrupt_path.exists());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn all_rostered_session_ids_collects_across_projects_and_skips_symlinks() {
+        let base = temp_base("all-ids");
+        let store = TerminalRosterStore::new(base.clone());
+        store
+            .save(
+                "proj-a",
+                &[TerminalRosterEntry {
+                    id: "term-1".into(),
+                    kind: RosterTerminalType::Agent,
+                    engine: Some("core".into()),
+                    shell: None,
+                    cli: None,
+                    cwd: Some("/tmp".into()),
+                    session_id: Some("sess-a".into()),
+                    cli_session: None,
+                    model: None,
+                    session_file: None,
+                }],
+            )
+            .unwrap();
+        store
+            .save(
+                "proj-b",
+                &[TerminalRosterEntry {
+                    id: "term-2".into(),
+                    kind: RosterTerminalType::Agent,
+                    engine: Some("core".into()),
+                    shell: None,
+                    cli: None,
+                    cwd: Some("/tmp".into()),
+                    session_id: Some("sess-b".into()),
+                    cli_session: Some("cli-b".into()),
+                    model: None,
+                    session_file: None,
+                }],
+            )
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let ext = base.join("external.json");
+            fs::write(
+                &ext,
+                r#"{"terminals":[{"id":"term-9","type":"agent","sessionId":"sess-evil"}]}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&ext, store.roster_path("evil")).unwrap();
+        }
+        let ids = store.all_rostered_session_ids();
+        assert!(ids.contains("sess-a"));
+        assert!(ids.contains("sess-b"));
+        assert!(ids.contains("cli-b"));
+        assert!(!ids.contains("sess-evil"));
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -13,6 +13,16 @@ use crate::durable_write::{durable_atomic_write, reap_write_temps};
 /// Canonical storage key for the standalone "General" (no-folder) workspace.
 pub const GENERAL_WORKSPACE_KEY: &str = "__general__";
 
+/// Normalizes empty or legacy workspace key aliases (`""`, `"general"`,
+/// `"__default__"`, `"__general__"`) to [`GENERAL_WORKSPACE_KEY`].
+pub fn canonicalize_project_key(raw: &str) -> String {
+    if raw.is_empty() || raw == "general" || raw == "__default__" || raw == GENERAL_WORKSPACE_KEY {
+        GENERAL_WORKSPACE_KEY.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Cap on remembered project claims (oldest evicted first).
 pub const MAX_PROJECT_KEY_CLAIMS: usize = 1024;
 

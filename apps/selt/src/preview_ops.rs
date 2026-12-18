@@ -389,7 +389,7 @@ impl AppState {
         match self.secret_vault.store(label, "preview", &raw, now) {
             Ok(meta) => {
                 self.push_toast(
-                    ToastTone::Info,
+                    ToastTone::Success,
                     format!(
                         "Captured secret '{}' blindly ({}, {} chars)",
                         meta.label, meta.handle, meta.length

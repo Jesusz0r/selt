@@ -133,6 +133,7 @@ pub(crate) fn choice_pill(
         .focusable(true)
         .h(28.0)
         .px(11.0)
+        .shrink_by(0.0)
         .center()
         .radius(radius::SM)
         .cursor(Cursor::Pointer)
@@ -373,9 +374,10 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
             .w_full()
             .gap(12.0)
             .padding(14.0)
-            .radius(radius::MD)
-            .fill(p.red.alpha(0.12))
-            .border(1.0, p.red)
+            .radius(8.0)
+            .continuous_corners()
+            .fill(p.red.alpha(0.08))
+            .border(1.0, p.red.alpha(0.28))
             .child(
                 text("Preferences file could not be loaded")
                     .font(TextStyle::new(13.0, 600.0))
@@ -386,7 +388,8 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                     "{err}. Edits are paused so your existing file is not overwritten."
                 ))
                 .font(TextStyle::new(11.5, 400.0))
-                .color(p.text),
+                .color(p.text)
+                .wrap_anywhere(),
             )
             .child(
                 row()
@@ -472,6 +475,7 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                 s.close_settings_modal();
             }
         })
+        .modal_scope("app-modal-host")
         .w(760.0)
         .h(540.0)
         .radius(radius::LG)
@@ -662,7 +666,7 @@ impl AppState {
             Ok(path) => {
                 self.cli_installed = true;
                 let msg = format!("Installed CLI at {}", path.display());
-                self.push_info_toast(msg.clone());
+                self.push_success_toast(msg.clone());
                 self.status_message = Some(msg);
             }
             Err(err) => {
@@ -686,7 +690,11 @@ impl AppState {
                 } else {
                     "CLI symlink was not installed".to_string()
                 };
-                self.push_info_toast(msg.clone());
+                if removed {
+                    self.push_success_toast(msg.clone());
+                } else {
+                    self.push_info_toast(msg.clone());
+                }
                 self.status_message = Some(msg);
             }
             Err(err) => {
@@ -699,17 +707,16 @@ impl AppState {
 
     pub(crate) fn prune_old_sessions_command(&mut self) {
         let sessions_root = self.sessions_root_for_active_project();
-        let active: std::collections::BTreeSet<String> = self
-            .terminals
-            .tabs
-            .iter()
-            .filter_map(|t| match &t.kind {
-                selt_terminal::state::TerminalTabKind::Agent { session_id, .. } => {
-                    session_id.clone()
-                }
-                _ => None,
-            })
-            .collect();
+        let mut active = self.roster.all_rostered_session_ids();
+        for t in &self.terminals.tabs {
+            if let selt_terminal::state::TerminalTabKind::Agent {
+                session_id: Some(sid),
+                ..
+            } = &t.kind
+            {
+                active.insert(sid.clone());
+            }
+        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)

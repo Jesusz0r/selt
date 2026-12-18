@@ -361,7 +361,7 @@ impl AppState {
                     "Scheduled"
                 };
                 if let Err(err) = self.schedules_ui.store.save() {
-                    self.push_toast(ToastTone::Warning, err);
+                    self.push_toast(ToastTone::Error, err);
                 }
                 self.schedules_ui.blur_inputs();
                 self.schedules_ui.form_open = false;
@@ -388,7 +388,7 @@ impl AppState {
             .store
             .set_global_enabled(next, now_epoch_ms());
         if let Err(err) = self.schedules_ui.store.save() {
-            self.push_toast(ToastTone::Warning, err);
+            self.push_toast(ToastTone::Error, err);
         }
         let label = if self.schedules_ui.store.global_enabled {
             "enabled"
@@ -409,11 +409,11 @@ impl AppState {
         match self.schedules_ui.store.set_enabled(id, next, now) {
             Ok(_) => {
                 if let Err(err) = self.schedules_ui.store.save() {
-                    self.push_toast(ToastTone::Warning, err);
+                    self.push_toast(ToastTone::Error, err);
                 }
             }
             Err(err) => {
-                self.push_toast(ToastTone::Warning, err);
+                self.push_toast(ToastTone::Error, err);
             }
         }
     }
@@ -422,7 +422,7 @@ impl AppState {
         if self.schedules_ui.store.dismiss_missed(id).is_ok()
             && let Err(err) = self.schedules_ui.store.save()
         {
-            self.push_toast(ToastTone::Warning, err);
+            self.push_toast(ToastTone::Error, err);
         }
     }
 
@@ -432,7 +432,7 @@ impl AppState {
         }
         if let Ok(task) = self.schedules_ui.store.delete(id) {
             if let Err(err) = self.schedules_ui.store.save() {
-                self.push_toast(ToastTone::Warning, err);
+                self.push_toast(ToastTone::Error, err);
             }
             self.status_message = Some(format!("Deleted scheduled task '{}'", task.title));
         }
@@ -636,9 +636,10 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                 .clip_x()
                 .padding(space::S2)
                 .gap(4.0)
-                .radius(radius::MD)
-                .fill(p.bg_raised)
-                .border(1.0, p.red.alpha(0.65))
+                .radius(8.0)
+                .continuous_corners()
+                .fill(p.red.alpha(0.08))
+                .border(1.0, p.red.alpha(0.28))
                 .child(
                     text("Schedules file could not be loaded (saves paused to prevent data loss)")
                         .font(TextStyle::new(11.5, 600.0))
@@ -670,9 +671,10 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                 .items_start()
                 .justify_between()
                 .gap(8.0)
-                .radius(radius::MD)
-                .fill(p.bg_raised)
-                .border(1.0, p.yellow.alpha(0.65))
+                .radius(8.0)
+                .continuous_corners()
+                .fill(p.yellow.alpha(0.08))
+                .border(1.0, p.yellow.alpha(0.28))
                 .child(
                     text("Scheduler paused — automatic runs are suspended for all tasks. You can still use Run now.")
                         .font(TextStyle::new(11.5, 500.0))
@@ -701,9 +703,10 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
             .clip_x()
             .padding(space::S2)
             .gap(6.0)
-            .radius(radius::MD)
-            .fill(p.bg_raised)
-            .border(1.0, p.yellow.alpha(0.55))
+            .radius(8.0)
+            .continuous_corners()
+            .fill(p.yellow.alpha(0.08))
+            .border(1.0, p.yellow.alpha(0.28))
             .child(
                 text(format!("Missed while Selt was closed ({missed_count})"))
                     .font(TextStyle::new(11.5, 600.0))
@@ -747,7 +750,7 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                         p,
                         move |s| {
                             if let Err(err) = s.run_scheduled_task_now(&id_run, false) {
-                                s.push_toast(ToastTone::Warning, err);
+                                s.push_toast(ToastTone::Error, err);
                             }
                         },
                     ))
@@ -1238,7 +1241,7 @@ fn schedule_task_card(
             p,
             move |s| {
                 if let Err(err) = s.run_scheduled_task_now(&id_run, false) {
-                    s.push_toast(ToastTone::Warning, err);
+                    s.push_toast(ToastTone::Error, err);
                 }
             },
         ))

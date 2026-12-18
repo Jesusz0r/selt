@@ -44,27 +44,31 @@ const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppUpdateErrorPhase {
+    Check,
+    Stage,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppUpdateState {
     Disabled,
     Current,
     Checking,
-    Available { version: String },
-    Downloading { version: String, percent: u8 },
-    Ready { version: String },
-    Error { message: String },
-}
-
-impl AppUpdateState {
-    pub fn is_visible_in_topbar(&self) -> bool {
-        matches!(
-            self,
-            Self::Available { .. }
-                | Self::Downloading { .. }
-                | Self::Ready { .. }
-                | Self::Error { .. }
-        )
-    }
+    Available {
+        version: String,
+    },
+    Downloading {
+        version: String,
+        percent: u8,
+    },
+    Ready {
+        version: String,
+    },
+    Error {
+        phase: AppUpdateErrorPhase,
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,6 +328,7 @@ impl AppUpdateManager {
                     &self.dirty,
                     &self.stop,
                     AppUpdateState::Error {
+                        phase: AppUpdateErrorPhase::Stage,
                         message: "Staged update files were removed.".to_string(),
                     },
                 );
@@ -472,12 +477,12 @@ fn spawn_check_if_idle(
                         AppUpdateState::Current,
                     );
                 }
-                Err(message) => {
+                Err((phase, message)) => {
                     set_state(
                         &inner_for_thread,
                         &dirty_for_thread,
                         &stop_for_thread,
-                        AppUpdateState::Error { message },
+                        AppUpdateState::Error { phase, message },
                     );
                 }
             }
@@ -491,6 +496,7 @@ fn spawn_check_if_idle(
             &dirty,
             &stop,
             AppUpdateState::Error {
+                phase: AppUpdateErrorPhase::Check,
                 message: "Could not start background update check thread.".to_string(),
             },
         );
@@ -523,7 +529,7 @@ fn run_check_and_stage(
     inner: &Arc<Mutex<Inner>>,
     dirty: &Arc<AtomicBool>,
     stop: &AtomicBool,
-) -> Result<Option<StagedUpdate>, String> {
+) -> Result<Option<StagedUpdate>, (AppUpdateErrorPhase, String)> {
     if stop.load(Ordering::Acquire) {
         return Ok(None);
     }
@@ -534,12 +540,16 @@ fn run_check_and_stage(
     // Serialized inside the single worker thread so reaping never races an active download.
     reap_stale_updates(&config.data_dir, None);
 
-    let release = fetch_latest_release(config)?;
+    let release = fetch_latest_release(config).map_err(|e| (AppUpdateErrorPhase::Check, e))?;
     if release.draft || release.prerelease {
         return Ok(None);
     }
-    let candidate_version = normalize_version(&release.tag_name)
-        .ok_or_else(|| format!("Invalid release version: {}", release.tag_name))?;
+    let candidate_version = normalize_version(&release.tag_name).ok_or_else(|| {
+        (
+            AppUpdateErrorPhase::Check,
+            format!("Invalid release version: {}", release.tag_name),
+        )
+    })?;
     if !is_newer_version(&config.current_version, &candidate_version) {
         return Ok(None);
     }
@@ -547,9 +557,12 @@ fn run_check_and_stage(
     let expected_asset_name =
         expected_asset_name(config.target_os, config.target_arch, &candidate_version).ok_or_else(
             || {
-                format!(
-                    "No packaged update format for {}-{}",
-                    config.target_os, config.target_arch
+                (
+                    AppUpdateErrorPhase::Stage,
+                    format!(
+                        "No packaged update format for {}-{}",
+                        config.target_os, config.target_arch
+                    ),
                 )
             },
         )?;
@@ -558,17 +571,22 @@ fn run_check_and_stage(
         .iter()
         .find(|a| a.name == expected_asset_name)
         .ok_or_else(|| {
-            format!("Release v{candidate_version} is missing asset {expected_asset_name}")
+            (
+                AppUpdateErrorPhase::Stage,
+                format!("Release v{candidate_version} is missing asset {expected_asset_name}"),
+            )
         })?;
 
     if asset.size > MAX_DOWNLOAD_BYTES {
-        return Err(format!(
-            "Update asset {expected_asset_name} exceeds maximum allowed size"
+        return Err((
+            AppUpdateErrorPhase::Stage,
+            format!("Update asset {expected_asset_name} exceeds maximum allowed size"),
         ));
     }
 
     // Fail fast before downloading hundreds of megabytes if the install location is read-only.
-    ensure_writable_install_parent(install_target.target_path())?;
+    ensure_writable_install_parent(install_target.target_path())
+        .map_err(|e| (AppUpdateErrorPhase::Stage, e))?;
 
     set_state(
         inner,
@@ -583,8 +601,12 @@ fn run_check_and_stage(
     if update_dir.exists() {
         let _ = fs::remove_dir_all(&update_dir);
     }
-    fs::create_dir_all(&update_dir)
-        .map_err(|e| format!("Could not prepare update directory: {e}"))?;
+    fs::create_dir_all(&update_dir).map_err(|e| {
+        (
+            AppUpdateErrorPhase::Stage,
+            format!("Could not prepare update directory: {e}"),
+        )
+    })?;
 
     let archive_path = update_dir.join(&asset.name);
     let download_result = download_and_verify_asset(
@@ -598,12 +620,16 @@ fn run_check_and_stage(
     );
     if let Err(err) = download_result {
         let _ = fs::remove_dir_all(&update_dir);
-        return Err(err);
+        return Err((AppUpdateErrorPhase::Stage, err));
     }
 
     let staged_root = update_dir.join("staged");
-    fs::create_dir_all(&staged_root)
-        .map_err(|e| format!("Could not create staging directory: {e}"))?;
+    fs::create_dir_all(&staged_root).map_err(|e| {
+        (
+            AppUpdateErrorPhase::Stage,
+            format!("Could not create staging directory: {e}"),
+        )
+    })?;
 
     let extract_result = extract_and_verify_bundle(
         config,
@@ -624,7 +650,7 @@ fn run_check_and_stage(
         }
         Err(err) => {
             let _ = fs::remove_dir_all(&update_dir);
-            Err(err)
+            Err((AppUpdateErrorPhase::Stage, err))
         }
     }
 }
@@ -659,7 +685,7 @@ fn fetch_latest_release(config: &AppUpdateConfig) -> Result<GithubRelease, Strin
         return Err("Release metadata response too large.".to_string());
     }
     if !(200..300).contains(&status) {
-        return Err(format!("Update check failed (HTTP {status})."));
+        return Err(format!("HTTP {status}."));
     }
     serde_json::from_slice(&raw).map_err(|e| format!("Invalid release metadata JSON: {e}"))
 }
@@ -695,7 +721,7 @@ fn download_and_verify_asset(
     )?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(format!("Update download failed (HTTP {status})."));
+        return Err(format!("HTTP {status}."));
     }
 
     let content_length = resp
@@ -1069,6 +1095,16 @@ fn find_staged_linux_root(staged_root: &Path) -> Option<PathBuf> {
     None
 }
 
+fn macos_codesign_requirement(team_id: &str) -> String {
+    // Prefix with `=` so `codesign -R` / `csreq -r` parses the requirement inline
+    // instead of treating it as a filesystem path.
+    // `1.2.840.113635.100.6.2.6` = Apple Developer ID Certification Authority;
+    // `1.2.840.113635.100.6.1.13` = Developer ID Application leaf marker.
+    format!(
+        "=anchor apple generic and identifier \"com.selt.app\" and certificate leaf[subject.OU] = \"{team_id}\" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */"
+    )
+}
+
 fn verify_macos_codesign(current_app: &Path, staged_app: &Path) -> Result<(), String> {
     let current_info = read_codesign_identity(current_app)?;
     let curr_team = current_info.team_id.ok_or_else(|| {
@@ -1079,9 +1115,7 @@ fn verify_macos_codesign(current_app: &Path, staged_app: &Path) -> Result<(), St
         return Err("Installed Selt.app has an invalid Team Identifier.".to_string());
     }
 
-    let requirement = format!(
-        "anchor apple generic and identifier \"com.selt.app\" and certificate leaf[subject.OU] = \"{curr_team}\" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.13] /* exists */"
-    );
+    let requirement = macos_codesign_requirement(&curr_team);
 
     let verify = Command::new("/usr/bin/codesign")
         .arg("--verify")
@@ -1826,7 +1860,10 @@ mod tests {
         let _ = srv.join();
         assert!(matches!(
             final_state,
-            AppUpdateState::Error { ref message } if message.contains("SHA-256")
+            AppUpdateState::Error {
+                phase: AppUpdateErrorPhase::Stage,
+                ref message
+            } if message.contains("SHA-256")
         ));
         assert!(!root.join("data1/updates/0.3.1").exists());
 
@@ -1855,7 +1892,10 @@ mod tests {
         let _ = srv2.join();
         assert!(matches!(
             final_state2,
-            AppUpdateState::Error { ref message } if message.contains("missing SHA-256")
+            AppUpdateState::Error {
+                phase: AppUpdateErrorPhase::Stage,
+                ref message
+            } if message.contains("missing SHA-256")
         ));
         let _ = fs::remove_dir_all(root);
     }
@@ -2045,5 +2085,35 @@ mod tests {
             "expected symlink bundle rejection, got: {err}"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn macos_codesign_requirement_uses_inline_prefix_and_developer_id_oids() {
+        let req = macos_codesign_requirement("UWK965RX2N");
+        assert!(
+            req.starts_with('='),
+            "codesign -R requires leading `=` for inline requirements: {req}"
+        );
+        assert!(req.contains("identifier \"com.selt.app\""));
+        assert!(req.contains("certificate leaf[subject.OU] = \"UWK965RX2N\""));
+        assert!(req.contains("1.2.840.113635.100.6.2.6"));
+        assert!(req.contains("1.2.840.113635.100.6.1.13"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_codesign_requirement_parses_with_csreq() {
+        let req = macos_codesign_requirement("UWK965RX2N");
+        let out = Command::new("/usr/bin/csreq")
+            .arg("-r")
+            .arg(&req)
+            .arg("-t")
+            .output()
+            .expect("run /usr/bin/csreq");
+        assert!(
+            out.status.success(),
+            "csreq rejected requirement `{req}`: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

@@ -407,7 +407,7 @@ impl TimelineReviewStore {
                     state_id: None,
                 });
             }
-            SidecarEventKind::AgentSettled { outcome } => {
+            SidecarEventKind::AgentSettled { outcome, .. } => {
                 let st = self
                     .by_terminal
                     .entry(event.terminal_id.clone())

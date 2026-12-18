@@ -221,7 +221,7 @@ impl AppState {
                     .map(|a| {
                         (
                             format!("{:?}", a.status).to_ascii_lowercase(),
-                            a.blocked_reason.clone(),
+                            a.blocked_reason.clone().or_else(|| a.last_failure.clone()),
                         )
                     })
                     .unwrap_or_else(|| ("idle".into(), None));
@@ -308,18 +308,7 @@ impl AppState {
             CompanionCommand::ResolveApproval {
                 request_id,
                 approved,
-            } => {
-                if let Some(idx) = self
-                    .plan_board_ui
-                    .pending_approvals
-                    .iter()
-                    .position(|r| r.request_id == request_id)
-                {
-                    self.decide_subagent_approval(idx, approved);
-                    return true;
-                }
-                false
-            }
+            } => self.decide_subagent_approval_by_id(&request_id, approved),
         }
     }
 }

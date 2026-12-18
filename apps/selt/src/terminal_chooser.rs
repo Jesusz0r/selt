@@ -797,6 +797,7 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
             }
             s.focus_terminal_if_visible(tx);
         })
+        .modal_scope("app-modal-host")
         .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
             handle_chooser_key(s, ev, tx)
         })
@@ -1181,6 +1182,7 @@ impl AppState {
             args.push("--hide-thinking".to_string());
         }
         let prev_active = self.terminals.active;
+        let claim_root = self.session_claim_root(session_file.as_deref());
         match self.terminals.spawn_agent(
             cwd,
             bin.to_string_lossy().into_owned(),
@@ -1190,6 +1192,10 @@ impl AppState {
             session_file,
         ) {
             Ok(term_id) => {
+                if let Some(root) = claim_root {
+                    let _ = selt_runtime::session_retention::SessionRetentionOwner::new(root)
+                        .acquire_claim(&session_id, &term_id);
+                }
                 if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == term_id) {
                     tab.project_key = proj_key;
                     if let Some(title) = title_override.as_deref().filter(|t| !t.trim().is_empty())

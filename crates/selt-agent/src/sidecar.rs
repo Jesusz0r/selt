@@ -5,7 +5,6 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use selt_shared::fsync::sync_parent_dir;
 use serde_json::{Value, json};
 
 /// Appends sequenced, generation-fenced JSONL sidecar events for `SELT_EVENTS_DIR/<terminal_id>.jsonl`.
@@ -57,14 +56,11 @@ impl SidecarWriter {
         };
         line.push('\n');
 
-        let created_new = !path.exists();
+        // Ephemeral live IPC between `selt-agent` and `SidecarTailer`: POSIX `write` is
+        // immediately visible through the unified kernel page cache, so omit `sync_data`
+        // to avoid an SSD journal commit on every single sidecar event.
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            if file.write_all(line.as_bytes()).is_ok() {
-                let _ = file.sync_data();
-            }
-            if created_new {
-                let _ = sync_parent_dir(&path);
-            }
+            let _ = file.write_all(line.as_bytes());
         }
     }
 

@@ -438,6 +438,7 @@ pub fn palette_overlay<S: 'static>(
         .role("dialog")
         .label(title)
         .modal_tx(true, move |s: &mut S, tx: &mut Tx| on_close_bg(s, tx))
+        .modal_scope("app-modal-host")
         .on_key_preview(move |s: &mut S, ev, tx| match ev.key {
             Key::Escape => {
                 on_close_esc(s, tx);

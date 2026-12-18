@@ -110,9 +110,15 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
             s.run_command("command-palette", tx);
         }),
         on_toggle_attention: Rc::new(|s, tx| s.run_command("attention", tx)),
-        on_focus_attention_item: Rc::new(|s, (tid, kind), tx| {
-            s.focus_attention_item(&tid, kind);
-            if matches!(kind, crate::notifications::AttentionKind::Blocked) {
+        on_focus_attention_item: Rc::new(|s, entry, tx| {
+            let focus_term = matches!(
+                entry.kind,
+                crate::notifications::AttentionKind::Blocked
+                    | crate::notifications::AttentionKind::RunFailed
+                    | crate::notifications::AttentionKind::SubagentApproval
+            );
+            s.focus_attention_entry(&entry);
+            if focus_term {
                 s.focus_terminal_if_visible(tx);
             }
         }),
@@ -310,6 +316,9 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_activate_tab: Rc::new(|s, idx, tx| {
             s.active_pane = ActivePane::Terminal;
             s.terminals.activate_tab(idx);
+            if let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone()) {
+                s.terminals.activity.clear_failure(&tid);
+            }
             s.focus_terminal_if_visible(tx);
         }),
         on_close_tab: Rc::new(|s, idx, tx| {
@@ -339,15 +348,24 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
                 return crate::terminal_chooser::handle_chooser_key(s, ev, tx);
             }
             s.active_pane = ActivePane::Terminal;
+            if let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone()) {
+                s.terminals.activity.clear_failure(&tid);
+            }
             s.terminals.send_key(ev)
         }),
         on_paste: Rc::new(|s, txt, _| {
             s.active_pane = ActivePane::Terminal;
+            if let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone()) {
+                s.terminals.activity.clear_failure(&tid);
+            }
             s.terminals.send_paste(&txt)
         }),
         on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, shift_held, tx| {
             s.active_pane = ActivePane::Terminal;
             s.context_menu = None;
+            if let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone()) {
+                s.terminals.activity.clear_failure(&tid);
+            }
             if s.terminals.handle_mouse_event(phase, x, y, shift_held) {
                 return;
             }

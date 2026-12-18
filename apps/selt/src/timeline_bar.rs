@@ -432,7 +432,7 @@ impl AppState {
                 self.refresh_tree();
                 self.refresh_review_hunks();
                 let msg = format!("Restored {rel_path} to timeline #{seq}");
-                self.push_info_toast(msg.clone());
+                self.push_success_toast(msg.clone());
                 self.status_message = Some(msg);
             }
             Err(err) => self.status_message = Some(format!("Restore failed: {err}")),

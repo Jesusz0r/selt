@@ -64,6 +64,7 @@ struct LiveHostRun {
 #[derive(Default)]
 struct HostState {
     runs: BTreeMap<String, LiveHostRun>,
+    settling: BTreeSet<String>,
     settled: BTreeMap<String, SubagentResultFile>,
     settled_order: VecDeque<String>,
     unseen_settled: Vec<(String, SubagentResultFile)>,
@@ -235,7 +236,7 @@ impl SubagentHost {
                 .state
                 .lock()
                 .map_err(|_| "subagent host lock poisoned".to_string())?;
-            if st.runs.contains_key(&key) {
+            if st.runs.contains_key(&key) || st.settling.contains(&key) {
                 return Ok(());
             }
             if st.runs.len() >= self.config.max_children {
@@ -291,6 +292,27 @@ impl SubagentHost {
         let tid_owned = parent_tid.to_string();
         let run_owned = run_id.to_string();
         std::thread::spawn(move || {
+            struct RunCleanupGuard {
+                state: Arc<Mutex<HostState>>,
+                settled_cv: Arc<Condvar>,
+                key: Option<String>,
+            }
+            impl Drop for RunCleanupGuard {
+                fn drop(&mut self) {
+                    if let Some(key) = self.key.take() {
+                        if let Ok(mut st) = self.state.lock() {
+                            st.runs.remove(&key);
+                            st.settling.remove(&key);
+                        }
+                        self.settled_cv.notify_all();
+                    }
+                }
+            }
+            let mut cleanup_guard = RunCleanupGuard {
+                state: Arc::clone(&state_arc),
+                settled_cv: Arc::clone(&settled_cv),
+                key: Some(key.clone()),
+            };
             let res_file = run_supervised_child(
                 &cfg,
                 &task,
@@ -307,23 +329,13 @@ impl SubagentHost {
                 &dir_owned,
                 subagent_settling_file_name(&tid_owned, &run_owned).as_deref(),
             );
-            let _ = write_subagent_result_file(&dir_owned, &tid_owned, &res_file);
-            remove_subagent_marker(
-                &dir_owned,
-                subagent_live_file_name(&tid_owned, &run_owned).as_deref(),
-            );
             let sibling_conflicts = if let Ok(mut st) = state_arc.lock() {
                 let sibling_conflicts =
                     detect_sibling_conflicts(&st, &tid_owned, &run_owned, &res_file.touched);
                 st.runs.remove(&key);
-                st.record_settled(key, res_file.clone());
-                st.unseen_settled
-                    .push((tid_owned.clone(), res_file.clone()));
-                drop(st);
-                settled_cv.notify_all();
+                st.settling.insert(key.clone());
                 Some(sibling_conflicts)
             } else {
-                settled_cv.notify_all();
                 None
             };
             if let Some(sibling_conflicts) = sibling_conflicts {
@@ -331,6 +343,18 @@ impl SubagentHost {
                 let note = format_owner_mailbox_note(&res_file, &sibling_conflicts);
                 let _ = append_owner_mailbox(&dir_owned, &tid_owned, &note);
             }
+            let _ = write_subagent_result_file(&dir_owned, &tid_owned, &res_file);
+            remove_subagent_marker(
+                &dir_owned,
+                subagent_live_file_name(&tid_owned, &run_owned).as_deref(),
+            );
+            if let Ok(mut st) = state_arc.lock() {
+                st.settling.remove(&key);
+                st.record_settled(key, res_file.clone());
+                st.unseen_settled.push((tid_owned.clone(), res_file));
+            }
+            cleanup_guard.key = None;
+            settled_cv.notify_all();
         });
 
         Ok(())
@@ -393,7 +417,7 @@ impl SubagentHost {
             if let Some(res) = st.settled.get(&key) {
                 return Some(res.clone());
             }
-            let still_running = st.runs.contains_key(&key);
+            let still_running = st.runs.contains_key(&key) || st.settling.contains(&key);
             if !still_running {
                 drop(st);
                 if let Ok(Some(res)) = read_subagent_result_file(events_dir, parent_tid, run_id) {
@@ -842,7 +866,7 @@ pub fn append_owner_mailbox(events_dir: &Path, parent_tid: &str, note: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use selt_shared::subagent_wire::read_subagent_claims_file;
+    use selt_shared::subagent_wire::{read_subagent_claims_file, write_subagent_task_file};
     use uuid::Uuid;
 
     fn dummy_run(parent_tid: &str, run_id: &str, paths: &[&str], dir: &Path) -> LiveHostRun {
@@ -910,5 +934,77 @@ mod tests {
         assert!(after.is_none() || after.as_ref().is_some_and(Vec::is_empty));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_run_observes_cleared_claims_and_mailbox_immediately() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("selt-settle-order-{}", Uuid::new_v4()));
+        let proj = root.join("proj");
+        let events = root.join("events");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&events).unwrap();
+
+        let mock_bin = root.join("mock-agent.sh");
+        fs::write(
+            &mock_bin,
+            "#!/bin/sh\nprintf '%s\\n' 'SUBAGENT_RESULT {\"ok\":true,\"result\":\"done\"}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = SubagentHost::new(SubagentHostConfig::new(&mock_bin));
+        let task = SubagentTaskFile {
+            version: 1,
+            run_id: "bg-1".into(),
+            task: "Finish".into(),
+            brief: "Finish".into(),
+            resume_run_id: None,
+            provider: "openai".into(),
+            model: "gpt-5.4".into(),
+            protocol: "openai-responses".into(),
+            effort: "medium".into(),
+            paths: vec!["src/lib.rs".into()],
+            permission_mode: "ask".into(),
+            read_only: false,
+            parent_terminal_id: "term-1".into(),
+            cwd: proj.to_string_lossy().into_owned(),
+            depth: 1,
+            user_requested: false,
+            created_at: 1,
+        };
+        let task_file = write_subagent_task_file(&events, &task).unwrap();
+        host.handle_spawn(
+            &events,
+            "term-1",
+            "bg-1",
+            &task_file,
+            &proj,
+            false,
+            false,
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let res = host
+            .wait_for_run("term-1", "bg-1", &events, Duration::from_secs(10))
+            .expect("run should settle");
+        assert_eq!(res.outcome, SubagentOutcome::Settled);
+
+        let claims = read_subagent_claims_file(&events, "term-1").unwrap();
+        assert!(
+            claims.is_none() || claims.as_ref().is_some_and(Vec::is_empty),
+            "settled run claim must already be cleared, got: {claims:?}"
+        );
+        let mailbox = fs::read_to_string(events.join("mailbox-term-1.txt"))
+            .expect("mailbox note must already be written");
+        assert!(
+            mailbox.contains("[subagent bg-1 settled]"),
+            "unexpected mailbox: {mailbox}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

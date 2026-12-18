@@ -303,6 +303,7 @@ impl CefSessionState {
 pub(crate) struct SharedState {
     pub(crate) emitter: Sender<Option<BrowserEngineEvent>>,
     pub(crate) root_cache_dir: PathBuf,
+    pub(crate) fallback_frames_dir: PathBuf,
     pub(crate) sessions: HashMap<String, CefSessionState>,
     pub(crate) ephemeral_contexts: HashMap<String, RequestContext>,
     pub(crate) persistent_contexts: HashMap<String, RequestContext>,
@@ -366,7 +367,7 @@ impl SharedState {
 
     pub(crate) fn flush_dirty_frame(&mut self, preview_id: &str, force: bool) -> bool {
         let now = Instant::now();
-        let frames_dir = self.root_cache_dir.join("frames");
+        let fallback_dir = &self.fallback_frames_dir;
         let Some(sess) = self.sessions.get_mut(preview_id) else {
             return false;
         };
@@ -408,7 +409,6 @@ impl SharedState {
         let slot = sess.frame_slot ^ 1;
 
         if sess.mapped_slots[slot].is_none() {
-            let _ = ensure_private_dir(&frames_dir);
             let safe_id: String = preview_id
                 .chars()
                 .map(|c| {
@@ -419,8 +419,10 @@ impl SharedState {
                     }
                 })
                 .collect();
-            let frame_path = frames_dir.join(format!("frame-{safe_id}-{slot}.rgba"));
-            if let Ok(writer) = MappedFrameWriter::open(frame_path, sess.latest_rgba.len()) {
+            let filename = format!("frame-{safe_id}-{slot}.rgba");
+            if let Ok(writer) =
+                MappedFrameWriter::open_ram(fallback_dir, &filename, sess.latest_rgba.len())
+            {
                 sess.mapped_slots[slot] = Some(writer);
                 sess.slot_full_dirty[slot] = true;
                 sess.slot_dirty_rects[slot].clear();
@@ -592,6 +594,7 @@ mod tests {
         let now = Instant::now();
         let state = SharedState {
             emitter: tx,
+            fallback_frames_dir: root_cache_dir.join("fallback-frames"),
             root_cache_dir,
             sessions: HashMap::new(),
             ephemeral_contexts: HashMap::new(),
@@ -655,7 +658,8 @@ mod tests {
             } => (path, dirty_rects),
             other => panic!("expected FrameFile, got {other:?}"),
         };
-        assert!(path1.ends_with("frame-p1-1.rgba"));
+        assert!(!path1.is_empty());
+        assert!(!dir.join("frames").exists());
         assert!(rects1.is_empty());
 
         let expected_len = (w * h * 4) as usize;
@@ -683,7 +687,7 @@ mod tests {
             } => (path, dirty_rects),
             other => panic!("expected FrameFile, got {other:?}"),
         };
-        assert!(path2.ends_with("frame-p1-0.rgba"));
+        assert_ne!(path2, path1);
         assert_eq!(rects2, vec![r1]);
         // Slot 1 must still hold the untouched Frame 1 snapshot (no in-place tearing).
         let slot1_after_frame2 = MappedFrameReader::open(Path::new(&path1), expected_len)
@@ -722,7 +726,7 @@ mod tests {
             } => (path, dirty_rects),
             other => panic!("expected FrameFile, got {other:?}"),
         };
-        assert!(path3.ends_with("frame-p1-1.rgba"));
+        assert_eq!(path3, path1);
         assert_eq!(rects3, vec![r2]);
         // Slot 1 now has full byte-for-byte parity with latest_rgba (base + R1 + R2).
         let slot1_after_frame3 = MappedFrameReader::open(Path::new(&path3), expected_len)
@@ -752,6 +756,12 @@ mod tests {
             other => panic!("expected FrameFile, got {other:?}"),
         }
         assert_eq!(shared.sessions[pid].frame_slot, 1);
+
+        // Removing the session must drop and unlink both mapped RAM/temp slots.
+        shared.sessions.remove(pid);
+        assert!(MappedFrameReader::open(Path::new(&path1), expected_len).is_err());
+        assert!(MappedFrameReader::open(Path::new(&path2), expected_len).is_err());
+        assert!(!dir.join("frames").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

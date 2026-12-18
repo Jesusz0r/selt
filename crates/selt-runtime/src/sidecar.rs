@@ -4,17 +4,66 @@
 //! preserves partial line remainders across reads, and enforces per-terminal
 //! generation fences so stale events from previous processes never leak.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
 const MAX_READ_BYTES_PER_POLL: usize = 256 * 1024;
 const MAX_PARTIAL_LINE_BYTES: usize = 512 * 1024;
+
+fn sidecar_file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn is_producer_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        let Ok(p) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: `kill(pid, 0)` only checks process existence/permission.
+        let rc = unsafe { libc::kill(p, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn last_producer_pid(path: &Path) -> Option<u32> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let tail_len = len.min(64 * 1024);
+    if len > tail_len {
+        file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+    }
+    let mut buf = Vec::with_capacity(tail_len as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(trimmed).ok()?;
+        let pid = val.get("producerPid").and_then(Value::as_u64)?;
+        return u32::try_from(pid).ok();
+    }
+    None
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarEventKind {
@@ -23,6 +72,7 @@ pub enum SidecarEventKind {
     },
     AgentSettled {
         outcome: Option<String>,
+        critical_class: Option<String>,
     },
     ToolStart {
         name: String,
@@ -121,9 +171,64 @@ impl SidecarTailer {
     /// so stale un-settled `agent_start`/`tool_start` lines can never replay as `Working`.
     pub fn prepare_terminal_file(&self, terminal_id: &str) {
         if let Some(dir) = &self.events_dir {
+            let _guard = sidecar_file_lock().lock().ok();
             let path = dir.join(format!("{terminal_id}.jsonl"));
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// Reaps stale `term-*.jsonl` sidecar files under `events_dir` older than `max_age`,
+    /// skipping active terminal IDs, symlinks, non-regular files, and files whose last
+    /// JSONL event names a still-alive `producerPid`.
+    pub fn reap_stale_files(
+        events_dir: &Path,
+        max_age: Duration,
+        active_terminal_ids: &BTreeSet<String>,
+    ) -> usize {
+        let Ok(dir_meta) = fs::symlink_metadata(events_dir) else {
+            return 0;
+        };
+        if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(events_dir) else {
+            return 0;
+        };
+        let now = SystemTime::now();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let Some(tid) = name_str.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if !tid.starts_with("term-") || active_terminal_ids.contains(tid) {
+                continue;
+            }
+            let path = entry.path();
+            let _guard = sidecar_file_lock().lock().ok();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let is_old = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age > max_age);
+            if !is_old {
+                continue;
+            }
+            if last_producer_pid(&path).is_some_and(is_producer_pid_alive) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub fn register_terminal(&mut self, terminal_id: &str, generation: u64) {
@@ -349,6 +454,7 @@ fn parse_line(terminal_id: &str, expected_generation: u64, line: &str) -> Option
         },
         "agent_settled" => SidecarEventKind::AgentSettled {
             outcome: str_field("outcome"),
+            critical_class: str_field("criticalClass").or_else(|| str_field("critical_class")),
         },
         "tool" | "tool_start" => SidecarEventKind::ToolStart {
             name: str_field("name")
@@ -482,6 +588,7 @@ mod tests {
             got[1].kind,
             SidecarEventKind::AgentSettled {
                 outcome: Some("ok".to_string()),
+                critical_class: None,
             }
         );
 
@@ -653,6 +760,7 @@ mod tests {
             evs2[0].kind,
             SidecarEventKind::AgentSettled {
                 outcome: Some("ok".into()),
+                critical_class: None,
             }
         );
 
@@ -682,6 +790,57 @@ mod tests {
         );
         assert!(tailer.cursors["term-1"].partial.len() <= MAX_PARTIAL_LINE_BYTES);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reap_stale_files_skips_active_live_producer_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-sidecar-reap-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let active_path = dir.join("term-1.jsonl");
+        let live_path = dir.join("term-2.jsonl");
+        let dead_path = dir.join("term-3.jsonl");
+        fs::write(&active_path, "{\"type\":\"agent_start\"}\n").unwrap();
+        fs::write(
+            &live_path,
+            format!(
+                "{{\"type\":\"agent_start\",\"producerPid\":{}}}\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        fs::write(
+            &dead_path,
+            format!("{{\"type\":\"agent_start\",\"producerPid\":{dead_pid}}}\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        let victim = {
+            let v = dir.join("victim.txt");
+            fs::write(&v, "keep").unwrap();
+            std::os::unix::fs::symlink(&v, dir.join("term-4.jsonl")).unwrap();
+            v
+        };
+
+        let active = BTreeSet::from(["term-1".to_string()]);
+        std::thread::sleep(Duration::from_millis(5));
+        let reaped = SidecarTailer::reap_stale_files(&dir, Duration::ZERO, &active);
+        assert_eq!(reaped, 1);
+        assert!(active_path.exists());
+        assert!(live_path.exists());
+        assert!(!dead_path.exists());
+        #[cfg(unix)]
+        assert!(victim.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

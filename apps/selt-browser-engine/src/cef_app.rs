@@ -117,6 +117,18 @@ wrap_app! {
             if let Some(cmd) = command_line {
                 cmd.append_switch(Some(&cef::CefString::from("use-mock-keychain")));
                 cmd.append_switch(Some(&cef::CefString::from("disable-gpu-vsync")));
+                // Prevent background Chromium component downloads (~130+ MB) and cap SSD cache wear.
+                cmd.append_switch(Some(&cef::CefString::from("disable-component-update")));
+                cmd.append_switch(Some(&cef::CefString::from("disable-background-networking")));
+                cmd.append_switch(Some(&cef::CefString::from("disable-gpu-shader-disk-cache")));
+                cmd.append_switch_with_value(
+                    Some(&cef::CefString::from("disk-cache-size")),
+                    Some(&cef::CefString::from("16777216")),
+                );
+                cmd.append_switch_with_value(
+                    Some(&cef::CefString::from("media-cache-size")),
+                    Some(&cef::CefString::from("4194304")),
+                );
                 cmd.append_switch_with_value(
                     Some(&cef::CefString::from("disable-features")),
                     Some(&cef::CefString::from("HistoryManipulationIntervention")),

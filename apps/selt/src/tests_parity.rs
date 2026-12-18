@@ -201,6 +201,141 @@ fn attention_toast_and_clickable_attention_item_jump_to_terminal() {
 }
 
 #[test]
+fn attention_collects_and_routes_approvals_handoffs_failed_runs_and_missed_schedules() {
+    use selt_runtime::scheduler::{NewScheduledTask, ScheduledTaskStore, TaskSchedule};
+    use selt_shared::subagent_approval::SubagentApprovalRequest;
+
+    let data_dir = temp_dir("attention-all-sources-data");
+    let proj_a = temp_dir("attention-all-sources-a");
+    let proj_b = temp_dir("attention-all-sources-b");
+    fs::write(proj_a.join("README.md"), "# A\n").unwrap();
+    fs::write(proj_b.join("README.md"), "# B\n").unwrap();
+
+    // Seed a missed schedule on disk before loading AppState.
+    let mut pre = ScheduledTaskStore::load(data_dir.join("schedules.json"));
+    let _ = pre
+        .create(
+            NewScheduledTask {
+                title: "Nightly audit".into(),
+                prompt: "Audit repo".into(),
+                project_key: "general".into(),
+                cwd: proj_a.to_string_lossy().to_string(),
+                schedule: TaskSchedule::Interval { every_minutes: 60 },
+                model: None,
+                effort: None,
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+    pre.save().unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_a).unwrap();
+    let key_a = state.active_project_key();
+    let tid_a = state.terminals.seed_demo_tab("agent-a", b"ready\r\n");
+    state
+        .previews
+        .seed_demo_preview(&key_a, "http://localhost:3000/login", "Login");
+
+    // Switch to project B so project A's preview handoff and terminal are in the background.
+    state.open_project_dir(&proj_b).unwrap();
+    let tid_b = state.terminals.seed_demo_tab("agent-b", b"ready\r\n");
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid_b.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("failure".into()),
+            critical_class: Some("no-quiet-wins".into()),
+        },
+    });
+    state
+        .plan_board_ui
+        .pending_approvals
+        .push(SubagentApprovalRequest {
+            request_id: "req-1".into(),
+            parent_terminal_id: tid_a.clone(),
+            run_id: "bg-1".into(),
+            command: "cargo test".into(),
+            reason: "bash requires approval".into(),
+            created_at: 1,
+        });
+
+    let entries = crate::notifications::collect_attention_entries(&state);
+    assert_eq!(entries.len(), 4, "expected 4 entries, got: {entries:?}");
+    let idx_of = |kind| {
+        entries
+            .iter()
+            .position(|e| e.kind == kind)
+            .expect("missing expected attention kind")
+    };
+    let run_failed_idx = idx_of(crate::notifications::AttentionKind::RunFailed);
+    let approval_idx = idx_of(crate::notifications::AttentionKind::SubagentApproval);
+    let handoff_idx = idx_of(crate::notifications::AttentionKind::PreviewHandoff);
+    let missed_idx = idx_of(crate::notifications::AttentionKind::MissedSchedule);
+
+    let mut rt = test_runtime_with(state);
+
+    // 1. Clicking footer status-state opens attention popover; clicking RunFailed focuses & clears it.
+    rt.click("status-state");
+    assert!(rt.presented("attention-popover").is_some());
+    rt.click(&format!("attention-item-{run_failed_idx}"));
+    assert_ne!(rt.state.active_modal, ActiveModal::Attention);
+    assert!(
+        rt.state
+            .terminals
+            .activity
+            .activity_for(&tid_b)
+            .unwrap()
+            .last_failure
+            .is_none()
+    );
+
+    // 2. Clicking SubagentApproval focuses parent terminal (project A) and expands Activity pane.
+    rt.update(|s, _| s.activity_ui.expanded = Some(false));
+    rt.click("topbar-attention-pill");
+    assert!(rt.presented("attention-popover").is_some());
+    let approval_now = if approval_idx > run_failed_idx {
+        approval_idx - 1
+    } else {
+        approval_idx
+    };
+    rt.click(&format!("attention-item-{approval_now}"));
+    assert_eq!(rt.state.active_project_key(), key_a);
+    assert_eq!(
+        rt.state.terminals.active_tab().map(|t| t.id.as_str()),
+        Some(tid_a.as_str())
+    );
+    assert_eq!(rt.state.activity_ui.expanded, Some(true));
+
+    // 3. Clicking PreviewHandoff from project B switches to project A and opens Web Preview.
+    rt.update(|s, _| s.select_project_index(1));
+    assert_ne!(rt.state.active_project_key(), key_a);
+    rt.click("topbar-attention-pill");
+    let handoff_now = if handoff_idx > run_failed_idx {
+        handoff_idx - 1
+    } else {
+        handoff_idx
+    };
+    rt.click(&format!("attention-item-{handoff_now}"));
+    assert_eq!(rt.state.active_project_key(), key_a);
+    assert_eq!(rt.state.right_pane, crate::app::RightPane::Preview);
+
+    // 4. Clicking MissedSchedule opens Scheduled Tasks panel.
+    rt.click("topbar-attention-pill");
+    let missed_now = if missed_idx > run_failed_idx {
+        missed_idx - 1
+    } else {
+        missed_idx
+    };
+    rt.click(&format!("attention-item-{missed_now}"));
+    assert_eq!(rt.state.right_pane, crate::app::RightPane::Schedules);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_a);
+    let _ = fs::remove_dir_all(&proj_b);
+}
+
+#[test]
 fn omnibar_all_mode_keyboard_nav_tab_switch_and_project_switch() {
     let data_dir = temp_dir("omnibar-all-data");
     let proj1 = temp_dir("omnibar-proj-1");
@@ -807,167 +942,286 @@ fn terminal_drop_hover_and_path_insertion_respect_tab_kind() {
 #[test]
 fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
     let data_dir = temp_dir("long-toast-data");
+    for theme in [
+        selt_shared::preferences::ThemeId::Dark,
+        selt_shared::preferences::ThemeId::Light,
+    ] {
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.prefs.theme = theme;
+        state.seed_workspace_scene();
+        state.terminals.seed_demo_tab("term-sched", b"ready\r\n");
+        state.terminals.activate_tab(0);
+
+        let long_title = "Nightly integration verification and release readiness audit for https://example.com/very/long/unbreakable_path_segment_without_any_spaces_abcdefghijklmnopqrstuvwxyz_0123456789_0123456789 and extra trailing words to exceed three wrapped lines comfortably";
+        let summary = format!("Scheduled task started: {long_title}");
+        state.toast_notice = Some(ToastNotice {
+            terminal_id: "term-scheduled-very-long-identifier-without-spaces-0123456789".into(),
+            summary: summary.clone(),
+            tone: ToastTone::Info,
+            title: "Scheduled task",
+        });
+        let tones = [
+            ToastTone::Info,
+            ToastTone::Success,
+            ToastTone::Warning,
+            ToastTone::Error,
+        ];
+        for (i, tone) in tones.into_iter().enumerate() {
+            state.push_toast(tone, format!("Scheduled task #{i}: {long_title}"));
+        }
+        // Pushing an identical (tone, message) must coalesce instead of evicting other toasts.
+        state.push_toast(ToastTone::Info, format!("Scheduled task #0: {long_title}"));
+        assert_eq!(state.stacked_toasts.len(), 4);
+
+        state.right_pane = RightPane::Schedules;
+        state.schedules_ui.store.load_error = Some(format!(
+            "Could not parse /Users/example/very/long/path/without/spaces/{long_title}/schedules.json: expected value at line 1 column 1"
+        ));
+        state.schedules_ui.form_open = true;
+        state.schedules_ui.form_error = Some(format!(
+            "Unknown provider 'custom' in model override 'custom/{long_title}'"
+        ));
+
+        let env = rune::Env {
+            system_dark: theme == selt_shared::preferences::ThemeId::Dark,
+            scale: 2.0,
+        };
+        let mut rt = rune::Runtime::new(state, crate::view, (960.0, 600.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let [win_w, win_h] = rt.state.window_span;
+        assert_eq!((win_w, win_h), (960.0, 600.0));
+
+        let notice_rect = rt
+            .presented("notification-toast")
+            .expect("notification-toast")
+            .0;
+        let summary_rect = rt.presented("toast-summary").expect("toast-summary").0;
+        let notice_dismiss = rt.presented("toast-dismiss").expect("toast-dismiss").0;
+        let jump_rect = rt.presented("toast-jump").expect("toast-jump").0;
+
+        assert!(notice_rect[0] >= 0.0, "notice left: {}", notice_rect[0]);
+        assert!(notice_rect[2] <= 340.5, "notice width: {}", notice_rect[2]);
+        assert!(
+            notice_rect[0] + notice_rect[2] <= win_w + 0.5,
+            "notice right {} > win_w {win_w}",
+            notice_rect[0] + notice_rect[2]
+        );
+        assert!(
+            summary_rect[0] + summary_rect[2] <= notice_rect[0] + notice_rect[2] + 0.5,
+            "summary right {} > notice right {}",
+            summary_rect[0] + summary_rect[2],
+            notice_rect[0] + notice_rect[2]
+        );
+        assert!(
+            summary_rect[3] > 28.0 && summary_rect[3] <= 58.0,
+            "summary height {} must wrap onto multiple lines and clamp to 3 lines",
+            summary_rect[3]
+        );
+        assert!(
+            notice_dismiss[2] >= 19.5
+                && notice_dismiss[0] + notice_dismiss[2] <= notice_rect[0] + notice_rect[2] + 0.5,
+            "notice dismiss rect out of bounds: {notice_dismiss:?}"
+        );
+        assert!(
+            jump_rect[0] + jump_rect[2] <= notice_rect[0] + notice_rect[2] + 0.5
+                && jump_rect[1] + jump_rect[3] <= notice_rect[1] + notice_rect[3] + 0.5,
+            "jump button rect out of bounds: {jump_rect:?}"
+        );
+
+        let stack_rect = rt.presented("stacked-toasts").expect("stacked-toasts").0;
+        assert!(
+            stack_rect[1] >= notice_rect[1] + notice_rect[3],
+            "stacked-toasts top {} overlaps notification-toast bottom {}",
+            stack_rect[1],
+            notice_rect[1] + notice_rect[3]
+        );
+
+        let toast_ids: Vec<u64> = rt.state.stacked_toasts.iter().map(|t| t.id).collect();
+        assert_eq!(toast_ids.len(), 4);
+        for id in &toast_ids {
+            let row_rect = rt
+                .presented(&format!("stacked-toast-{id}"))
+                .expect("stacked-toast")
+                .0;
+            let text_rect = rt
+                .presented(&format!("stacked-toast-text-{id}"))
+                .expect("stacked-toast-text")
+                .0;
+            let dismiss_rect = rt
+                .presented(&format!("stacked-toast-dismiss-{id}"))
+                .expect("stacked-toast-dismiss")
+                .0;
+
+            assert!(row_rect[0] >= 0.0, "toast {id} left: {}", row_rect[0]);
+            assert!(row_rect[2] <= 340.5, "toast {id} width: {}", row_rect[2]);
+            assert!(
+                row_rect[0] + row_rect[2] <= win_w + 0.5,
+                "toast {id} right {} > win_w {win_w}",
+                row_rect[0] + row_rect[2]
+            );
+            assert!(
+                row_rect[1] + row_rect[3] <= win_h - 32.0,
+                "toast {id} bottom {} overlaps status bar (win_h {win_h})",
+                row_rect[1] + row_rect[3]
+            );
+            assert!(
+                text_rect[3] > 28.0 && text_rect[3] <= 58.0,
+                "toast {id} text height {} must wrap onto multiple lines and clamp to 3 lines",
+                text_rect[3]
+            );
+            assert!(
+                row_rect[3] > 44.0 && row_rect[3] <= 76.0,
+                "toast {id} row height {} should be bounded by max_lines(3)",
+                row_rect[3]
+            );
+            assert!(
+                dismiss_rect[2] >= 17.5
+                    && dismiss_rect[0] + dismiss_rect[2] <= row_rect[0] + row_rect[2] + 0.5,
+                "toast {id} dismiss out of bounds: {dismiss_rect:?}"
+            );
+            assert!(
+                text_rect[0] + text_rect[2] <= dismiss_rect[0] + 0.5,
+                "toast {id} text right {} overlaps dismiss left {}",
+                text_rect[0] + text_rect[2],
+                dismiss_rect[0]
+            );
+        }
+
+        // Schedules panel banners/errors wrap cleanly inside the pane bounds.
+        let pane_rect = rt.presented("schedules-pane").expect("schedules-pane").0;
+        let load_err_rect = rt
+            .presented("schedules-load-error-text")
+            .expect("schedules-load-error-text")
+            .0;
+        assert!(
+            load_err_rect[0] + load_err_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5
+                && load_err_rect[3] > 24.0,
+            "load error text must wrap within schedules-pane: {load_err_rect:?} vs {pane_rect:?}"
+        );
+        if let Some((form_err_rect, _)) = rt.presented("schedules-form-error") {
+            assert!(
+                form_err_rect[0] + form_err_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5
+                    && form_err_rect[3] > 24.0,
+                "form error text must wrap within schedules-pane: {form_err_rect:?} vs {pane_rect:?}"
+            );
+        }
+
+        rt.click(&format!("stacked-toast-dismiss-{}", toast_ids[0]));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.stacked_toasts.len(), 3);
+        rt.click("toast-dismiss");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.toast_notice.is_none());
+    }
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn modal_scoped_toast_dismiss_does_not_close_settings_or_pierce_through() {
+    let data_dir = temp_dir("modal-toast-scope");
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.seed_workspace_scene();
-    state.terminals.seed_demo_tab("term-sched", b"ready\r\n");
-    state.terminals.activate_tab(0);
-
-    let long_title = "Nightly integration verification and release readiness audit for https://example.com/very/long/unbreakable_path_segment_without_any_spaces_abcdefghijklmnopqrstuvwxyz_0123456789_0123456789 and extra trailing words to exceed three wrapped lines comfortably";
-    let summary = format!("Scheduled task started: {long_title}");
+    state.set_active_modal(ActiveModal::Settings);
+    state.push_toast(ToastTone::Info, "Background notice while settings open");
+    let toast_id = state.stacked_toasts[0].id;
     state.toast_notice = Some(ToastNotice {
-        terminal_id: "term-scheduled-very-long-identifier-without-spaces-0123456789".into(),
-        summary: summary.clone(),
+        terminal_id: "term-1".into(),
+        summary: "Verify passed: cargo test".into(),
+        tone: ToastTone::Success,
+        title: "Verify passed",
     });
-    for i in 0..4 {
-        state.push_toast(
-            if i % 2 == 0 {
-                ToastTone::Info
-            } else {
-                ToastTone::Warning
-            },
-            format!("Scheduled task #{i}: {long_title}"),
-        );
-    }
-    state.right_pane = RightPane::Schedules;
-    state.schedules_ui.store.load_error = Some(format!(
-        "Could not parse /Users/example/very/long/path/without/spaces/{long_title}/schedules.json: expected value at line 1 column 1"
-    ));
-    state.schedules_ui.form_open = true;
-    state.schedules_ui.form_error = Some(format!(
-        "Unknown provider 'custom' in model override 'custom/{long_title}'"
-    ));
 
-    let env = rune::Env {
-        system_dark: true,
-        scale: 2.0,
-    };
-    let mut rt = rune::Runtime::new(state, crate::view, (960.0, 600.0), env);
-    rt.frame(0.0);
+    let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
-    let [win_w, win_h] = rt.state.window_span;
-    assert_eq!((win_w, win_h), (960.0, 600.0));
+    assert_eq!(rt.state.active_modal, ActiveModal::Settings);
 
-    let notice_rect = rt
-        .presented("notification-toast")
-        .expect("notification-toast")
-        .0;
-    let summary_rect = rt.presented("toast-summary").expect("toast-summary").0;
-    let notice_dismiss = rt.presented("toast-dismiss").expect("toast-dismiss").0;
-    let jump_rect = rt.presented("toast-jump").expect("toast-jump").0;
-
-    assert!(notice_rect[0] >= 0.0, "notice left: {}", notice_rect[0]);
-    assert!(notice_rect[2] <= 340.5, "notice width: {}", notice_rect[2]);
-    assert!(
-        notice_rect[0] + notice_rect[2] <= win_w + 0.5,
-        "notice right {} > win_w {win_w}",
-        notice_rect[0] + notice_rect[2]
-    );
-    assert!(
-        summary_rect[0] + summary_rect[2] <= notice_rect[0] + notice_rect[2] + 0.5,
-        "summary right {} > notice right {}",
-        summary_rect[0] + summary_rect[2],
-        notice_rect[0] + notice_rect[2]
-    );
-    assert!(
-        summary_rect[3] > 28.0 && summary_rect[3] <= 58.0,
-        "summary height {} must wrap onto multiple lines and clamp to 3 lines",
-        summary_rect[3]
-    );
-    assert!(
-        notice_dismiss[2] >= 19.5
-            && notice_dismiss[0] + notice_dismiss[2] <= notice_rect[0] + notice_rect[2] + 0.5,
-        "notice dismiss rect out of bounds: {notice_dismiss:?}"
-    );
-    assert!(
-        jump_rect[0] + jump_rect[2] <= notice_rect[0] + notice_rect[2] + 0.5
-            && jump_rect[1] + jump_rect[3] <= notice_rect[1] + notice_rect[3] + 0.5,
-        "jump button rect out of bounds: {jump_rect:?}"
-    );
-
-    let stack_rect = rt.presented("stacked-toasts").expect("stacked-toasts").0;
-    assert!(
-        stack_rect[1] >= notice_rect[1] + notice_rect[3],
-        "stacked-toasts top {} overlaps notification-toast bottom {}",
-        stack_rect[1],
-        notice_rect[1] + notice_rect[3]
-    );
-
-    let toast_ids: Vec<u64> = rt.state.stacked_toasts.iter().map(|t| t.id).collect();
-    assert_eq!(toast_ids.len(), 4);
-    for id in &toast_ids {
-        let row_rect = rt
-            .presented(&format!("stacked-toast-{id}"))
-            .expect("stacked-toast")
-            .0;
-        let text_rect = rt
-            .presented(&format!("stacked-toast-text-{id}"))
-            .expect("stacked-toast-text")
-            .0;
-        let dismiss_rect = rt
-            .presented(&format!("stacked-toast-dismiss-{id}"))
-            .expect("stacked-toast-dismiss")
-            .0;
-
-        assert!(row_rect[0] >= 0.0, "toast {id} left: {}", row_rect[0]);
-        assert!(row_rect[2] <= 340.5, "toast {id} width: {}", row_rect[2]);
-        assert!(
-            row_rect[0] + row_rect[2] <= win_w + 0.5,
-            "toast {id} right {} > win_w {win_w}",
-            row_rect[0] + row_rect[2]
-        );
-        assert!(
-            row_rect[1] + row_rect[3] <= win_h - 32.0,
-            "toast {id} bottom {} overlaps status bar (win_h {win_h})",
-            row_rect[1] + row_rect[3]
-        );
-        assert!(
-            text_rect[3] > 28.0 && text_rect[3] <= 58.0,
-            "toast {id} text height {} must wrap onto multiple lines and clamp to 3 lines",
-            text_rect[3]
-        );
-        assert!(
-            row_rect[3] > 44.0 && row_rect[3] <= 76.0,
-            "toast {id} row height {} should be bounded by max_lines(3)",
-            row_rect[3]
-        );
-        assert!(
-            dismiss_rect[2] >= 17.5
-                && dismiss_rect[0] + dismiss_rect[2] <= row_rect[0] + row_rect[2] + 0.5,
-            "toast {id} dismiss out of bounds: {dismiss_rect:?}"
-        );
-        assert!(
-            text_rect[0] + text_rect[2] <= dismiss_rect[0] + 0.5,
-            "toast {id} text right {} overlaps dismiss left {}",
-            text_rect[0] + text_rect[2],
-            dismiss_rect[0]
-        );
-    }
-
-    // Schedules panel banners/errors wrap cleanly inside the pane bounds.
-    let pane_rect = rt.presented("schedules-pane").expect("schedules-pane").0;
-    let load_err_rect = rt
-        .presented("schedules-load-error-text")
-        .expect("schedules-load-error-text")
-        .0;
-    assert!(
-        load_err_rect[0] + load_err_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5
-            && load_err_rect[3] > 24.0,
-        "load error text must wrap within schedules-pane: {load_err_rect:?} vs {pane_rect:?}"
-    );
-    if let Some((form_err_rect, _)) = rt.presented("schedules-form-error") {
-        assert!(
-            form_err_rect[0] + form_err_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5
-                && form_err_rect[3] > 24.0,
-            "form error text must wrap within schedules-pane: {form_err_rect:?} vs {pane_rect:?}"
-        );
-    }
-
-    rt.click(&format!("stacked-toast-dismiss-{}", toast_ids[0]));
+    rt.click(&format!("stacked-toast-dismiss-{toast_id}"));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.stacked_toasts.len(), 3);
+    assert!(rt.state.stacked_toasts.is_empty());
+    assert_eq!(
+        rt.state.active_modal,
+        ActiveModal::Settings,
+        "dismissing a stacked toast must not dismiss Settings modal"
+    );
+
     rt.click("toast-dismiss");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.toast_notice.is_none());
+    assert_eq!(
+        rt.state.active_modal,
+        ActiveModal::Settings,
+        "dismissing notification toast must not dismiss Settings modal"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn subagent_approval_targets_selected_request_id_and_run_failed_clears_on_jump() {
+    use selt_shared::subagent_approval::SubagentApprovalRequest;
+
+    let data_dir = temp_dir("attention-approval-id");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let tid_a = state.terminals.seed_demo_tab("term-a", b"ready\r\n");
+    let tid_b = state.terminals.seed_demo_tab("term-b", b"ready\r\n");
+    state.plan_board_ui.pending_approvals.extend([
+        SubagentApprovalRequest {
+            request_id: "req-1".into(),
+            parent_terminal_id: tid_a.clone(),
+            run_id: "bg-1".into(),
+            command: "cargo check".into(),
+            reason: "bash".into(),
+            created_at: 1,
+        },
+        SubagentApprovalRequest {
+            request_id: "req-2".into(),
+            parent_terminal_id: tid_b.clone(),
+            run_id: "bg-2".into(),
+            command: "cargo test".into(),
+            reason: "bash".into(),
+            created_at: 2,
+        },
+    ]);
+    let entries = crate::notifications::collect_attention_entries(&state);
+    let entry_2 = entries
+        .iter()
+        .find(|e| e.target_id.as_deref() == Some("req-2"))
+        .expect("req-2 entry")
+        .clone();
+    state.focus_attention_entry(&entry_2);
+    assert_eq!(
+        state.plan_board_ui.selected_approval_request_id.as_deref(),
+        Some("req-2")
+    );
+    assert!(state.decide_subagent_approval_by_id("req-2", true));
+    assert_eq!(state.plan_board_ui.pending_approvals.len(), 1);
+    assert_eq!(state.plan_board_ui.pending_approvals[0].request_id, "req-1");
+    assert!(state.plan_board_ui.selected_approval_request_id.is_none());
+
+    // RunFailed clears when jumping to the terminal via focus_attention_terminal.
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid_a.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("failure".into()),
+            critical_class: Some("no-quiet-wins".into()),
+        },
+    });
+    assert!(
+        crate::notifications::collect_attention_entries(&state)
+            .iter()
+            .any(|e| e.kind == crate::notifications::AttentionKind::RunFailed
+                && e.terminal_id == tid_a)
+    );
+    state.focus_attention_terminal(&tid_a);
+    assert!(
+        !crate::notifications::collect_attention_entries(&state)
+            .iter()
+            .any(|e| e.kind == crate::notifications::AttentionKind::RunFailed
+                && e.terminal_id == tid_a)
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
 }

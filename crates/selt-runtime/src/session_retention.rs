@@ -157,7 +157,10 @@ impl SessionRetentionOwner {
         policy: &RetentionPolicy,
         now_ms: u64,
     ) -> RetentionReport {
-        if !self.sessions_root.is_dir() {
+        let Ok(root_meta) = fs::symlink_metadata(&self.sessions_root) else {
+            return RetentionReport::default();
+        };
+        if !root_meta.file_type().is_dir() || root_meta.file_type().is_symlink() {
             return RetentionReport::default();
         }
         let Some(_lock) = self.acquire_process_lock(now_ms) else {
@@ -166,6 +169,7 @@ impl SessionRetentionOwner {
 
         let claimed = self.read_claimed_sessions();
         let mut ledger = self.load_ledger();
+        let before_entries = ledger.entries.clone();
         let Ok(rd) = fs::read_dir(&self.sessions_root) else {
             return RetentionReport::default();
         };
@@ -244,7 +248,9 @@ impl SessionRetentionOwner {
             kept_bytes = kept_bytes.saturating_add(entry.bytes);
         }
 
-        let _ = self.save_ledger(&ledger);
+        if report.pruned > 0 || ledger.entries != before_entries {
+            let _ = self.save_ledger(&ledger);
+        }
         report.kept = kept_count;
         report
     }
@@ -581,5 +587,50 @@ mod tests {
         assert!(root.join("sess-live").is_dir());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_rejects_symlinked_root_and_skips_unchanged_ledger_write() {
+        let base = std::env::temp_dir().join(format!(
+            "selt-ret-guard-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let real_root = base.join("real");
+        fs::create_dir_all(real_root.join("sess-1/current")).unwrap();
+        fs::write(real_root.join("sess-1/current/session.jsonl"), "ok").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_root = base.join("link");
+            std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+            let policy = RetentionPolicy {
+                max_sessions: 0,
+                max_age_ms: 0,
+                max_total_bytes: 0,
+            };
+            let rep = SessionRetentionOwner::new(&link_root).prune(&BTreeSet::new(), &policy, 999);
+            assert_eq!(rep.pruned, 0);
+            assert!(real_root.join("sess-1").is_dir());
+        }
+
+        let owner = SessionRetentionOwner::new(&real_root);
+        let policy = RetentionPolicy {
+            max_sessions: 10,
+            max_age_ms: 0,
+            max_total_bytes: 1024 * 1024,
+        };
+        let rep1 = owner.prune(&BTreeSet::new(), &policy, 10_000);
+        assert_eq!(rep1.kept, 1);
+        let ledger_path = real_root.join(LEDGER_FILE_NAME);
+        let mtime1 = fs::metadata(&ledger_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let rep2 = owner.prune(&BTreeSet::new(), &policy, 20_000);
+        assert_eq!(rep2.pruned, 0);
+        assert_eq!(rep2.kept, 1);
+        let mtime2 = fs::metadata(&ledger_path).unwrap().modified().unwrap();
+        assert_eq!(mtime1, mtime2, "unchanged prune must not rewrite ledger");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

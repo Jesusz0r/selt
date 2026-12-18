@@ -94,9 +94,7 @@ use hooks::{
     editor_hooks, explorer_content_hooks, explorer_hooks, palette_hooks, preview_hooks,
     terminal_hooks, topbar_hooks,
 };
-use layout::{
-    explorer_divider, main_split_divider, notification_toast, status_bar, wrap_split_pane,
-};
+use layout::{explorer_divider, main_split_divider, status_bar, wrap_split_pane};
 use menu::attach_native_menus;
 use palette::{PaletteMode, palette_overlay};
 use plan_board_panel::plan_board_pane;
@@ -340,7 +338,12 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         })
         .on_layout_tx(|s: &mut AppState, rect: [f32; 4], _| {
             s.window_span = [rect[2], rect[3]];
-        })
+        });
+
+    let mut modal_host = col()
+        .key("app-modal-host")
+        .w_full()
+        .h_full()
         .child(topbar(
             TopbarProps {
                 chrome_insets: tb_props.chrome_insets,
@@ -363,31 +366,40 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         ))
         .child(body);
 
-    if let Some(notice) = &state.toast_notice {
-        root = root.child(notification_toast(notice, state.window_span, p));
-    }
     if let Some(popover) = topbar_popovers(tb_props, p, &tb_hooks) {
-        root = root.child(popover);
+        modal_host = modal_host.child(popover);
     }
     if let Some(modal) = settings::settings_overlay(state, p) {
-        root = root.child(modal);
+        modal_host = modal_host.child(modal);
     }
     if let Some(modal) = github_modal::github_intake_overlay(state, p) {
-        root = root.child(modal);
+        modal_host = modal_host.child(modal);
     }
     if let Some(modal) = commit_modal::commit_message_overlay(state, p) {
-        root = root.child(modal);
+        modal_host = modal_host.child(modal);
     }
     if let Some(overlay) =
         palette_overlay(&state.palette, &state.prefs.shortcuts, p, &palette_hooks())
     {
-        root = root.child(overlay);
+        modal_host = modal_host.child(overlay);
     }
     if let Some(chooser) = terminal_chooser::terminal_chooser_overlay(state, p) {
-        root = root.child(chooser);
+        modal_host = modal_host.child(chooser);
     }
     if let Some(unsaved) = unsaved::unsaved_confirm_overlay(state, p) {
-        root = root.child(unsaved);
+        modal_host = modal_host.child(unsaved);
+    }
+
+    root = root.child(modal_host);
+    if state.active_modal != ActiveModal::Attention
+        && let Some(notice) = &state.toast_notice
+    {
+        root = root.child(notifications::notification_toast(
+            notice,
+            state.window_span,
+            state.prefs.theme,
+            p,
+        ));
     }
     if let Some(stack) = notifications::stacked_toasts_overlay(state, p) {
         root = root.child(stack);
@@ -657,7 +669,7 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
                         tx.copy(String::new());
                     }
                     s.push_toast(
-                        notifications::ToastTone::Info,
+                        notifications::ToastTone::Success,
                         format!(
                             "Captured clipboard secret '{}' blindly ({}, {} chars)",
                             meta.label, meta.handle, meta.length
@@ -820,6 +832,32 @@ fn main() {
                 s.set_active_modal(ActiveModal::Settings);
             }),
             ("preview", |s| s.seed_preview_scene()),
+            ("toasts", |s| {
+                s.seed_workspace_scene();
+                s.app_update_state = selt_runtime::app_update::AppUpdateState::Error {
+                    phase: selt_runtime::app_update::AppUpdateErrorPhase::Stage,
+                    message: "Downloaded Selt.app failed signature verification.".into(),
+                };
+                s.toast_notice = Some(crate::app::ToastNotice {
+                    terminal_id: "term-2".into(),
+                    summary: "Verify passed: cargo test --workspace (142 passed)".into(),
+                    tone: notifications::ToastTone::Success,
+                    title: "Verify passed",
+                });
+                s.push_toast(notifications::ToastTone::Info, "Checking for Selt updates…");
+                s.push_toast(
+                    notifications::ToastTone::Success,
+                    "Selt v0.3.3 is ready — click Update in the status bar to restart",
+                );
+                s.push_toast(
+                    notifications::ToastTone::Warning,
+                    "Web Preview awaits your handoff decision (Continue / Cancel)",
+                );
+                s.push_toast(
+                    notifications::ToastTone::Error,
+                    "Update failed: Downloaded Selt.app failed macOS Developer ID signature verification.",
+                );
+            }),
         ],
         ..AppSpec::new("Selt", (1440.0, 900.0), AppState::from_cli_args, view)
     };

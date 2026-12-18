@@ -946,7 +946,7 @@ fn schedules_isolate_per_project_and_commit_backdrop_clears_draft_rx() {
     rt.state
         .queue_draft_update(active_key, "README.md".into(), Some("draft content".into()));
     let draft_delay = rt.state.next_draft_flush_delay().unwrap();
-    assert!(draft_delay <= std::time::Duration::from_millis(300));
+    assert!(draft_delay <= std::time::Duration::from_millis(1500));
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_a);

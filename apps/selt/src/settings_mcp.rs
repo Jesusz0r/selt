@@ -262,10 +262,18 @@ pub(crate) fn mcp_tab(state: &AppState, p: SeltPalette) -> El {
                 .w_full()
                 .px(10.0)
                 .py(6.0)
-                .radius(6.0)
-                .fill(p.accent.alpha(0.10))
-                .border(1.0, p.accent.alpha(0.4))
-                .child(text(status.clone()).font(mono).color(p.accent)),
+                .radius(8.0)
+                .continuous_corners()
+                .fill(p.accent.alpha(0.08))
+                .border(1.0, p.accent.alpha(0.28))
+                .child(
+                    text(status.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .font(mono)
+                        .color(p.accent),
+                ),
         );
     }
 

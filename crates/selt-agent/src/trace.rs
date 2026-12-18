@@ -5,13 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::durable_write::atomic_write_no_sync;
 use serde::{Deserialize, Serialize};
 
 use crate::rates::TraceCostResult;
 
 pub const TRACE_SCHEMA_VERSION: u32 = 2;
-pub const DEFAULT_TRACE_RETENTION_CAP: usize = 64;
+pub const DEFAULT_TRACE_RETENTION_CAP: usize = 32;
 pub const DEFAULT_TRACE_MAX_RECORD_BYTES: usize = 256 * 1024;
 pub const MANIFEST_FILE: &str = "trace-manifest.json";
 pub const INDEX_FILE: &str = "trace-index.json";
@@ -137,15 +137,48 @@ impl TraceWriter {
             .unwrap_or(0)
     }
 
+    fn rebuild_manifest(dir: &Path, retention_cap: usize) -> TraceManifest {
+        let mut entries = Vec::new();
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let Some(file_name) = name.to_str() else {
+                    continue;
+                };
+                if !file_name.starts_with("turn-") || !file_name.ends_with(".json") {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(ent.path()) else {
+                    continue;
+                };
+                if let Ok(rec) = serde_json::from_str::<TraceRecord>(&raw) {
+                    entries.push(TraceManifestEntry {
+                        turn: rec.turn,
+                        file: file_name.to_string(),
+                        model: rec.model,
+                        settled: rec.settled,
+                        disposition: rec.disposition,
+                    });
+                }
+            }
+        }
+        entries.sort_by_key(|e| e.turn);
+        TraceManifest {
+            schema_version: TRACE_SCHEMA_VERSION,
+            retention_cap,
+            entries,
+        }
+    }
+
     pub fn write_turn(&mut self, record: &TraceRecord) -> Result<PathBuf, String> {
         fs::create_dir_all(&self.dir).map_err(|e| format!("create trace dir: {e}"))?;
 
         let mut normalized = normalize_record(record, MAX_STRING_CHARS);
-        let mut bytes = serde_json::to_vec_pretty(&normalized)
-            .map_err(|e| format!("serialize trace record: {e}"))?;
+        let mut bytes =
+            serde_json::to_vec(&normalized).map_err(|e| format!("serialize trace record: {e}"))?;
         if bytes.len() > DEFAULT_TRACE_MAX_RECORD_BYTES {
             normalized = normalize_record(&normalized, 1_024);
-            bytes = serde_json::to_vec_pretty(&normalized)
+            bytes = serde_json::to_vec(&normalized)
                 .map_err(|e| format!("serialize bounded trace record: {e}"))?;
         }
         if bytes.len() > DEFAULT_TRACE_MAX_RECORD_BYTES {
@@ -154,13 +187,17 @@ impl TraceWriter {
 
         let file_name = format!("turn-{:04}.json", normalized.turn);
         let turn_path = self.dir.join(&file_name);
-        durable_atomic_write(&turn_path, &bytes).map_err(|e| format!("write trace turn: {e}"))?;
+        atomic_write_no_sync(&turn_path, &bytes).map_err(|e| format!("write trace turn: {e}"))?;
 
-        let mut manifest = Self::load_manifest(&self.dir)?.unwrap_or(TraceManifest {
-            schema_version: TRACE_SCHEMA_VERSION,
-            retention_cap: self.retention_cap,
-            entries: Vec::new(),
-        });
+        let mut manifest = match Self::load_manifest(&self.dir) {
+            Ok(Some(m)) => m,
+            Ok(None) => TraceManifest {
+                schema_version: TRACE_SCHEMA_VERSION,
+                retention_cap: self.retention_cap,
+                entries: Vec::new(),
+            },
+            Err(_) => Self::rebuild_manifest(&self.dir, self.retention_cap),
+        };
         manifest.retention_cap = self.retention_cap;
         manifest.entries.retain(|e| e.turn != normalized.turn);
         manifest.entries.push(TraceManifestEntry {
@@ -177,9 +214,9 @@ impl TraceWriter {
             let _ = fs::remove_file(self.dir.join(evicted.file));
         }
 
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| format!("serialize trace manifest: {e}"))?;
-        durable_atomic_write(&self.dir.join(MANIFEST_FILE), &manifest_bytes)
+        let manifest_bytes =
+            serde_json::to_vec(&manifest).map_err(|e| format!("serialize trace manifest: {e}"))?;
+        atomic_write_no_sync(&self.dir.join(MANIFEST_FILE), &manifest_bytes)
             .map_err(|e| format!("write trace manifest: {e}"))?;
         let index_json = serde_json::json!({
             "schemaVersion": TRACE_SCHEMA_VERSION,
@@ -189,8 +226,8 @@ impl TraceWriter {
             "lastDisposition": normalized.disposition,
             "entries": manifest.entries,
         });
-        if let Ok(index_bytes) = serde_json::to_vec_pretty(&index_json) {
-            let _ = durable_atomic_write(&self.dir.join(INDEX_FILE), &index_bytes);
+        if let Ok(index_bytes) = serde_json::to_vec(&index_json) {
+            let _ = atomic_write_no_sync(&self.dir.join(INDEX_FILE), &index_bytes);
         }
         Ok(turn_path)
     }
@@ -246,6 +283,22 @@ mod tests {
         assert!(saved.prompt_preview.chars().count() <= MAX_STRING_CHARS + 1);
         assert_eq!(TraceWriter::last_recorded_turn(&dir), 5);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_turn_recovers_from_zero_byte_manifest() {
+        let dir = std::env::temp_dir().join(format!("selt-trace-heal-{}", Uuid::new_v4()));
+        let mut writer = TraceWriter::new(dir.clone(), 2);
+        writer.write_turn(&sample_record(1, "a".into())).unwrap();
+        writer.write_turn(&sample_record(2, "b".into())).unwrap();
+        // Simulate power-loss 0-byte truncation of trace-manifest.json.
+        fs::write(dir.join(MANIFEST_FILE), b"").unwrap();
+        writer.write_turn(&sample_record(3, "c".into())).unwrap();
+        let manifest = TraceWriter::load_manifest(&dir).unwrap().unwrap();
+        let turns: Vec<u64> = manifest.entries.iter().map(|e| e.turn).collect();
+        assert_eq!(turns, vec![2, 3]);
+        assert!(!dir.join("turn-0001.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

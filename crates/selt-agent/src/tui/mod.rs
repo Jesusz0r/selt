@@ -85,6 +85,16 @@ pub struct InteractiveLaunchOpts {
 pub fn emit_bash_intervention(sidecar: &SidecarWriter, request_id: &str, command: &str) {
     let summary = if std::env::var("SELT_REMOTE_APPROVAL").as_deref() == Ok("1") {
         format!("Approve bash: {}", command.trim())
+    } else if command.starts_with("MCP ") {
+        "MCP tool approval requested".to_string()
+    } else if command.starts_with("preview ") {
+        "Web Preview approval requested".to_string()
+    } else if command.starts_with("handoff ") {
+        "Session handoff approval requested".to_string()
+    } else if command.starts_with("schedule ") {
+        "Scheduled task approval requested".to_string()
+    } else if command.starts_with("secret ") {
+        "Secret action approval requested".to_string()
     } else {
         "Bash command approval requested".to_string()
     };

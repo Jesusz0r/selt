@@ -24,6 +24,7 @@ pub struct TerminalActivity {
     pub status: ActivityStatus,
     pub active_tool: Option<String>,
     pub blocked_reason: Option<String>,
+    pub last_failure: Option<String>,
     pub pending_intervention_id: Option<String>,
     pub consecutive_tool_failures: u32,
     pub run_active: bool,
@@ -40,6 +41,7 @@ impl TerminalActivity {
             status: ActivityStatus::Unknown,
             active_tool: None,
             blocked_reason: None,
+            last_failure: None,
             pending_intervention_id: None,
             consecutive_tool_failures: 0,
             run_active: false,
@@ -77,6 +79,12 @@ impl ActivityReducer {
         self.by_terminal.remove(terminal_id);
     }
 
+    pub fn clear_failure(&mut self, terminal_id: &str) {
+        if let Some(entry) = self.by_terminal.get_mut(terminal_id) {
+            entry.last_failure = None;
+        }
+    }
+
     pub fn apply_sidecar_event(&mut self, event: &SidecarEvent) {
         let entry = self
             .by_terminal
@@ -89,6 +97,7 @@ impl ActivityReducer {
                 entry.status = ActivityStatus::Working;
                 entry.run_active = true;
                 entry.blocked_reason = None;
+                entry.last_failure = None;
                 if fresh_run {
                     entry.consecutive_tool_failures = 0;
                 }
@@ -136,11 +145,37 @@ impl ActivityReducer {
                     };
                 }
             }
-            SidecarEventKind::AgentSettled { .. } | SidecarEventKind::SessionReady { .. } => {
+            SidecarEventKind::AgentSettled {
+                outcome,
+                critical_class,
+            } => {
                 entry.status = ActivityStatus::Idle;
                 entry.run_active = false;
                 entry.active_tool = None;
                 entry.blocked_reason = None;
+                entry.pending_intervention_id = None;
+                entry.consecutive_tool_failures = 0;
+                entry.last_failure = if outcome.as_deref() == Some("failure") {
+                    Some(
+                        match critical_class
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(c) => format!("Run failed ({c})"),
+                            None => "Agent run failed".to_string(),
+                        },
+                    )
+                } else {
+                    None
+                };
+            }
+            SidecarEventKind::SessionReady { .. } => {
+                entry.status = ActivityStatus::Idle;
+                entry.run_active = false;
+                entry.active_tool = None;
+                entry.blocked_reason = None;
+                entry.last_failure = None;
                 entry.pending_intervention_id = None;
                 entry.consecutive_tool_failures = 0;
             }
@@ -262,7 +297,10 @@ mod tests {
 
         r.apply_sidecar_event(&ev(
             "term-1",
-            SidecarEventKind::AgentSettled { outcome: None },
+            SidecarEventKind::AgentSettled {
+                outcome: None,
+                critical_class: None,
+            },
         ));
         assert_eq!(r.status_for("term-1"), ActivityStatus::Idle);
         assert_eq!(r.blocked_count(), 0);
@@ -313,5 +351,40 @@ mod tests {
             r.activity_for("term-1").unwrap().permission_mode,
             Some(AgentPermissionMode::Always)
         );
+    }
+
+    #[test]
+    fn activity_reducer_records_and_clears_failed_agent_runs() {
+        let mut r = ActivityReducer::new();
+        r.apply_sidecar_event(&ev("term-1", SidecarEventKind::AgentStart { run_id: None }));
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::AgentSettled {
+                outcome: Some("failure".into()),
+                critical_class: Some("no-quiet-wins".into()),
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Idle);
+        assert_eq!(
+            r.activity_for("term-1").unwrap().last_failure.as_deref(),
+            Some("Run failed (no-quiet-wins)")
+        );
+
+        r.clear_failure("term-1");
+        assert!(r.activity_for("term-1").unwrap().last_failure.is_none());
+
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::AgentSettled {
+                outcome: Some("failure".into()),
+                critical_class: None,
+            },
+        ));
+        assert_eq!(
+            r.activity_for("term-1").unwrap().last_failure.as_deref(),
+            Some("Agent run failed")
+        );
+        r.apply_sidecar_event(&ev("term-1", SidecarEventKind::AgentStart { run_id: None }));
+        assert!(r.activity_for("term-1").unwrap().last_failure.is_none());
     }
 }

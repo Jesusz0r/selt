@@ -594,7 +594,7 @@ impl AppState {
                     store.path().display()
                 );
                 self.push_toast(
-                    ToastTone::Info,
+                    ToastTone::Success,
                     format!("Saved {} API key blindly", provider.as_str()),
                 );
                 CliControlResponse::ok_msg(
@@ -883,7 +883,7 @@ impl AppState {
                             report.bytes_written
                         );
                         self.push_toast(
-                            ToastTone::Info,
+                            ToastTone::Success,
                             format!("Wrote {} blindly with secret(s)", report.file),
                         );
                         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
@@ -969,7 +969,7 @@ impl AppState {
                             used.len()
                         );
                         self.push_toast(
-                            ToastTone::Info,
+                            ToastTone::Success,
                             format!("Injected secret into {} blindly", report.file),
                         );
                         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
@@ -1118,7 +1118,7 @@ impl AppState {
                             report.key, report.file, report.value_length
                         );
                         self.push_toast(
-                            ToastTone::Info,
+                            ToastTone::Success,
                             format!("{verb} {} in {} blindly", report.key, report.file),
                         );
                         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(

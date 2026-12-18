@@ -232,7 +232,11 @@ fn updates_settings_section(state: &AppState, p: SeltPalette) -> El {
             ),
         AppUpdateState::Current | AppUpdateState::Error { .. } => choice_pill(
             "settings-update-check".to_string(),
-            "Check for Updates",
+            if matches!(state.app_update_state, AppUpdateState::Error { .. }) {
+                "Retry update"
+            } else {
+                "Check for Updates"
+            },
             TextStyle::new(11.5, 500.0),
             false,
             p,
@@ -265,13 +269,18 @@ fn updates_settings_section(state: &AppState, p: SeltPalette) -> El {
                                 .font(TextStyle::new(12.0, 500.0))
                                 .color(p.text),
                         )
-                        .child(text(summary).font(TextStyle::new(10.5, 400.0)).color(
-                            match state.app_update_state {
-                                AppUpdateState::Ready { .. } => p.accent,
-                                AppUpdateState::Error { .. } => p.yellow,
-                                _ => p.text_dim,
-                            },
-                        )),
+                        .child(
+                            text(summary)
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap_anywhere()
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(match state.app_update_state {
+                                    AppUpdateState::Ready { .. } => p.accent,
+                                    AppUpdateState::Error { .. } => p.red,
+                                    _ => p.text_dim,
+                                }),
+                        ),
                 )
                 .child(action_btn),
         )

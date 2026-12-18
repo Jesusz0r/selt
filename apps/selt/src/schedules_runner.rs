@@ -250,7 +250,7 @@ impl AppState {
         let mut store = ScheduledTaskStore::load(data_dir.join("schedules.json"));
         if let Some(err) = &store.load_error {
             self.push_toast(
-                ToastTone::Warning,
+                ToastTone::Error,
                 format!("Scheduled tasks file could not be loaded (saves paused to avoid data loss): {err}"),
             );
         }
@@ -258,7 +258,7 @@ impl AppState {
         let missed = store.detect_missed_on_startup(now);
         if !missed.is_empty() {
             if let Err(err) = store.save() {
-                self.push_toast(ToastTone::Warning, err);
+                self.push_toast(ToastTone::Error, err);
             }
             self.push_toast(
                 ToastTone::Warning,
@@ -267,6 +267,12 @@ impl AppState {
                     missed.len()
                 ),
             );
+        }
+        for task in store.tasks() {
+            if let Some(missed_at) = task.missed_at_ms {
+                self.seen_attention_keys
+                    .insert(format!("missed-schedule::{}::{missed_at}", task.id));
+            }
         }
         self.schedules_ui.store = store;
     }
@@ -349,7 +355,7 @@ impl AppState {
         if due.is_empty() {
             if newly_missed > 0 {
                 if let Err(err) = self.schedules_ui.store.save() {
-                    self.push_toast(ToastTone::Warning, err);
+                    self.push_toast(ToastTone::Error, err);
                 }
                 return newly_missed;
             }
@@ -366,8 +372,9 @@ impl AppState {
                     self.toast_notice = Some(ToastNotice {
                         terminal_id: term_id.clone(),
                         summary: summary.clone(),
+                        tone: ToastTone::Info,
+                        title: "Scheduled task",
                     });
-                    self.push_toast(ToastTone::Info, summary.clone());
                     dispatch_os_notification(
                         &mut self.os_notify_cooldowns,
                         &format!("sched-start::{}::{}", task.id, now_ms / 60_000),
@@ -382,14 +389,14 @@ impl AppState {
                 Err(err) => {
                     self.schedules_ui.store.revert_failed_run(&task.id);
                     self.push_toast(
-                        ToastTone::Warning,
+                        ToastTone::Error,
                         format!("Scheduled task '{}' failed to launch: {err}", task.title),
                     );
                 }
             }
         }
         if let Err(err) = self.schedules_ui.store.save() {
-            self.push_toast(ToastTone::Warning, err);
+            self.push_toast(ToastTone::Error, err);
         }
         launched + newly_missed
     }
@@ -411,16 +418,19 @@ impl AppState {
             .store
             .record_run(id, now, Some(term_id.clone()), advance_schedule);
         if let Err(err) = self.schedules_ui.store.save() {
-            self.push_toast(ToastTone::Warning, err);
+            self.push_toast(ToastTone::Error, err);
         }
         let summary = format!("Scheduled task started: {}", task.title);
         if !focus {
             self.toast_notice = Some(ToastNotice {
                 terminal_id: term_id.clone(),
-                summary: summary.clone(),
+                summary,
+                tone: ToastTone::Info,
+                title: "Scheduled task",
             });
+        } else {
+            self.push_toast(ToastTone::Info, summary);
         }
-        self.push_toast(ToastTone::Info, summary);
         Ok(term_id)
     }
 

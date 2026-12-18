@@ -360,6 +360,7 @@ impl AppState {
                 })));
             }
         }
+        self.sync_attention_and_notifications();
     }
 
     pub(crate) fn resolve_cli_verify_waiters(&mut self, terminal_id: &str) {
@@ -549,8 +550,18 @@ impl AppState {
                     .map(|e| {
                         let kind = match e.kind {
                             crate::notifications::AttentionKind::Blocked => "blocked",
+                            crate::notifications::AttentionKind::RunFailed => "run_failed",
+                            crate::notifications::AttentionKind::SubagentApproval => {
+                                "subagent_approval"
+                            }
+                            crate::notifications::AttentionKind::PreviewHandoff => {
+                                "preview_handoff"
+                            }
                             crate::notifications::AttentionKind::VerifyFailed => "verify_failed",
                             crate::notifications::AttentionKind::PlanAttention => "plan",
+                            crate::notifications::AttentionKind::MissedSchedule => {
+                                "missed_schedule"
+                            }
                         };
                         json!({
                             "project": e.project_name,

@@ -1,12 +1,12 @@
 //! Resizable workbench dividers, split wrappers, and statusbar restore pills.
 
-use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Cursor, El, Phase, Tx, col, el, row, text};
-use selt_runtime::app_update::AppUpdateState;
+use rune::tok::{TextStyle, space, type_};
+use rune::{Cursor, El, Phase, Tx, el, row, text};
+use selt_runtime::app_update::{AppUpdateErrorPhase, AppUpdateState};
 use selt_runtime::verify::VerifyState;
 use selt_terminal::state::TerminalTabKind;
 
-use crate::app::{ActivePane, AppState, ToastNotice};
+use crate::app::{ActivePane, AppState};
 use crate::theme::SeltPalette;
 
 pub(crate) fn explorer_divider(p: SeltPalette) -> El {
@@ -113,7 +113,11 @@ fn restore_btn(
         .child(text(label).font(type_::LABEL).color(p.text).a11y_hidden())
 }
 
-fn status_app_update_pill(state: &AppUpdateState, p: SeltPalette) -> Option<El> {
+fn status_app_update_pill(
+    state: &AppUpdateState,
+    show_check_error: bool,
+    p: SeltPalette,
+) -> Option<El> {
     let (glyph, label_text, a11y_label, bg, hover_bg, border, fg, glyph_fg) = match state {
         AppUpdateState::Available { version } => (
             "↑",
@@ -145,16 +149,21 @@ fn status_app_update_pill(state: &AppUpdateState, p: SeltPalette) -> Option<El> 
             p.on_accent,
             p.on_accent,
         ),
-        AppUpdateState::Error { message } => (
-            "!",
-            "Update".to_string(),
-            format!("Update failed: {message}"),
-            p.yellow.alpha(0.14),
-            p.yellow.alpha(0.24),
-            p.yellow,
-            p.yellow,
-            p.yellow,
-        ),
+        AppUpdateState::Error { phase, message } => {
+            if *phase == AppUpdateErrorPhase::Check && !show_check_error {
+                return None;
+            }
+            (
+                "!",
+                "Retry update".to_string(),
+                format!("Update failed: {message}"),
+                p.red.alpha(0.14),
+                p.red.alpha(0.22),
+                p.red.alpha(0.45),
+                p.text,
+                p.red,
+            )
+        }
         AppUpdateState::Disabled | AppUpdateState::Current | AppUpdateState::Checking => {
             return None;
         }
@@ -406,114 +415,27 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
         );
     }
 
-    if let Some(update_pill) = status_app_update_pill(&state.app_update_state, p) {
+    if let Some(update_pill) = status_app_update_pill(
+        &state.app_update_state,
+        state.show_update_check_error_pill,
+        p,
+    ) {
         bar = bar.child(update_pill);
     }
 
-    let mut state_el = el()
+    let state_el = el()
         .key("status-state")
+        .role("button")
+        .label("Open attention list")
+        .focusable(true)
         .h(18.0)
         .px(4.0)
         .shrink_by(0.0)
         .center()
         .radius(4.0)
+        .cursor(Cursor::Pointer)
+        .hover(p.bg_raised)
+        .on_press(|s: &mut AppState, tx: &mut Tx| s.run_command("attention", tx))
         .child(text(activity_label).font(mono).color(activity_color));
-    if attention > 0 {
-        state_el = state_el
-            .role("button")
-            .label("Open attention list")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .hover(p.bg_raised)
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.run_command("attention", tx));
-    }
     bar.child(state_el)
-}
-
-pub(crate) fn notification_toast(
-    notice: &ToastNotice,
-    window_span: [f32; 2],
-    p: SeltPalette,
-) -> El {
-    let tid = notice.terminal_id.clone();
-    let width = (window_span[0] - 24.0).clamp(200.0, 340.0);
-    col()
-        .key("notification-toast")
-        .role("status")
-        .label(format!("Alert from {}", notice.terminal_id))
-        .pin(None, Some(50.0), Some(12.0), None)
-        .w(width)
-        .max_w(width)
-        .clip_x()
-        .padding(10.0)
-        .gap(6.0)
-        .radius(radius::MD)
-        .fill(p.bg_panel)
-        .border(1.0, p.yellow)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text(format!("Attention · {}", notice.terminal_id))
-                        .font(TextStyle::new(11.0, 600.0).mono())
-                        .color(p.yellow)
-                        .grow(1.0)
-                        .shrink_by(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    el().key("toast-dismiss")
-                        .role("button")
-                        .label("Dismiss notification")
-                        .focusable(true)
-                        .size(20.0, 20.0)
-                        .shrink_by(0.0)
-                        .center()
-                        .radius(radius::SM)
-                        .cursor(Cursor::Pointer)
-                        .hover(p.bg_hover)
-                        .on_press(|s: &mut AppState| s.toast_notice = None)
-                        .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
-                ),
-        )
-        .child(
-            text(notice.summary.clone())
-                .key("toast-summary")
-                .font(type_::BODY)
-                .color(p.text)
-                .w_full()
-                .min_w(0.0)
-                .wrap_anywhere()
-                .max_lines(3),
-        )
-        .child(
-            row().w_full().justify_end().child(
-                el().key("toast-jump")
-                    .role("button")
-                    .label("Jump to terminal")
-                    .focusable(true)
-                    .h(24.0)
-                    .px(space::S2)
-                    .center()
-                    .radius(radius::SM)
-                    .cursor(Cursor::Pointer)
-                    .fill(p.accent)
-                    .hover(p.accent.alpha(0.85))
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.focus_attention_terminal(&tid);
-                        s.focus_terminal_if_visible(tx);
-                    })
-                    .child(
-                        text("Jump to terminal")
-                            .font(type_::LABEL)
-                            .color(p.on_accent)
-                            .a11y_hidden(),
-                    ),
-            ),
-        )
 }

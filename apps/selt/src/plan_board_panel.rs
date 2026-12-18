@@ -119,6 +119,7 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) agent_leases: BTreeMap<String, WriteLeaseId>,
     pub(crate) terminal_tool_outcomes: BTreeMap<String, BTreeMap<String, bool>>,
     pub(crate) pending_approvals: Vec<SubagentApprovalRequest>,
+    pub(crate) selected_approval_request_id: Option<String>,
     pub(crate) bg_approvals_rx: Option<mpsc::Receiver<Vec<SubagentApprovalRequest>>>,
     pub(crate) next_worker_seq: u64,
     pub(crate) markers_swept: bool,
@@ -138,6 +139,7 @@ impl Default for PlanBoardUiState {
             agent_leases: BTreeMap::new(),
             terminal_tool_outcomes: BTreeMap::new(),
             pending_approvals: Vec::new(),
+            selected_approval_request_id: None,
             bg_approvals_rx: None,
             next_worker_seq: 0,
             markers_swept: false,
@@ -437,6 +439,8 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .child(add_row);
 
     for (idx, req) in state.plan_board_ui.pending_approvals.iter().enumerate() {
+        let req_id_approve = req.request_id.clone();
+        let req_id_deny = req.request_id.clone();
         body = body.child(
             row()
                 .key(format!("subagent-approval-{idx}"))
@@ -460,14 +464,18 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                     "Approve",
                     ButtonStyle::Tinted(p.green),
                     p,
-                    move |s| s.decide_subagent_approval(idx, true),
+                    move |s| {
+                        s.decide_subagent_approval_by_id(&req_id_approve, true);
+                    },
                 ))
                 .child(action_pill(
                     format!("subagent-deny-{idx}"),
                     "Deny",
                     ButtonStyle::Tinted(p.red),
                     p,
-                    move |s| s.decide_subagent_approval(idx, false),
+                    move |s| {
+                        s.decide_subagent_approval_by_id(&req_id_deny, false);
+                    },
                 )),
         );
     }

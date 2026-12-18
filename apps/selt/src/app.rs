@@ -61,6 +61,8 @@ use crate::worldlines_panel::WorldlinesUiState;
 pub(crate) struct ToastNotice {
     pub(crate) terminal_id: String,
     pub(crate) summary: String,
+    pub(crate) tone: crate::notifications::ToastTone,
+    pub(crate) title: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -182,6 +184,7 @@ pub(crate) struct AppState {
     pub(crate) commit_draft_rx: Option<mpsc::Receiver<CommitMessageDraft>>,
     pub(crate) shortcut_recorder: ShortcutRecorderState,
     pub(crate) prefs_load_error: Option<String>,
+    pub(crate) last_saved_layout: Option<LayoutState>,
     pub(crate) window_focused: bool,
     pub(crate) toast_notice: Option<ToastNotice>,
     pub(crate) stacked_toasts: Vec<StackedToast>,
@@ -207,6 +210,7 @@ pub(crate) struct AppState {
     pub(crate) app_update_state: AppUpdateState,
     pub(crate) notified_update_ready_version: Option<String>,
     pub(crate) manual_update_check_pending: bool,
+    pub(crate) show_update_check_error_pill: bool,
     pub(crate) window_span: [f32; 2],
     pub(crate) status_message: Option<String>,
 }
@@ -307,6 +311,7 @@ impl AppState {
             commit_draft_rx: None,
             shortcut_recorder: ShortcutRecorderState::default(),
             prefs_load_error: None,
+            last_saved_layout: None,
             window_focused: true,
             toast_notice: None,
             stacked_toasts: Vec::new(),
@@ -332,6 +337,7 @@ impl AppState {
             app_update_state,
             notified_update_ready_version: None,
             manual_update_check_pending: false,
+            show_update_check_error_pill: false,
             window_span: [1440.0, 900.0],
             status_message: None,
         };
@@ -353,6 +359,7 @@ impl AppState {
             }
         }
         let saved_layout = load_layout_state(state.workspace.data_dir());
+        state.last_saved_layout = saved_layout.clone();
         if let Some(layout) = &saved_layout {
             state.explorer_width = layout.explorer_width;
             state.split_ratio = layout.split_ratio;
@@ -441,6 +448,7 @@ impl AppState {
             }
             if !cfg!(test) {
                 self.app_updater.start();
+                self.spawn_startup_housekeeping();
             }
         }
     }
@@ -467,23 +475,99 @@ impl AppState {
         }
     }
 
-    pub(crate) fn save_layout_prefs(&self) {
+    fn spawn_startup_housekeeping(&self) {
+        let data_dir = self.workspace.data_dir().to_path_buf();
+        let preview_cache_dir = data_dir.join("preview-shots").join("cef-profiles");
+        let events_dir = std::env::var_os("SELT_EVENTS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("events"));
+        let mut session_bases = vec![data_dir.join("agent-sessions")];
+        if data_dir == default_data_dir()
+            && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+        {
+            let legacy = PathBuf::from(home).join(".selt").join("agent-sessions");
+            if legacy != session_bases[0] {
+                session_bases.push(legacy);
+            }
+        }
+        let mut active_sessions = self.roster.all_rostered_session_ids();
+        let mut active_terminal_ids = std::collections::BTreeSet::new();
+        for t in &self.terminals.tabs {
+            active_terminal_ids.insert(t.id.clone());
+            if let selt_terminal::state::TerminalTabKind::Agent {
+                session_id: Some(sid),
+                ..
+            } = &t.kind
+            {
+                active_sessions.insert(sid.clone());
+            }
+        }
+        let _ = std::thread::Builder::new()
+            .name("selt-housekeeping".into())
+            .spawn(move || {
+                selt_runtime::preview::manager::prune_legacy_preview_cache(&preview_cache_dir);
+                selt_runtime::sidecar::SidecarTailer::reap_stale_files(
+                    &events_dir,
+                    std::time::Duration::from_secs(24 * 3600),
+                    &active_terminal_ids,
+                );
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let policy = selt_runtime::session_retention::RetentionPolicy::default();
+                for sessions_base in session_bases {
+                    let Ok(base_meta) = std::fs::symlink_metadata(&sessions_base) else {
+                        continue;
+                    };
+                    if !base_meta.file_type().is_dir() || base_meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let Ok(entries) = std::fs::read_dir(&sessions_base) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name.to_string_lossy().starts_with('.') {
+                            continue;
+                        }
+                        if entry
+                            .file_type()
+                            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+                        {
+                            let _ = selt_runtime::session_retention::prune_old_sessions(
+                                &entry.path(),
+                                &active_sessions,
+                                &policy,
+                                now_ms,
+                            );
+                        }
+                    }
+                }
+            });
+    }
+
+    pub(crate) fn save_layout_prefs(&mut self) {
         let terminal_layout = match self.terminals.layout {
             TerminalLayout::Left => "left",
             TerminalLayout::Right => "right",
             TerminalLayout::Top => "top",
             TerminalLayout::Bottom => "bottom",
         };
-        let _ = save_layout_state(
-            self.workspace.data_dir(),
-            &LayoutState {
-                show_explorer: self.show_explorer,
-                show_editor: self.right_pane == RightPane::Editor,
-                explorer_width: self.explorer_width,
-                split_ratio: self.split_ratio,
-                terminal_layout: terminal_layout.to_string(),
-            },
-        );
+        let next = LayoutState {
+            show_explorer: self.show_explorer,
+            show_editor: self.right_pane == RightPane::Editor,
+            explorer_width: self.explorer_width,
+            split_ratio: self.split_ratio,
+            terminal_layout: terminal_layout.to_string(),
+        };
+        if self.last_saved_layout.as_ref() == Some(&next) {
+            return;
+        }
+        if save_layout_state(self.workspace.data_dir(), &next).is_ok() {
+            self.last_saved_layout = Some(next);
+        }
     }
 
     pub(crate) fn update_prefs(&mut self, mutate: impl FnOnce(&mut AppPreferences)) {
@@ -905,6 +989,7 @@ impl AppState {
             changed = true;
         }
         if self.poll_bg_preview_rpc() {
+            self.sync_attention_and_notifications();
             changed = true;
         }
         if !self.bg_preview_rpc.is_busy() {
@@ -916,6 +1001,9 @@ impl AppState {
                 .collect();
             let preview_poll = self.previews.poll_detailed();
             let pixels_changed = self.sync_preview_pixels();
+            if preview_poll.state_changed {
+                self.sync_attention_and_notifications();
+            }
             if preview_poll.state_changed || pixels_changed {
                 changed = true;
             }
@@ -974,6 +1062,7 @@ impl AppState {
             }
         }
         if self.poll_cli_commands() {
+            self.sync_attention_and_notifications();
             changed = true;
         }
         if crate::terminal_chooser::poll_external_hooks(self) {
@@ -1069,6 +1158,20 @@ impl AppState {
             changed = true;
         }
         changed
+    }
+
+    pub(crate) fn session_claim_root(
+        &self,
+        session_file: Option<&std::path::Path>,
+    ) -> Option<PathBuf> {
+        let root = session_file?.parent()?.parent()?.parent()?;
+        if root.starts_with(self.workspace.data_dir())
+            || self.workspace.data_dir() == default_data_dir()
+        {
+            Some(root.to_path_buf())
+        } else {
+            None
+        }
     }
 
     pub(crate) fn active_project_key(&self) -> String {

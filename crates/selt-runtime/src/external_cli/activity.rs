@@ -383,6 +383,7 @@ pub fn hook_facts_to_sidecar_events(
             }
             HookFact::ExternalStop => SidecarEventKind::AgentSettled {
                 outcome: Some("external_stop".to_string()),
+                critical_class: None,
             },
             HookFact::ExternalSubagentStop => continue,
         };

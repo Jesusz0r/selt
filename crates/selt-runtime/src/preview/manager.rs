@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use selt_shared::preview_shm::{MappedFrameReader, copy_rgba_rects};
+use selt_shared::preview_shm::{
+    MappedFrameReader, SHM_URI_PREFIX, cleanup_frame_slot, copy_rgba_rects,
+};
 use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
 use selt_shared::web_preview::{
     BrowserEngineCommand, BrowserEngineEvent, HandoffDecision, MAX_OPEN_PREVIEWS,
@@ -20,7 +22,9 @@ use selt_shared::web_preview::{
 };
 
 use crate::preview::codec::{crop_rgba, encode_jpeg, encode_png};
-use crate::preview::sidecar::{BrowserEngineProcess, SidecarRecv};
+use crate::preview::sidecar::{
+    BrowserEngineProcess, SidecarRecv, is_profile_active_or_stopping, profile_cache_lock,
+};
 use crate::terminal::WakeCallback;
 
 const MAX_TEMP_IMAGES: usize = 64;
@@ -28,6 +32,7 @@ const MAX_PENDING_DOM_ENTRIES: usize = 64;
 const DEFAULT_SIDECAR_WAIT: Duration = Duration::from_secs(12);
 static NEXT_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_HANDOFF_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PreviewPollOutcome {
@@ -677,7 +682,9 @@ impl WebPreviewManager {
         let session = self
             .session_mut(preview_id)
             .ok_or_else(|| format!("Preview not found: {preview_id}"))?;
+        let id = NEXT_HANDOFF_SEQ.fetch_add(1, Ordering::Relaxed);
         session.state.handoff = Some(WebPreviewHandoff {
+            id,
             reason: if clean.is_empty() {
                 "Waiting for manual step in Web Preview".to_string()
             } else {
@@ -714,6 +721,7 @@ impl WebPreviewManager {
         if let Some(paths) = self.mapped_paths_by_session.remove(&removed_id) {
             for path in paths {
                 self.mapped_readers.remove(&path);
+                cleanup_frame_slot(&path);
             }
         }
         self.pending_dom
@@ -743,7 +751,11 @@ impl WebPreviewManager {
             self.active = None;
             self.last_active_by_project.clear();
             self.mapped_readers.clear();
-            self.mapped_paths_by_session.clear();
+            for (_, paths) in self.mapped_paths_by_session.drain() {
+                for path in paths {
+                    cleanup_frame_slot(&path);
+                }
+            }
             self.pending_dom.clear();
             self.pending_dom_order.clear();
             // Tear down sidecar cleanly when no preview remains open.
@@ -797,7 +809,11 @@ impl WebPreviewManager {
     fn reset_dead_sidecar(&mut self) {
         self.process.take();
         self.mapped_readers.clear();
-        self.mapped_paths_by_session.clear();
+        for (_, paths) in self.mapped_paths_by_session.drain() {
+            for path in paths {
+                cleanup_frame_slot(&path);
+            }
+        }
         self.pending_dom.clear();
         self.pending_dom_order.clear();
     }
@@ -1550,6 +1566,7 @@ impl WebPreviewManager {
                 persistent: false,
                 error_count: 1,
                 handoff: Some(WebPreviewHandoff {
+                    id: 1,
                     reason: "Complete SSO login in the preview and press Continue".to_string(),
                 }),
             },
@@ -1798,23 +1815,6 @@ impl WebPreviewManager {
                 if self.session_by_id(&preview_id).is_none() {
                     return;
                 }
-                let slot_paths = self
-                    .mapped_paths_by_session
-                    .entry(preview_id.clone())
-                    .or_default();
-                if let Some(pos) = slot_paths.iter().position(|p| p == &path) {
-                    // Keep the most recently used slot at the back so eviction drops the oldest slot.
-                    if pos + 1 < slot_paths.len() {
-                        let existing = slot_paths.remove(pos);
-                        slot_paths.push(existing);
-                    }
-                } else {
-                    slot_paths.push(path.clone());
-                    while slot_paths.len() > 2 {
-                        let evicted = slot_paths.remove(0);
-                        self.mapped_readers.remove(&evicted);
-                    }
-                }
                 if !self.mapped_readers.contains_key(&path)
                     && let Ok(reader) =
                         MappedFrameReader::open(std::path::Path::new(&path), expected)
@@ -1864,12 +1864,32 @@ impl WebPreviewManager {
                             });
                         }
                     }
+                    // Mutate LRU slot tracking only after opening/mapping succeeds so an
+                    // unopenable frame cannot evict a live reader. Never call
+                    // `cleanup_frame_slot` on eviction while the writer may still own the slot.
+                    let slot_paths = self
+                        .mapped_paths_by_session
+                        .entry(preview_id.clone())
+                        .or_default();
+                    if let Some(pos) = slot_paths.iter().position(|p| p == &path) {
+                        if pos + 1 < slot_paths.len() {
+                            let existing = slot_paths.remove(pos);
+                            slot_paths.push(existing);
+                        }
+                    } else {
+                        slot_paths.push(path);
+                        while slot_paths.len() > 2 {
+                            let evicted = slot_paths.remove(0);
+                            self.mapped_readers.remove(&evicted);
+                        }
+                    }
                 } else {
                     self.mapped_readers.remove(&path);
                     if let Some(paths) = self.mapped_paths_by_session.get_mut(&preview_id) {
                         paths.retain(|p| p != &path);
                     }
-                    if let Ok(rgba) = std::fs::read(&path)
+                    if !path.starts_with(SHM_URI_PREFIX)
+                        && let Ok(rgba) = std::fs::read(&path)
                         && rgba.len() >= expected
                         && let Some(s) = self.session_mut(&preview_id)
                     {
@@ -1948,6 +1968,7 @@ impl WebPreviewManager {
                     if let Some(paths) = self.mapped_paths_by_session.remove(&preview_id) {
                         for path in paths {
                             self.mapped_readers.remove(&path);
+                            cleanup_frame_slot(&path);
                         }
                     }
                     self.pending_dom
@@ -2059,10 +2080,162 @@ impl WebPreviewManager {
 impl Drop for WebPreviewManager {
     fn drop(&mut self) {
         self.process.take();
+        self.mapped_readers.clear();
+        for (_, paths) in self.mapped_paths_by_session.drain() {
+            for path in paths {
+                cleanup_frame_slot(&path);
+            }
+        }
         while let Some(path) = self.temp_images.pop_front() {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+const MAX_PROFILE_HTTP_CACHE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_PROFILE_CODE_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const CEF_BLOAT_DIRS: &[&str] = &[
+    "frames",
+    "component_crx_cache",
+    "extensions_crx_cache",
+    "WasmTtsEngine",
+    "WidevineCdm",
+    "OnDeviceHeadSuggestModel",
+    "ZxcvbnData",
+    "OptimizationHints",
+    "OptGuidePredictionModels",
+    "OptimizationGuideModelsManifest",
+    "ActorSafetyLists",
+    "Crowd Deny",
+    "SafetyTips",
+    "Subresource Filter",
+    "MEIPreload",
+    "CertificateRevocation",
+    "segmentation_platform",
+    "AmountExtractionHeuristicRegexes",
+    "CaptchaProviders",
+    "FileTypePolicies",
+    "SSLErrorAssistant",
+    "Variations",
+    "GraphiteDawnCache",
+];
+
+fn is_real_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+}
+
+#[cfg(unix)]
+fn local_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is writable for `buf.len()` bytes.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) } != 0 {
+        return None;
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..nul]).ok().map(str::to_string)
+}
+
+fn has_live_singleton_lock(cache_dir: &std::path::Path) -> bool {
+    let lock_path = cache_dir.join("SingletonLock");
+    let Ok(meta) = std::fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if meta.file_type().is_symlink()
+        && let Ok(target) = std::fs::read_link(&lock_path)
+        && let Some(target_str) = target.to_str()
+        && let Some((host, pid_str)) = target_str.rsplit_once('-')
+        && let Ok(pid) = pid_str.parse::<libc::pid_t>()
+        && pid > 0
+        && local_hostname().as_deref() == Some(host)
+    {
+        // SAFETY: `kill(pid, 0)` performs only a PID liveness/permission check.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    true
+}
+
+fn dir_size_bytes(root: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if ft.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    total
+}
+
+/// Removes legacy disk-backed RGBA frame buffers (`frames/`), Chromium
+/// component-updater bloat directories, and oversized HTTP/Code caches from
+/// `cache_dir` while strictly preserving per-project cookies and storage.
+///
+/// No-ops safely if a live sidecar/shutdown barrier or `SingletonLock` owns `cache_dir`.
+pub fn prune_legacy_preview_cache(cache_dir: &std::path::Path) -> u64 {
+    let lock = profile_cache_lock(cache_dir);
+    let _guard = lock.lock().ok();
+    if !is_real_dir(cache_dir)
+        || is_profile_active_or_stopping(cache_dir)
+        || has_live_singleton_lock(cache_dir)
+    {
+        return 0;
+    }
+    let mut reclaimed = 0u64;
+    for name in CEF_BLOAT_DIRS {
+        let target = cache_dir.join(name);
+        if is_real_dir(&target) {
+            let sz = dir_size_bytes(&target);
+            if std::fs::remove_dir_all(&target).is_ok() {
+                reclaimed = reclaimed.saturating_add(sz);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            if !fname.to_string_lossy().starts_with("p_") {
+                continue;
+            }
+            let proj_dir = entry.path();
+            if !is_real_dir(&proj_dir) {
+                continue;
+            }
+            for (sub, cap) in [
+                ("Cache", MAX_PROFILE_HTTP_CACHE_BYTES),
+                ("Code Cache", MAX_PROFILE_CODE_CACHE_BYTES),
+            ] {
+                let sub_dir = proj_dir.join(sub);
+                if is_real_dir(&sub_dir) {
+                    let sz = dir_size_bytes(&sub_dir);
+                    if sz > cap && std::fs::remove_dir_all(&sub_dir).is_ok() {
+                        reclaimed = reclaimed.saturating_add(sz);
+                    }
+                }
+            }
+        }
+    }
+    reclaimed
 }
 
 fn push_bounded(buf: &mut Vec<String>, line: String, cap: usize) {
@@ -2206,6 +2379,132 @@ mod unit_tests {
         assert!(!mgr.mapped_readers.contains_key(&o1));
         assert!(!mgr.mapped_paths_by_session.contains_key("preview-orphan"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_legacy_preview_cache_removes_bloat_preserves_cookies_and_respects_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-preview-prune-unit-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+        std::fs::create_dir_all(dir.join("component_crx_cache")).unwrap();
+        std::fs::create_dir_all(dir.join("WasmTtsEngine")).unwrap();
+        let proj = dir.join("p_deadbeef");
+        std::fs::create_dir_all(proj.join("Cache")).unwrap();
+        std::fs::create_dir_all(proj.join("Local Storage")).unwrap();
+
+        std::fs::write(dir.join("frames/frame-1-0.rgba"), vec![1u8; 4096]).unwrap();
+        std::fs::write(dir.join("component_crx_cache/pkg"), vec![2u8; 4096]).unwrap();
+        std::fs::write(dir.join("WasmTtsEngine/tts.wasm"), vec![3u8; 4096]).unwrap();
+        std::fs::write(proj.join("Cookies"), b"session-cookie").unwrap();
+        std::fs::write(proj.join("Local Storage/leveldb"), b"ls-data").unwrap();
+        // Keep Cache under 20 MiB -> preserved.
+        std::fs::write(proj.join("Cache/small"), vec![4u8; 1024]).unwrap();
+
+        // While SingletonLock exists as a regular file, pruning must be a complete no-op.
+        std::fs::write(dir.join("SingletonLock"), b"live").unwrap();
+        assert_eq!(prune_legacy_preview_cache(&dir), 0);
+        assert!(dir.join("frames").exists());
+        assert!(dir.join("WasmTtsEngine").exists());
+        std::fs::remove_file(dir.join("SingletonLock")).unwrap();
+
+        #[cfg(unix)]
+        let external = {
+            let ext = std::env::temp_dir().join(format!(
+                "selt-preview-prune-ext-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(ext.join("Cache")).unwrap();
+            std::fs::write(
+                ext.join("Cache/huge"),
+                vec![7u8; (MAX_PROFILE_HTTP_CACHE_BYTES as usize) + 1024],
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&ext, dir.join("p_evil")).unwrap();
+
+            if let Some(host) = local_hostname() {
+                let live_target = format!("{host}-{}", std::process::id());
+                std::os::unix::fs::symlink(&live_target, dir.join("SingletonLock")).unwrap();
+                assert_eq!(prune_legacy_preview_cache(&dir), 0);
+                std::fs::remove_file(dir.join("SingletonLock")).unwrap();
+
+                let stale_target = format!("{host}-99999999");
+                std::os::unix::fs::symlink(&stale_target, dir.join("SingletonLock")).unwrap();
+            }
+            ext
+        };
+
+        let reclaimed = prune_legacy_preview_cache(&dir);
+        assert!(
+            reclaimed >= 12_288,
+            "expected >= 12 KiB reclaimed, got {reclaimed}"
+        );
+        assert!(!dir.join("frames").exists());
+        assert!(!dir.join("component_crx_cache").exists());
+        assert!(!dir.join("WasmTtsEngine").exists());
+        assert_eq!(
+            std::fs::read(proj.join("Cookies")).unwrap(),
+            b"session-cookie"
+        );
+        assert_eq!(
+            std::fs::read(proj.join("Local Storage/leveldb")).unwrap(),
+            b"ls-data"
+        );
+        assert!(proj.join("Cache/small").exists());
+        #[cfg(unix)]
+        {
+            assert!(external.join("Cache/huge").exists());
+            let _ = std::fs::remove_dir_all(&external);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesced_resize_eviction_does_not_unlink_live_slot_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-frames-evict-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = vec![0x11u8; 4 * 4 * 4];
+        let s0 = dir.join("frame-0.rgba");
+        let s1 = dir.join("frame-1.rgba");
+        let s2 = dir.join("frame-2.rgba");
+        std::fs::write(&s0, &bytes).unwrap();
+        std::fs::write(&s1, &bytes).unwrap();
+        std::fs::write(&s2, &bytes).unwrap();
+
+        let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+        mgr.sessions.push(make_session("preview-1", "proj-1"));
+        for p in [&s0, &s1, &s2] {
+            mgr.apply_event(BrowserEngineEvent::FrameFile {
+                preview_id: "preview-1".to_string(),
+                width: 4,
+                height: 4,
+                path: p.to_string_lossy().into_owned(),
+                dirty_rects: Vec::new(),
+            });
+        }
+        assert!(
+            s0.exists(),
+            "evicting slot 0 from reader cache must not unlink a live writer-owned slot"
+        );
+        // Unopenable frame must not evict existing readers.
+        mgr.apply_event(BrowserEngineEvent::FrameFile {
+            preview_id: "preview-1".to_string(),
+            width: 4,
+            height: 4,
+            path: dir.join("missing.rgba").to_string_lossy().into_owned(),
+            dirty_rects: Vec::new(),
+        });
+        assert!(mgr.mapped_readers.contains_key(&*s1.to_string_lossy()));
+        assert!(mgr.mapped_readers.contains_key(&*s2.to_string_lossy()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

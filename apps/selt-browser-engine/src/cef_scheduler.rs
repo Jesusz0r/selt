@@ -315,6 +315,7 @@ mod tests {
         SharedState {
             emitter: tx,
             root_cache_dir: PathBuf::from("/tmp/selt-test"),
+            fallback_frames_dir: PathBuf::from("/tmp/selt-test-frames"),
             sessions: HashMap::new(),
             ephemeral_contexts: HashMap::new(),
             persistent_contexts: HashMap::new(),

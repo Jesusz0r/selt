@@ -218,7 +218,12 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         .active_root()
         .map(|r| state.worldlines.comparisons_for_project(&r).len())
         .unwrap_or(0);
-    let pending_approvals = state.plan_board_ui.pending_approvals.len();
+    let pending_approvals = state
+        .plan_board_ui
+        .pending_approvals
+        .iter()
+        .filter(|r| r.parent_terminal_id == tid)
+        .count();
 
     let has_activity = ev_count > 0
         || mod_count > 0
@@ -439,7 +444,25 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
     };
 
     let mut out = col().key("activity-pane").w_full();
-    if let Some(req) = state.plan_board_ui.pending_approvals.first() {
+    let selected_id = state.plan_board_ui.selected_approval_request_id.as_deref();
+    let banner_req = selected_id
+        .and_then(|sel| {
+            state
+                .plan_board_ui
+                .pending_approvals
+                .iter()
+                .find(|r| r.parent_terminal_id == tid && r.request_id == sel)
+        })
+        .or_else(|| {
+            state
+                .plan_board_ui
+                .pending_approvals
+                .iter()
+                .find(|r| r.parent_terminal_id == tid)
+        });
+    if let Some(req) = banner_req {
+        let req_id_approve = req.request_id.clone();
+        let req_id_deny = req.request_id.clone();
         out = out.child(
             row()
                 .key("activity-subagent-approval")
@@ -463,14 +486,18 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                     "Approve",
                     ButtonStyle::Tinted(p.green),
                     p,
-                    |s| s.decide_subagent_approval(0, true),
+                    move |s| {
+                        s.decide_subagent_approval_by_id(&req_id_approve, true);
+                    },
                 ))
                 .child(action_pill(
                     "activity-subagent-deny",
                     "Deny",
                     ButtonStyle::Tinted(p.red),
                     p,
-                    |s| s.decide_subagent_approval(0, false),
+                    move |s| {
+                        s.decide_subagent_approval_by_id(&req_id_deny, false);
+                    },
                 )),
         );
     }

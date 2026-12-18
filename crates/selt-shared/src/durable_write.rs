@@ -50,6 +50,24 @@ fn temp_path_for(path: &Path) -> PathBuf {
 /// Atomically and durably writes `content` to `path` via an exclusive
 /// sibling temp file (`0o600` on Unix), `sync_all`, `rename`, and parent dir fsync.
 pub fn durable_atomic_write(path: &Path, content: &[u8]) -> Result<(), DurableAtomicWriteError> {
+    atomic_write_impl(path, content, true)
+}
+
+/// Atomically writes `content` to `path` via an exclusive sibling temp file
+/// (`0o600` on Unix) and `rename`, skipping `sync_all` (`F_FULLFSYNC` on macOS)
+/// and parent-directory fsync to avoid SSD write amplification on non-critical
+/// UI or diagnostic state (e.g. layout prefs, editor drafts, turn traces).
+/// Readers never observe partial/torn writes, and writes still survive app
+/// crashes via the OS page cache.
+pub fn atomic_write_no_sync(path: &Path, content: &[u8]) -> Result<(), DurableAtomicWriteError> {
+    atomic_write_impl(path, content, false)
+}
+
+fn atomic_write_impl(
+    path: &Path,
+    content: &[u8],
+    durable_sync: bool,
+) -> Result<(), DurableAtomicWriteError> {
     let temp = temp_path_for(path);
     let mut renamed = false;
 
@@ -62,12 +80,16 @@ pub fn durable_atomic_write(path: &Path, content: &[u8]) -> Result<(), DurableAt
 
         let mut file = opts.open(&temp)?;
         file.write_all(content)?;
-        file.sync_all()?;
+        if durable_sync {
+            file.sync_all()?;
+        }
         drop(file);
 
         fs::rename(&temp, path)?;
         renamed = true;
-        sync_parent_dir(path)?;
+        if durable_sync {
+            sync_parent_dir(path)?;
+        }
         Ok(())
     })();
 
@@ -207,6 +229,31 @@ mod tests {
         assert!(live_tmp.exists(), "own pid temp must stay");
         assert!(user_tmp.exists(), "non-matching temp must stay");
         assert!(!dead_tmp.exists(), "dead pid temp must be reaped");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_no_sync_replaces_content_with_0600_mode() {
+        let dir = std::env::temp_dir().join(format!("selt-awns-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("layout.json");
+
+        atomic_write_no_sync(&target, br#"{"split":0.5}"#).unwrap();
+        atomic_write_no_sync(&target, br#"{"split":0.6}"#).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"split":0.6}"#);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

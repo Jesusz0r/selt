@@ -54,6 +54,7 @@ impl AppState {
                 generation: 1,
                 kind: SidecarEventKind::AgentSettled {
                     outcome: Some("ok".to_string()),
+                    critical_class: None,
                 },
             });
         }
@@ -158,6 +159,7 @@ Updated \x1b[36msrc/auth/verify.rs\x1b[0m with zero new deps:\r\n\
             },
             SidecarEventKind::AgentSettled {
                 outcome: Some("ok".to_string()),
+                critical_class: None,
             },
         ];
         for kind in events {

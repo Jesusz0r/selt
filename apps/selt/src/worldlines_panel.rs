@@ -925,10 +925,18 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                 .padding(space::S2)
                 .center_y()
                 .gap(8.0)
-                .radius(radius::MD)
-                .fill(p.bg_raised)
-                .border(1.0, p.accent.alpha(0.55))
-                .child(text(busy_msg.clone()).font(mono).color(p.accent)),
+                .radius(8.0)
+                .continuous_corners()
+                .fill(p.accent.alpha(0.08))
+                .border(1.0, p.accent.alpha(0.28))
+                .child(
+                    text(busy_msg.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .font(mono)
+                        .color(p.accent),
+                ),
         );
     }
 

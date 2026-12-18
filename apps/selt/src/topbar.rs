@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::notifications::{AttentionEntry, AttentionKind};
+use crate::notifications::AttentionEntry;
 use crate::theme::SeltPalette;
 use rune::tok::{TextStyle, type_};
 use rune::{
@@ -32,7 +32,7 @@ pub struct TopbarHooks<S: 'static> {
     pub on_toggle_explorer: TopbarTxHook<S>,
     pub on_open_palette: TopbarTxHook<S>,
     pub on_toggle_attention: TopbarTxHook<S>,
-    pub on_focus_attention_item: TopbarArgHook<S, (String, AttentionKind)>,
+    pub on_focus_attention_item: TopbarArgHook<S, AttentionEntry>,
     pub on_toggle_schedules: TopbarTxHook<S>,
     pub on_toggle_preview: TopbarTxHook<S>,
     pub on_toggle_editor: TopbarTxHook<S>,
@@ -241,6 +241,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .center_y()
         .gap(7.0)
         .radius(999.0)
+        .no_window_drag()
         .cursor(Cursor::Pointer)
         .fill(if props.attention_open {
             p.bg_raised
@@ -434,24 +435,32 @@ pub fn topbar_popovers<S: 'static>(
         .scroll(ScrollSpec::default());
     if props.attention_items.is_empty() {
         list = list.child(
-            text("All clear — no blocked sessions or failed checks.")
+            text("All clear — no blocked sessions, approvals, handoffs, failed runs, or missed schedules.")
                 .font(type_::BODY)
                 .color(p.text_dim),
         );
     } else {
         for (idx, item) in props.attention_items.iter().enumerate() {
-            let tid = item.terminal_id.clone();
-            let kind = item.kind;
+            let entry = item.clone();
             let on_focus = hooks.on_focus_attention_item.clone();
-            let header_line = format!(
-                "{} · {} ({})",
-                item.project_name, item.title, item.terminal_id
-            );
+            let header_line = if item.terminal_id.is_empty() {
+                format!("{} · {}", item.project_name, item.title)
+            } else {
+                format!(
+                    "{} · {} ({})",
+                    item.project_name, item.title, item.terminal_id
+                )
+            };
+            let a11y_label = if item.terminal_id.is_empty() {
+                format!("Open {}: {}", item.title, item.summary)
+            } else {
+                format!("Focus {}: {}", item.terminal_id, item.summary)
+            };
             list = list.child(
                 col()
                     .key(format!("attention-item-{idx}"))
                     .role("button")
-                    .label(format!("Focus {}: {}", item.terminal_id, item.summary))
+                    .label(a11y_label)
                     .focusable(true)
                     .w_full()
                     .padding(8.0)
@@ -461,7 +470,7 @@ pub fn topbar_popovers<S: 'static>(
                     .fill(p.bg_raised)
                     .hover(p.bg_hover)
                     .border(1.0, p.border)
-                    .on_press(move |s: &mut S, tx: &mut Tx| on_focus(s, (tid.clone(), kind), tx))
+                    .on_press(move |s: &mut S, tx: &mut Tx| on_focus(s, entry.clone(), tx))
                     .child(
                         text(header_line)
                             .font(TextStyle::new(11.0, 600.0).mono())
@@ -525,6 +534,9 @@ pub fn topbar_popovers<S: 'static>(
             .pt(popover_pt)
             .pr(popover_pr)
             .items_end()
-            .child(card.modal_tx(true, move |s: &mut S, tx: &mut Tx| on_close(s, tx))),
+            .child(
+                card.modal_tx(true, move |s: &mut S, tx: &mut Tx| on_close(s, tx))
+                    .modal_scope("app-modal-host"),
+            ),
     )
 }

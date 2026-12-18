@@ -41,7 +41,7 @@ use selt_shared::subagent_approval::{
 use selt_shared::subagent_wire::{
     SubagentClaimSet, SubagentResultFile, commit_subagent_admission, normalize_claim_path,
     read_subagent_task_file, subagent_cancel_file_name, subagent_live_file_name,
-    subagent_result_file_name, subagent_task_file_name, write_subagent_claims_file,
+    subagent_task_file_name, write_subagent_claims_file, write_subagent_result_file,
 };
 use serde_json::{Value, json};
 
@@ -503,12 +503,7 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
                     touched: Vec::new(),
                     settled_at: 1,
                 };
-                let res_name = subagent_result_file_name("term-parent", "bg-1").unwrap();
-                fs::write(
-                    ev_bg.join(res_name),
-                    serde_json::to_string(&res_file).unwrap(),
-                )
-                .unwrap();
+                write_subagent_result_file(&ev_bg, "term-parent", &res_file).unwrap();
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
@@ -774,8 +769,7 @@ fn spawn_subagent_rejects_unknown_schema_keys_and_batches_parallel_spawns() {
                         touched: Vec::new(),
                         settled_at: 1,
                     };
-                    let rn = subagent_result_file_name("term-batch", id).unwrap();
-                    fs::write(ev_bg.join(rn), serde_json::to_string(&rf).unwrap()).unwrap();
+                    write_subagent_result_file(&ev_bg, "term-batch", &rf).unwrap();
                 }
                 break;
             }
