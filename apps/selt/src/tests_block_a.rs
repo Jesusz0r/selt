@@ -72,6 +72,9 @@ fn per_project_editor_tabs_isolate_and_unsaved_modal_guards_close() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("unsaved-confirm-modal").is_none());
     assert!(rt.state.editor.tabs.is_empty());
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Terminal);
+    assert!(rt.find("editor-pane").is_none());
     assert!(
         fs::read_to_string(proj_a.join("a.rs"))
             .unwrap()
@@ -91,6 +94,9 @@ fn per_project_editor_tabs_isolate_and_unsaved_modal_guards_close() {
     rt.click("unsaved-discard-btn");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.editor.tabs.is_empty());
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Terminal);
+    assert!(rt.find("editor-pane").is_none());
     assert!(
         !fs::read_to_string(proj_a.join("a.rs"))
             .unwrap()
@@ -100,6 +106,188 @@ fn per_project_editor_tabs_isolate_and_unsaved_modal_guards_close() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_a);
     let _ = fs::remove_dir_all(&proj_b);
+}
+
+#[test]
+fn closing_last_editor_tab_and_review_file_hides_secondary_panels() {
+    use crate::app::ActivePane;
+    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
+
+    let data_dir = temp_dir("auto-hide-secondary-data");
+    let proj = temp_dir("auto-hide-secondary-proj");
+    fs::write(proj.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    fs::write(proj.join("b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    let tid = state.terminals.spawn_shell(proj.clone()).unwrap();
+    state.open_file("a.rs", false);
+    state.open_file("b.rs", false);
+    state.active_pane = ActivePane::Editor;
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.editor.tabs.len(), 2);
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
+
+    // Closing one of two editor tabs keeps the Editor panel open.
+    rt.click("editor-tab-close-1");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.editor.tabs.len(), 1);
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
+    assert!(rt.presented("editor-pane").is_some());
+
+    // Closing the last editor tab hides the Editor panel and returns focus to the terminal.
+    rt.click("editor-tab-close-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.editor.tabs.is_empty());
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert_eq!(rt.state.active_pane, ActivePane::Terminal);
+    assert!(rt.find("editor-pane").is_none());
+
+    // Closing the last non-code (Image) tab also hides the Editor panel.
+    rt.update(|s, _| {
+        s.editor.open_image("logo.png", Vec::new());
+        s.set_right_pane(RightPane::Editor);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.editor.tabs.len(), 1);
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
+    rt.click("editor-tab-close-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.editor.tabs.is_empty());
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert!(rt.find("editor-pane").is_none());
+
+    // Deleting the last open file from the explorer also hides the Editor panel.
+    rt.update(|s, tx| {
+        s.open_file("b.rs", false);
+        s.request_delete_entry("b.rs", false, tx);
+        s.confirm_delete_entry();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.editor.tabs.is_empty());
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert!(rt.find("editor-pane").is_none());
+
+    // Change Review: accepting the last modified file auto-hides the Review panel.
+    let record_edit = |s: &mut AppState, new_content: &str, run_id: &str| {
+        s.timeline.record_sidecar_event(
+            Some(&proj),
+            &SidecarEvent {
+                terminal_id: tid.clone(),
+                generation: 1,
+                kind: SidecarEventKind::AgentStart {
+                    run_id: Some(run_id.into()),
+                },
+            },
+        );
+        s.timeline.record_sidecar_event(
+            Some(&proj),
+            &SidecarEvent {
+                terminal_id: tid.clone(),
+                generation: 1,
+                kind: SidecarEventKind::ToolStart {
+                    name: "edit_file".into(),
+                    path: Some("a.rs".into()),
+                },
+            },
+        );
+        fs::write(proj.join("a.rs"), new_content).unwrap();
+        s.timeline.record_sidecar_event(
+            Some(&proj),
+            &SidecarEvent {
+                terminal_id: tid.clone(),
+                generation: 1,
+                kind: SidecarEventKind::ToolEnd {
+                    name: "edit_file".into(),
+                    ok: true,
+                    path: Some("a.rs".into()),
+                },
+            },
+        );
+    };
+
+    rt.update(|s, _| {
+        record_edit(s, "pub fn a() -> i32 { 2 }\n", "run-accept");
+        s.open_review_for_active_terminal();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, RightPane::Review);
+    rt.click("review-accept");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert_eq!(rt.state.active_pane, ActivePane::Terminal);
+    assert!(rt.find("review-pane").is_none());
+
+    // Change Review: reverting keeps the panel open for the Undo banner until dismissed.
+    rt.update(|s, _| {
+        record_edit(s, "pub fn a() -> i32 { 3 }\n", "run-revert");
+        s.open_review_for_active_terminal();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, RightPane::Review);
+    rt.click("review-revert");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, RightPane::Review);
+    assert!(rt.presented("review-undo-banner").is_some());
+
+    rt.click("review-undo-dismiss");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert_eq!(rt.state.active_pane, ActivePane::Terminal);
+    assert!(rt.find("review-pane").is_none());
+
+    // Change Review: reverting a deleted file (no Undo banner) auto-hides the Review panel immediately.
+    rt.update(|s, _| {
+        s.timeline.record_sidecar_event(
+            Some(&proj),
+            &SidecarEvent {
+                terminal_id: tid.clone(),
+                generation: 1,
+                kind: SidecarEventKind::AgentStart {
+                    run_id: Some("run-delete".into()),
+                },
+            },
+        );
+        s.timeline.record_sidecar_event(
+            Some(&proj),
+            &SidecarEvent {
+                terminal_id: tid.clone(),
+                generation: 1,
+                kind: SidecarEventKind::ToolStart {
+                    name: "delete_file".into(),
+                    path: Some("a.rs".into()),
+                },
+            },
+        );
+        fs::remove_file(proj.join("a.rs")).unwrap();
+        s.timeline.record_sidecar_event(
+            Some(&proj),
+            &SidecarEvent {
+                terminal_id: tid.clone(),
+                generation: 1,
+                kind: SidecarEventKind::ToolEnd {
+                    name: "delete_file".into(),
+                    ok: true,
+                    path: Some("a.rs".into()),
+                },
+            },
+        );
+        s.open_review_for_active_terminal();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, RightPane::Review);
+    rt.click("review-revert");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.review_ui.undo_revert.is_none());
+    assert!(rt.find("review-undo-banner").is_none());
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert_eq!(rt.state.active_pane, ActivePane::Terminal);
+    assert!(rt.find("review-pane").is_none());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
 }
 
 #[test]
@@ -494,6 +682,8 @@ fn agent_preview_close_hides_preview_panel_when_last_tab_closes() {
     let data_dir = temp_dir("agent-preview-close");
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.seed_preview_scene();
+    state.preview_errors_open = true;
+    state.active_pane = crate::app::ActivePane::Preview;
     assert_eq!(state.right_pane, RightPane::Preview);
     let pid = state
         .previews
@@ -520,7 +710,78 @@ fn agent_preview_close_hides_preview_panel_when_last_tab_closes() {
         RightPane::Preview,
         "closing the last visible preview via agent must hide the preview pane"
     );
+    assert!(!state.preview_errors_open);
+    assert_eq!(state.active_pane, crate::app::ActivePane::Terminal);
+    assert!(state.pending_focus_terminal);
     assert!(state.previews.visible_session_indices().is_empty());
+
+    // Closing the last preview while a modal is open must hide the pane without stealing focus.
+    state.seed_preview_scene();
+    state.active_modal = crate::app::ActiveModal::Settings;
+    state.pending_focus_terminal = false;
+    let pid = state
+        .previews
+        .active_session()
+        .unwrap()
+        .state
+        .preview_id
+        .clone();
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "preview",
+            "action": "close",
+            "previewId": pid,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "close command must succeed: {:?}", resp.error);
+    assert_eq!(state.right_pane, RightPane::None);
+    assert!(
+        !state.pending_focus_terminal,
+        "closing preview behind an open modal must not steal focus back to the terminal"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn closing_last_preview_tab_from_ui_hides_preview_panel() {
+    use crate::app::ActivePane;
+
+    let data_dir = temp_dir("ui-preview-close");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.seed_preview_scene();
+    let project_key = state.active_project_key();
+    // Seed a second preview on a different project to ensure hiding keys off visible tabs only.
+    state.previews.seed_demo_preview(
+        "other-project",
+        "http://localhost:3001/other",
+        "Other Project Preview",
+    );
+    state.previews.set_active_project(project_key);
+    state.active_pane = ActivePane::Preview;
+    state.preview_errors_open = true;
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.previews.visible_session_indices().len(), 1);
+    assert_eq!(rt.state.previews.sessions().len(), 2);
+    assert_eq!(rt.state.right_pane, RightPane::Preview);
+    assert!(rt.presented("preview-tab-close-0").is_some());
+
+    // Closing the last visible tab hides the preview panel and returns focus to the terminal,
+    // without closing the background project's preview tab.
+    rt.click("preview-tab-close-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.previews.visible_session_indices().is_empty());
+    assert_eq!(rt.state.previews.sessions().len(), 1);
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert!(rt.state.show_terminal);
+    assert_eq!(rt.state.active_pane, ActivePane::Terminal);
+    assert!(!rt.state.preview_errors_open);
+    assert!(rt.find("preview-tab-close-0").is_none());
 
     let _ = fs::remove_dir_all(&data_dir);
 }

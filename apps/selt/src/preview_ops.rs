@@ -312,11 +312,10 @@ impl AppState {
             if target_project == active_project {
                 if is_close {
                     if self.previews.visible_session_indices().is_empty() {
+                        self.preview_errors_open = false;
                         if self.right_pane == RightPane::Preview {
-                            self.set_right_pane(RightPane::None);
-                        }
-                        if !self.show_terminal && !self.has_right_pane_open() {
-                            self.show_terminal = true;
+                            self.close_right_pane_completely();
+                            self.request_terminal_focus_if_unoccupied();
                         }
                     }
                 } else {
@@ -332,9 +331,11 @@ impl AppState {
                         .previews
                         .session_indices_for_project(target_project)
                         .is_empty()
-                        && bg_ui.right_pane == RightPane::Preview
                     {
-                        bg_ui.right_pane = RightPane::None;
+                        bg_ui.preview_errors_open = false;
+                        if bg_ui.right_pane == RightPane::Preview {
+                            bg_ui.right_pane = RightPane::None;
+                        }
                     }
                 } else {
                     bg_ui.right_pane = RightPane::Preview;

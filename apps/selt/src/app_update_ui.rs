@@ -210,6 +210,7 @@ pub(crate) fn app_update_status_summary(state: &AppUpdateState) -> String {
 mod tests {
     use rune::{Env, Runtime};
     use selt_runtime::app_update::AppUpdateState;
+    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 
     use crate::app::AppState;
     use crate::tests::{temp_dir, test_runtime_with};
@@ -217,20 +218,21 @@ mod tests {
     use crate::view;
 
     #[test]
-    fn topbar_update_pill_reflects_lifecycle_and_guards_unsaved_files() {
+    fn status_bar_update_pill_reflects_lifecycle_and_guards_unsaved_files() {
         let data_dir = temp_dir("app-update-pill");
         let mut rt = test_runtime_with(AppState::with_data_dir(data_dir.clone()));
 
-        // Hidden when Disabled / Current / Checking.
+        // Hidden when Disabled / Current / Checking, and never rendered in the topbar.
         assert!(rt.find("topbar-app-update-pill").is_none());
+        assert!(rt.find("status-app-update-pill").is_none());
         rt.update(|s, _| s.app_update_state = AppUpdateState::Current);
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("topbar-app-update-pill").is_none());
+        assert!(rt.find("status-app-update-pill").is_none());
         rt.update(|s, _| s.app_update_state = AppUpdateState::Checking);
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("topbar-app-update-pill").is_none());
+        assert!(rt.find("status-app-update-pill").is_none());
 
-        // Visible during Downloading and clicking pushes a progress toast.
+        // Visible during Downloading in the footer and clicking pushes a progress toast.
         rt.update(|s, _| {
             s.app_update_state = AppUpdateState::Downloading {
                 version: "0.3.1".into(),
@@ -238,8 +240,9 @@ mod tests {
             };
         });
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("topbar-app-update-pill").is_some());
-        rt.click("topbar-app-update-pill");
+        assert!(rt.find("topbar-app-update-pill").is_none());
+        assert!(rt.find("status-app-update-pill").is_some());
+        rt.click("status-app-update-pill");
         assert!(
             rt.state
                 .stacked_toasts
@@ -259,8 +262,9 @@ mod tests {
                 .unwrap();
         });
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("topbar-app-update-pill").is_some());
-        rt.click("topbar-app-update-pill");
+        assert!(rt.find("topbar-app-update-pill").is_none());
+        assert!(rt.find("status-app-update-pill").is_some());
+        rt.click("status-app-update-pill");
         let prompt = rt
             .state
             .pending_unsaved
@@ -362,29 +366,163 @@ mod tests {
     }
 
     #[test]
-    fn topbar_update_pill_does_not_overlap_omnibar_at_min_width() {
-        let data_dir = temp_dir("app-update-960");
-        let mut state = AppState::with_data_dir(data_dir.clone());
-        state.app_update_state = AppUpdateState::Ready {
-            version: "0.3.1".into(),
-        };
+    fn omnibar_is_centered_and_footer_update_pill_does_not_overlap_at_min_width() {
+        for (win_w, win_h) in [(960.0_f32, 600.0_f32), (1280.0_f32, 800.0_f32)] {
+            let data_dir = temp_dir("app-update-layout");
+            let mut state = AppState::with_data_dir(data_dir.clone());
+            state.seed_workspace_scene();
+            let tid = state.terminals.active_tab().unwrap().id.clone();
+            if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+                tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                    session_id: None,
+                    session_file: None,
+                };
+            }
+            state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+                terminal_id: tid,
+                generation: 1,
+                kind: SidecarEventKind::AgentSettings {
+                    model: Some("openai/gpt-5.4".into()),
+                    thinking_level: Some("medium".into()),
+                    usage: Some(
+                        "tokens 1.9M in/45.6k out · cache last 98% · recent10 92% · session 94% · context ~118.4k/272k 44% · last $0.0769 · session $3.01".into(),
+                    ),
+                    permissions: None,
+                },
+            });
+            state.status_message = Some("Long status message ".repeat(10));
+            state.app_update_state = AppUpdateState::Ready {
+                version: "0.3.1".into(),
+            };
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(state, view, (win_w, win_h), env);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+
+            assert!(rt.find("topbar-app-update-pill").is_none());
+            let omnibar_rect = rt.presented("topbar-omnibar").expect("omnibar present").0;
+            let omnibar_center = omnibar_rect[0] + omnibar_rect[2] / 2.0;
+            assert!(
+                (omnibar_center - win_w / 2.0).abs() <= 1.0,
+                "omnibar center ({omnibar_center}) not centered in {win_w}px header (expected {})",
+                win_w / 2.0
+            );
+
+            let bar_rect = rt.presented("status-bar").expect("status-bar present").0;
+            let left_rect = rt.presented("status-left").expect("status-left present").0;
+            let usage_rect = rt
+                .presented("status-usage")
+                .expect("status-usage present")
+                .0;
+            let pill_rect = rt
+                .presented("status-app-update-pill")
+                .expect("footer update pill present")
+                .0;
+            let state_rect = rt
+                .presented("status-state")
+                .expect("status-state present")
+                .0;
+
+            assert!(
+                left_rect[2] >= 180.0,
+                "status-left shrunk below 180 at {win_w}"
+            );
+            assert!(
+                left_rect[0] + left_rect[2] <= usage_rect[0] + 0.5,
+                "status-left right ({}) overlapped usage left ({}) at {win_w}",
+                left_rect[0] + left_rect[2],
+                usage_rect[0]
+            );
+            assert!(
+                pill_rect[1] >= bar_rect[1] - 0.5
+                    && pill_rect[1] + pill_rect[3] <= bar_rect[1] + bar_rect[3] + 0.5,
+                "update pill vertically outside status bar at {win_w}: {pill_rect:?} vs {bar_rect:?}"
+            );
+            assert!(
+                usage_rect[0] + usage_rect[2] <= pill_rect[0] + 0.5,
+                "usage right ({}) overlapped update pill left ({}) at {win_w}",
+                usage_rect[0] + usage_rect[2],
+                pill_rect[0]
+            );
+            assert!(
+                pill_rect[0] + pill_rect[2] <= state_rect[0] + 0.5,
+                "update pill right ({}) overlapped status-state left ({}) at {win_w}",
+                pill_rect[0] + pill_rect[2],
+                state_rect[0]
+            );
+            assert!(
+                state_rect[0] + state_rect[2] <= win_w + 0.5,
+                "status-state overflowed right edge at {win_w}: {state_rect:?}"
+            );
+            let _ = std::fs::remove_dir_all(&data_dir);
+        }
+    }
+
+    #[test]
+    fn omnibar_stays_centered_with_asymmetric_macos_chrome_insets_and_long_project() {
+        let data_dir = temp_dir("app-update-macos-insets");
+        let state = AppState::with_data_dir(data_dir.clone());
         let env = Env {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(state, view, (960.0, 600.0), env);
+        let mac_view = |s: &AppState, _cx: &mut rune::Cx<AppState>| {
+            let p = crate::theme::palette(s.prefs.theme);
+            let hooks = crate::hooks::topbar_hooks();
+            let mut chrome_insets = rune::ChromeInsets::default();
+            chrome_insets.leading = 78.0;
+            rune::col().w_full().h_full().child(crate::topbar::topbar(
+                crate::topbar::TopbarProps {
+                    chrome_insets,
+                    project_name: Some("very-long-repository-name-for-topbar-truncation-check"),
+                    branch: Some("feature/long-branch-name"),
+                    show_explorer: true,
+                    show_schedules: false,
+                    schedules_count: 1,
+                    schedules_missed: 0,
+                    show_preview: false,
+                    show_editor: true,
+                    attention_count: 12,
+                    attention_items: &[],
+                    attention_open: false,
+                    settings_open: false,
+                    omnibar_shortcut: "⌘K".into(),
+                },
+                p,
+                &hooks,
+            ))
+        };
+        let mut rt = Runtime::new(state, mac_view, (960.0, 600.0), env);
         rt.frame(0.0);
 
         let omnibar_rect = rt.presented("topbar-omnibar").expect("omnibar present").0;
-        let pill_rect = rt
-            .presented("topbar-app-update-pill")
-            .expect("update pill present")
+        let project_rect = rt
+            .presented("topbar-project-pill")
+            .expect("project pill present")
             .0;
-        let omnibar_right = omnibar_rect[0] + omnibar_rect[2];
+        let att_rect = rt
+            .presented("topbar-attention-pill")
+            .expect("attention pill present")
+            .0;
+        let omnibar_center = omnibar_rect[0] + omnibar_rect[2] / 2.0;
         assert!(
-            omnibar_right <= pill_rect[0],
-            "omnibar right ({omnibar_right}) overlapped update pill left ({})",
-            pill_rect[0]
+            (omnibar_center - 480.0).abs() <= 1.0,
+            "omnibar center ({omnibar_center}) shifted off 480.0 with macOS chrome insets"
+        );
+        assert!(
+            project_rect[0] + project_rect[2] <= omnibar_rect[0] + 0.5,
+            "project pill right ({}) overlapped omnibar left ({})",
+            project_rect[0] + project_rect[2],
+            omnibar_rect[0]
+        );
+        assert!(
+            omnibar_rect[0] + omnibar_rect[2] <= att_rect[0] + 0.5,
+            "omnibar right ({}) overlapped attention pill left ({})",
+            omnibar_rect[0] + omnibar_rect[2],
+            att_rect[0]
         );
         let _ = std::fs::remove_dir_all(&data_dir);
     }

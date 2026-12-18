@@ -433,7 +433,13 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
     if state.stacked_toasts.is_empty() {
         return None;
     }
-    let mut stack = col().key("stacked-toasts").w(320.0).gap(6.0);
+    let width = (state.window_span[0] - 32.0).clamp(200.0, 340.0);
+    let mut stack = col()
+        .key("stacked-toasts")
+        .w(width)
+        .max_w(width)
+        .gap(6.0)
+        .pin(None, None, Some(16.0), Some(38.0));
     for toast in &state.stacked_toasts {
         let tid = toast.id;
         let tint = match toast.tone {
@@ -445,9 +451,11 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
             row()
                 .key(format!("stacked-toast-{tid}"))
                 .w_full()
+                .min_w(0.0)
+                .clip_x()
                 .px(10.0)
                 .py(8.0)
-                .center_y()
+                .items_start()
                 .justify_between()
                 .gap(8.0)
                 .radius(radius::MD)
@@ -455,10 +463,14 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
                 .border(1.0, tint.alpha(0.65))
                 .child(
                     text(toast.message.clone())
+                        .key(format!("stacked-toast-text-{tid}"))
                         .font(type_::BODY)
                         .color(p.text)
                         .grow(1.0)
-                        .min_w(0.0),
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .max_lines(3),
                 )
                 .child(
                     el().key(format!("stacked-toast-dismiss-{tid}"))
@@ -466,6 +478,7 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
                         .label("Dismiss notification")
                         .focusable(true)
                         .size(18.0, 18.0)
+                        .shrink_by(0.0)
                         .center()
                         .radius(4.0)
                         .cursor(Cursor::Pointer)
@@ -480,7 +493,5 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
                 ),
         );
     }
-    let top = (state.window_span[1] - 42.0 - state.stacked_toasts.len() as f32 * 44.0).max(56.0);
-    let left = (state.window_span[0] - 336.0).max(16.0);
-    Some(stack.absolute(left, top))
+    Some(stack)
 }

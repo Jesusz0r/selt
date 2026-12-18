@@ -819,7 +819,7 @@ impl AppState {
                     {
                         self.editor.apply_disk_change(&ev.rel_path, &text);
                     } else if !ev.project_root.join(&ev.rel_path).exists() {
-                        self.editor.apply_disk_deleted(&ev.rel_path);
+                        self.apply_editor_disk_deleted(&ev.rel_path);
                     }
                 }
                 let proj_key = self
@@ -907,10 +907,71 @@ impl AppState {
         if self.poll_bg_preview_rpc() {
             changed = true;
         }
-        if !self.bg_preview_rpc.is_busy()
-            && (self.previews.poll_detailed().state_changed || self.sync_preview_pixels())
-        {
-            changed = true;
+        if !self.bg_preview_rpc.is_busy() {
+            let prev_sessions: Vec<(String, String)> = self
+                .previews
+                .sessions()
+                .iter()
+                .map(|s| (s.state.preview_id.clone(), s.state.project_id.clone()))
+                .collect();
+            let preview_poll = self.previews.poll_detailed();
+            let pixels_changed = self.sync_preview_pixels();
+            if preview_poll.state_changed || pixels_changed {
+                changed = true;
+            }
+            if preview_poll.state_changed && !prev_sessions.is_empty() {
+                let removed: Vec<(String, String)> = {
+                    let live_ids: HashSet<&str> = self
+                        .previews
+                        .sessions()
+                        .iter()
+                        .map(|s| s.state.preview_id.as_str())
+                        .collect();
+                    prev_sessions
+                        .into_iter()
+                        .filter(|(pid, _)| !live_ids.contains(pid.as_str()))
+                        .collect()
+                };
+                if !removed.is_empty() {
+                    let active_project = self.active_project_key();
+                    for (pid, proj_id) in removed {
+                        if let Some(waiters) = self.pending_cli_handoffs.remove(&pid) {
+                            let open_tabs = self.previews.open_tabs_json_for_project(&proj_id);
+                            for tx in waiters {
+                                let _ =
+                                    tx.send(selt_runtime::cli_server::CliControlResponse::ok_data(
+                                        serde_json::json!({
+                                            "previewId": pid,
+                                            "decision": "cancel",
+                                            "reason": "preview tab closed",
+                                            "openTabs": open_tabs,
+                                        }),
+                                    ));
+                            }
+                        }
+                        if proj_id == active_project {
+                            if self.previews.visible_session_indices().is_empty() {
+                                self.preview_errors_open = false;
+                                if self.right_pane == RightPane::Preview {
+                                    self.close_right_pane_completely();
+                                    self.request_terminal_focus_if_unoccupied();
+                                }
+                            }
+                        } else if self
+                            .previews
+                            .session_indices_for_project(&proj_id)
+                            .is_empty()
+                            && let Some(bg_ui) = self.project_ui.get_mut(&proj_id)
+                        {
+                            bg_ui.preview_errors_open = false;
+                            if bg_ui.right_pane == RightPane::Preview {
+                                bg_ui.right_pane = RightPane::None;
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+            }
         }
         if self.poll_cli_commands() {
             changed = true;

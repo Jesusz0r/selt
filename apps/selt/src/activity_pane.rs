@@ -52,7 +52,16 @@ impl AppState {
         let count = self.timeline.accept_all_files(&tid);
         self.activity_ui.confirm_clear_files = false;
         self.review_ui.active_path = None;
+        if self
+            .review_ui
+            .undo_revert
+            .as_ref()
+            .is_some_and(|u| u.terminal_id == tid)
+        {
+            self.review_ui.undo_revert = None;
+        }
         self.refresh_review_hunks();
+        self.hide_review_pane_if_empty();
         self.status_message = Some(format!("Accepted {count} modified file(s)"));
     }
 
@@ -100,7 +109,7 @@ impl AppState {
                     {
                         self.editor.apply_disk_change(&rel, &disk_now);
                     } else {
-                        self.editor.apply_disk_deleted(&rel);
+                        self.apply_editor_disk_deleted(&rel);
                     }
                     reverted += 1;
                 }
@@ -117,7 +126,16 @@ impl AppState {
             .first()
             .map(|f| f.rel_path.clone());
         self.refresh_tree();
+        if self
+            .review_ui
+            .undo_revert
+            .as_ref()
+            .is_some_and(|u| u.terminal_id == tid)
+        {
+            self.review_ui.undo_revert = None;
+        }
         self.refresh_review_hunks();
+        self.hide_review_pane_if_empty();
         if failed > 0 {
             self.status_message = Some(format!(
                 "Reverted {reverted} file(s); {failed} could not be reverted"

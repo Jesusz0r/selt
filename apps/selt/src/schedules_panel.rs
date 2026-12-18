@@ -502,7 +502,7 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
     let global_label = if global_enabled {
         format!("Active ({active_count})")
     } else {
-        format!("Paused ({active_count})")
+        "Paused (all)".to_string()
     };
     let global_dot = if global_enabled { p.green } else { p.yellow };
 
@@ -563,7 +563,14 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
         .cursor(Cursor::Pointer)
         .fill(p.bg_raised)
         .hover(p.bg_hover)
-        .border(1.0, p.border)
+        .border(
+            1.0,
+            if global_enabled {
+                p.border
+            } else {
+                p.yellow.alpha(0.65)
+            },
+        )
         .on_press(|s: &mut AppState| s.toggle_all_schedules_enabled())
         .child(
             el().size(6.0, 6.0)
@@ -574,13 +581,15 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
         .child(
             text(global_label)
                 .font(TextStyle::new(11.5, 500.0))
-                .color(p.text_dim)
+                .color(if global_enabled { p.text_dim } else { p.yellow })
                 .a11y_hidden(),
         );
 
     let filter_bar = row()
         .key("schedules-filter-bar")
         .w_full()
+        .min_w(0.0)
+        .clip_x()
         .h(34.0)
         .px(space::S2)
         .center_y()
@@ -623,6 +632,8 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
             col()
                 .key("schedules-load-error-banner")
                 .w_full()
+                .min_w(0.0)
+                .clip_x()
                 .padding(space::S2)
                 .gap(4.0)
                 .radius(radius::MD)
@@ -631,9 +642,53 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                 .child(
                     text("Schedules file could not be loaded (saves paused to prevent data loss)")
                         .font(TextStyle::new(11.5, 600.0))
-                        .color(p.red),
+                        .color(p.red)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere(),
                 )
-                .child(text(load_err.clone()).font(mono).color(p.text_dim)),
+                .child(
+                    text(load_err.clone())
+                        .key("schedules-load-error-text")
+                        .font(mono)
+                        .color(p.text_dim)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+
+    if !global_enabled {
+        body = body.child(
+            row()
+                .key("schedules-paused-banner")
+                .w_full()
+                .min_w(0.0)
+                .clip_x()
+                .padding(space::S2)
+                .items_start()
+                .justify_between()
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(p.bg_raised)
+                .border(1.0, p.yellow.alpha(0.65))
+                .child(
+                    text("Scheduler paused — automatic runs are suspended for all tasks. You can still use Run now.")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(p.yellow)
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+                .child(action_pill(
+                    "schedules-resume-all-btn",
+                    "Resume all",
+                    ButtonStyle::Secondary,
+                    p,
+                    |s| s.toggle_all_schedules_enabled(),
+                )),
         );
     }
 
@@ -642,6 +697,8 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
         let mut missed_box = col()
             .key("schedules-missed-banner")
             .w_full()
+            .min_w(0.0)
+            .clip_x()
             .padding(space::S2)
             .gap(6.0)
             .radius(radius::MD)
@@ -650,7 +707,10 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
             .child(
                 text(format!("Missed while Selt was closed ({missed_count})"))
                     .font(TextStyle::new(11.5, 600.0))
-                    .color(p.yellow),
+                    .color(p.yellow)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere(),
             );
         for (idx, task) in state
             .schedules_ui
@@ -725,7 +785,10 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                 "No scheduled tasks for this project. Create one above, switch to All projects, or use /schedule in chat."
             })
             .font(type_::BODY)
-            .color(p.text_dim),
+            .color(p.text_dim)
+            .w_full()
+            .min_w(0.0)
+            .wrap_anywhere(),
         );
     } else {
         for (idx, task) in visible_tasks.iter().enumerate() {
@@ -1060,8 +1123,12 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
     if let Some(err) = &state.schedules_ui.form_error {
         form = form.child(
             text(err.clone())
+                .key("schedules-form-error")
                 .font(TextStyle::new(11.0, 500.0))
-                .color(p.red),
+                .color(p.red)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere(),
         );
     }
 
@@ -1093,6 +1160,30 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
     )
 }
 
+pub(crate) fn task_status_summary(
+    task: &ScheduledTask,
+    global_enabled: bool,
+    now_ms: u64,
+) -> Option<String> {
+    if task.completed {
+        Some("Completed".to_string())
+    } else if !task.enabled {
+        Some("Paused".to_string())
+    } else if !global_enabled {
+        Some("Paused (scheduler)".to_string())
+    } else if let Some(next_ms) = task.next_run_at_ms {
+        Some(format!(
+            "Next: {} ({})",
+            epoch_ms_to_local(next_ms).format_datetime(),
+            format_relative_time(next_ms, now_ms)
+        ))
+    } else if task.missed_at_ms.is_some() {
+        Some("Missed".to_string())
+    } else {
+        None
+    }
+}
+
 fn schedule_task_card(
     state: &AppState,
     task: &ScheduledTask,
@@ -1101,28 +1192,21 @@ fn schedule_task_card(
     p: SeltPalette,
 ) -> El {
     let mono = TextStyle::new(11.0, 400.0).mono();
-    let dot_color = if task.missed_at_ms.is_some() {
-        p.yellow
-    } else if task.enabled && !task.completed {
-        p.green
-    } else {
-        p.text_dim
-    };
+    let global_enabled = state.schedules_ui.store.global_enabled;
+    let actively_scheduled = task.enabled && !task.completed && global_enabled;
+    let dot_color =
+        if task.missed_at_ms.is_some() || (task.enabled && !task.completed && !global_enabled) {
+            p.yellow
+        } else if actively_scheduled {
+            p.green
+        } else {
+            p.text_dim
+        };
 
     let sched_badge = format_task_schedule(&task.schedule);
     let mut meta = Vec::new();
-    if task.completed {
-        meta.push("Completed".to_string());
-    } else if !task.enabled {
-        meta.push("Paused".to_string());
-    } else if let Some(next_ms) = task.next_run_at_ms {
-        meta.push(format!(
-            "Next: {} ({})",
-            epoch_ms_to_local(next_ms).format_datetime(),
-            format_relative_time(next_ms, now_ms)
-        ));
-    } else if task.missed_at_ms.is_some() {
-        meta.push("Missed".to_string());
+    if let Some(status) = task_status_summary(task, global_enabled, now_ms) {
+        meta.push(status);
     }
     if task.run_count > 0 {
         meta.push(format!("{} run(s)", task.run_count));
@@ -1231,7 +1315,7 @@ fn schedule_task_card(
                 .child(
                     text(task.title.clone())
                         .font(TextStyle::new(12.0, 600.0))
-                        .color(if task.enabled && !task.completed {
+                        .color(if actively_scheduled {
                             p.text
                         } else {
                             p.text_dim
@@ -1263,6 +1347,7 @@ fn schedule_task_card(
         )
         .child(
             text(meta.join(" · "))
+                .key(format!("schedules-card-meta-{idx}"))
                 .font(mono)
                 .color(p.text_dim)
                 .truncate(),

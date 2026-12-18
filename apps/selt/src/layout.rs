@@ -2,6 +2,7 @@
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Cursor, El, Phase, Tx, col, el, row, text};
+use selt_runtime::app_update::AppUpdateState;
 use selt_runtime::verify::VerifyState;
 use selt_terminal::state::TerminalTabKind;
 
@@ -110,6 +111,85 @@ fn restore_btn(
         .border(1.0, p.border)
         .on_press(on_press)
         .child(text(label).font(type_::LABEL).color(p.text).a11y_hidden())
+}
+
+fn status_app_update_pill(state: &AppUpdateState, p: SeltPalette) -> Option<El> {
+    let (glyph, label_text, a11y_label, bg, hover_bg, border, fg, glyph_fg) = match state {
+        AppUpdateState::Available { version } => (
+            "↑",
+            format!("v{version}"),
+            format!("Selt v{version} is available (downloading…)"),
+            p.bg_panel,
+            p.bg_raised,
+            p.border,
+            p.text_dim,
+            p.accent,
+        ),
+        AppUpdateState::Downloading { version, percent } => (
+            "↓",
+            format!("{percent}%"),
+            format!("Downloading Selt v{version} ({percent}%)"),
+            p.bg_panel,
+            p.bg_raised,
+            p.accent.alpha(0.55),
+            p.text,
+            p.accent,
+        ),
+        AppUpdateState::Ready { version } => (
+            "↻",
+            format!("Update v{version}"),
+            format!("Restart to install Selt v{version}"),
+            p.accent,
+            p.accent.alpha(0.86),
+            p.accent,
+            p.on_accent,
+            p.on_accent,
+        ),
+        AppUpdateState::Error { message } => (
+            "!",
+            "Update".to_string(),
+            format!("Update failed: {message}"),
+            p.yellow.alpha(0.14),
+            p.yellow.alpha(0.24),
+            p.yellow,
+            p.yellow,
+            p.yellow,
+        ),
+        AppUpdateState::Disabled | AppUpdateState::Current | AppUpdateState::Checking => {
+            return None;
+        }
+    };
+
+    Some(
+        row()
+            .key("status-app-update-pill")
+            .role("button")
+            .label(a11y_label)
+            .focusable(true)
+            .h(18.0)
+            .px(7.0)
+            .shrink_by(0.0)
+            .center_y()
+            .gap(4.0)
+            .radius(999.0)
+            .cursor(Cursor::Pointer)
+            .fill(bg)
+            .hover(hover_bg)
+            .border(1.0, border)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.handle_app_update_pill_press(tx))
+            .child(
+                text(glyph)
+                    .font(TextStyle::new(11.0, 700.0))
+                    .color(glyph_fg)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(label_text)
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(fg)
+                    .a11y_hidden(),
+            ),
+    )
 }
 
 pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> El {
@@ -311,6 +391,7 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
         .w_full()
         .h(24.0)
         .px(6.0)
+        .clip_x()
         .center_y()
         .gap(10.0)
         .child(left);
@@ -323,6 +404,10 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
                 .color(p.text_dim)
                 .truncate(),
         );
+    }
+
+    if let Some(update_pill) = status_app_update_pill(&state.app_update_state, p) {
+        bar = bar.child(update_pill);
     }
 
     let mut state_el = el()
@@ -351,14 +436,15 @@ pub(crate) fn notification_toast(
     p: SeltPalette,
 ) -> El {
     let tid = notice.terminal_id.clone();
-    let width = 320.0;
-    let left = (window_span[0] - width - 12.0).max(12.0);
+    let width = (window_span[0] - 24.0).clamp(200.0, 340.0);
     col()
         .key("notification-toast")
         .role("status")
         .label(format!("Alert from {}", notice.terminal_id))
-        .absolute(left, 50.0)
+        .pin(None, Some(50.0), Some(12.0), None)
         .w(width)
+        .max_w(width)
+        .clip_x()
         .padding(10.0)
         .gap(6.0)
         .radius(radius::MD)
@@ -367,12 +453,18 @@ pub(crate) fn notification_toast(
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .center_y()
                 .justify_between()
+                .gap(8.0)
                 .child(
                     text(format!("Attention · {}", notice.terminal_id))
                         .font(TextStyle::new(11.0, 600.0).mono())
-                        .color(p.yellow),
+                        .color(p.yellow)
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .truncate(),
                 )
                 .child(
                     el().key("toast-dismiss")
@@ -380,6 +472,7 @@ pub(crate) fn notification_toast(
                         .label("Dismiss notification")
                         .focusable(true)
                         .size(20.0, 20.0)
+                        .shrink_by(0.0)
                         .center()
                         .radius(radius::SM)
                         .cursor(Cursor::Pointer)
@@ -388,7 +481,16 @@ pub(crate) fn notification_toast(
                         .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
                 ),
         )
-        .child(text(notice.summary.clone()).font(type_::BODY).color(p.text))
+        .child(
+            text(notice.summary.clone())
+                .key("toast-summary")
+                .font(type_::BODY)
+                .color(p.text)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere()
+                .max_lines(3),
+        )
         .child(
             row().w_full().justify_end().child(
                 el().key("toast-jump")

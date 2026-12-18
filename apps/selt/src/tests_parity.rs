@@ -9,7 +9,8 @@ use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::permissions::AgentPermissionMode;
 use selt_shared::preferences::ThemeId;
 
-use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
+use crate::app::{ActiveModal, ActivePane, AppState, RightPane, ToastNotice};
+use crate::notifications::ToastTone;
 use crate::palette::{PaletteItem, PaletteMode};
 use crate::tests::{temp_dir, test_runtime_with};
 
@@ -801,4 +802,172 @@ fn terminal_drop_hover_and_path_insertion_respect_tab_kind() {
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
+fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
+    let data_dir = temp_dir("long-toast-data");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.seed_workspace_scene();
+    state.terminals.seed_demo_tab("term-sched", b"ready\r\n");
+    state.terminals.activate_tab(0);
+
+    let long_title = "Nightly integration verification and release readiness audit for https://example.com/very/long/unbreakable_path_segment_without_any_spaces_abcdefghijklmnopqrstuvwxyz_0123456789_0123456789 and extra trailing words to exceed three wrapped lines comfortably";
+    let summary = format!("Scheduled task started: {long_title}");
+    state.toast_notice = Some(ToastNotice {
+        terminal_id: "term-scheduled-very-long-identifier-without-spaces-0123456789".into(),
+        summary: summary.clone(),
+    });
+    for i in 0..4 {
+        state.push_toast(
+            if i % 2 == 0 {
+                ToastTone::Info
+            } else {
+                ToastTone::Warning
+            },
+            format!("Scheduled task #{i}: {long_title}"),
+        );
+    }
+    state.right_pane = RightPane::Schedules;
+    state.schedules_ui.store.load_error = Some(format!(
+        "Could not parse /Users/example/very/long/path/without/spaces/{long_title}/schedules.json: expected value at line 1 column 1"
+    ));
+    state.schedules_ui.form_open = true;
+    state.schedules_ui.form_error = Some(format!(
+        "Unknown provider 'custom' in model override 'custom/{long_title}'"
+    ));
+
+    let env = rune::Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = rune::Runtime::new(state, crate::view, (960.0, 600.0), env);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let [win_w, win_h] = rt.state.window_span;
+    assert_eq!((win_w, win_h), (960.0, 600.0));
+
+    let notice_rect = rt
+        .presented("notification-toast")
+        .expect("notification-toast")
+        .0;
+    let summary_rect = rt.presented("toast-summary").expect("toast-summary").0;
+    let notice_dismiss = rt.presented("toast-dismiss").expect("toast-dismiss").0;
+    let jump_rect = rt.presented("toast-jump").expect("toast-jump").0;
+
+    assert!(notice_rect[0] >= 0.0, "notice left: {}", notice_rect[0]);
+    assert!(notice_rect[2] <= 340.5, "notice width: {}", notice_rect[2]);
+    assert!(
+        notice_rect[0] + notice_rect[2] <= win_w + 0.5,
+        "notice right {} > win_w {win_w}",
+        notice_rect[0] + notice_rect[2]
+    );
+    assert!(
+        summary_rect[0] + summary_rect[2] <= notice_rect[0] + notice_rect[2] + 0.5,
+        "summary right {} > notice right {}",
+        summary_rect[0] + summary_rect[2],
+        notice_rect[0] + notice_rect[2]
+    );
+    assert!(
+        summary_rect[3] > 28.0 && summary_rect[3] <= 58.0,
+        "summary height {} must wrap onto multiple lines and clamp to 3 lines",
+        summary_rect[3]
+    );
+    assert!(
+        notice_dismiss[2] >= 19.5
+            && notice_dismiss[0] + notice_dismiss[2] <= notice_rect[0] + notice_rect[2] + 0.5,
+        "notice dismiss rect out of bounds: {notice_dismiss:?}"
+    );
+    assert!(
+        jump_rect[0] + jump_rect[2] <= notice_rect[0] + notice_rect[2] + 0.5
+            && jump_rect[1] + jump_rect[3] <= notice_rect[1] + notice_rect[3] + 0.5,
+        "jump button rect out of bounds: {jump_rect:?}"
+    );
+
+    let stack_rect = rt.presented("stacked-toasts").expect("stacked-toasts").0;
+    assert!(
+        stack_rect[1] >= notice_rect[1] + notice_rect[3],
+        "stacked-toasts top {} overlaps notification-toast bottom {}",
+        stack_rect[1],
+        notice_rect[1] + notice_rect[3]
+    );
+
+    let toast_ids: Vec<u64> = rt.state.stacked_toasts.iter().map(|t| t.id).collect();
+    assert_eq!(toast_ids.len(), 4);
+    for id in &toast_ids {
+        let row_rect = rt
+            .presented(&format!("stacked-toast-{id}"))
+            .expect("stacked-toast")
+            .0;
+        let text_rect = rt
+            .presented(&format!("stacked-toast-text-{id}"))
+            .expect("stacked-toast-text")
+            .0;
+        let dismiss_rect = rt
+            .presented(&format!("stacked-toast-dismiss-{id}"))
+            .expect("stacked-toast-dismiss")
+            .0;
+
+        assert!(row_rect[0] >= 0.0, "toast {id} left: {}", row_rect[0]);
+        assert!(row_rect[2] <= 340.5, "toast {id} width: {}", row_rect[2]);
+        assert!(
+            row_rect[0] + row_rect[2] <= win_w + 0.5,
+            "toast {id} right {} > win_w {win_w}",
+            row_rect[0] + row_rect[2]
+        );
+        assert!(
+            row_rect[1] + row_rect[3] <= win_h - 32.0,
+            "toast {id} bottom {} overlaps status bar (win_h {win_h})",
+            row_rect[1] + row_rect[3]
+        );
+        assert!(
+            text_rect[3] > 28.0 && text_rect[3] <= 58.0,
+            "toast {id} text height {} must wrap onto multiple lines and clamp to 3 lines",
+            text_rect[3]
+        );
+        assert!(
+            row_rect[3] > 44.0 && row_rect[3] <= 76.0,
+            "toast {id} row height {} should be bounded by max_lines(3)",
+            row_rect[3]
+        );
+        assert!(
+            dismiss_rect[2] >= 17.5
+                && dismiss_rect[0] + dismiss_rect[2] <= row_rect[0] + row_rect[2] + 0.5,
+            "toast {id} dismiss out of bounds: {dismiss_rect:?}"
+        );
+        assert!(
+            text_rect[0] + text_rect[2] <= dismiss_rect[0] + 0.5,
+            "toast {id} text right {} overlaps dismiss left {}",
+            text_rect[0] + text_rect[2],
+            dismiss_rect[0]
+        );
+    }
+
+    // Schedules panel banners/errors wrap cleanly inside the pane bounds.
+    let pane_rect = rt.presented("schedules-pane").expect("schedules-pane").0;
+    let load_err_rect = rt
+        .presented("schedules-load-error-text")
+        .expect("schedules-load-error-text")
+        .0;
+    assert!(
+        load_err_rect[0] + load_err_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5
+            && load_err_rect[3] > 24.0,
+        "load error text must wrap within schedules-pane: {load_err_rect:?} vs {pane_rect:?}"
+    );
+    if let Some((form_err_rect, _)) = rt.presented("schedules-form-error") {
+        assert!(
+            form_err_rect[0] + form_err_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5
+                && form_err_rect[3] > 24.0,
+            "form error text must wrap within schedules-pane: {form_err_rect:?} vs {pane_rect:?}"
+        );
+    }
+
+    rt.click(&format!("stacked-toast-dismiss-{}", toast_ids[0]));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.stacked_toasts.len(), 3);
+    rt.click("toast-dismiss");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.toast_notice.is_none());
+
+    let _ = fs::remove_dir_all(&data_dir);
 }

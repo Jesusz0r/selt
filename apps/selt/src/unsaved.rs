@@ -275,6 +275,7 @@ impl AppState {
         self.review_ui.active_path = None;
         self.review_ui.snapshot_view = None;
         self.review_ui.cached_hunks.clear();
+        self.review_ui.undo_revert = None;
         self.plan_board_ui.tasks.clear();
         self.timeline_ui.selected_seq = None;
         self.timeline_ui.replaying = false;
@@ -549,19 +550,36 @@ impl AppState {
         }
         self.pending_unsaved = None;
         match prompt.action {
-            PendingUnsavedAction::Tab { index } => self.close_editor_tab_confirmed(index),
+            PendingUnsavedAction::Tab { index } => {
+                self.close_editor_tab_confirmed(index);
+                if self.right_pane == RightPane::None {
+                    self.focus_terminal_if_visible(tx);
+                }
+            }
             PendingUnsavedAction::OtherTabs { keep } => {
                 self.close_other_editor_tabs_confirmed(keep);
+                if self.right_pane == RightPane::None {
+                    self.focus_terminal_if_visible(tx);
+                }
             }
             PendingUnsavedAction::TabsLeft { idx } => {
                 self.close_tabs_range_confirmed(0..idx);
+                if self.right_pane == RightPane::None {
+                    self.focus_terminal_if_visible(tx);
+                }
             }
             PendingUnsavedAction::TabsRight { idx } => {
                 let start = (idx + 1).min(self.editor.tabs.len());
                 self.close_tabs_range_confirmed(start..self.editor.tabs.len());
+                if self.right_pane == RightPane::None {
+                    self.focus_terminal_if_visible(tx);
+                }
             }
             PendingUnsavedAction::AllTabs => {
                 self.close_tabs_range_confirmed(0..self.editor.tabs.len());
+                if self.right_pane == RightPane::None {
+                    self.focus_terminal_if_visible(tx);
+                }
             }
             PendingUnsavedAction::Project { index } => self.close_project_confirmed(index),
             PendingUnsavedAction::Window => {
@@ -696,36 +714,66 @@ impl AppState {
         }
     }
 
-    pub(crate) fn close_editor_tab_confirmed(&mut self, idx: usize) {
-        if let Some((rel, lang)) = self.editor.close_tab(idx) {
-            let key = self.editor_project_key.clone();
-            self.pending_draft_writes.remove(&format!("{key}::{rel}"));
-            self.clear_draft_ordered(&key, &rel);
-            if let Some(root) = self.active_root() {
-                self.lsp.did_close(&root, &rel, &lang);
-            }
+    pub(crate) fn request_terminal_focus_if_unoccupied(&mut self) {
+        if self.active_modal == ActiveModal::None
+            && self.pending_unsaved.is_none()
+            && !self.has_focused_text_input()
+        {
+            self.pending_focus_terminal = true;
         }
     }
 
+    pub(crate) fn apply_editor_disk_deleted(&mut self, rel: &str) {
+        let before = self.editor.tabs.len();
+        self.editor.apply_disk_deleted(rel);
+        if self.editor.tabs.len() < before
+            && self.editor.tabs.is_empty()
+            && self.right_pane == RightPane::Editor
+        {
+            self.close_right_pane_completely();
+            self.save_layout_prefs();
+            self.request_terminal_focus_if_unoccupied();
+        }
+    }
+
+    pub(crate) fn close_editor_tab_confirmed(&mut self, idx: usize) {
+        let before = self.editor.tabs.len();
+        let closed = self.editor.close_tab(idx).into_iter().collect();
+        self.finalize_closed_tabs(closed, self.editor.tabs.len() < before);
+    }
+
     pub(crate) fn close_other_editor_tabs_confirmed(&mut self, keep: usize) {
+        let before = self.editor.tabs.len();
         let closed = self.editor.close_other_tabs(keep);
-        self.finalize_closed_tabs(closed);
+        self.finalize_closed_tabs(closed, self.editor.tabs.len() < before);
     }
 
     pub(crate) fn close_tabs_range_confirmed(&mut self, range: std::ops::Range<usize>) {
+        let before = self.editor.tabs.len();
         let closed = self.editor.close_tabs_range(range);
-        self.finalize_closed_tabs(closed);
+        self.finalize_closed_tabs(closed, self.editor.tabs.len() < before);
     }
 
-    fn finalize_closed_tabs(&mut self, closed: Vec<(String, String)>) {
-        let key = self.editor_project_key.clone();
-        let root = self.active_root();
-        for (rel, lang) in closed {
-            self.pending_draft_writes.remove(&format!("{key}::{rel}"));
-            self.clear_draft_ordered(&key, &rel);
-            if let Some(ref root) = root {
-                self.lsp.did_close(root, &rel, &lang);
+    pub(crate) fn finalize_closed_tabs(
+        &mut self,
+        closed: Vec<(String, String)>,
+        removed_any: bool,
+    ) {
+        if !closed.is_empty() {
+            let key = self.editor_project_key.clone();
+            let root = self.active_root();
+            for (rel, lang) in closed {
+                self.pending_draft_writes.remove(&format!("{key}::{rel}"));
+                self.clear_draft_ordered(&key, &rel);
+                if let Some(ref root) = root {
+                    self.lsp.did_close(root, &rel, &lang);
+                }
             }
+        }
+        if removed_any && self.editor.tabs.is_empty() && self.right_pane == RightPane::Editor {
+            self.close_right_pane_completely();
+            self.save_layout_prefs();
+            self.request_terminal_focus_if_unoccupied();
         }
     }
 

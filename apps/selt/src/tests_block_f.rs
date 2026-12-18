@@ -389,6 +389,50 @@ fn scheduled_tasks_panel_cli_ipc_auto_fire_and_missed_detection_work_end_to_end(
     assert!(due_at > 0);
     assert_eq!(rt.state.terminals.active_tab().unwrap().id, before_active);
 
+    // Global Active/Paused toggle visibly updates task status, inline banner, and topbar dot
+    // while preserving each task's individual enabled setting.
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("topbar-schedules-dot").is_some());
+    assert!(rt.find("schedules-paused-banner").is_none());
+    {
+        let task = rt.state.schedules_ui.store.get(&audit_id).unwrap();
+        let summary = crate::schedules_panel::task_status_summary(task, true, due_at - 60_000)
+            .expect("active status summary");
+        assert!(summary.starts_with("Next: "), "got: {summary}");
+    }
+
+    rt.click("schedules-global-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.schedules_ui.store.global_enabled);
+    assert!(!ScheduledTaskStore::load(data_dir.join("schedules.json")).global_enabled);
+    assert!(rt.presented("schedules-paused-banner").is_some());
+    assert!(rt.presented("schedules-resume-all-btn").is_some());
+    assert!(rt.find("topbar-schedules-dot").is_none());
+    {
+        let task = rt.state.schedules_ui.store.get(&audit_id).unwrap();
+        assert!(
+            task.enabled,
+            "global pause must preserve individual enabled flag"
+        );
+        assert_eq!(
+            crate::schedules_panel::task_status_summary(task, false, due_at - 60_000).as_deref(),
+            Some("Paused (scheduler)")
+        );
+    }
+
+    rt.click("schedules-resume-all-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.schedules_ui.store.global_enabled);
+    assert!(ScheduledTaskStore::load(data_dir.join("schedules.json")).global_enabled);
+    assert!(rt.find("schedules-paused-banner").is_none());
+    assert!(rt.presented("topbar-schedules-dot").is_some());
+    {
+        let task = rt.state.schedules_ui.store.get(&audit_id).unwrap();
+        let summary = crate::schedules_panel::task_status_summary(task, true, due_at - 60_000)
+            .expect("resumed status summary");
+        assert!(summary.starts_with("Next: "), "got: {summary}");
+    }
+
     // Close panel completely with the header `×` button.
     rt.click("schedules-close");
     rt.frame(1.0 / 60.0);

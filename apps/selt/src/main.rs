@@ -137,7 +137,11 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         branch: state.active_branch.as_deref(),
         show_explorer: state.show_explorer,
         show_schedules: !state.terminal_fullscreen && state.right_pane == RightPane::Schedules,
-        schedules_count: state.schedules_ui.store.active_count(),
+        schedules_count: if state.schedules_ui.store.global_enabled {
+            state.schedules_ui.store.active_count()
+        } else {
+            0
+        },
         schedules_missed: state.schedules_ui.store.missed_count(),
         show_preview: !state.terminal_fullscreen && state.right_pane == RightPane::Preview,
         show_editor: !state.terminal_fullscreen && state.right_pane == RightPane::Editor,
@@ -145,7 +149,6 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         attention_items: &attention_items,
         attention_open: state.active_modal == ActiveModal::Attention,
         settings_open: state.active_modal == ActiveModal::Settings,
-        app_update: &state.app_update_state,
         omnibar_shortcut,
     };
     let tb_hooks = topbar_hooks();
@@ -353,7 +356,6 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 attention_items: tb_props.attention_items,
                 attention_open: tb_props.attention_open,
                 settings_open: tb_props.settings_open,
-                app_update: tb_props.app_update,
                 omnibar_shortcut: tb_props.omnibar_shortcut.clone(),
             },
             p,

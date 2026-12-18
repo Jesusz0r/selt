@@ -116,7 +116,6 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
                 s.focus_terminal_if_visible(tx);
             }
         }),
-        on_app_update: Rc::new(|s, tx| s.handle_app_update_pill_press(tx)),
         on_toggle_schedules: Rc::new(|s, tx| {
             if s.right_pane == RightPane::Schedules && !s.terminal_fullscreen {
                 s.close_schedules_panel();
@@ -153,7 +152,12 @@ pub(crate) fn editor_hooks() -> EditorHooks<AppState> {
                 s.editor.refresh_find_matches_if_open();
             }
         }),
-        on_close_tab: Rc::new(|s, idx, _| s.close_editor_tab(idx)),
+        on_close_tab: Rc::new(|s, idx, tx| {
+            s.close_editor_tab(idx);
+            if s.right_pane == RightPane::None {
+                s.focus_terminal_if_visible(tx);
+            }
+        }),
         on_move_tab: Rc::new(|s, from, to, _| {
             s.active_pane = ActivePane::Editor;
             s.editor.move_tab(from, to);
@@ -441,7 +445,7 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             s.previews.activate_tab(idx);
             let _ = s.sync_preview_pixels();
         }),
-        on_close_tab: Rc::new(|s, idx, _| {
+        on_close_tab: Rc::new(|s, idx, tx| {
             if s.guard_preview_busy() {
                 return;
             }
@@ -455,8 +459,8 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                 && let Some(waiters) = s.pending_cli_handoffs.remove(&pid)
             {
                 let open_tabs = s.previews.open_tabs_json_for_project(&proj_id);
-                for tx in waiters {
-                    let _ = tx.send(selt_runtime::cli_server::CliControlResponse::ok_data(
+                for waiter_tx in waiters {
+                    let _ = waiter_tx.send(selt_runtime::cli_server::CliControlResponse::ok_data(
                         serde_json::json!({
                             "previewId": pid,
                             "decision": "cancel",
@@ -464,6 +468,14 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                             "openTabs": open_tabs,
                         }),
                     ));
+                }
+            }
+            if s.previews.visible_session_indices().is_empty() {
+                s.preview_errors_open = false;
+                if s.right_pane == RightPane::Preview {
+                    s.close_right_pane_completely();
+                    s.save_layout_prefs();
+                    s.focus_terminal_if_visible(tx);
                 }
             }
             let _ = s.sync_preview_pixels();

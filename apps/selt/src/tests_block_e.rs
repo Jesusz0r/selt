@@ -272,6 +272,8 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.activity_ui.confirm_clear_files);
     assert_eq!(rt.state.timeline.modified_count(&tid), 0);
+    assert_eq!(rt.state.right_pane, crate::app::RightPane::None);
+    assert!(rt.find("review-pane").is_none());
     let reverted_disk = fs::read_to_string(proj_dir.join("src/lib.rs")).unwrap();
     assert!(reverted_disk.contains("pub fn one() -> i32 { 1 }"));
     assert!(reverted_disk.contains("pub fn three() -> i32 { 3 }"));

@@ -141,7 +141,30 @@ impl AppState {
     }
 
     pub(crate) fn close_review_pane(&mut self) {
+        self.review_ui.undo_revert = None;
         self.close_right_pane_completely();
+    }
+
+    pub(crate) fn hide_review_pane_if_empty(&mut self) {
+        let has_matching_undo =
+            self.review_ui.undo_revert.as_ref().is_some_and(|u| {
+                self.review_ui.terminal_id.as_deref() == Some(u.terminal_id.as_str())
+            });
+        if self.right_pane != RightPane::Review
+            || self.review_ui.snapshot_view.is_some()
+            || has_matching_undo
+        {
+            return;
+        }
+        let has_files = self
+            .review_ui
+            .terminal_id
+            .as_deref()
+            .is_some_and(|tid| !self.timeline.modified_files(tid).is_empty());
+        if !has_files {
+            self.close_review_pane();
+            self.pending_focus_terminal = true;
+        }
     }
 
     pub(crate) fn open_review_for_active_terminal(&mut self) {
@@ -228,6 +251,7 @@ impl AppState {
             .map(|f| f.rel_path.clone());
         self.refresh_review_hunks();
         self.status_message = Some(format!("Accepted changes in {path}"));
+        self.hide_review_pane_if_empty();
     }
 
     pub(crate) fn review_revert_active_file(&mut self) {
@@ -255,7 +279,7 @@ impl AppState {
                 if let Ok(disk_now) = WorkspaceManager::read_text_file(&root, &path) {
                     self.editor.apply_disk_change(&path, &disk_now);
                 } else {
-                    self.editor.apply_disk_deleted(&path);
+                    self.apply_editor_disk_deleted(&path);
                 }
                 self.refresh_tree();
                 let baseline = outcome.baseline;
@@ -273,6 +297,7 @@ impl AppState {
                     .map(|f| f.rel_path.clone());
                 self.refresh_review_hunks();
                 self.status_message = Some(format!("Reverted {path}"));
+                self.hide_review_pane_if_empty();
             }
             Err(err) => self.status_message = Some(format!("Revert failed: {err}")),
         }
@@ -334,6 +359,7 @@ impl AppState {
                     self.status_message = Some(format!("Accepted hunk in {path}"));
                 }
                 self.refresh_review_hunks();
+                self.hide_review_pane_if_empty();
             }
             Err(err) => self.status_message = Some(format!("Accept hunk failed: {err}")),
         }
@@ -360,7 +386,7 @@ impl AppState {
         match res {
             Ok(out) => {
                 if out.fully_reverted && WorkspaceManager::read_text_file(&root, &path).is_err() {
-                    self.editor.apply_disk_deleted(&path);
+                    self.apply_editor_disk_deleted(&path);
                 } else {
                     self.editor.apply_disk_change(&path, &out.next_disk);
                 }
@@ -376,6 +402,7 @@ impl AppState {
                     self.status_message = Some(format!("Reverted hunk in {path}"));
                 }
                 self.refresh_review_hunks();
+                self.hide_review_pane_if_empty();
             }
             Err(err) => self.status_message = Some(format!("Revert hunk failed: {err}")),
         }
@@ -776,7 +803,13 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                         "review-undo-dismiss",
                         "Dismiss undo banner",
                         p,
-                        |s, _| s.review_ui.undo_revert = None,
+                        |s, tx| {
+                            s.review_ui.undo_revert = None;
+                            s.hide_review_pane_if_empty();
+                            if s.right_pane == RightPane::None {
+                                s.focus_terminal_if_visible(tx);
+                            }
+                        },
                     )),
             )
             .child(el().w_full().h(1.0).fill(p.border));

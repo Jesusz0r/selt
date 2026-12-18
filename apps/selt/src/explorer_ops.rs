@@ -226,19 +226,9 @@ impl AppState {
 
         match res {
             Ok(()) => {
-                let storage_key = self
-                    .workspace
-                    .active_project()
-                    .map(|p| p.storage_key.clone());
+                let before = self.editor.tabs.len();
                 let closed = self.editor.close_paths_under(&target.rel_path);
-                for (rel_path, language) in closed {
-                    if let Some(key) = &storage_key {
-                        self.pending_draft_writes
-                            .remove(&format!("{key}::{rel_path}"));
-                        self.clear_draft_ordered(key, &rel_path);
-                    }
-                    self.lsp.did_close(&root, &rel_path, &language);
-                }
+                self.finalize_closed_tabs(closed, self.editor.tabs.len() < before);
                 let prefix = format!("{}/", target.rel_path);
                 self.expanded_dirs
                     .retain(|d| d != &target.rel_path && !d.starts_with(&prefix));
