@@ -1,13 +1,18 @@
 //! Full Mineral Precision Settings modal backed by `AppPreferences` persistence.
 
 use rune::tok::{TextStyle, radius, type_};
-use rune::{Color, ColorScheme, Cursor, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{
+    Align, Color, ColorScheme, Cursor, El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text,
+    text_input,
+};
+use selt_agent::mcp::config::{MCP_CATALOG, McpInventoryEntry, preset_matches_query};
 use selt_editor::kit::{SeltPalette, palette};
 use selt_shared::preferences::ThemeId;
 
 use crate::app::{ActiveModal, AppState};
 use crate::settings_companion::companion_tab;
 use crate::settings_mcp::mcp_tab;
+use crate::settings_mcp_ops::McpSubTab;
 use crate::settings_tabs::{agent_alerts_tab, editor_terminal_tab, general_tab, shortcuts_tab};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,19 +26,143 @@ pub(crate) enum SettingsTab {
     Shortcuts,
 }
 
+type SettingsNavItem = (SettingsTab, &'static str, &'static str, &'static str);
+type SettingsNavGroup = (&'static str, &'static [SettingsNavItem]);
+
 impl SettingsTab {
-    const ALL: [(Self, &'static str, &'static str); 6] = [
-        (Self::General, "settings-tab-general", "General"),
+    const GROUPS: [SettingsNavGroup; 3] = [
         (
-            Self::EditorTerminal,
-            "settings-tab-editor",
-            "Editor & Terminal",
+            "WORKSPACE",
+            &[
+                (
+                    Self::General,
+                    "settings-tab-general",
+                    "General",
+                    "theme appearance layout split font cli path preview cookies browser data updates",
+                ),
+                (
+                    Self::EditorTerminal,
+                    "settings-tab-editor",
+                    "Editor & Terminal",
+                    "font size word wrap minimap typography pty buffer",
+                ),
+            ],
         ),
-        (Self::AgentAlerts, "settings-tab-agent", "Agent & Alerts"),
-        (Self::Mcp, "settings-tab-mcp", "MCP Servers"),
-        (Self::Remote, "settings-tab-remote", "Remote"),
-        (Self::Shortcuts, "settings-tab-shortcuts", "Shortcuts"),
+        (
+            "AI & INTEGRATIONS",
+            &[
+                (
+                    Self::AgentAlerts,
+                    "settings-tab-agent",
+                    "Agent & Alerts",
+                    "permissions allow rules thinking auto open notifications alerts",
+                ),
+                (
+                    Self::Mcp,
+                    "settings-tab-mcp",
+                    "MCP Servers",
+                    "mcp servers model context protocol integrations oauth token catalog presets",
+                ),
+                (
+                    Self::Remote,
+                    "settings-tab-remote",
+                    "Remote",
+                    "companion mobile qr pairing port remote access",
+                ),
+            ],
+        ),
+        (
+            "SYSTEM",
+            &[(
+                Self::Shortcuts,
+                "settings-tab-shortcuts",
+                "Shortcuts",
+                "keyboard keybindings chords hotkeys shortcuts",
+            )],
+        ),
     ];
+
+    fn installed_matches_query(servers: &[McpInventoryEntry], query: &str) -> bool {
+        let words: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if words.is_empty() {
+            return false;
+        }
+        servers.iter().any(|s| {
+            let hay = format!("{} {}", s.name, s.target).to_ascii_lowercase();
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+    }
+
+    fn matches_query(
+        self,
+        label: &str,
+        keywords: &str,
+        query: &str,
+        servers: &[McpInventoryEntry],
+    ) -> bool {
+        let words: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if words.is_empty() {
+            return true;
+        }
+        let hay = format!("{label} {keywords}").to_ascii_lowercase();
+        if words.iter().all(|w| hay.contains(w.as_str())) {
+            return true;
+        }
+        self == Self::Mcp
+            && (MCP_CATALOG.iter().any(|p| preset_matches_query(p, query))
+                || Self::installed_matches_query(servers, query))
+    }
+
+    fn is_generic_mcp_query(query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        matches!(
+            q.as_str(),
+            "" | "mcp"
+                | "mcps"
+                | "server"
+                | "servers"
+                | "integration"
+                | "integrations"
+                | "catalog"
+                | "preset"
+                | "presets"
+        )
+    }
+
+    fn activate(self, s: &mut AppState, query: &str) {
+        s.shortcut_recorder.command = None;
+        s.shortcut_recorder.feedback = None;
+        s.confirm_clear_browser_data = false;
+        s.blur_settings_inputs();
+        s.settings_tab = self;
+        match self {
+            Self::Mcp => {
+                s.refresh_mcp_inventory();
+                let trimmed = query.trim();
+                if !Self::is_generic_mcp_query(trimmed) {
+                    if MCP_CATALOG.iter().any(|p| preset_matches_query(p, trimmed)) {
+                        s.mcp_ui.sub_tab = McpSubTab::Catalog;
+                        s.mcp_ui.catalog_category = None;
+                        s.mcp_ui.catalog_search = TextEdit::new(trimmed);
+                        s.mcp_ui.sub_tab_initialized = true;
+                    } else if Self::installed_matches_query(&s.mcp_ui.servers, trimmed) {
+                        s.mcp_ui.sub_tab = McpSubTab::Installed;
+                        s.mcp_ui.installed_search = TextEdit::new(trimmed);
+                        s.mcp_ui.sub_tab_initialized = true;
+                    }
+                }
+            }
+            Self::AgentAlerts => s.refresh_project_permissions(),
+            Self::Remote => s.refresh_companion_status(),
+            _ => {}
+        }
+    }
 }
 
 fn theme_key(id: ThemeId) -> &'static str {
@@ -75,6 +204,8 @@ fn nav_item(
     key: &'static str,
     label: &'static str,
     active: bool,
+    badge: Option<String>,
+    query_for_jump: String,
     p: SeltPalette,
 ) -> El {
     let mut item = row()
@@ -98,25 +229,49 @@ fn nav_item(
         .hover(p.bg_hover)
         .border(1.0, if active { p.border } else { Color::TRANSPARENT })
         .on_press(move |s: &mut AppState| {
-            s.shortcut_recorder.command = None;
-            s.confirm_clear_browser_data = false;
-            s.settings_tab = tab;
-            match tab {
-                SettingsTab::Mcp => s.refresh_mcp_inventory(),
-                SettingsTab::AgentAlerts => s.refresh_project_permissions(),
-                SettingsTab::Remote => s.refresh_companion_status(),
-                _ => {}
-            }
+            tab.activate(s, &query_for_jump);
         });
     if active {
         item = item.child(el().size(3.0, 14.0).radius(1.5).fill(p.accent));
     }
-    item.child(
+    item = item.child(
         text(label)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
             .font(TextStyle::new(12.5, if active { 600.0 } else { 500.0 }))
             .color(if active { p.text } else { p.text_dim })
             .a11y_hidden(),
-    )
+    );
+    if let Some(b) = badge {
+        item = item.child(
+            el().px(6.0)
+                .h(18.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(999.0)
+                .fill(if active {
+                    p.accent.alpha(0.16)
+                } else {
+                    p.bg_raised
+                })
+                .border(
+                    1.0,
+                    if active {
+                        p.accent.alpha(0.45)
+                    } else {
+                        p.border
+                    },
+                )
+                .child(
+                    text(b)
+                        .font(TextStyle::new(10.0, 600.0).mono())
+                        .color(if active { p.accent } else { p.text_dim })
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    item
 }
 
 pub(crate) fn choice_pill(
@@ -176,7 +331,8 @@ pub(crate) fn theme_card(id: ThemeId, active: bool, p: SeltPalette) -> El {
         .label(id.label())
         .checked(active)
         .focusable(true)
-        .w(246.0)
+        .grow(1.0)
+        .min_w(0.0)
         .padding(10.0)
         .gap(6.0)
         .radius(9.0)
@@ -356,18 +512,167 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
         return None;
     }
 
-    let nav_rail = SettingsTab::ALL.into_iter().fold(
-        col()
-            .w(176.0)
-            .h_full()
-            .padding(10.0)
-            .gap(4.0)
-            .fill(p.bg)
-            .border_sides([0.0, 1.0, 0.0, 0.0], p.border),
-        |rail, (tab, key, label)| {
-            rail.child(nav_item(tab, key, label, state.settings_tab == tab, p))
-        },
-    );
+    let query = state.settings_search.text.trim().to_string();
+    let mcp_enabled = state.mcp_ui.servers.iter().filter(|s| !s.disabled).count();
+    let mcp_query_hits = if query.is_empty() {
+        0
+    } else {
+        MCP_CATALOG
+            .iter()
+            .filter(|pr| preset_matches_query(pr, &query))
+            .count()
+    };
+
+    let mut search_bar = row()
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .center_y()
+        .gap(6.0)
+        .radius(radius::SM)
+        .fill(p.bg_raised)
+        .border(1.0, p.border)
+        .child(
+            text_input(&state.settings_search, TextStyle::new(11.5, 400.0))
+                .key("settings-nav-search")
+                .label("Search settings")
+                .single_line()
+                .align_y(Align::Center)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .color(p.text)
+                .placeholder("Search settings…", p.text_dim)
+                .on_edit(|s: &mut AppState| &mut s.settings_search)
+                .on_submit(|s: &mut AppState, _| {
+                    let q = s.settings_search.text.trim().to_string();
+                    if q.is_empty() {
+                        return;
+                    }
+                    for (_, items) in SettingsTab::GROUPS {
+                        for &(tab, _, label, keywords) in items {
+                            if tab.matches_query(label, keywords, &q, &s.mcp_ui.servers) {
+                                tab.activate(s, &q);
+                                return;
+                            }
+                        }
+                    }
+                }),
+        );
+    if !query.is_empty() {
+        search_bar = search_bar.child(
+            el().key("settings-nav-search-clear")
+                .role("button")
+                .label("Clear settings search")
+                .focusable(true)
+                .size(18.0, 18.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(4.0)
+                .cursor(Cursor::Pointer)
+                .hover(p.bg_hover)
+                .on_press(|s: &mut AppState| {
+                    s.settings_search = TextEdit::new("");
+                })
+                .child(
+                    text("×")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(p.text_dim)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    let mut nav_list = col().w_full().gap(10.0);
+    let mut matched_any = false;
+    for (group_name, items) in SettingsTab::GROUPS {
+        let visible: Vec<_> = items
+            .iter()
+            .copied()
+            .filter(|&(tab, _, label, keywords)| {
+                tab.matches_query(label, keywords, &query, &state.mcp_ui.servers)
+            })
+            .collect();
+        if visible.is_empty() {
+            continue;
+        }
+        matched_any = true;
+        let mut group = col()
+            .w_full()
+            .gap(3.0)
+            .child(el().px(10.0).pb(2.0).child(group_label(group_name, p)));
+        for (tab, key, label, _) in visible {
+            let badge = if tab == SettingsTab::Mcp {
+                if !query.is_empty() && mcp_query_hits > 0 {
+                    Some(format!("{mcp_query_hits}"))
+                } else if mcp_enabled > 0 {
+                    Some(format!("{mcp_enabled}"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            group = group.child(nav_item(
+                tab,
+                key,
+                label,
+                state.settings_tab == tab,
+                badge,
+                query.clone(),
+                p,
+            ));
+        }
+        nav_list = nav_list.child(group);
+    }
+    if !matched_any {
+        nav_list = nav_list.child(
+            col()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(4.0)
+                .child(
+                    text("No matching settings")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(p.text_dim),
+                )
+                .child(
+                    text("Try \"sentry\", \"theme\", or \"shortcuts\".")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(p.text_dim),
+                ),
+        );
+    }
+
+    let rail_w = if state.window_span[0] < 760.0 {
+        176.0
+    } else {
+        212.0
+    };
+    let backdrop_pad = if state.window_span[0] < 720.0 {
+        12.0
+    } else {
+        24.0
+    };
+
+    let nav_rail = col()
+        .w(rail_w)
+        .shrink_by(0.0)
+        .h_full()
+        .padding(10.0)
+        .gap(10.0)
+        .fill(p.bg)
+        .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
+        .child(search_bar)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(nav_list),
+        );
 
     let body_content = if let Some(err) = &state.prefs_load_error {
         col()
@@ -473,16 +778,15 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
         .role("dialog")
         .label("Settings")
         .modal_tx(true, |s: &mut AppState, _| {
-            if s.shortcut_recorder.command.is_some() {
-                s.shortcut_recorder.command = None;
-                s.shortcut_recorder.feedback = None;
-            } else {
-                s.close_settings_modal();
-            }
+            s.handle_settings_escape();
         })
         .modal_scope("app-modal-host")
-        .w(760.0)
-        .h(540.0)
+        .w_full()
+        .max_w(960.0)
+        .min_w(0.0)
+        .h_full()
+        .max_h(680.0)
+        .min_h(0.0)
         .radius(radius::LG)
         .clip_rounded(radius::LG)
         .fill(p.bg_panel)
@@ -494,18 +798,24 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                 .px(20.0)
                 .center_y()
                 .justify_between()
+                .gap(12.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
                 .child(
                     row()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .center_y()
                         .gap(10.0)
                         .child(
                             text("Settings")
+                                .shrink_by(0.0)
                                 .font(TextStyle::new(15.0, 600.0))
                                 .color(p.text),
                         )
                         .child(
-                            text("Appearance, editor, terminal, and notifications")
+                            text("Workspace, editor, agent, MCP servers, and shortcuts")
+                                .min_w(0.0)
+                                .truncate()
                                 .font(TextStyle::new(11.5, 400.0))
                                 .color(p.text_dim),
                         ),
@@ -516,6 +826,7 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                         .label("Close settings")
                         .focusable(true)
                         .size(26.0, 26.0)
+                        .shrink_by(0.0)
                         .center()
                         .radius(radius::SM)
                         .cursor(Cursor::Pointer)
@@ -575,7 +886,8 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .pt(48.0)
+            .padding(backdrop_pad)
+            .justify_center()
             .items_center()
             .fill(p.bg.alpha(0.65))
             .child(modal),

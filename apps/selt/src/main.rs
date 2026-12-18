@@ -36,6 +36,7 @@ mod secret_broker;
 mod settings;
 mod settings_companion;
 mod settings_mcp;
+mod settings_mcp_ops;
 mod settings_tabs;
 mod shortcuts;
 mod terminal_chooser;
@@ -467,10 +468,11 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.close_palette();
             return true;
         }
-        if matches!(
-            state.active_modal,
-            ActiveModal::Attention | ActiveModal::Settings
-        ) {
+        if state.active_modal == ActiveModal::Settings {
+            state.handle_settings_escape();
+            return true;
+        }
+        if state.active_modal == ActiveModal::Attention {
             state.close_active_modal();
             return true;
         }
@@ -902,6 +904,22 @@ fn main() {
                 s.seed_workspace_scene();
                 s.set_active_modal(ActiveModal::Settings);
             }),
+            ("settings-mcp", |s| {
+                s.seed_workspace_scene();
+                s.set_active_modal(ActiveModal::Settings);
+                s.settings_tab = settings::SettingsTab::Mcp;
+                s.mcp_ui.servers = sample_scene_mcp_servers();
+                s.mcp_ui.sub_tab = settings_mcp_ops::McpSubTab::Catalog;
+                s.mcp_ui.sub_tab_initialized = true;
+            }),
+            ("settings-mcp-installed", |s| {
+                s.seed_workspace_scene();
+                s.set_active_modal(ActiveModal::Settings);
+                s.settings_tab = settings::SettingsTab::Mcp;
+                s.mcp_ui.servers = sample_scene_mcp_servers();
+                s.mcp_ui.sub_tab = settings_mcp_ops::McpSubTab::Installed;
+                s.mcp_ui.sub_tab_initialized = true;
+            }),
             ("preview", |s| s.seed_preview_scene()),
             ("toasts", |s| {
                 s.seed_workspace_scene();
@@ -938,4 +956,43 @@ fn main() {
         .on_quit(handle_app_quit)
         .titlebar(Titlebar::new(TOPBAR_HEIGHT))
         .run();
+}
+
+fn sample_scene_mcp_servers() -> Vec<selt_agent::mcp::config::McpInventoryEntry> {
+    use selt_agent::mcp::config::{McpAuthPosture, McpInventoryEntry, McpTransportKind};
+    vec![
+        McpInventoryEntry {
+            name: "sentry".into(),
+            disabled: false,
+            transport: McpTransportKind::Http,
+            auth: McpAuthPosture::Oauth,
+            has_oauth: true,
+            has_header_auth: false,
+            target: "mcp.sentry.dev".into(),
+            url: Some("https://mcp.sentry.dev/mcp".into()),
+            problem: None,
+        },
+        McpInventoryEntry {
+            name: "posthog".into(),
+            disabled: false,
+            transport: McpTransportKind::Http,
+            auth: McpAuthPosture::None,
+            has_oauth: false,
+            has_header_auth: false,
+            target: "mcp.posthog.com".into(),
+            url: Some("https://mcp.posthog.com/mcp".into()),
+            problem: None,
+        },
+        McpInventoryEntry {
+            name: "github".into(),
+            disabled: false,
+            transport: McpTransportKind::Http,
+            auth: McpAuthPosture::Header,
+            has_oauth: false,
+            has_header_auth: true,
+            target: "api.githubcopilot.com".into(),
+            url: Some("https://api.githubcopilot.com/mcp".into()),
+            problem: None,
+        },
+    ]
 }

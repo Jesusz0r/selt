@@ -158,6 +158,53 @@ impl AppState {
         self.active_pane = ActivePane::Terminal;
     }
 
+    pub(crate) fn blur_settings_inputs(&mut self) {
+        self.settings_search.focused = false;
+        self.perm_rule_input.focused = false;
+        self.mcp_ui.catalog_search.focused = false;
+        self.mcp_ui.installed_search.focused = false;
+        self.mcp_ui.name_input.focused = false;
+        self.mcp_ui.target_input.focused = false;
+        self.mcp_ui.custom_args_input.focused = false;
+        self.mcp_ui.custom_token_input.set_focused(false);
+        self.mcp_ui.token_input.set_focused(false);
+        self.mcp_ui.companion.port_input.focused = false;
+    }
+
+    pub(crate) fn handle_settings_escape(&mut self) {
+        use crate::settings::SettingsTab;
+        use crate::settings_mcp_ops::McpSubTab;
+
+        if self.shortcut_recorder.command.is_some() {
+            self.shortcut_recorder.command = None;
+            self.shortcut_recorder.feedback = None;
+        } else if self.settings_tab == SettingsTab::Mcp && self.mcp_ui.editing_token_for.is_some() {
+            self.mcp_ui.editing_token_for = None;
+            self.mcp_ui.token_input.clear_and_hide();
+            self.mcp_ui.token_input.set_focused(false);
+        } else if self.confirm_clear_browser_data {
+            self.confirm_clear_browser_data = false;
+        } else if self.settings_tab == SettingsTab::Mcp && self.mcp_ui.bg_oauth_for.is_some() {
+            self.cancel_mcp_oauth();
+        } else if self.settings_search.focused && !self.settings_search.text.is_empty() {
+            self.settings_search.replace_text(String::new());
+        } else if self.settings_tab == SettingsTab::Mcp
+            && self.mcp_ui.sub_tab == McpSubTab::Catalog
+            && self.mcp_ui.catalog_search.focused
+            && !self.mcp_ui.catalog_search.text.is_empty()
+        {
+            self.mcp_ui.catalog_search.replace_text(String::new());
+        } else if self.settings_tab == SettingsTab::Mcp
+            && self.mcp_ui.sub_tab == McpSubTab::Installed
+            && self.mcp_ui.installed_search.focused
+            && !self.mcp_ui.installed_search.text.is_empty()
+        {
+            self.mcp_ui.installed_search.replace_text(String::new());
+        } else {
+            self.close_settings_modal();
+        }
+    }
+
     pub(crate) fn set_active_modal(&mut self, next: ActiveModal) {
         if self.active_modal == next {
             return;
@@ -165,11 +212,8 @@ impl AppState {
         match self.active_modal {
             ActiveModal::Settings => {
                 self.shortcut_recorder.command = None;
-                self.perm_rule_input.focused = false;
-                self.mcp_ui.name_input.focused = false;
-                self.mcp_ui.target_input.focused = false;
-                self.mcp_ui.extra_input.focused = false;
-                self.mcp_ui.companion.port_input.focused = false;
+                self.shortcut_recorder.feedback = None;
+                self.blur_settings_inputs();
             }
             ActiveModal::Palette => {
                 self.palette.close();
@@ -193,6 +237,21 @@ impl AppState {
         }
         if next != ActiveModal::None {
             self.terminals.cancel_tab_rename();
+        }
+        if self.active_modal == ActiveModal::Settings && next != ActiveModal::Settings {
+            self.settings_search = TextEdit::new("");
+            self.mcp_ui.editing_token_for = None;
+            self.mcp_ui.token_input.clear_and_hide();
+            self.mcp_ui.custom_token_input.clear_and_hide();
+            self.mcp_ui.catalog_search = TextEdit::new("");
+            self.mcp_ui.catalog_category = None;
+            self.mcp_ui.installed_search = TextEdit::new("");
+            self.mcp_ui.status = None;
+            self.mcp_ui.status_is_load_error = false;
+            self.mcp_ui.sub_tab_initialized = false;
+            self.mcp_ui.bg_test_for = None;
+            self.mcp_ui.bg_test_rx = None;
+            self.cancel_mcp_oauth_silent();
         }
         self.confirm_clear_browser_data = false;
         self.active_modal = next;
@@ -645,7 +704,31 @@ impl AppState {
         }
     }
 
+    fn focused_secret_input_mut(&mut self) -> Option<&mut rune::SecretInput> {
+        use crate::settings::SettingsTab;
+        use crate::settings_mcp_ops::McpSubTab;
+
+        if self.active_modal != ActiveModal::Settings || self.settings_tab != SettingsTab::Mcp {
+            return None;
+        }
+        if self.mcp_ui.sub_tab == McpSubTab::Installed
+            && self.mcp_ui.editing_token_for.is_some()
+            && self.mcp_ui.token_input.is_focused()
+        {
+            return Some(&mut self.mcp_ui.token_input);
+        }
+        if self.mcp_ui.sub_tab == McpSubTab::Custom
+            && !self.mcp_ui.custom_stdio
+            && self.mcp_ui.custom_token_input.is_focused()
+        {
+            return Some(&mut self.mcp_ui.custom_token_input);
+        }
+        None
+    }
+
     fn focused_text_edit_mut(&mut self) -> Option<(&mut TextEdit, bool, bool)> {
+        use crate::settings::SettingsTab;
+        use crate::settings_mcp_ops::McpSubTab;
         let explorer_open = self.show_explorer && !self.terminal_fullscreen;
         let right_open = !self.terminal_fullscreen;
         let settings_open = self.active_modal == ActiveModal::Settings;
@@ -661,7 +744,10 @@ impl AppState {
         {
             return Some((&mut self.editor.find_input, false, false));
         }
-        let modal_inputs: [(bool, &mut TextEdit); 22] = [
+        let settings_tab = self.settings_tab;
+        let mcp_sub = self.mcp_ui.sub_tab;
+        let mcp_stdio = self.mcp_ui.custom_stdio;
+        let modal_inputs: [(bool, &mut TextEdit); 25] = [
             (self.palette.open, &mut self.palette.query),
             (explorer_open, &mut self.explorer_filter),
             (
@@ -694,11 +780,40 @@ impl AppState {
             (github_open, &mut self.github_modal.note_input),
             (commit_open, &mut self.commit_modal.subject_input),
             (commit_open, &mut self.commit_modal.body_input),
-            (settings_open, &mut self.perm_rule_input),
-            (settings_open, &mut self.mcp_ui.name_input),
-            (settings_open, &mut self.mcp_ui.target_input),
-            (settings_open, &mut self.mcp_ui.extra_input),
-            (settings_open, &mut self.mcp_ui.companion.port_input),
+            (settings_open, &mut self.settings_search),
+            (
+                settings_open && settings_tab == SettingsTab::AgentAlerts,
+                &mut self.perm_rule_input,
+            ),
+            (
+                settings_open && settings_tab == SettingsTab::Mcp && mcp_sub == McpSubTab::Catalog,
+                &mut self.mcp_ui.catalog_search,
+            ),
+            (
+                settings_open
+                    && settings_tab == SettingsTab::Mcp
+                    && mcp_sub == McpSubTab::Installed,
+                &mut self.mcp_ui.installed_search,
+            ),
+            (
+                settings_open && settings_tab == SettingsTab::Mcp && mcp_sub == McpSubTab::Custom,
+                &mut self.mcp_ui.name_input,
+            ),
+            (
+                settings_open && settings_tab == SettingsTab::Mcp && mcp_sub == McpSubTab::Custom,
+                &mut self.mcp_ui.target_input,
+            ),
+            (
+                settings_open
+                    && settings_tab == SettingsTab::Mcp
+                    && mcp_sub == McpSubTab::Custom
+                    && mcp_stdio,
+                &mut self.mcp_ui.custom_args_input,
+            ),
+            (
+                settings_open && settings_tab == SettingsTab::Remote,
+                &mut self.mcp_ui.companion.port_input,
+            ),
             (
                 right_open && self.right_pane == RightPane::Checks,
                 &mut self.checks_ui.custom_command,
@@ -744,6 +859,9 @@ impl AppState {
     }
 
     fn apply_text_edit_action(edit: &mut TextEdit, cmd: &str, tx: &mut Tx) -> bool {
+        if edit.is_secure() && matches!(cmd, "copy" | "cut" | "undo" | "redo") {
+            return false;
+        }
         match cmd {
             "copy" => {
                 let sel = edit.selected().to_string();
@@ -806,6 +924,13 @@ impl AppState {
 
     pub(crate) fn dispatch_edit_command(&mut self, cmd: &str, tx: &mut Tx) {
         if cmd == "find" {
+            if self.active_modal == ActiveModal::Settings {
+                tx.focus("settings-nav-search", false);
+                return;
+            }
+            if self.active_modal != ActiveModal::None {
+                return;
+            }
             if self.active_pane == ActivePane::Preview
                 && self.right_pane == RightPane::Preview
                 && !self.terminal_fullscreen
@@ -830,6 +955,27 @@ impl AppState {
             } else if self.right_pane == RightPane::Editor {
                 self.editor.open_find();
                 tx.focus("editor-find-input", false);
+            }
+            return;
+        }
+
+        if let Some(sec) = self.focused_secret_input_mut() {
+            match cmd {
+                "paste" => {
+                    tx.read_clipboard(|s: &mut AppState, content, _| {
+                        let txt = content.text();
+                        if !txt.is_empty()
+                            && let Some(sec) = s.focused_secret_input_mut()
+                        {
+                            sec.paste(txt);
+                        }
+                    });
+                }
+                "select-all" => {
+                    let len = sec.len();
+                    sec.set_selection(0, len);
+                }
+                _ => {}
             }
             return;
         }
@@ -878,6 +1024,11 @@ impl AppState {
             } else if mutated && self.explorer_filter.focused {
                 self.refresh_tree();
             }
+            return;
+        }
+
+        if self.active_modal != ActiveModal::None || self.palette.open || self.terminal_chooser.open
+        {
             return;
         }
 

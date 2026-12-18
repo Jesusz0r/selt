@@ -541,6 +541,14 @@ fn post_token_form(
     })
 }
 
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        Err("login cancelled".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn authenticate_mcp_server<F>(
     auth_path: &Path,
     server_url: &str,
@@ -552,12 +560,15 @@ pub fn authenticate_mcp_server<F>(
 where
     F: FnOnce(&str) -> Result<(), String>,
 {
+    check_cancelled(cancel)?;
     let Some(canonical_url) = canonical_mcp_resource_url(server_url, allow_loopback) else {
         return Err("invalid MCP HTTPS URL".to_string());
     };
     let resource_info = discover_protected_resource(server_url, &canonical_url, allow_loopback);
+    check_cancelled(cancel)?;
     let as_meta =
         discover_authorization_server(&resource_info.authorization_server, allow_loopback)?;
+    check_cancelled(cancel)?;
     let Some(reg_ep) = as_meta.registration_endpoint.as_deref() else {
         return Err(
             "server does not support dynamic OAuth registration; configure a Bearer token instead"
@@ -581,6 +592,7 @@ where
 
     let (client_id, client_secret) =
         register_dynamic_client(reg_ep, &callback.redirect_uri, allow_loopback)?;
+    check_cancelled(cancel)?;
     let mut auth_url = Url::parse(&as_meta.authorization_endpoint)
         .map_err(|_| "invalid authorization endpoint".to_string())?;
     {
@@ -601,9 +613,11 @@ where
         return Err(format!("SSRF-blocked authorization URL: {auth_url_str}"));
     }
 
+    check_cancelled(cancel)?;
     open_url(&auth_url_str)?;
     let redirect_uri = callback.redirect_uri.clone();
     let code = callback.wait(timeout_ms.unwrap_or(DEFAULT_OAUTH_TIMEOUT_MS), cancel)?;
+    check_cancelled(cancel)?;
 
     let mut params: Vec<(&str, &str)> = vec![
         ("grant_type", "authorization_code"),
@@ -617,6 +631,7 @@ where
         params.push(("client_secret", sec));
     }
     let exchanged = post_token_form(&as_meta.token_endpoint, &params, allow_loopback)?;
+    check_cancelled(cancel)?;
     let resource_opt = (resource_info.resource != canonical_url).then_some(resource_info.resource);
     let record = McpOAuthTokenRecord {
         server_url: canonical_url.clone(),
@@ -631,9 +646,13 @@ where
         scope: exchanged.scope.or(requested_scope),
     };
     update_mcp_auth_store(auth_path, allow_loopback, |store| {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
         store.insert(canonical_url, record);
         true
     })?;
+    check_cancelled(cancel)?;
     Ok(())
 }
 

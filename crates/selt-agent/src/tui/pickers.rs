@@ -111,7 +111,7 @@ pub fn mcp_picker_rows() -> Vec<SlashPickerItem> {
     for p in MCP_CATALOG {
         rows.push(SlashPickerItem::new(
             format!("add {}", p.id),
-            p.description,
+            format!("[{}] {}", p.category.label(), p.description),
             format!("/mcp add {}", p.id),
         ));
     }
@@ -252,7 +252,23 @@ pub fn matching_picker_items(app: &TuiApp) -> Vec<SlashPickerItem> {
         return filter_picker_items(&skill_picker_rows(&app.skills), after.trim());
     }
     if let Some(after) = trimmed.strip_prefix("/mcp ") {
-        return filter_picker_items(&mcp_picker_rows(), after.trim());
+        let query = after.trim();
+        let all = mcp_picker_rows();
+        if query.is_empty() {
+            return all;
+        }
+        let mut matched = filter_picker_items(&all[..2.min(all.len())], query);
+        for preset in MCP_CATALOG {
+            let synthetic = format!("add {}", preset.id);
+            let item = all.iter().find(|r| r.name == synthetic);
+            if let Some(row) = item
+                && (crate::mcp::config::preset_matches_query(preset, query)
+                    || !filter_picker_items(std::slice::from_ref(row), query).is_empty())
+            {
+                matched.push(row.clone());
+            }
+        }
+        return matched;
     }
     filter_slash_commands(&app.composer)
         .into_iter()

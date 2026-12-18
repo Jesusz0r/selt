@@ -35,6 +35,49 @@ const HEADER_SKIP: [&str; 8] = [
     "mcp-protocol-version",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpPresetCategory {
+    Observability,
+    Cloud,
+    DataAuth,
+    CodeWork,
+    DesignDocs,
+    Payments,
+}
+
+impl McpPresetCategory {
+    pub const ALL: &'static [Self] = &[
+        Self::Observability,
+        Self::Cloud,
+        Self::DataAuth,
+        Self::CodeWork,
+        Self::DesignDocs,
+        Self::Payments,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Observability => "Observability",
+            Self::Cloud => "Cloud",
+            Self::DataAuth => "Data & Auth",
+            Self::CodeWork => "Code & Work",
+            Self::DesignDocs => "Design & Docs",
+            Self::Payments => "Payments",
+        }
+    }
+
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::Observability => "observability",
+            Self::Cloud => "cloud",
+            Self::DataAuth => "data-auth",
+            Self::CodeWork => "code-work",
+            Self::DesignDocs => "design-docs",
+            Self::Payments => "payments",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpPresetAuth {
     Oauth,
@@ -47,25 +90,73 @@ pub enum McpPresetAuth {
 pub struct McpPreset {
     pub id: &'static str,
     pub label: &'static str,
+    pub category: McpPresetCategory,
     pub description: &'static str,
+    pub keywords: &'static str,
     pub url: &'static str,
     pub auth: McpPresetAuth,
     pub token_label: Option<&'static str>,
 }
 
 pub const MCP_CATALOG: &[McpPreset] = &[
+    // Observability
     McpPreset {
-        id: "railway",
-        label: "Railway",
-        description: "Deployments, services, variables, and logs on Railway",
-        url: "https://mcp.railway.com",
+        id: "sentry",
+        label: "Sentry",
+        category: McpPresetCategory::Observability,
+        description: "Errors, issues, traces, releases, and root-cause analysis on Sentry",
+        keywords: "errors issues traces crashes monitoring alerts seer",
+        url: "https://mcp.sentry.dev/mcp",
+        auth: McpPresetAuth::Oauth,
+        token_label: None,
+    },
+    McpPreset {
+        id: "posthog",
+        label: "PostHog",
+        category: McpPresetCategory::Observability,
+        description: "Product analytics, feature flags, experiments, and session insights",
+        keywords: "analytics feature flags experiments funnels session replay",
+        url: "https://mcp.posthog.com/mcp",
+        auth: McpPresetAuth::OauthOrBearer,
+        token_label: Some("Personal API Key"),
+    },
+    McpPreset {
+        id: "datadog",
+        label: "Datadog",
+        category: McpPresetCategory::Observability,
+        description: "Logs, metrics, APM traces, monitors, and incidents on Datadog",
+        keywords: "apm logs metrics monitors traces incidents observability",
+        url: "https://mcp.datadoghq.com/v1/mcp",
+        auth: McpPresetAuth::Oauth,
+        token_label: None,
+    },
+    McpPreset {
+        id: "grafana",
+        label: "Grafana",
+        category: McpPresetCategory::Observability,
+        description: "Dashboards, Prometheus/Loki queries, and alerts on Grafana Cloud",
+        keywords: "dashboards prometheus loki metrics alerts tempo",
+        url: "https://mcp.grafana.com/mcp",
+        auth: McpPresetAuth::Oauth,
+        token_label: None,
+    },
+    McpPreset {
+        id: "axiom",
+        label: "Axiom",
+        category: McpPresetCategory::Observability,
+        description: "High-speed log search, APL queries, and datasets on Axiom",
+        keywords: "logs apl datasets events observability",
+        url: "https://mcp.axiom.co/mcp",
         auth: McpPresetAuth::OauthOrBearer,
         token_label: Some("API Token"),
     },
+    // Cloud
     McpPreset {
         id: "vercel",
         label: "Vercel",
+        category: McpPresetCategory::Cloud,
         description: "Projects, deployments, domains, and logs on Vercel",
+        keywords: "deploy preview domains functions nextjs hosting",
         url: "https://mcp.vercel.com",
         auth: McpPresetAuth::Oauth,
         token_label: None,
@@ -73,34 +164,146 @@ pub const MCP_CATALOG: &[McpPreset] = &[
     McpPreset {
         id: "cloudflare",
         label: "Cloudflare",
+        category: McpPresetCategory::Cloud,
         description: "Workers, R2, D1, KV, DNS, and Cloudflare APIs",
+        keywords: "workers r2 d1 kv dns pages edge",
         url: "https://mcp.cloudflare.com/mcp",
         auth: McpPresetAuth::OauthOrBearer,
         token_label: Some("API Token"),
     },
     McpPreset {
-        id: "stripe",
-        label: "Stripe",
-        description: "Payments, customers, subscriptions, and Stripe docs",
-        url: "https://mcp.stripe.com",
+        id: "railway",
+        label: "Railway",
+        category: McpPresetCategory::Cloud,
+        description: "Deployments, services, variables, and logs on Railway",
+        keywords: "deploy services postgres containers logs hosting",
+        url: "https://mcp.railway.com",
         auth: McpPresetAuth::OauthOrBearer,
-        token_label: Some("Restricted / Agent API Key"),
+        token_label: Some("API Token"),
     },
+    McpPreset {
+        id: "render",
+        label: "Render",
+        category: McpPresetCategory::Cloud,
+        description: "Services, deploys, Postgres, and runtime logs on Render",
+        keywords: "deploy services web postgres logs hosting",
+        url: "https://mcp.render.com/mcp",
+        auth: McpPresetAuth::OauthOrBearer,
+        token_label: Some("API Key"),
+    },
+    // Data & Auth
+    McpPreset {
+        id: "supabase",
+        label: "Supabase",
+        category: McpPresetCategory::DataAuth,
+        description: "Database, auth, migrations, and projects on Supabase",
+        keywords: "postgres database sql auth migrations storage",
+        url: "https://mcp.supabase.com/mcp",
+        auth: McpPresetAuth::OauthOrBearer,
+        token_label: Some("Personal Access Token"),
+    },
+    McpPreset {
+        id: "neon",
+        label: "Neon",
+        category: McpPresetCategory::DataAuth,
+        description: "Serverless Postgres branches, SQL queries, and migrations on Neon",
+        keywords: "postgres serverless database branches sql",
+        url: "https://mcp.neon.tech/mcp",
+        auth: McpPresetAuth::OauthOrBearer,
+        token_label: Some("API Key"),
+    },
+    McpPreset {
+        id: "clerk",
+        label: "Clerk",
+        category: McpPresetCategory::DataAuth,
+        description: "Users, organizations, auth config, and SDK docs on Clerk",
+        keywords: "auth authentication users organizations sessions",
+        url: "https://mcp.clerk.com/mcp",
+        auth: McpPresetAuth::Oauth,
+        token_label: None,
+    },
+    // Code & Work
     McpPreset {
         id: "github",
         label: "GitHub",
+        category: McpPresetCategory::CodeWork,
         description: "Repositories, issues, pull requests, and actions on GitHub",
+        keywords: "git repos issues pull requests actions pr",
         url: "https://api.githubcopilot.com/mcp/",
         auth: McpPresetAuth::Bearer,
         token_label: Some("Personal Access Token"),
     },
     McpPreset {
-        id: "supabase",
-        label: "Supabase",
-        description: "Database, auth, migrations, and projects on Supabase",
-        url: "https://mcp.supabase.com/mcp",
+        id: "gitlab",
+        label: "GitLab",
+        category: McpPresetCategory::CodeWork,
+        description: "Merge requests, issues, CI pipelines, and repos on GitLab",
+        keywords: "git repos merge requests pipelines ci issues",
+        url: "https://gitlab.com/api/v4/mcp",
         auth: McpPresetAuth::OauthOrBearer,
         token_label: Some("Personal Access Token"),
+    },
+    McpPreset {
+        id: "linear",
+        label: "Linear",
+        category: McpPresetCategory::CodeWork,
+        description: "Issues, cycles, projects, and roadmaps on Linear",
+        keywords: "issues tickets cycles projects sprints roadmap",
+        url: "https://mcp.linear.app/mcp",
+        auth: McpPresetAuth::OauthOrBearer,
+        token_label: Some("Personal API Key"),
+    },
+    McpPreset {
+        id: "atlassian",
+        label: "Atlassian",
+        category: McpPresetCategory::CodeWork,
+        description: "Jira issues, Confluence docs, and Compass services",
+        keywords: "jira confluence issues tickets wiki docs compass",
+        url: "https://mcp.atlassian.com/v2/mcp",
+        auth: McpPresetAuth::Oauth,
+        token_label: None,
+    },
+    McpPreset {
+        id: "notion",
+        label: "Notion",
+        category: McpPresetCategory::CodeWork,
+        description: "Pages, databases, specs, and workspace search on Notion",
+        keywords: "docs wiki notes pages databases specs",
+        url: "https://mcp.notion.com/mcp",
+        auth: McpPresetAuth::Oauth,
+        token_label: None,
+    },
+    // Design & Docs
+    McpPreset {
+        id: "figma",
+        label: "Figma",
+        category: McpPresetCategory::DesignDocs,
+        description: "Frames, design tokens, components, and Dev Mode specs on Figma",
+        keywords: "design ui frames tokens components dev mode",
+        url: "https://mcp.figma.com/mcp",
+        auth: McpPresetAuth::Oauth,
+        token_label: None,
+    },
+    McpPreset {
+        id: "context7",
+        label: "Context7",
+        category: McpPresetCategory::DesignDocs,
+        description: "Up-to-date library and framework documentation lookup",
+        keywords: "docs documentation upstash libraries sdk",
+        url: "https://mcp.context7.com/mcp",
+        auth: McpPresetAuth::Bearer,
+        token_label: Some("Optional API Key"),
+    },
+    // Payments
+    McpPreset {
+        id: "stripe",
+        label: "Stripe",
+        category: McpPresetCategory::Payments,
+        description: "Payments, customers, subscriptions, and Stripe docs",
+        keywords: "payments billing checkout subscriptions customers invoices",
+        url: "https://mcp.stripe.com",
+        auth: McpPresetAuth::OauthOrBearer,
+        token_label: Some("Restricted / Agent API Key"),
     },
 ];
 
@@ -110,6 +313,41 @@ pub fn find_mcp_preset(id: &str) -> Option<&'static McpPreset> {
         return None;
     }
     MCP_CATALOG.iter().find(|p| p.id == norm)
+}
+
+/// Multi-word ASCII case-insensitive search across a preset's metadata.
+pub fn preset_matches_query(preset: &McpPreset, query: &str) -> bool {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    let auth_terms = match preset.auth {
+        McpPresetAuth::Oauth => "oauth",
+        McpPresetAuth::OauthOrBearer => "oauth api key token bearer",
+        McpPresetAuth::Bearer => "api key token bearer",
+        McpPresetAuth::None => "public no auth",
+    };
+    let host_url = preset
+        .url
+        .strip_prefix("https://")
+        .or_else(|| preset.url.strip_prefix("http://"))
+        .unwrap_or(preset.url);
+    let hay = format!(
+        "{} {} {} {} {} {} {} {}",
+        preset.id,
+        preset.label,
+        preset.description,
+        preset.category.label(),
+        preset.keywords,
+        auth_terms,
+        preset.token_label.unwrap_or(""),
+        host_url
+    )
+    .to_ascii_lowercase();
+    words.iter().all(|w| hay.contains(w.as_str()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +384,8 @@ pub struct McpInventoryEntry {
     pub disabled: bool,
     pub transport: McpTransportKind,
     pub auth: McpAuthPosture,
+    pub has_oauth: bool,
+    pub has_header_auth: bool,
     pub target: String,
     pub url: Option<String>,
     pub problem: Option<String>,
@@ -165,9 +405,9 @@ pub enum McpConfigEdit {
         env: BTreeMap<String, String>,
         cwd: Option<String>,
     },
-    SetHeaders {
+    SetBearerToken {
         name: String,
-        headers: BTreeMap<String, String>,
+        token: Option<String>,
     },
     Remove {
         name: String,
@@ -201,6 +441,58 @@ fn parse_string_map(raw: Option<&Value>, max_keys: usize) -> BTreeMap<String, St
         }
     }
     out
+}
+
+/// Validates and normalizes a raw Bearer token into an `Authorization` header value.
+pub fn format_bearer_header_value(raw: &str) -> Result<String, String> {
+    if raw.contains(['\r', '\n', '\0']) {
+        return Err("token must not contain newlines or control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("bearer") {
+        return Err("token cannot be empty".to_string());
+    }
+    let tok = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    };
+    if tok.is_empty() {
+        return Err("token cannot be empty".to_string());
+    }
+    let value = format!("Bearer {tok}");
+    if value.len() > 4096 {
+        return Err("token exceeds 4096-byte limit".to_string());
+    }
+    Ok(value)
+}
+
+fn validate_explicit_headers(
+    headers: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    if headers.len() > 32 {
+        return Err("at most 32 headers are allowed".to_string());
+    }
+    for (k, v) in headers {
+        if k.is_empty() || k.len() > 128 {
+            return Err(format!("invalid header name '{k}'"));
+        }
+        let lower = k.to_ascii_lowercase();
+        if HEADER_SKIP.contains(&lower.as_str()) {
+            return Err(format!("header '{k}' is reserved and cannot be set"));
+        }
+        if k.contains(['\0', '\n', '\r']) || v.contains(['\0', '\n', '\r']) {
+            return Err(format!(
+                "header '{k}' must not contain newlines or control characters"
+            ));
+        }
+        if v.len() > 4096 {
+            return Err(format!("header '{k}' exceeds 4096-byte limit"));
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Ok(out)
 }
 
 pub fn parse_header_map(raw: Option<&Value>) -> BTreeMap<String, String> {
@@ -434,6 +726,8 @@ pub fn inspect_mcp_config(
                 disabled: false,
                 transport: McpTransportKind::Invalid,
                 auth: McpAuthPosture::None,
+                has_oauth: false,
+                has_header_auth: false,
                 target: String::new(),
                 url: None,
                 problem: Some("server entry is not an object".to_string()),
@@ -458,7 +752,12 @@ pub fn inspect_mcp_config(
                 mcp_http_url_error(url, allow_loopback)
             };
             let canonical = canonical_mcp_resource_url(url, allow_loopback);
-            let auth = if canonical.as_deref().is_some_and(|c| oauth_urls.contains(c)) {
+            let has_oauth = canonical.as_deref().is_some_and(|c| oauth_urls.contains(c));
+            let has_header_auth = base_auth == McpAuthPosture::Header;
+            // Match `McpHttpConn` runtime precedence: explicit Authorization header overrides OAuth.
+            let auth = if has_header_auth {
+                McpAuthPosture::Header
+            } else if has_oauth {
                 McpAuthPosture::Oauth
             } else {
                 base_auth
@@ -472,6 +771,8 @@ pub fn inspect_mcp_config(
                     McpTransportKind::Http
                 },
                 auth,
+                has_oauth,
+                has_header_auth,
                 target: public_http_target(url),
                 url: canonical,
                 problem: err,
@@ -489,6 +790,8 @@ pub fn inspect_mcp_config(
                 disabled,
                 transport: McpTransportKind::Invalid,
                 auth: base_auth,
+                has_oauth: false,
+                has_header_auth: base_auth == McpAuthPosture::Header,
                 target: String::new(),
                 url: None,
                 problem: Some("missing command or url".to_string()),
@@ -499,6 +802,8 @@ pub fn inspect_mcp_config(
                 disabled,
                 transport: McpTransportKind::Stdio,
                 auth: base_auth,
+                has_oauth: false,
+                has_header_auth: base_auth == McpAuthPosture::Header,
                 target: cmd.to_string(),
                 url: None,
                 problem: None,
@@ -575,7 +880,7 @@ pub fn apply_mcp_config_edit(
             }
             servers.insert(name.clone(), Value::Object(obj));
         }
-        McpConfigEdit::SetHeaders { name, headers } => {
+        McpConfigEdit::SetBearerToken { name, token } => {
             if let Some(e) = server_name_error(name) {
                 return Err(e.to_string());
             }
@@ -593,11 +898,16 @@ pub fn apply_mcp_config_edit(
             if !is_http {
                 return Err(format!("{name} is not an HTTP MCP server"));
             }
-            let filtered = parse_header_map(Some(&json!(headers)));
-            if filtered.is_empty() {
+            let mut merged = parse_header_map(obj.get("headers"));
+            merged.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+            if let Some(raw_tok) = token {
+                let header_val = format_bearer_header_value(raw_tok)?;
+                merged.insert("Authorization".into(), header_val);
+            }
+            if merged.is_empty() {
                 obj.remove("headers");
             } else {
-                obj.insert("headers".into(), json!(filtered));
+                obj.insert("headers".into(), json!(merged));
             }
             servers.insert(name.clone(), Value::Object(obj));
         }
@@ -616,7 +926,7 @@ pub fn apply_mcp_config_edit(
             if let Some(err) = mcp_http_url_error(url, allow_loopback) {
                 return Err(err);
             }
-            let filtered = parse_header_map(Some(&json!(headers)));
+            let filtered = validate_explicit_headers(headers)?;
             let mut obj = Map::new();
             obj.insert("type".into(), Value::String("http".into()));
             obj.insert("url".into(), Value::String(url.clone()));
@@ -705,5 +1015,11 @@ pub fn write_mcp_config_file(path: &Path, value: &Value) -> Result<(), String> {
         .map_err(|e| format!("failed to encode MCP config: {e}"))?;
     encoded.push('\n');
     durable_atomic_write(path, encoded.as_bytes())
-        .map_err(|e| format!("failed to write MCP config: {e}"))
+        .map_err(|e| format!("failed to write MCP config: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }

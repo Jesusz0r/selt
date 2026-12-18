@@ -173,6 +173,7 @@ impl AppState {
     pub(crate) fn shutdown_for_quit(&mut self) {
         let _ = self.flush_pending_drafts(true);
         self.save_layout_prefs();
+        self.cancel_mcp_oauth_silent();
         if let Some(srv) = self.mcp_ui.companion.server.take() {
             srv.stop();
         }

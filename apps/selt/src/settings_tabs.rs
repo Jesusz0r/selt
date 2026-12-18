@@ -45,9 +45,16 @@ fn category_heading(cat: CommandCategory) -> &'static str {
 
 pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
     let theme_cards = ThemeId::ALL
-        .into_iter()
-        .fold(row().w_full().gap(8.0).flex_wrap(), |r, id| {
-            r.child(theme_card(id, state.prefs.theme == id, p))
+        .chunks(2)
+        .fold(col().w_full().gap(8.0), |grid, pair| {
+            let mut r = row().w_full().gap(8.0);
+            for &id in pair {
+                r = r.child(theme_card(id, state.prefs.theme == id, p));
+            }
+            if pair.len() < 2 {
+                r = r.child(el().grow(1.0).min_w(0.0));
+            }
+            grid.child(r)
         });
 
     let layout_pills = [

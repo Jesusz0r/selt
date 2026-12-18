@@ -152,11 +152,31 @@ impl AppState {
                     || (self.preview_errors_open && self.preview_errors_note_input.focused)
                     || (self.preview_errors_open && self.preview_drawer_filter.focused)))
             || (settings_open
-                && (self.perm_rule_input.focused
-                    || self.mcp_ui.name_input.focused
-                    || self.mcp_ui.target_input.focused
-                    || self.mcp_ui.extra_input.focused
-                    || self.mcp_ui.companion.port_input.focused))
+                && (self.settings_search.focused
+                    || (self.settings_tab == crate::settings::SettingsTab::AgentAlerts
+                        && self.perm_rule_input.focused)
+                    || (self.settings_tab == crate::settings::SettingsTab::Mcp
+                        && match self.mcp_ui.sub_tab {
+                            crate::settings_mcp_ops::McpSubTab::Catalog => {
+                                self.mcp_ui.catalog_search.focused
+                            }
+                            crate::settings_mcp_ops::McpSubTab::Installed => {
+                                self.mcp_ui.installed_search.focused
+                                    || (self.mcp_ui.editing_token_for.is_some()
+                                        && self.mcp_ui.token_input.is_focused())
+                            }
+                            crate::settings_mcp_ops::McpSubTab::Custom => {
+                                self.mcp_ui.name_input.focused
+                                    || self.mcp_ui.target_input.focused
+                                    || if self.mcp_ui.custom_stdio {
+                                        self.mcp_ui.custom_args_input.focused
+                                    } else {
+                                        self.mcp_ui.custom_token_input.is_focused()
+                                    }
+                            }
+                        })
+                    || (self.settings_tab == crate::settings::SettingsTab::Remote
+                        && self.mcp_ui.companion.port_input.focused)))
             || (right_open
                 && self.right_pane == RightPane::Checks
                 && self.checks_ui.custom_command.focused)

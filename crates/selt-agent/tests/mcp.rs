@@ -16,7 +16,8 @@ use selt_agent::mcp::command::{McpSlash, format_mcp_presets, format_mcp_status, 
 use selt_agent::mcp::config::{
     MAX_MCP_SERVERS, MCP_CATALOG, MCP_RESULT_BYTES, McpConfigEdit, McpServerConfig,
     apply_mcp_config_edit, find_mcp_preset, inspect_mcp_config, jail_mcp_cwd, mcp_http_url_error,
-    parse_header_map, parse_mcp_config, read_mcp_config_file, write_mcp_config_file,
+    parse_header_map, parse_mcp_config, preset_matches_query, read_mcp_config_file,
+    write_mcp_config_file,
 };
 use selt_agent::mcp::oauth::{
     authenticate_mcp_server, mcp_oauth_resource_urls_with_loopback, mcp_oauth_token_for_request,
@@ -48,11 +49,49 @@ fn temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn mcp_config_presets_ssrf_headers_and_edits() {
-    assert_eq!(MCP_CATALOG.len(), 6);
+    assert_eq!(MCP_CATALOG.len(), 20);
+    let mut ids = BTreeSet::new();
+    for preset in MCP_CATALOG {
+        assert!(ids.insert(preset.id), "duplicate preset id: {}", preset.id);
+        assert!(
+            mcp_http_url_error(preset.url, false).is_none(),
+            "preset {} url failed validation: {}",
+            preset.id,
+            preset.url
+        );
+    }
     assert_eq!(
         find_mcp_preset("RAILWAY").unwrap().url,
         "https://mcp.railway.com"
     );
+    assert_eq!(
+        find_mcp_preset("sentry").unwrap().url,
+        "https://mcp.sentry.dev/mcp"
+    );
+    assert_eq!(
+        find_mcp_preset("posthog").unwrap().url,
+        "https://mcp.posthog.com/mcp"
+    );
+    assert!(preset_matches_query(
+        find_mcp_preset("atlassian").unwrap(),
+        "jira"
+    ));
+    assert!(preset_matches_query(
+        find_mcp_preset("posthog").unwrap(),
+        "analytics"
+    ));
+    assert!(preset_matches_query(
+        find_mcp_preset("neon").unwrap(),
+        "postgres"
+    ));
+    assert!(preset_matches_query(
+        find_mcp_preset("supabase").unwrap(),
+        "postgres"
+    ));
+    assert!(!preset_matches_query(
+        find_mcp_preset("stripe").unwrap(),
+        "kubernetes"
+    ));
 
     // SSRF: http:// and private IPs rejected by default; https:// public accepted.
     assert!(mcp_http_url_error("http://127.0.0.1:8080/mcp", false).is_some());
@@ -609,6 +648,254 @@ fn mcp_oauth_pkce_discovery_token_vault_and_refresh_e2e() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
+}
+
+#[test]
+fn mcp_validation_regressions_catalog_headers_precedence_offline_store_and_cancel() {
+    use selt_agent::mcp::config::{McpAuthPosture, McpPresetAuth, format_bearer_header_value};
+    use selt_agent::mcp::oauth::{McpOAuthTokenRecord, write_mcp_auth_store};
+    use selt_agent::tui::state::{TuiApp, TuiSessionConfig};
+
+    // 1. Auth metadata accuracy for Datadog, Clerk, Context7.
+    assert_eq!(
+        find_mcp_preset("datadog").unwrap().auth,
+        McpPresetAuth::Oauth
+    );
+    assert_eq!(find_mcp_preset("clerk").unwrap().auth, McpPresetAuth::Oauth);
+    assert_eq!(
+        find_mcp_preset("context7").unwrap().auth,
+        McpPresetAuth::Bearer
+    );
+
+    // 2. Search indexing includes auth posture and excludes protocol noise.
+    let oauth_hits = MCP_CATALOG
+        .iter()
+        .filter(|p| preset_matches_query(p, "oauth"))
+        .count();
+    assert!(oauth_hits >= 15, "expected oauth matches, got {oauth_hits}");
+    assert!(preset_matches_query(
+        find_mcp_preset("github").unwrap(),
+        "bearer"
+    ));
+    assert!(preset_matches_query(
+        find_mcp_preset("posthog").unwrap(),
+        "api key"
+    ));
+    assert!(!preset_matches_query(
+        find_mcp_preset("sentry").unwrap(),
+        "https"
+    ));
+
+    // 3. Bearer normalization & validation.
+    assert_eq!(
+        format_bearer_header_value("  Bearer ghp_abc123  ").unwrap(),
+        "Bearer ghp_abc123"
+    );
+    assert_eq!(
+        format_bearer_header_value("ghp_plain").unwrap(),
+        "Bearer ghp_plain"
+    );
+    assert!(format_bearer_header_value("Bearer").is_err());
+    assert!(format_bearer_header_value("bad\ntoken").is_err());
+    assert!(format_bearer_header_value("bad\rtoken").is_err());
+    assert!(format_bearer_header_value("bad\0token").is_err());
+    assert!(format_bearer_header_value(&"x".repeat(4100)).is_err());
+
+    // 4. SetBearerToken preserves sibling headers, rejects invalid tokens without mutation,
+    //    and rejects stdio servers. AddHttp rejects invalid headers instead of dropping them.
+    let init = json!({"mcpServers": {}});
+    assert!(
+        apply_mcp_config_edit(
+            &init,
+            &McpConfigEdit::AddHttp {
+                name: "bad".into(),
+                url: "https://mcp.example.com/mcp".into(),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer a\nb".into())]),
+            },
+            false,
+        )
+        .is_err()
+    );
+    let with_http = apply_mcp_config_edit(
+        &init,
+        &McpConfigEdit::AddHttp {
+            name: "posthog".into(),
+            url: "https://mcp.posthog.com/mcp".into(),
+            headers: BTreeMap::from([
+                ("X-Org-Id".into(), "org_42".into()),
+                ("Authorization".into(), "Bearer old".into()),
+            ]),
+        },
+        false,
+    )
+    .unwrap();
+    let updated = apply_mcp_config_edit(
+        &with_http,
+        &McpConfigEdit::SetBearerToken {
+            name: "posthog".into(),
+            token: Some("Bearer new_tok".into()),
+        },
+        false,
+    )
+    .unwrap();
+    let hdrs = updated["mcpServers"]["posthog"]["headers"]
+        .as_object()
+        .unwrap();
+    assert_eq!(hdrs["X-Org-Id"], "org_42");
+    assert_eq!(hdrs["Authorization"], "Bearer new_tok");
+    assert!(
+        apply_mcp_config_edit(
+            &updated,
+            &McpConfigEdit::SetBearerToken {
+                name: "posthog".into(),
+                token: Some("bad\ntok".into()),
+            },
+            false,
+        )
+        .is_err()
+    );
+    let cleared = apply_mcp_config_edit(
+        &updated,
+        &McpConfigEdit::SetBearerToken {
+            name: "posthog".into(),
+            token: None,
+        },
+        false,
+    )
+    .unwrap();
+    let cleared_hdrs = cleared["mcpServers"]["posthog"]["headers"]
+        .as_object()
+        .unwrap();
+    assert_eq!(cleared_hdrs["X-Org-Id"], "org_42");
+    assert!(!cleared_hdrs.contains_key("Authorization"));
+
+    let with_stdio = apply_mcp_config_edit(
+        &cleared,
+        &McpConfigEdit::AddStdio {
+            name: "local".into(),
+            command: "echo".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(
+        apply_mcp_config_edit(
+            &with_stdio,
+            &McpConfigEdit::SetBearerToken {
+                name: "local".into(),
+                token: Some("tok".into()),
+            },
+            false,
+        )
+        .is_err()
+    );
+
+    // 5. Dual-auth precedence matches McpHttpConn runtime (Header overrides OAuth).
+    let oauth_urls = BTreeSet::from(["https://mcp.posthog.com/mcp".to_string()]);
+    let inv = inspect_mcp_config(&updated, &oauth_urls, false);
+    let ph = inv.iter().find(|e| e.name == "posthog").unwrap();
+    assert!(ph.has_oauth);
+    assert!(ph.has_header_auth);
+    assert_eq!(ph.auth, McpAuthPosture::Header);
+    let inv_cleared = inspect_mcp_config(&cleared, &oauth_urls, false);
+    let ph_cleared = inv_cleared.iter().find(|e| e.name == "posthog").unwrap();
+    assert!(ph_cleared.has_oauth);
+    assert!(!ph_cleared.has_header_auth);
+    assert_eq!(ph_cleared.auth, McpAuthPosture::Oauth);
+
+    // 6. write_mcp_config_file writes 0o600 on Unix.
+    let dir = temp_dir("regressions");
+    let cfg_path = dir.join("mcp.json");
+    write_mcp_config_file(&cfg_path, &updated).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 7. Offline mcp-auth.json reads & removals preserve unresolvable .invalid HTTPS entries.
+    let auth_path = dir.join("mcp-auth.json");
+    let a = "https://alpha.mcp.invalid/mcp".to_string();
+    let b = "https://beta.mcp.invalid/mcp".to_string();
+    let mut store = BTreeMap::new();
+    for u in [&a, &b] {
+        store.insert(
+            u.clone(),
+            McpOAuthTokenRecord {
+                server_url: u.clone(),
+                resource: Some(u.clone()),
+                authorization_server: "https://auth.mcp.invalid".into(),
+                token_endpoint: "https://auth.mcp.invalid/token".into(),
+                client_id: "cid".into(),
+                client_secret: None,
+                access_token: "tok".into(),
+                refresh_token: None,
+                expires_at_ms: None,
+                scope: None,
+            },
+        );
+    }
+    write_mcp_auth_store(&auth_path, &store).unwrap();
+    assert_eq!(
+        read_mcp_auth_store_with_loopback(&auth_path, false).len(),
+        2
+    );
+    assert!(remove_mcp_oauth_token_with_loopback(&auth_path, &a, false).unwrap());
+    let remaining = mcp_oauth_resource_urls_with_loopback(&auth_path, false);
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining.contains(&b));
+
+    // 8. Pre-cancelled authenticate_mcp_server fails immediately without opening browser.
+    let cancelled = AtomicBool::new(true);
+    let opened = AtomicBool::new(false);
+    let err = authenticate_mcp_server(
+        &auth_path,
+        "https://mcp.sentry.dev/mcp",
+        false,
+        |_| {
+            opened.store(true, Ordering::Relaxed);
+            Ok(())
+        },
+        &cancelled,
+        Some(1000),
+    )
+    .unwrap_err();
+    assert!(err.contains("cancelled"));
+    assert!(!opened.load(Ordering::Relaxed));
+
+    // 9. TUI /mcp picker matches preset keywords.
+    let mut tui = TuiApp::new(TuiSessionConfig {
+        provider: None,
+        model: "test".into(),
+        cwd: dir.clone(),
+        effort: EffortLevel::Medium,
+        context_window: 128_000,
+        permission_mode: AgentPermissionMode::Ask,
+        plan_mode: false,
+        diagnostics: selt_agent::front_matter::FrontMatterDiagnostics {
+            skills_discovered: 0,
+            skills_omitted: 0,
+            scan_capped: false,
+            user_instructions: selt_agent::front_matter::InstructionLoad::NotLoaded,
+            project_instructions: selt_agent::front_matter::InstructionLoad::NotLoaded,
+        },
+        skills: Vec::new(),
+    });
+    tui.composer = "/mcp jira".into();
+    tui.cursor_chars = tui.composer.chars().count();
+    let jira_items = tui.matching_slash();
+    assert!(jira_items.iter().any(|i| i.name == "add atlassian"));
+
+    tui.composer = "/mcp analytics".into();
+    tui.cursor_chars = tui.composer.chars().count();
+    let analytics_items = tui.matching_slash();
+    assert!(analytics_items.iter().any(|i| i.name == "add posthog"));
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 struct MockTransport {

@@ -70,8 +70,8 @@ fn validate_record(
     {
         return None;
     }
-    if !url_allowed(&rec.authorization_server, allow_loopback)
-        || !url_allowed(&rec.token_endpoint, allow_loopback)
+    if mcp_http_url_error(&rec.authorization_server, allow_loopback).is_some()
+        || mcp_http_url_error(&rec.token_endpoint, allow_loopback).is_some()
     {
         return None;
     }
@@ -79,7 +79,7 @@ fn validate_record(
         .resource
         .as_deref()
         .map(str::trim)
-        .filter(|r| !r.is_empty() && url_allowed(r, allow_loopback))
+        .filter(|r| !r.is_empty() && mcp_http_url_error(r, allow_loopback).is_none())
         .map(ToString::to_string);
     Some((
         server_url.clone(),

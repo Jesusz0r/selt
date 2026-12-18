@@ -5,18 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mcp::client::{McpServerReport, McpServerState};
 use crate::mcp::config::{
-    MCP_CATALOG, McpAuthPosture, McpConfigEdit, McpInventoryEntry, McpPresetAuth, McpTransportKind,
-    find_mcp_preset,
+    MCP_CATALOG, McpAuthPosture, McpConfigEdit, McpInventoryEntry, McpPresetAuth,
+    McpPresetCategory, McpTransportKind, find_mcp_preset,
 };
 
 pub fn mcp_slash_usage() -> String {
-    let presets: Vec<&str> = MCP_CATALOG.iter().map(|p| p.id).collect();
     [
         "/mcp                                 list servers".to_string(),
         "/mcp presets                         list built-in dev MCP presets".to_string(),
         format!(
-            "/mcp add <preset> [--token <tok>]   add preset ({})",
-            presets.join(", ")
+            "/mcp add <preset> [--token <tok>]   add built-in preset ({} available; /mcp presets)",
+            MCP_CATALOG.len()
         ),
         "/mcp add http <name> <url> [--token <tok>]".to_string(),
         "/mcp add stdio <name> [--env K=V]... -- <command> [args...]".to_string(),
@@ -240,30 +239,33 @@ pub fn format_mcp_presets(entries: &[McpInventoryEntry]) -> String {
         "Built-in MCP presets".to_string(),
         "Install with: /mcp add <preset> [--token <token>] (or Settings -> MCP)".to_string(),
     ];
-    for preset in MCP_CATALOG {
-        let status = match by_name.get(preset.id) {
-            Some(e) if e.disabled => "disabled".to_string(),
-            Some(e) => {
-                let auth_s = match e.auth {
-                    McpAuthPosture::Oauth => "oauth",
-                    McpAuthPosture::Header => "header",
-                    McpAuthPosture::Env => "env",
-                    McpAuthPosture::None => "none",
-                };
-                format!("added ({auth_s})")
-            }
-            None => "available".to_string(),
-        };
-        let auth_label = match preset.auth {
-            McpPresetAuth::Oauth => "OAuth 2.1",
-            McpPresetAuth::Bearer => "Token (--token)",
-            McpPresetAuth::None => "No auth",
-            McpPresetAuth::OauthOrBearer => "OAuth 2.1 or --token",
-        };
-        lines.push(format!(
-            "  {:<11} {:<11} [{status}]  {auth_label}  {}\n    {}",
-            preset.id, preset.label, preset.url, preset.description
-        ));
+    for category in McpPresetCategory::ALL {
+        lines.push(format!("\n{}", category.label()));
+        for preset in MCP_CATALOG.iter().filter(|p| p.category == *category) {
+            let status = match by_name.get(preset.id) {
+                Some(e) if e.disabled => "disabled".to_string(),
+                Some(e) => {
+                    let auth_s = match e.auth {
+                        McpAuthPosture::Oauth => "oauth",
+                        McpAuthPosture::Header => "header",
+                        McpAuthPosture::Env => "env",
+                        McpAuthPosture::None => "none",
+                    };
+                    format!("added ({auth_s})")
+                }
+                None => "available".to_string(),
+            };
+            let auth_label = match preset.auth {
+                McpPresetAuth::Oauth => "OAuth 2.1",
+                McpPresetAuth::Bearer => "Token (--token)",
+                McpPresetAuth::None => "No auth",
+                McpPresetAuth::OauthOrBearer => "OAuth 2.1 or --token",
+            };
+            lines.push(format!(
+                "  {:<11} {:<11} [{status}]  {auth_label}  {}\n    {}",
+                preset.id, preset.label, preset.url, preset.description
+            ));
+        }
     }
     lines.join("\n")
 }
