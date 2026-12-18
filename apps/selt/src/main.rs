@@ -526,7 +526,7 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.cancel_terminal_tab_rename(tx);
             return true;
         }
-        if state.terminals.find.open && state.show_terminal {
+        if state.terminals.find.open && (state.show_terminal || state.terminal_fullscreen) {
             state.terminals.close_find();
             tx.focus("terminal-viewport", false);
             return true;
@@ -807,7 +807,7 @@ fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
         && !state.terminal_chooser.open
         && state.context_menu.is_none()
         && state.pending_unsaved.is_none()
-        && state.pending_delete.is_none()
+        && (!state.show_explorer || state.pending_delete.is_none())
         && state.bg_clear_browser_data.is_none()
         && !state.has_focused_text_input()
         && let Ime::Commit(text) = ime
@@ -819,7 +819,7 @@ fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if (state.terminals.ime_preedit.is_some() || hooks::terminal_accepts_ime(state))
+    if (state.terminals.has_active_ime_session() || hooks::terminal_accepts_ime(state))
         && !state.has_focused_text_input()
     {
         return state.terminals.handle_ime(ime);

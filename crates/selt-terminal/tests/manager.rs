@@ -195,6 +195,7 @@ fn terminal_view_publishes_ime_cursor_and_renders_preedit_overlay() {
             on_jump_bottom: Rc::new(|_, _| {}),
             on_viewport_layout: Rc::new(|_, _, _| {}),
             on_wheel: Rc::new(|_, _, _| false),
+            on_focus: Rc::new(|_, _| {}),
             on_key: Rc::new(|_, _, _| false),
             on_paste: Rc::new(|_, _, _| {}),
             on_selection_drag: Rc::new(|_, _, _, _, _, _, _, _, _| {}),
@@ -426,6 +427,7 @@ fn agent_alt_screen_plain_click_opens_osc8_file_link_and_ignores_composer_band()
                 s.mgr.resize_active_to_pixels(rect[2], rect[3]);
             }),
             on_wheel: Rc::new(|_, _, _| false),
+            on_focus: Rc::new(|_, _| {}),
             on_key: Rc::new(|_, _, _| false),
             on_paste: Rc::new(|_, _, _| {}),
             on_selection_drag: Rc::new(|s, phase, x, y, _sx, _sy, clicks, _shift, _| match phase {
@@ -642,4 +644,124 @@ fn default_session_titles_and_custom_title_guard_against_osc_and_auto() {
     assert!(mgr.tab_rename.is_open());
     mgr.next_tab();
     assert!(!mgr.tab_rename.is_open());
+}
+
+#[test]
+fn ime_clearing_preedit_keeps_pending_commit_active_until_commit_or_cancel() {
+    use rune::{Env, Ime, Key, KeyEvent, Runtime};
+    use selt_terminal::view::{TerminalHooks, terminal_pane};
+    use std::rc::Rc;
+
+    let mut mgr = TerminalManager::new(None);
+    mgr.spawn_command(
+        "cat".into(),
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "IFS= read -r line; printf 'got:%s\\n' \"$line\"; exit 0".into(),
+        ],
+        std::env::temp_dir(),
+    )
+    .expect("spawn command");
+
+    assert!(!mgr.has_active_ime_session());
+    assert!(mgr.handle_ime(&Ime::Preedit("´".into(), Some((0, 2)), Vec::new())));
+    assert!(mgr.has_active_ime_session());
+
+    // macOS queues an empty Preedit right before Commit.
+    assert!(mgr.handle_ime(&Ime::Preedit(String::new(), None, Vec::new())));
+    assert!(mgr.ime_preedit.is_none());
+    assert!(mgr.has_active_ime_session());
+
+    assert!(mgr.handle_ime(&Ime::Commit("á\n".into())));
+    assert!(!mgr.has_active_ime_session());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        mgr.poll();
+        if mgr.active_tab().and_then(|t| t.exited_code).is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let tab = mgr.active_tab().unwrap();
+    assert_eq!(tab.exited_code, Some(0));
+    let theme = terminal_theme(ThemeId::Dark, false);
+    let snap = tab.emulator.snapshot(&theme, None);
+    assert!(
+        snap.lines.iter().any(|l| l.text.contains("got:á")),
+        "expected pending commit to deliver accented UTF-8, got: {:?}",
+        snap.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+    );
+
+    // `Ime::Disabled` clears pending commit.
+    assert!(mgr.handle_ime(&Ime::Preedit("´".into(), Some((0, 2)), Vec::new())));
+    assert!(mgr.handle_ime(&Ime::Preedit(String::new(), None, Vec::new())));
+    assert!(mgr.has_active_ime_session());
+    assert!(mgr.handle_ime(&Ime::Disabled));
+    assert!(!mgr.has_active_ime_session());
+
+    // `send_key` clears pending commit.
+    mgr.seed_demo_tab("shell", b"$ ");
+    assert!(mgr.handle_ime(&Ime::Preedit("´".into(), Some((0, 2)), Vec::new())));
+    assert!(mgr.handle_ime(&Ime::Preedit(String::new(), None, Vec::new())));
+    assert!(mgr.has_active_ime_session());
+    let _ = mgr.send_key(&KeyEvent::from(Key::Text("a".into())));
+    assert!(!mgr.has_active_ime_session());
+
+    // Focusing `terminal-viewport` invokes `hooks.on_focus`.
+    struct FocusApp {
+        mgr: TerminalManager,
+        focus_hits: usize,
+    }
+    fn focus_hooks() -> TerminalHooks<FocusApp> {
+        TerminalHooks {
+            get: Rc::new(|s| &s.mgr),
+            get_find_mut: Rc::new(|s| &mut s.mgr.find.query),
+            get_tab_rename_mut: Rc::new(|s| &mut s.mgr.tab_rename.edit),
+            has_project: Rc::new(|_| true),
+            on_new_tab: Rc::new(|_, _| {}),
+            on_new_agent: Rc::new(|_, _| {}),
+            on_new_shell: Rc::new(|_, _| {}),
+            on_open_folder: Rc::new(|_, _| {}),
+            on_activate_tab: Rc::new(|s, idx, _| s.mgr.activate_tab(idx)),
+            on_close_tab: Rc::new(|s, idx, _| s.mgr.close_tab(idx)),
+            on_move_tab: Rc::new(|s, from, to, _| s.mgr.move_tab(from, to)),
+            on_begin_tab_rename: Rc::new(|_, _, _| {}),
+            on_commit_tab_rename: Rc::new(|_, _| {}),
+            on_cancel_tab_rename: Rc::new(|_, _| {}),
+            on_tab_context_menu: Rc::new(|_, _, _, _, _| {}),
+            on_toggle_find: Rc::new(|_, _| {}),
+            on_find_step: Rc::new(|_, _, _| {}),
+            on_jump_bottom: Rc::new(|_, _| {}),
+            on_viewport_layout: Rc::new(|_, _, _| {}),
+            on_wheel: Rc::new(|_, _, _| false),
+            on_focus: Rc::new(|s, _| s.focus_hits += 1),
+            on_key: Rc::new(|_, _, _| false),
+            on_paste: Rc::new(|_, _, _| {}),
+            on_selection_drag: Rc::new(|_, _, _, _, _, _, _, _, _| {}),
+            on_selection_drag_cancel: Rc::new(|_, _| {}),
+            on_copy: Rc::new(|_, _| {}),
+            on_select_all: Rc::new(|_, _| {}),
+            on_open_link: Rc::new(|_, _, _| {}),
+            on_transcript_fold: Rc::new(|_, _, _| {}),
+            is_ime_active: Rc::new(|_| true),
+            is_drop_hover: Rc::new(|_| false),
+            on_drop_hover: Rc::new(|_, _, _| {}),
+            on_drop_files: Rc::new(|_, _, _| {}),
+            on_context_menu: Rc::new(|_, _, _| {}),
+            on_minimize: Rc::new(|_, _| {}),
+        }
+    }
+    let mut rt = Runtime::new(
+        FocusApp { mgr, focus_hits: 0 },
+        |s, _| terminal_pane(s, ThemeId::Dark, &focus_hooks()),
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("terminal-viewport", false));
+    rt.frame(0.0);
+    assert_eq!(rt.state.focus_hits, 1);
 }

@@ -66,6 +66,7 @@ impl AppState {
         let next = !self.terminal_fullscreen;
         if next {
             self.show_terminal = true;
+            self.active_pane = ActivePane::Terminal;
             if matches!(
                 self.active_modal,
                 ActiveModal::Attention | ActiveModal::Settings
@@ -338,7 +339,12 @@ impl AppState {
                     self.set_active_modal(ActiveModal::Attention);
                 }
             }
-            "fullscreen" => self.toggle_terminal_fullscreen(),
+            "fullscreen" => {
+                self.toggle_terminal_fullscreen();
+                if self.terminal_fullscreen {
+                    self.focus_terminal_if_visible(tx);
+                }
+            }
             "toggle-explorer" => {
                 self.set_terminal_fullscreen(false);
                 self.show_explorer = !self.show_explorer;
@@ -1338,7 +1344,7 @@ impl AppState {
                         self.editor.apply_disk_change(&rel, &text);
                     }
                 } else if self.prefs.auto_open_agent_files {
-                    self.open_file(&rel, true);
+                    self.open_file_with_focus(&rel, true, false);
                 }
                 self.mark_plan_progress_for_path(&rel);
             } else if let Ok(text) = WorkspaceManager::read_text_file(&root, &rel) {

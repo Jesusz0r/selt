@@ -126,7 +126,7 @@ impl AppState {
     /// Focus the terminal viewport immediately (or as soon as it mounts) when switching
     /// projects/tabs or creating a terminal so the user can type without an extra click.
     pub(crate) fn focus_terminal_if_visible(&mut self, tx: &mut Tx) {
-        if self.show_terminal {
+        if self.show_terminal || self.terminal_fullscreen {
             self.active_pane = ActivePane::Terminal;
             if self.terminals.active_tab().is_some() {
                 tx.focus_when_shown("terminal-viewport", false);

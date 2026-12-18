@@ -18,7 +18,7 @@ use selt_shared::web_preview::{
 };
 use serde_json::{Value, json};
 
-use crate::app::{ActivePane, AppState};
+use crate::app::AppState;
 use crate::bg_ops::PendingPreviewRpc;
 use crate::notifications::collect_attention_entries;
 
@@ -522,12 +522,9 @@ impl AppState {
                     if let Some(root) = self.active_root()
                         && let Ok(rel) = target.strip_prefix(&root)
                     {
-                        self.open_file(&rel.to_string_lossy(), false);
+                        self.open_file_with_focus(&rel.to_string_lossy(), false, !no_focus);
                         if let Some(l) = line {
                             self.editor.goto_line_col(l, col);
-                        }
-                        if !no_focus {
-                            self.active_pane = ActivePane::Editor;
                         }
                         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                             format!("Opened {}", rel.display()),
@@ -536,12 +533,9 @@ impl AppState {
                     } else if let Some(parent) = target.parent() {
                         let _ = self.open_project_dir(parent);
                         if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-                            self.open_file(name, false);
+                            self.open_file_with_focus(name, false, !no_focus);
                             if let Some(l) = line {
                                 self.editor.goto_line_col(l, col);
-                            }
-                            if !no_focus {
-                                self.active_pane = ActivePane::Editor;
                             }
                         }
                         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(

@@ -124,6 +124,7 @@ pub struct TerminalHooks<S: 'static> {
     pub on_jump_bottom: TerminalTxHook<S>,
     pub on_viewport_layout: TerminalArgHook<S, [f32; 4]>,
     pub on_wheel: TerminalWheelHook<S>,
+    pub on_focus: TerminalTxHook<S>,
     pub on_key: TerminalKeyHook<S>,
     pub on_paste: TerminalArgHook<S, String>,
     pub on_selection_drag: TerminalDragHook<S>,
@@ -624,6 +625,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
         TextStyle::new(f32::from(font_size), 400.0).family(code_font_family(&mgr.font_family));
     let on_layout = hooks.on_viewport_layout.clone();
     let on_wheel = hooks.on_wheel.clone();
+    let on_focus = hooks.on_focus.clone();
     let on_key = hooks.on_key.clone();
     let on_paste = hooks.on_paste.clone();
     let on_sel_drag = hooks.on_selection_drag.clone();
@@ -763,6 +765,11 @@ pub fn terminal_pane_with_footer<S: 'static>(
         })
         .on_secondary_press(move |s: &mut S, press, tx| on_context(s, press, tx))
         .on_wheel(move |s: &mut S, ev: WheelEvent, tx: &mut Tx| on_wheel(s, ev, tx))
+        .on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+            if focused {
+                on_focus(s, tx);
+            }
+        })
         .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             let has_selection = get_mgr_key(s).has_any_selection();
             let is_letter = |target: char| {
@@ -1065,6 +1072,7 @@ mod tests {
                 s.mgr.resize_active_to_pixels(rect[2], rect[3]);
             }),
             on_wheel: Rc::new(|s, ev, _| s.mgr.handle_wheel(ev.dy, ev.x, ev.y)),
+            on_focus: Rc::new(|_, _| {}),
             on_key: Rc::new(|s, ev, _| s.mgr.send_key(ev)),
             on_paste: Rc::new(|s, txt, _| s.mgr.send_paste(&txt)),
             on_selection_drag: Rc::new(|s, phase, x, y, dx, dy, clicks, _shift, _| {

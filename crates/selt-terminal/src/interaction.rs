@@ -19,7 +19,12 @@ const WHEEL_IDLE_RESET_MS: u128 = 150;
 const AUTOSCROLL_INTERVAL_MS: u128 = 45;
 
 impl TerminalManager {
+    pub fn has_active_ime_session(&self) -> bool {
+        self.ime_preedit.is_some() || self.ime_pending_commit
+    }
+
     pub fn send_key(&mut self, event: &KeyEvent) -> bool {
+        self.ime_pending_commit = false;
         let Some(tab) = self.active_tab_mut() else {
             return false;
         };
@@ -59,11 +64,18 @@ impl TerminalManager {
     pub fn handle_ime(&mut self, ime: &Ime) -> bool {
         match ime {
             Ime::Preedit(text, _, _) => {
-                self.ime_preedit = (!text.is_empty()).then(|| text.clone());
+                if text.is_empty() {
+                    self.ime_pending_commit = self.ime_preedit.is_some();
+                    self.ime_preedit = None;
+                } else {
+                    self.ime_preedit = Some(text.clone());
+                    self.ime_pending_commit = false;
+                }
                 true
             }
             Ime::Commit(text) => {
                 self.ime_preedit = None;
+                self.ime_pending_commit = false;
                 if text.is_empty() {
                     return true;
                 }
@@ -79,6 +91,7 @@ impl TerminalManager {
             }
             Ime::Disabled => {
                 self.ime_preedit = None;
+                self.ime_pending_commit = false;
                 true
             }
             Ime::Enabled | Ime::Select(_) => true,

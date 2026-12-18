@@ -208,6 +208,7 @@ pub struct TerminalManager {
     pub find: TerminalFindState,
     pub tab_rename: TerminalTabRenameState,
     pub ime_preedit: Option<String>,
+    pub(crate) ime_pending_commit: bool,
     pub sidecar: SidecarTailer,
     pub activity: ActivityReducer,
     last_active_by_project: HashMap<String, String>,
@@ -251,6 +252,7 @@ impl TerminalManager {
             find: TerminalFindState::default(),
             tab_rename: TerminalTabRenameState::default(),
             ime_preedit: None,
+            ime_pending_commit: false,
             sidecar: SidecarTailer::new(events_dir.clone()),
             activity: ActivityReducer::new(),
             last_active_by_project: HashMap::new(),
@@ -646,6 +648,7 @@ impl TerminalManager {
         if index < self.tabs.len() {
             if self.active != Some(index) {
                 self.ime_preedit = None;
+                self.ime_pending_commit = false;
                 self.active_drag = None;
             }
             let target_id = self.tabs[index].id.as_str();
@@ -822,6 +825,7 @@ impl TerminalManager {
             return;
         }
         self.ime_preedit = None;
+        self.ime_pending_commit = false;
         self.active_drag = None;
         let removed = self.tabs.remove(index);
         if self.tab_rename.target_tab_id.as_deref() == Some(removed.id.as_str()) {

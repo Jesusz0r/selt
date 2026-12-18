@@ -1283,3 +1283,155 @@ fn background_pdf_polls_parked_project_editor_and_pdf_view_focuses_editor() {
     let _ = fs::remove_dir_all(&proj_a);
     let _ = fs::remove_dir_all(&proj_b);
 }
+
+#[test]
+fn terminal_ime_and_focus_retention_across_fullscreen_explorer_and_bg_opens() {
+    use rune::Ime;
+
+    let data_dir = temp_dir("ime-retention-data");
+    let proj = temp_dir("ime-retention-proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("edited.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(proj.join("cli.rs"), "pub fn cli() {}\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    state.terminals.seed_demo_tab("agent", b"> ");
+    state.show_explorer = true;
+    state.show_terminal = false;
+    state.terminal_fullscreen = true;
+    state.active_pane = crate::app::ActivePane::Terminal;
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Fullscreen terminal with show_terminal == false still accepts IME and focuses viewport.
+    assert!(crate::hooks::terminal_accepts_ime(&rt.state));
+    rt.update(|s, tx| {
+        s.active_pane = crate::app::ActivePane::Editor;
+        s.focus_terminal_if_visible(tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Terminal);
+    assert!(rt.ime_area.is_some());
+
+    // 2. toggle_terminal_fullscreen entering fullscreen restores ActivePane::Terminal.
+    rt.update(|s, _| {
+        s.terminal_fullscreen = false;
+        s.show_terminal = false;
+        s.active_pane = crate::app::ActivePane::Editor;
+        s.toggle_terminal_fullscreen();
+    });
+    assert!(rt.state.terminal_fullscreen);
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Terminal);
+
+    // 3. Explorer prompts block IME only when Explorer is visible and not in terminal fullscreen.
+    rt.update(|s, _| {
+        s.show_explorer = true;
+        s.terminal_fullscreen = false;
+        s.show_terminal = true;
+        s.new_entry_kind = Some(crate::explorer::NewEntryKind::File);
+    });
+    assert!(!crate::hooks::terminal_accepts_ime(&rt.state));
+    rt.update(|s, _| {
+        s.show_explorer = false;
+    });
+    assert!(crate::hooks::terminal_accepts_ime(&rt.state));
+    rt.update(|s, _| {
+        s.show_explorer = true;
+        s.terminal_fullscreen = true;
+    });
+    assert!(crate::hooks::terminal_accepts_ime(&rt.state));
+    rt.update(|s, _| {
+        s.new_entry_kind = None;
+        s.rename_target = Some(crate::explorer_ops::RenameTarget {
+            rel_path: "edited.rs".into(),
+            is_dir: false,
+        });
+        s.terminal_fullscreen = false;
+        s.show_explorer = true;
+    });
+    assert!(!crate::hooks::terminal_accepts_ime(&rt.state));
+    rt.update(|s, _| {
+        s.show_explorer = false;
+    });
+    assert!(crate::hooks::terminal_accepts_ime(&rt.state));
+    rt.update(|s, _| {
+        s.rename_target = None;
+        s.pending_delete = Some(crate::explorer_ops::DeleteTarget {
+            rel_path: "edited.rs".into(),
+            is_dir: false,
+        });
+        s.show_explorer = true;
+    });
+    assert!(!crate::hooks::terminal_accepts_ime(&rt.state));
+    rt.update(|s, _| {
+        s.show_explorer = false;
+    });
+    assert!(crate::hooks::terminal_accepts_ime(&rt.state));
+    rt.update(|s, _| {
+        s.pending_delete = None;
+    });
+
+    // 4. Agent auto-open and CLI open with noFocus=true do not steal active_pane or exit fullscreen.
+    rt.update(|s, _| {
+        s.prefs.auto_open_agent_files = true;
+        s.terminal_fullscreen = true;
+        s.active_pane = crate::app::ActivePane::Terminal;
+        s.terminals.queue_edited_path(proj.join("edited.rs"));
+        s.apply_agent_edited_paths();
+    });
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Terminal);
+    assert!(rt.state.terminal_fullscreen);
+    assert!(
+        rt.state
+            .editor
+            .tabs
+            .iter()
+            .any(|t| t.rel_path == "edited.rs"),
+        "agent edit must still open the file tab in background"
+    );
+    rt.update(|s, _| {
+        s.open_file_with_focus("cli.rs", false, false);
+    });
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Terminal);
+    assert!(rt.state.terminal_fullscreen);
+    assert!(
+        rt.state.editor.tabs.iter().any(|t| t.rel_path == "cli.rs"),
+        "noFocus open must still open the file tab"
+    );
+
+    // 5. Focusing terminal-viewport restores ActivePane::Terminal and advertises ime_area.
+    rt.update(|s, tx| {
+        s.terminal_fullscreen = false;
+        s.show_terminal = true;
+        s.active_pane = crate::app::ActivePane::Editor;
+        tx.focus("terminal-viewport", false);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Terminal);
+    assert!(rt.ime_area.is_some());
+
+    // 6. Mid-composition macOS Preedit("") -> Commit still passes through handle_ime even if
+    // terminal_accepts_ime flips false after Preedit("´").
+    rt.update(|s, tx| {
+        assert!(crate::handle_ime(
+            s,
+            &Ime::Preedit("´".into(), Some((0, 2)), Vec::new()),
+            tx
+        ));
+        s.active_pane = crate::app::ActivePane::Editor;
+        assert!(!crate::hooks::terminal_accepts_ime(s));
+        assert!(crate::handle_ime(
+            s,
+            &Ime::Preedit(String::new(), None, Vec::new()),
+            tx
+        ));
+        assert!(s.terminals.has_active_ime_session());
+        assert!(crate::handle_ime(s, &Ime::Commit("á".into()), tx));
+        assert!(!s.terminals.has_active_ime_session());
+    });
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}

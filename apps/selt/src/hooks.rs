@@ -393,6 +393,9 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.terminals.resize_active_to_pixels(rect[2], rect[3]);
         }),
         on_wheel: Rc::new(|s, ev, _| s.terminals.handle_wheel(ev.dy, ev.x, ev.y)),
+        on_focus: Rc::new(|s, _| {
+            s.active_pane = ActivePane::Terminal;
+        }),
         on_key: Rc::new(|s, ev, tx| {
             if s.active_modal == ActiveModal::TerminalChooser || s.terminal_chooser.open {
                 return crate::terminal_chooser::handle_chooser_key(s, ev, tx);
@@ -496,7 +499,8 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
 }
 
 pub(crate) fn terminal_accepts_ime(s: &AppState) -> bool {
-    s.show_terminal
+    let explorer_open = s.show_explorer && !s.terminal_fullscreen;
+    (s.show_terminal || s.terminal_fullscreen)
         && s.active_pane == ActivePane::Terminal
         && s.terminals.active_tab().is_some()
         && s.active_modal == ActiveModal::None
@@ -505,9 +509,10 @@ pub(crate) fn terminal_accepts_ime(s: &AppState) -> bool {
         && !s.terminals.find.open
         && !s.terminals.tab_rename.is_open()
         && s.pending_unsaved.is_none()
-        && s.pending_delete.is_none()
-        && s.new_entry_kind.is_none()
-        && s.rename_target.is_none()
+        && (!explorer_open
+            || (s.pending_delete.is_none()
+                && s.new_entry_kind.is_none()
+                && s.rename_target.is_none()))
 }
 
 pub(crate) fn reset_preview_tab_transient_ui(s: &mut AppState) {

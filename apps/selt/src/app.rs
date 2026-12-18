@@ -808,6 +808,15 @@ impl AppState {
     }
 
     pub(crate) fn open_file(&mut self, rel_path: &str, preview: bool) {
+        self.open_file_with_focus(rel_path, preview, true);
+    }
+
+    pub(crate) fn open_file_with_focus(
+        &mut self,
+        rel_path: &str,
+        preview: bool,
+        focus_editor: bool,
+    ) {
         let Some(root) = self.active_root() else {
             return;
         };
@@ -815,9 +824,11 @@ impl AppState {
             MediaKind::Image => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_image(rel_path, bytes);
-                    self.set_terminal_fullscreen(false);
                     self.set_right_pane(RightPane::Editor);
-                    self.active_pane = ActivePane::Editor;
+                    if focus_editor {
+                        self.set_terminal_fullscreen(false);
+                        self.active_pane = ActivePane::Editor;
+                    }
                 }
                 Err(err) => self.push_toast(
                     crate::notifications::ToastTone::Error,
@@ -827,9 +838,11 @@ impl AppState {
             MediaKind::Pdf => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_pdf(rel_path, bytes);
-                    self.set_terminal_fullscreen(false);
                     self.set_right_pane(RightPane::Editor);
-                    self.active_pane = ActivePane::Editor;
+                    if focus_editor {
+                        self.set_terminal_fullscreen(false);
+                        self.active_pane = ActivePane::Editor;
+                    }
                 }
                 Err(err) => self.push_toast(
                     crate::notifications::ToastTone::Error,
@@ -839,9 +852,11 @@ impl AppState {
             MediaKind::Text => match WorkspaceManager::read_text_file(&root, rel_path) {
                 Ok(text) => {
                     let idx = self.editor.open_text(rel_path, &text, preview);
-                    self.set_terminal_fullscreen(false);
                     self.set_right_pane(RightPane::Editor);
-                    self.active_pane = ActivePane::Editor;
+                    if focus_editor {
+                        self.set_terminal_fullscreen(false);
+                        self.active_pane = ActivePane::Editor;
+                    }
                     if let Some(tab) = self.editor.tabs.get(idx)
                         && let EditorContent::Code {
                             language, version, ..
