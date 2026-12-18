@@ -102,17 +102,16 @@ fn clear_os_clipboard_if_matches_hash(expected_sha256_hex: &str) {
                 continue;
             }
             let current = String::from_utf8_lossy(&out.stdout);
-            if should_clear_clipboard_for_hash(expected_sha256_hex, &current) {
-                if let Ok(mut child) = Command::new(write_bin)
+            if should_clear_clipboard_for_hash(expected_sha256_hex, &current)
+                && let Ok(mut child) = Command::new(write_bin)
                     .args(*write_args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
-                {
-                    drop(child.stdin.take());
-                    let _ = child.wait();
-                }
+            {
+                drop(child.stdin.take());
+                let _ = child.wait();
             }
             break;
         }
