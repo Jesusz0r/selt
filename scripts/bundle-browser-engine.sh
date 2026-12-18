@@ -58,7 +58,7 @@ VERSION="$(awk '
         exit
     }
 ' FS='=' Cargo.toml)"
-VERSION="${VERSION:-0.3.4}"
+VERSION="${VERSION:-0.3.5}"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     build_args=(build)
