@@ -7,7 +7,7 @@ CI secrets, local packaging, and the tag-driven GitHub release workflow.
 
 ```bash
 # 1. Bump `[workspace.package].version` in root Cargo.toml (must match the tag).
-# 2. Update Cargo.lock (`cargo check --workspace`), commit, and push.
+# 2. Update Cargo.lock (`cargo update --workspace --offline`, avoids building `target/`), commit, and push.
 # 3. Tag and push:
 git tag v0.2.0
 git push origin v0.2.0
