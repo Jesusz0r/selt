@@ -611,6 +611,14 @@ pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
                         cmd.insert("clearErrors".into(), json!(true));
                         i += 1;
                     }
+                    "--new-tab" if action == "open" => {
+                        cmd.insert("newTab".into(), json!(true));
+                        i += 1;
+                    }
+                    "--all" if action == "close" => {
+                        cmd.insert("all".into(), json!(true));
+                        i += 1;
+                    }
                     "--clear" => {
                         cmd.insert("clear".into(), json!(true));
                         i += 1;

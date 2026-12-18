@@ -173,8 +173,8 @@ pub struct TuiApp {
 
     pub entries: Vec<TranscriptEntry>,
     pub thinking_visible: bool,
-    pub scroll_lines: usize,
-    pub follow: bool,
+    pub scroll_top: Cell<usize>,
+    pub follow: Cell<bool>,
     pub transcript_selection: Option<TranscriptSelection>,
     pub transcript_viewport: Cell<TranscriptViewportMeta>,
 
@@ -222,8 +222,8 @@ impl TuiApp {
             skills: cfg.skills,
             entries: Vec::new(),
             thinking_visible: true,
-            scroll_lines: 0,
-            follow: true,
+            scroll_top: Cell::new(0),
+            follow: Cell::new(true),
             transcript_selection: None,
             transcript_viewport: Cell::new(TranscriptViewportMeta::default()),
             composer: String::new(),
@@ -286,15 +286,37 @@ impl TuiApp {
             text: text.into(),
             is_error,
         });
-        self.scroll_lines = 0;
-        self.follow = true;
     }
 
     pub fn push_user(&mut self, text: impl Into<String>) {
         let t = text.into();
         self.entries.push(TranscriptEntry::User { text: t });
-        self.scroll_lines = 0;
-        self.follow = true;
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.follow.set(true);
+        let mut vp = self.transcript_viewport.get();
+        if vp.width > 0 {
+            vp.total =
+                self.render_cache
+                    .borrow_mut()
+                    .sync(&self.entries, vp.width, self.thinking_visible);
+        } else if self.entries.is_empty() {
+            vp.total = 0;
+        }
+        let max_top = vp.max_scroll();
+        self.scroll_top.set(max_top);
+        vp.start = max_top;
+        self.transcript_viewport.set(vp);
+    }
+
+    pub fn scroll_lines_from_bottom(&self) -> usize {
+        if self.follow.get() {
+            return 0;
+        }
+        let vp = self.transcript_viewport.get();
+        let max_top = vp.max_scroll();
+        max_top.saturating_sub(self.scroll_top.get().min(max_top))
     }
 
     pub fn all_catalog_models(&self) -> Vec<CatalogModel> {
@@ -378,7 +400,21 @@ impl TuiApp {
         if self.entries.len() > MAX_TRANSCRIPT_ENTRIES {
             let excess = self.entries.len() - MAX_TRANSCRIPT_ENTRIES;
             self.entries.drain(..excess);
-            self.render_cache.borrow_mut().drain_front(excess);
+            let dropped_lines = self.render_cache.borrow_mut().drain_front(excess);
+            if dropped_lines > 0 {
+                let mut vp = self.transcript_viewport.get();
+                vp.total = vp.total.saturating_sub(dropped_lines);
+                if !self.follow.get() {
+                    let next_top = self.scroll_top.get().saturating_sub(dropped_lines);
+                    self.scroll_top.set(next_top);
+                    vp.start = next_top;
+                } else {
+                    let max_top = vp.max_scroll();
+                    self.scroll_top.set(max_top);
+                    vp.start = max_top;
+                }
+                self.transcript_viewport.set(vp);
+            }
             self.transcript_selection = None;
         }
     }
@@ -786,9 +822,8 @@ impl TuiApp {
             }
             TuiKey::End | TuiKey::CtrlE => {
                 let target = line_end(&self.composer, self.cursor_chars);
-                if target == self.cursor_chars && !self.follow {
-                    self.scroll_lines = 0;
-                    self.follow = true;
+                if target == self.cursor_chars && !self.follow.get() {
+                    self.scroll_to_bottom();
                 }
                 self.cursor_chars = target;
             }
@@ -950,34 +985,45 @@ impl TuiApp {
 
     pub fn scroll_transcript_by(&mut self, delta_up: isize) {
         let mut vp = self.transcript_viewport.get();
-        let max_scroll = vp.max_scroll();
-        let cur = if self.follow {
-            0
-        } else if vp.total > 0 {
-            self.scroll_lines.min(max_scroll)
+        if vp.width > 0 {
+            vp.total =
+                self.render_cache
+                    .borrow_mut()
+                    .sync(&self.entries, vp.width, self.thinking_visible);
+        } else if self.entries.is_empty() {
+            vp.total = 0;
+        }
+        let max_top = vp.max_scroll();
+        let cur_top = if self.follow.get() {
+            max_top
         } else {
-            self.scroll_lines
+            self.scroll_top.get().min(max_top)
         };
-        let next = if delta_up >= 0 {
-            self.follow = false;
-            let added = cur.saturating_add(delta_up as usize);
-            if vp.total > 0 {
-                added.min(max_scroll)
-            } else {
-                added
+        let next_top = if delta_up >= 0 {
+            cur_top.saturating_sub(delta_up as usize)
+        } else {
+            cur_top.saturating_add(delta_up.unsigned_abs()).min(max_top)
+        };
+        if delta_up > 0 && next_top < max_top {
+            self.follow.set(false);
+            self.scroll_top.set(next_top);
+        } else if delta_up < 0 && next_top >= max_top {
+            self.follow.set(true);
+            self.scroll_top.set(max_top);
+        } else if !self.follow.get() {
+            self.scroll_top.set(next_top);
+            if next_top >= max_top {
+                self.follow.set(true);
             }
         } else {
-            cur.saturating_sub(delta_up.unsigned_abs())
+            self.scroll_top.set(max_top);
+        }
+        vp.start = if self.follow.get() {
+            max_top
+        } else {
+            self.scroll_top.get().min(max_top)
         };
-        self.scroll_lines = next;
-        if self.scroll_lines == 0 {
-            self.follow = true;
-        }
-        if vp.total > 0 {
-            let end = vp.total.saturating_sub(self.scroll_lines.min(max_scroll));
-            vp.start = end.saturating_sub(vp.height);
-            self.transcript_viewport.set(vp);
-        }
+        self.transcript_viewport.set(vp);
     }
 
     pub fn selected_transcript_text(&self) -> Option<String> {

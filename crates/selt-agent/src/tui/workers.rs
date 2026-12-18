@@ -137,10 +137,28 @@ enum EngineCmd {
     Shutdown,
 }
 
+#[derive(Clone)]
+struct LivePermissionSync {
+    mode: Arc<std::sync::atomic::AtomicU8>,
+    rules_dirty: Arc<AtomicBool>,
+}
+
+impl LivePermissionSync {
+    fn new(mode: AgentPermissionMode) -> Self {
+        Self {
+            mode: Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::engine::encode_permission_mode(mode),
+            )),
+            rules_dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 pub(super) struct EngineActorHandle {
     cmd_tx: mpsc::Sender<EngineCmd>,
     pub(super) steering: SteeringQueue,
     pub(super) turn_active: Arc<AtomicBool>,
+    live_permissions: LivePermissionSync,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -155,16 +173,40 @@ impl EngineActorHandle {
         let steering_bg = steering.clone();
         let turn_active = Arc::new(AtomicBool::new(false));
         let turn_active_bg = Arc::clone(&turn_active);
+        let live_permissions = LivePermissionSync::new(opts.permission_mode);
+        let live_permissions_bg = live_permissions.clone();
 
         let handle = std::thread::spawn(move || {
-            run_engine_actor(cmd_rx, auth_store, opts, bg_tx, steering_bg, turn_active_bg);
+            run_engine_actor(
+                cmd_rx,
+                auth_store,
+                opts,
+                bg_tx,
+                steering_bg,
+                turn_active_bg,
+                live_permissions_bg,
+            );
         });
         Self {
             cmd_tx,
             steering,
             turn_active,
+            live_permissions,
             handle: Some(handle),
         }
+    }
+
+    pub(super) fn set_permission_mode(&self, mode: AgentPermissionMode) {
+        self.live_permissions.mode.store(
+            crate::engine::encode_permission_mode(mode),
+            Ordering::Release,
+        );
+    }
+
+    pub(super) fn mark_permission_rules_dirty(&self) {
+        self.live_permissions
+            .rules_dirty
+            .store(true, Ordering::Release);
     }
 
     pub(super) fn set_rate_catalog(&self, catalog: Arc<RateCatalog>) {
@@ -199,6 +241,7 @@ impl EngineActorHandle {
             .map(CatalogRouteHints::from_model)
             .unwrap_or_default();
         let permission_rules = ops::load_project_permission_rules(&app.cwd);
+        self.set_permission_mode(app.permission_mode);
         let _ = self.cmd_tx.send(EngineCmd::CompactNow(Box::new(CompactJob {
             provider,
             model: app.model.clone(),
@@ -232,6 +275,7 @@ struct EngineBuildParams {
     output_limit: Option<u64>,
     catalog_hints: CatalogRouteHints,
     permission_mode: AgentPermissionMode,
+    live_permissions: LivePermissionSync,
     permission_rules: ProjectPermissionRules,
     plan_mode: bool,
     cancel: Arc<AtomicBool>,
@@ -254,6 +298,7 @@ fn build_engine_for_route(
         output_limit,
         catalog_hints,
         permission_mode,
+        live_permissions,
         permission_rules,
         plan_mode,
         cancel,
@@ -354,6 +399,7 @@ fn build_engine_for_route(
         client,
     );
     engine.steering = steering.clone();
+    engine.set_live_permission_sync(live_permissions.mode, live_permissions.rules_dirty);
     if let Some(cat) = rate_catalog {
         engine.set_rate_catalog(Arc::clone(cat));
     }
@@ -368,6 +414,7 @@ fn run_engine_actor(
     bg_tx: BgSender,
     steering: SteeringQueue,
     turn_active: Arc<AtomicBool>,
+    live_permissions: LivePermissionSync,
 ) {
     let mut engine: Option<AgentEngine<UreqProviderClient>> = None;
     let mut active_route: Option<(ProviderId, String, ProviderProtocol)> = None;
@@ -418,6 +465,7 @@ fn run_engine_actor(
                             output_limit: job.output_limit,
                             catalog_hints: job.catalog_hints,
                             permission_mode: job.permission_mode,
+                            live_permissions: live_permissions.clone(),
                             permission_rules: job.permission_rules,
                             plan_mode: job.plan_mode,
                             cancel: job.cancel,
@@ -492,6 +540,7 @@ fn run_engine_actor(
                             output_limit: job.output_limit,
                             catalog_hints: job.catalog_hints,
                             permission_mode: job.permission_mode,
+                            live_permissions: live_permissions.clone(),
                             permission_rules: job.permission_rules,
                             plan_mode: job.plan_mode,
                             cancel: job.cancel,
@@ -587,6 +636,7 @@ pub(super) fn submit_turn_to_actor(
         .map(CatalogRouteHints::from_model)
         .unwrap_or_default();
     let permission_rules = ops::load_project_permission_rules(&app.cwd);
+    actor.set_permission_mode(app.permission_mode);
 
     let _ = actor
         .cmd_tx

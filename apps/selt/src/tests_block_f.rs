@@ -397,3 +397,190 @@ fn scheduled_tasks_panel_cli_ipc_auto_fire_and_missed_detection_work_end_to_end(
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn subagent_spawn_inherits_parent_terminal_always_permissions_and_project_rules_env() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use selt_runtime::subagent_host::{SubagentHost, SubagentHostConfig};
+    use selt_shared::permissions::AgentPermissionMode;
+    use selt_shared::subagent_wire::{SubagentTaskFile, write_subagent_task_file};
+
+    let data_dir = temp_dir("subagent-perm-inherit-data");
+    let proj_dir = temp_dir("subagent-perm-inherit-proj");
+    fs::write(proj_dir.join("README.md"), "# perm inherit\n").unwrap();
+
+    // Fake selt-agent binary that dumps SELT_CORE_APPROVE and SELT_PERMISSIONS_FILE to a file.
+    let env_dump = data_dir.join("child-env.txt");
+    let mock_bin = data_dir.join("mock-selt-agent.sh");
+    let script = format!(
+        "#!/bin/sh\nprintf 'APPROVE=%s\\nPERMS=%s\\n' \"$SELT_CORE_APPROVE\" \"$SELT_PERMISSIONS_FILE\" > '{}'\nprintf '__SELT_SUBAGENT_RESULT__{{\"ok\":true,\"result\":\"done\"}}\\n'\n",
+        env_dump.display()
+    );
+    fs::write(&mock_bin, script).unwrap();
+    let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_bin, perms).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    // Global default stays Ask — only the parent terminal was upgraded to Always!
+    state.prefs.default_permissions = AgentPermissionMode::Ask;
+    state.open_project_dir(&proj_dir).unwrap();
+    let tid = state.terminals.spawn_shell(proj_dir.clone()).unwrap();
+    state.plan_board_ui.subagent_host = SubagentHost::new(SubagentHostConfig::new(mock_bin));
+
+    // Parent terminal emits agent_settings with permissions: "always".
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettings {
+            model: Some("openai/gpt-5.4".into()),
+            thinking_level: Some("medium".into()),
+            usage: None,
+            permissions: Some("always".into()),
+        },
+    });
+
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    let task = SubagentTaskFile {
+        version: 1,
+        run_id: "bg-1".into(),
+        task: "Check project".into(),
+        brief: "Check project".into(),
+        resume_run_id: None,
+        provider: "openai".into(),
+        model: "gpt-5.4".into(),
+        protocol: "openai-responses".into(),
+        effort: "medium".into(),
+        paths: Vec::new(),
+        permission_mode: "always".into(),
+        read_only: false,
+        parent_terminal_id: tid.clone(),
+        cwd: proj_dir.to_string_lossy().into_owned(),
+        depth: 1,
+        user_requested: false,
+        created_at: 1,
+    };
+    let task_path = write_subagent_task_file(&events_dir, &task).unwrap();
+
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::SubagentSpawn {
+            run_id: "bg-1".into(),
+            task_file: task_path,
+            user_requested: false,
+        },
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !env_dump.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mock subagent did not write env dump in time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    assert!(
+        dumped.contains("APPROVE=all"),
+        "subagent should inherit SELT_CORE_APPROVE=all from parent terminal, got: {dumped}"
+    );
+    let expected_perms = selt_runtime::permissions_store::permissions_file_path(
+        &data_dir,
+        &state.active_project_key(),
+    );
+    assert!(
+        dumped.contains(&format!("PERMS={}", expected_perms.display())),
+        "subagent should receive project SELT_PERMISSIONS_FILE, got: {dumped}"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn subagent_spawn_works_in_general_workspace_without_open_project() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use selt_runtime::subagent_host::{SubagentHost, SubagentHostConfig};
+    use selt_shared::subagent_wire::{SubagentTaskFile, write_subagent_task_file};
+
+    let data_dir = temp_dir("subagent-general-ws-data");
+    let work_dir = temp_dir("subagent-general-ws-cwd");
+    let env_dump = data_dir.join("general-child-env.txt");
+    let mock_bin = data_dir.join("mock-selt-agent-general.sh");
+    let script = format!(
+        "#!/bin/sh\nprintf 'CWD=%s\\nAPPROVE=%s\\n' \"$PWD\" \"$SELT_CORE_APPROVE\" > '{}'\nprintf '__SELT_SUBAGENT_RESULT__{{\"ok\":true,\"result\":\"ok\"}}\\n'\n",
+        env_dump.display()
+    );
+    fs::write(&mock_bin, script).unwrap();
+    let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_bin, perms).unwrap();
+
+    // No project opened: stays in General workspace (__general__), with terminal cwd = work_dir.
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    assert!(state.active_root().is_none());
+    let tid = state.terminals.spawn_shell(work_dir.clone()).unwrap();
+    state.plan_board_ui.subagent_host = SubagentHost::new(SubagentHostConfig::new(mock_bin));
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettings {
+            model: Some("openai/gpt-5.4".into()),
+            thinking_level: Some("medium".into()),
+            usage: None,
+            permissions: Some("always".into()),
+        },
+    });
+
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    let task = SubagentTaskFile {
+        version: 1,
+        run_id: "bg-1".into(),
+        task: "Inspect general cwd".into(),
+        brief: "Inspect general cwd".into(),
+        resume_run_id: None,
+        provider: "openai".into(),
+        model: "gpt-5.4".into(),
+        protocol: "openai-responses".into(),
+        effort: "medium".into(),
+        paths: Vec::new(),
+        permission_mode: "always".into(),
+        read_only: false,
+        parent_terminal_id: tid.clone(),
+        cwd: work_dir.to_string_lossy().into_owned(),
+        depth: 1,
+        user_requested: false,
+        created_at: 1,
+    };
+    let task_path = write_subagent_task_file(&events_dir, &task).unwrap();
+
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: tid,
+        generation: 1,
+        kind: SidecarEventKind::SubagentSpawn {
+            run_id: "bg-1".into(),
+            task_file: task_path,
+            user_requested: false,
+        },
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !env_dump.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "general workspace subagent did not spawn or write env dump in time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    assert!(
+        dumped.contains("APPROVE=all"),
+        "expected subagent to run in General workspace with inherited always mode, got: {dumped}"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&work_dir);
+}

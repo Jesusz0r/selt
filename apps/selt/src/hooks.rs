@@ -116,6 +116,7 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
                 s.focus_terminal_if_visible(tx);
             }
         }),
+        on_app_update: Rc::new(|s, tx| s.handle_app_update_pill_press(tx)),
         on_toggle_schedules: Rc::new(|s, tx| {
             if s.right_pane == RightPane::Schedules && !s.terminal_fullscreen {
                 s.close_schedules_panel();
@@ -444,24 +445,27 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             if s.guard_preview_busy() {
                 return;
             }
-            if let Some(pid) = s
+            let closed_info = s
                 .previews
                 .sessions()
                 .get(idx)
-                .map(|sess| sess.state.preview_id.clone())
+                .map(|sess| (sess.state.preview_id.clone(), sess.state.project_id.clone()));
+            s.previews.close_preview(idx);
+            if let Some((pid, proj_id)) = closed_info
                 && let Some(waiters) = s.pending_cli_handoffs.remove(&pid)
             {
+                let open_tabs = s.previews.open_tabs_json_for_project(&proj_id);
                 for tx in waiters {
                     let _ = tx.send(selt_runtime::cli_server::CliControlResponse::ok_data(
                         serde_json::json!({
                             "previewId": pid,
                             "decision": "cancel",
                             "reason": "preview tab closed",
+                            "openTabs": open_tabs,
                         }),
                     ));
                 }
             }
-            s.previews.close_preview(idx);
             let _ = s.sync_preview_pixels();
         }),
         on_new_tab: Rc::new(|s, url, _| s.open_new_preview_tab(url)),
@@ -569,6 +573,7 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             {
                 let _ = s.previews.set_persistent(&id, next);
                 let proj_key = s.active_project_key();
+                s.previews.set_project_persistent(&proj_key, next);
                 if next {
                     if !s.prefs.preview_persist_projects.contains(&proj_key) {
                         s.prefs.preview_persist_projects.push(proj_key);

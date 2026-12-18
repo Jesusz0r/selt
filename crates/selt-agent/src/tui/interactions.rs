@@ -40,6 +40,26 @@ impl TuiApp {
         }
         if collapsed {
             self.transcript_selection = None;
+            if !self.follow.get() {
+                let mut vp = self.transcript_viewport.get();
+                if vp.width > 0 {
+                    vp.total = self.render_cache.borrow_mut().sync(
+                        &self.entries,
+                        vp.width,
+                        self.thinking_visible,
+                    );
+                    let max_top = vp.max_scroll();
+                    let cur = self.scroll_top.get();
+                    if cur >= max_top {
+                        self.follow.set(true);
+                        self.scroll_top.set(max_top);
+                        vp.start = max_top;
+                    } else {
+                        vp.start = cur;
+                    }
+                    self.transcript_viewport.set(vp);
+                }
+            }
         }
     }
 

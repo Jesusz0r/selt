@@ -375,7 +375,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: preview::PREVIEW_TOOL_NAME,
             wire_definition: json!({
                 "name": preview::PREVIEW_TOOL_NAME,
-                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, get, scroll, hover, back, forward, logs, handoff, close). Close the preview (action: \"close\") once your inspection or verification is finished unless keeping it open is useful for the user (e.g., to review a visual change, test the page, or complete a handoff). For API keys or secrets displayed on a page, use the `secret` tool (`capture_preview` or `capture_clipboard`) instead of `get` or `screenshot`, and pass `{{secret:sec_...}}` handles to `fill`/`type` so raw secrets never enter context.",
+                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, get, scroll, hover, back, forward, logs, handoff, close). `action: \"open\"` reuses an existing open preview tab in this project by default (navigating it to `url`) so you do not accumulate extra tabs; pass `new_tab: true` only when you genuinely need to keep the currently open tab(s) alive (e.g., comparing two pages or keeping a reference/auth tab open). `open`, `status`, and `close` return `openTabs` for this project, and `[meter]` lists remaining `open_previews`. Before finishing, close every preview tab you no longer need (`action: \"close\"` with `preview_id`, or `all: true` to close all non-handoff tabs in this project at once), leaving a tab open only when it is useful for the user (e.g., to review a visual change, test the page, or complete a handoff). For API keys or secrets displayed on a page, use the `secret` tool (`capture_preview` or `capture_clipboard`) instead of `get` or `screenshot`, and pass `{{secret:sec_...}}` handles to `fill`/`type` so raw secrets never enter context.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": true,
@@ -399,7 +399,9 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                         "compact": { "type": "boolean" },
                         "urls": { "type": "boolean" },
                         "clear": { "type": "boolean" },
-                        "clear_errors": { "type": "boolean" }
+                        "clear_errors": { "type": "boolean" },
+                        "new_tab": { "type": "boolean" },
+                        "all": { "type": "boolean" }
                     }
                 }
             }),

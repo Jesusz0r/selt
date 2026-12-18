@@ -188,13 +188,28 @@ fn multiline_composer_file_mentions_login_prefill_draft_save_and_scroll_anchor()
     app.handle_key(TuiKey::Esc);
     assert_eq!(app.composer, "one two\nthree");
 
-    // Scrolling up disables `follow`; subsequent streaming does NOT hijack the scroll anchor.
+    // Scrolling up disables `follow`; subsequent streaming keeps the top viewport line anchored.
+    for i in 0..30 {
+        app.apply_engine_event(&EngineEvent::TextDelta(format!("line-{i:02}\n")));
+    }
+    let _ = render_frame(&app, 80, 16);
+    assert!(app.follow.get());
+    let bottom_start = app.transcript_viewport.get().start;
+    assert!(bottom_start >= 4);
+
     app.handle_key(TuiKey::ScrollUp(4));
-    assert!(!app.follow);
-    assert_eq!(app.scroll_lines, 4);
-    app.apply_engine_event(&EngineEvent::TextDelta("streaming chunk".into()));
-    assert!(!app.follow);
-    assert_eq!(app.scroll_lines, 4);
+    assert!(!app.follow.get());
+    assert_eq!(app.scroll_top.get(), bottom_start - 4);
+    assert_eq!(app.scroll_lines_from_bottom(), 4);
+
+    for i in 30..45 {
+        app.apply_engine_event(&EngineEvent::TextDelta(format!("stream-{i:02}\n")));
+    }
+    let _ = render_frame(&app, 80, 16);
+    assert!(!app.follow.get());
+    assert_eq!(app.scroll_top.get(), bottom_start - 4);
+    assert_eq!(app.transcript_viewport.get().start, bottom_start - 4);
+    assert!(app.scroll_lines_from_bottom() >= 19);
 
     // Meter updates live `estimated_context_tokens` without printing `[meter]` into the chat transcript.
     let entries_before = app.entries.len();
@@ -345,4 +360,116 @@ fn concurrent_tool_call_id_matching_resume_correlation_bash_allow_and_cancel() {
     let (ok, out) = run_bang_command_blocking("sleep 5", dir.path(), &cancel);
     assert!(!ok);
     assert_eq!(out, "[command cancelled]");
+}
+
+#[test]
+fn scroll_up_pins_viewport_during_streaming_and_resumes_at_bottom() {
+    let dir = TempDir::new("scroll-pin");
+    let mut app = demo_app(dir.path().clone());
+
+    // Populate enough transcript lines to overflow a 16-row terminal.
+    app.push_user("Explain the architecture");
+    let mut initial = String::new();
+    for i in 0..30 {
+        initial.push_str(&format!("early-line-{i:02}\n"));
+    }
+    app.apply_engine_event(&EngineEvent::TextDelta(initial));
+    let frame0 = render_frame(&app, 80, 16);
+    assert!(app.follow.get());
+    assert!(frame0.contains("early-line-29"));
+
+    // User scrolls up to read earlier content.
+    app.handle_key(TuiKey::ScrollUp(12));
+    let pinned_start = app.scroll_top.get();
+    let frame_pinned = render_frame(&app, 80, 16);
+    assert!(!app.follow.get());
+    assert_eq!(app.transcript_viewport.get().start, pinned_start);
+    assert!(frame_pinned.contains("early-line-12"));
+    assert!(frame_pinned.contains("↑12"));
+
+    // Agent streams thinking, collapses thinking into text, runs a tool, and emits system notices.
+    let mut think = String::new();
+    for i in 0..10 {
+        think.push_str(&format!("thinking-line-{i:02}\n"));
+    }
+    app.apply_engine_event(&EngineEvent::ThinkingDelta(think));
+    let _ = render_frame(&app, 80, 16);
+    assert!(!app.follow.get());
+    assert_eq!(app.transcript_viewport.get().start, pinned_start);
+
+    let mut reply = String::new();
+    for i in 0..25 {
+        reply.push_str(&format!("late-stream-{i:02}\n"));
+    }
+    app.apply_engine_event(&EngineEvent::TextDelta(reply));
+    app.apply_engine_event(&EngineEvent::ToolStart {
+        call_id: "t1".into(),
+        name: "read_file".into(),
+        path: Some("src/lib.rs".into()),
+    });
+    app.apply_engine_event(&EngineEvent::ToolEnd {
+        call_id: "t1".into(),
+        name: "read_file".into(),
+        ok: true,
+        entry_id: 1,
+        output: "ok".into(),
+    });
+    app.apply_engine_event(&EngineEvent::StallRecovery(
+        "(continuing after pause)".into(),
+    ));
+    app.push_system("(background notice)", false);
+
+    let frame_after_stream = render_frame(&app, 80, 16);
+    assert!(!app.follow.get());
+    assert_eq!(
+        app.transcript_viewport.get().start,
+        pinned_start,
+        "viewport top line must stay frozen while agent streams new content"
+    );
+    assert!(frame_after_stream.contains("early-line-12"));
+    assert!(!frame_after_stream.contains("late-stream-24"));
+    assert!(app.scroll_lines_from_bottom() > 30);
+
+    // Scrolling part-way down keeps auto-scroll paused until reaching the bottom.
+    app.handle_key(TuiKey::ScrollDown(6));
+    assert!(!app.follow.get());
+    assert_eq!(app.scroll_top.get(), pinned_start + 6);
+    app.apply_engine_event(&EngineEvent::TextDelta("more-stream-tail\n".into()));
+    let _ = render_frame(&app, 80, 16);
+    assert!(!app.follow.get());
+    assert_eq!(app.transcript_viewport.get().start, pinned_start + 6);
+
+    // Scrolling all the way down to the latest agent output resumes auto-scroll.
+    app.handle_key(TuiKey::ScrollDown(200));
+    assert!(app.follow.get());
+    assert_eq!(app.scroll_lines_from_bottom(), 0);
+    let frame_bottom = render_frame(&app, 80, 16);
+    assert!(frame_bottom.contains("more-stream-tail"));
+
+    // Subsequent streamed lines auto-scroll again once back at the bottom.
+    app.apply_engine_event(&EngineEvent::TextDelta("final-auto-followed-line\n".into()));
+    let frame_followed = render_frame(&app, 80, 16);
+    assert!(app.follow.get());
+    assert!(frame_followed.contains("final-auto-followed-line"));
+
+    // Enlarging the terminal so the entire transcript fits resumes `follow` instead of silently freezing.
+    app.handle_key(TuiKey::ScrollUp(5));
+    assert!(!app.follow.get());
+    let _ = render_frame(&app, 80, 200);
+    assert!(
+        app.follow.get(),
+        "growing viewport so max_top <= scroll_top must resume follow"
+    );
+    app.apply_engine_event(&EngineEvent::TextDelta("after-resize-followed\n".into()));
+    let frame_after_resize = render_frame(&app, 80, 16);
+    assert!(app.follow.get());
+    assert!(frame_after_resize.contains("after-resize-followed"));
+
+    // Clearing entries + scroll_to_bottom resets cache/viewport cleanly so ScrollUp on empty stays following.
+    app.entries.clear();
+    app.scroll_to_bottom();
+    assert_eq!(app.transcript_viewport.get().total, 0);
+    assert_eq!(app.scroll_top.get(), 0);
+    app.handle_key(TuiKey::ScrollUp(4));
+    assert!(app.follow.get());
 }

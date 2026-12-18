@@ -429,6 +429,7 @@ impl AppState {
             "open-schedules" => self.open_schedules_panel(),
             "install-cli" => self.install_cli_command(),
             "prune-sessions" => self.prune_old_sessions_command(),
+            "check-updates" => self.check_for_updates_command(),
             "copy" | "cut" | "paste" | "select-all" | "undo" | "redo" | "find" => {
                 self.dispatch_edit_command(cmd, tx);
             }

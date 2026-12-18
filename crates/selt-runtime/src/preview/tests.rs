@@ -148,6 +148,7 @@ fn sidecar_is_lazy_and_shuts_down_when_last_preview_closes() {
         preview_id: None,
         project_id: Some("proj-1".into()),
         clear_errors: false,
+        new_tab: false,
     });
     assert!(resp.ok, "open failed: {:?}", resp.error);
     assert!(mgr.is_sidecar_running());
@@ -155,8 +156,16 @@ fn sidecar_is_lazy_and_shuts_down_when_last_preview_closes() {
     let id = resp.preview_id.unwrap();
     let closed = mgr.handle_agent_request(PreviewAgentRequest::Close {
         preview_id: Some(id),
+        all: false,
     });
     assert!(closed.ok);
+    assert_eq!(
+        closed.data.as_ref().unwrap()["openTabs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     assert!(!mgr.is_sidecar_running());
 
     drop(srv);
@@ -176,6 +185,7 @@ fn isolates_sessions_captures_logs_and_screenshots() {
         preview_id: None,
         project_id: Some("proj-a".into()),
         clear_errors: false,
+        new_tab: false,
     });
     assert!(open_resp.ok, "open failed: {:?}", open_resp.error);
     let preview_a = open_resp.preview_id.unwrap();
@@ -331,6 +341,7 @@ fn isolates_sessions_captures_logs_and_screenshots() {
         preview_id: Some(preview_a.clone()),
         project_id: None,
         clear_errors: false,
+        new_tab: false,
     });
     assert!(set_cookie.ok);
     let open_b = mgr.handle_agent_request(PreviewAgentRequest::Open {
@@ -338,6 +349,7 @@ fn isolates_sessions_captures_logs_and_screenshots() {
         preview_id: None,
         project_id: Some("proj-b".into()),
         clear_errors: false,
+        new_tab: false,
     });
     assert!(open_b.ok);
     assert_eq!(open_b.data.unwrap()["title"], "Guest");
@@ -347,6 +359,7 @@ fn isolates_sessions_captures_logs_and_screenshots() {
         preview_id: Some(preview_a.clone()),
         project_id: None,
         clear_errors: false,
+        new_tab: false,
     });
     assert!(
         status.data.unwrap()["errors"]
@@ -376,6 +389,7 @@ fn shares_project_session_times_out_wait_cleanly_and_persists_when_cef() {
             preview_id: None,
             project_id: Some("proj-shared".into()),
             clear_errors: false,
+            new_tab: false,
         });
         assert!(r1.ok, "tab1 open failed: {:?}", r1.error);
         let tab1 = r1.preview_id.unwrap();
@@ -385,6 +399,7 @@ fn shares_project_session_times_out_wait_cleanly_and_persists_when_cef() {
             preview_id: None,
             project_id: Some("proj-shared".into()),
             clear_errors: false,
+            new_tab: true,
         });
         assert!(r2.ok, "tab2 open failed: {:?}", r2.error);
         assert_eq!(r2.data.unwrap()["title"], "Authed");
@@ -413,14 +428,17 @@ fn shares_project_session_times_out_wait_cleanly_and_persists_when_cef() {
                 preview_id: Some(tab1.clone()),
                 project_id: None,
                 clear_errors: false,
+                new_tab: false,
             });
             assert!(set_p.ok, "persistent navigate failed: {:?}", set_p.error);
             // Close all tabs so sidecar flushes cookies and shuts down cleanly.
             mgr.handle_agent_request(PreviewAgentRequest::Close {
                 preview_id: Some(r2.preview_id.unwrap()),
+                all: false,
             });
             mgr.handle_agent_request(PreviewAgentRequest::Close {
                 preview_id: Some(tab1.clone()),
+                all: false,
             });
             assert!(!mgr.is_sidecar_running());
         }
@@ -435,6 +453,7 @@ fn shares_project_session_times_out_wait_cleanly_and_persists_when_cef() {
             preview_id: None,
             project_id: Some("proj-shared".into()),
             clear_errors: false,
+            new_tab: false,
         });
         assert!(boot.ok);
         let tab_reopened = boot.preview_id.unwrap();
@@ -444,6 +463,7 @@ fn shares_project_session_times_out_wait_cleanly_and_persists_when_cef() {
             preview_id: Some(tab_reopened),
             project_id: None,
             clear_errors: false,
+            new_tab: false,
         });
         assert!(whoami.ok);
         assert_eq!(whoami.data.unwrap()["title"], "Authed");
@@ -464,6 +484,7 @@ fn cef_live_pointer_click_and_wheel_scroll_mutate_dom_and_paint() {
         preview_id: None,
         project_id: Some("proj-int".into()),
         clear_errors: false,
+        new_tab: false,
     });
     assert!(open.ok, "open failed: {:?}", open.error);
     let id = open.preview_id.unwrap();
@@ -589,6 +610,7 @@ fn cef_live_keyboard_backspace_enter_at_and_accents() {
         preview_id: None,
         project_id: Some("proj-kbd".into()),
         clear_errors: false,
+        new_tab: false,
     });
     assert!(open.ok, "open failed: {:?}", open.error);
     let id = open.preview_id.unwrap();
@@ -650,6 +672,241 @@ fn cef_live_keyboard_backspace_enter_at_and_accents() {
         assert_eq!(sub.data.unwrap()["value"], "hi@á");
     }
 
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_open_reuses_existing_tab_by_default_skips_handoff_and_supports_new_tab() {
+    let srv = spawn_test_http_server();
+    let port = srv.port;
+    let dir = temp_dir("reuse-tabs");
+    let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+
+    // 1. First open creates tab1 in proj-reuse.
+    let first = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/"),
+        preview_id: None,
+        project_id: Some("proj-reuse".into()),
+        clear_errors: false,
+        new_tab: false,
+    });
+    assert!(first.ok, "first open failed: {:?}", first.error);
+    let tab1 = first.preview_id.clone().unwrap();
+    let first_tabs = first.data.as_ref().unwrap()["openTabs"].as_array().unwrap();
+    assert_eq!(first_tabs.len(), 1);
+
+    // 2. Second open without preview_id or new_tab reuses tab1 instead of spawning a second tab.
+    let reused = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/whoami"),
+        preview_id: None,
+        project_id: Some("proj-reuse".into()),
+        clear_errors: false,
+        new_tab: false,
+    });
+    assert!(reused.ok, "reused open failed: {:?}", reused.error);
+    assert_eq!(reused.preview_id.as_deref(), Some(tab1.as_str()));
+    assert_eq!(
+        reused.data.as_ref().unwrap()["openTabs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reused.data.as_ref().unwrap()["url"].as_str(),
+        Some(format!("http://127.0.0.1:{port}/whoami").as_str())
+    );
+
+    // 3. Passing new_tab: true keeps tab1 alive and opens a second tab (URL fragment stripped in openTabs).
+    let second = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/#access_token=secret-fragment"),
+        preview_id: None,
+        project_id: Some("proj-reuse".into()),
+        clear_errors: false,
+        new_tab: true,
+    });
+    assert!(second.ok, "new_tab open failed: {:?}", second.error);
+    let tab2 = second.preview_id.clone().unwrap();
+    assert_ne!(tab2, tab1);
+    let tabs_after_second = second.data.as_ref().unwrap()["openTabs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tabs_after_second.len(), 2);
+    assert!(
+        tabs_after_second
+            .iter()
+            .all(|t| !t["url"].as_str().unwrap_or("").contains("secret-fragment")),
+        "openTabs must strip URL fragments"
+    );
+
+    // 4. If tab2 has an active handoff, default Open skips tab2 and reuses tab1,
+    //    clearing stale errors and disabling inspect on the reused tab.
+    mgr.set_inspect(&tab1, true).unwrap();
+    let handoff = mgr.handle_agent_request(PreviewAgentRequest::Handoff {
+        reason: "Waiting for user login".into(),
+        preview_id: Some(tab2.clone()),
+    });
+    assert!(handoff.ok);
+    let skip_handoff = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/form"),
+        preview_id: None,
+        project_id: Some("proj-reuse".into()),
+        clear_errors: false,
+        new_tab: false,
+    });
+    assert!(skip_handoff.ok);
+    assert_eq!(
+        skip_handoff.preview_id.as_deref(),
+        Some(tab1.as_str()),
+        "default Open must not clobber a tab with an active user handoff"
+    );
+    assert!(
+        !mgr.session_by_id(&tab1).unwrap().state.inspect,
+        "reusing a tab for Open must disable stale inspect mode"
+    );
+
+    // Explicit preview_id targeting a handoff tab must also refuse to clobber it.
+    let explicit_handoff = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/"),
+        preview_id: Some(tab2.clone()),
+        project_id: Some("proj-reuse".into()),
+        clear_errors: false,
+        new_tab: false,
+    });
+    assert!(!explicit_handoff.ok);
+
+    // 5. Closing an inactive tab in a background project preserves its remembered active tab.
+    let third = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/whoami"),
+        preview_id: None,
+        project_id: Some("proj-reuse".into()),
+        clear_errors: false,
+        new_tab: true,
+    });
+    assert!(third.ok);
+    let tab3 = third.preview_id.clone().unwrap();
+    // Make tab1 the remembered active tab for proj-reuse, then switch UI focus to another project.
+    let _ = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/form"),
+        preview_id: Some(tab1.clone()),
+        project_id: Some("proj-reuse".into()),
+        clear_errors: false,
+        new_tab: false,
+    });
+    mgr.set_active_project("proj-other");
+    // Closing inactive tab3 in background proj-reuse must NOT flip active away from tab1.
+    let close_tab3 = mgr.handle_agent_request_for_project(
+        PreviewAgentRequest::Close {
+            preview_id: Some(tab3),
+            all: false,
+        },
+        Some("proj-reuse"),
+        None,
+    );
+    assert!(close_tab3.ok);
+    assert_eq!(
+        close_tab3.data.as_ref().unwrap()["openTabs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "single close must report remaining openTabs"
+    );
+    let status_bg = mgr.handle_agent_request_for_project(
+        PreviewAgentRequest::Status {
+            preview_id: None,
+            clear_errors: false,
+        },
+        Some("proj-reuse"),
+        None,
+    );
+    assert_eq!(status_bg.preview_id.as_deref(), Some(tab1.as_str()));
+
+    // 6. Untargeted single Close skips handoff tab2 and closes a normal tab (tab4),
+    //    then Close { all: true } closes tab1 while keeping tab2 (handoff).
+    let fourth = mgr.handle_agent_request_for_project(
+        PreviewAgentRequest::Open {
+            url: format!("http://127.0.0.1:{port}/whoami"),
+            preview_id: None,
+            project_id: Some("proj-reuse".into()),
+            clear_errors: false,
+            new_tab: true,
+        },
+        Some("proj-reuse"),
+        None,
+    );
+    assert!(fourth.ok);
+    let tab4 = fourth.preview_id.clone().unwrap();
+    let close_untargeted = mgr.handle_agent_request_for_project(
+        PreviewAgentRequest::Close {
+            preview_id: None,
+            all: false,
+        },
+        Some("proj-reuse"),
+        None,
+    );
+    assert!(close_untargeted.ok);
+    assert_eq!(close_untargeted.preview_id.as_deref(), Some(tab4.as_str()));
+    assert!(
+        mgr.session_by_id(&tab2).is_some(),
+        "untargeted Close must not close active handoff tab2"
+    );
+
+    let close_all = mgr.handle_agent_request_for_project(
+        PreviewAgentRequest::Close {
+            preview_id: None,
+            all: true,
+        },
+        Some("proj-reuse"),
+        None,
+    );
+    assert!(close_all.ok);
+    let close_all_data = close_all.data.as_ref().unwrap();
+    assert_eq!(close_all_data["closed"], true);
+    assert_eq!(close_all_data["closedIds"], serde_json::json!([tab1]));
+    let remaining = close_all_data["openTabs"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["previewId"].as_str(), Some(tab2.as_str()));
+    assert_eq!(remaining[0]["handoff"], true);
+
+    // Untargeted Close when ONLY a handoff tab remains must refuse instead of destroying it.
+    let close_only_handoff = mgr.handle_agent_request_for_project(
+        PreviewAgentRequest::Close {
+            preview_id: None,
+            all: false,
+        },
+        Some("proj-reuse"),
+        None,
+    );
+    assert!(
+        !close_only_handoff.ok,
+        "untargeted Close must refuse when only active handoff tab(s) remain"
+    );
+    assert!(mgr.session_by_id(&tab2).is_some());
+
+    // Reject ambiguous preview_id + all on Close.
+    let bad_close = mgr.handle_agent_request_for_project(
+        PreviewAgentRequest::Close {
+            preview_id: Some(tab2.clone()),
+            all: true,
+        },
+        Some("proj-reuse"),
+        None,
+    );
+    assert!(!bad_close.ok);
+
+    // 7. Reject ambiguous preview_id + new_tab combination.
+    let bad = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/"),
+        preview_id: Some(tab1.clone()),
+        project_id: Some("proj-reuse".into()),
+        clear_errors: false,
+        new_tab: true,
+    });
+    assert!(!bad.ok);
+
+    drop(mgr);
     drop(srv);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -128,25 +128,40 @@ impl AppState {
                 let Some(events_dir) = self.terminals.events_dir().cloned() else {
                     return;
                 };
-                let root = self
-                    .terminals
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == ev.terminal_id)
+                let parent_tab = self.terminals.tabs.iter().find(|t| t.id == ev.terminal_id);
+                let proj_key = parent_tab
+                    .map(|t| t.project_key.clone())
+                    .unwrap_or_else(|| self.active_project_key());
+                let root = parent_tab
                     .and_then(|t| {
                         self.workspace
                             .projects()
                             .iter()
                             .find(|p| p.storage_key == t.project_key)
                             .map(|p| p.root.clone())
+                            .or_else(|| (!t.cwd.as_os_str().is_empty()).then(|| t.cwd.clone()))
                     })
                     .or_else(|| self.active_root());
                 let Some(root) = root else {
                     return;
                 };
                 let is_worldline = self.worldlines.is_candidate_terminal(&ev.terminal_id);
-                let auto_approve = self.prefs.default_permissions == AgentPermissionMode::Always;
-                let extra_env = BTreeMap::new();
+                let parent_perm = self
+                    .terminals
+                    .activity
+                    .activity_for(&ev.terminal_id)
+                    .and_then(|a| a.permission_mode);
+                let auto_approve = parent_perm.unwrap_or(self.prefs.default_permissions)
+                    == AgentPermissionMode::Always;
+                let mut extra_env = BTreeMap::new();
+                let perms_file = selt_runtime::permissions_store::permissions_file_path(
+                    self.workspace.data_dir(),
+                    &proj_key,
+                );
+                extra_env.insert(
+                    "SELT_PERMISSIONS_FILE".to_string(),
+                    perms_file.to_string_lossy().into_owned(),
+                );
                 if let Err(err) = self.plan_board_ui.subagent_host.handle_spawn(
                     &events_dir,
                     &ev.terminal_id,
@@ -397,9 +412,15 @@ impl AppState {
         ) {
             Ok(()) => {
                 let verb = if approved { "Approved" } else { "Denied" };
+                let cmd_preview: String = req.command.chars().take(72).collect();
+                let suffix = if req.command.chars().count() > 72 {
+                    "…"
+                } else {
+                    ""
+                };
                 self.status_message = Some(format!(
-                    "{verb} subagent {} command: {}",
-                    req.run_id, req.command
+                    "{verb} subagent {} command: {cmd_preview}{suffix}",
+                    req.run_id
                 ));
             }
             Err(err) => {

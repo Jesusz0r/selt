@@ -113,3 +113,138 @@ fn timeline_dots_snapshot_viewer_and_per_hunk_change_review_round_trip() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn review_diff_long_lines_scroll_horizontally_within_pane_bounds() {
+    let data_dir = temp_dir("review-hscroll-data");
+    let proj_dir = temp_dir("review-hscroll-proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    let long_old = format!("const OLD: &str = \"{}\";\n", "a".repeat(320));
+    let long_new = format!("const NEW: &str = \"{}\";\n", "b".repeat(320));
+    fs::write(proj_dir.join("src/long.rs"), &long_old).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let tid = state.terminals.spawn_shell(proj_dir.clone()).unwrap();
+
+    state.timeline.record_sidecar_event(
+        Some(&proj_dir),
+        &SidecarEvent {
+            terminal_id: tid.clone(),
+            generation: 1,
+            kind: SidecarEventKind::AgentStart {
+                run_id: Some("run-long".into()),
+            },
+        },
+    );
+    state.timeline.record_sidecar_event(
+        Some(&proj_dir),
+        &SidecarEvent {
+            terminal_id: tid.clone(),
+            generation: 1,
+            kind: SidecarEventKind::ToolStart {
+                name: "edit_file".into(),
+                path: Some("src/long.rs".into()),
+            },
+        },
+    );
+    fs::write(proj_dir.join("src/long.rs"), &long_new).unwrap();
+    state.timeline.record_sidecar_event(
+        Some(&proj_dir),
+        &SidecarEvent {
+            terminal_id: tid.clone(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/long.rs".into()),
+            },
+        },
+    );
+
+    state.open_review_for_active_terminal();
+    let mut rt = test_runtime_with(state);
+
+    let pane_rect = rt.presented("review-pane").expect("review-pane").0;
+    let scroll_rect = rt
+        .presented("review-hunk-scroll-0")
+        .expect("unified horizontal scroll viewport")
+        .0;
+    assert!(
+        scroll_rect[0] + scroll_rect[2] <= pane_rect[0] + pane_rect[2],
+        "unified diff scroll viewport right ({}) overflowed review-pane right ({})",
+        scroll_rect[0] + scroll_rect[2],
+        pane_rect[0] + pane_rect[2]
+    );
+
+    // Switch to Side-by-Side split diff and verify both columns stay bounded with scroll_x.
+    rt.click("review-mode-toggle");
+    rt.frame(1.0 / 60.0);
+    let left_rect = rt
+        .presented("review-hunk-split-left-0")
+        .expect("split left horizontal scroll viewport")
+        .0;
+    let divider_rect = rt
+        .presented("review-hunk-split-divider-0")
+        .expect("split center vertical divider")
+        .0;
+    let right_rect = rt
+        .presented("review-hunk-split-right-0")
+        .expect("split right horizontal scroll viewport")
+        .0;
+    assert!(
+        divider_rect[3] >= 10.0,
+        "split vertical divider collapsed to zero height (h={})",
+        divider_rect[3]
+    );
+    assert!(
+        left_rect[0] + left_rect[2] <= right_rect[0],
+        "split left column ({}) overlapped split right column ({})",
+        left_rect[0] + left_rect[2],
+        right_rect[0]
+    );
+    assert!(
+        right_rect[0] + right_rect[2] <= pane_rect[0] + pane_rect[2],
+        "split right column ({}) overflowed review-pane ({})",
+        right_rect[0] + right_rect[2],
+        pane_rect[0] + pane_rect[2]
+    );
+
+    // Snapshot preview pane must also stay bounded horizontally and accept horizontal wheel scroll.
+    rt.update(|s, _| {
+        s.review_ui.snapshot_view = Some(crate::timeline_bar::SnapshotPreview::new(
+            tid.clone(),
+            1,
+            Some("src/long.rs".into()),
+            "write_file src/long.rs".into(),
+            format!("pub const SNAP: &str = \"{}\";\n", "y".repeat(260)),
+            None,
+        ));
+        s.review_ui.snapshot_scroll_x = 0.0;
+    });
+    rt.frame(1.0);
+    rt.frame(2.0);
+    let snap_pane_rect = rt.presented("snapshot-pane").expect("snapshot-pane").0;
+    let snap_vp_rect = rt
+        .presented("snapshot-lines-viewport")
+        .expect("snapshot-lines-viewport")
+        .0;
+    assert!(
+        snap_vp_rect[0] + snap_vp_rect[2] <= snap_pane_rect[0] + snap_pane_rect[2],
+        "snapshot viewport ({}) overflowed snapshot-pane ({})",
+        snap_vp_rect[0] + snap_vp_rect[2],
+        snap_pane_rect[0] + snap_pane_rect[2]
+    );
+    rt.wheel_event(rune::WheelEvent::new(-120.0, 0.0).at(
+        snap_vp_rect[0] + snap_vp_rect[2] * 0.5,
+        snap_vp_rect[1] + snap_vp_rect[3] * 0.5,
+    ));
+    rt.frame(2.1);
+    assert!(
+        rt.state.review_ui.snapshot_scroll_x > 0.0,
+        "horizontal wheel over snapshot viewport should advance snapshot_scroll_x"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

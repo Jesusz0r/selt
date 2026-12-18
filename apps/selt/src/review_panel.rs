@@ -31,7 +31,9 @@ pub(crate) struct ReviewUiState {
     pub(crate) active_hunk_idx: usize,
     pub(crate) undo_revert: Option<UndoRevertBanner>,
     pub(crate) snapshot_view: Option<SnapshotPreview>,
+    pub(crate) snapshot_scroll_x: f32,
     pub(crate) snapshot_scroll_y: f32,
+    pub(crate) snapshot_viewport_w: f32,
     pub(crate) snapshot_viewport_h: f32,
     pub(crate) cached_baseline: String,
     pub(crate) cached_current: String,
@@ -49,7 +51,9 @@ impl Default for ReviewUiState {
             active_hunk_idx: 0,
             undo_revert: None,
             snapshot_view: None,
+            snapshot_scroll_x: 0.0,
             snapshot_scroll_y: 0.0,
+            snapshot_viewport_w: 600.0,
             snapshot_viewport_h: 600.0,
             cached_baseline: String::new(),
             cached_current: String::new(),
@@ -155,6 +159,7 @@ impl AppState {
             .map(ToString::to_string);
         self.set_right_pane(RightPane::Review);
         self.review_ui.snapshot_view = None;
+        self.review_ui.snapshot_scroll_x = 0.0;
         self.review_ui.snapshot_scroll_y = 0.0;
         self.review_ui.terminal_id = Some(tid);
         self.review_ui.active_path = keep_active.or(first_path);
@@ -488,7 +493,9 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
     if let Some(snap) = &state.review_ui.snapshot_view {
         return render_snapshot_pane(
             snap,
+            state.review_ui.snapshot_scroll_x,
             state.review_ui.snapshot_scroll_y,
+            state.review_ui.snapshot_viewport_w,
             state.review_ui.snapshot_viewport_h,
             mono,
             p,
@@ -726,6 +733,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
+        .clip_x()
         .radius(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)

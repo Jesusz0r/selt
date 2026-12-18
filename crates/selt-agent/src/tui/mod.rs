@@ -206,16 +206,21 @@ fn run_tui_loop(
     let mut engine_actor =
         EngineActorHandle::spawn(auth_store.clone(), opts.clone(), bg_tx.clone());
     sidecar.emit_session_ready(&opts.session_id, &app.model);
-    let mut last_emitted_route = (app.provider, app.model.clone(), app.effort);
-    if let Some(p) = app.provider {
-        let full = format!("{}/{}", p.as_str(), app.model);
-        sidecar.emit_agent_settings(
-            Some(&full),
-            Some(app.effort.as_str()),
-            None,
-            Some(app.permission_mode.as_str()),
-        );
-    }
+    let mut last_emitted_route = (
+        app.provider,
+        app.model.clone(),
+        app.effort,
+        app.permission_mode,
+    );
+    let initial_full = app
+        .provider
+        .map(|p| format!("{}/{}", p.as_str(), app.model));
+    sidecar.emit_agent_settings(
+        initial_full.as_deref(),
+        Some(app.effort.as_str()),
+        None,
+        Some(app.permission_mode.as_str()),
+    );
     let route_pinned = opts.resume || opts.model_override.is_some();
     let initial_model_for_boot = app.model.clone();
     app.set_file_index_loading();
@@ -714,6 +719,7 @@ fn run_tui_loop(
                         }
                         Err(e) => app.push_system(format!("Login failed: {e}"), true),
                     }
+                    app.scroll_to_bottom();
                 }
                 TuiAction::CancelChoice { kind } => {
                     if let ChoiceKind::BashApproval { request_id, .. } = kind {
@@ -741,7 +747,22 @@ fn run_tui_loop(
                                 };
                                 if let Err(err) = res {
                                     app.push_system(format!("({err})"), true);
+                                } else {
+                                    engine_actor.mark_permission_rules_dirty();
                                 }
+                            }
+                            engine_actor.set_permission_mode(app.permission_mode);
+                            if app.permission_mode != last_emitted_route.3 {
+                                last_emitted_route.3 = app.permission_mode;
+                                let full = app
+                                    .provider
+                                    .map(|p| format!("{}/{}", p.as_str(), app.model));
+                                sidecar.emit_agent_settings(
+                                    full.as_deref(),
+                                    Some(app.effort.as_str()),
+                                    None,
+                                    Some(app.permission_mode.as_str()),
+                                );
                             }
                             sidecar.emit_intervention_resolved(&request_id);
                             if let Some(tx) = pending_bash_replies.remove(&request_id) {
@@ -787,7 +808,11 @@ fn run_tui_loop(
                     }
                 }
                 TuiAction::RunSlash(line) => {
-                    match execute_slash_command(app, &line, auth_store, bundle, &opts.cwd) {
+                    let outcome = execute_slash_command(app, &line, auth_store, bundle, &opts.cwd);
+                    if !matches!(outcome, SlashOutcome::CopyClipboard(_) | SlashOutcome::Quit) {
+                        app.scroll_to_bottom();
+                    }
+                    match outcome {
                         SlashOutcome::Handled => {}
                         SlashOutcome::CopyClipboard(text) => {
                             let seq = selection::osc52_copy_sequence(&text);
@@ -884,6 +909,7 @@ fn run_tui_loop(
                         }
                         SlashOutcome::ResetPermissions => {
                             let _ = ops::clear_project_permission_rules(&opts.cwd);
+                            engine_actor.mark_permission_rules_dirty();
                         }
                         SlashOutcome::ResumeSession => {
                             if app.entries.iter().any(|e| {
@@ -907,11 +933,25 @@ fn run_tui_loop(
                             }
                         }
                         SlashOutcome::StartSkillPrompt(p) => {
+                            if app.permission_mode != last_emitted_route.3 {
+                                last_emitted_route.3 = app.permission_mode;
+                                let full = app
+                                    .provider
+                                    .map(|pr| format!("{}/{}", pr.as_str(), app.model));
+                                sidecar.emit_agent_settings(
+                                    full.as_deref(),
+                                    Some(app.effort.as_str()),
+                                    None,
+                                    Some(app.permission_mode.as_str()),
+                                );
+                            }
+                            app.scroll_to_bottom();
                             submit_or_steer_prompt(app, p, &engine_actor, &mut active_cancel);
                         }
                     }
                 }
                 TuiAction::RunBang(cmd) => {
+                    app.scroll_to_bottom();
                     if app.busy {
                         app.push_system("(engine busy)", true);
                     } else if app.plan_mode {
@@ -947,28 +987,51 @@ fn run_tui_loop(
                     }
                 }
                 TuiAction::SubmitPrompt(prompt) => {
+                    if app.permission_mode != last_emitted_route.3 {
+                        last_emitted_route.3 = app.permission_mode;
+                        let full = app
+                            .provider
+                            .map(|pr| format!("{}/{}", pr.as_str(), app.model));
+                        sidecar.emit_agent_settings(
+                            full.as_deref(),
+                            Some(app.effort.as_str()),
+                            None,
+                            Some(app.permission_mode.as_str()),
+                        );
+                    }
+                    app.scroll_to_bottom();
                     submit_or_steer_prompt(app, prompt, &engine_actor, &mut active_cancel);
                 }
             }
         }
 
-        if (app.provider, app.model.as_str(), app.effort)
-            != (
-                last_emitted_route.0,
-                last_emitted_route.1.as_str(),
-                last_emitted_route.2,
-            )
-        {
-            last_emitted_route = (app.provider, app.model.clone(), app.effort);
-            if let Some(p) = app.provider {
-                let full = format!("{}/{}", p.as_str(), app.model);
-                sidecar.emit_agent_settings(
-                    Some(&full),
-                    Some(app.effort.as_str()),
-                    None,
-                    Some(app.permission_mode.as_str()),
-                );
-            }
+        if (
+            app.provider,
+            app.model.as_str(),
+            app.effort,
+            app.permission_mode,
+        ) != (
+            last_emitted_route.0,
+            last_emitted_route.1.as_str(),
+            last_emitted_route.2,
+            last_emitted_route.3,
+        ) {
+            last_emitted_route = (
+                app.provider,
+                app.model.clone(),
+                app.effort,
+                app.permission_mode,
+            );
+            engine_actor.set_permission_mode(app.permission_mode);
+            let full = app
+                .provider
+                .map(|p| format!("{}/{}", p.as_str(), app.model));
+            sidecar.emit_agent_settings(
+                full.as_deref(),
+                Some(app.effort.as_str()),
+                None,
+                Some(app.permission_mode.as_str()),
+            );
         }
     }
 }

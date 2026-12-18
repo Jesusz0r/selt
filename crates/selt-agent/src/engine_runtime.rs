@@ -507,7 +507,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 p_canon != tmp_canon
             })
             .map(std::path::Path::to_path_buf);
-        let tool_ctx = ToolContext {
+        self.sync_live_permission_mode();
+        let mut tool_ctx = ToolContext {
             cwd: self.config.cwd.clone(),
             allow_paths: self.allow_paths.clone(),
             protected_paths,
@@ -526,6 +527,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut steered_now: Vec<String> = Vec::new();
         let mut ui_halted = false;
         for (wave_idx, wave) in waves.iter().enumerate() {
+            self.sync_live_permission_mode();
+            tool_ctx.permission_mode = self.config.permission_mode;
+            tool_ctx.permission_rules = self.config.permission_rules.clone();
             if !self.steering.is_empty() {
                 steered_now = self.steering.drain_all();
                 break;
@@ -613,13 +617,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     )));
                     continue;
                 }
-                if ui_halted && matches!(name.as_str(), "preview" | "browser" | "desktop") {
-                    exec_results[entry.index] = Some(ToolExecResult::refused(
-                        "error: remaining UI actions halted after prior UI failure in this turn",
-                    ));
-                    continue;
-                }
-
                 let decoded = decode_tool_call_arguments(raw_input, false, true);
                 let input_obj = match decoded {
                     Ok(map) => Value::Object(map),
@@ -628,6 +625,17 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         continue;
                     }
                 };
+                let is_ui_cleanup_close = matches!(name.as_str(), "preview" | "browser")
+                    && input_obj.get("action").and_then(Value::as_str) == Some("close");
+                if ui_halted
+                    && !is_ui_cleanup_close
+                    && matches!(name.as_str(), "preview" | "browser" | "desktop")
+                {
+                    exec_results[entry.index] = Some(ToolExecResult::refused(
+                        "error: remaining UI actions halted after prior UI failure in this turn",
+                    ));
+                    continue;
+                }
                 if let Some(schema) = schema_by_name.get(name.as_str())
                     && let Some(err) = validate_builtin_input(name, &input_obj, schema)
                 {

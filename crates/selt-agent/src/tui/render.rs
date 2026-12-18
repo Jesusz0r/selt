@@ -66,14 +66,23 @@ pub(crate) struct TranscriptRenderCache {
 }
 
 impl TranscriptRenderCache {
-    pub(crate) fn drain_front(&mut self, count: usize) {
+    pub(crate) fn drain_front(&mut self, count: usize) -> usize {
         let n = count.min(self.entries.len());
         if n > 0 {
+            let dropped_lines: usize = self.entries[..n].iter().map(|c| c.lines.len()).sum();
             self.entries.drain(..n);
+            dropped_lines
+        } else {
+            0
         }
     }
 
-    fn sync(&mut self, entries: &[TranscriptEntry], width: usize, thinking_visible: bool) -> usize {
+    pub(crate) fn sync(
+        &mut self,
+        entries: &[TranscriptEntry],
+        width: usize,
+        thinking_visible: bool,
+    ) -> usize {
         if self.width != width || self.thinking_visible != thinking_visible {
             self.width = width;
             self.thinking_visible = thinking_visible;
@@ -456,33 +465,37 @@ fn render_screen_rows(app: &TuiApp, cols: usize, rows: usize) -> RenderedScreen 
                 .map(|empty| format!("{DIM}{empty}{RESET}"))
                 .collect();
             let t = empty_lines.len();
-            let max_s = t.saturating_sub(transcript_height);
-            let s = if app.follow {
-                0
-            } else {
-                app.scroll_lines.min(max_s)
-            };
-            let end = t.saturating_sub(s);
-            let start = end.saturating_sub(transcript_height);
+            let max_top = t.saturating_sub(transcript_height);
+            app.follow.set(true);
+            app.scroll_top.set(max_top);
+            let start = max_top;
+            let end = (start + transcript_height).min(t);
             (t, start, empty_lines[start..end].to_vec())
         } else {
-            let max_s = entry_total.saturating_sub(transcript_height);
-            let s = if app.follow {
-                0
+            let max_top = entry_total.saturating_sub(transcript_height);
+            let start = if app.follow.get() {
+                app.scroll_top.set(max_top);
+                max_top
             } else {
-                app.scroll_lines.min(max_s)
+                let cur = app.scroll_top.get();
+                if cur >= max_top {
+                    app.follow.set(true);
+                    app.scroll_top.set(max_top);
+                    max_top
+                } else {
+                    cur
+                }
             };
-            let end = entry_total.saturating_sub(s);
-            let start = end.saturating_sub(transcript_height);
+            let end = (start + transcript_height).min(entry_total);
             (entry_total, start, cache.collect_range(start, end))
         }
     };
 
     let max_scroll = total.saturating_sub(transcript_height);
-    let scroll = if app.follow {
+    let scroll = if app.follow.get() {
         0
     } else {
-        app.scroll_lines.min(max_scroll)
+        max_scroll.saturating_sub(start)
     };
     app.transcript_viewport.set(TranscriptViewportMeta {
         width: w,
@@ -640,7 +653,7 @@ fn build_status_bar(app: &TuiApp, w: usize, scroll_up: usize) -> String {
             .clamp(0.0, 999.0) as u64;
         extras.push(format!("ctx {pct}%"));
     }
-    if !app.follow && scroll_up > 0 {
+    if !app.follow.get() && scroll_up > 0 {
         extras.push(format!("↑{scroll_up}"));
     }
     if app.plan_mode {

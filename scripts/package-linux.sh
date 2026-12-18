@@ -141,6 +141,8 @@ Type=Application
 Categories=Development;IDE;
 EOF
 
+printf '%s\n' "$VERSION" > "$BUNDLE_DIR/.selt-bundle"
+
 TARBALL="$RELEASE_DIR/${BUNDLE_NAME}.tar.gz"
 rm -f "$TARBALL"
 tar -C "$STAGING_DIR" -czf "$TARBALL" "$BUNDLE_NAME"

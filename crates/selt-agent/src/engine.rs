@@ -170,6 +170,24 @@ pub struct AgentEngine<T: ProviderTransport> {
     last_cache_fingerprint: Option<CacheTurnFingerprint>,
     pub(crate) consecutive_low_cache_share: u8,
     pub steering: SteeringQueue,
+    live_permission_mode: Option<Arc<std::sync::atomic::AtomicU8>>,
+    permission_rules_dirty: Option<Arc<AtomicBool>>,
+}
+
+pub fn encode_permission_mode(mode: AgentPermissionMode) -> u8 {
+    match mode {
+        AgentPermissionMode::Ask => 0,
+        AgentPermissionMode::Dangerous => 1,
+        AgentPermissionMode::Always => 2,
+    }
+}
+
+pub fn decode_permission_mode(raw: u8) -> AgentPermissionMode {
+    match raw {
+        1 => AgentPermissionMode::Dangerous,
+        2 => AgentPermissionMode::Always,
+        _ => AgentPermissionMode::Ask,
+    }
 }
 
 impl<T: ProviderTransport> AgentEngine<T> {
@@ -221,6 +239,30 @@ impl<T: ProviderTransport> AgentEngine<T> {
             last_cache_fingerprint: None,
             consecutive_low_cache_share: 0,
             steering: SteeringQueue::default(),
+            live_permission_mode: None,
+            permission_rules_dirty: None,
+        }
+    }
+
+    pub fn set_live_permission_sync(
+        &mut self,
+        mode: Arc<std::sync::atomic::AtomicU8>,
+        rules_dirty: Arc<AtomicBool>,
+    ) {
+        self.live_permission_mode = Some(mode);
+        self.permission_rules_dirty = Some(rules_dirty);
+    }
+
+    pub(crate) fn sync_live_permission_mode(&mut self) {
+        if let Some(ref shared) = self.live_permission_mode {
+            self.config.permission_mode =
+                decode_permission_mode(shared.load(std::sync::atomic::Ordering::Acquire));
+        }
+        if let Some(ref dirty) = self.permission_rules_dirty
+            && dirty.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.config.permission_rules =
+                crate::tui::load_project_permission_rules(&self.config.cwd);
         }
     }
 
@@ -440,6 +482,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut retry_recovery_at: Option<(u64, IncompleteRetryKind)> = None;
         let system_tokens = (self.system.len() as u64).div_ceil(3);
 
+        let mut open_preview_tabs: Vec<String> = Vec::new();
+
         loop {
             if self.config.cancel.load(Ordering::Relaxed) {
                 return self.finish_settled("failure", None, String::new(), turns, run_started);
@@ -647,6 +691,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 turn_cost.usd,
                 &self.flip_tally,
             );
+            self.sync_live_permission_mode();
             let full_model = format!("{}/{}", self.config.provider.as_str(), self.config.model);
             self.config.sidecar.emit_agent_settings(
                 Some(&full_model),
@@ -909,6 +954,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         exit_code: res.exit_code,
                     });
                 }
+                if name == crate::tools::preview::PREVIEW_TOOL_NAME {
+                    crate::tools::preview::reconcile_open_preview_tabs(
+                        &mut open_preview_tabs,
+                        input,
+                        &res,
+                    );
+                }
                 let content_val = if res.images.is_empty() {
                     Value::String(res.content)
                 } else {
@@ -931,7 +983,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     is_error: res.is_error,
                 });
             }
-            result_blocks.push(json!({ "type": "text", "text": meter }));
+            let model_meter = if open_preview_tabs.is_empty() {
+                meter
+            } else {
+                format!(
+                    "{meter} · open_previews={} (close unneeded tabs when done)",
+                    open_preview_tabs.join(",")
+                )
+            };
+            result_blocks.push(json!({ "type": "text", "text": model_meter }));
 
             let stall_verdict = if !steered_now.is_empty() {
                 StallVerdict::Continue

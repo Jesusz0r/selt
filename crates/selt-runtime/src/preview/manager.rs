@@ -1,6 +1,6 @@
 //! Canonical Web Preview session manager, bounded log buffers, and agent RPC dispatch.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use selt_shared::web_preview::{
     PreviewLogKind, ScreenshotFormat, WebPreviewHandoff, WebPreviewPickedElement, WebPreviewRect,
     WebPreviewState, WebPreviewViewport, format_preview_error_line, format_preview_errors_draft,
     format_preview_selection_draft, normalize_preview_url, sanitize_preview_text,
+    sanitize_preview_url_for_prompt,
 };
 
 use crate::preview::codec::{crop_rgba, encode_jpeg, encode_png};
@@ -81,6 +82,7 @@ pub struct WebPreviewManager {
     active_project_key: String,
     project_scope_pinned: bool,
     last_active_by_project: HashMap<String, String>,
+    persistent_projects: HashSet<String>,
     process: Option<BrowserEngineProcess>,
     waker: Option<WakeCallback>,
     pending_dom: HashMap<String, (String, bool, Option<serde_json::Value>, Option<String>)>,
@@ -124,6 +126,7 @@ impl WebPreviewManager {
             active_project_key: GENERAL_WORKSPACE_KEY.to_string(),
             project_scope_pinned: false,
             last_active_by_project: HashMap::new(),
+            persistent_projects: HashSet::new(),
             process: None,
             waker: None,
             pending_dom: HashMap::new(),
@@ -305,6 +308,18 @@ impl WebPreviewManager {
         }
     }
 
+    pub fn set_persistent_projects(&mut self, projects: impl IntoIterator<Item = String>) {
+        self.persistent_projects = projects.into_iter().collect();
+    }
+
+    pub fn set_project_persistent(&mut self, project_id: &str, persistent: bool) {
+        if persistent {
+            self.persistent_projects.insert(project_id.to_string());
+        } else {
+            self.persistent_projects.remove(project_id);
+        }
+    }
+
     pub fn open_preview(&mut self, project_id: &str, raw_url: &str) -> Result<String, String> {
         if self.sessions.len() >= MAX_OPEN_PREVIEWS {
             return Err(format!(
@@ -317,11 +332,12 @@ impl WebPreviewManager {
         self.ensure_sidecar()?;
 
         let viewport = WebPreviewViewport::Desktop;
+        let persistent = self.persistent_projects.contains(project_id);
         self.send_cmd(&BrowserEngineCommand::CreateSession {
             preview_id: preview_id.clone(),
             project_id: project_id.to_string(),
             viewport,
-            persistent: false,
+            persistent,
         })?;
         if self.canvas_span[0] >= 100.0 && self.canvas_span[1] >= 100.0 {
             let w = (self.canvas_span[0].round() as u32).clamp(320, 3840);
@@ -356,7 +372,7 @@ impl WebPreviewManager {
                 can_go_forward: false,
                 viewport,
                 inspect: false,
-                persistent: false,
+                persistent,
                 error_count: 0,
                 handoff: None,
             },
@@ -749,13 +765,23 @@ impl WebPreviewManager {
                 }
             };
             let proj_remaining = self.session_indices_for_project(&removed_project);
-            if let Some(&last_idx) = proj_remaining.last() {
-                self.last_active_by_project.insert(
-                    removed_project,
-                    self.sessions[last_idx].state.preview_id.clone(),
-                );
-            } else {
+            if proj_remaining.is_empty() {
                 self.last_active_by_project.remove(&removed_project);
+            } else {
+                let remembered_still_present = self
+                    .last_active_by_project
+                    .get(&removed_project)
+                    .is_some_and(|id| {
+                        proj_remaining
+                            .iter()
+                            .any(|&i| self.sessions[i].state.preview_id == *id)
+                    });
+                if !remembered_still_present && let Some(&last_idx) = proj_remaining.last() {
+                    self.last_active_by_project.insert(
+                        removed_project,
+                        self.sessions[last_idx].state.preview_id.clone(),
+                    );
+                }
             }
             if let Some(cur) = self.active_session() {
                 self.last_active_by_project.insert(
@@ -1104,19 +1130,55 @@ impl WebPreviewManager {
                 preview_id,
                 project_id,
                 clear_errors,
+                new_tab,
             } => {
                 let explicit_project = project_id.as_deref().or(project_scope);
-                let target_id = if let Some(id) = preview_id
-                    && self
-                        .session_by_id(&id)
-                        .is_some_and(|s| explicit_project.is_none_or(|p| s.state.project_id == p))
-                {
+                let target_project = explicit_project.unwrap_or("default");
+                if new_tab && preview_id.is_some() {
+                    return PreviewAgentResponse::err("preview_id and new_tab cannot both be set");
+                }
+                let target_id = if let Some(id) = preview_id {
+                    let Some(session) = self.session_by_id(&id) else {
+                        return PreviewAgentResponse::err(format!("Preview not found: {id}"));
+                    };
+                    if explicit_project.is_some_and(|p| session.state.project_id != p) {
+                        return PreviewAgentResponse::err(format!(
+                            "Preview {id} belongs to another project"
+                        ));
+                    }
+                    if session.state.handoff.is_some() {
+                        return PreviewAgentResponse::err(format!(
+                            "Preview {id} has an active user handoff; wait for it to finish or pass new_tab: true"
+                        ));
+                    }
+                    let session_project = session.state.project_id.clone();
                     if let Err(err) = self.navigate(&id, &url) {
                         return PreviewAgentResponse::err(err);
                     }
+                    self.focus_session_for_project(&id, &session_project);
                     id
+                } else if !new_tab
+                    && let Some(reuse_id) = self.find_reusable_tab_for_project(target_project)
+                {
+                    if self
+                        .session_by_id(&reuse_id)
+                        .is_some_and(|s| s.state.inspect)
+                    {
+                        let _ = self.set_inspect(&reuse_id, false);
+                    }
+                    if let Some(session) = self.session_mut(&reuse_id) {
+                        session.errors.clear();
+                        session.state.error_count = 0;
+                        session.console_logs.clear();
+                        session.network_logs.clear();
+                    }
+                    if let Err(err) = self.navigate(&reuse_id, &url) {
+                        return PreviewAgentResponse::err(err);
+                    }
+                    self.focus_session_for_project(&reuse_id, target_project);
+                    reuse_id
                 } else {
-                    match self.open_preview(explicit_project.unwrap_or("default"), &url) {
+                    match self.open_preview(target_project, &url) {
                         Ok(id) => id,
                         Err(err) => return PreviewAgentResponse::err(err),
                     }
@@ -1174,15 +1236,80 @@ impl WebPreviewManager {
                 self.wait_for_frame_size(&id, w, h, DEFAULT_SIDECAR_WAIT);
                 self.status_response(&id)
             }
-            PreviewAgentRequest::Close { preview_id } => {
-                let id = match self.resolve_id_for_project(preview_id.as_deref(), project_scope) {
-                    Ok(id) => id,
-                    Err(err) => return PreviewAgentResponse::err(err),
+            PreviewAgentRequest::Close { preview_id, all } => {
+                if all && preview_id.is_some() {
+                    return PreviewAgentResponse::err("preview_id and all cannot both be set");
+                }
+                if all {
+                    let target_project = project_scope
+                        .unwrap_or(&self.active_project_key)
+                        .to_string();
+                    let closable_indices: Vec<usize> = self
+                        .session_indices_for_project(&target_project)
+                        .into_iter()
+                        .filter(|&idx| self.sessions[idx].state.handoff.is_none())
+                        .collect();
+                    let mut closed_ids = Vec::with_capacity(closable_indices.len());
+                    for idx in closable_indices.into_iter().rev() {
+                        closed_ids.push(self.sessions[idx].state.preview_id.clone());
+                        self.close_preview(idx);
+                    }
+                    closed_ids.reverse();
+                    let open_tabs = self.open_tabs_json_for_project(&target_project);
+                    let primary = closed_ids.first().cloned().unwrap_or_default();
+                    return PreviewAgentResponse {
+                        ok: true,
+                        preview_id: (!primary.is_empty()).then_some(primary),
+                        data: Some(serde_json::json!({
+                            "closed": !closed_ids.is_empty(),
+                            "closedIds": closed_ids,
+                            "openTabs": open_tabs,
+                        })),
+                        error: None,
+                    };
+                }
+                let id = match preview_id.as_deref() {
+                    Some(explicit) if !explicit.trim().is_empty() => {
+                        match self.resolve_id_for_project(Some(explicit), project_scope) {
+                            Ok(id) => id,
+                            Err(err) => return PreviewAgentResponse::err(err),
+                        }
+                    }
+                    _ => {
+                        let target_project = project_scope.unwrap_or(&self.active_project_key);
+                        if let Some(reusable) = self.find_reusable_tab_for_project(target_project) {
+                            reusable
+                        } else if !self.session_indices_for_project(target_project).is_empty() {
+                            return PreviewAgentResponse::err(
+                                "Only preview tab(s) with active user handoff remain; pass preview_id explicitly to cancel/close one",
+                            );
+                        } else {
+                            return PreviewAgentResponse::err(
+                                "No active Web Preview session for this project",
+                            );
+                        }
+                    }
                 };
+                let closed_project = self
+                    .session_by_id(&id)
+                    .map(|s| s.state.project_id.clone())
+                    .unwrap_or_else(|| {
+                        project_scope
+                            .unwrap_or(&self.active_project_key)
+                            .to_string()
+                    });
                 if let Some(idx) = self.sessions.iter().position(|s| s.state.preview_id == id) {
                     self.close_preview(idx);
                 }
-                PreviewAgentResponse::ok(id, serde_json::json!({ "closed": true }))
+                let open_tabs = self.open_tabs_json_for_project(&closed_project);
+                PreviewAgentResponse::ok(
+                    id.clone(),
+                    serde_json::json!({
+                        "closed": true,
+                        "closedIds": [id],
+                        "openTabs": open_tabs,
+                    }),
+                )
             }
             PreviewAgentRequest::Screenshot {
                 selector,
@@ -1566,6 +1693,26 @@ impl WebPreviewManager {
         }
     }
 
+    pub fn open_tabs_json_for_project(&self, project_id: &str) -> Vec<serde_json::Value> {
+        let active_for_proj = self
+            .last_active_by_project
+            .get(project_id)
+            .map(String::as_str);
+        self.sessions
+            .iter()
+            .filter(|sess| sess.state.project_id == project_id)
+            .map(|sess| {
+                serde_json::json!({
+                    "previewId": sess.state.preview_id,
+                    "url": sanitize_preview_url_for_prompt(&sess.state.url),
+                    "title": sanitize_preview_text(&sess.state.title, 160),
+                    "active": active_for_proj == Some(sess.state.preview_id.as_str()),
+                    "handoff": sess.state.handoff.is_some(),
+                })
+            })
+            .collect()
+    }
+
     fn status_response(&self, preview_id: &str) -> PreviewAgentResponse {
         let Some(s) = self.session_by_id(preview_id) else {
             return PreviewAgentResponse::err("Preview not found");
@@ -1574,19 +1721,21 @@ impl WebPreviewManager {
             .frame
             .as_ref()
             .map_or_else(|| s.state.viewport.dimensions(), |f| (f.width, f.height));
+        let open_tabs = self.open_tabs_json_for_project(&s.state.project_id);
         PreviewAgentResponse::ok(
             preview_id,
             serde_json::json!({
                 "previewId": s.state.preview_id,
                 "projectId": s.state.project_id,
-                "url": s.state.url,
-                "title": s.state.title,
+                "url": sanitize_preview_url_for_prompt(&s.state.url),
+                "title": sanitize_preview_text(&s.state.title, 200),
                 "loading": s.state.loading,
                 "canGoBack": s.state.can_go_back,
                 "canGoForward": s.state.can_go_forward,
                 "viewport": s.state.viewport,
                 "bounds": { "width": w, "height": h },
                 "errors": s.errors,
+                "openTabs": open_tabs,
             }),
         )
     }
@@ -1822,6 +1971,37 @@ impl WebPreviewManager {
                     s.awaiting_nav_frame = false;
                 }
             }
+        }
+    }
+
+    fn find_reusable_tab_for_project(&self, project_id: &str) -> Option<String> {
+        if let Some(remembered) = self.last_active_by_project.get(project_id)
+            && self
+                .session_by_id(remembered)
+                .is_some_and(|s| s.state.project_id == project_id && s.state.handoff.is_none())
+        {
+            return Some(remembered.clone());
+        }
+        self.session_indices_for_project(project_id)
+            .into_iter()
+            .rev()
+            .find_map(|idx| {
+                let s = &self.sessions[idx];
+                s.state
+                    .handoff
+                    .is_none()
+                    .then(|| s.state.preview_id.clone())
+            })
+    }
+
+    fn focus_session_for_project(&mut self, preview_id: &str, project_id: &str) {
+        self.last_active_by_project
+            .insert(project_id.to_string(), preview_id.to_string());
+        if self.active_project_key == project_id {
+            self.active = self
+                .sessions
+                .iter()
+                .position(|s| s.state.preview_id == preview_id);
         }
     }
 

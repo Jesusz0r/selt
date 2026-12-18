@@ -300,6 +300,7 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
                 model: Some("openai/gpt-5.4".into()),
                 thinking_level: Some("medium".into()),
                 usage: Some("tokens 12.4k in/1.8k out · cache last 94% · context ~24.2k/272k 9% · last $0.0042".into()),
+                permissions: None,
             },
         });
     });
@@ -316,6 +317,116 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("status-usage").is_some());
+
+    // Long status messages must truncate/clip inside the left cluster and never overlap session usage.
+    rt.update(|s, _| {
+        s.status_message = Some(format!(
+            "Approved subagent bg-1 command: git ls-files {}",
+            "services/fiscal-engine/application/treasury/very/long/path/".repeat(4)
+        ));
+    });
+    // Advance clock past layout transition spring so settled rects are verified.
+    rt.frame(1.0);
+    rt.frame(2.0);
+    let left_rect = rt.presented("status-left").expect("status-left").0;
+    let msg_rect = rt.presented("status-message").expect("status-message").0;
+    let usage_rect = rt.presented("status-usage").expect("status-usage").0;
+    let state_rect = rt.presented("status-state").expect("status-state").0;
+    assert!(
+        left_rect[0] + left_rect[2] <= usage_rect[0],
+        "status-left right ({}) overlapped status-usage left ({})",
+        left_rect[0] + left_rect[2],
+        usage_rect[0]
+    );
+    assert!(
+        msg_rect[0] + msg_rect[2] <= usage_rect[0],
+        "status-message right ({}) overlapped status-usage left ({})",
+        msg_rect[0] + msg_rect[2],
+        usage_rect[0]
+    );
+    assert!(
+        usage_rect[0] + usage_rect[2] <= state_rect[0],
+        "status-usage right ({}) overlapped status-state left ({})",
+        usage_rect[0] + usage_rect[2],
+        state_rect[0]
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn status_bar_stays_non_overlapping_at_narrow_960px_with_full_usage_and_long_message() {
+    let data_dir = temp_dir("status-bar-narrow-data");
+    let proj_dir = temp_dir("status-bar-narrow-proj");
+    fs::write(proj_dir.join("README.md"), "# narrow status bar\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let tid = state.terminals.spawn_shell(proj_dir.clone()).unwrap();
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+        tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+            session_id: None,
+            session_file: None,
+        };
+    }
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettings {
+            model: Some("openai/gpt-5.4".into()),
+            thinking_level: Some("medium".into()),
+            usage: Some(
+                "tokens 1.9M in/45.6k out · cache last 98% · recent10 92% · session 94% · context ~118.4k/272k 44% · last $0.0769 · session $3.01 · summary 2 · flips 1".into(),
+            ),
+            permissions: None,
+        },
+    });
+    state.status_message = Some(format!(
+        "Approved subagent bg-1 command: git ls-files {}",
+        "services/fiscal-engine/application/treasury/".repeat(4)
+    ));
+
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::view,
+        (960.0, 600.0),
+        rune::Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(1.0);
+    rt.frame(2.0);
+
+    let left_rect = rt.presented("status-left").expect("status-left").0;
+    let msg_rect = rt.presented("status-message").expect("status-message").0;
+    let usage_rect = rt.presented("status-usage").expect("status-usage").0;
+    let state_rect = rt.presented("status-state").expect("status-state").0;
+
+    assert!(
+        left_rect[2] >= 180.0,
+        "status-left collapsed below min_w=180 at 960px (width={})",
+        left_rect[2]
+    );
+    assert!(
+        msg_rect[0] + msg_rect[2] <= usage_rect[0],
+        "status-message right ({}) overlapped status-usage left ({})",
+        msg_rect[0] + msg_rect[2],
+        usage_rect[0]
+    );
+    assert!(
+        usage_rect[0] + usage_rect[2] <= state_rect[0],
+        "status-usage right ({}) overlapped status-state left ({})",
+        usage_rect[0] + usage_rect[2],
+        state_rect[0]
+    );
+    assert!(
+        state_rect[0] + state_rect[2] <= 960.0,
+        "status-state right ({}) overflowed 960px viewport",
+        state_rect[0] + state_rect[2]
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

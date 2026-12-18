@@ -65,6 +65,7 @@ pub(crate) enum PendingUnsavedAction {
     AllTabs,
     Project { index: usize },
     Window,
+    UpdateRestart,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -487,13 +488,21 @@ impl AppState {
     }
 
     pub(crate) fn prompt_unsaved_window_close_if_dirty(&mut self) -> bool {
+        self.prompt_unsaved_all_projects_if_dirty(PendingUnsavedAction::Window)
+    }
+
+    pub(crate) fn prompt_unsaved_for_update_if_dirty(&mut self) -> bool {
+        self.prompt_unsaved_all_projects_if_dirty(PendingUnsavedAction::UpdateRestart)
+    }
+
+    fn prompt_unsaved_all_projects_if_dirty(&mut self, action: PendingUnsavedAction) -> bool {
         let mut dirty = self.editor.dirty_paths();
         for ed in self.project_editors.values() {
             dirty.extend(ed.dirty_paths());
         }
         if !dirty.is_empty() {
             self.pending_unsaved = Some(PendingUnsavedPrompt {
-                action: PendingUnsavedAction::Window,
+                action,
                 dirty_paths: dirty,
                 project_index: self.workspace.active_index(),
             });
@@ -529,7 +538,9 @@ impl AppState {
         if save {
             let ok = match prompt.action {
                 PendingUnsavedAction::Project { index } => self.save_project_dirty(index),
-                PendingUnsavedAction::Window => self.save_all_projects_dirty(),
+                PendingUnsavedAction::Window | PendingUnsavedAction::UpdateRestart => {
+                    self.save_all_projects_dirty()
+                }
                 _ => self.save_specific_dirty_paths(&prompt.dirty_paths),
             };
             if !ok {
@@ -558,6 +569,9 @@ impl AppState {
                 let _ = self.flush_pending_drafts(true);
                 self.save_layout_prefs();
                 tx.quit();
+            }
+            PendingUnsavedAction::UpdateRestart => {
+                self.finish_install_app_update(tx, !save);
             }
         }
     }
@@ -669,7 +683,7 @@ impl AppState {
         true
     }
 
-    fn clear_all_discarded_drafts(&mut self) {
+    pub(crate) fn clear_all_discarded_drafts(&mut self) {
         self.pending_draft_writes.clear();
         let active_key = self.editor_project_key.clone();
         for rel in self.editor.dirty_paths() {
@@ -833,6 +847,14 @@ pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Optio
         .collect::<Vec<_>>()
         .join(", ");
 
+    let body = if prompt.action == PendingUnsavedAction::UpdateRestart {
+        format!(
+            "Save or discard your changes before restarting Selt to apply the update ({preview})."
+        )
+    } else {
+        format!("Your changes will be lost if you don't save them ({preview}).")
+    };
+
     let card = col()
         .key("unsaved-confirm-modal")
         .role("dialog")
@@ -844,13 +866,7 @@ pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Optio
         .fill(p.bg_panel)
         .border(1.0, p.border)
         .child(text(title).font(TextStyle::new(13.5, 600.0)).color(p.text))
-        .child(
-            text(format!(
-                "Your changes will be lost if you don't save them ({preview})."
-            ))
-            .font(type_::BODY)
-            .color(p.text_dim),
-        )
+        .child(text(body).font(type_::BODY).color(p.text_dim))
         .child(
             row()
                 .w_full()

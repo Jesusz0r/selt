@@ -392,6 +392,7 @@ fn agent_settings_sidecar_remembers_recent_model_and_default_effort() {
             model: Some("openai-codex/gpt-6.3-astra".into()),
             thinking_level: Some("high".into()),
             usage: None,
+            permissions: None,
         },
     };
     state.handle_sidecar_workflow_event(&ev);

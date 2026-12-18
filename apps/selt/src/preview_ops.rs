@@ -87,17 +87,6 @@ impl AppState {
         need_rebuild
     }
 
-    fn apply_saved_preview_persistence(&mut self, project_id: &str, preview_id: &str) {
-        if self
-            .prefs
-            .preview_persist_projects
-            .iter()
-            .any(|p| p == project_id)
-        {
-            let _ = self.previews.set_persistent(preview_id, true);
-        }
-    }
-
     pub(crate) fn guard_preview_busy(&mut self) -> bool {
         if self.bg_preview_rpc.is_busy() {
             let msg = "Web Preview is busy running an agent action; try again in a moment";
@@ -125,10 +114,7 @@ impl AppState {
         };
         match res {
             Err(err) => self.status_message = Some(err),
-            Ok(new_id) => {
-                if let Some(id) = new_id {
-                    self.apply_saved_preview_persistence(&project_id, &id);
-                }
+            Ok(_) => {
                 self.terminal_fullscreen = false;
                 self.set_right_pane(RightPane::Preview);
                 self.active_pane = ActivePane::Preview;
@@ -143,8 +129,7 @@ impl AppState {
         }
         let project_id = self.active_project_key();
         match self.previews.open_preview(&project_id, raw_url) {
-            Ok(id) => {
-                self.apply_saved_preview_persistence(&project_id, &id);
+            Ok(_) => {
                 self.terminal_fullscreen = false;
                 self.set_right_pane(RightPane::Preview);
                 self.active_pane = ActivePane::Preview;
@@ -292,6 +277,38 @@ impl AppState {
     ) {
         let active_project = self.active_project_key();
         if resp.ok {
+            if is_close {
+                let mut closed_ids: Vec<String> = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("closedIds"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if closed_ids.is_empty()
+                    && let Some(closed_id) = resp.preview_id.as_ref()
+                {
+                    closed_ids.push(closed_id.clone());
+                }
+                let open_tabs = self.previews.open_tabs_json_for_project(target_project);
+                for closed_id in closed_ids {
+                    if let Some(waiters) = self.pending_cli_handoffs.remove(&closed_id) {
+                        for tx in waiters {
+                            let _ = tx.send(CliControlResponse::ok_data(serde_json::json!({
+                                "previewId": closed_id,
+                                "decision": "cancel",
+                                "reason": "preview tab closed",
+                                "openTabs": open_tabs,
+                            })));
+                        }
+                    }
+                }
+            }
             if target_project == active_project {
                 if is_close {
                     if self.previews.visible_session_indices().is_empty() {

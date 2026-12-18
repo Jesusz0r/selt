@@ -9,6 +9,7 @@ use rune::{ColorScheme, Pixels, TextEdit, Tx, Waker};
 use selt_editor::kit::{MediaKind, classify_media};
 use selt_editor::model::{EditorContent, EditorDiagnostic};
 use selt_editor::tabs::EditorState;
+use selt_runtime::app_update::{AppUpdateConfig, AppUpdateManager, AppUpdateState};
 use selt_runtime::cli_server::{CliControlResponse, CliControlServer};
 use selt_runtime::commit_message::CommitMessageDraft;
 use selt_runtime::drafts::DraftStore;
@@ -202,6 +203,10 @@ pub(crate) struct AppState {
     pub(crate) active_pane: ActivePane,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) terminal_chooser: TerminalChooserState,
+    pub(crate) app_updater: AppUpdateManager,
+    pub(crate) app_update_state: AppUpdateState,
+    pub(crate) notified_update_ready_version: Option<String>,
+    pub(crate) manual_update_check_pending: bool,
     pub(crate) window_span: [f32; 2],
     pub(crate) status_message: Option<String>,
 }
@@ -222,6 +227,11 @@ impl AppState {
             .unwrap_or_else(|| data_dir.join("events"));
         let mut previews = WebPreviewManager::new(Some(data_dir.join("preview-shots")));
         previews.set_active_project(GENERAL_WORKSPACE_KEY);
+        let app_updater = AppUpdateManager::new(AppUpdateConfig::production(
+            env!("CARGO_PKG_VERSION"),
+            data_dir.clone(),
+        ));
+        let app_update_state = app_updater.state();
         let mut state = Self {
             prefs,
             workspace,
@@ -318,6 +328,10 @@ impl AppState {
             active_pane: ActivePane::Terminal,
             context_menu: None,
             terminal_chooser: TerminalChooserState::default(),
+            app_updater,
+            app_update_state,
+            notified_update_ready_version: None,
+            manual_update_check_pending: false,
             window_span: [1440.0, 900.0],
             status_message: None,
         };
@@ -403,6 +417,7 @@ impl AppState {
         self.editor.set_waker(wake.clone());
         self.previews.set_waker(wake.clone());
         self.verify.set_waker(wake.clone());
+        self.app_updater.set_waker(wake.clone());
         self.terminals.set_waker(wake);
         self.apply_prefs_to_components();
         self.sync_watcher_roots();
@@ -424,6 +439,9 @@ impl AppState {
                 self.refresh_companion_status();
                 self.toggle_companion_server();
             }
+            if !cfg!(test) {
+                self.app_updater.start();
+            }
         }
     }
 
@@ -436,6 +454,8 @@ impl AppState {
             .set_font_family(self.prefs.font_family.clone());
         self.terminals.set_font_size(self.prefs.terminal_font_size);
         self.terminals.set_theme_id(self.prefs.theme);
+        self.previews
+            .set_persistent_projects(self.prefs.preview_persist_projects.iter().cloned());
     }
 
     pub(crate) fn persist_preferences_if_healthy(&mut self) {
@@ -955,6 +975,7 @@ impl AppState {
             changed = true;
         }
         changed |= self.poll_block_f_workflows();
+        changed |= self.poll_app_update();
         changed |= self.flush_pending_drafts(false);
         changed |= self.step_timeline_replay();
         if let Some(rx) = &self.commit_draft_rx

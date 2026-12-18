@@ -453,6 +453,8 @@ pub enum PreviewAgentRequest {
         project_id: Option<String>,
         #[serde(default)]
         clear_errors: bool,
+        #[serde(default)]
+        new_tab: bool,
     },
     Reload {
         preview_id: Option<String>,
@@ -476,6 +478,8 @@ pub enum PreviewAgentRequest {
     },
     Close {
         preview_id: Option<String>,
+        #[serde(default)]
+        all: bool,
     },
     Snapshot {
         #[serde(default)]

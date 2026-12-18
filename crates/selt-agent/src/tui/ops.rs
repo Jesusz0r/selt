@@ -354,6 +354,7 @@ pub fn apply_resume_session(app: &mut TuiApp, bundle: &SessionBundle, stamp_ms: 
                 ),
                 false,
             );
+            app.scroll_to_bottom();
         }
         Err(err) => {
             let _ = bundle.quarantine_bad(stamp_ms);
@@ -361,6 +362,7 @@ pub fn apply_resume_session(app: &mut TuiApp, bundle: &SessionBundle, stamp_ms: 
                 format!("Replay failed ({err}); quarantined bad bundle."),
                 true,
             );
+            app.scroll_to_bottom();
         }
     }
 }

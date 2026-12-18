@@ -67,6 +67,8 @@ fn render_hunk_card(
     let card = col()
         .key(format!("review-hunk-{idx}"))
         .w_full()
+        .min_w(0.0)
+        .clip_x()
         .radius(radius::MD)
         .fill(p.bg_panel)
         .border(
@@ -114,7 +116,7 @@ fn render_hunk_card(
     let body = if side_by_side {
         render_side_by_side_body(idx, h, base_lines, cur_lines, mono, p)
     } else {
-        render_unified_body(h, base_lines, cur_lines, mono, p)
+        render_unified_body(idx, h, base_lines, cur_lines, mono, p)
     };
     card.child(body)
 }
@@ -155,6 +157,7 @@ fn context_ranges(h: &ReviewHunkView, base_len: usize, cur_len: usize) -> (LineP
 }
 
 fn render_unified_body(
+    idx: usize,
     h: &ReviewHunkView,
     base_lines: &[&str],
     cur_lines: &[&str],
@@ -211,7 +214,11 @@ fn render_unified_body(
             p,
         ));
     }
-    lines_col
+    el().key(format!("review-hunk-scroll-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .scroll_x()
+        .child(lines_col)
 }
 
 fn unified_line(
@@ -230,11 +237,15 @@ fn unified_line(
         .map(|n| format!("{n:>4}"))
         .unwrap_or_else(|| "    ".into());
     row()
-        .w_full()
         .gap(6.0)
-        .child(text(old_s).font(mono).color(p.text_dim))
-        .child(text(new_s).font(mono).color(p.text_dim))
-        .child(text(format!("{prefix} {content}")).font(mono).color(tint))
+        .child(text(old_s).font(mono).color(p.text_dim).shrink_by(0.0))
+        .child(text(new_s).font(mono).color(p.text_dim).shrink_by(0.0))
+        .child(
+            text(format!("{prefix} {content}"))
+                .font(mono)
+                .color(tint)
+                .shrink_by(0.0),
+        )
 }
 
 fn render_side_by_side_body(
@@ -246,8 +257,8 @@ fn render_side_by_side_body(
     p: SeltPalette,
 ) -> El {
     let (before, after) = context_ranges(h, base_lines.len(), cur_lines.len());
-    let mut left_col = col().grow(1.0).min_w(0.0).gap(2.0);
-    let mut right_col = col().grow(1.0).min_w(0.0).gap(2.0);
+    let mut left_col = col().w_full().gap(2.0);
+    let mut right_col = col().w_full().gap(2.0);
 
     for (bo, bm) in before {
         let l = base_lines.get(bo).copied().unwrap_or("");
@@ -302,11 +313,28 @@ fn render_side_by_side_body(
     row()
         .key(format!("review-hunk-split-{idx}"))
         .w_full()
+        .min_w(0.0)
         .padding(space::S2)
         .gap(8.0)
-        .child(left_col)
-        .child(el().w(1.0).h_full().fill(p.border))
-        .child(right_col)
+        .child(
+            el().key(format!("review-hunk-split-left-{idx}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .scroll_x()
+                .child(left_col),
+        )
+        .child(
+            el().key(format!("review-hunk-split-divider-{idx}"))
+                .w(1.0)
+                .fill(p.border),
+        )
+        .child(
+            el().key(format!("review-hunk-split-right-{idx}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .scroll_x()
+                .child(right_col),
+        )
 }
 
 fn split_cell(
@@ -321,21 +349,21 @@ fn split_cell(
         .map(|n| format!("{n:>4}"))
         .unwrap_or_else(|| "    ".into());
     row()
-        .w_full()
-        .min_w(0.0)
         .gap(6.0)
-        .child(text(ln_s).font(mono).color(p.text_dim))
+        .child(text(ln_s).font(mono).color(p.text_dim).shrink_by(0.0))
         .child(
             text(format!("{prefix} {content}"))
                 .font(mono)
                 .color(tint)
-                .truncate(),
+                .shrink_by(0.0),
         )
 }
 
 pub(crate) fn render_snapshot_pane(
     snap: &SnapshotPreview,
+    scroll_x: f32,
     scroll_y: f32,
+    viewport_w: f32,
     viewport_h: f32,
     mono: TextStyle,
     p: SeltPalette,
@@ -427,9 +455,13 @@ pub(crate) fn render_snapshot_pane(
 
     let total_lines = snap.lines.len();
     let total_height = (total_lines as f32) * SNAPSHOT_ROW_PITCH + space::S3 * 2.0;
+    let vp_w = if viewport_w <= 0.0 { 400.0 } else { viewport_w };
     let vp_h = if viewport_h <= 0.0 { 240.0 } else { viewport_h };
     let max_scroll = (total_height - vp_h).max(0.0);
     let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
+    let content_w = space::S3 * 2.0 + 48.0 + (snap.max_line_chars as f32) * 7.4;
+    let max_scroll_x = (content_w - vp_w).max(0.0);
+    let clamped_scroll_x = scroll_x.clamp(0.0, max_scroll_x);
     let start_idx = ((clamped_scroll.saturating_sub_f32(space::S3) / SNAPSHOT_ROW_PITCH).floor()
         as usize)
         .saturating_sub(SNAPSHOT_OVERSCAN_LINES);
@@ -439,22 +471,25 @@ pub(crate) fn render_snapshot_pane(
     let top_offset = space::S3 + (start_idx as f32) * SNAPSHOT_ROW_PITCH - clamped_scroll;
 
     let mut visible_col = col()
-        .w_full()
         .px(space::S3)
         .gap(SNAPSHOT_LINE_GAP)
-        .absolute(0.0, top_offset);
+        .absolute(-clamped_scroll_x, top_offset);
 
     for idx in start_idx..end_idx {
         let line = &snap.lines[idx];
         visible_col = visible_col.child(
             row()
                 .key(format!("snapshot-line-{idx}"))
-                .w_full()
                 .h(SNAPSHOT_LINE_HEIGHT)
                 .center_y()
                 .gap(10.0)
-                .child(text(format!("{:>4}", idx + 1)).font(mono).color(p.text_dim))
-                .child(text(line.clone()).font(mono).color(p.text)),
+                .child(
+                    text(format!("{:>4}", idx + 1))
+                        .font(mono)
+                        .color(p.text_dim)
+                        .shrink_by(0.0),
+                )
+                .child(text(line.clone()).font(mono).color(p.text).shrink_by(0.0)),
         );
     }
 
@@ -465,19 +500,32 @@ pub(crate) fn render_snapshot_pane(
         .min_h(0.0)
         .clip_rounded(0.0)
         .on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
+            let mut changed = false;
+            if (s.review_ui.snapshot_viewport_w - rect[2]).abs() >= 2.0 {
+                s.review_ui.snapshot_viewport_w = rect[2];
+                changed = true;
+            }
             if (s.review_ui.snapshot_viewport_h - rect[3]).abs() >= 2.0 {
                 s.review_ui.snapshot_viewport_h = rect[3];
-            } else {
+                changed = true;
+            }
+            if !changed {
                 tx.live_only();
             }
         })
         .on_wheel(move |s: &mut AppState, ev, _| {
-            if max_scroll <= 0.0 || ev.dy.abs() < 0.01 {
-                return false;
+            let mut handled = false;
+            if max_scroll > 0.0 && ev.dy.abs() >= 0.01 {
+                s.review_ui.snapshot_scroll_y =
+                    (s.review_ui.snapshot_scroll_y - ev.dy).clamp(0.0, max_scroll);
+                handled = true;
             }
-            s.review_ui.snapshot_scroll_y =
-                (s.review_ui.snapshot_scroll_y - ev.dy).clamp(0.0, max_scroll);
-            true
+            if max_scroll_x > 0.0 && ev.dx.abs() >= 0.01 {
+                s.review_ui.snapshot_scroll_x =
+                    (s.review_ui.snapshot_scroll_x - ev.dx).clamp(0.0, max_scroll_x);
+                handled = true;
+            }
+            handled
         })
         .child(visible_col);
 
@@ -498,6 +546,7 @@ pub(crate) fn render_snapshot_pane(
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
+        .clip_x()
         .radius(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)

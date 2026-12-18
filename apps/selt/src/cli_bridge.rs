@@ -160,6 +160,11 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
             preview_id,
             project_id: Some(project_id.to_string()),
             clear_errors,
+            new_tab: cmd
+                .get("newTab")
+                .or_else(|| cmd.get("new_tab"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         "reload" => PreviewAgentRequest::Reload {
             preview_id,
@@ -180,7 +185,10 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
                 .ok_or_else(|| "invalid viewport".to_string())?,
             preview_id,
         },
-        "close" => PreviewAgentRequest::Close { preview_id },
+        "close" => PreviewAgentRequest::Close {
+            preview_id,
+            all: cmd.get("all").and_then(Value::as_bool).unwrap_or(false),
+        },
         "snapshot" => PreviewAgentRequest::Snapshot {
             interactive: cmd
                 .get("interactive")
@@ -330,6 +338,11 @@ impl AppState {
         preview_id: &str,
         decision: HandoffDecision,
     ) {
+        let proj_id = self
+            .previews
+            .session_by_id(preview_id)
+            .map(|s| s.state.project_id.clone())
+            .unwrap_or_else(|| self.active_project_key());
         if let Err(err) = self.previews.resolve_handoff(preview_id, decision) {
             self.status_message = Some(err);
         }
@@ -338,11 +351,13 @@ impl AppState {
                 HandoffDecision::Continue => "continue",
                 HandoffDecision::Cancel => "cancel",
             };
+            let open_tabs = self.previews.open_tabs_json_for_project(&proj_id);
             for tx in waiters {
-                let _ = tx.send(CliControlResponse::ok_msg(
-                    format!("Handoff resolved: {label}"),
-                    Some(json!({ "previewId": preview_id, "decision": label })),
-                ));
+                let _ = tx.send(CliControlResponse::ok_data(json!({
+                    "previewId": preview_id,
+                    "decision": label,
+                    "openTabs": open_tabs,
+                })));
             }
         }
     }

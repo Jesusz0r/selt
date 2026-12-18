@@ -504,6 +504,14 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
+        command: "check-updates",
+        label: "Check for Updates",
+        category: CommandCategory::Settings,
+        description: "Check for a newer version of Selt and download it in the background",
+        default_shortcut: "",
+        scope: CommandScope::Main,
+    },
+    CommandDefinition {
         command: "open-settings",
         label: "Open settings",
         category: CommandCategory::Settings,
@@ -534,7 +542,12 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 60);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 61);
+        assert!(
+            COMMAND_DEFINITIONS
+                .iter()
+                .any(|c| c.command == "check-updates")
+        );
         assert!(
             COMMAND_DEFINITIONS
                 .iter()

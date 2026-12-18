@@ -21,6 +21,7 @@ pub(crate) struct SnapshotPreview {
     pub(crate) label: String,
     pub(crate) content: String,
     pub(crate) lines: Vec<String>,
+    pub(crate) max_line_chars: usize,
     pub(crate) state_id: Option<String>,
 }
 
@@ -33,7 +34,8 @@ impl SnapshotPreview {
         content: String,
         state_id: Option<String>,
     ) -> Self {
-        let lines = content.lines().map(ToString::to_string).collect();
+        let lines: Vec<String> = content.lines().map(ToString::to_string).collect();
+        let max_line_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
         Self {
             terminal_id,
             seq,
@@ -41,6 +43,7 @@ impl SnapshotPreview {
             label,
             content,
             lines,
+            max_line_chars,
             state_id,
         }
     }
@@ -329,6 +332,7 @@ impl AppState {
             self.set_right_pane(RightPane::Review);
             self.review_ui.terminal_id = Some(terminal_id.to_string());
             self.review_ui.snapshot_scroll_y = 0.0;
+            self.review_ui.snapshot_scroll_x = 0.0;
             self.review_ui.snapshot_view = Some(SnapshotPreview::new(
                 terminal_id.to_string(),
                 seq,
@@ -343,6 +347,7 @@ impl AppState {
             if self.review_ui.snapshot_view.is_some() {
                 self.review_ui.snapshot_view = None;
                 self.review_ui.snapshot_scroll_y = 0.0;
+                self.review_ui.snapshot_scroll_x = 0.0;
                 if self.right_pane == RightPane::Review {
                     self.close_right_pane_completely();
                 }

@@ -679,6 +679,7 @@ pub fn execute_slash_command(
                     app.single_turn_plan = false;
                     crate::tools::fs_tools::clear_injected_path_rules(None, Some(project_root));
                     app.push_system("(session cleared)", false);
+                    app.scroll_to_bottom();
                     SlashOutcome::ClearSession
                 }
                 Err(e) => {

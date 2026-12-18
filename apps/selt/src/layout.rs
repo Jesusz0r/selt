@@ -114,7 +114,13 @@ fn restore_btn(
 
 pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> El {
     let mono = TextStyle::new(11.0, 400.0).mono();
-    let mut left = row().grow(1.0).min_w(0.0).center_y().gap(6.0);
+    let mut left = row()
+        .key("status-left")
+        .grow(1.0)
+        .min_w(180.0)
+        .clip_x()
+        .center_y()
+        .gap(6.0);
 
     if state.terminal_fullscreen {
         left = left.child(restore_btn(
@@ -151,6 +157,8 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
                 .key("status-cwd")
                 .font(mono)
                 .color(p.text_dim)
+                .max_w(260.0)
+                .min_w(0.0)
                 .truncate(),
         );
     }
@@ -269,7 +277,9 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
                 .key("status-message")
                 .role("status")
                 .label(msg.to_string())
+                .grow(1.0)
                 .min_w(0.0)
+                .clip_x()
                 .h(18.0)
                 .px(6.0)
                 .center_y()
@@ -281,6 +291,8 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
                     text(msg.to_string())
                         .font(mono)
                         .color(msg_color)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .truncate()
                         .a11y_hidden(),
                 ),

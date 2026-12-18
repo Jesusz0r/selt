@@ -9,6 +9,7 @@ use rune::tok::{TextStyle, type_};
 use rune::{
     ChromeInsets, Color, Cursor, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text,
 };
+use selt_runtime::app_update::AppUpdateState;
 
 static BROWSER_ICON: Icon = Icon {
     name: "topbar-browser-preview",
@@ -33,6 +34,7 @@ pub struct TopbarHooks<S: 'static> {
     pub on_open_palette: TopbarTxHook<S>,
     pub on_toggle_attention: TopbarTxHook<S>,
     pub on_focus_attention_item: TopbarArgHook<S, (String, AttentionKind)>,
+    pub on_app_update: TopbarTxHook<S>,
     pub on_toggle_schedules: TopbarTxHook<S>,
     pub on_toggle_preview: TopbarTxHook<S>,
     pub on_toggle_editor: TopbarTxHook<S>,
@@ -54,6 +56,7 @@ pub struct TopbarProps<'a> {
     pub attention_items: &'a [AttentionEntry],
     pub attention_open: bool,
     pub settings_open: bool,
+    pub app_update: &'a AppUpdateState,
     pub omnibar_shortcut: String,
 }
 
@@ -90,6 +93,88 @@ fn icon_btn<S: 'static>(
         )
 }
 
+fn app_update_pill<S: 'static>(
+    state: &AppUpdateState,
+    p: SeltPalette,
+    on_press: TopbarTxHook<S>,
+) -> Option<El> {
+    let (glyph, label_text, a11y_label, bg, hover_bg, border, fg, glyph_fg) = match state {
+        AppUpdateState::Available { version } => (
+            "↑",
+            format!("v{version}"),
+            format!("Selt v{version} is available (downloading…)"),
+            p.bg_panel,
+            p.bg_raised,
+            p.border,
+            p.text_dim,
+            p.accent,
+        ),
+        AppUpdateState::Downloading { version, percent } => (
+            "↓",
+            format!("{percent}%"),
+            format!("Downloading Selt v{version} ({percent}%)"),
+            p.bg_panel,
+            p.bg_raised,
+            p.accent.alpha(0.55),
+            p.text,
+            p.accent,
+        ),
+        AppUpdateState::Ready { version } => (
+            "↻",
+            format!("Update v{version}"),
+            format!("Restart to install Selt v{version}"),
+            p.accent,
+            p.accent.alpha(0.86),
+            p.accent,
+            p.on_accent,
+            p.on_accent,
+        ),
+        AppUpdateState::Error { message } => (
+            "!",
+            "Update".to_string(),
+            format!("Update failed: {message}"),
+            p.yellow.alpha(0.14),
+            p.yellow.alpha(0.24),
+            p.yellow,
+            p.yellow,
+            p.yellow,
+        ),
+        AppUpdateState::Disabled | AppUpdateState::Current | AppUpdateState::Checking => {
+            return None;
+        }
+    };
+
+    Some(
+        row()
+            .key("topbar-app-update-pill")
+            .role("button")
+            .label(a11y_label)
+            .focusable(true)
+            .h(28.0)
+            .px(10.0)
+            .center_y()
+            .gap(6.0)
+            .radius(999.0)
+            .cursor(Cursor::Pointer)
+            .fill(bg)
+            .hover(hover_bg)
+            .border(1.0, border)
+            .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
+            .child(
+                text(glyph)
+                    .font(TextStyle::new(12.0, 700.0))
+                    .color(glyph_fg)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(label_text)
+                    .font(TextStyle::new(11.5, 600.0))
+                    .color(fg)
+                    .a11y_hidden(),
+            ),
+    )
+}
+
 pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &TopbarHooks<S>) -> El {
     let mono = TextStyle::new(10.0, 500.0).mono();
 
@@ -100,11 +185,14 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .role("button")
         .label(format!("Switch project ({project_label})"))
         .focusable(true)
+        .min_w(0.0)
+        .shrink_by(1.0)
         .h(28.0)
         .px(10.0)
         .center_y()
         .gap(8.0)
         .radius(999.0)
+        .clip_x()
         .cursor(Cursor::Pointer)
         .fill(p.bg_panel)
         .hover(p.bg_raised)
@@ -159,7 +247,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .label("Search files or run command")
         .focusable(true)
         .grow(1.0)
-        .min_w(200.0)
+        .min_w(140.0)
         .max_w(420.0)
         .h(30.0)
         .px(10.0)
@@ -354,12 +442,13 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .a11y_hidden(),
         );
 
-    let right_cluster = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .center_y()
-        .justify_end()
-        .gap(8.0)
+    let mut right_cluster = row().shrink_by(0.0).center_y().justify_end().gap(8.0);
+
+    if let Some(update_pill) = app_update_pill(props.app_update, p, hooks.on_app_update.clone()) {
+        right_cluster = right_cluster.child(update_pill);
+    }
+
+    let right_cluster = right_cluster
         .child(attention_pill)
         .child(schedules_btn)
         .child(preview_btn)

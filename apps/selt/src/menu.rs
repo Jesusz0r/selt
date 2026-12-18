@@ -43,6 +43,13 @@ pub(crate) fn attach_native_menus(app: App<AppState>) -> App<AppState> {
             Some("mod+comma"),
             |s, tx| s.run_command("open-settings", tx),
         ))
+        .menu_item(cmd_item(
+            "menu-check-updates",
+            "Check for Updates…",
+            None,
+            None,
+            |s, tx| s.run_command("check-updates", tx),
+        ))
         // File menu
         .menu_item(cmd_item(
             "menu-open-folder",

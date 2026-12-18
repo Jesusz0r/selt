@@ -3,6 +3,7 @@
 use rune::tok::{TextStyle, radius, type_};
 use rune::{Align, El, col, el, row, spacer, text, text_input};
 use selt_editor::kit::{SeltPalette, code_font_family};
+use selt_runtime::app_update::AppUpdateState;
 use selt_shared::commands::{COMMAND_DEFINITIONS, CommandCategory};
 use selt_shared::permissions::{AgentPermissionMode, PermissionRuleKind};
 use selt_shared::preferences::{CODE_FONT_FAMILIES, ThemeId};
@@ -178,6 +179,101 @@ pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
                             )
                         }),
                 ),
+        )
+        .child(updates_settings_section(state, p))
+}
+
+fn updates_settings_section(state: &AppState, p: SeltPalette) -> El {
+    let summary = crate::app_update_ui::app_update_status_summary(&state.app_update_state);
+    let version = state.app_updater.current_version();
+    let action_btn = match &state.app_update_state {
+        AppUpdateState::Ready { version: next } => choice_pill(
+            "settings-update-restart".to_string(),
+            &format!("Restart to v{next}"),
+            TextStyle::new(11.5, 600.0),
+            true,
+            p,
+            |s, tx| s.request_install_app_update(tx),
+        ),
+        AppUpdateState::Checking
+        | AppUpdateState::Available { .. }
+        | AppUpdateState::Downloading { .. } => el()
+            .key("settings-update-busy")
+            .h(28.0)
+            .px(11.0)
+            .center()
+            .radius(radius::SM)
+            .fill(p.bg_raised)
+            .border(1.0, p.border)
+            .child(
+                text(match &state.app_update_state {
+                    AppUpdateState::Checking => "Checking…".to_string(),
+                    AppUpdateState::Available { .. } => "Preparing…".to_string(),
+                    AppUpdateState::Downloading { percent, .. } => {
+                        format!("Downloading {percent}%")
+                    }
+                    _ => String::new(),
+                })
+                .font(TextStyle::new(11.5, 500.0))
+                .color(p.text_dim),
+            ),
+        AppUpdateState::Disabled => el()
+            .key("settings-update-disabled")
+            .h(28.0)
+            .px(11.0)
+            .center()
+            .radius(radius::SM)
+            .fill(p.bg_raised)
+            .border(1.0, p.border)
+            .child(
+                text("Packaged only")
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(p.text_dim),
+            ),
+        AppUpdateState::Current | AppUpdateState::Error { .. } => choice_pill(
+            "settings-update-check".to_string(),
+            "Check for Updates",
+            TextStyle::new(11.5, 500.0),
+            false,
+            p,
+            |s, _| s.check_for_updates_command(),
+        ),
+    };
+
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(group_label("UPDATES", p))
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .radius(radius::MD)
+                .fill(p.bg)
+                .border(1.0, p.border)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(format!("Selt v{version}"))
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(p.text),
+                        )
+                        .child(text(summary).font(TextStyle::new(10.5, 400.0)).color(
+                            match state.app_update_state {
+                                AppUpdateState::Ready { .. } => p.accent,
+                                AppUpdateState::Error { .. } => p.yellow,
+                                _ => p.text_dim,
+                            },
+                        )),
+                )
+                .child(action_btn),
         )
 }
 

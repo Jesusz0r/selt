@@ -4,6 +4,7 @@
 
 mod activity_pane;
 mod app;
+mod app_update_ui;
 mod bg_ops;
 mod checks_panel;
 mod cli_bridge;
@@ -144,6 +145,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         attention_items: &attention_items,
         attention_open: state.active_modal == ActiveModal::Attention,
         settings_open: state.active_modal == ActiveModal::Settings,
+        app_update: &state.app_update_state,
         omnibar_shortcut,
     };
     let tb_hooks = topbar_hooks();
@@ -351,6 +353,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 attention_items: tb_props.attention_items,
                 attention_open: tb_props.attention_open,
                 settings_open: tb_props.settings_open,
+                app_update: tb_props.app_update,
                 omnibar_shortcut: tb_props.omnibar_shortcut.clone(),
             },
             p,
@@ -746,6 +749,10 @@ fn handle_quit_request(state: &mut AppState, _tx: &mut Tx) -> QuitResponse {
     QuitResponse::Quit
 }
 
+fn handle_app_quit(state: &mut AppState, _tx: &mut Tx) {
+    state.shutdown_for_quit();
+}
+
 fn main() {
     if let Some(code) = cli_bridge::maybe_run_cli_subcommand() {
         std::process::exit(code);
@@ -817,6 +824,7 @@ fn main() {
     attach_native_menus(App::new(spec))
         .on_ime(handle_ime)
         .on_quit_request(handle_quit_request)
+        .on_quit(handle_app_quit)
         .titlebar(Titlebar::new(TOPBAR_HEIGHT))
         .run();
 }

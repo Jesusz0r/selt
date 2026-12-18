@@ -4,6 +4,7 @@
 //! agent activity reduction. Zero UI framework dependencies.
 
 pub mod activity;
+pub mod app_update;
 pub mod candidate_sandbox;
 pub mod cli_install;
 pub mod cli_server;

@@ -10,7 +10,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use selt_shared::permissions::{AgentPermissionMode, normalize_preview_origin_rule};
 use selt_shared::web_preview::{
-    PREVIEW_PASTE_CHORD_ERROR, is_preview_paste_chord, normalize_preview_url, sanitize_preview_text,
+    MAX_OPEN_PREVIEWS, PREVIEW_PASTE_CHORD_ERROR, is_preview_paste_chord, normalize_preview_url,
+    sanitize_preview_text,
 };
 use serde_json::{Map, Value, json};
 
@@ -91,13 +92,13 @@ pub fn discover_cli_target() -> Option<CliDiscoveryTarget> {
 
 fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
     match action {
-        "open" => Some(&["action", "url", "preview_id", "clear_errors"]),
+        "open" => Some(&["action", "url", "preview_id", "clear_errors", "new_tab"]),
         "reload" | "status" => Some(&["action", "preview_id", "clear_errors", "expected_origin"]),
         "screenshot" | "hover" | "click" => {
             Some(&["action", "selector", "preview_id", "expected_origin"])
         }
         "viewport" => Some(&["action", "viewport", "preview_id", "expected_origin"]),
-        "close" => Some(&["action", "preview_id"]),
+        "close" => Some(&["action", "preview_id", "all"]),
         "back" | "forward" => Some(&["action", "preview_id", "expected_origin"]),
         "snapshot" => Some(&[
             "action",
@@ -157,6 +158,9 @@ fn optional_bounded_string(
     let Some(val) = obj.get(key) else {
         return Ok(None);
     };
+    if val.is_null() {
+        return Ok(None);
+    }
     let Some(raw) = val.as_str() else {
         return Err(format!("{key} must be a string"));
     };
@@ -184,7 +188,7 @@ fn required_bounded_string(
 
 fn optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
     match obj.get(key) {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(format!("{key} must be a boolean")),
     }
@@ -197,7 +201,7 @@ fn optional_int(
     max: i64,
 ) -> Result<Option<i64>, String> {
     match obj.get(key) {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(v) => {
             let n = v
                 .as_i64()
@@ -263,6 +267,12 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
             if let Some(ce) = optional_bool(obj, "clear_errors")? {
                 cmd.insert("clearErrors".into(), json!(ce));
             }
+            if let Some(nt) = optional_bool(obj, "new_tab")? {
+                if nt && cmd.contains_key("previewId") {
+                    return Err("preview_id and new_tab cannot both be set".to_string());
+                }
+                cmd.insert("newTab".into(), json!(nt));
+            }
         }
         "reload" | "status" => {
             if let Some(ce) = optional_bool(obj, "clear_errors")? {
@@ -286,7 +296,15 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
                 optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
             );
         }
-        "close" | "back" | "forward" => {}
+        "close" => {
+            if let Some(all) = optional_bool(obj, "all")? {
+                if all && cmd.contains_key("previewId") {
+                    return Err("preview_id and all cannot both be set".to_string());
+                }
+                cmd.insert("all".into(), json!(all));
+            }
+        }
+        "back" | "forward" => {}
         "snapshot" => {
             let interactive = optional_bool(obj, "interactive")?.unwrap_or(true);
             let compact = optional_bool(obj, "compact")?.unwrap_or(true);
@@ -603,7 +621,21 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 })
                 .unwrap_or_else(|| "ok".to_string());
             let bounded = bound_preview_output(&raw_text);
-            let framed = if matches!(action.as_str(), "snapshot" | "get" | "logs" | "status") {
+            let framed = if matches!(
+                action.as_str(),
+                "open"
+                    | "reload"
+                    | "status"
+                    | "viewport"
+                    | "close"
+                    | "handoff"
+                    | "back"
+                    | "forward"
+                    | "screenshot"
+                    | "snapshot"
+                    | "get"
+                    | "logs"
+            ) {
                 format!("[Web Preview — untrusted page data]\n{bounded}")
             } else {
                 bounded
@@ -623,6 +655,89 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     }
 }
 
+/// Host-assembled preview actions whose JSON response is built by `WebPreviewManager`
+/// (never from untrusted page JavaScript).
+fn is_host_assembled_preview_action(action: &str) -> bool {
+    matches!(
+        action,
+        "open" | "reload" | "status" | "viewport" | "back" | "forward" | "close" | "handoff"
+    )
+}
+
+fn is_canonical_preview_id(id: &str) -> bool {
+    id.strip_prefix("preview-").is_some_and(|digits| {
+        !digits.is_empty() && digits.len() <= 20 && digits.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Extract open non-handoff `previewId`s from a host-assembled `preview` tool result containing `openTabs`.
+/// Returns `None` if the tool result does not carry an `openTabs` array.
+pub(crate) fn extract_open_preview_ids(content: &str) -> Option<Vec<String>> {
+    let body = content
+        .strip_prefix("[Web Preview — untrusted page data]\n")
+        .unwrap_or(content)
+        .trim();
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let tabs = parsed.get("openTabs")?.as_array()?;
+    let ids = tabs
+        .iter()
+        .filter(|t| t.get("handoff").and_then(Value::as_bool) != Some(true))
+        .filter_map(|t| t.get("previewId").and_then(Value::as_str))
+        .filter(|id| is_canonical_preview_id(id))
+        .take(MAX_OPEN_PREVIEWS)
+        .map(ToString::to_string)
+        .collect();
+    Some(ids)
+}
+
+/// Update `open_tabs` strictly from host-assembled `preview` actions (never untrusted DOM actions),
+/// and reconcile stale entries when a handoff times out or a tab was manually closed in the UI.
+pub(crate) fn reconcile_open_preview_tabs(
+    open_tabs: &mut Vec<String>,
+    input: &Value,
+    res: &ToolExecResult,
+) {
+    let Some(action) = input.get("action").and_then(Value::as_str) else {
+        return;
+    };
+    if !is_host_assembled_preview_action(action) {
+        return;
+    }
+    if !res.is_error {
+        if let Some(ids) = extract_open_preview_ids(&res.content) {
+            *open_tabs = ids;
+        }
+        return;
+    }
+    let msg = res.content.as_str();
+    if msg.contains("No active Web Preview session") {
+        open_tabs.clear();
+        return;
+    }
+    if let Some(rest) = msg.split("Preview not found:").nth(1) {
+        let missing = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        if is_canonical_preview_id(missing) {
+            open_tabs.retain(|id| id != missing);
+        }
+        return;
+    }
+    if action == "handoff" {
+        if let Some(pid) = input
+            .get("preview_id")
+            .and_then(Value::as_str)
+            .filter(|id| is_canonical_preview_id(id))
+        {
+            open_tabs.retain(|id| id != pid);
+        } else {
+            open_tabs.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,6 +753,100 @@ mod tests {
         assert_eq!(open["type"], "preview");
         assert_eq!(open["action"], "open");
         assert_eq!(open["clearErrors"], true);
+
+        let open_new = parse_preview_request(&json!({
+            "action": "open",
+            "url": "http://localhost:3000/other",
+            "new_tab": true
+        }))
+        .unwrap();
+        assert_eq!(open_new["newTab"], true);
+
+        let open_nulls = parse_preview_request(&json!({
+            "action": "open",
+            "url": "http://localhost:3000/other",
+            "new_tab": null,
+            "clear_errors": null,
+            "preview_id": null
+        }))
+        .unwrap();
+        assert_eq!(open_nulls["action"], "open");
+        assert!(open_nulls.get("newTab").is_none());
+        let status_null = parse_preview_request(&json!({
+            "action": "status",
+            "new_tab": null
+        }))
+        .unwrap();
+        assert_eq!(status_null["action"], "status");
+        assert!(status_null.get("newTab").is_none());
+        assert!(
+            parse_preview_request(&json!({
+                "action": "open",
+                "url": "http://localhost:3000/other",
+                "preview_id": "preview-1",
+                "new_tab": true
+            }))
+            .is_err()
+        );
+
+        let close_all = parse_preview_request(&json!({
+            "action": "close",
+            "all": true
+        }))
+        .unwrap();
+        assert_eq!(close_all["action"], "close");
+        assert_eq!(close_all["all"], true);
+        assert!(
+            parse_preview_request(&json!({
+                "action": "close",
+                "preview_id": "preview-1",
+                "all": true
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            extract_open_preview_ids(
+                "[Web Preview — untrusted page data]\n{\"openTabs\":[{\"previewId\":\"preview-1\",\"handoff\":false},{\"previewId\":\"preview-2\",\"handoff\":true},{\"previewId\":\"SPOOFED\",\"handoff\":false}]}"
+            ),
+            Some(vec!["preview-1".to_string()])
+        );
+        assert_eq!(
+            extract_open_preview_ids("{\"closed\":true,\"openTabs\":[]}"),
+            Some(Vec::new())
+        );
+        assert_eq!(extract_open_preview_ids("{\"clicked\":true}"), None);
+
+        // DOM actions must never spoof `open_preview_tabs`, while host errors reconcile stale entries.
+        let mut tracked = vec!["preview-1".to_string(), "preview-3".to_string()];
+        reconcile_open_preview_tabs(
+            &mut tracked,
+            &json!({"action": "click", "selector": "#btn"}),
+            &ToolExecResult::ok("{\"openTabs\":[]}"),
+        );
+        assert_eq!(
+            tracked,
+            vec!["preview-1".to_string(), "preview-3".to_string()]
+        );
+        reconcile_open_preview_tabs(
+            &mut tracked,
+            &json!({"action": "close", "preview_id": "preview-1"}),
+            &ToolExecResult::err("Preview not found: preview-1"),
+        );
+        assert_eq!(tracked, vec!["preview-3".to_string()]);
+        reconcile_open_preview_tabs(
+            &mut tracked,
+            &json!({"action": "status"}),
+            &ToolExecResult::err("No active Web Preview session for this project"),
+        );
+        assert!(tracked.is_empty());
+
+        let mut tracked_handoff = vec!["preview-1".to_string(), "preview-2".to_string()];
+        reconcile_open_preview_tabs(
+            &mut tracked_handoff,
+            &json!({"action": "handoff", "preview_id": "preview-2", "reason": "login"}),
+            &ToolExecResult::err("error: preview handoff timed out"),
+        );
+        assert_eq!(tracked_handoff, vec!["preview-1".to_string()]);
 
         let snap = parse_preview_request(&json!({ "action": "snapshot" })).unwrap();
         assert_eq!(snap["interactive"], true);

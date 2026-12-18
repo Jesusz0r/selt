@@ -251,8 +251,6 @@ if [[ "$NO_DMG" -eq 0 ]]; then
     DMG_PATH="$RELEASE_DIR/Selt-${VERSION}-${ARCH_TAG}.dmg"
     rm -f "$ZIP_PATH" "$DMG_PATH"
 
-    ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
-
     STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/selt-dmg.XXXXXX")"
     trap 'rm -rf "$STAGING_DIR"' EXIT
     cp -R "$APP_DIR" "$STAGING_DIR/Selt.app"
@@ -277,13 +275,31 @@ if [[ "$NO_DMG" -eq 0 ]]; then
     fi
 
     if [[ -n "${CSC_NAME:-}" && -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
-        xcrun notarytool submit "$DMG_PATH" \
+        # Notarizing the signed DMG notarizes both the DMG and the nested Selt.app in one Apple round-trip.
+        notary_json="$(xcrun notarytool submit "$DMG_PATH" \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_APP_SPECIFIC_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" \
-            --wait
+            --wait \
+            --output-format json)"
+        echo "$notary_json"
+        notary_status="$(printf '%s' "$notary_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+        notary_id="$(printf '%s' "$notary_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')"
+        if [[ "$notary_status" != "Accepted" ]]; then
+            echo "Notarization failed with status: ${notary_status}" >&2
+            if [[ -n "$notary_id" ]]; then
+                xcrun notarytool log "$notary_id" \
+                    --apple-id "$APPLE_ID" \
+                    --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                    --team-id "$APPLE_TEAM_ID" >&2 || true
+            fi
+            exit 1
+        fi
         xcrun stapler staple "$DMG_PATH"
+        xcrun stapler staple "$APP_DIR"
     fi
+
+    ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
 fi
 
 echo "Packaged macOS release v${VERSION} in $RELEASE_DIR"

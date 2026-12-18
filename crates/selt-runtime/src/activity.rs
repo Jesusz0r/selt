@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use selt_shared::permissions::AgentPermissionMode;
+
 use crate::sidecar::{SidecarEvent, SidecarEventKind};
 
 const REPEATED_TOOL_FAILURE_THRESHOLD: u32 = 3;
@@ -28,6 +30,7 @@ pub struct TerminalActivity {
     pub model: Option<String>,
     pub thinking_level: Option<String>,
     pub usage: Option<String>,
+    pub permission_mode: Option<AgentPermissionMode>,
 }
 
 impl TerminalActivity {
@@ -43,6 +46,7 @@ impl TerminalActivity {
             model: None,
             thinking_level: None,
             usage: None,
+            permission_mode: None,
         }
     }
 }
@@ -144,6 +148,7 @@ impl ActivityReducer {
                 model,
                 thinking_level,
                 usage,
+                permissions,
             } => {
                 if model.is_some() {
                     entry.model = model.clone();
@@ -153,6 +158,11 @@ impl ActivityReducer {
                 }
                 if usage.is_some() {
                     entry.usage = usage.clone();
+                }
+                if let Some(raw) = permissions.as_deref()
+                    && let Some(mode) = AgentPermissionMode::parse(raw)
+                {
+                    entry.permission_mode = Some(mode);
                 }
             }
             SidecarEventKind::SubagentSpawn { .. }
@@ -288,6 +298,20 @@ mod tests {
         assert_eq!(
             r.activity_for("term-2").unwrap().blocked_reason.as_deref(),
             Some("Process exited during active run")
+        );
+
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::AgentSettings {
+                model: Some("openai/gpt-5.4".into()),
+                thinking_level: Some("high".into()),
+                usage: None,
+                permissions: Some("always".into()),
+            },
+        ));
+        assert_eq!(
+            r.activity_for("term-1").unwrap().permission_mode,
+            Some(AgentPermissionMode::Always)
         );
     }
 }
