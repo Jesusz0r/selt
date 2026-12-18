@@ -278,7 +278,8 @@ fn openai_responses_e2e_triggers_no_quiet_wins_without_bash_check() {
         "data: [DONE]\n\n"
     ).to_string();
 
-    let (base_url, captured, server) = spawn_mock_sse_server(vec![sse_turn_1, sse_turn_2]);
+    let (base_url, captured, server) =
+        spawn_mock_sse_server(vec![sse_turn_1, sse_turn_2.clone(), sse_turn_2]);
     let client = UreqProviderClient::new(ProviderId::OpenAi, base_url, BTreeMap::new());
     let mut engine = AgentEngine::new(
         AgentConfig {
@@ -317,9 +318,31 @@ fn openai_responses_e2e_triggers_no_quiet_wins_without_bash_check() {
     // Edited a file without running any bash verification -> fail-closed No Quiet Wins!
     assert_eq!(summary.status, "failure");
     assert_eq!(summary.critical_class.as_deref(), Some(NO_QUIET_WINS_CLASS));
+    assert_eq!(summary.turns, 3);
     assert!(proj.join("note.txt").exists());
 
     let reqs = captured.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "expected 1 bounded no-quiet-wins recovery turn"
+    );
+    let turn3_input = reqs[2]["input"].to_string();
+    assert!(
+        turn3_input.contains("[Recovery]"),
+        "recovery turn should carry request-only [Recovery] nudge"
+    );
+    assert!(
+        !turn3_input.contains("Done writing note.txt."),
+        "recovery turn must exclude discarded premature assistant reply"
+    );
+    let replayed = SessionBundle::new(&bundle_dir).replay(None).unwrap();
+    for msg in &replayed.messages {
+        assert!(
+            !format!("{:?}", msg.content).contains("[Recovery]"),
+            "request-only [Recovery] nudge must not be persisted on exhausted failure"
+        );
+    }
     assert_eq!(reqs[0]["input"][0]["role"], "developer");
     assert_eq!(reqs[0]["store"], false);
     assert_eq!(reqs[0]["include"], json!(["reasoning.encrypted_content"]));

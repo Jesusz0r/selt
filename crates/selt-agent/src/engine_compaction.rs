@@ -395,18 +395,9 @@ fn plan_overflow_truncate(
     Some((drop_n, preserved))
 }
 
-/// True when the latest assistant turn contains an Anthropic `server_tool_use`
+/// True when `blocks` contains an Anthropic `server_tool_use`
 /// without a corresponding `web_search_tool_result`.
-pub fn history_has_pending_server_tools(history: &[ReplayMessage]) -> bool {
-    let Some(last) = history.last() else {
-        return false;
-    };
-    if last.role != MessageRole::Assistant {
-        return false;
-    }
-    let ReplayContent::Blocks(blocks) = &last.content else {
-        return false;
-    };
+pub fn blocks_have_pending_server_tools(blocks: &[Value]) -> bool {
     let mut started = BTreeSet::new();
     let mut completed = BTreeSet::new();
     for b in blocks {
@@ -425,6 +416,21 @@ pub fn history_has_pending_server_tools(history: &[ReplayMessage]) -> bool {
         }
     }
     started.iter().any(|id| !completed.contains(id))
+}
+
+/// True when the latest assistant turn contains an Anthropic `server_tool_use`
+/// without a corresponding `web_search_tool_result`.
+pub fn history_has_pending_server_tools(history: &[ReplayMessage]) -> bool {
+    let Some(last) = history.last() else {
+        return false;
+    };
+    if last.role != MessageRole::Assistant {
+        return false;
+    }
+    let ReplayContent::Blocks(blocks) = &last.content else {
+        return false;
+    };
+    blocks_have_pending_server_tools(blocks)
 }
 
 /// Format compact `[meter]` line with input/output tokens, context fill %, cache share %,
@@ -479,6 +485,7 @@ pub fn format_turn_meter_full(
 pub enum IncompleteRetryKind {
     EmptyResponse,
     IntentOnly,
+    NoQuietWins,
 }
 
 pub struct StreamTurnCtx<'a, T: crate::protocol::client::ProviderTransport> {
@@ -525,6 +532,9 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
                 }
                 IncompleteRetryKind::EmptyResponse => {
                     "[Recovery] Your previous turn produced no visible text or tool call. Execute the next authorized tool call or reply concisely with your result or blocker. No new permissions."
+                }
+                IncompleteRetryKind::NoQuietWins => {
+                    "[Recovery] File edits require a passing bash check (exit code 0) after the last edit before finishing. Run a focused verification command now, then give your concise final answer. No new permissions."
                 }
             };
             projected.messages.push(crate::projection::WireMessage {

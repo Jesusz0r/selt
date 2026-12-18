@@ -389,6 +389,20 @@ pub(crate) fn execute_message_subagent(
     ToolExecResult::ok(json!({ "ok": true, "seq": seq }).to_string())
 }
 
+pub(crate) fn has_pending_child_inbox(config: &AgentConfig, child_inbox_seq: u64) -> bool {
+    let (Some(dir), Some(tid), Some(run_id)) = (
+        config.subagent.events_dir.as_deref(),
+        config.subagent.terminal_id.as_deref(),
+        config.subagent.active_run_id.as_deref(),
+    ) else {
+        return false;
+    };
+    read_subagent_inbox(dir, tid, run_id)
+        .ok()
+        .flatten()
+        .is_some_and(|q| q.messages.iter().any(|m| m.seq > child_inbox_seq))
+}
+
 pub(crate) fn drain_child_inbox_turns(
     config: &AgentConfig,
     child_inbox_seq: &mut u64,
@@ -649,6 +663,13 @@ impl SteeringQueue {
 
     pub fn is_empty(&self) -> bool {
         self.items.lock().map(|g| g.is_empty()).unwrap_or(true)
+    }
+
+    pub fn has_non_empty(&self) -> bool {
+        self.items
+            .lock()
+            .map(|g| g.iter().any(|s| !s.trim().is_empty()))
+            .unwrap_or(false)
     }
 
     pub fn len(&self) -> usize {

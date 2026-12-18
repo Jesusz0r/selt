@@ -705,6 +705,270 @@ fn stream_interrupted_retries_without_persisting_truncated_output_and_fails_when
 }
 
 #[test]
+fn no_quiet_wins_recovers_after_bounded_verification_nudge_and_keeps_history_clean() {
+    struct RecordingTransport {
+        outcomes: Mutex<VecDeque<Result<ModelResponse, String>>>,
+        captured: Arc<Mutex<Vec<String>>>,
+    }
+    impl ProviderTransport for RecordingTransport {
+        fn stream_turn(
+            &self,
+            params: &TurnRequestParams<'_>,
+            _cancel: &AtomicBool,
+            _on_delta: &mut dyn FnMut(StreamDelta),
+        ) -> Result<ModelResponse, String> {
+            let dump = params
+                .messages
+                .iter()
+                .map(|m| format!("{:?}:{}", m.role, m.content))
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.captured.lock().unwrap().push(dump);
+            self.outcomes.lock().unwrap().pop_front().unwrap()
+        }
+    }
+
+    let dir = TempDir::new("nqw-recovery");
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = RecordingTransport {
+        outcomes: Mutex::new(VecDeque::from([
+            Ok(ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "name": "write_file",
+                    "id": "w1",
+                    "input": {"path": "hello.txt", "content": "ok\n"}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            }),
+            Ok(ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Done."})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }),
+            Ok(ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "name": "bash",
+                    "id": "b1",
+                    "input": {"command": "echo ok"}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            }),
+            Ok(ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Verified and done."})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }),
+        ])),
+        captured: Arc::clone(&captured),
+    };
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "sess-nqw".into(),
+            session_bundle: bundle.clone(),
+            sidecar: SidecarWriter::noop(),
+            effort: EffortLevel::Off,
+            max_tokens: 1024,
+            context_window: Some(200_000),
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+    let mut stall_recoveries = Vec::new();
+    let summary = engine
+        .run_prompt("Write hello.txt", None, &mut |event| {
+            if let selt_agent::engine::EngineEvent::StallRecovery(msg) = event {
+                stall_recoveries.push(msg);
+            }
+        })
+        .unwrap();
+
+    assert_eq!(summary.status, "success");
+    assert_eq!(summary.critical_class, None);
+    assert_eq!(summary.turns, 4);
+    assert_eq!(summary.final_text, "Verified and done.");
+    assert_eq!(stall_recoveries.len(), 1);
+    assert!(stall_recoveries[0].contains("post-edit check"));
+
+    let turns = captured.lock().unwrap();
+    assert_eq!(turns.len(), 4);
+    assert!(
+        turns[2].contains("[Recovery]"),
+        "turn 3 must receive request-only [Recovery] nudge"
+    );
+    assert!(
+        !turns[3].contains("[Recovery]"),
+        "turn 4 must not leak request-only [Recovery] nudge"
+    );
+
+    let replayed = bundle.replay(None).unwrap();
+    assert_eq!(replayed.messages.len(), 6);
+    for msg in &replayed.messages {
+        let serialized = format!("{:?}", msg.content);
+        assert!(
+            !serialized.contains("\"Done.\""),
+            "premature unverified assistant turn must not be persisted: {serialized}"
+        );
+        assert!(
+            !serialized.contains("[Recovery]"),
+            "request-only recovery nudge must not be persisted: {serialized}"
+        );
+    }
+    let roles: Vec<MessageRole> = replayed.messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        vec![
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::User,
+            MessageRole::Assistant,
+        ]
+    );
+}
+
+#[test]
+fn pause_turn_server_tool_completes_on_second_turn_without_spurious_continuation() {
+    let dir = TempDir::new("pause-turn-complete");
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let transport = OverflowAndSteerTransport {
+        outcomes: Mutex::new(VecDeque::from([
+            Ok(ModelResponse {
+                blocks: vec![json!({
+                    "type": "server_tool_use",
+                    "id": "srv_1",
+                    "name": "web_search",
+                    "input": {"query": "rust 2024"}
+                })],
+                stop_reason: StopReason::PauseTurn,
+                usage: ResponseUsage::default(),
+            }),
+            Ok(ModelResponse {
+                blocks: vec![
+                    json!({
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "srv_1",
+                        "content": []
+                    }),
+                    json!({"type": "text", "text": "Answer."}),
+                ],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }),
+        ])),
+        seen_turns: Mutex::new(Vec::new()),
+    };
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut engine = test_engine(proj, bundle, transport);
+    let summary = engine.run_prompt("Search rust", None, &mut |_| {}).unwrap();
+    assert_eq!(summary.status, "success");
+    assert_eq!(summary.turns, 2);
+    assert_eq!(summary.final_text, "Answer.");
+}
+
+#[test]
+fn no_quiet_wins_does_not_retry_after_bash_permission_denial_and_still_fails_closed() {
+    let dir = TempDir::new("nqw-bash-deny");
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let transport = OverflowAndSteerTransport {
+        outcomes: Mutex::new(VecDeque::from([
+            Ok(ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "name": "write_file",
+                    "id": "w1",
+                    "input": {"path": "a.txt", "content": "hi\n"}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            }),
+            Ok(ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "name": "bash",
+                    "id": "b1",
+                    "input": {"command": "echo check"}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            }),
+            Ok(ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Blocked by bash denial."})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }),
+        ])),
+        seen_turns: Mutex::new(Vec::new()),
+    };
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "sess-deny".into(),
+            session_bundle: bundle,
+            sidecar: SidecarWriter::noop(),
+            effort: EffortLevel::Off,
+            max_tokens: 1024,
+            context_window: Some(200_000),
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Ask,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig::default(),
+            approve_bash: Some(Arc::new(|_, _| false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+    let mut recoveries = 0usize;
+    let summary = engine
+        .run_prompt("Write and check", None, &mut |ev| {
+            if matches!(ev, selt_agent::engine::EngineEvent::StallRecovery(_)) {
+                recoveries += 1;
+            }
+        })
+        .unwrap();
+    assert_eq!(summary.turns, 3, "must not re-prompt after user Deny");
+    assert_eq!(recoveries, 0);
+    assert_eq!(summary.status, "failure");
+    assert_eq!(summary.critical_class.as_deref(), Some(NO_QUIET_WINS_CLASS));
+}
+
+#[test]
 fn quiet_wins_requires_check_after_last_edit_and_stall_stops_faster_with_array_text() {
     // Check BEFORE edit must fail No Quiet Wins!
     let check_then_edit = vec![
@@ -742,6 +1006,38 @@ fn quiet_wins_requires_check_after_last_edit_and_stall_stops_faster_with_array_t
     ];
     assert_eq!(
         apply_no_quiet_wins("success", Some(&check_edit_check)).status,
+        "success"
+    );
+
+    // Failed/rejected edits (is_error: true) never mutated disk and must not trigger No Quiet Wins.
+    let failed_edit_only = vec![ToolOutcomeRecord {
+        tool_name: "edit".into(),
+        is_error: true,
+        exit_code: None,
+    }];
+    assert_eq!(
+        apply_no_quiet_wins("success", Some(&failed_edit_only)).status,
+        "success"
+    );
+    let check_then_failed_edit = vec![
+        ToolOutcomeRecord {
+            tool_name: "edit".into(),
+            is_error: false,
+            exit_code: None,
+        },
+        ToolOutcomeRecord {
+            tool_name: "bash".into(),
+            is_error: false,
+            exit_code: Some(0),
+        },
+        ToolOutcomeRecord {
+            tool_name: "edit".into(),
+            is_error: true,
+            exit_code: None,
+        },
+    ];
+    assert_eq!(
+        apply_no_quiet_wins("success", Some(&check_then_failed_edit)).status,
         "success"
     );
 

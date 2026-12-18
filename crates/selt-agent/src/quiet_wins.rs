@@ -32,13 +32,14 @@ pub fn has_observed_check(outcomes: &[ToolOutcomeRecord]) -> bool {
 }
 
 fn is_file_edit(o: &ToolOutcomeRecord) -> bool {
-    matches!(
-        o.tool_name.as_str(),
-        "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
-    )
+    !o.is_error
+        && matches!(
+            o.tool_name.as_str(),
+            "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+        )
 }
 
-/// True when any executed tool outcome on the run attempted to edit or write files.
+/// True when any executed tool outcome on the run modified or wrote files.
 pub fn has_file_edits(outcomes: &[ToolOutcomeRecord]) -> bool {
     outcomes.iter().any(is_file_edit)
 }

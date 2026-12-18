@@ -18,14 +18,14 @@ use crate::cache_policy::{CacheRole, cache_identity_for, cache_session_seed};
 use crate::catalog::CatalogRouteHints;
 use crate::compaction::FileInventory;
 use crate::engine_compaction::{
-    CompactionCtx, IncompleteRetryKind, StreamTurnCtx, format_turn_meter_full,
-    history_has_pending_server_tools, pre_request_compact_with_summarizer,
+    CompactionCtx, IncompleteRetryKind, StreamTurnCtx, blocks_have_pending_server_tools,
+    format_turn_meter_full, history_has_pending_server_tools, pre_request_compact_with_summarizer,
     stream_turn_with_overflow_recovery,
 };
 use crate::engine_runtime::{compute_main_turn_cost, summarize_evicted_with_transport};
 use crate::engine_subagents::{
-    connect_prompt_mcp_servers, drain_child_inbox_turns, record_child_outbox_turn,
-    wait_and_fan_in_subagents,
+    connect_prompt_mcp_servers, drain_child_inbox_turns, has_pending_child_inbox,
+    record_child_outbox_turn, wait_and_fan_in_subagents,
 };
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
 use crate::hash::sha256_hex;
@@ -37,7 +37,10 @@ use crate::projection::RequestOverlays;
 use crate::protocol::client::ProviderTransport;
 use crate::protocol::wire::StopReason;
 use crate::providers::{ProviderId, ProviderProtocol, provider_definition};
-use crate::quiet_wins::{PauseTurnTracker, ToolOutcomeRecord, apply_no_quiet_wins};
+use crate::quiet_wins::{
+    NO_QUIET_WINS_CLASS, PauseTurnTracker, ToolOutcomeRecord, apply_no_quiet_wins, has_file_edits,
+    has_observed_check,
+};
 use crate::rates::RateCatalog;
 use crate::reclaim::PruneCooldown;
 use crate::session::{
@@ -477,8 +480,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut steer_count = 0usize;
         let mut last_billed: Option<u64> = self.last_billed_input;
         let mut followed_revision = std::mem::take(&mut self.pending_post_revision);
+        const MAX_NO_QUIET_WINS_RETRIES: u8 = 1;
+        const MAX_RUN_INCOMPLETE_RETRIES: u8 = 4;
         let mut consecutive_incomplete_retries: u8 = 0;
         let mut total_incomplete_retries: u8 = 0;
+        let mut no_quiet_wins_retries: u8 = 0;
+        let mut bash_refused_since_last_edit = false;
         let mut retry_recovery_at: Option<(u64, IncompleteRetryKind)> = None;
         let system_tokens = (self.system.len() as u64).div_ceil(3);
 
@@ -493,6 +500,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 let drained = self.steering.drain_all();
                 if self.append_steering_prompts(drained, &mut steer_count, prompt)? {
                     stall = StallMonitor::new();
+                    no_quiet_wins_retries = 0;
+                    bash_refused_since_last_edit = false;
                 }
             }
             if self.mcp_session.tools.len() != last_mcp_tool_count {
@@ -712,7 +721,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
             {
                 const MAX_EMPTY_RETRIES: u8 = 2;
                 const MAX_INTENT_RETRIES: u8 = 1;
-                const MAX_RUN_INCOMPLETE_RETRIES: u8 = 4;
                 let limit = if reason == "intent-only" {
                     MAX_INTENT_RETRIES
                 } else {
@@ -772,7 +780,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 sseq: 0,
                 tokens: Some(response.usage.output_tokens),
             };
-            self.persist_message(asst_msg, false)?;
 
             let tool_uses: Vec<(String, String, Value)> = response
                 .blocks
@@ -791,8 +798,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
             if tool_uses.is_empty() {
                 if matches!(response.stop_reason, StopReason::PauseTurn)
-                    || history_has_pending_server_tools(&self.history)
+                    || blocks_have_pending_server_tools(&response.blocks)
                 {
+                    self.persist_message(asst_msg, false)?;
                     if !pause_tracker.record_pause_turn() {
                         return self.finish_settled(
                             "failure",
@@ -805,10 +813,51 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     continue;
                 }
                 let final_text = visible_assistant_text(&response.blocks);
+                let settling_now = !self.steering.has_non_empty()
+                    && !has_pending_child_inbox(&self.config, self.child_inbox_seq)
+                    && self.subagent_registry.active_runs().is_empty()
+                    && !self.subagent_registry.has_undelivered_results()
+                    && !self.config.cancel.load(Ordering::Relaxed);
+                if settling_now
+                    && !self.config.read_only
+                    && !self.config.plan_mode
+                    && !bash_refused_since_last_edit
+                    && !history_has_pending_server_tools(&self.history)
+                    && no_quiet_wins_retries < MAX_NO_QUIET_WINS_RETRIES
+                    && total_incomplete_retries < MAX_RUN_INCOMPLETE_RETRIES
+                    && apply_no_quiet_wins("success", Some(&outcomes))
+                        .critical_class
+                        .as_deref()
+                        == Some(NO_QUIET_WINS_CLASS)
+                {
+                    no_quiet_wins_retries += 1;
+                    total_incomplete_retries += 1;
+                    self.record_turn_trace(
+                        false,
+                        "attempt",
+                        Some(format!("{:?}", response.stop_reason)),
+                        prompt,
+                        &final_text,
+                        &response.usage,
+                        Some(turn_cost),
+                        Vec::new(),
+                    );
+                    retry_recovery_at = self
+                        .history
+                        .last()
+                        .map(|msg| (msg.sseq, IncompleteRetryKind::NoQuietWins));
+                    on_event(EngineEvent::StallRecovery(format!(
+                        "Unverified file edits; requesting a post-edit check ({no_quiet_wins_retries}/{MAX_NO_QUIET_WINS_RETRIES})…"
+                    )));
+                    continue;
+                }
+                self.persist_message(asst_msg, false)?;
                 if !self.steering.is_empty() {
                     let drained = self.steering.drain_all();
                     if self.append_steering_prompts(drained, &mut steer_count, prompt)? {
                         stall = StallMonitor::new();
+                        no_quiet_wins_retries = 0;
+                        bash_refused_since_last_edit = false;
                         if self.mcp_session.tools.len() != last_mcp_tool_count {
                             (wire_tools, tool_schema_tokens, tool_schema_hash) =
                                 self.build_wire_tools();
@@ -881,6 +930,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     run_started,
                 );
             }
+            self.persist_message(asst_msg, false)?;
 
             pause_tracker.record_client_tool_turn();
             let truncated_turn = matches!(response.stop_reason, StopReason::MaxTokens);
@@ -948,11 +998,24 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 touched_paths.push(res.touched_path.clone());
                 exit_codes.push(res.exit_code);
                 if res.executed {
-                    outcomes.push(ToolOutcomeRecord {
+                    let record = ToolOutcomeRecord {
                         tool_name: name.clone(),
                         is_error: res.is_error,
                         exit_code: res.exit_code,
-                    });
+                    };
+                    if has_file_edits(std::slice::from_ref(&record))
+                        || has_observed_check(std::slice::from_ref(&record))
+                    {
+                        bash_refused_since_last_edit = false;
+                    }
+                    outcomes.push(record);
+                } else if name == "bash"
+                    && res.is_error
+                    && (res.content.contains("denied by permission policy")
+                        || res.content.contains("bash refused")
+                        || res.content.contains("cannot be isolated"))
+                {
+                    bash_refused_since_last_edit = true;
                 }
                 if name == crate::tools::preview::PREVIEW_TOOL_NAME {
                     crate::tools::preview::reconcile_open_preview_tabs(
@@ -1062,6 +1125,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 && self.append_steering_prompts(steered_now, &mut steer_count, prompt)?
             {
                 stall = StallMonitor::new();
+                no_quiet_wins_retries = 0;
+                bash_refused_since_last_edit = false;
                 if self.mcp_session.tools.len() != last_mcp_tool_count {
                     (wire_tools, tool_schema_tokens, tool_schema_hash) = self.build_wire_tools();
                     last_mcp_tool_count = self.mcp_session.tools.len();
