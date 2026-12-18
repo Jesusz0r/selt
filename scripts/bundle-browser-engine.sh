@@ -3,6 +3,7 @@ set -euo pipefail
 
 PROFILE="debug"
 COPY_FRAMEWORK=0
+SKIP_BUILD=0
 OFFLINE_FLAG=""
 for arg in "$@"; do
     case "$arg" in
@@ -12,11 +13,14 @@ for arg in "$@"; do
         --copy-framework)
             COPY_FRAMEWORK=1
             ;;
+        --skip-build)
+            SKIP_BUILD=1
+            ;;
         --offline)
             OFFLINE_FLAG="--offline"
             ;;
         *)
-            echo "Usage: $0 [debug|release] [--copy-framework] [--offline]" >&2
+            echo "Usage: $0 [debug|release] [--copy-framework] [--skip-build] [--offline]" >&2
             exit 2
             ;;
     esac
@@ -56,14 +60,20 @@ VERSION="$(awk '
 ' FS='=' Cargo.toml)"
 VERSION="${VERSION:-0.3.4}"
 
-build_args=(build)
-[[ -n "$OFFLINE_FLAG" ]] && build_args+=("$OFFLINE_FLAG")
-build_args+=(-p selt-browser-engine --features cef)
-[[ -n "$CARGO_PROFILE_FLAG" ]] && build_args+=("$CARGO_PROFILE_FLAG")
-cargo "${build_args[@]}"
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    build_args=(build)
+    [[ -n "$OFFLINE_FLAG" ]] && build_args+=("$OFFLINE_FLAG")
+    build_args+=(-p selt-browser-engine --features cef)
+    [[ -n "$CARGO_PROFILE_FLAG" ]] && build_args+=("$CARGO_PROFILE_FLAG")
+    cargo "${build_args[@]}"
+fi
 
 TARGET_DIR="$REPO_ROOT/target/$PROFILE"
 BIN_SRC="$TARGET_DIR/selt-browser-engine"
+if [[ ! -x "$BIN_SRC" ]]; then
+    echo "Missing built browser engine binary: $BIN_SRC" >&2
+    exit 1
+fi
 APP_DIR="$TARGET_DIR/SeltBrowserEngine.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"

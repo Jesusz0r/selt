@@ -95,10 +95,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     [[ -n "$OFFLINE_FLAG" ]] && build_args+=("$OFFLINE_FLAG")
     [[ -n "$CARGO_PROFILE_FLAG" ]] && build_args+=("$CARGO_PROFILE_FLAG")
     if [[ "$HAS_CEF" -eq 1 ]]; then
-        cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core
-        bundle_args=("$PROFILE" --copy-framework)
-        [[ -n "$OFFLINE_FLAG" ]] && bundle_args+=("$OFFLINE_FLAG")
-        CEF_PATH="$CEF_PATH" bash scripts/bundle-browser-engine.sh "${bundle_args[@]}"
+        CEF_PATH="$CEF_PATH" cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine --features selt-browser-engine/cef
+        CEF_PATH="$CEF_PATH" bash scripts/bundle-browser-engine.sh "$PROFILE" --copy-framework --skip-build
     else
         cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine
     fi

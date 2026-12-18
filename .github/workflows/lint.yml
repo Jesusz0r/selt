@@ -35,6 +35,31 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
+      - name: Check CEF runtime cache on main
+        id: cef-cache-check
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          lookup-only: true
+          path: |
+            ~/.local/share/cef
+            ~/.cargo/bin/export-cef-dir
+          key: cef-158.1.1-158.0.7-ubuntu-24.04-${{ runner.arch }}
+      - name: Seed CEF runtime cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache-check.outputs.cache-hit != 'true'
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/export-cef-dir" ]; then
+            cargo install export-cef-dir --version 158.1.1 --locked
+          fi
+          export-cef-dir --force "$HOME/.local/share/cef"
+      - name: Save CEF runtime cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache-check.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.local/share/cef
+            ~/.cargo/bin/export-cef-dir
+          key: cef-158.1.1-158.0.7-ubuntu-24.04-${{ runner.arch }}
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2.9.2
         with:
           shared-key: ubuntu-24.04-${{ runner.arch }}
@@ -62,6 +87,31 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
+      - name: Check CEF runtime cache on main
+        id: cef-cache-check
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          lookup-only: true
+          path: |
+            ~/.local/share/cef
+            ~/.cargo/bin/export-cef-dir
+          key: cef-158.1.1-158.0.7-macos-15-${{ runner.arch }}
+      - name: Seed CEF runtime cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache-check.outputs.cache-hit != 'true'
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/export-cef-dir" ]; then
+            cargo install export-cef-dir --version 158.1.1 --locked
+          fi
+          export-cef-dir --force "$HOME/.local/share/cef"
+      - name: Save CEF runtime cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache-check.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.local/share/cef
+            ~/.cargo/bin/export-cef-dir
+          key: cef-158.1.1-158.0.7-macos-15-${{ runner.arch }}
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2.9.2
         with:
           shared-key: macos-15-${{ runner.arch }}
