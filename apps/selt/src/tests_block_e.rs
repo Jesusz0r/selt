@@ -134,9 +134,11 @@ fn timeline_state_id_readonly_editor_tab_keyboard_nav_and_moment_restore() {
     assert!(tab.title.contains("(RO)"));
     assert!(rt.state.editor.active_text_edit_mut().is_none());
     rt.state.save_active_file();
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Snapshot tab is read-only")
+    assert!(
+        rt.state
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message == "Snapshot tab is read-only")
     );
 
     let _ = fs::remove_dir_all(&data_dir);
@@ -193,9 +195,9 @@ fn review_side_by_side_alt_hunk_nav_fail_closed_revert_and_undo_restores_trackin
     rt.frame(1.0 / 60.0);
     assert!(
         rt.state
-            .status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("changed on disk"))
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message.contains("changed on disk"))
     );
     assert!(
         fs::read_to_string(proj_dir.join("src/lib.rs"))
@@ -320,30 +322,17 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("status-usage").is_some());
 
-    // Long status messages must truncate/clip inside the left cluster and never overlap session usage.
-    rt.update(|s, _| {
-        s.status_message = Some(format!(
-            "Approved subagent bg-1 command: git ls-files {}",
-            "services/fiscal-engine/application/treasury/very/long/path/".repeat(4)
-        ));
-    });
-    // Advance clock past layout transition spring so settled rects are verified.
+    // Status bar has no `status-message` widget; left cluster never overlaps session usage.
     rt.frame(1.0);
     rt.frame(2.0);
     let left_rect = rt.presented("status-left").expect("status-left").0;
-    let msg_rect = rt.presented("status-message").expect("status-message").0;
+    assert!(rt.presented("status-message").is_none());
     let usage_rect = rt.presented("status-usage").expect("status-usage").0;
     let state_rect = rt.presented("status-state").expect("status-state").0;
     assert!(
         left_rect[0] + left_rect[2] <= usage_rect[0],
         "status-left right ({}) overlapped status-usage left ({})",
         left_rect[0] + left_rect[2],
-        usage_rect[0]
-    );
-    assert!(
-        msg_rect[0] + msg_rect[2] <= usage_rect[0],
-        "status-message right ({}) overlapped status-usage left ({})",
-        msg_rect[0] + msg_rect[2],
         usage_rect[0]
     );
     assert!(
@@ -358,7 +347,7 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
 }
 
 #[test]
-fn status_bar_stays_non_overlapping_at_narrow_960px_with_full_usage_and_long_message() {
+fn status_bar_stays_non_overlapping_at_narrow_960px_with_full_usage() {
     let data_dir = temp_dir("status-bar-narrow-data");
     let proj_dir = temp_dir("status-bar-narrow-proj");
     fs::write(proj_dir.join("README.md"), "# narrow status bar\n").unwrap();
@@ -384,11 +373,6 @@ fn status_bar_stays_non_overlapping_at_narrow_960px_with_full_usage_and_long_mes
             permissions: None,
         },
     });
-    state.status_message = Some(format!(
-        "Approved subagent bg-1 command: git ls-files {}",
-        "services/fiscal-engine/application/treasury/".repeat(4)
-    ));
-
     let mut rt = rune::Runtime::new(
         state,
         crate::view,
@@ -403,7 +387,7 @@ fn status_bar_stays_non_overlapping_at_narrow_960px_with_full_usage_and_long_mes
     rt.frame(2.0);
 
     let left_rect = rt.presented("status-left").expect("status-left").0;
-    let msg_rect = rt.presented("status-message").expect("status-message").0;
+    assert!(rt.presented("status-message").is_none());
     let usage_rect = rt.presented("status-usage").expect("status-usage").0;
     let state_rect = rt.presented("status-state").expect("status-state").0;
 
@@ -413,9 +397,9 @@ fn status_bar_stays_non_overlapping_at_narrow_960px_with_full_usage_and_long_mes
         left_rect[2]
     );
     assert!(
-        msg_rect[0] + msg_rect[2] <= usage_rect[0],
-        "status-message right ({}) overlapped status-usage left ({})",
-        msg_rect[0] + msg_rect[2],
+        left_rect[0] + left_rect[2] <= usage_rect[0],
+        "status-left right ({}) overlapped status-usage left ({})",
+        left_rect[0] + left_rect[2],
         usage_rect[0]
     );
     assert!(

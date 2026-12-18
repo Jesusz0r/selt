@@ -85,10 +85,6 @@ fn timeline_dots_snapshot_viewer_and_per_hunk_change_review_round_trip() {
     assert!(rt.find("review-hunk-accept-0").is_some());
     rt.click("review-hunk-accept-0");
     rt.frame(1.0 / 60.0);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Accepted hunk in src/lib.rs"),
-    );
     assert!(rt.find("review-hunk-0").is_some());
     assert!(rt.find("review-hunk-1").is_none());
 

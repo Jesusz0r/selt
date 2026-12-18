@@ -71,9 +71,9 @@ fn plan_sidecar_extraction_merges_github_tasks_and_enforces_review_and_batch_dis
     rt.frame(1.0 / 60.0);
     assert!(
         rt.state
-            .status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("explicit file paths"))
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message.contains("explicit file paths"))
     );
 
     // `Dispatch Batch` dispatches non-overlapping tasks (`src/a.rs` + `src/b.rs`) at once.

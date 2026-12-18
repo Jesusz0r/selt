@@ -3,11 +3,13 @@
 
 pub mod codec;
 pub mod manager;
+mod rpc;
 pub mod sidecar;
 
 #[cfg(test)]
 mod tests;
 
 pub use manager::{
-    PreviewFrame, PreviewPollOutcome, PreviewSession, ScreenshotOutput, WebPreviewManager,
+    AsyncPreviewRpcId, PreviewFrame, PreviewPollOutcome, PreviewSession, ScreenshotOutput,
+    WebPreviewManager,
 };

@@ -116,6 +116,10 @@ pub enum SidecarEventKind {
     SessionReady {
         session_id: Option<String>,
     },
+    SessionTitle {
+        title: String,
+        custom: bool,
+    },
     Unknown(String),
 }
 
@@ -519,6 +523,14 @@ fn parse_line(terminal_id: &str, expected_generation: u64, line: &str) -> Option
         "session_ready" => SidecarEventKind::SessionReady {
             session_id: str_field("sessionId").or_else(|| str_field("session_id")),
         },
+        "session_title" => SidecarEventKind::SessionTitle {
+            title: obj
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            custom: obj.get("custom").and_then(Value::as_bool).unwrap_or(false),
+        },
         other => SidecarEventKind::Unknown(other.to_string()),
     };
 
@@ -842,5 +854,35 @@ mod tests {
         #[cfg(unix)]
         assert!(victim.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_session_title_event_with_custom_flag() {
+        let auto = parse_line(
+            "term-1",
+            1,
+            r#"{"type":"session_title","title":"Fix OAuth PKCE","custom":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            auto.kind,
+            SidecarEventKind::SessionTitle {
+                title: "Fix OAuth PKCE".to_string(),
+                custom: false,
+            }
+        );
+        let custom = parse_line(
+            "term-1",
+            2,
+            r#"{"type":"session_title","generation":2,"title":"Billing","custom":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.kind,
+            SidecarEventKind::SessionTitle {
+                title: "Billing".to_string(),
+                custom: true,
+            }
+        );
     }
 }

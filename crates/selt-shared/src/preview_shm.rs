@@ -205,7 +205,7 @@ mod unix_mmap {
                 }
                 return Err(err);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             // SAFETY: `fd` is a newly opened POSIX shm descriptor.
             unsafe {
                 libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -548,7 +548,7 @@ mod unix_mmap {
                 if fd < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 // SAFETY: `fd` is a newly opened read-only descriptor.
                 unsafe {
                     libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);

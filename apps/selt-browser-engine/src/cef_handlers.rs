@@ -1,36 +1,223 @@
-//! Per-session CEF `Client`, render/load/display/lifecycle handlers.
+//! Per-session CEF `Client`, render/load/display/lifecycle/permission handlers.
 
 #![cfg(feature = "cef")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cef::rc::Rc;
 use cef::{
-    Browser, BrowserSettings, Client, DialogHandler, DictionaryValue, DisplayHandler,
-    DownloadHandler, Errorcode, FileDialogCallback, FileDialogMode, Frame, ImplBrowser,
+    BeforeDownloadCallback, Browser, BrowserSettings, Client, CursorInfo, CursorType,
+    DialogHandler, DictionaryValue, DisplayHandler, DownloadHandler, DownloadItem,
+    DownloadItemCallback, Errorcode, FileDialogCallback, FileDialogMode, Frame, ImplBrowser,
     ImplBrowserHost, ImplClient, ImplDialogHandler, ImplDisplayHandler, ImplDownloadHandler,
-    ImplFrame, ImplJsdialogHandler, ImplLifeSpanHandler, ImplListValue, ImplLoadHandler,
-    ImplNavigationEntry, ImplProcessMessage, ImplRenderHandler, JsdialogCallback, JsdialogHandler,
-    JsdialogType, LifeSpanHandler, LoadHandler, LogSeverity, PaintElementType, PopupFeatures,
-    ProcessId, ProcessMessage, Rect, RenderHandler, RequestHandler, ScreenInfo, WindowInfo,
-    WindowOpenDisposition, WrapClient, WrapDialogHandler, WrapDisplayHandler, WrapDownloadHandler,
-    WrapJsdialogHandler, WrapLifeSpanHandler, WrapLoadHandler, WrapRenderHandler, wrap_client,
-    wrap_dialog_handler, wrap_display_handler, wrap_download_handler, wrap_jsdialog_handler,
-    wrap_life_span_handler, wrap_load_handler, wrap_render_handler,
+    ImplDownloadItemCallback, ImplFrame, ImplJsdialogHandler, ImplLifeSpanHandler, ImplListValue,
+    ImplLoadHandler, ImplMediaAccessCallback, ImplNavigationEntry, ImplPermissionHandler,
+    ImplPermissionPromptCallback, ImplProcessMessage, ImplRenderHandler, JsdialogCallback,
+    JsdialogHandler, JsdialogType, LifeSpanHandler, LoadHandler, LogSeverity, MediaAccessCallback,
+    PaintElementType, PermissionHandler, PermissionPromptCallback, PermissionRequestResult,
+    PopupFeatures, ProcessId, ProcessMessage, Rect, RenderHandler, RequestHandler, ScreenInfo,
+    WindowInfo, WindowOpenDisposition, WrapClient, WrapDialogHandler, WrapDisplayHandler,
+    WrapDownloadHandler, WrapJsdialogHandler, WrapLifeSpanHandler, WrapLoadHandler,
+    WrapPermissionHandler, WrapRenderHandler, wrap_client, wrap_dialog_handler,
+    wrap_display_handler, wrap_download_handler, wrap_jsdialog_handler, wrap_life_span_handler,
+    wrap_load_handler, wrap_permission_handler, wrap_render_handler,
 };
 use selt_shared::web_preview::{
-    BrowserEngineEvent, PreviewErrorSource, WebPreviewPickedElement, WebPreviewViewport,
-    format_preview_console_log_line, sanitize_preview_text,
+    BrowserEngineEvent, MAX_OPEN_PREVIEWS, PreviewCursor, PreviewErrorSource,
+    WebPreviewPickedElement, WebPreviewViewport, format_preview_console_log_line,
+    normalize_preview_url, sanitize_preview_text,
 };
 
+use crate::cef_backend::{
+    dispatch_native_click, dispatch_native_hover, dispatch_native_key, dispatch_native_text,
+    spawn_browser_for_session, zoom_factor,
+};
 use crate::cef_dom::{
     DOM_RESULT_MSG_NAME, INSTALL_INSPECT_HOVER_JS, PICK_RESULT_MSG_NAME, clamp_get_value_json,
 };
-use crate::cef_requests::{create_request_handler, validate_navigation_url};
-use crate::cef_state::{
-    CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX, MAX_TRACKED_DIRTY_RECTS, PendingClick, SharedState,
+use crate::cef_requests::{
+    create_request_handler, is_url_external, validate_navigation_url_nonblocking,
 };
+use crate::cef_state::{
+    CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX, CefSessionState, MAX_FRAMEBUFFER_DIM,
+    MAX_TRACKED_DIRTY_RECTS, NATIVE_ACTION_SETTLE_GRACE, PendingClick, PendingNativeAction,
+    SharedState, get_or_create_context,
+};
+
+#[cfg(target_os = "macos")]
+type CefCursorHandle = *mut u8;
+#[cfg(target_os = "linux")]
+type CefCursorHandle = ::std::os::raw::c_ulong;
+#[cfg(target_os = "windows")]
+type CefCursorHandle = cef::sys::HCURSOR;
+
+fn map_cursor_type(ct: CursorType) -> PreviewCursor {
+    if ct == CursorType::HAND {
+        PreviewCursor::Pointer
+    } else if ct == CursorType::IBEAM || ct == CursorType::VERTICALTEXT {
+        PreviewCursor::Text
+    } else if ct == CursorType::CROSS {
+        PreviewCursor::Crosshair
+    } else if ct == CursorType::MOVE {
+        PreviewCursor::Move
+    } else if ct == CursorType::GRAB {
+        PreviewCursor::Grab
+    } else if ct == CursorType::GRABBING {
+        PreviewCursor::Grabbing
+    } else if ct == CursorType::NOTALLOWED || ct == CursorType::NODROP {
+        PreviewCursor::NotAllowed
+    } else if ct == CursorType::WAIT {
+        PreviewCursor::Wait
+    } else if ct == CursorType::PROGRESS {
+        PreviewCursor::Progress
+    } else if ct == CursorType::EASTRESIZE
+        || ct == CursorType::WESTRESIZE
+        || ct == CursorType::EASTWESTRESIZE
+        || ct == CursorType::COLUMNRESIZE
+    {
+        PreviewCursor::EwResize
+    } else if ct == CursorType::NORTHRESIZE
+        || ct == CursorType::SOUTHRESIZE
+        || ct == CursorType::NORTHSOUTHRESIZE
+        || ct == CursorType::ROWRESIZE
+    {
+        PreviewCursor::NsResize
+    } else if ct == CursorType::NORTHEASTRESIZE
+        || ct == CursorType::SOUTHWESTRESIZE
+        || ct == CursorType::NORTHEASTSOUTHWESTRESIZE
+    {
+        PreviewCursor::NeswResize
+    } else if ct == CursorType::NORTHWESTRESIZE
+        || ct == CursorType::SOUTHEASTRESIZE
+        || ct == CursorType::NORTHWESTSOUTHEASTRESIZE
+    {
+        PreviewCursor::NwseResize
+    } else if ct == CursorType::ZOOMIN {
+        PreviewCursor::ZoomIn
+    } else if ct == CursorType::ZOOMOUT {
+        PreviewCursor::ZoomOut
+    } else {
+        PreviewCursor::Default
+    }
+}
+
+fn urls_match_loosely(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+fn session_is_external(sess: &CefSessionState, live_frame_ext: bool) -> bool {
+    if sess.opener_is_external {
+        return true;
+    }
+    if sess.main_is_localhost.load(Ordering::Acquire) {
+        return false;
+    }
+    live_frame_ext
+        || is_url_external(&sess.url)
+        || sess.requested_url.as_deref().is_some_and(is_url_external)
+}
+
+/// Creates a new independent session for `NEW_FOREGROUND_TAB` / `NEW_BACKGROUND_TAB` / `on_open_urlfrom_tab`
+/// instead of clobbering the opener tab, respecting `MAX_OPEN_PREVIEWS`.
+pub(crate) fn open_popup_tab_session(
+    shared: &Arc<Mutex<SharedState>>,
+    parent_preview_id: &str,
+    parent_browser_gen: u64,
+    live_frame_ext: bool,
+    url: &str,
+) {
+    let target_is_localhost =
+        url != "about:blank" && normalize_preview_url(url).is_ok_and(|n| n.is_localhost);
+    let private = {
+        let Ok(s) = shared.lock() else {
+            return;
+        };
+        if s.sessions.len() >= MAX_OPEN_PREVIEWS {
+            return;
+        }
+        let Some(p) = s.sessions.get(parent_preview_id) else {
+            return;
+        };
+        if p.browser_gen != parent_browser_gen {
+            return;
+        }
+        if target_is_localhost && session_is_external(p, live_frame_ext) {
+            s.emit_error(
+                parent_preview_id,
+                PreviewErrorSource::Load,
+                "External page cannot open localhost tab",
+                Some(url),
+            );
+            return;
+        }
+        p.private
+    };
+    let Some(ctx) = get_or_create_context(shared, private) else {
+        return;
+    };
+    let mut unused_ctx: Option<cef::RequestContext> = None;
+    let spawn_info = {
+        let Ok(mut s) = shared.lock() else {
+            drop(ctx);
+            return;
+        };
+        if s.sessions.len() >= MAX_OPEN_PREVIEWS {
+            unused_ctx = Some(ctx);
+            None
+        } else if let Some((project_id, p_private, scale, custom_size)) = s
+            .sessions
+            .get(parent_preview_id)
+            .filter(|p| p.browser_gen == parent_browser_gen && p.private == private)
+            .map(|p| {
+                (
+                    p.project_id.clone(),
+                    p.private,
+                    p.device_scale_factor,
+                    p.custom_size,
+                )
+            })
+        {
+            s.popup_seq += 1;
+            let child_id = format!("{parent_preview_id}-tab-{}", s.popup_seq);
+            if p_private {
+                s.private_contexts.insert(child_id.clone(), ctx.clone());
+            }
+            let mut sess =
+                CefSessionState::new(project_id.clone(), WebPreviewViewport::Desktop, p_private);
+            sess.nav_seq = 1;
+            sess.device_scale_factor = scale;
+            sess.custom_size = custom_size;
+            sess.context = Some(ctx.clone());
+            sess.pending_url = Some(url.to_string());
+            sess.requested_url = Some(url.to_string());
+            sess.loading = true;
+            sess.update_main_is_localhost(url);
+            let main_local = Arc::clone(&sess.main_is_localhost);
+            let browser_gen = sess.browser_gen;
+            s.sessions.insert(child_id.clone(), sess);
+            s.emit(BrowserEngineEvent::SessionCreated {
+                preview_id: child_id.clone(),
+                project_id,
+            });
+            s.emit(BrowserEngineEvent::PopupOpened {
+                parent_preview_id: parent_preview_id.to_string(),
+                preview_id: child_id.clone(),
+                url: url.to_string(),
+            });
+            s.note_activity();
+            Some((child_id, browser_gen, main_local, ctx))
+        } else {
+            unused_ctx = Some(ctx);
+            None
+        }
+    };
+    drop(unused_ctx);
+    if let Some((child_id, browser_gen, main_local, ctx)) = spawn_info {
+        spawn_browser_for_session(shared, &child_id, browser_gen, main_local, ctx);
+    }
+}
 
 wrap_render_handler! {
     struct SeltRenderHandler {
@@ -54,6 +241,38 @@ wrap_render_handler! {
             rect.y = 0;
             rect.width = w as i32;
             rect.height = h as i32;
+        }
+
+        fn screen_point(
+            &self,
+            _browser: Option<&mut Browser>,
+            view_x: ::std::os::raw::c_int,
+            view_y: ::std::os::raw::c_int,
+            screen_x: Option<&mut ::std::os::raw::c_int>,
+            screen_y: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            #[cfg(not(target_os = "macos"))]
+            let scale = self
+                .shared
+                .lock()
+                .ok()
+                .and_then(|s| s.sessions.get(self.preview_id.as_ref()).map(|sess| sess.device_scale_factor))
+                .unwrap_or(1.0)
+                .max(1.0);
+            #[cfg(not(target_os = "macos"))]
+            let (out_x, out_y) = (
+                (view_x as f32 * scale).round() as i32,
+                (view_y as f32 * scale).round() as i32,
+            );
+            #[cfg(target_os = "macos")]
+            let (out_x, out_y) = (view_x, view_y);
+            if let Some(sx) = screen_x {
+                *sx = out_x;
+            }
+            if let Some(sy) = screen_y {
+                *sy = out_y;
+            }
+            1
         }
 
         fn screen_info(
@@ -93,6 +312,40 @@ wrap_render_handler! {
             1
         }
 
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: ::std::os::raw::c_int) {
+            let visible = show != 0;
+            if let Ok(mut shared) = self.shared.lock() {
+                let need_flush = if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                    && sess.browser_gen == self.browser_gen
+                {
+                    if visible {
+                        sess.popup_visible = true;
+                        false
+                    } else {
+                        sess.hide_popup()
+                    }
+                } else {
+                    false
+                };
+                if need_flush {
+                    shared.note_paint();
+                    shared.flush_dirty_frame(&self.preview_id, true);
+                }
+            }
+        }
+
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            let Some(r) = rect else {
+                return;
+            };
+            if let Ok(mut shared) = self.shared.lock()
+                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                && sess.browser_gen == self.browser_gen
+            {
+                sess.set_popup_rect([r.x, r.y, r.width, r.height]);
+            }
+        }
+
         fn on_paint(
             &self,
             _browser: Option<&mut Browser>,
@@ -102,17 +355,40 @@ wrap_render_handler! {
             width: ::std::os::raw::c_int,
             height: ::std::os::raw::c_int,
         ) {
-            if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
+            if buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
             let w = width as u32;
             let h = height as u32;
+            if w > MAX_FRAMEBUFFER_DIM || h > MAX_FRAMEBUFFER_DIM {
+                return;
+            }
             let len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
             // SAFETY: CEF guarantees `buffer` points to `width * height * 4` BGRA bytes for this callback.
             let bgra = unsafe { std::slice::from_raw_parts(buffer, len) };
             let Ok(mut shared) = self.shared.lock() else {
                 return;
             };
+
+            if type_ == PaintElementType::POPUP {
+                let updated = if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                    && sess.browser_gen == self.browser_gen
+                {
+                    sess.record_popup_bgra(bgra, w, h)
+                } else {
+                    false
+                };
+                if updated {
+                    shared.note_paint();
+                    shared.flush_dirty_frame(&self.preview_id, true);
+                }
+                return;
+            }
+
+            if type_ != PaintElementType::VIEW {
+                return;
+            }
+
             let mut clamped = [[0u32; 4]; MAX_TRACKED_DIRTY_RECTS];
             let mut clamped_len = 0usize;
             let mut overflowed = false;
@@ -138,16 +414,48 @@ wrap_render_handler! {
             } else {
                 &clamped[..clamped_len]
             };
-            let same_size = if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+            let paint_result = if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
                 && sess.browser_gen == self.browser_gen
             {
-                Some(sess.record_bgra_paint(bgra, w, h, rect_slice))
+                // Suppress blank `about:blank` paints while a navigation target is pending/requested.
+                if sess.url == "about:blank"
+                    && (sess.pending_url.is_some() || sess.requested_url.is_some())
+                {
+                    return;
+                }
+                let same_size = sess.record_bgra_paint(bgra, w, h, rect_slice);
+                let vp_applied = if sess.pending_viewport_applied {
+                    let (ew, eh) = sess.effective_dimensions();
+                    let scale = sess.device_scale_factor.clamp(1.0, 4.0);
+                    let pw = (ew as f32 * scale).round() as u32;
+                    let ph = (eh as f32 * scale).round() as u32;
+                    let matches_size = (w.abs_diff(ew) <= 2 && h.abs_diff(eh) <= 2)
+                        || (w.abs_diff(pw) <= 2 && h.abs_diff(ph) <= 2);
+                    if matches_size {
+                        sess.pending_viewport_applied = false;
+                        let scale_millis = (scale * 1000.0).round() as u32;
+                        Some((ew, eh, scale_millis))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Some((same_size, vp_applied))
             } else {
                 None
             };
-            if let Some(same_size) = same_size {
+            if let Some((same_size, vp_applied)) = paint_result {
                 shared.note_paint();
                 shared.flush_dirty_frame(&self.preview_id, !same_size);
+                if let Some((ew, eh, scale_millis)) = vp_applied {
+                    shared.emit(BrowserEngineEvent::ViewportApplied {
+                        preview_id: self.preview_id.to_string(),
+                        width: ew,
+                        height: eh,
+                        scale_millis,
+                    });
+                }
             }
         }
     }
@@ -197,23 +505,54 @@ wrap_load_handler! {
                     && sess.browser_gen == self.browser_gen
                 {
                     if let Some(u) = live_url {
-                        if sess.url != u {
-                            sess.hover_js_url = None;
+                        if u != "about:blank" {
+                            if let Some(ref req) = sess.requested_url {
+                                if urls_match_loosely(&u, req) {
+                                    sess.requested_url = None;
+                                } else if !loading && u == sess.url {
+                                    // Stale load-end from the previous page before the newer Navigate commits.
+                                    sess.loading = true;
+                                    return;
+                                } else if u != sess.url {
+                                    // Committed a different URL (e.g. redirect of `requested_url`).
+                                    sess.requested_url = None;
+                                }
+                            }
+                            if sess.url != u {
+                                sess.hover_js_url = None;
+                                sess.painted_for_nav = false;
+                            }
+                            sess.url = u;
+                            sess.update_main_is_localhost(&sess.url);
+                            if sess.main_is_localhost.load(Ordering::Acquire) {
+                                sess.opener_is_external = false;
+                            }
+                        } else if sess.requested_url.is_none() {
+                            if sess.url != u {
+                                sess.hover_js_url = None;
+                                sess.painted_for_nav = false;
+                            }
+                            sess.url = u;
+                            sess.update_main_is_localhost(&sess.url);
                         }
-                        sess.url = u;
                     }
                     if let Some(t) = live_title {
                         sess.title = t;
                     }
-                    if !loading && (sess.pending_url.is_some() || sess.url == "about:blank") {
+                    if !loading && (sess.pending_url.is_some() || sess.requested_url.is_some()) {
                         sess.loading = true;
                         return;
                     }
                     if loading {
                         sess.hover_js_url = None;
+                        sess.last_progress_pct = Some(0);
+                    } else {
+                        sess.last_progress_pct = Some(100);
+                        sess.browser_history_nav_until = None;
                     }
                     sess.loading = loading;
                     sess.pending_history_fallback = None;
+                    sess.pending_history_settle = None;
                     sess.can_go_back = can_go_back != 0;
                     sess.can_go_forward = can_go_forward != 0;
                     let ev = BrowserEngineEvent::Navigated {
@@ -223,6 +562,7 @@ wrap_load_handler! {
                         loading,
                         can_go_back: sess.can_go_back,
                         can_go_forward: sess.can_go_forward,
+                        nav_seq: sess.nav_seq,
                     };
                     let _ = shared.emitter.send(Some(ev));
 
@@ -231,7 +571,6 @@ wrap_load_handler! {
                             sess.hover_js_url = Some(sess.url.clone());
                             need_install_hover_js = true;
                         }
-                        // `WebPreviewManager` clears `awaiting_nav_frame` only on a `Frame` arriving after `!loading`.
                         if !shared.republish_current_frame(&self.preview_id) {
                             need_invalidate = true;
                         }
@@ -264,33 +603,54 @@ wrap_load_handler! {
             if frame.as_ref().is_some_and(|f| f.is_main() == 0) {
                 return;
             }
-            if error_code == Errorcode::ABORTED {
-                return;
-            }
+            let failed = failed_url.map(ToString::to_string);
+            let is_aborted = error_code == Errorcode::ABORTED;
             let err_msg = error_text
                 .map(ToString::to_string)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Navigation failed".to_string());
-            let failed = failed_url.map(ToString::to_string);
 
             if let Ok(mut guard) = self.shared.lock() {
                 let shared = &mut *guard;
                 shared.note_activity();
-                let matches_gen = shared
+                let should_handle = shared
                     .sessions
                     .get(self.preview_id.as_ref())
-                    .is_some_and(|sess| sess.browser_gen == self.browser_gen);
-                if !matches_gen {
+                    .is_some_and(|sess| {
+                        if sess.browser_gen != self.browser_gen {
+                            return false;
+                        }
+                        if is_aborted {
+                            sess.pending_url.is_none()
+                                && sess.requested_url.as_deref().is_some_and(|req| {
+                                    failed
+                                        .as_deref()
+                                        .is_some_and(|f| urls_match_loosely(f, req))
+                                })
+                        } else {
+                            true
+                        }
+                    });
+                if !should_handle {
                     return;
                 }
-                shared.emit_error(
-                    &self.preview_id,
-                    PreviewErrorSource::Load,
-                    &err_msg,
-                    failed.as_deref(),
-                );
+                if !is_aborted {
+                    shared.emit_error(
+                        &self.preview_id,
+                        PreviewErrorSource::Load,
+                        &err_msg,
+                        failed.as_deref(),
+                    );
+                }
                 if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref()) {
                     sess.loading = false;
+                    sess.requested_url = None;
+                    sess.pending_history_fallback = None;
+                    sess.pending_history_settle = None;
+                    sess.browser_history_nav_until = None;
+                    sess.last_progress_pct = None;
+                    let cur_url = sess.url.clone();
+                    sess.update_main_is_localhost(&cur_url);
                     let ev = BrowserEngineEvent::Navigated {
                         preview_id: self.preview_id.to_string(),
                         url: sess.url.clone(),
@@ -298,6 +658,7 @@ wrap_load_handler! {
                         loading: false,
                         can_go_back: sess.can_go_back,
                         can_go_forward: sess.can_go_forward,
+                        nav_seq: sess.nav_seq,
                     };
                     let _ = shared.emitter.send(Some(ev));
                     shared.republish_current_frame(&self.preview_id);
@@ -317,7 +678,7 @@ wrap_display_handler! {
     impl DisplayHandler {
         fn on_address_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             url: Option<&cef::CefString>,
         ) {
@@ -327,12 +688,67 @@ wrap_display_handler! {
             let Some(url) = url.map(ToString::to_string) else {
                 return;
             };
-            if let Ok(mut shared) = self.shared.lock()
-                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
-                && sess.browser_gen == self.browser_gen
+            let browser_nav_flags = browser
+                .as_ref()
+                .map(|b| (b.can_go_back() != 0, b.can_go_forward() != 0));
+            let mut need_invalidate = false;
+            if let Ok(mut guard) = self.shared.lock() {
+                let shared = &mut *guard;
+                let mut should_emit_spa = false;
+                if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                    && sess.browser_gen == self.browser_gen
+                {
+                    let prev_url = sess.url.clone();
+                    if url != "about:blank" {
+                        if !sess.loading
+                            && let Some(ref req) = sess.requested_url
+                            && (urls_match_loosely(&url, req) || url != prev_url)
+                        {
+                            sess.requested_url = None;
+                        }
+                        sess.url = url;
+                        sess.update_main_is_localhost(&sess.url);
+                        if sess.main_is_localhost.load(Ordering::Acquire) {
+                            sess.opener_is_external = false;
+                        }
+                    } else if sess.requested_url.is_none() {
+                        sess.url = url;
+                        sess.update_main_is_localhost(&sess.url);
+                    }
+                    let changed = sess.url != prev_url;
+                    if changed {
+                        sess.hover_js_url = None;
+                        sess.painted_for_nav = false;
+                        sess.pending_history_fallback = None;
+                        sess.pending_history_settle = None;
+                    }
+                    if changed && !sess.loading {
+                        if let Some((back, fwd)) = browser_nav_flags {
+                            sess.can_go_back = back;
+                            sess.can_go_forward = fwd;
+                        }
+                        let ev = BrowserEngineEvent::Navigated {
+                            preview_id: self.preview_id.to_string(),
+                            url: sess.url.clone(),
+                            title: sess.title.clone(),
+                            loading: false,
+                            can_go_back: sess.can_go_back,
+                            can_go_forward: sess.can_go_forward,
+                            nav_seq: sess.nav_seq,
+                        };
+                        let _ = shared.emitter.send(Some(ev));
+                        should_emit_spa = true;
+                    }
+                    shared.note_activity();
+                }
+                if should_emit_spa && !shared.republish_current_frame(&self.preview_id) {
+                    need_invalidate = true;
+                }
+            }
+            if need_invalidate
+                && let Some(host) = browser.and_then(|b| b.host())
             {
-                sess.url = url;
-                shared.note_activity();
+                host.invalidate(PaintElementType::VIEW);
             }
         }
 
@@ -359,6 +775,7 @@ wrap_display_handler! {
                         loading: sess.loading,
                         can_go_back: sess.can_go_back,
                         can_go_forward: sess.can_go_forward,
+                        nav_seq: sess.nav_seq,
                     };
                     let _ = shared.emitter.send(Some(ev));
                 }
@@ -387,6 +804,14 @@ wrap_display_handler! {
                 ("log", false)
             };
             let src = source.map(ToString::to_string);
+            let loc = src
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("{s}:{line}"));
+            let msg_with_loc = match &loc {
+                Some(l) => format!("{msg} ({l})"),
+                None => msg.clone(),
+            };
             if let Ok(shared) = self.shared.lock() {
                 if !shared
                     .sessions
@@ -398,13 +823,9 @@ wrap_display_handler! {
                 shared.emit(BrowserEngineEvent::ConsoleLog {
                     preview_id: self.preview_id.to_string(),
                     level: level_name.to_string(),
-                    line: format_preview_console_log_line(level_name, &msg),
+                    line: format_preview_console_log_line(level_name, &msg_with_loc),
                 });
                 if is_error {
-                    let loc = src
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(|s| format!("{s}:{line}"));
                     shared.emit_error(
                         &self.preview_id,
                         PreviewErrorSource::Console,
@@ -412,6 +833,43 @@ wrap_display_handler! {
                         loc.as_deref(),
                     );
                 }
+            }
+            0
+        }
+
+        fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
+            let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u8;
+            if let Ok(mut shared) = self.shared.lock()
+                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                && sess.browser_gen == self.browser_gen
+                && sess.last_progress_pct != Some(pct)
+            {
+                sess.last_progress_pct = Some(pct);
+                shared.emit(BrowserEngineEvent::LoadingProgress {
+                    preview_id: self.preview_id.to_string(),
+                    progress_pct: pct,
+                });
+            }
+        }
+
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: CefCursorHandle,
+            type_: CursorType,
+            _custom_cursor_info: Option<&CursorInfo>,
+        ) -> ::std::os::raw::c_int {
+            let next = map_cursor_type(type_);
+            if let Ok(mut shared) = self.shared.lock()
+                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                && sess.browser_gen == self.browser_gen
+                && sess.cursor != next
+            {
+                sess.cursor = next;
+                shared.emit(BrowserEngineEvent::CursorChanged {
+                    preview_id: self.preview_id.to_string(),
+                    cursor: next,
+                });
             }
             0
         }
@@ -430,26 +888,199 @@ wrap_life_span_handler! {
             &self,
             browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
-            _popup_id: ::std::os::raw::c_int,
+            popup_id: ::std::os::raw::c_int,
             target_url: Option<&cef::CefString>,
             _target_frame_name: Option<&cef::CefString>,
-            _target_disposition: WindowOpenDisposition,
-            _user_gesture: ::std::os::raw::c_int,
-            _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+            popup_features: Option<&PopupFeatures>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            if let Some(url) = target_url.map(ToString::to_string)
-                && let Ok(valid) = validate_navigation_url(&url)
-                && valid != "about:blank"
-                && let Some(frame) = browser.and_then(|b| b.main_frame())
+            if user_gesture == 0 {
+                return 1;
+            }
+            let raw_url = target_url.map(ToString::to_string).unwrap_or_default();
+            let valid_url = if raw_url.is_empty() || raw_url == "about:blank" {
+                "about:blank".to_string()
+            } else {
+                match validate_navigation_url_nonblocking(&raw_url) {
+                    Ok(u) => u,
+                    Err(_) => return 1,
+                }
+            };
+            let live_frame_ext = browser
+                .as_ref()
+                .and_then(|b| b.main_frame())
+                .map(|f| cef::CefString::from(&f.url()).to_string())
+                .is_some_and(|u| is_url_external(&u));
+            let target_is_localhost = valid_url != "about:blank"
+                && normalize_preview_url(&valid_url).is_ok_and(|n| n.is_localhost);
+
+            if target_disposition == WindowOpenDisposition::NEW_POPUP {
+                let (Some(win_info), Some(client_slot)) = (window_info, client) else {
+                    return 1;
+                };
+                let created = {
+                    let Ok(mut s) = self.shared.lock() else {
+                        return 1;
+                    };
+                    if s.sessions.len() >= MAX_OPEN_PREVIEWS {
+                        return 1;
+                    }
+                    let Some((project_id, private, scale, ctx, parent_is_external)) = s
+                        .sessions
+                        .get(self.preview_id.as_ref())
+                        .filter(|p| p.browser_gen == self.browser_gen)
+                        .map(|p| {
+                            (
+                                p.project_id.clone(),
+                                p.private,
+                                p.device_scale_factor,
+                                p.context.clone(),
+                                session_is_external(p, live_frame_ext),
+                            )
+                        })
+                    else {
+                        return 1;
+                    };
+                    if target_is_localhost && parent_is_external {
+                        s.emit_error(
+                            &self.preview_id,
+                            PreviewErrorSource::Load,
+                            "External page cannot open localhost popup",
+                            Some(&valid_url),
+                        );
+                        return 1;
+                    }
+                    s.popup_seq += 1;
+                    let child_id = format!("{}-popup-{}", self.preview_id, s.popup_seq);
+                    let mut sess = CefSessionState::new(project_id.clone(), WebPreviewViewport::Desktop, private);
+                    sess.nav_seq = 1;
+                    sess.opener_is_external = parent_is_external;
+                    sess.device_scale_factor = scale;
+                    if let Some(pf) = popup_features {
+                        let pw = if pf.width_set != 0 && pf.width > 0 {
+                            (pf.width as u32).clamp(320, 1920)
+                        } else {
+                            640
+                        };
+                        let ph = if pf.height_set != 0 && pf.height > 0 {
+                            (pf.height as u32).clamp(240, 1200)
+                        } else {
+                            720
+                        };
+                        sess.custom_size = Some((pw, ph));
+                    } else {
+                        sess.custom_size = Some((640, 720));
+                    }
+                    sess.context = ctx;
+                    if valid_url != "about:blank" {
+                        sess.requested_url = Some(valid_url.clone());
+                        sess.loading = true;
+                        sess.update_main_is_localhost(&valid_url);
+                    }
+                    let main_local = Arc::clone(&sess.main_is_localhost);
+                    let browser_gen = sess.browser_gen;
+                    s.sessions.insert(child_id.clone(), sess);
+                    s.pending_browser_creations.fetch_add(1, Ordering::AcqRel);
+                    s.pending_popups
+                        .insert((self.preview_id.to_string(), popup_id), child_id.clone());
+                    s.emit(BrowserEngineEvent::SessionCreated {
+                        preview_id: child_id.clone(),
+                        project_id,
+                    });
+                    s.emit(BrowserEngineEvent::PopupOpened {
+                        parent_preview_id: self.preview_id.to_string(),
+                        preview_id: child_id.clone(),
+                        url: valid_url,
+                    });
+                    s.note_activity();
+                    (child_id, browser_gen, main_local)
+                };
+                #[cfg(target_os = "linux")]
+                {
+                    *win_info = WindowInfo::default().set_as_windowless(0);
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    *win_info = WindowInfo::default().set_as_windowless(std::ptr::null_mut());
+                }
+                *client_slot = Some(create_selt_client(
+                    created.0,
+                    created.1,
+                    created.2,
+                    Arc::clone(&self.shared),
+                ));
+                if let Some(st) = settings {
+                    *st = BrowserSettings {
+                        windowless_frame_rate: 60,
+                        background_color: 0xffffffff,
+                        ..BrowserSettings::default()
+                    };
+                }
+                // Return 0 so CEF creates the real OSR child popup and preserves `window.opener.postMessage`.
+                return 0;
+            }
+
+            if matches!(
+                target_disposition,
+                WindowOpenDisposition::NEW_FOREGROUND_TAB
+                    | WindowOpenDisposition::NEW_BACKGROUND_TAB
+                    | WindowOpenDisposition::NEW_WINDOW
+            ) && valid_url != "about:blank"
             {
-                frame.load_url(Some(&cef::CefString::from(valid.as_str())));
+                open_popup_tab_session(
+                    &self.shared,
+                    &self.preview_id,
+                    self.browser_gen,
+                    live_frame_ext,
+                    &valid_url,
+                );
             }
             1
+        }
+
+        fn on_before_popup_aborted(
+            &self,
+            _browser: Option<&mut Browser>,
+            popup_id: ::std::os::raw::c_int,
+        ) {
+            let cleanup = if let Ok(mut shared) = self.shared.lock() {
+                if let Some(child_id) = shared
+                    .pending_popups
+                    .remove(&(self.preview_id.to_string(), popup_id))
+                {
+                    let _ = shared.pending_browser_creations.try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |n| Some(n.saturating_sub(1)),
+                    );
+                    let drained = shared.purge_session_pending(&child_id, "Popup aborted");
+                    let removed = shared.sessions.remove(&child_id);
+                    if let Some(mut sess) = removed {
+                        if sess.private {
+                            let ctx = sess.context.take();
+                            shared.retire_private_context(&child_id, ctx);
+                        }
+                        shared.emit(BrowserEngineEvent::SessionClosed {
+                            preview_id: child_id,
+                        });
+                        shared.note_activity();
+                        Some((Some(sess), drained))
+                    } else {
+                        Some((None, drained))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(cleanup);
         }
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
@@ -459,11 +1090,28 @@ wrap_life_span_handler! {
             let b = browser.clone();
             let mut is_stale = false;
             let pending_url = if let Ok(mut shared) = self.shared.lock() {
+                let _ = shared.pending_browser_creations.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |n| Some(n.saturating_sub(1)),
+                );
+                shared.open_browsers.fetch_add(1, Ordering::AcqRel);
+                shared
+                    .pending_popups
+                    .retain(|_, v| v != self.preview_id.as_ref());
                 shared.note_activity();
+                let clearing = shared
+                    .pending_clears
+                    .iter()
+                    .any(|c| c.preview_id == self.preview_id.as_ref());
                 if let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref()) {
                     if sess.browser_gen == self.browser_gen {
                         sess.browser = Some(b.clone());
-                        sess.pending_url.take()
+                        if clearing {
+                            None
+                        } else {
+                            sess.pending_url.take()
+                        }
                     } else {
                         is_stale = true;
                         None
@@ -477,8 +1125,8 @@ wrap_life_span_handler! {
                 None
             };
             if is_stale {
-                if let Some(host) = b.host() {
-                    host.close_browser(1);
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.pending_stale_closes.push(b);
                 }
                 return;
             }
@@ -494,14 +1142,40 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            if let Ok(mut shared) = self.shared.lock()
-                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
-                && sess.browser_gen == self.browser_gen
-            {
-                sess.closed = true;
-                sess.browser = None;
-                shared.note_activity();
-            }
+            let cleanup = if let Ok(mut shared) = self.shared.lock() {
+                let _ = shared.open_browsers.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |n| Some(n.saturating_sub(1)),
+                );
+                let is_live_gen = shared
+                    .sessions
+                    .get(self.preview_id.as_ref())
+                    .is_some_and(|sess| sess.browser_gen == self.browser_gen);
+                if is_live_gen {
+                    let drained = shared
+                        .purge_session_pending(&self.preview_id, "Preview session closed");
+                    let mut removed = shared.sessions.remove(self.preview_id.as_ref());
+                    if let Some(ref mut sess) = removed {
+                        sess.closed = true;
+                        if sess.private {
+                            let ctx = sess.context.take();
+                            shared.retire_private_context(&self.preview_id, ctx);
+                        }
+                    }
+                    shared.emit(BrowserEngineEvent::SessionClosed {
+                        preview_id: self.preview_id.to_string(),
+                    });
+                    shared.note_activity();
+                    Some((removed, drained))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // Drop removed session (`Browser`, `RequestContext`) and `Registration` handles outside lock.
+            drop(cleanup);
         }
     }
 }
@@ -578,6 +1252,62 @@ wrap_download_handler! {
         ) -> ::std::os::raw::c_int {
             0
         }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _download_item: Option<&mut DownloadItem>,
+            _suggested_name: Option<&cef::CefString>,
+            _callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            // Return 1 without continuing callback to fail closed and suppress dialogs/writes.
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            _download_item: Option<&mut DownloadItem>,
+            callback: Option<&mut DownloadItemCallback>,
+        ) {
+            if let Some(cb) = callback {
+                cb.cancel();
+            }
+        }
+    }
+}
+
+wrap_permission_handler! {
+    struct SeltPermissionHandler;
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _requesting_origin: Option<&cef::CefString>,
+            _requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(cb) = callback {
+                cb.cancel();
+            }
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            _requesting_origin: Option<&cef::CefString>,
+            _requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(cb) = callback {
+                cb.cont(PermissionRequestResult::DENY);
+            }
+            1
+        }
     }
 }
 
@@ -591,6 +1321,7 @@ struct SeltClientHandlers {
     jsdialog: JsdialogHandler,
     dialog: DialogHandler,
     download: DownloadHandler,
+    permission: PermissionHandler,
 }
 
 wrap_client! {
@@ -634,9 +1365,13 @@ wrap_client! {
             Some(self.handlers.download.clone())
         }
 
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.handlers.permission.clone())
+        }
+
         fn on_process_message_received(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
@@ -697,54 +1432,126 @@ wrap_client! {
                 (false, None, Some("Invalid DOM response JSON".to_string()))
             };
 
-            let Ok(mut shared) = self.shared.lock() else {
-                return 1;
-            };
-            if !shared
-                .sessions
-                .get(self.preview_id.as_ref())
-                .is_some_and(|s| s.browser_gen == self.browser_gen)
-            {
-                return 1;
-            }
-            shared.note_activity();
-            if req_id.starts_with("__wait_probe__:") {
-                shared.wait_probe_results.insert(req_id, (ok, data, err));
-                return 1;
-            }
-            let Some(mut entry) = shared.pending_dom.remove(&req_id) else {
-                return 1;
+            let mut entry = {
+                let Ok(mut shared) = self.shared.lock() else {
+                    return 1;
+                };
+                if !shared
+                    .sessions
+                    .get(self.preview_id.as_ref())
+                    .is_some_and(|s| s.browser_gen == self.browser_gen)
+                {
+                    return 1;
+                }
+                shared.note_activity();
+                if req_id.starts_with("__wait_probe__:") {
+                    let is_active_probe = shared.pending_waits.iter().any(|w| {
+                        w.preview_id == self.preview_id.as_ref()
+                            && w.probe_id.as_deref() == Some(req_id.as_str())
+                    });
+                    if is_active_probe {
+                        shared.wait_probe_results.insert(req_id, (ok, data, err));
+                    }
+                    return 1;
+                }
+                let Some(entry) = shared.pending_dom.remove(&req_id) else {
+                    return 1;
+                };
+                entry
             };
             if entry.action_kind == "get"
                 && let Some(ref mut d) = data
             {
                 clamp_get_value_json(d);
             }
-            if ok && entry.action_kind == "click" {
-                let loading = shared
+            let native_to_run = if ok { entry.native_action.take() } else { None };
+            let mut dispatched_native = false;
+            if let (Some(native), Some(b)) = (native_to_run, browser) {
+                match native {
+                    PendingNativeAction::Click => {
+                        if let Some(ref d) = data
+                            && d["native"].as_bool().unwrap_or(false)
+                            && let (Some(x), Some(y)) = (d["x"].as_i64(), d["y"].as_i64())
+                        {
+                            let zf = zoom_factor(b);
+                            let vx = (x as f64 * zf).round() as i32;
+                            let vy = (y as f64 * zf).round() as i32;
+                            dispatch_native_click(b, vx, vy);
+                            dispatched_native = true;
+                        }
+                    }
+                    PendingNativeAction::Hover => {
+                        if let Some(ref d) = data
+                            && d["native"].as_bool().unwrap_or(false)
+                            && let (Some(x), Some(y)) = (d["x"].as_i64(), d["y"].as_i64())
+                        {
+                            let zf = zoom_factor(b);
+                            let vx = (x as f64 * zf).round() as i32;
+                            let vy = (y as f64 * zf).round() as i32;
+                            dispatch_native_hover(b, vx, vy);
+                            dispatched_native = true;
+                        }
+                    }
+                    PendingNativeAction::Press { key } => {
+                        dispatch_native_key(b, &key);
+                        dispatched_native = true;
+                    }
+                    PendingNativeAction::Type { text } => {
+                        if data
+                            .as_ref()
+                            .is_some_and(|d| d["native"].as_bool().unwrap_or(false))
+                        {
+                            dispatch_native_text(b, &text);
+                            dispatched_native = true;
+                        }
+                    }
+                }
+            }
+            if let Ok(mut shared) = self.shared.lock() {
+                if !shared
                     .sessions
                     .get(self.preview_id.as_ref())
-                    .is_some_and(|s| s.loading);
-                let now = Instant::now();
-                entry.ok = true;
-                entry.data = data;
-                entry.error = None;
-                entry.deferred_click = Some(PendingClick {
-                    saw_loading: loading,
-                    settled_deadline: now + CLICK_SETTLE_GRACE,
-                    max_deadline: now + CLICK_SETTLE_MAX,
-                });
-                shared.pending_dom.insert(req_id, entry);
-                return 1;
+                    .is_some_and(|s| s.browser_gen == self.browser_gen)
+                {
+                    return 1;
+                }
+                let defer_window = if ok && entry.action_kind == "click" {
+                    Some((CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX))
+                } else if ok && dispatched_native && entry.action_kind == "press" {
+                    Some((NATIVE_ACTION_SETTLE_GRACE, CLICK_SETTLE_MAX))
+                } else if ok
+                    && dispatched_native
+                    && matches!(entry.action_kind, "hover" | "type")
+                {
+                    Some((NATIVE_ACTION_SETTLE_GRACE, NATIVE_ACTION_SETTLE_GRACE))
+                } else {
+                    None
+                };
+                if let Some((grace, max_wait)) = defer_window {
+                    let loading = shared
+                        .sessions
+                        .get(self.preview_id.as_ref())
+                        .is_some_and(|s| s.loading);
+                    let now = Instant::now();
+                    entry.ok = true;
+                    entry.data = data;
+                    entry.error = None;
+                    entry.deferred_click = Some(PendingClick {
+                        saw_loading: loading,
+                        settled_deadline: now + grace,
+                        max_deadline: now + max_wait,
+                    });
+                    shared.pending_dom.insert(req_id, entry);
+                } else {
+                    shared.emit(BrowserEngineEvent::DomActionResult {
+                        request_id: req_id,
+                        preview_id: entry.preview_id,
+                        ok,
+                        data,
+                        error: err,
+                    });
+                }
             }
-
-            shared.emit(BrowserEngineEvent::DomActionResult {
-                request_id: req_id,
-                preview_id: entry.preview_id,
-                ok,
-                data,
-                error: err,
-            });
             1
         }
     }
@@ -753,6 +1560,7 @@ wrap_client! {
 pub(crate) fn create_selt_client(
     preview_id: String,
     browser_gen: u64,
+    main_is_localhost: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedState>>,
 ) -> Client {
     let preview_id: Arc<str> = Arc::from(preview_id);
@@ -760,7 +1568,12 @@ pub(crate) fn create_selt_client(
         render: SeltRenderHandler::new(Arc::clone(&preview_id), browser_gen, Arc::clone(&shared)),
         load: SeltLoadHandler::new(Arc::clone(&preview_id), browser_gen, Arc::clone(&shared)),
         display: SeltDisplayHandler::new(Arc::clone(&preview_id), browser_gen, Arc::clone(&shared)),
-        request: create_request_handler(Arc::clone(&preview_id), Arc::clone(&shared)),
+        request: create_request_handler(
+            Arc::clone(&preview_id),
+            browser_gen,
+            main_is_localhost,
+            Arc::clone(&shared),
+        ),
         life_span: SeltLifeSpanHandler::new(
             Arc::clone(&preview_id),
             browser_gen,
@@ -769,6 +1582,7 @@ pub(crate) fn create_selt_client(
         jsdialog: SeltJsdialogHandler::new(),
         dialog: SeltDialogHandler::new(),
         download: SeltDownloadHandler::new(),
+        permission: SeltPermissionHandler::new(),
     };
     SeltClient::new(preview_id, browser_gen, shared, handlers)
 }

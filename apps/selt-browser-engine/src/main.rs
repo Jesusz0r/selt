@@ -16,9 +16,13 @@ mod cef_app;
 #[cfg(feature = "cef")]
 mod cef_backend;
 #[cfg(feature = "cef")]
+mod cef_dns;
+#[cfg(feature = "cef")]
 mod cef_dom;
 #[cfg(feature = "cef")]
 mod cef_handlers;
+#[cfg(feature = "cef")]
+mod cef_keys;
 #[cfg(all(feature = "cef", target_os = "macos"))]
 mod cef_mac;
 #[cfg(feature = "cef")]

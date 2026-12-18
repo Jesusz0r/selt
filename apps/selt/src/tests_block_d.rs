@@ -144,14 +144,41 @@ fn preview_inspector_escape_exits_and_region_drag_selects_and_exits_inspect() {
     rt.frame(1.0 / 60.0);
     let hooks = crate::hooks::preview_hooks();
     rt.update(|s, tx| {
-        (hooks.on_canvas_pointer)(s, PreviewPointerPhase::Down, 20, 30, 1, tx);
-        (hooks.on_canvas_pointer)(s, PreviewPointerPhase::Move, 140, 110, 1, tx);
+        (hooks.on_canvas_pointer)(
+            s,
+            PreviewPointerPhase::Down,
+            20,
+            30,
+            1,
+            selt_shared::web_preview::PreviewMouseButton::Left,
+            0,
+            tx,
+        );
+        (hooks.on_canvas_pointer)(
+            s,
+            PreviewPointerPhase::Move,
+            140,
+            110,
+            1,
+            selt_shared::web_preview::PreviewMouseButton::Left,
+            0,
+            tx,
+        );
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("preview-inspect-highlight").is_some());
 
     rt.update(|s, tx| {
-        (hooks.on_canvas_pointer)(s, PreviewPointerPhase::Up, 140, 110, 1, tx);
+        (hooks.on_canvas_pointer)(
+            s,
+            PreviewPointerPhase::Up,
+            140,
+            110,
+            1,
+            selt_shared::web_preview::PreviewMouseButton::Left,
+            0,
+            tx,
+        );
     });
     rt.frame(1.0 / 60.0);
 

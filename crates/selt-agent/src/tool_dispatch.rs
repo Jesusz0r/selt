@@ -246,6 +246,9 @@ fn check_schema_value(value: &Value, schema: &ToolSchema, path: &str) -> Option<
         }
         for (k, v) in obj {
             if let Some(prop_schema) = schema.properties.get(k) {
+                if v.is_null() && !schema.required.iter().any(|r| r == k) {
+                    continue;
+                }
                 if let Some(err) = check_schema_value(v, prop_schema, &format!("{path}.{k}")) {
                     return Some(err);
                 }
@@ -490,5 +493,49 @@ fn disjoint_write_target(raw: &str) -> Option<String> {
         None
     } else {
         Some(parts.join("/"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validate_builtin_input_allows_null_for_optional_props_only() {
+        let mut props = BTreeMap::new();
+        props.insert(
+            "path".to_string(),
+            ToolSchema {
+                kind: SchemaType::String,
+                min_length: Some(1),
+                ..Default::default()
+            },
+        );
+        props.insert(
+            "offset".to_string(),
+            ToolSchema {
+                kind: SchemaType::Integer,
+                minimum: Some(0.0),
+                ..Default::default()
+            },
+        );
+        let schema = ToolSchema {
+            kind: SchemaType::Object,
+            additional_properties: Some(false),
+            required: vec!["path".to_string()],
+            properties: props,
+            ..Default::default()
+        };
+
+        assert!(
+            validate_builtin_input(
+                "read_file",
+                &json!({"path": "a.rs", "offset": null}),
+                &schema
+            )
+            .is_none()
+        );
+        assert!(validate_builtin_input("read_file", &json!({"path": null}), &schema).is_some());
     }
 }

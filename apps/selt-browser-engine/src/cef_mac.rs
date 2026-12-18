@@ -8,15 +8,26 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use cef::application_mac::{CefAppProtocol, CrAppControlProtocol, CrAppProtocol};
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::Bool;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent};
 use objc2_foundation::NSObjectProtocol;
 
 #[derive(Default)]
 pub struct SeltNsAppIvars {
     handling_send_event: Cell<bool>,
+}
+
+struct ScopedSendEvent<'a> {
+    flag: &'a Cell<bool>,
+    prev: bool,
+}
+
+impl Drop for ScopedSendEvent<'_> {
+    fn drop(&mut self) {
+        self.flag.set(self.prev);
+    }
 }
 
 define_class!(
@@ -44,6 +55,24 @@ define_class!(
     }
 
     unsafe impl CefAppProtocol for SeltCefNsApplication {}
+
+    impl SeltCefNsApplication {
+        #[unsafe(method_id(init))]
+        fn init(this: Allocated<Self>) -> Option<Retained<Self>> {
+            let this = this.set_ivars(SeltNsAppIvars::default());
+            unsafe { msg_send![super(this), init] }
+        }
+
+        #[unsafe(method(sendEvent:))]
+        unsafe fn send_event(&self, event: Option<&NSEvent>) {
+            let flag = &self.ivars().handling_send_event;
+            let _guard = ScopedSendEvent {
+                prev: flag.replace(true),
+                flag,
+            };
+            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+        }
+    }
 );
 
 pub(crate) fn init_ns_application() {

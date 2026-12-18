@@ -2,20 +2,92 @@
 
 #![cfg(feature = "cef")]
 
+use std::cell::RefCell;
+
 use cef::rc::Rc;
 use cef::{
     App, Browser, CommandLine, Frame, ImplApp, ImplCommandLine, ImplFrame, ImplListValue,
     ImplProcessMessage, ImplRenderProcessHandler, ImplV8Context, ImplV8Exception, ImplV8Value,
-    ProcessId, ProcessMessage, RenderProcessHandler, V8Exception, V8Value, WrapApp,
+    ProcessId, ProcessMessage, RenderProcessHandler, V8Context, V8Exception, V8Value, WrapApp,
     WrapRenderProcessHandler, wrap_app, wrap_render_process_handler,
 };
 
 use crate::cef_dom::{DOM_MSG_NAME, DOM_RESULT_MSG_NAME, PICK_MSG_NAME, PICK_RESULT_MSG_NAME};
 
+thread_local! {
+    /// Renderer-main-thread map of V8 context -> hidden `@ref` store object (plus captured intrinsics).
+    /// Stored strictly in Rust so page JavaScript cannot inspect or tamper with it via `document`
+    /// or `Symbol.for`. Entries are released in `on_context_released` before V8 teardown.
+    static REF_STORES: RefCell<Vec<(V8Context, V8Value)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn create_ref_store(v8: &V8Context) -> Option<V8Value> {
+    let mut retval: Option<V8Value> = None;
+    let mut exc: Option<V8Exception> = None;
+    let ok = v8.eval(
+        Some(&cef::CefString::from(
+            "Object.assign(Object.create(null), { entry: null, Map, WeakMap, defineProperty: Object.defineProperty, getOwnPropDesc: Object.getOwnPropertyDescriptor })",
+        )),
+        Some(&cef::CefString::from("selt://dom-bridge-init")),
+        1,
+        Some(&mut retval),
+        Some(&mut exc),
+    );
+    if ok != 0 { retval } else { None }
+}
+
+fn get_or_create_ref_store(v8: &V8Context) -> Option<V8Value> {
+    let mut ctx_clone = v8.clone();
+    let existing = REF_STORES.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(ctx, _)| ctx.is_same(Some(&mut ctx_clone)) != 0)
+            .map(|(_, store)| store.clone())
+    });
+    if existing.is_some() {
+        return existing;
+    }
+    let store = create_ref_store(v8)?;
+    REF_STORES.with(|cell| {
+        cell.borrow_mut().push((v8.clone(), store.clone()));
+    });
+    Some(store)
+}
+
 wrap_render_process_handler! {
     pub(crate) struct SeltRenderProcessHandler;
 
     impl RenderProcessHandler {
+        fn on_context_created(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            context: Option<&mut V8Context>,
+        ) {
+            let Some(ctx) = context else {
+                return;
+            };
+            if frame.as_ref().is_some_and(|f| f.is_main() != 0) && ctx.enter() != 0 {
+                let _ = get_or_create_ref_store(ctx);
+                let _ = ctx.exit();
+            }
+        }
+
+        fn on_context_released(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            context: Option<&mut V8Context>,
+        ) {
+            let Some(released) = context else {
+                return;
+            };
+            REF_STORES.with(|cell| {
+                cell.borrow_mut()
+                    .retain(|(ctx, _)| ctx.is_same(Some(released)) == 0);
+            });
+        }
+
         fn on_process_message_received(
             &self,
             _browser: Option<&mut Browser>,
@@ -78,7 +150,34 @@ fn eval_in_frame(frame: &Frame, js_code: &str) -> (bool, String) {
     );
     let out = if ok != 0 {
         if let Some(rv) = retval {
-            if rv.is_string() != 0 {
+            if rv.is_function() != 0 {
+                let store = get_or_create_ref_store(&v8);
+                let call_args = [store];
+                let res = rv.execute_function(None, Some(&call_args));
+                if rv.has_exception() != 0 {
+                    let msg = rv
+                        .exception()
+                        .map(|e| cef::CefString::from(&e.message()).to_string())
+                        .unwrap_or_default();
+                    let _ = rv.clear_exception();
+                    (
+                        false,
+                        if msg.is_empty() {
+                            "JS evaluation failed".to_string()
+                        } else {
+                            msg
+                        },
+                    )
+                } else if let Some(val) = res {
+                    if val.is_string() != 0 {
+                        (true, cef::CefString::from(&val.string_value()).to_string())
+                    } else {
+                        (true, "{\"ok\":true,\"data\":null}".to_string())
+                    }
+                } else {
+                    (false, "JS evaluation failed".to_string())
+                }
+            } else if rv.is_string() != 0 {
                 (true, cef::CefString::from(&rv.string_value()).to_string())
             } else {
                 (true, "{\"ok\":true,\"data\":null}".to_string())
@@ -136,6 +235,10 @@ wrap_app! {
                 cmd.append_switch_with_value(
                     Some(&cef::CefString::from("autoplay-policy")),
                     Some(&cef::CefString::from("no-user-gesture-required")),
+                );
+                cmd.append_switch_with_value(
+                    Some(&cef::CefString::from("force-webrtc-ip-handling-policy")),
+                    Some(&cef::CefString::from("disable_non_proxied_udp")),
                 );
             }
         }

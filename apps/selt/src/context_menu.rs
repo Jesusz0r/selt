@@ -16,6 +16,9 @@ pub(crate) enum ContextAction {
     TerminalSelectAll,
     TerminalFind,
     TerminalToggleThinking,
+    TerminalTabRename(usize),
+    TerminalTabClose(usize),
+    TerminalTabCloseOthers(usize),
     EditorCopy,
     EditorCut,
     EditorPaste,
@@ -42,6 +45,14 @@ pub(crate) enum ContextAction {
     PreviewReload,
     PreviewToggleInspect,
     PreviewCopyUrl,
+    PreviewOpenExternal,
+    PreviewClearSiteData,
+    PreviewSendToAgent,
+    PreviewTabDuplicate(usize),
+    PreviewTabReload(usize),
+    PreviewTabClose(usize),
+    PreviewTabCloseOthers(usize),
+    PreviewTabOpenExternal(usize),
     ExplorerNewFile(String),
     ExplorerNewFolder(String),
     ExplorerCut { rel_path: String, is_dir: bool },
@@ -146,6 +157,46 @@ pub(crate) fn terminal_context_menu(
         ));
     }
     ContextMenuState { x, y, items }
+}
+
+pub(crate) fn terminal_tab_context_menu(
+    idx: usize,
+    is_agent: bool,
+    visible_tab_count: usize,
+    x: f32,
+    y: f32,
+) -> ContextMenuState {
+    ContextMenuState {
+        x,
+        y,
+        items: vec![
+            item(
+                if is_agent {
+                    "Rename Session"
+                } else {
+                    "Rename Tab"
+                },
+                None,
+                false,
+                false,
+                ContextAction::TerminalTabRename(idx),
+            ),
+            item(
+                "Close Tab",
+                None,
+                false,
+                true,
+                ContextAction::TerminalTabClose(idx),
+            ),
+            item(
+                "Close Other Tabs",
+                None,
+                visible_tab_count <= 1,
+                false,
+                ContextAction::TerminalTabCloseOthers(idx),
+            ),
+        ],
+    }
 }
 
 pub(crate) fn editor_code_context_menu(
@@ -367,6 +418,76 @@ pub(crate) fn preview_context_menu(
                 false,
                 ContextAction::PreviewCopyUrl,
             ),
+            item(
+                "Open in External Browser",
+                None,
+                false,
+                false,
+                ContextAction::PreviewOpenExternal,
+            ),
+            item(
+                "Send to Agent",
+                None,
+                false,
+                true,
+                ContextAction::PreviewSendToAgent,
+            ),
+            item(
+                "Clear Site Data",
+                None,
+                false,
+                true,
+                ContextAction::PreviewClearSiteData,
+            ),
+        ],
+    }
+}
+
+pub(crate) fn preview_tab_context_menu(
+    idx: usize,
+    visible_tab_count: usize,
+    x: f32,
+    y: f32,
+) -> ContextMenuState {
+    ContextMenuState {
+        x,
+        y,
+        items: vec![
+            item(
+                "Duplicate",
+                None,
+                false,
+                false,
+                ContextAction::PreviewTabDuplicate(idx),
+            ),
+            item(
+                "Reload",
+                None,
+                false,
+                false,
+                ContextAction::PreviewTabReload(idx),
+            ),
+            item(
+                "Open in External Browser",
+                None,
+                false,
+                false,
+                ContextAction::PreviewTabOpenExternal(idx),
+            ),
+            item(
+                "Close",
+                None,
+                false,
+                true,
+                ContextAction::PreviewTabClose(idx),
+            ),
+            item(
+                "Close Others",
+                None,
+                visible_tab_count <= 1,
+                false,
+                ContextAction::PreviewTabCloseOthers(idx),
+            ),
         ],
     }
 }
@@ -579,6 +700,7 @@ pub(crate) fn context_menu_overlay(
             .key(format!("context-menu-item-{idx}"))
             .role("menuitem")
             .label(entry.label.clone())
+            .disabled(entry.disabled)
             .focusable(!entry.disabled)
             .w_full()
             .h(27.0)
@@ -658,6 +780,31 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
         ContextAction::TerminalToggleThinking => {
             state.run_command("toggle-thinking", tx);
         }
+        ContextAction::TerminalTabRename(idx) => {
+            state.begin_terminal_tab_rename(idx, tx);
+        }
+        ContextAction::TerminalTabClose(idx) => {
+            state.close_terminal_tab_by_index(idx);
+            state.focus_terminal_if_visible(tx);
+        }
+        ContextAction::TerminalTabCloseOthers(idx) => {
+            if let Some(target_proj) = state.terminals.tabs.get(idx).map(|t| t.project_key.clone())
+            {
+                let to_close: Vec<usize> = state
+                    .terminals
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, t)| i != idx && t.project_key == target_proj)
+                    .map(|(i, _)| i)
+                    .rev()
+                    .collect();
+                for i in to_close {
+                    state.close_terminal_tab_by_index(i);
+                }
+                state.focus_terminal_if_visible(tx);
+            }
+        }
         ContextAction::EditorCopy => state.apply_code_editor_action("copy", tx),
         ContextAction::EditorCut => state.apply_code_editor_action("cut", tx),
         ContextAction::EditorPaste => state.apply_code_editor_action("paste", tx),
@@ -696,39 +843,158 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
             state.send_preview_edit_action(PreviewEditAction::SelectAll);
         }
         ContextAction::PreviewBack => {
+            if state.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = state.active_preview_id()
                 && let Err(err) = state.previews.back(&id)
             {
-                state.status_message = Some(err);
+                state.push_toast(crate::notifications::ToastTone::Error, err);
             }
         }
         ContextAction::PreviewForward => {
+            if state.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = state.active_preview_id()
                 && let Err(err) = state.previews.forward(&id)
             {
-                state.status_message = Some(err);
+                state.push_toast(crate::notifications::ToastTone::Error, err);
             }
         }
         ContextAction::PreviewReload => {
+            if state.guard_preview_busy() {
+                return;
+            }
             if let Some(id) = state.active_preview_id()
                 && let Err(err) = state.previews.reload(&id)
             {
-                state.status_message = Some(err);
+                state.push_toast(crate::notifications::ToastTone::Error, err);
             }
         }
         ContextAction::PreviewToggleInspect => {
+            if state.guard_preview_busy() {
+                return;
+            }
             if let Some((id, next)) = state
                 .previews
                 .active_session()
                 .map(|p| (p.state.preview_id.clone(), !p.state.inspect))
                 && let Err(err) = state.previews.set_inspect(&id, next)
             {
-                state.status_message = Some(err);
+                state.push_toast(crate::notifications::ToastTone::Error, err);
             }
         }
         ContextAction::PreviewCopyUrl => {
             if let Some(url) = state.previews.active_session().map(|p| p.state.url.clone()) {
                 tx.copy(url);
+                state.push_info_toast("Copied preview URL");
+            }
+        }
+        ContextAction::PreviewOpenExternal => {
+            if let Some(url) = state.previews.active_session().map(|p| p.state.url.clone())
+                && url != "about:blank"
+                && tx.open_url(&url).is_err()
+            {
+                state.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Could not open {url} in external browser"),
+                );
+            }
+        }
+        ContextAction::PreviewClearSiteData => {
+            if state.guard_preview_busy() {
+                return;
+            }
+            state.preview_confirm_clear_site = None;
+            crate::hooks::clear_active_preview_site(state);
+        }
+        ContextAction::PreviewSendToAgent => {
+            if state.guard_preview_busy() {
+                return;
+            }
+            let (id, has_picked, has_errors) = match state.previews.active_session() {
+                Some(sess) => (
+                    sess.state.preview_id.clone(),
+                    sess.picked.is_some(),
+                    !sess.errors.is_empty(),
+                ),
+                None => return,
+            };
+            if has_picked {
+                state.send_preview_selection_to_terminal();
+            } else if has_errors {
+                state.send_preview_errors_to_terminal();
+            } else if let Err(err) = state.previews.set_inspect(&id, true) {
+                state.push_toast(crate::notifications::ToastTone::Error, err);
+            } else {
+                state.push_info_toast("Click an element or drag a region to send to agent");
+            }
+        }
+        ContextAction::PreviewTabDuplicate(idx) => {
+            if let Some(url) = state
+                .previews
+                .sessions()
+                .get(idx)
+                .map(|s| s.state.url.clone())
+            {
+                let target = if url.is_empty() || url == "about:blank" {
+                    "http://localhost:3000"
+                } else {
+                    url.as_str()
+                };
+                state.open_new_preview_tab(target);
+                state.previews.sync_tab_visibility(
+                    state.right_pane == crate::app::RightPane::Preview
+                        && !state.terminal_fullscreen,
+                );
+            }
+        }
+        ContextAction::PreviewTabReload(idx) => {
+            if state.guard_preview_busy() {
+                return;
+            }
+            if let Some(id) = state
+                .previews
+                .sessions()
+                .get(idx)
+                .map(|s| s.state.preview_id.clone())
+                && let Err(err) = state.previews.reload(&id)
+            {
+                state.push_toast(crate::notifications::ToastTone::Error, err);
+            }
+        }
+        ContextAction::PreviewTabClose(idx) => {
+            crate::hooks::close_preview_tab_at(state, idx, tx);
+        }
+        ContextAction::PreviewTabCloseOthers(idx) => {
+            if state.guard_preview_busy() {
+                return;
+            }
+            let to_close: Vec<usize> = state
+                .previews
+                .visible_session_indices()
+                .into_iter()
+                .filter(|&i| i != idx)
+                .rev()
+                .collect();
+            for i in to_close {
+                crate::hooks::close_preview_tab_at(state, i, tx);
+            }
+        }
+        ContextAction::PreviewTabOpenExternal(idx) => {
+            if let Some(url) = state
+                .previews
+                .sessions()
+                .get(idx)
+                .map(|s| s.state.url.clone())
+                && url != "about:blank"
+                && tx.open_url(&url).is_err()
+            {
+                state.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Could not open {url} in external browser"),
+                );
             }
         }
         ContextAction::ExplorerNewFile(dir) => {

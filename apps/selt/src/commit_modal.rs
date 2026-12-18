@@ -39,7 +39,10 @@ impl AppState {
         files: Vec<CommitDiffFile>,
     ) {
         if files.is_empty() {
-            self.status_message = Some("No changed files to draft a commit message for".into());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "No changed files to draft a commit message for",
+            );
             return;
         }
         let immediate = selt_runtime::commit_message::suggest_commit_draft(&files);
@@ -126,7 +129,10 @@ impl AppState {
             .active_tab()
             .is_none_or(|t| t.exited_code.is_some())
         {
-            self.status_message = Some("Open a live terminal to send the commit command".into());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "Open a live terminal to send the commit command",
+            );
             return;
         }
         let cmd = format_git_commit_command(&draft);
@@ -135,7 +141,6 @@ impl AppState {
         self.close_commit_modal();
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
-        self.status_message = Some("Sent git commit command to terminal".into());
     }
 }
 

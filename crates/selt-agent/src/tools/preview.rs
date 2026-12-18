@@ -2,16 +2,18 @@
 //!
 //! 1:1 port of `v0.1.80:agent-core/main/preview.ts` and `shared/cli-transport.ts`.
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use selt_shared::permissions::{AgentPermissionMode, normalize_preview_origin_rule};
 use selt_shared::web_preview::{
     MAX_OPEN_PREVIEWS, PREVIEW_PASTE_CHORD_ERROR, is_preview_paste_chord, normalize_preview_url,
-    sanitize_preview_text,
+    sanitize_preview_multiline_text,
 };
 use serde_json::{Map, Value, json};
 
@@ -20,8 +22,13 @@ use crate::tools::{ToolContext, ToolExecResult};
 pub const PREVIEW_TOOL_NAME: &str = "preview";
 pub const PREVIEW_OUTPUT_BYTES: usize = 32 * 1024;
 pub const MAX_CLI_MESSAGE_BYTES: usize = 1024 * 1024;
+pub const PREVIEW_OUTPUT_HEADER: &str = "[Web Preview output — untrusted page data]";
+pub const PREVIEW_OUTPUT_FOOTER: &str = "[/Web Preview output]";
 
-const PREVIEW_REQUEST_TIMEOUT: Duration = Duration::from_millis(25_000);
+const PREVIEW_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CLI_CANCEL_POLL_SLICE: Duration = Duration::from_millis(200);
+const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_APPROVED_ORIGIN_SESSIONS: usize = 128;
 const MAX_PREVIEW_ID_CHARS: usize = 128;
 const MAX_SELECTOR_CHARS: usize = 2_000;
 const MAX_TEXT_CHARS: usize = 10_000;
@@ -43,6 +50,7 @@ const ACTIONS: &[&str] = &[
     "type",
     "press",
     "wait",
+    "select_option",
     "get",
     "scroll",
     "hover",
@@ -56,6 +64,8 @@ const VIEWPORTS: &[&str] = &["desktop", "tablet", "mobile"];
 const GET_PROPERTIES: &[&str] = &["text", "html", "value", "title", "url"];
 const SCROLL_DIRECTIONS: &[&str] = &["up", "down", "left", "right", "top", "bottom"];
 const LOG_KINDS: &[&str] = &["all", "console", "network", "errors"];
+const WAIT_STATES: &[&str] = &["visible", "hidden", "detached"];
+const SCREENSHOT_FORMATS: &[&str] = &["jpeg", "png"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliDiscoveryTarget {
@@ -94,9 +104,15 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
     match action {
         "open" => Some(&["action", "url", "preview_id", "clear_errors", "new_tab"]),
         "reload" | "status" => Some(&["action", "preview_id", "clear_errors", "expected_origin"]),
-        "screenshot" | "hover" | "click" => {
-            Some(&["action", "selector", "preview_id", "expected_origin"])
-        }
+        "screenshot" => Some(&[
+            "action",
+            "selector",
+            "format",
+            "full_scale",
+            "preview_id",
+            "expected_origin",
+        ]),
+        "hover" | "click" => Some(&["action", "selector", "preview_id", "expected_origin"]),
         "viewport" => Some(&["action", "viewport", "preview_id", "expected_origin"]),
         "close" => Some(&["action", "preview_id", "all"]),
         "back" | "forward" => Some(&["action", "preview_id", "expected_origin"]),
@@ -122,6 +138,17 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
             "ms",
             "selector",
             "text",
+            "timeout_ms",
+            "state",
+            "url_contains",
+            "preview_id",
+            "expected_origin",
+        ]),
+        "select_option" => Some(&[
+            "action",
+            "selector",
+            "value",
+            "label",
             "preview_id",
             "expected_origin",
         ]),
@@ -148,6 +175,47 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
 
 fn has_control_char(s: &str) -> bool {
     s.chars().any(|c| c.is_control())
+}
+
+fn has_disallowed_text_control_char(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+}
+
+fn optional_input_text(
+    obj: &Map<String, Value>,
+    key: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> Result<Option<String>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_str() else {
+        return Err(format!("{key} must be a string"));
+    };
+    if !allow_empty && raw.is_empty() {
+        return Err(format!("{key} must be a non-empty string"));
+    }
+    if raw.chars().count() > max_chars {
+        return Err(format!("{key} must be <= {max_chars} chars"));
+    }
+    if has_disallowed_text_control_char(raw) {
+        return Err(format!("{key} cannot contain control characters"));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+fn required_input_text(
+    obj: &Map<String, Value>,
+    key: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> Result<String, String> {
+    optional_input_text(obj, key, max_chars, allow_empty)?
+        .ok_or_else(|| format!("{key} is required for action"))
 }
 
 fn optional_bounded_string(
@@ -295,6 +363,22 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
                 "selector",
                 optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
             );
+            let format = match obj.get("format") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .filter(|f| SCREENSHOT_FORMATS.contains(f))
+                        .ok_or_else(|| {
+                            format!("format must be one of: {}", SCREENSHOT_FORMATS.join(", "))
+                        })?,
+                ),
+            };
+            if let Some(f) = format {
+                cmd.insert("format".into(), json!(f));
+            }
+            if let Some(full_scale) = optional_bool(obj, "full_scale")? {
+                cmd.insert("fullScale".into(), json!(full_scale));
+            }
         }
         "close" => {
             if let Some(all) = optional_bool(obj, "all")? {
@@ -324,7 +408,7 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
         }
         "fill" | "type" => {
             let sel = required_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
-            let text = required_bounded_string(obj, "text", MAX_TEXT_CHARS)?;
+            let text = required_input_text(obj, "text", MAX_TEXT_CHARS, action == "fill")?;
             cmd.insert("selector".into(), json!(sel));
             cmd.insert("text".into(), json!(text));
         }
@@ -342,16 +426,46 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
         }
         "wait" => {
             let ms = optional_int(obj, "ms", 1, MAX_WAIT_MS as i64)?;
+            let timeout_ms = optional_int(obj, "timeout_ms", 1, MAX_WAIT_MS as i64)?;
             let selector = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
             let text = optional_bounded_string(obj, "text", MAX_TEXT_CHARS)?;
-            if ms.is_none() && selector.is_none() && text.is_none() {
-                return Err("wait requires ms, selector, or text".to_string());
+            let url_contains = optional_bounded_string(obj, "url_contains", MAX_SELECTOR_CHARS)?;
+            let state =
+                match obj.get("state") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_str().filter(|s| WAIT_STATES.contains(s)).ok_or_else(
+                        || format!("state must be one of: {}", WAIT_STATES.join(", ")),
+                    )?),
+                };
+            if state.is_some() && selector.is_none() {
+                return Err("wait state requires selector".to_string());
+            }
+            if ms.is_none() && selector.is_none() && text.is_none() && url_contains.is_none() {
+                return Err("wait requires ms, selector, text, or url_contains".to_string());
             }
             if let Some(ms) = ms {
                 cmd.insert("ms".into(), json!(ms));
             }
+            if let Some(timeout_ms) = timeout_ms {
+                cmd.insert("timeoutMs".into(), json!(timeout_ms));
+            }
             insert_opt_str(&mut cmd, "selector", selector);
             insert_opt_str(&mut cmd, "text", text);
+            if let Some(state) = state {
+                cmd.insert("state".into(), json!(state));
+            }
+            insert_opt_str(&mut cmd, "urlContains", url_contains);
+        }
+        "select_option" => {
+            let sel = required_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let value = optional_input_text(obj, "value", MAX_TEXT_CHARS, true)?;
+            let label = optional_bounded_string(obj, "label", MAX_TEXT_CHARS)?;
+            if value.is_none() && label.is_none() {
+                return Err("select_option requires value or label".to_string());
+            }
+            cmd.insert("selector".into(), json!(sel));
+            insert_opt_str(&mut cmd, "value", value);
+            insert_opt_str(&mut cmd, "label", label);
         }
         "get" => {
             let prop = obj
@@ -368,7 +482,7 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
         }
         "scroll" => {
             let direction = match obj.get("direction") {
-                None => None,
+                None | Some(Value::Null) => None,
                 Some(v) => Some(
                     v.as_str()
                         .filter(|d| SCROLL_DIRECTIONS.contains(d))
@@ -392,7 +506,7 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
         }
         "logs" => {
             let kind = match obj.get("kind") {
-                None => "all",
+                None | Some(Value::Null) => "all",
                 Some(v) => v
                     .as_str()
                     .filter(|k| LOG_KINDS.contains(k))
@@ -433,17 +547,29 @@ pub fn parse_cli_response(raw: &str) -> Result<CliResponseEnvelope, String> {
     })
 }
 
-#[cfg(unix)]
 pub fn send_cli_request(
     target: &CliDiscoveryTarget,
     command: &Value,
     timeout: Duration,
 ) -> Result<CliResponseEnvelope, String> {
+    send_cli_request_with_cancel(target, command, timeout, None)
+}
+
+#[cfg(unix)]
+pub fn send_cli_request_with_cancel(
+    target: &CliDiscoveryTarget,
+    command: &Value,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<CliResponseEnvelope, String> {
     use std::os::unix::net::UnixStream;
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("CLI request cancelled".to_string());
+    }
 
     let mut stream =
         UnixStream::connect(&target.socket_path).map_err(|e| format!("CLI connect failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
     let body = serde_json::to_string(&json!({
@@ -458,42 +584,362 @@ pub fn send_cli_request(
         .flush()
         .map_err(|e| format!("CLI flush failed: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|e| format!("CLI read failed: {e}"))?;
-    if n == 0 {
-        return Err("Selt closed the connection without a response".to_string());
+    let deadline = Instant::now() + timeout;
+    let mut reader = BufReader::new((&mut stream).take((MAX_CLI_MESSAGE_BYTES + 1) as u64));
+    let mut buf = Vec::new();
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("CLI request cancelled".to_string());
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("CLI read failed: timed out".to_string());
+        };
+        let slice = if remaining.is_zero() {
+            return Err("CLI read failed: timed out".to_string());
+        } else if cancel.is_some() {
+            remaining.min(CLI_CANCEL_POLL_SLICE)
+        } else {
+            remaining
+        };
+        let _ = reader.get_mut().get_mut().set_read_timeout(Some(slice));
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Err("Selt closed the connection without a response".to_string());
+                }
+                break;
+            }
+            Ok(_) => {
+                if buf.len() > MAX_CLI_MESSAGE_BYTES {
+                    return Err("Response too large".to_string());
+                }
+                if buf.ends_with(b"\n") {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                if buf.len() > MAX_CLI_MESSAGE_BYTES {
+                    return Err("Response too large".to_string());
+                }
+                continue;
+            }
+            Err(e) => return Err(format!("CLI read failed: {e}")),
+        }
     }
-    if line.len() > MAX_CLI_MESSAGE_BYTES {
+    if buf.len() > MAX_CLI_MESSAGE_BYTES {
         return Err("Response too large".to_string());
     }
+    let line = std::str::from_utf8(&buf).map_err(|_| "Invalid response from Selt".to_string())?;
     parse_cli_response(line.trim_end_matches(['\r', '\n']))
 }
 
 #[cfg(not(unix))]
-pub fn send_cli_request(
+pub fn send_cli_request_with_cancel(
     _target: &CliDiscoveryTarget,
     _command: &Value,
     _timeout: Duration,
+    _cancel: Option<&AtomicBool>,
 ) -> Result<CliResponseEnvelope, String> {
     Err("Web Preview IPC requires Unix domain sockets".to_string())
 }
 
 fn bound_preview_output(raw: &str) -> String {
-    let clean = sanitize_preview_text(raw, PREVIEW_OUTPUT_BYTES);
-    if clean.len() <= PREVIEW_OUTPUT_BYTES {
-        return clean;
+    // Request 4 extra bytes so we can detect truncation even across a 4-byte UTF-8 boundary.
+    let probe = sanitize_preview_multiline_text(raw, PREVIEW_OUTPUT_BYTES.saturating_add(4));
+    if probe.len() <= PREVIEW_OUTPUT_BYTES {
+        return probe;
     }
     let mut end = PREVIEW_OUTPUT_BYTES;
-    while end > 0 && !clean.is_char_boundary(end) {
+    while end > 0 && !probe.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n[truncated preview output]", &clean[..end])
+    format!("{}\n[truncated preview output]", &probe[..end])
+}
+
+fn frame_preview_output(body: &str) -> String {
+    format!("{PREVIEW_OUTPUT_HEADER}\n{body}\n{PREVIEW_OUTPUT_FOOTER}")
+}
+
+#[derive(Default)]
+struct ApprovedOriginCache {
+    next_seq: u64,
+    entries: HashMap<String, (u64, HashSet<String>)>,
+}
+
+impl ApprovedOriginCache {
+    fn contains(&self, sid: &str, origin: &str) -> bool {
+        self.entries
+            .get(sid)
+            .is_some_and(|(_, set)| set.contains(origin))
+    }
+
+    fn insert(&mut self, sid: &str, origin: &str) {
+        if self.entries.len() >= MAX_APPROVED_ORIGIN_SESSIONS
+            && !self.entries.contains_key(sid)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries
+            .entry(sid.to_string())
+            .or_insert_with(|| (seq, HashSet::new()))
+            .1
+            .insert(origin.to_string());
+    }
+
+    fn clear(&mut self, session_id: Option<&str>) {
+        match session_id {
+            Some(sid) => {
+                self.entries.remove(sid);
+            }
+            None => {
+                self.entries.clear();
+            }
+        }
+    }
+}
+
+fn session_approved_origins() -> &'static Mutex<ApprovedOriginCache> {
+    static CACHE: OnceLock<Mutex<ApprovedOriginCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ApprovedOriginCache::default()))
+}
+
+fn is_origin_approved_for_session(session_id: Option<&str>, origin: &str) -> bool {
+    let Some(sid) = session_id else {
+        return false;
+    };
+    session_approved_origins()
+        .lock()
+        .ok()
+        .is_some_and(|cache| cache.contains(sid, origin))
+}
+
+pub(crate) fn record_origin_approved_for_session(session_id: Option<&str>, origin: &str) {
+    let Some(sid) = session_id else {
+        return;
+    };
+    if let Ok(mut cache) = session_approved_origins().lock() {
+        cache.insert(sid, origin);
+    }
+}
+
+/// Clear session-scoped external preview origin approvals (e.g. on `/clear`, `/permissions reset`,
+/// or engine reset). Passing `None` clears all cached sessions.
+pub fn clear_session_approved_origins(session_id: Option<&str>) {
+    if let Ok(mut cache) = session_approved_origins().lock() {
+        cache.clear(session_id);
+    }
+}
+
+pub(crate) fn is_external_origin_allowed(ctx: &ToolContext, origin: &str) -> bool {
+    ctx.permission_rules
+        .preview_origins
+        .iter()
+        .any(|r| r == origin)
+        || is_origin_approved_for_session(ctx.current_session_id.as_deref(), origin)
+}
+
+fn attach_preview_runtime_context(obj: &mut Map<String, Value>, cwd: &std::path::Path) {
+    obj.insert("cwd".into(), json!(cwd.to_string_lossy().to_string()));
+    if !obj.contains_key("projectId")
+        && let Ok(project_key) = std::env::var("SELT_PROJECT_KEY")
+    {
+        let trimmed = project_key.trim();
+        if !trimmed.is_empty() {
+            obj.insert("projectId".into(), json!(trimmed));
+        }
+    }
+    if let Ok(tid) = std::env::var("SELT_TERMINAL_ID") {
+        let trimmed = tid.trim();
+        if !trimmed.is_empty() {
+            obj.insert("terminalId".into(), json!(trimmed));
+        }
+    }
+}
+
+fn extract_status_origin(resp: &CliResponseEnvelope) -> Option<(String, bool)> {
+    let data_url = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("url"))
+        .and_then(Value::as_str);
+    let parsed_msg;
+    let msg_url = if data_url.is_none() {
+        parsed_msg = resp
+            .message
+            .as_deref()
+            .and_then(|m| serde_json::from_str::<Value>(m).ok());
+        parsed_msg
+            .as_ref()
+            .and_then(|d| d.get("url"))
+            .and_then(Value::as_str)
+    } else {
+        None
+    };
+    let url = data_url.or(msg_url)?;
+    let norm = normalize_preview_url(url).ok()?;
+    let origin = normalize_preview_origin_rule(&norm.url)?;
+    Some((origin, norm.is_localhost))
+}
+
+/// Issue a preflight `preview status` IPC call to discover the target tab's real origin when the
+/// caller omitted `expected_origin`. Never passes `clearErrors` so denied calls stay read-only.
+pub(crate) fn preflight_preview_status(
+    target: &CliDiscoveryTarget,
+    cwd: &std::path::Path,
+    preview_id: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<(CliResponseEnvelope, Option<(String, bool)>), String> {
+    let mut status_cmd = Map::new();
+    status_cmd.insert("type".into(), json!("preview"));
+    status_cmd.insert("action".into(), json!("status"));
+    if let Some(pid) = preview_id {
+        status_cmd.insert("previewId".into(), json!(pid));
+    }
+    attach_preview_runtime_context(&mut status_cmd, cwd);
+    let resp = send_cli_request_with_cancel(
+        target,
+        &Value::Object(status_cmd),
+        PREVIEW_REQUEST_TIMEOUT,
+        Some(cancel),
+    )?;
+    let origin = if resp.ok {
+        extract_status_origin(&resp)
+    } else {
+        None
+    };
+    Ok((resp, origin))
+}
+
+fn preview_request_timeout(action: &str, cmd: &Value) -> Duration {
+    match action {
+        "handoff" => Duration::from_secs(305),
+        "wait" => {
+            let ms = cmd.get("ms").and_then(Value::as_u64).unwrap_or(0);
+            let timeout_ms = cmd.get("timeoutMs").and_then(Value::as_u64).unwrap_or(0);
+            let wait_ms = ms.max(timeout_ms).clamp(0, 60_000);
+            Duration::from_millis(wait_ms.saturating_add(11_000)).max(PREVIEW_REQUEST_TIMEOUT)
+        }
+        _ => PREVIEW_REQUEST_TIMEOUT,
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn read_bounded_screenshot(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_SCREENSHOT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn format_preview_error_response(resp: CliResponseEnvelope) -> ToolExecResult {
+    let msg = resp
+        .error
+        .or(resp.message)
+        .unwrap_or_else(|| format!("preview failed (exit {})", resp.exit_code));
+    ToolExecResult::err(bound_preview_output(&msg))
+}
+
+fn format_preview_ok_response(
+    action: &str,
+    resp: CliResponseEnvelope,
+    cancel: &AtomicBool,
+) -> ToolExecResult {
+    let screenshot_path = if action == "screenshot" {
+        resp.data
+            .as_ref()
+            .and_then(|d| d.get("imagePath"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+    } else {
+        None
+    };
+    // Create the unlink guard BEFORE checking cancel so the temp file is never leaked.
+    let _screenshot_guard = TempFileGuard(screenshot_path.clone());
+    if cancel.load(Ordering::Relaxed) {
+        return ToolExecResult::err("error: preview cancelled");
+    }
+    let mut images = Vec::new();
+    if let Some(img_path) = screenshot_path.as_deref() {
+        let media_type = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("mediaType"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        match read_bounded_screenshot(img_path) {
+            Ok(bytes) if bytes.len() > MAX_SCREENSHOT_BYTES => {
+                return ToolExecResult::err(format!(
+                    "error: screenshot exceeds the {} MiB limit; retry with format=\"jpeg\" or a smaller selector",
+                    MAX_SCREENSHOT_BYTES / (1024 * 1024)
+                ));
+            }
+            Ok(bytes) if bytes.is_empty() => {
+                return ToolExecResult::err("error: screenshot file was empty");
+            }
+            Ok(bytes) => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                images.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": b64,
+                    }
+                }));
+            }
+            Err(e) => {
+                return ToolExecResult::err(format!("error: failed to read screenshot file: {e}"));
+            }
+        }
+    }
+    let raw_text = resp
+        .message
+        .or_else(|| {
+            resp.data
+                .map(|d| serde_json::to_string(&d).unwrap_or_default())
+        })
+        .unwrap_or_else(|| "ok".to_string());
+    let mut result = ToolExecResult::ok(bound_preview_output(&raw_text));
+    result.images = images;
+    result
 }
 
 pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
+    run_preview_with_target(ctx, input, discover_cli_target())
+}
+
+fn run_preview_with_target(
+    ctx: &ToolContext,
+    input: &Value,
+    target: Option<CliDiscoveryTarget>,
+) -> ToolExecResult {
+    let mut res = run_preview_inner(ctx, input, target);
+    res.content = frame_preview_output(&res.content);
+    res
+}
+
+fn run_preview_inner(
+    ctx: &ToolContext,
+    input: &Value,
+    target: Option<CliDiscoveryTarget>,
+) -> ToolExecResult {
     if ctx.cancel.load(Ordering::Relaxed) {
         return ToolExecResult::err("error: preview cancelled");
     }
@@ -501,7 +947,7 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Ok(c) => c,
         Err(err) => return ToolExecResult::refused(format!("error: {err}")),
     };
-    let Some(target) = discover_cli_target() else {
+    let Some(target) = target else {
         return ToolExecResult::err("error: Web Preview is unavailable outside Selt desktop");
     };
     let action = cmd
@@ -509,148 +955,127 @@ pub fn run_preview(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if let Some(obj) = cmd.as_object_mut() {
+        attach_preview_runtime_context(obj, &ctx.cwd);
+    }
+
+    let mut preflight_resp: Option<CliResponseEnvelope> = None;
     let origin_to_gate: Option<String> = if action == "open" {
         cmd.get("url")
             .and_then(Value::as_str)
             .and_then(|u| normalize_preview_url(u).ok())
             .filter(|n| !n.is_localhost)
             .and_then(|n| normalize_preview_origin_rule(&n.url))
-    } else if matches!(action.as_str(), "click" | "fill" | "type" | "press") {
-        cmd.get("expectedOrigin")
-            .and_then(Value::as_str)
-            .and_then(|o| normalize_preview_url(o).ok())
-            .filter(|n| !n.is_localhost)
-            .and_then(|n| normalize_preview_origin_rule(&n.url))
+    } else if action != "close" {
+        if let Some(exp) = cmd.get("expectedOrigin").and_then(Value::as_str) {
+            normalize_preview_url(exp)
+                .ok()
+                .filter(|n| !n.is_localhost)
+                .and_then(|n| normalize_preview_origin_rule(&n.url))
+        } else {
+            let preview_id = cmd
+                .get("previewId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match preflight_preview_status(&target, &ctx.cwd, preview_id.as_deref(), &ctx.cancel) {
+                Err(err) => return ToolExecResult::err(format!("error: {err}")),
+                Ok((resp, origin_info)) => {
+                    if !resp.ok {
+                        return format_preview_error_response(resp);
+                    }
+                    let gate = if let Some((origin, is_localhost)) = origin_info {
+                        if !origin.is_empty()
+                            && let Some(obj) = cmd.as_object_mut()
+                        {
+                            obj.insert("expectedOrigin".into(), json!(origin));
+                        }
+                        (!is_localhost && !origin.is_empty()).then_some(origin)
+                    } else {
+                        None
+                    };
+                    preflight_resp = Some(resp);
+                    gate
+                }
+            }
+        }
     } else {
         None
     };
-    if matches!(action.as_str(), "fill" | "type")
+    let needs_secret_approval = matches!(action.as_str(), "fill" | "type")
         && cmd
             .get("text")
             .and_then(Value::as_str)
             .is_some_and(|t| t.contains("{{secret:"))
-        && ctx.permission_mode != AgentPermissionMode::Always
-    {
-        let selector = cmd.get("selector").and_then(Value::as_str).unwrap_or("?");
-        let approved = ctx.approve_bash.as_ref().is_some_and(|hook| {
-            hook(
-                &format!("secret {action}_preview -> {selector}"),
-                "injects a vaulted secret handle into a Web Preview input",
-            )
-        });
-        if !approved {
-            return ToolExecResult::refused(
-                "error: injecting a vaulted secret into Web Preview requires approval",
-            );
+        && ctx.permission_mode != AgentPermissionMode::Always;
+    let needs_origin_approval = if ctx.permission_mode != AgentPermissionMode::Always {
+        origin_to_gate.filter(|origin| !is_external_origin_allowed(ctx, origin))
+    } else {
+        None
+    };
+    match (needs_secret_approval, needs_origin_approval) {
+        (true, Some(origin)) => {
+            let selector = cmd.get("selector").and_then(Value::as_str).unwrap_or("?");
+            let approved = ctx.approve_bash.as_ref().is_some_and(|hook| {
+                hook(
+                    &format!("secret {action}_preview -> {selector} on {origin}"),
+                    "injects a vaulted secret handle into a Web Preview input on an external origin not in project previewOrigins",
+                )
+            });
+            if !approved {
+                return ToolExecResult::refused(format!(
+                    "error: injecting a vaulted secret into Web Preview on {origin} requires approval"
+                ));
+            }
+            record_origin_approved_for_session(ctx.current_session_id.as_deref(), &origin);
         }
-    }
-    if let Some(origin) = origin_to_gate
-        && ctx.permission_mode != AgentPermissionMode::Always
-    {
-        let allowed = ctx
-            .permission_rules
-            .preview_origins
-            .iter()
-            .any(|r| r == &origin);
-        if !allowed {
-            let approved = match ctx.approve_bash.as_ref() {
-                Some(hook) => hook(
+        (true, None) => {
+            let selector = cmd.get("selector").and_then(Value::as_str).unwrap_or("?");
+            let origin_suffix = cmd
+                .get("expectedOrigin")
+                .and_then(Value::as_str)
+                .map(|o| format!(" on {o}"))
+                .unwrap_or_default();
+            let approved = ctx.approve_bash.as_ref().is_some_and(|hook| {
+                hook(
+                    &format!("secret {action}_preview -> {selector}{origin_suffix}"),
+                    "injects a vaulted secret handle into a Web Preview input",
+                )
+            });
+            if !approved {
+                return ToolExecResult::refused(
+                    "error: injecting a vaulted secret into Web Preview requires approval",
+                );
+            }
+        }
+        (false, Some(origin)) => {
+            let approved = ctx.approve_bash.as_ref().is_some_and(|hook| {
+                hook(
                     &format!("preview {action} {origin}"),
                     "external preview origin not in project previewOrigins",
-                ),
-                None => false,
-            };
+                )
+            });
             if !approved {
                 return ToolExecResult::refused(format!(
                     "error: external preview origin {origin} requires approval"
                 ));
             }
+            record_origin_approved_for_session(ctx.current_session_id.as_deref(), &origin);
         }
+        (false, None) => {}
     }
 
-    if let Some(obj) = cmd.as_object_mut() {
-        obj.insert("cwd".into(), json!(ctx.cwd.to_string_lossy().to_string()));
-        if let Some(tid) = std::env::var("SELT_TERMINAL_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        {
-            obj.insert("terminalId".into(), json!(tid));
-        }
+    let wants_clear_errors = cmd.get("clearErrors").and_then(Value::as_bool) == Some(true);
+    if action == "status"
+        && !wants_clear_errors
+        && let Some(resp) = preflight_resp
+    {
+        return format_preview_ok_response(&action, resp, &ctx.cancel);
     }
 
-    let timeout = if action == "handoff" {
-        Duration::from_secs(300)
-    } else {
-        PREVIEW_REQUEST_TIMEOUT
-    };
-    match send_cli_request(&target, &cmd, timeout) {
-        Ok(resp) if resp.ok => {
-            if ctx.cancel.load(Ordering::Relaxed) {
-                return ToolExecResult::err("error: preview cancelled");
-            }
-            let mut images = Vec::new();
-            if action == "screenshot"
-                && let Some(data) = resp.data.as_ref()
-                && let Some(img_path) = data.get("imagePath").and_then(Value::as_str)
-            {
-                let media_type = data
-                    .get("mediaType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/png");
-                if let Ok(bytes) = std::fs::read(img_path)
-                    && !bytes.is_empty()
-                    && bytes.len() <= 8 * 1024 * 1024
-                {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    images.push(json!({
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": media_type,
-                            "data": b64,
-                        }
-                    }));
-                }
-                let _ = std::fs::remove_file(img_path);
-            }
-            let raw_text = resp
-                .message
-                .or_else(|| {
-                    resp.data
-                        .map(|d| serde_json::to_string(&d).unwrap_or_default())
-                })
-                .unwrap_or_else(|| "ok".to_string());
-            let bounded = bound_preview_output(&raw_text);
-            let framed = if matches!(
-                action.as_str(),
-                "open"
-                    | "reload"
-                    | "status"
-                    | "viewport"
-                    | "close"
-                    | "handoff"
-                    | "back"
-                    | "forward"
-                    | "screenshot"
-                    | "snapshot"
-                    | "get"
-                    | "logs"
-            ) {
-                format!("[Web Preview — untrusted page data]\n{bounded}")
-            } else {
-                bounded
-            };
-            let mut result = ToolExecResult::ok(framed);
-            result.images = images;
-            result
-        }
-        Ok(resp) => {
-            let msg = resp
-                .error
-                .or(resp.message)
-                .unwrap_or_else(|| format!("preview failed (exit {})", resp.exit_code));
-            ToolExecResult::err(bound_preview_output(&msg))
-        }
+    let timeout = preview_request_timeout(&action, &cmd);
+    match send_cli_request_with_cancel(&target, &cmd, timeout, Some(&ctx.cancel)) {
+        Ok(resp) if resp.ok => format_preview_ok_response(&action, resp, &ctx.cancel),
+        Ok(resp) => format_preview_error_response(resp),
         Err(err) => ToolExecResult::err(format!("error: {err}")),
     }
 }
@@ -670,18 +1095,24 @@ fn is_canonical_preview_id(id: &str) -> bool {
     })
 }
 
-/// Extract open non-handoff `previewId`s from a host-assembled `preview` tool result containing `openTabs`.
+/// Extract open non-handoff, non-private `previewId`s from a host-assembled `preview` tool result containing `openTabs`.
 /// Returns `None` if the tool result does not carry an `openTabs` array.
 pub(crate) fn extract_open_preview_ids(content: &str) -> Option<Vec<String>> {
-    let body = content
-        .strip_prefix("[Web Preview — untrusted page data]\n")
-        .unwrap_or(content)
+    let trimmed = content.trim();
+    let stripped = trimmed
+        .strip_prefix(PREVIEW_OUTPUT_HEADER)
+        .unwrap_or(trimmed);
+    let body = stripped
+        .strip_suffix(PREVIEW_OUTPUT_FOOTER)
+        .unwrap_or(stripped)
         .trim();
     let parsed: Value = serde_json::from_str(body).ok()?;
     let tabs = parsed.get("openTabs")?.as_array()?;
     let ids = tabs
         .iter()
         .filter(|t| t.get("handoff").and_then(Value::as_bool) != Some(true))
+        .filter(|t| t.get("private").and_then(Value::as_bool) != Some(true))
+        .filter(|t| t.get("ownedByYou").and_then(Value::as_bool) != Some(false))
         .filter_map(|t| t.get("previewId").and_then(Value::as_str))
         .filter(|id| is_canonical_preview_id(id))
         .take(MAX_OPEN_PREVIEWS)
@@ -706,6 +1137,16 @@ pub(crate) fn reconcile_open_preview_tabs(
     if !res.is_error {
         if let Some(ids) = extract_open_preview_ids(&res.content) {
             *open_tabs = ids;
+        } else if action == "close" {
+            if input.get("all").and_then(Value::as_bool) == Some(true) {
+                open_tabs.clear();
+            } else if let Some(pid) = input
+                .get("preview_id")
+                .and_then(Value::as_str)
+                .filter(|id| is_canonical_preview_id(id))
+            {
+                open_tabs.retain(|id| id != pid);
+            }
         }
         return;
     }
@@ -725,7 +1166,7 @@ pub(crate) fn reconcile_open_preview_tabs(
         }
         return;
     }
-    if action == "handoff" {
+    if action == "handoff" && res.executed {
         if let Some(pid) = input
             .get("preview_id")
             .and_then(Value::as_str)
@@ -805,9 +1246,9 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            extract_open_preview_ids(
-                "[Web Preview — untrusted page data]\n{\"openTabs\":[{\"previewId\":\"preview-1\",\"handoff\":false},{\"previewId\":\"preview-2\",\"handoff\":true},{\"previewId\":\"SPOOFED\",\"handoff\":false}]}"
-            ),
+            extract_open_preview_ids(&frame_preview_output(
+                "{\"openTabs\":[{\"previewId\":\"preview-1\",\"handoff\":false},{\"previewId\":\"preview-2\",\"handoff\":true},{\"previewId\":\"SPOOFED\",\"handoff\":false}]}"
+            )),
             Some(vec!["preview-1".to_string()])
         );
         assert_eq!(
@@ -871,5 +1312,611 @@ mod tests {
 
         let big = "a".repeat(PREVIEW_OUTPUT_BYTES + 200);
         assert!(bound_preview_output(&big).len() <= PREVIEW_OUTPUT_BYTES + 40);
+    }
+
+    #[test]
+    fn extract_open_preview_ids_excludes_private_and_handoff_tabs() {
+        let payload = frame_preview_output(
+            r#"{"openTabs":[{"previewId":"preview-1","handoff":false,"private":false},{"previewId":"preview-2","handoff":true,"private":false},{"previewId":"preview-3","handoff":false,"private":true}]}"#,
+        );
+        assert_eq!(
+            extract_open_preview_ids(&payload),
+            Some(vec!["preview-1".to_string()])
+        );
+    }
+
+    #[test]
+    fn bound_preview_output_preserves_newlines_and_marks_truncation() {
+        let multiline = "line 1\n\tline 2\nline 3";
+        assert_eq!(bound_preview_output(multiline), multiline);
+
+        let exact = "a".repeat(PREVIEW_OUTPUT_BYTES);
+        assert_eq!(bound_preview_output(&exact), exact);
+
+        let over = "a".repeat(PREVIEW_OUTPUT_BYTES + 1);
+        let bounded = bound_preview_output(&over);
+        assert!(bounded.ends_with("\n[truncated preview output]"));
+        assert!(bounded.len() <= PREVIEW_OUTPUT_BYTES + "\n[truncated preview output]".len());
+
+        // 4-byte UTF-8 boundary right across PREVIEW_OUTPUT_BYTES.
+        let mut utf8_over = "a".repeat(PREVIEW_OUTPUT_BYTES - 1);
+        utf8_over.push('🦀');
+        let bounded_utf8 = bound_preview_output(&utf8_over);
+        assert!(bounded_utf8.ends_with("\n[truncated preview output]"));
+    }
+
+    #[test]
+    fn parse_preview_request_handles_fill_type_whitespace_nulls_and_new_actions() {
+        // fill allows empty string and preserves whitespace, \n, \t.
+        let fill_empty = parse_preview_request(&json!({
+            "action": "fill",
+            "selector": "#q",
+            "text": ""
+        }))
+        .unwrap();
+        assert_eq!(fill_empty["text"], "");
+
+        let fill_ws = parse_preview_request(&json!({
+            "action": "fill",
+            "selector": "#bio",
+            "text": "  hello\n\tworld  "
+        }))
+        .unwrap();
+        assert_eq!(fill_ws["text"], "  hello\n\tworld  ");
+
+        let type_ws = parse_preview_request(&json!({
+            "action": "type",
+            "selector": "#bio",
+            "text": "  hi\tthere\n"
+        }))
+        .unwrap();
+        assert_eq!(type_ws["text"], "  hi\tthere\n");
+
+        // type rejects empty string; both reject other C0 controls.
+        assert!(
+            parse_preview_request(&json!({ "action": "type", "selector": "#q", "text": "" }))
+                .is_err()
+        );
+        assert!(
+            parse_preview_request(&json!({ "action": "fill", "selector": "#q", "text": "a\x00b" }))
+                .is_err()
+        );
+        assert!(
+            parse_preview_request(&json!({ "action": "type", "selector": "#q", "text": "a\x07b" }))
+                .is_err()
+        );
+
+        // Value::Null treated identically to omitted fields.
+        let scroll = parse_preview_request(&json!({
+            "action": "scroll",
+            "direction": null,
+            "amount": null,
+            "selector": "#footer"
+        }))
+        .unwrap();
+        assert!(scroll.get("direction").is_none());
+        assert_eq!(scroll["selector"], "#footer");
+
+        let logs = parse_preview_request(&json!({
+            "action": "logs",
+            "kind": null,
+            "clear": null
+        }))
+        .unwrap();
+        assert_eq!(logs["kind"], "all");
+        assert_eq!(logs["clear"], false);
+
+        // select_option
+        let sel_val = parse_preview_request(&json!({
+            "action": "select_option",
+            "selector": "#country",
+            "value": "us"
+        }))
+        .unwrap();
+        assert_eq!(sel_val["action"], "select_option");
+        assert_eq!(sel_val["value"], "us");
+        let sel_empty = parse_preview_request(&json!({
+            "action": "select_option",
+            "selector": "#country",
+            "value": ""
+        }))
+        .unwrap();
+        assert_eq!(sel_empty["value"], "");
+        let sel_label = parse_preview_request(&json!({
+            "action": "select_option",
+            "selector": "#country",
+            "label": "United States"
+        }))
+        .unwrap();
+        assert_eq!(sel_label["label"], "United States");
+        assert!(
+            parse_preview_request(&json!({
+                "action": "select_option",
+                "selector": "#country",
+                "value": null,
+                "label": null
+            }))
+            .is_err()
+        );
+
+        // wait with timeout_ms, state, url_contains
+        let wait_url = parse_preview_request(&json!({
+            "action": "wait",
+            "url_contains": "/dashboard",
+            "timeout_ms": 5000,
+            "state": null
+        }))
+        .unwrap();
+        assert_eq!(wait_url["urlContains"], "/dashboard");
+        assert_eq!(wait_url["timeoutMs"], 5000);
+        let wait_state = parse_preview_request(&json!({
+            "action": "wait",
+            "selector": "#spinner",
+            "state": "hidden"
+        }))
+        .unwrap();
+        assert_eq!(wait_state["state"], "hidden");
+        assert!(
+            parse_preview_request(&json!({
+                "action": "wait",
+                "state": "visible"
+            }))
+            .is_err()
+        );
+
+        // screenshot with full_scale and format
+        let shot = parse_preview_request(&json!({
+            "action": "screenshot",
+            "format": "jpeg",
+            "full_scale": true
+        }))
+        .unwrap();
+        assert_eq!(shot["format"], "jpeg");
+        assert_eq!(shot["fullScale"], true);
+        let shot_null = parse_preview_request(&json!({
+            "action": "screenshot",
+            "format": null,
+            "full_scale": null
+        }))
+        .unwrap();
+        assert!(shot_null.get("format").is_none());
+        assert!(shot_null.get("fullScale").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_cli_request_polls_cancel_and_bounds_oversized_response() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from("/tmp").join(format!("selt-pi-{short}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("c.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            // 1. Stall until client drops (cancel polling test).
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            let _ = BufReader::new(&mut s1).read_line(&mut req);
+            std::thread::sleep(Duration::from_secs(2));
+            drop(s1);
+
+            // 2. Oversized response without newline.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut req2 = String::new();
+            let _ = BufReader::new(&mut s2).read_line(&mut req2);
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..((MAX_CLI_MESSAGE_BYTES / chunk.len()) + 2) {
+                if s2.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let target = CliDiscoveryTarget {
+            socket_path: sock,
+            token: "tok-1".into(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let err = send_cli_request_with_cancel(
+            &target,
+            &json!({"type": "preview", "action": "status"}),
+            Duration::from_secs(10),
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "got: {err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let big_err = send_cli_request_with_cancel(
+            &target,
+            &json!({"type": "preview", "action": "status"}),
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap_err();
+        assert!(big_err.contains("Response too large"), "got: {big_err}");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_preview_frames_all_responses_and_caches_origin_approval() {
+        use std::collections::BTreeSet;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from("/tmp").join(format!("selt-pg-{short}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("c.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for i in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let _ = BufReader::new(&mut s).read_line(&mut line);
+                let resp = if i == 2 {
+                    json!({"ok": false, "exitCode": 1, "error": "boom"})
+                } else {
+                    json!({"ok": true, "exitCode": 0, "message": format!("ok-{i}")})
+                };
+                writeln!(s, "{resp}").unwrap();
+            }
+        });
+
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let prompts_ref = Arc::clone(&prompts);
+        let sid = format!("sess-preview-{}", uuid::Uuid::new_v4().simple());
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Ask,
+            permission_rules: Default::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: Some(Arc::new(move |cmd, _| {
+                prompts_ref.fetch_add(1, Ordering::Relaxed);
+                cmd.contains("https://example.com")
+            })),
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: Some(sid),
+            provider: None,
+            worldline_candidate: false,
+        };
+        let target = CliDiscoveryTarget {
+            socket_path: sock,
+            token: "tok".into(),
+        };
+
+        // 1. fill with {{secret:...}} on external origin triggers ONE combined prompt.
+        let r1 = run_preview_with_target(
+            &ctx,
+            &json!({
+                "action": "fill",
+                "selector": "#pw",
+                "text": "{{secret:sec_12345678}}",
+                "expected_origin": "https://example.com"
+            }),
+            Some(target.clone()),
+        );
+        assert!(!r1.is_error, "got: {}", r1.content);
+        assert!(r1.content.starts_with(PREVIEW_OUTPUT_HEADER));
+        assert!(r1.content.ends_with(PREVIEW_OUTPUT_FOOTER));
+        assert_eq!(prompts.load(Ordering::Relaxed), 1);
+
+        // 2. Subsequent read (snapshot) on the same external origin reuses session approval (no prompt).
+        let r2 = run_preview_with_target(
+            &ctx,
+            &json!({
+                "action": "snapshot",
+                "expected_origin": "https://example.com"
+            }),
+            Some(target.clone()),
+        );
+        assert!(!r2.is_error, "got: {}", r2.content);
+        assert_eq!(prompts.load(Ordering::Relaxed), 1);
+
+        // 3. Error response is also framed.
+        let r3 = run_preview_with_target(
+            &ctx,
+            &json!({
+                "action": "click",
+                "selector": "#missing",
+                "expected_origin": "https://example.com"
+            }),
+            Some(target),
+        );
+        assert!(r3.is_error);
+        assert!(r3.content.starts_with(PREVIEW_OUTPUT_HEADER));
+        assert!(r3.content.contains("boom"));
+        assert!(r3.content.ends_with(PREVIEW_OUTPUT_FOOTER));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_open_preview_tabs_clears_on_close_without_open_tabs() {
+        let mut tracked = vec!["preview-1".to_string(), "preview-2".to_string()];
+        reconcile_open_preview_tabs(
+            &mut tracked,
+            &json!({"action": "close", "preview_id": "preview-1"}),
+            &ToolExecResult::ok(frame_preview_output("{\"closed\":true}")),
+        );
+        assert_eq!(tracked, vec!["preview-2".to_string()]);
+        reconcile_open_preview_tabs(
+            &mut tracked,
+            &json!({"action": "close", "all": true}),
+            &ToolExecResult::ok(frame_preview_output("{\"closed\":true}")),
+        );
+        assert!(tracked.is_empty());
+    }
+
+    #[test]
+    fn extract_open_preview_ids_excludes_unowned_tabs_and_reconcile_guards_refused_handoff() {
+        let payload = frame_preview_output(
+            r#"{"openTabs":[{"previewId":"preview-1","ownedByYou":true},{"previewId":"preview-2","ownedByYou":false},{"previewId":"preview-3"}]}"#,
+        );
+        assert_eq!(
+            extract_open_preview_ids(&payload),
+            Some(vec!["preview-1".to_string(), "preview-3".to_string()])
+        );
+
+        let mut tracked = vec!["preview-1".to_string(), "preview-2".to_string()];
+        reconcile_open_preview_tabs(
+            &mut tracked,
+            &json!({"action": "handoff", "preview_id": "preview-2", "reason": "login"}),
+            &ToolExecResult::refused("error: external preview origin requires approval"),
+        );
+        assert_eq!(
+            tracked,
+            vec!["preview-1".to_string(), "preview-2".to_string()]
+        );
+
+        reconcile_open_preview_tabs(
+            &mut tracked,
+            &json!({"action": "handoff", "preview_id": "preview-2", "reason": "login"}),
+            &ToolExecResult::err("error: preview handoff timed out"),
+        );
+        assert_eq!(tracked, vec!["preview-1".to_string()]);
+    }
+
+    #[test]
+    fn preview_request_timeouts_match_headroom_contract() {
+        assert_eq!(
+            preview_request_timeout("status", &json!({})),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            preview_request_timeout("handoff", &json!({})),
+            Duration::from_secs(305)
+        );
+        assert_eq!(
+            preview_request_timeout("wait", &json!({"ms": 1_000})),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            preview_request_timeout("wait", &json!({"ms": 20_000})),
+            Duration::from_secs(31)
+        );
+        assert_eq!(
+            preview_request_timeout("wait", &json!({"timeoutMs": 60_000})),
+            Duration::from_secs(71)
+        );
+        assert_eq!(
+            preview_request_timeout("wait", &json!({"ms": 99_999})),
+            Duration::from_secs(71)
+        );
+    }
+
+    #[test]
+    fn approved_origin_cache_clears_and_evicts_oldest_only() {
+        let mut cache = ApprovedOriginCache::default();
+        for i in 0..MAX_APPROVED_ORIGIN_SESSIONS {
+            cache.insert(&format!("s-{i}"), "https://a.example");
+        }
+        assert!(cache.contains("s-0", "https://a.example"));
+        // Inserting one more evicts only the oldest entry (0), keeping 1..MAX.
+        cache.insert(
+            &format!("s-{MAX_APPROVED_ORIGIN_SESSIONS}"),
+            "https://a.example",
+        );
+        assert!(!cache.contains("s-0", "https://a.example"));
+        assert!(cache.contains("s-1", "https://a.example"));
+        assert!(cache.contains(
+            &format!("s-{MAX_APPROVED_ORIGIN_SESSIONS}"),
+            "https://a.example"
+        ));
+
+        cache.clear(Some("s-1"));
+        assert!(!cache.contains("s-1", "https://a.example"));
+        assert!(cache.contains("s-2", "https://a.example"));
+
+        cache.clear(None);
+        assert!(cache.entries.is_empty());
+
+        // Exercise global clear_session_approved_origins for a single unique session ID.
+        let sid = format!("global-clear-{}", uuid::Uuid::new_v4().simple());
+        record_origin_approved_for_session(Some(&sid), "https://b.example");
+        assert!(is_origin_approved_for_session(
+            Some(&sid),
+            "https://b.example"
+        ));
+        clear_session_approved_origins(Some(&sid));
+        assert!(!is_origin_approved_for_session(
+            Some(&sid),
+            "https://b.example"
+        ));
+    }
+
+    #[test]
+    fn screenshot_guard_unlinks_on_cancel_and_reads_bounded() {
+        let dir = PathBuf::from("/tmp").join(format!(
+            "selt-shot-guard-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("s.png");
+        std::fs::write(&shot, b"png-bytes").unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let resp = CliResponseEnvelope {
+            ok: true,
+            exit_code: 0,
+            message: None,
+            error: None,
+            data: Some(json!({ "imagePath": shot.to_string_lossy(), "mediaType": "image/png" })),
+        };
+        let res = format_preview_ok_response("screenshot", resp, &cancel);
+        assert!(res.is_error);
+        assert!(
+            !shot.exists(),
+            "screenshot temp file must be unlinked on cancel"
+        );
+
+        let big = dir.join("big.png");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len((MAX_SCREENSHOT_BYTES + 4096) as u64).unwrap();
+        let bytes = read_bounded_screenshot(&big).unwrap();
+        assert_eq!(bytes.len(), MAX_SCREENSHOT_BYTES + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_preview_preflights_status_when_expected_origin_omitted() {
+        use std::collections::BTreeSet;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from("/tmp").join(format!("selt-pf-{short}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("c.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let accept_one = |listener: &UnixListener| -> Value {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let _ = BufReader::new(&mut s).read_line(&mut line);
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let cmd = &req["command"];
+                let resp = match cmd["action"].as_str().unwrap_or("") {
+                    "status" => json!({
+                        "ok": true,
+                        "exitCode": 0,
+                        "data": { "previewId": "preview-1", "url": "https://ext.example.com/app", "openTabs": [] }
+                    }),
+                    "reload" => {
+                        assert_eq!(cmd["expectedOrigin"], "https://ext.example.com");
+                        json!({"ok": true, "exitCode": 0, "message": "reloaded"})
+                    }
+                    "close" => {
+                        assert!(cmd.get("expectedOrigin").is_none());
+                        json!({"ok": true, "exitCode": 0, "message": "closed"})
+                    }
+                    other => panic!("unexpected action: {other}"),
+                };
+                writeln!(s, "{resp}").unwrap();
+                req
+            };
+            // 1. status (denied) -> 1 IPC call
+            let r1 = accept_one(&listener);
+            assert_eq!(r1["command"]["action"], "status");
+            // 2. status (approved) -> 1 IPC call (returned directly, no second round-trip)
+            let r2 = accept_one(&listener);
+            assert_eq!(r2["command"]["action"], "status");
+            // 3. reload (already approved for session) -> preflight status + reload with pinned expectedOrigin
+            let r3 = accept_one(&listener);
+            assert_eq!(r3["command"]["action"], "status");
+            let r4 = accept_one(&listener);
+            assert_eq!(r4["command"]["action"], "reload");
+            // 4. close -> 1 IPC call (no preflight)
+            let r5 = accept_one(&listener);
+            assert_eq!(r5["command"]["action"], "close");
+        });
+
+        let target = CliDiscoveryTarget {
+            socket_path: sock,
+            token: "tok".into(),
+        };
+        let sid = format!("sess-pf-{}", uuid::Uuid::new_v4().simple());
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let prompts_ref = Arc::clone(&prompts);
+        let deny_ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Ask,
+            permission_rules: Default::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: Some(Arc::new(move |cmd, _| {
+                prompts_ref.fetch_add(1, Ordering::Relaxed);
+                assert!(cmd.contains("https://ext.example.com"), "got: {cmd}");
+                false
+            })),
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: Some(sid.clone()),
+            provider: None,
+            worldline_candidate: false,
+        };
+        let denied = run_preview_with_target(
+            &deny_ctx,
+            &json!({"action": "status"}),
+            Some(target.clone()),
+        );
+        assert!(denied.is_error && !denied.executed);
+        assert_eq!(prompts.load(Ordering::Relaxed), 1);
+
+        let prompts_ref2 = Arc::clone(&prompts);
+        let allow_ctx = ToolContext {
+            approve_bash: Some(Arc::new(move |cmd, _| {
+                prompts_ref2.fetch_add(1, Ordering::Relaxed);
+                cmd.contains("https://ext.example.com")
+            })),
+            ..deny_ctx
+        };
+        let ok_status = run_preview_with_target(
+            &allow_ctx,
+            &json!({"action": "status"}),
+            Some(target.clone()),
+        );
+        assert!(!ok_status.is_error, "{}", ok_status.content);
+        assert!(ok_status.content.contains("https://ext.example.com/app"));
+        assert_eq!(prompts.load(Ordering::Relaxed), 2);
+
+        let ok_reload = run_preview_with_target(
+            &allow_ctx,
+            &json!({"action": "reload"}),
+            Some(target.clone()),
+        );
+        assert!(!ok_reload.is_error, "{}", ok_reload.content);
+        assert_eq!(prompts.load(Ordering::Relaxed), 2);
+
+        let ok_close =
+            run_preview_with_target(&allow_ctx, &json!({"action": "close"}), Some(target));
+        assert!(!ok_close.is_error, "{}", ok_close.content);
+
+        server.join().unwrap();
+        clear_session_approved_origins(Some(&sid));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

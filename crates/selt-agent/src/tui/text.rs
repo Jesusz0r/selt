@@ -18,6 +18,7 @@ const DIM: &str = "\x1b[90m";
 const BOLD: &str = "\x1b[1m";
 const ITALIC: &str = "\x1b[3m";
 const UNDERLINE: &str = "\x1b[4m";
+const STRIKE: &str = "\x1b[9m";
 const AMBER_BOLD: &str = "\x1b[1;33m";
 const CYAN: &str = "\x1b[36m";
 
@@ -433,7 +434,247 @@ fn selt_file_osc8_uri(target: &str) -> String {
     )
 }
 
-/// Format inline markdown (`**bold**`, `*italic*`, `` `code` ``, and clickable OSC 8 web/file links).
+fn is_escaped(chars: &[char], i: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut j = i;
+    while j > 0 && chars[j - 1] == '\\' {
+        backslashes += 1;
+        j -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn find_closing_single_dollar(chars: &[char], start: usize) -> Option<usize> {
+    let mut k = start;
+    while k < chars.len() {
+        if chars[k] == '\\' {
+            k += 2;
+            continue;
+        }
+        if chars[k] == '`' {
+            return None;
+        }
+        if chars[k] == '$' {
+            return Some(k - start);
+        }
+        k += 1;
+    }
+    None
+}
+
+fn find_double_dollar_close(chars: &[char], start: usize) -> Option<usize> {
+    let mut k = start;
+    while k + 1 < chars.len() {
+        if chars[k] == '\\' {
+            k += 2;
+            continue;
+        }
+        if chars[k] == '`' {
+            return None;
+        }
+        if chars[k] == '$' && chars[k + 1] == '$' {
+            return Some(k - start);
+        }
+        k += 1;
+    }
+    None
+}
+
+fn inline_dollar_span_len(chars: &[char], i: usize) -> Option<usize> {
+    if chars[i] != '$' {
+        return None;
+    }
+    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '$' || is_escaped(chars, i)) {
+        return None;
+    }
+    if !chars
+        .get(i + 1)
+        .is_some_and(|&c| c != '$' && !c.is_whitespace())
+    {
+        return None;
+    }
+    let end = find_closing_single_dollar(chars, i + 1)?;
+    if end == 0 || chars[i + end].is_whitespace() {
+        return None;
+    }
+    // Guard against shell expansions such as `$VAR`, `${VAR}`, `$(cmd)`, `$?`, and `$$`.
+    if chars
+        .get(i + end + 2)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '{' | '(' | '?' | '$'))
+    {
+        return None;
+    }
+    let inner_raw: String = chars[i + 1..i + 1 + end].iter().collect();
+    super::math::looks_like_inline_dollar_math(&inner_raw).then_some(end)
+}
+
+fn is_ascii_word_or_path_sep(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '\\')
+}
+
+fn star_run_len(chars: &[char], start: usize) -> usize {
+    chars[start..].iter().take_while(|&&c| c == '*').count()
+}
+
+fn is_emphasis_run_opener(chars: &[char], start: usize, run: usize) -> bool {
+    if run == 0 || run > 3 || is_escaped(chars, start) {
+        return false;
+    }
+    let prev = start.checked_sub(1).and_then(|idx| chars.get(idx)).copied();
+    let Some(&next) = chars.get(start + run) else {
+        return false;
+    };
+    if next.is_whitespace() || next == '*' || prev == Some('*') {
+        return false;
+    }
+    // Guard path globs such as `**/*.rs`, `*/foo`, `*.rs`, and `foo*.toml`.
+    if matches!(next, '/' | '\\') {
+        return false;
+    }
+    if next == '.'
+        && chars
+            .get(start + run + 1)
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    // Guard intra-word globs and arithmetic (e.g., `src/**/*.rs`, `2*3*4`, `2*(x+1)*3`).
+    // Uses ASCII alphanumeric so CJK emphasis like `这是**重要**的` stays allowed.
+    if prev.is_some_and(is_ascii_word_or_path_sep)
+        && (is_ascii_word_or_path_sep(next) || matches!(next, '.' | '(' | '[' | '{'))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_emphasis_run_closer(chars: &[char], pos: usize, run: usize) -> bool {
+    let Some(&prev) = pos.checked_sub(1).and_then(|idx| chars.get(idx)) else {
+        return false;
+    };
+    if prev.is_whitespace() || is_escaped(chars, pos) {
+        return false;
+    }
+    if let Some(&next) = chars.get(pos + run) {
+        if is_ascii_word_or_path_sep(prev) && is_ascii_word_or_path_sep(next) {
+            return false;
+        }
+        if matches!(prev, '/' | '\\') && next == '.' {
+            return false;
+        }
+        if is_ascii_word_or_path_sep(prev)
+            && next == '.'
+            && chars
+                .get(pos + run + 1)
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return false;
+        }
+        if matches!(prev, ')' | ']' | '}') && next.is_ascii_alphanumeric() {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_closing_stars(chars: &[char], start: usize, delim_len: usize) -> Option<usize> {
+    let other = match delim_len {
+        1 => 2,
+        2 => 1,
+        _ => 0,
+    };
+    let mut k = start;
+    let mut inner_open = false;
+    let mut started_in_triple = false;
+    if other > 0 && k < chars.len() && chars[k] == '*' && start > 0 && chars[start - 1] == '*' {
+        let rem = star_run_len(chars, k);
+        if rem == other {
+            inner_open = true;
+            started_in_triple = true;
+            k += rem;
+        }
+    }
+    let mut fallback: Option<usize> = None;
+    while k < chars.len() {
+        // Skip inline code spans so `*` inside backticks does not close emphasis.
+        if chars[k] == '`'
+            && let Some(end) = chars[k + 1..].iter().position(|&c| c == '`')
+        {
+            k += end + 2;
+            continue;
+        }
+        // Skip inline LaTeX `\(...\)` and `\[...\]` so `*` inside math does not close emphasis.
+        if chars[k] == '\\' && k + 1 < chars.len() && matches!(chars[k + 1], '(' | '[') {
+            let close_ch = if chars[k + 1] == '(' { ')' } else { ']' };
+            if let Some(end) = chars[k + 2..]
+                .windows(2)
+                .position(|w| w == ['\\', close_ch])
+            {
+                k += end + 4;
+                continue;
+            }
+        }
+        // Skip escaped characters (e.g., `\*`, `\$`).
+        if chars[k] == '\\' {
+            k += 2;
+            continue;
+        }
+        // Skip inline `$$...$$` and `$...$` math spans so `*` inside math does not close emphasis.
+        if chars[k] == '$' {
+            if chars.get(k + 1) == Some(&'$')
+                && let Some(end) = find_double_dollar_close(chars, k + 2)
+                && end > 0
+            {
+                let inner_raw: String = chars[k + 2..k + 2 + end].iter().collect();
+                if looks_like_inline_double_dollar_math(&inner_raw) {
+                    k += end + 4;
+                    continue;
+                }
+            }
+            if let Some(end) = inline_dollar_span_len(chars, k) {
+                k += end + 2;
+                continue;
+            }
+        }
+        if chars[k] == '*' {
+            let run = star_run_len(chars, k);
+            if run <= 3 && k > start {
+                let can_open = is_emphasis_run_opener(chars, k, run);
+                let can_close = is_emphasis_run_closer(chars, k, run);
+                if delim_len == 3 {
+                    if run == 3 && can_close {
+                        return Some(k - start);
+                    }
+                } else if run == 3 && can_close {
+                    if inner_open {
+                        // Closes the nested span first, then the outer span (e.g. `**bold *italic***`).
+                        return Some(k + other - start);
+                    }
+                    return Some(k - start);
+                } else if run == delim_len && can_close {
+                    if !inner_open {
+                        return Some(k - start);
+                    }
+                    if !started_in_triple && fallback.is_none() {
+                        fallback = Some(k - start);
+                    }
+                } else if run == other {
+                    if inner_open && can_close {
+                        inner_open = false;
+                    } else if !inner_open && can_open {
+                        inner_open = true;
+                    }
+                }
+            }
+            k += run;
+            continue;
+        }
+        k += 1;
+    }
+    fallback
+}
+
+/// Format inline markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, inline LaTeX math, and clickable OSC 8 web/file links).
 fn format_inline_md(line: &str) -> String {
     let mut out = String::with_capacity(line.len() + 16);
     let chars: Vec<char> = line.chars().collect();
@@ -457,31 +698,109 @@ fn format_inline_md(line: &str) -> String {
             i += end + 2;
             continue;
         }
-        // Bold: **...** (recursively formats nested links/code while preserving bold).
+        // Inline LaTeX math: \(...\) or single-line \[...\] embedded mid-line.
+        if chars[i] == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '(' | '[') {
+            let close_ch = if chars[i + 1] == '(' { ')' } else { ']' };
+            if let Some(end) = chars[i + 2..]
+                .windows(2)
+                .position(|w| w == ['\\', close_ch])
+            {
+                let inner_raw: String = chars[i + 2..i + 2 + end].iter().collect();
+                let formatted = super::math::format_latex_math(&inner_raw).replace('\n', "; ");
+                if !formatted.is_empty() {
+                    out.push_str(CYAN);
+                    out.push_str(&formatted);
+                    out.push_str(RESET);
+                }
+                i += end + 4;
+                continue;
+            }
+        }
+        // Escaped dollar or asterisk in prose (e.g. `\$0.0768` -> `$0.0768`, `\*foo\*` -> `*foo*`).
+        if chars[i] == '\\' && matches!(chars.get(i + 1), Some('$' | '*')) {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        // Mid-line `$$expr$$` math without leaving stray `$` characters (guarding empty/prose `$$`).
         if i + 1 < chars.len()
-            && chars[i] == '*'
-            && chars[i + 1] == '*'
-            && let Some(end) = chars[i + 2..].windows(2).position(|w| w == ['*', '*'])
+            && chars[i] == '$'
+            && chars[i + 1] == '$'
+            && (i == 0 || chars[i - 1] != '$')
+            && !is_escaped(&chars, i)
+            && let Some(end) = find_double_dollar_close(&chars, i + 2)
         {
             let inner_raw: String = chars[i + 2..i + 2 + end].iter().collect();
-            let inner = format_inline_md(&inner_raw).replace(RESET, &format!("{RESET}{BOLD}"));
-            out.push_str(BOLD);
+            if looks_like_inline_double_dollar_math(&inner_raw) {
+                let formatted = super::math::format_latex_math(&inner_raw).replace('\n', "; ");
+                if !formatted.is_empty() {
+                    out.push_str(CYAN);
+                    out.push_str(&formatted);
+                    out.push_str(RESET);
+                }
+                i += end + 4;
+                continue;
+            }
+        }
+        // Inline `$...$` math (strictly guarded so currency like `$5 and $10` stays literal).
+        if let Some(end) = inline_dollar_span_len(&chars, i) {
+            let inner_raw: String = chars[i + 1..i + 1 + end].iter().collect();
+            let formatted = super::math::format_latex_math(&inner_raw).replace('\n', "; ");
+            out.push_str(CYAN);
+            out.push_str(&formatted);
+            out.push_str(RESET);
+            i += end + 2;
+            continue;
+        }
+        // Emphasis: ***bold+italic***, **bold**, *italic* (supports nesting; guarded against
+        // whitespace, globs, arithmetic, and `*` inside code/math).
+        if chars[i] == '*' && (i == 0 || chars[i - 1] != '*') && !is_escaped(&chars, i) {
+            let run = star_run_len(&chars, i);
+            if run <= 3 && is_emphasis_run_opener(&chars, i, run) {
+                let candidate_lens: &[usize] = match run {
+                    3 => &[3, 2, 1],
+                    2 => &[2],
+                    _ => &[1],
+                };
+                let mut matched = false;
+                for &dlen in candidate_lens {
+                    if let Some(end) = find_closing_stars(&chars, i + dlen, dlen)
+                        && end > 0
+                    {
+                        let inner_raw: String = chars[i + dlen..i + dlen + end].iter().collect();
+                        let prefix = match dlen {
+                            3 => "\x1b[1m\x1b[3m",
+                            2 => BOLD,
+                            _ => ITALIC,
+                        };
+                        let inner = format_inline_md(&inner_raw)
+                            .replace(RESET, &format!("{RESET}{prefix}"));
+                        out.push_str(prefix);
+                        out.push_str(&inner);
+                        out.push_str(RESET);
+                        i += dlen + end + dlen;
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    continue;
+                }
+            }
+        }
+        // Strikethrough: ~~...~~
+        if i + 1 < chars.len()
+            && chars[i] == '~'
+            && chars[i + 1] == '~'
+            && let Some(end) = chars[i + 2..].windows(2).position(|w| w == ['~', '~'])
+            && end > 0
+        {
+            let inner_raw: String = chars[i + 2..i + 2 + end].iter().collect();
+            let inner = format_inline_md(&inner_raw).replace(RESET, &format!("{RESET}{STRIKE}"));
+            out.push_str(STRIKE);
             out.push_str(&inner);
             out.push_str(RESET);
             i += end + 4;
-            continue;
-        }
-        // Italic: *...* (recursively formats nested links/code while preserving italic).
-        if chars[i] == '*'
-            && let Some(end) = chars[i + 1..].iter().position(|&c| c == '*')
-            && end > 0
-        {
-            let inner_raw: String = chars[i + 1..i + 1 + end].iter().collect();
-            let inner = format_inline_md(&inner_raw).replace(RESET, &format!("{RESET}{ITALIC}"));
-            out.push_str(ITALIC);
-            out.push_str(&inner);
-            out.push_str(RESET);
-            i += end + 2;
             continue;
         }
         // Markdown link: [label](https://...) or [label](path/to/file.md) -> clickable OSC 8 hyperlink.
@@ -759,16 +1078,151 @@ pub fn wrap_ansi_cols(styled: &str, max_w: usize) -> Vec<String> {
     lines
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MathBlockDelim {
+    Bracket,
+    Dollar,
+}
+
+impl MathBlockDelim {
+    const fn closer(self) -> &'static str {
+        match self {
+            Self::Bracket => r"\]",
+            Self::Dollar => "$$",
+        }
+    }
+}
+
+fn push_display_math_lines(lines: &mut Vec<String>, raw_math: &str, limit: usize) {
+    let formatted = super::math::format_latex_math(raw_math);
+    for mline in formatted.split('\n') {
+        if mline.trim().is_empty() {
+            continue;
+        }
+        for wrapped in wrap_plain_cols(mline, limit.saturating_sub(2)) {
+            lines.push(format!("  {CYAN}{wrapped}{RESET}"));
+        }
+    }
+}
+
+fn push_trailing_prose(lines: &mut Vec<String>, trailing: &str, limit: usize) {
+    let t = trailing.trim();
+    if t.is_empty() {
+        return;
+    }
+    let styled = format_inline_md(t);
+    for wrapped in wrap_ansi_cols(&styled, limit) {
+        lines.push(wrapped);
+    }
+}
+
+fn has_display_math_signal(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\\' | '^'
+                | '_'
+                | '='
+                | '<'
+                | '>'
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '×'
+                | '÷'
+                | '±'
+                | '≈'
+                | '≠'
+                | '≤'
+                | '≥'
+        )
+    })
+}
+
+fn looks_like_display_math_rest(rest: &str) -> bool {
+    let t = rest.trim();
+    t.is_empty() || has_display_math_signal(t)
+}
+
+fn looks_like_inline_double_dollar_math(inner: &str) -> bool {
+    let t = inner.trim();
+    if t.is_empty() {
+        return false;
+    }
+    has_display_math_signal(t) || (t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic())
+}
+
+/// Find the byte offset of the first unescaped `$$` in `s` (skipping `\$$`,
+/// matching `\\$$`). When `stop_on_backtick` is true, returns `None` if an
+/// unescaped backtick is encountered before `$$`.
+fn find_unescaped_double_dollar(s: &str, stop_on_backtick: bool) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if stop_on_backtick && bytes[i] == b'`' {
+            return None;
+        }
+        if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let t = trimmed.trim_end();
+    if t.len() < 3 {
+        return false;
+    }
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for c in t.chars() {
+        if c == ' ' || c == '\t' {
+            continue;
+        }
+        if !matches!(c, '-' | '*' | '_') {
+            return false;
+        }
+        if let Some(m) = marker {
+            if c != m {
+                return false;
+            }
+        } else {
+            marker = Some(c);
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
 /// Render sanitized assistant markdown into wrapped, styled terminal lines.
 pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
     let clean = sanitize_terminal_text(raw);
     let limit = max_w.max(12);
     let mut lines = Vec::new();
     let mut in_fence = false;
+    let mut in_math: Option<MathBlockDelim> = None;
+    let mut math_buf: Vec<String> = Vec::new();
 
     for raw_line in clean.split('\n') {
         let trimmed = raw_line.trim_start();
-        if let Some(lang) = trimmed.strip_prefix("```") {
+        if in_math.is_some() && trimmed.starts_with("```") {
+            for buf_line in math_buf.drain(..) {
+                for wrapped in wrap_plain_cols(&buf_line, limit) {
+                    lines.push(wrapped);
+                }
+            }
+            in_math = None;
+        }
+        if in_math.is_none()
+            && let Some(lang) = trimmed.strip_prefix("```")
+        {
             in_fence = !in_fence;
             if in_fence {
                 let tag = lang.trim();
@@ -789,15 +1243,69 @@ pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
             }
             continue;
         }
-        if raw_line.trim().is_empty() {
+        if let Some(delim) = in_math {
+            let closer = delim.closer();
+            let trimmed_both = raw_line.trim();
+            let close_pos = match delim {
+                MathBlockDelim::Dollar => find_unescaped_double_dollar(trimmed_both, false),
+                MathBlockDelim::Bracket => trimmed_both.find(closer),
+            };
+            if let Some(pos) = close_pos {
+                let before = &trimmed_both[..pos];
+                let after = &trimmed_both[pos + closer.len()..];
+                if !before.trim().is_empty() {
+                    math_buf.push(before.to_string());
+                }
+                push_display_math_lines(&mut lines, &math_buf.join("\n"), limit);
+                math_buf.clear();
+                in_math = None;
+                push_trailing_prose(&mut lines, after, limit);
+                continue;
+            }
+            math_buf.push(raw_line.to_string());
+            continue;
+        }
+        let trimmed_both = trimmed.trim_end();
+        // Single-line or multi-line display math blocks: `\[ ... \]` or `$$ ... $$`.
+        if let Some(rest) = trimmed_both.strip_prefix(r"\[") {
+            if let Some(pos) = rest.find(r"\]") {
+                push_display_math_lines(&mut lines, &rest[..pos], limit);
+                push_trailing_prose(&mut lines, &rest[pos + 2..], limit);
+            } else {
+                in_math = Some(MathBlockDelim::Bracket);
+                if !rest.trim().is_empty() {
+                    math_buf.push(rest.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed_both.strip_prefix("$$") {
+            if let Some(pos) = find_unescaped_double_dollar(rest, true) {
+                let inner = &rest[..pos];
+                if looks_like_inline_double_dollar_math(inner) {
+                    push_display_math_lines(&mut lines, inner, limit);
+                    push_trailing_prose(&mut lines, &rest[pos + 2..], limit);
+                    continue;
+                }
+            } else if looks_like_display_math_rest(rest) {
+                in_math = Some(MathBlockDelim::Dollar);
+                if !rest.trim().is_empty() {
+                    math_buf.push(rest.to_string());
+                }
+                continue;
+            }
+        }
+        if trimmed_both.is_empty() {
             lines.push(String::new());
             continue;
         }
-        if let Some(rest) = trimmed
-            .strip_prefix("### ")
-            .or_else(|| trimmed.strip_prefix("## "))
-            .or_else(|| trimmed.strip_prefix("# "))
-        {
+        if is_horizontal_rule(trimmed_both) {
+            lines.push(format!("{DIM}────────────{RESET}"));
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let rest = &trimmed[hashes + 1..];
             let styled = format_inline_md(rest).replace(RESET, &format!("{RESET}{AMBER_BOLD}"));
             for wrapped in wrap_ansi_cols(&format!("{AMBER_BOLD}{styled}{RESET}"), limit) {
                 lines.push(wrapped);
@@ -831,6 +1339,9 @@ pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
         for wrapped in wrap_ansi_cols(&styled, limit) {
             lines.push(wrapped);
         }
+    }
+    if in_math.is_some() && !math_buf.is_empty() {
+        push_display_math_lines(&mut lines, &math_buf.join("\n"), limit);
     }
     if lines.is_empty() {
         lines.push(String::new());
@@ -951,5 +1462,269 @@ mod tests {
             unclosed,
             vec!["\x1b[1m12345678\x1b[0m", "\x1b[1mabc\x1b[0m"]
         );
+    }
+
+    #[test]
+    fn renders_latex_math_blocks_inline_math_and_markdown_fixes_safely() {
+        let block = "\\[\n  4.15 \\times 0.0185 = 0.0768\\ USD\n  \\]";
+        let rendered = render_markdown_lines(block, 80);
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(
+            rendered[0],
+            format!("  {CYAN}4.15 × 0.0185 = 0.0768 USD{RESET}")
+        );
+
+        let dollar_block = "$$\n\\frac{a + b}{2} = c\n$$";
+        let rendered_dollar = render_markdown_lines(dollar_block, 80);
+        assert_eq!(
+            rendered_dollar,
+            vec![format!("  {CYAN}(a + b) / 2 = c{RESET}")]
+        );
+
+        let inline = render_markdown_lines(
+            r"Total \(4.15 \times 0.0185\) and $x^2 + 1$ costs \$0.0768.",
+            120,
+        )
+        .join("\n");
+        assert!(inline.contains("4.15 × 0.0185"));
+        assert!(inline.contains("x² + 1"));
+        assert!(inline.contains("$0.0768"));
+        assert!(!inline.contains(r"\(") && !inline.contains(r"\$"));
+
+        // Currency prose and multiplication asterisks must stay literal.
+        let prose = render_markdown_lines(
+            "Costs $5 and $10 (or $4.15 to $0.0768 USD); compute 4.15 * 0.0185 * 100.",
+            120,
+        )
+        .join("\n");
+        assert!(prose.contains("$5 and $10"));
+        assert!(prose.contains("4.15 * 0.0185 * 100"));
+
+        // Fenced code blocks and inline backticks must never transform LaTeX.
+        let fenced =
+            render_markdown_lines("```\n\\[ a \\times b \\]\n```\n`\\[ c \\times d \\]`", 80)
+                .join("\n");
+        assert!(fenced.contains(r"\[ a \times b \]"));
+        assert!(fenced.contains(r"\[ c \times d \]"));
+
+        // Level-4 heading, horizontal rule, and strikethrough.
+        let extras = render_markdown_lines("#### Detalles\n---\n~~viejo~~", 80);
+        assert!(extras[0].contains("Detalles") && !extras[0].contains("####"));
+        assert!(extras[1].contains("────────────"));
+        assert!(extras[2].contains(STRIKE) && extras[2].contains("viejo"));
+    }
+
+    #[test]
+    fn handles_display_math_trailing_prose_guards_and_fence_escape() {
+        // Trailing prose on display math closer lines must not enter unbounded math mode.
+        let bracket = render_markdown_lines("\\[ x^2 + y^2 = r^2 \\].\nNext line", 80);
+        assert_eq!(bracket[0], format!("  {CYAN}x² + y² = r²{RESET}"));
+        assert_eq!(bracket[1], ".");
+        assert_eq!(bracket[2], "Next line");
+
+        let dollar = render_markdown_lines("$$ E = mc^2 $$, where $c$ is speed.\nDone", 80);
+        assert_eq!(dollar[0], format!("  {CYAN}E = mc²{RESET}"));
+        assert!(dollar[1].contains(", where ") && dollar[1].contains("c"));
+        assert_eq!(dollar[2], "Done");
+
+        let multi = render_markdown_lines("$$\nx^2\n$$, hence positive.\nAfter", 80);
+        assert_eq!(multi[0], format!("  {CYAN}x²{RESET}"));
+        assert_eq!(multi[1], ", hence positive.");
+        assert_eq!(multi[2], "After");
+
+        // Prose `$$` lines must not swallow the rest of the message.
+        let prose_pid = render_markdown_lines("$$ is the PID\nUse $$ for display math\n**ok**", 80);
+        assert_eq!(prose_pid[0], "$$ is the PID");
+        assert_eq!(prose_pid[1], "Use $$ for display math");
+        assert!(prose_pid[2].contains(BOLD) && prose_pid[2].contains("ok"));
+
+        // Fenced code block inside unclosed math flushes buffer as plain text and opens fence.
+        let unclosed = render_markdown_lines("$$\nx = 1\n```rust\nlet y = 2;\n```", 80);
+        assert_eq!(unclosed[0], "x = 1");
+        assert!(!unclosed[0].contains(CYAN));
+        assert!(unclosed[1].contains("─── rust ───"));
+        assert!(unclosed[2].contains("let y = 2;"));
+        assert!(unclosed[3].contains("───"));
+
+        // Mid-line inline `$$expr$$` without stray `$`.
+        let mid = render_markdown_lines("The formula $$E = mc^2$$ is famous.", 80).join("\n");
+        assert!(mid.contains(&format!("{CYAN}E = mc²{RESET}")));
+        assert!(!mid.contains('$'));
+    }
+
+    #[test]
+    fn handles_escaped_dollars_env_vars_and_emphasis_guards() {
+        // Escaped `\$` inside inline `$...$` math.
+        let escaped =
+            render_markdown_lines(r"Cost: $\$4.15 \times 0.0185 = \$0.0768$.", 120).join("\n");
+        assert!(escaped.contains(&format!("{CYAN}$4.15 × 0.0185 = $0.0768{RESET}")));
+
+        // Env vars must not be treated as inline math.
+        let envs = render_markdown_lines(
+            "Check $HOME/.local/bin:$PATH, $app_name/$env_name, and $USER_ID:$API_KEY.",
+            120,
+        )
+        .join("\n");
+        assert!(envs.contains("$HOME/.local/bin:$PATH"));
+        assert!(envs.contains("$app_name/$env_name"));
+        assert!(envs.contains("$USER_ID:$API_KEY"));
+        assert!(!envs.contains(CYAN));
+
+        // Empty `****` must stay literal.
+        let stars = render_markdown_lines("Keep **** literal.", 80).join("\n");
+        assert_eq!(stars, "Keep **** literal.");
+
+        // Skip backticks and `$...$` when scanning for closing `*`/`**`.
+        let code_in_bold = render_markdown_lines("**use `a*b` and `c**d` here**", 80).join("\n");
+        assert!(code_in_bold.starts_with(BOLD));
+        assert!(code_in_bold.contains("a*b") && code_in_bold.contains("c**d"));
+        assert!(code_in_bold.ends_with(&format!("here{RESET}")));
+
+        let math_in_italic = render_markdown_lines("*note $2*x$ works*", 80).join("\n");
+        assert!(math_in_italic.starts_with(ITALIC));
+        assert!(math_in_italic.ends_with(&format!("works{RESET}")));
+
+        // Intra-word and path globs must stay literal.
+        let globs =
+            render_markdown_lines("Match src/**/*.rs and target/*/deps/*.rlib and 2*3*4.", 120)
+                .join("\n");
+        assert_eq!(
+            globs,
+            "Match src/**/*.rs and target/*/deps/*.rlib and 2*3*4."
+        );
+        assert!(!globs.contains(BOLD) && !globs.contains(ITALIC));
+    }
+
+    #[test]
+    fn handles_nested_emphasis_cjk_escaped_stars_and_extended_globs() {
+        // Bold + italic (`***foo***`).
+        let bi = render_markdown_lines("***foo***", 80).join("\n");
+        assert_eq!(bi, format!("{BOLD}{ITALIC}foo{RESET}"));
+
+        // Nested bold inside italic.
+        let nested_b = render_markdown_lines("*italic **bold** text*", 80).join("\n");
+        assert_eq!(
+            nested_b,
+            format!("{ITALIC}italic {BOLD}bold{RESET}{ITALIC} text{RESET}")
+        );
+        assert!(!nested_b.contains('*'));
+
+        // Nested italic ending inside bold (`**bold *italic***`) and vice versa.
+        let nested_i = render_markdown_lines("**bold *italic***", 80).join("\n");
+        assert!(nested_i.starts_with(BOLD) && nested_i.contains(ITALIC));
+        assert!(nested_i.contains("bold ") && nested_i.contains("italic"));
+        assert!(!nested_i.contains('*'));
+
+        let nested_b_end = render_markdown_lines("*italic **bold***", 80).join("\n");
+        assert!(nested_b_end.starts_with(ITALIC) && nested_b_end.contains(BOLD));
+        assert!(!nested_b_end.contains('*'));
+
+        let triple_split =
+            render_markdown_lines("***both* bold** and ***both** italic*", 80).join("\n");
+        assert!(!triple_split.contains('*'));
+        assert!(triple_split.contains(BOLD) && triple_split.contains(ITALIC));
+
+        // CJK emphasis with and without surrounding spaces.
+        let cjk = render_markdown_lines("这是**重要**的和*斜体*，还有**重要**。", 80).join("\n");
+        assert!(cjk.contains(&format!("这是{BOLD}重要{RESET}的")));
+        assert!(cjk.contains(&format!("{ITALIC}斜体{RESET}")));
+        assert!(!cjk.contains('*'));
+
+        // Escaped `\*` stays literal without triggering emphasis.
+        let esc = render_markdown_lines(r"Keep \*literal\* and **bold \*star\***.", 80).join("\n");
+        assert!(esc.contains("Keep *literal*"));
+        assert!(esc.contains(&format!("{BOLD}bold *star*{RESET}")));
+        assert!(!esc.contains(r"\*"));
+
+        // Globs and arithmetic must stay literal.
+        let globs = render_markdown_lines(
+            "Match **/*.rs, *.rs, foo*.toml, and 2*(x+1)*3 literally.",
+            120,
+        )
+        .join("\n");
+        assert_eq!(
+            globs,
+            "Match **/*.rs, *.rs, foo*.toml, and 2*(x+1)*3 literally."
+        );
+        assert!(!globs.contains(BOLD) && !globs.contains(ITALIC));
+
+        // `\(...\)` and `\[...\]` inside emphasis must not close the outer span.
+        let latex_in_em = render_markdown_lines(r"*note \(a * b\) works*", 80).join("\n");
+        assert!(latex_in_em.starts_with(ITALIC));
+        assert!(latex_in_em.contains(&format!("{CYAN}a * b{RESET}")));
+        assert!(latex_in_em.ends_with(&format!("works{RESET}")));
+
+        let latex_in_bold = render_markdown_lines(r"**bold \[a ** b\] end**", 80).join("\n");
+        assert!(latex_in_bold.starts_with(BOLD));
+        assert!(latex_in_bold.contains(&format!("{CYAN}a ** b{RESET}")));
+        assert!(latex_in_bold.ends_with(&format!("end{RESET}")));
+    }
+
+    #[test]
+    fn handles_shell_expansions_backticks_and_double_dollar_edge_cases() {
+        // Shell expansions must not be parsed as inline math.
+        let shell = render_markdown_lines(
+            "Run $MY_DIR/${OTHER} and $FOO=$(cmd) and $a=$? and $x=$$ and ${A}_${B}.",
+            120,
+        )
+        .join("\n");
+        assert_eq!(
+            shell,
+            "Run $MY_DIR/${OTHER} and $FOO=$(cmd) and $a=$? and $x=$$ and ${A}_${B}."
+        );
+        assert!(!shell.contains(CYAN));
+
+        // Backticks must not open or close math spans.
+        let bt = render_markdown_lines("Use `$` and $x_1=`echo hi`$ ok.", 120).join("\n");
+        assert!(bt.contains("$x_1="));
+        assert!(bt.contains("echo hi"));
+
+        // Empty `$$$$` stays literal (not swallowed).
+        assert_eq!(render_markdown_lines("$$$$", 80), vec!["$$$$"]);
+        assert_eq!(
+            render_markdown_lines("Keep $$$$ literal.", 80),
+            vec!["Keep $$$$ literal."]
+        );
+
+        // Paired `$$...$$` in prose without math operators stays literal.
+        let prose_dd = render_markdown_lines(
+            "$$ is PID and $$ is also PID\nRun echo $$ and echo $$ here.",
+            120,
+        );
+        assert_eq!(prose_dd[0], "$$ is PID and $$ is also PID");
+        assert_eq!(prose_dd[1], "Run echo $$ and echo $$ here.");
+
+        // Multi-line `$$` with `-`, `*`, `/` operators on the opening line.
+        let sub = render_markdown_lines("$$ a - b\n+ c\n$$", 80);
+        assert_eq!(
+            sub,
+            vec![
+                format!("  {CYAN}a - b{RESET}"),
+                format!("  {CYAN}+ c{RESET}")
+            ]
+        );
+        let mul = render_markdown_lines("$$ a * b\n/ c\n$$", 80);
+        assert_eq!(
+            mul,
+            vec![
+                format!("  {CYAN}a * b{RESET}"),
+                format!("  {CYAN}/ c{RESET}")
+            ]
+        );
+        let div = render_markdown_lines("$$ a / b\n+ 1\n$$", 80);
+        assert_eq!(
+            div,
+            vec![
+                format!("  {CYAN}a / b{RESET}"),
+                format!("  {CYAN}+ 1{RESET}")
+            ]
+        );
+
+        // Escape-aware `find_unescaped_double_dollar`.
+        assert_eq!(find_unescaped_double_dollar(r"\$$", false), None);
+        assert_eq!(find_unescaped_double_dollar(r"\\$$", false), Some(2));
+        assert_eq!(find_unescaped_double_dollar(r"\\\$$", false), None);
+        assert_eq!(find_unescaped_double_dollar(r"x \$$ y $$", false), Some(8));
+        assert_eq!(find_unescaped_double_dollar("x `$$` y $$", true), None);
     }
 }

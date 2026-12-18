@@ -36,11 +36,10 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "editor") {
             Ok(lease) => lease,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
-        let mut saved = 0usize;
         for (rel_path, content, language) in dirty_tabs {
             match WorkspaceManager::write_text_file(&root, &rel_path, &content) {
                 Ok(()) => {
@@ -49,22 +48,23 @@ impl AppState {
                         .remove(&format!("{storage_key}::{rel_path}"));
                     self.clear_draft_ordered(&storage_key, &rel_path);
                     self.lsp.did_save(&root, &rel_path, &language);
-                    saved += 1;
                 }
                 Err(err) => {
-                    self.status_message = Some(format!("Save failed ({rel_path}): {err}"));
+                    self.push_toast(
+                        crate::notifications::ToastTone::Error,
+                        format!("Save failed ({rel_path}): {err}"),
+                    );
                     self.leases.release(&lease);
                     return;
                 }
             }
         }
         self.leases.release(&lease);
-        self.status_message = Some(format!("Saved {saved} file(s)"));
     }
 
     pub(crate) fn toggle_terminal_fullscreen(&mut self) {
-        self.terminal_fullscreen = !self.terminal_fullscreen;
-        if self.terminal_fullscreen {
+        let next = !self.terminal_fullscreen;
+        if next {
             self.show_terminal = true;
             if matches!(
                 self.active_modal,
@@ -73,12 +73,13 @@ impl AppState {
                 self.close_active_modal();
             }
         }
+        self.set_terminal_fullscreen(next);
     }
 
     pub(crate) fn minimize_terminal(&mut self) {
         self.terminals.end_selection_drag();
         if self.terminal_fullscreen {
-            self.terminal_fullscreen = false;
+            self.set_terminal_fullscreen(false);
             return;
         }
         self.show_terminal = false;
@@ -99,7 +100,7 @@ impl AppState {
     }
 
     pub(crate) fn set_terminal_layout(&mut self, layout: TerminalLayout) {
-        self.terminal_fullscreen = false;
+        self.set_terminal_fullscreen(false);
         self.terminals.layout = layout;
         self.split_ratio = 0.50;
         self.save_layout_prefs();
@@ -117,6 +118,9 @@ impl AppState {
                     self.preview_url_input.focused = false;
                     self.preview_note_input.focused = false;
                     self.preview_errors_note_input.focused = false;
+                    self.preview_drawer_filter.focused = false;
+                    self.preview_confirm_clear_site = None;
+                    self.preview_inspect_drag = None;
                 }
                 RightPane::Checks => {
                     self.checks_ui.custom_command.focused = false;
@@ -137,6 +141,8 @@ impl AppState {
             }
         }
         self.right_pane = pane;
+        self.previews
+            .sync_tab_visibility(pane == RightPane::Preview && !self.terminal_fullscreen);
     }
 
     /// Close the entire right-side pane (Checks, Plan Board, Worldlines, Review,
@@ -185,6 +191,10 @@ impl AppState {
             }
             ActiveModal::None | ActiveModal::Attention => {}
         }
+        if next != ActiveModal::None {
+            self.terminals.cancel_tab_rename();
+        }
+        self.confirm_clear_browser_data = false;
         self.active_modal = next;
     }
 
@@ -271,7 +281,7 @@ impl AppState {
             }
             "fullscreen" => self.toggle_terminal_fullscreen(),
             "toggle-explorer" => {
-                self.terminal_fullscreen = false;
+                self.set_terminal_fullscreen(false);
                 self.show_explorer = !self.show_explorer;
                 if !self.show_explorer {
                     self.explorer_filter.focused = false;
@@ -282,7 +292,7 @@ impl AppState {
             }
             "toggle-terminal" => {
                 self.terminals.end_selection_drag();
-                self.terminal_fullscreen = false;
+                self.set_terminal_fullscreen(false);
                 self.show_terminal = !self.show_terminal;
                 if !self.show_terminal && !self.has_right_pane_open() {
                     self.set_right_pane(RightPane::Editor);
@@ -301,7 +311,7 @@ impl AppState {
             }
             "toggle-editor" => {
                 let was_fullscreen = self.terminal_fullscreen;
-                self.terminal_fullscreen = false;
+                self.set_terminal_fullscreen(false);
                 if was_fullscreen || self.right_pane != RightPane::Editor {
                     self.set_right_pane(RightPane::Editor);
                     self.active_pane = ActivePane::Editor;
@@ -392,6 +402,11 @@ impl AppState {
                     self.focus_terminal_if_visible(tx);
                 }
             }
+            "rename-session" => {
+                if let Some(idx) = self.terminals.active {
+                    self.begin_terminal_tab_rename(idx, tx);
+                }
+            }
             "next-terminal" => {
                 self.terminals.next_tab();
                 self.focus_terminal_if_visible(tx);
@@ -419,13 +434,13 @@ impl AppState {
             "layout-terminal-top" => self.set_terminal_layout(TerminalLayout::Top),
             "layout-terminal-bottom" => self.set_terminal_layout(TerminalLayout::Bottom),
             "open-web-preview" => {
-                self.terminal_fullscreen = false;
+                self.set_terminal_fullscreen(false);
                 self.set_right_pane(RightPane::Preview);
                 self.active_pane = ActivePane::Preview;
                 if self.previews.active_session().is_none()
                     && self.preview_url_input.text.trim().is_empty()
                 {
-                    self.preview_url_input.text = "http://localhost:3000".into();
+                    self.preview_url_input.replace_text("http://localhost:3000");
                 }
             }
             "open-review" => {
@@ -449,6 +464,18 @@ impl AppState {
                 self.dispatch_edit_command(cmd, tx);
             }
             "zoom-in" | "zoom-out" | "zoom-reset" => {
+                if self.active_pane == ActivePane::Preview
+                    && self.right_pane == RightPane::Preview
+                    && !self.terminal_fullscreen
+                    && let Some(id) = self.active_preview_id()
+                {
+                    match cmd {
+                        "zoom-in" => self.previews.adjust_zoom(&id, 10),
+                        "zoom-out" => self.previews.adjust_zoom(&id, -10),
+                        _ => self.previews.reset_zoom(&id),
+                    }
+                    return;
+                }
                 let term_focused = self.active_pane == ActivePane::Terminal
                     && self
                         .editor
@@ -467,9 +494,7 @@ impl AppState {
                     };
                 });
             }
-            _ => {
-                self.status_message = Some(format!("Command: {cmd}"));
-            }
+            _ => {}
         }
     }
 
@@ -567,7 +592,12 @@ impl AppState {
             self.show_terminal = true;
             self.active_pane = ActivePane::Terminal;
         }
-        self.status_message = Some(format!("Resuming session {session_id}"));
+        let label = hit
+            .title
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&session_id);
+        self.push_info_toast(format!("Resuming session {label}"));
     }
 
     pub(crate) fn open_content_search_hit(
@@ -611,7 +641,7 @@ impl AppState {
         if let Some(id) = self.active_preview_id()
             && let Err(err) = self.previews.edit_action(&id, action)
         {
-            self.status_message = Some(err);
+            self.push_toast(crate::notifications::ToastTone::Error, err);
         }
     }
 
@@ -631,7 +661,7 @@ impl AppState {
         {
             return Some((&mut self.editor.find_input, false, false));
         }
-        let modal_inputs: [(bool, &mut TextEdit); 20] = [
+        let modal_inputs: [(bool, &mut TextEdit); 22] = [
             (self.palette.open, &mut self.palette.query),
             (explorer_open, &mut self.explorer_filter),
             (
@@ -649,8 +679,16 @@ impl AppState {
                 &mut self.preview_errors_note_input,
             ),
             (
+                preview_open && self.preview_errors_open,
+                &mut self.preview_drawer_filter,
+            ),
+            (
                 terminal_open && self.terminals.find.open,
                 &mut self.terminals.find.query,
+            ),
+            (
+                terminal_open && self.terminals.tab_rename.is_open(),
+                &mut self.terminals.tab_rename.edit,
             ),
             (github_open, &mut self.github_modal.ref_input),
             (github_open, &mut self.github_modal.note_input),
@@ -768,6 +806,12 @@ impl AppState {
 
     pub(crate) fn dispatch_edit_command(&mut self, cmd: &str, tx: &mut Tx) {
         if cmd == "find" {
+            if self.active_pane == ActivePane::Preview
+                && self.right_pane == RightPane::Preview
+                && !self.terminal_fullscreen
+            {
+                return;
+            }
             let editor_focused = self
                 .editor
                 .active_text_edit_any_mut()
@@ -846,22 +890,12 @@ impl AppState {
                     "cut" => Some(PreviewEditAction::Cut),
                     "paste" => Some(PreviewEditAction::Paste),
                     "select-all" => Some(PreviewEditAction::SelectAll),
+                    "undo" => Some(PreviewEditAction::Undo),
+                    "redo" => Some(PreviewEditAction::Redo),
                     _ => None,
                 };
                 if let Some(action) = action {
                     self.send_preview_edit_action(action);
-                } else if matches!(cmd, "undo" | "redo")
-                    && let Some(id) = self.active_preview_id()
-                {
-                    let spec = match (cfg!(target_os = "macos"), cmd) {
-                        (true, "undo") => "Meta+z",
-                        (true, _) => "Meta+Shift+z",
-                        (false, "undo") => "Control+z",
-                        (false, _) => "Control+Shift+z",
-                    };
-                    if let Err(err) = self.previews.key_press(&id, spec) {
-                        self.status_message = Some(err);
-                    }
                 }
             }
             ActivePane::Editor
@@ -899,8 +933,7 @@ impl AppState {
     }
 
     pub(crate) fn handle_preview_canvas_key(&mut self, event: &KeyEvent, _tx: &mut Tx) -> bool {
-        if self.bg_preview_rpc.is_busy()
-            || self.context_menu.is_some()
+        if self.context_menu.is_some()
             || self.palette.open
             || self.active_modal != ActiveModal::None
         {
@@ -909,44 +942,101 @@ impl AppState {
         let Some(id) = self.active_preview_id() else {
             return false;
         };
-        if event.key == Key::Escape
-            && self
+        if event.key == Key::Escape {
+            let cleared_confirm = self.preview_confirm_clear_site.take().is_some();
+            if self
                 .previews
                 .active_session()
                 .is_some_and(|sess| sess.state.inspect)
-        {
-            self.preview_inspect_drag = None;
-            let _ = self.previews.set_inspect(&id, false);
-            return true;
-        }
-        if event.mods.cmd {
-            let action = if event.is_command('c') {
-                Some(PreviewEditAction::Copy)
-            } else if event.is_command('x') {
-                Some(PreviewEditAction::Cut)
-            } else if event.is_command('v') {
-                Some(PreviewEditAction::Paste)
-            } else if event.is_command('a') {
-                Some(PreviewEditAction::SelectAll)
-            } else {
-                None
-            };
-            if let Some(action) = action {
-                self.send_preview_edit_action(action);
+            {
+                self.preview_inspect_drag = None;
+                let _ = self.previews.set_inspect(&id, false);
                 return true;
             }
-            if event.is_command('z') {
-                let spec = if event.mods.shift {
-                    "Meta+Shift+z"
-                } else {
-                    "Meta+z"
-                };
-                if let Err(err) = self.previews.key_press(&id, spec) {
-                    self.status_message = Some(err);
-                }
+            if self
+                .previews
+                .active_session()
+                .is_some_and(|sess| sess.state.loading)
+            {
+                self.previews.stop_loading(&id);
                 return true;
+            }
+            if cleared_confirm {
+                return true;
+            }
+        }
+        let primary = if cfg!(target_os = "macos") {
+            event.mods.cmd && !event.mods.ctrl
+        } else {
+            event.mods.ctrl && !event.mods.logo
+        };
+        let is_letter = |target: char| {
+            event.is_command(target)
+                || matches!(&event.key, Key::Text(s) if s.len() == 1 && s.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&target)))
+        };
+        if primary {
+            if !event.mods.alt {
+                let action = if !event.mods.shift && is_letter('c') {
+                    Some(PreviewEditAction::Copy)
+                } else if !event.mods.shift && is_letter('x') {
+                    Some(PreviewEditAction::Cut)
+                } else if !event.mods.shift && is_letter('v') {
+                    Some(PreviewEditAction::Paste)
+                } else if !event.mods.shift && is_letter('a') {
+                    Some(PreviewEditAction::SelectAll)
+                } else if is_letter('z') {
+                    Some(if event.mods.shift {
+                        PreviewEditAction::Redo
+                    } else {
+                        PreviewEditAction::Undo
+                    })
+                } else {
+                    None
+                };
+                if let Some(action) = action {
+                    self.send_preview_edit_action(action);
+                    return true;
+                }
+                if cfg!(target_os = "macos") && event.mods.cmd {
+                    let mac_nav = match event.key {
+                        Key::Left => Some("ArrowLeft"),
+                        Key::Right => Some("ArrowRight"),
+                        Key::Up => Some("ArrowUp"),
+                        Key::Down => Some("ArrowDown"),
+                        Key::Backspace => Some("Backspace"),
+                        Key::Delete => Some("Delete"),
+                        _ => None,
+                    };
+                    if let Some(base) = mac_nav {
+                        let spec = if event.mods.shift {
+                            format!("Meta+Shift+{base}")
+                        } else {
+                            format!("Meta+{base}")
+                        };
+                        if let Err(err) = self.previews.key_press(&id, &spec) {
+                            self.push_toast(crate::notifications::ToastTone::Error, err);
+                        }
+                        return true;
+                    }
+                }
             }
             return false;
+        }
+        // Do not swallow app/tab switching chords (`Ctrl+Tab`, `Ctrl+1..9`).
+        let ctrl_no_meta = if cfg!(target_os = "macos") {
+            event.mods.ctrl && !event.mods.cmd
+        } else {
+            event.mods.ctrl && !event.mods.logo
+        };
+        if ctrl_no_meta && !event.mods.alt {
+            let is_digit = match &event.key {
+                Key::Command(c) => ('1'..='9').contains(c),
+                Key::Text(s) => s.len() == 1 && matches!(s.as_bytes()[0], b'1'..=b'9'),
+                _ => false,
+            };
+            if event.key == Key::Tab || is_digit {
+                return false;
+            }
         }
 
         if let Key::Text(s) = &event.key
@@ -963,28 +1053,17 @@ impl AppState {
             return false;
         };
         if let Err(err) = self.previews.key_press(&id, &spec) {
-            self.status_message = Some(err);
+            self.push_toast(crate::notifications::ToastTone::Error, err);
         }
         true
     }
 
     pub(crate) fn send_preview_text(&mut self, preview_id: &str, text: &str) -> bool {
-        let mut sent = false;
-        for ch in text.chars() {
-            let spec = if ch == ' ' {
-                "Space".to_string()
-            } else if ch == '+' {
-                "Plus".to_string()
-            } else {
-                ch.to_string()
-            };
-            if let Err(err) = self.previews.key_press(preview_id, &spec) {
-                self.status_message = Some(err);
-                return sent;
-            }
-            sent = true;
+        if text.is_empty() {
+            return false;
         }
-        sent
+        self.previews.commit_text(preview_id, text);
+        true
     }
 }
 
@@ -1041,15 +1120,17 @@ impl AppState {
         let shell = selt_runtime::terminal::default_shell();
         let env = self.shell_hook_and_cli_env();
         match self.terminals.spawn_shell_path_with_env(cwd, shell, env) {
-            Ok(id) => {
+            Ok(_id) => {
                 self.show_terminal = true;
                 self.active_pane = ActivePane::Terminal;
-                self.terminal_fullscreen = false;
-                self.status_message = Some(format!("Opened {id}"));
+                self.set_terminal_fullscreen(false);
                 crate::terminal_chooser::save_active_roster(self);
             }
             Err(err) => {
-                self.status_message = Some(format!("Terminal failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Terminal failed: {err}"),
+                );
             }
         }
     }

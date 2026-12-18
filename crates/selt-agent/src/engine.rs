@@ -175,6 +175,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub steering: SteeringQueue,
     live_permission_mode: Option<Arc<std::sync::atomic::AtomicU8>>,
     permission_rules_dirty: Option<Arc<AtomicBool>>,
+    open_preview_tabs: Vec<String>,
 }
 
 pub fn encode_permission_mode(mode: AgentPermissionMode) -> u8 {
@@ -244,6 +245,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             steering: SteeringQueue::default(),
             live_permission_mode: None,
             permission_rules_dirty: None,
+            open_preview_tabs: Vec::new(),
         }
     }
 
@@ -488,8 +490,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut bash_refused_since_last_edit = false;
         let mut retry_recovery_at: Option<(u64, IncompleteRetryKind)> = None;
         let system_tokens = (self.system.len() as u64).div_ceil(3);
-
-        let mut open_preview_tabs: Vec<String> = Vec::new();
 
         loop {
             if self.config.cancel.load(Ordering::Relaxed) {
@@ -1019,7 +1019,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 }
                 if name == crate::tools::preview::PREVIEW_TOOL_NAME {
                     crate::tools::preview::reconcile_open_preview_tabs(
-                        &mut open_preview_tabs,
+                        &mut self.open_preview_tabs,
                         input,
                         &res,
                     );
@@ -1046,12 +1046,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     is_error: res.is_error,
                 });
             }
-            let model_meter = if open_preview_tabs.is_empty() {
+            let model_meter = if self.open_preview_tabs.is_empty() {
                 meter
             } else {
                 format!(
                     "{meter} · open_previews={} (close unneeded tabs when done)",
-                    open_preview_tabs.join(",")
+                    self.open_preview_tabs.join(",")
                 )
             };
             result_blocks.push(json!({ "type": "text", "text": model_meter }));

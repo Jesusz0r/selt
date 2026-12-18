@@ -1,11 +1,11 @@
-//! Shared browser state, per-project `RequestContext` cache, and stdout event emitter.
+//! Shared browser state, shared/private `RequestContext` cache, and stdout event emitter.
 
 #![cfg(feature = "cef")]
 
 use std::collections::HashMap;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -14,21 +14,26 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cef::{
-    Browser, ImplBrowser, ImplFrame, ImplListValue, ImplProcessMessage, ProcessId, RequestContext,
-    RequestContextSettings,
+    Browser, ImplBrowser, ImplFrame, ImplListValue, ImplProcessMessage, ProcessId, Registration,
+    RequestContext, RequestContextSettings,
 };
-use selt_shared::preview_shm::MappedFrameWriter;
+use selt_shared::preview_shm::{MappedFrameWriter, copy_rgba_rects};
 use selt_shared::web_preview::{
-    BrowserEngineEvent, PreviewErrorSource, WebPreviewViewport, format_preview_error_line,
+    BrowserEngineEvent, PreviewCursor, PreviewErrorSource, WebPreviewViewport,
+    format_preview_error_line, normalize_preview_url,
 };
-use sha2::{Digest, Sha256};
 
 pub(crate) const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(12);
 pub(crate) const CLICK_SETTLE_GRACE: Duration = Duration::from_millis(80);
+pub(crate) const NATIVE_ACTION_SETTLE_GRACE: Duration = Duration::from_millis(40);
 pub(crate) const CLICK_SETTLE_MAX: Duration = Duration::from_secs(5);
+pub(crate) const DOM_ACTION_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MAX_FRAMEBUFFER_DIM: u32 = 4096;
 pub(crate) const MAX_TRACKED_DIRTY_RECTS: usize = 16;
 const PARTIAL_PAINT_AREA_PCT: u64 = 50;
 const PARTIAL_EVENT_AREA_PCT: u64 = 40;
+
+pub(crate) static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Creates `path` with owner-only `0o700` permissions on Unix so directories that
 /// host CEF Unix sockets (`SingletonSocket`), persistent profiles, or SHM frames
@@ -128,6 +133,13 @@ pub(crate) struct PendingClick {
     pub(crate) max_deadline: Instant,
 }
 
+pub(crate) enum PendingNativeAction {
+    Click,
+    Hover,
+    Press { key: String },
+    Type { text: String },
+}
+
 pub(crate) struct PendingDomEntry {
     pub(crate) preview_id: String,
     pub(crate) action_kind: &'static str,
@@ -135,6 +147,15 @@ pub(crate) struct PendingDomEntry {
     pub(crate) data: Option<serde_json::Value>,
     pub(crate) error: Option<String>,
     pub(crate) deferred_click: Option<PendingClick>,
+    pub(crate) native_action: Option<PendingNativeAction>,
+    pub(crate) deadline: Instant,
+}
+
+pub(crate) struct PendingClearSession {
+    pub(crate) preview_id: String,
+    pub(crate) done: Arc<AtomicBool>,
+    pub(crate) _registration: Option<Registration>,
+    pub(crate) deadline: Instant,
 }
 
 pub(crate) struct PendingWait {
@@ -145,6 +166,7 @@ pub(crate) struct PendingWait {
     pub(crate) next_probe: Instant,
     pub(crate) probe_id: Option<String>,
     pub(crate) probe_sent_at: Option<Instant>,
+    pub(crate) last_error: Option<String>,
 }
 
 pub(crate) struct PendingHistoryFallback {
@@ -154,25 +176,44 @@ pub(crate) struct PendingHistoryFallback {
 }
 
 pub(crate) struct CefSessionState {
+    #[allow(dead_code)]
     pub(crate) project_id: String,
     pub(crate) browser_gen: u64,
-    pub(crate) persistent: bool,
+    pub(crate) nav_seq: u64,
+    pub(crate) private: bool,
     pub(crate) inspect: bool,
     pub(crate) viewport: WebPreviewViewport,
     pub(crate) custom_size: Option<(u32, u32)>,
     pub(crate) device_scale_factor: f32,
     pub(crate) pending_url: Option<String>,
+    pub(crate) requested_url: Option<String>,
+    pub(crate) pending_reload: bool,
     pub(crate) pending_history_fallback: Option<PendingHistoryFallback>,
+    pub(crate) pending_history_settle: Option<Instant>,
+    pub(crate) browser_history_nav_until: Option<Instant>,
+    pub(crate) opener_is_external: bool,
     pub(crate) url: String,
     pub(crate) title: String,
     pub(crate) loading: bool,
+    pub(crate) painted_for_nav: bool,
     pub(crate) can_go_back: bool,
     pub(crate) can_go_forward: bool,
+    pub(crate) main_is_localhost: Arc<AtomicBool>,
+    pub(crate) cursor: PreviewCursor,
+    pub(crate) last_progress_pct: Option<u8>,
+    pub(crate) pending_viewport_applied: bool,
     pub(crate) browser: Option<Browser>,
     pub(crate) context: Option<RequestContext>,
     pub(crate) latest_rgba: Vec<u8>,
     pub(crate) frame_w: u32,
     pub(crate) frame_h: u32,
+    pub(crate) popup_visible: bool,
+    pub(crate) popup_rect: [i32; 4],
+    pub(crate) popup_rgba: Vec<u8>,
+    pub(crate) popup_w: u32,
+    pub(crate) popup_h: u32,
+    pub(crate) last_composited_popup_rect: Option<[u32; 4]>,
+    pub(crate) composite_rgba: Vec<u8>,
     pub(crate) frame_dirty: bool,
     pub(crate) full_frame_dirty: bool,
     pub(crate) pending_dirty_rects: Vec<[u32; 4]>,
@@ -202,28 +243,91 @@ fn push_dirty_rects(target: &mut Vec<[u32; 4]>, full_dirty: &mut bool, rects: &[
     }
 }
 
+fn union_rects(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (Some([ax, ay, aw, ah]), Some([bx, by, bw, bh])) => {
+            let x0 = ax.min(bx);
+            let y0 = ay.min(by);
+            let x1 = ax.saturating_add(aw).max(bx.saturating_add(bw));
+            let y1 = ay.saturating_add(ah).max(by.saturating_add(bh));
+            (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+        }
+    }
+}
+
+fn overlay_popup_rgba(
+    dst: &mut [u8],
+    frame_w: u32,
+    popup_rgba: &[u8],
+    popup_w: u32,
+    dst_x0: i32,
+    dst_y0: i32,
+    [rx, ry, rw, rh]: [u32; 4],
+) {
+    if rw == 0 || rh == 0 || popup_w == 0 || frame_w == 0 {
+        return;
+    }
+    let x_start = rx as i32;
+    let y_start = ry as i32;
+    let x_end = rx.saturating_add(rw) as i32;
+    let y_end = ry.saturating_add(rh) as i32;
+    let copy_cols = (x_end - x_start).max(0) as usize;
+    let src_x_off = (x_start - dst_x0).max(0) as usize;
+    let src_stride = (popup_w as usize) * 4;
+    let dst_stride = (frame_w as usize) * 4;
+    let span = copy_cols * 4;
+    for y in y_start..y_end {
+        let sy = (y - dst_y0) as usize;
+        let src_off = sy * src_stride + src_x_off * 4;
+        let dst_off = (y as usize) * dst_stride + (x_start as usize) * 4;
+        if src_off + span <= popup_rgba.len() && dst_off + span <= dst.len() {
+            dst[dst_off..dst_off + span].copy_from_slice(&popup_rgba[src_off..src_off + span]);
+        }
+    }
+}
+
 impl CefSessionState {
-    pub(crate) fn new(project_id: String, viewport: WebPreviewViewport, persistent: bool) -> Self {
+    pub(crate) fn new(project_id: String, viewport: WebPreviewViewport, private: bool) -> Self {
         Self {
             project_id,
             browser_gen: 1,
-            persistent,
+            nav_seq: 0,
+            private,
             inspect: false,
             viewport,
             custom_size: None,
             device_scale_factor: 1.0,
             pending_url: None,
+            requested_url: None,
+            pending_reload: false,
             pending_history_fallback: None,
+            pending_history_settle: None,
+            browser_history_nav_until: None,
+            opener_is_external: false,
             url: "about:blank".to_string(),
             title: String::new(),
             loading: false,
+            painted_for_nav: false,
             can_go_back: false,
             can_go_forward: false,
+            main_is_localhost: Arc::new(AtomicBool::new(false)),
+            cursor: PreviewCursor::Default,
+            last_progress_pct: None,
+            pending_viewport_applied: false,
             browser: None,
             context: None,
             latest_rgba: Vec::new(),
             frame_w: 0,
             frame_h: 0,
+            popup_visible: false,
+            popup_rect: [0; 4],
+            popup_rgba: Vec::new(),
+            popup_w: 0,
+            popup_h: 0,
+            last_composited_popup_rect: None,
+            composite_rgba: Vec::new(),
             frame_dirty: false,
             full_frame_dirty: true,
             pending_dirty_rects: Vec::new(),
@@ -296,7 +400,190 @@ impl CefSessionState {
             }
         }
         self.frame_dirty = true;
+        self.painted_for_nav = true;
         same_size
+    }
+
+    pub(crate) fn is_browser_history_nav_active(&self, now: Instant) -> bool {
+        self.browser_history_nav_until
+            .is_some_and(|until| now <= until)
+    }
+
+    pub(crate) fn update_main_is_localhost(&self, url: &str) {
+        let is_local = !url.is_empty()
+            && url != "about:blank"
+            && normalize_preview_url(url).is_ok_and(|n| n.is_localhost);
+        self.main_is_localhost.store(is_local, Ordering::Release);
+    }
+
+    fn popup_scale(&self) -> (f32, f32) {
+        let (ew, eh) = self.effective_dimensions();
+        let fallback = self.device_scale_factor.max(1.0);
+        let sx = if ew > 0 && self.frame_w > 0 {
+            self.frame_w as f32 / ew as f32
+        } else {
+            fallback
+        };
+        let sy = if eh > 0 && self.frame_h > 0 {
+            self.frame_h as f32 / eh as f32
+        } else {
+            fallback
+        };
+        (sx, sy)
+    }
+
+    fn compute_popup_pixel_rect(&self) -> Option<(i32, i32, [u32; 4])> {
+        if self.frame_w == 0 || self.frame_h == 0 {
+            return None;
+        }
+        let (sx, sy) = self.popup_scale();
+        let dst_x0 = ((self.popup_rect[0] as f32) * sx).round() as i32;
+        let dst_y0 = ((self.popup_rect[1] as f32) * sy).round() as i32;
+        let pw = if self.popup_w > 0 {
+            self.popup_w as i32
+        } else {
+            ((self.popup_rect[2].max(0) as f32) * sx).round() as i32
+        };
+        let ph = if self.popup_h > 0 {
+            self.popup_h as i32
+        } else {
+            ((self.popup_rect[3].max(0) as f32) * sy).round() as i32
+        };
+        if pw <= 0 || ph <= 0 {
+            return None;
+        }
+        let fw = self.frame_w as i32;
+        let fh = self.frame_h as i32;
+        let x_start = dst_x0.max(0);
+        let y_start = dst_y0.max(0);
+        let x_end = dst_x0.saturating_add(pw).min(fw);
+        let y_end = dst_y0.saturating_add(ph).min(fh);
+        if x_end <= x_start || y_end <= y_start {
+            return None;
+        }
+        Some((
+            dst_x0,
+            dst_y0,
+            [
+                x_start as u32,
+                y_start as u32,
+                (x_end - x_start) as u32,
+                (y_end - y_start) as u32,
+            ],
+        ))
+    }
+
+    fn mark_popup_dirty(&mut self, old_rect: Option<[u32; 4]>, new_rect: Option<[u32; 4]>) {
+        if let Some(rect) = union_rects(old_rect, new_rect) {
+            push_dirty_rects(
+                &mut self.pending_dirty_rects,
+                &mut self.full_frame_dirty,
+                &[rect],
+            );
+            for slot in 0..2 {
+                push_dirty_rects(
+                    &mut self.slot_dirty_rects[slot],
+                    &mut self.slot_full_dirty[slot],
+                    &[rect],
+                );
+            }
+            self.frame_dirty = true;
+        }
+    }
+
+    pub(crate) fn hide_popup(&mut self) -> bool {
+        let old_rect = self
+            .last_composited_popup_rect
+            .take()
+            .or_else(|| self.compute_popup_pixel_rect().map(|(_, _, r)| r));
+        let was_visible = self.popup_visible;
+        self.popup_visible = false;
+        self.popup_rgba.clear();
+        self.popup_w = 0;
+        self.popup_h = 0;
+        self.popup_rect = [0; 4];
+        self.composite_rgba = Vec::new();
+        if old_rect.is_some() {
+            self.mark_popup_dirty(old_rect, None);
+            true
+        } else {
+            was_visible
+        }
+    }
+
+    pub(crate) fn set_popup_rect(&mut self, rect: [i32; 4]) {
+        let old_rect = self
+            .last_composited_popup_rect
+            .or_else(|| self.compute_popup_pixel_rect().map(|(_, _, r)| r));
+        self.popup_rect = rect;
+        if self.popup_visible {
+            let new_rect = self.compute_popup_pixel_rect().map(|(_, _, r)| r);
+            self.mark_popup_dirty(old_rect, new_rect);
+            self.last_composited_popup_rect = new_rect;
+        }
+    }
+
+    pub(crate) fn record_popup_bgra(&mut self, bgra: &[u8], w: u32, h: u32) -> bool {
+        if !self.popup_visible {
+            return false;
+        }
+        let old_rect = self
+            .last_composited_popup_rect
+            .or_else(|| self.compute_popup_pixel_rect().map(|(_, _, r)| r));
+        crate::cef_dom::bgra_to_rgba_into(bgra, &mut self.popup_rgba);
+        self.popup_w = w;
+        self.popup_h = h;
+        let new_rect = self.compute_popup_pixel_rect().map(|(_, _, r)| r);
+        self.mark_popup_dirty(old_rect, new_rect);
+        self.last_composited_popup_rect = new_rect;
+        true
+    }
+    pub(crate) fn effective_url(&self) -> Option<String> {
+        self.pending_url
+            .clone()
+            .or_else(|| self.requested_url.clone())
+            .filter(|u| !u.is_empty() && u != "about:blank")
+            .or_else(|| {
+                (!self.url.is_empty() && self.url != "about:blank").then(|| self.url.clone())
+            })
+    }
+
+    pub(crate) fn reset_for_context_swap(&mut self, target_url: Option<String>) {
+        self.latest_rgba.clear();
+        self.frame_w = 0;
+        self.frame_h = 0;
+        self.popup_visible = false;
+        self.popup_rect = [0; 4];
+        self.popup_rgba.clear();
+        self.popup_w = 0;
+        self.popup_h = 0;
+        self.last_composited_popup_rect = None;
+        self.composite_rgba = Vec::new();
+        self.frame_dirty = false;
+        self.full_frame_dirty = true;
+        self.painted_for_nav = false;
+        self.pending_dirty_rects.clear();
+        self.slot_full_dirty = [true, true];
+        self.slot_dirty_rects = [Vec::new(), Vec::new()];
+        self.url = "about:blank".to_string();
+        self.title.clear();
+        self.can_go_back = false;
+        self.can_go_forward = false;
+        self.hover_js_url = None;
+        self.pending_reload = false;
+        self.pending_history_fallback = None;
+        self.pending_history_settle = None;
+        self.browser_history_nav_until = None;
+        self.opener_is_external = false;
+        self.pending_url = target_url.clone();
+        self.requested_url = target_url.clone();
+        self.loading = target_url.is_some();
+        self.last_progress_pct = None;
+        if let Some(ref u) = target_url {
+            self.update_main_is_localhost(u);
+        } else {
+            self.main_is_localhost.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -305,13 +592,20 @@ pub(crate) struct SharedState {
     pub(crate) root_cache_dir: PathBuf,
     pub(crate) fallback_frames_dir: PathBuf,
     pub(crate) sessions: HashMap<String, CefSessionState>,
-    pub(crate) ephemeral_contexts: HashMap<String, RequestContext>,
-    pub(crate) persistent_contexts: HashMap<String, RequestContext>,
+    pub(crate) shared_context: Option<RequestContext>,
+    pub(crate) private_contexts: HashMap<String, RequestContext>,
     pub(crate) pending_dom: HashMap<String, PendingDomEntry>,
     pub(crate) pending_waits: Vec<PendingWait>,
     pub(crate) wait_probe_seq: u64,
     pub(crate) wait_probe_results:
         HashMap<String, (bool, Option<serde_json::Value>, Option<String>)>,
+    pub(crate) pending_clears: Vec<PendingClearSession>,
+    pub(crate) pending_stale_closes: Vec<Browser>,
+    pub(crate) retired_contexts: Vec<(RequestContext, Instant)>,
+    pub(crate) open_browsers: Arc<AtomicUsize>,
+    pub(crate) pending_browser_creations: Arc<AtomicUsize>,
+    pub(crate) pending_popups: HashMap<(String, i32), String>,
+    pub(crate) popup_seq: u64,
     pub(crate) last_input_at: Instant,
     pub(crate) last_paint_at: Instant,
     pub(crate) last_activity_at: Instant,
@@ -338,6 +632,72 @@ impl SharedState {
         let _ = self.emitter.send(Some(ev));
     }
 
+    #[must_use]
+    pub(crate) fn purge_session_pending(
+        &mut self,
+        preview_id: &str,
+        reason: &str,
+    ) -> Vec<PendingClearSession> {
+        let dom_ids: Vec<String> = self
+            .pending_dom
+            .iter()
+            .filter(|(_, e)| e.preview_id == preview_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for req_id in dom_ids {
+            if let Some(entry) = self.pending_dom.remove(&req_id) {
+                self.emit(BrowserEngineEvent::DomActionResult {
+                    request_id: req_id,
+                    preview_id: entry.preview_id,
+                    ok: false,
+                    data: None,
+                    error: Some(reason.to_string()),
+                });
+            }
+        }
+        let old_waits = std::mem::take(&mut self.pending_waits);
+        for w in old_waits {
+            if w.preview_id == preview_id {
+                if let Some(pid) = w.probe_id {
+                    self.wait_probe_results.remove(&pid);
+                }
+                self.emit(BrowserEngineEvent::DomActionResult {
+                    request_id: w.request_id,
+                    preview_id: w.preview_id,
+                    ok: false,
+                    data: None,
+                    error: Some(reason.to_string()),
+                });
+            } else {
+                self.pending_waits.push(w);
+            }
+        }
+        let mut drained_clears = Vec::new();
+        let old_clears = std::mem::take(&mut self.pending_clears);
+        for c in old_clears {
+            if c.preview_id == preview_id {
+                drained_clears.push(c);
+            } else {
+                self.pending_clears.push(c);
+            }
+        }
+        drained_clears
+    }
+
+    pub(crate) fn retire_private_context(
+        &mut self,
+        preview_id: &str,
+        sess_ctx: Option<RequestContext>,
+    ) {
+        let now = Instant::now();
+        if let Some(ctx) = self.private_contexts.remove(preview_id) {
+            self.retired_contexts.push((ctx, now));
+        }
+        if let Some(ctx) = sess_ctx {
+            self.retired_contexts.push((ctx, now));
+        }
+    }
+
     pub(crate) fn emit_error(
         &self,
         preview_id: &str,
@@ -351,27 +711,14 @@ impl SharedState {
         });
     }
 
-    pub(crate) fn context_for(&mut self, project_id: &str, persistent: bool) -> RequestContext {
-        let map = if persistent {
-            &mut self.persistent_contexts
-        } else {
-            &mut self.ephemeral_contexts
-        };
-        if let Some(ctx) = map.get(project_id) {
-            return ctx.clone();
-        }
-        let ctx = build_request_context(&self.root_cache_dir, project_id, persistent);
-        map.insert(project_id.to_string(), ctx.clone());
-        ctx
-    }
-
     pub(crate) fn flush_dirty_frame(&mut self, preview_id: &str, force: bool) -> bool {
         let now = Instant::now();
         let fallback_dir = &self.fallback_frames_dir;
         let Some(sess) = self.sessions.get_mut(preview_id) else {
             return false;
         };
-        if !sess.frame_dirty
+        if sess.closed
+            || !sess.frame_dirty
             || sess.latest_rgba.is_empty()
             || sess.frame_w == 0
             || sess.frame_h == 0
@@ -429,7 +776,20 @@ impl SharedState {
             }
         }
 
-        let write_ok = if let Some(writer) = sess.mapped_slots[slot].as_mut() {
+        let popup_geom = if sess.popup_visible
+            && !sess.popup_rgba.is_empty()
+            && sess.popup_w > 0
+            && sess.popup_h > 0
+        {
+            sess.compute_popup_pixel_rect()
+        } else {
+            None
+        };
+        if let Some((_, _, prect)) = popup_geom {
+            sess.last_composited_popup_rect = Some(prect);
+        }
+
+        let write_ok = if sess.mapped_slots[slot].is_some() {
             let slot_dirty_px: u64 = sess.slot_dirty_rects[slot]
                 .iter()
                 .map(|&[_, _, rw, rh]| (rw as u64).saturating_mul(rh as u64))
@@ -440,17 +800,75 @@ impl SharedState {
                 && total_px > 0
                 && slot_dirty_px.saturating_mul(100)
                     < total_px.saturating_mul(PARTIAL_EVENT_AREA_PCT);
-            let res = if write_slot_partial {
-                writer.write_rects(w, h, &sess.latest_rgba, &sess.slot_dirty_rects[slot])
+            let res = if let Some((dst_x0, dst_y0, prect)) = popup_geom {
+                if sess.composite_rgba.len() != sess.latest_rgba.len() {
+                    sess.composite_rgba.resize(sess.latest_rgba.len(), 0);
+                }
+                if write_slot_partial {
+                    copy_rgba_rects(
+                        &mut sess.composite_rgba,
+                        &sess.latest_rgba,
+                        w,
+                        h,
+                        &sess.slot_dirty_rects[slot],
+                    );
+                    overlay_popup_rgba(
+                        &mut sess.composite_rgba,
+                        w,
+                        &sess.popup_rgba,
+                        sess.popup_w,
+                        dst_x0,
+                        dst_y0,
+                        prect,
+                    );
+                    sess.mapped_slots[slot].as_mut().unwrap().write_rects(
+                        w,
+                        h,
+                        &sess.composite_rgba,
+                        &sess.slot_dirty_rects[slot],
+                    )
+                } else {
+                    sess.composite_rgba.copy_from_slice(&sess.latest_rgba);
+                    overlay_popup_rgba(
+                        &mut sess.composite_rgba,
+                        w,
+                        &sess.popup_rgba,
+                        sess.popup_w,
+                        dst_x0,
+                        dst_y0,
+                        prect,
+                    );
+                    sess.mapped_slots[slot]
+                        .as_mut()
+                        .unwrap()
+                        .write_full(&sess.composite_rgba)
+                }
+            } else if write_slot_partial {
+                sess.mapped_slots[slot].as_mut().unwrap().write_rects(
+                    w,
+                    h,
+                    &sess.latest_rgba,
+                    &sess.slot_dirty_rects[slot],
+                )
             } else {
-                writer.write_full(&sess.latest_rgba)
+                sess.mapped_slots[slot]
+                    .as_mut()
+                    .unwrap()
+                    .write_full(&sess.latest_rgba)
             };
             if res.is_ok() {
                 sess.mapped_slot_dims[slot] = (w, h);
                 sess.slot_full_dirty[slot] = false;
                 sess.slot_dirty_rects[slot].clear();
                 sess.frame_slot = slot;
-                Some(writer.path().to_string_lossy().into_owned())
+                Some(
+                    sess.mapped_slots[slot]
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .to_string_lossy()
+                        .into_owned(),
+                )
             } else {
                 sess.slot_full_dirty[slot] = true;
                 sess.slot_dirty_rects[slot].clear();
@@ -469,7 +887,24 @@ impl SharedState {
                 dirty_rects,
             }
         } else {
-            let encoded = STANDARD.encode(&sess.latest_rgba);
+            let encoded = if let Some((dst_x0, dst_y0, prect)) = popup_geom {
+                if sess.composite_rgba.len() != sess.latest_rgba.len() {
+                    sess.composite_rgba.resize(sess.latest_rgba.len(), 0);
+                }
+                sess.composite_rgba.copy_from_slice(&sess.latest_rgba);
+                overlay_popup_rgba(
+                    &mut sess.composite_rgba,
+                    w,
+                    &sess.popup_rgba,
+                    sess.popup_w,
+                    dst_x0,
+                    dst_y0,
+                    prect,
+                );
+                STANDARD.encode(&sess.composite_rgba)
+            } else {
+                STANDARD.encode(&sess.latest_rgba)
+            };
             BrowserEngineEvent::Frame {
                 preview_id: preview_id.to_string(),
                 width: w,
@@ -486,7 +921,8 @@ impl SharedState {
     /// SHM slot path with zero pixel copies and zero SHM mutation.
     pub(crate) fn republish_current_frame(&mut self, preview_id: &str) -> bool {
         let reuse = self.sessions.get(preview_id).and_then(|sess| {
-            if sess.frame_dirty
+            if !sess.painted_for_nav
+                || sess.frame_dirty
                 || sess.latest_rgba.is_empty()
                 || sess.frame_w == 0
                 || sess.frame_h == 0
@@ -520,7 +956,7 @@ impl SharedState {
             return true;
         }
         if let Some(sess) = self.sessions.get_mut(preview_id) {
-            if sess.latest_rgba.is_empty() {
+            if !sess.painted_for_nav || sess.latest_rgba.is_empty() {
                 return false;
             }
             sess.frame_dirty = true;
@@ -532,25 +968,60 @@ impl SharedState {
     }
 }
 
-fn build_request_context(
-    root_cache_dir: &Path,
-    project_id: &str,
-    persistent: bool,
-) -> RequestContext {
+pub(crate) fn build_shared_request_context(root_cache_dir: &Path) -> RequestContext {
     let mut settings = RequestContextSettings::default();
-    if persistent {
-        let mut hasher = Sha256::new();
-        hasher.update(project_id.as_bytes());
-        let digest = hasher.finalize();
-        let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
-        let proj_dir = root_cache_dir.join(format!("p_{hex}"));
-        let _ = ensure_private_dir(&proj_dir);
-        settings.cache_path = cef::CefString::from(proj_dir.to_string_lossy().as_ref());
-        settings.persist_session_cookies = 1;
+    let shared_dir = root_cache_dir.join("shared");
+    let _ = ensure_private_dir(&shared_dir);
+    settings.cache_path = cef::CefString::from(shared_dir.to_string_lossy().as_ref());
+    settings.persist_session_cookies = 1;
+    let mut handler = crate::cef_requests::create_request_context_handler();
+    // Never fall back to the global context so Worker/SW SSRF policy fails closed.
+    cef::request_context_create_context(Some(&settings), Some(&mut handler))
+        .expect("Failed to create CEF shared RequestContext")
+}
+
+pub(crate) fn build_private_request_context() -> RequestContext {
+    // Empty `cache_path` creates an isolated in-memory (incognito) RequestContext.
+    // Never fall back to the global context so private tabs fail closed.
+    let settings = RequestContextSettings::default();
+    let mut handler = crate::cef_requests::create_request_context_handler();
+    cef::request_context_create_context(Some(&settings), Some(&mut handler))
+        .expect("Failed to create CEF private RequestContext")
+}
+
+/// Returns or creates the `RequestContext` without ever creating or dropping a CEF
+/// handle while holding `shared.lock()`.
+pub(crate) fn get_or_create_context(
+    shared: &Arc<Mutex<SharedState>>,
+    private: bool,
+) -> Option<RequestContext> {
+    if private {
+        return Some(build_private_request_context());
     }
-    cef::request_context_create_context(Some(&settings), None)
-        .or_else(cef::request_context_get_global_context)
-        .expect("Failed to create CEF RequestContext")
+    let root_cache_dir = {
+        let s = shared.lock().ok()?;
+        if let Some(ctx) = &s.shared_context {
+            return Some(ctx.clone());
+        }
+        s.root_cache_dir.clone()
+    };
+    let created = build_shared_request_context(&root_cache_dir);
+    let mut extra: Option<RequestContext> = None;
+    let chosen = {
+        let Ok(mut s) = shared.lock() else {
+            drop(created);
+            return None;
+        };
+        if let Some(existing) = &s.shared_context {
+            extra = Some(created);
+            existing.clone()
+        } else {
+            s.shared_context = Some(created.clone());
+            created
+        }
+    };
+    drop(extra);
+    Some(chosen)
 }
 
 pub(crate) fn browser_for(shared: &Arc<Mutex<SharedState>>, preview_id: &str) -> Option<Browser> {
@@ -597,12 +1068,19 @@ mod tests {
             fallback_frames_dir: root_cache_dir.join("fallback-frames"),
             root_cache_dir,
             sessions: HashMap::new(),
-            ephemeral_contexts: HashMap::new(),
-            persistent_contexts: HashMap::new(),
+            shared_context: None,
+            private_contexts: HashMap::new(),
             pending_dom: HashMap::new(),
             pending_waits: Vec::new(),
             wait_probe_seq: 0,
             wait_probe_results: HashMap::new(),
+            pending_clears: Vec::new(),
+            pending_stale_closes: Vec::new(),
+            retired_contexts: Vec::new(),
+            open_browsers: Arc::new(AtomicUsize::new(0)),
+            pending_browser_creations: Arc::new(AtomicUsize::new(0)),
+            pending_popups: HashMap::new(),
+            popup_seq: 0,
             last_input_at: now - Duration::from_secs(30),
             last_paint_at: now - Duration::from_secs(30),
             last_activity_at: now - Duration::from_secs(30),
@@ -788,5 +1266,78 @@ mod tests {
         assert_eq!(tightened_mode, 0o700);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn popup_compositing_keeps_latest_rgba_clean_and_restores_on_hide() {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(200);
+        let dir = create_private_temp_dir("selt-cef-popup-test", &TEST_SEQ).unwrap();
+        let (mut shared, rx) = make_test_shared(dir.clone());
+        let pid = "p1";
+        let mut sess = CefSessionState::new("proj".to_string(), WebPreviewViewport::Desktop, false);
+        sess.custom_size = Some((8, 8));
+        shared.sessions.insert(pid.to_string(), sess);
+
+        let w = 8u32;
+        let h = 8u32;
+        let bgra = bgra_fill(w, h, [10, 20, 30, 255]); // RGBA [30, 20, 10, 255]
+        shared
+            .sessions
+            .get_mut(pid)
+            .unwrap()
+            .record_bgra_paint(&bgra, w, h, &[]);
+        let clean_view = shared.sessions[pid].latest_rgba.clone();
+        assert!(shared.flush_dirty_frame(pid, true));
+        let _ = rx.try_recv();
+
+        // Stray popup paint while hidden is ignored.
+        let pop_bgra = bgra_fill(2, 2, [0, 0, 255, 255]); // RGBA [255, 0, 0, 255]
+        assert!(
+            !shared
+                .sessions
+                .get_mut(pid)
+                .unwrap()
+                .record_popup_bgra(&pop_bgra, 2, 2)
+        );
+
+        // Show popup at (2, 2) and paint it.
+        {
+            let s = shared.sessions.get_mut(pid).unwrap();
+            s.popup_visible = true;
+            s.set_popup_rect([2, 2, 2, 2]);
+            assert!(s.record_popup_bgra(&pop_bgra, 2, 2));
+        }
+        // `latest_rgba` must remain untouched.
+        assert_eq!(shared.sessions[pid].latest_rgba, clean_view);
+        assert!(shared.flush_dirty_frame(pid, true));
+        let path_with_popup = match rx.try_recv().unwrap().unwrap() {
+            BrowserEngineEvent::FrameFile { path, .. } => path,
+            other => panic!("expected FrameFile, got {other:?}"),
+        };
+        let expected_len = (w * h * 4) as usize;
+        let with_popup = MappedFrameReader::open(Path::new(&path_with_popup), expected_len)
+            .unwrap()
+            .slice(expected_len)
+            .unwrap()
+            .to_vec();
+        let off = ((2 * w + 2) * 4) as usize;
+        assert_eq!(&with_popup[off..off + 4], &[255, 0, 0, 255]);
+
+        // Hide popup -> restores clean pixels without needing another VIEW paint.
+        assert!(shared.sessions.get_mut(pid).unwrap().hide_popup());
+        assert!(shared.flush_dirty_frame(pid, true));
+        let path_restored = match rx.try_recv().unwrap().unwrap() {
+            BrowserEngineEvent::FrameFile { path, .. } => path,
+            other => panic!("expected FrameFile, got {other:?}"),
+        };
+        let restored = MappedFrameReader::open(Path::new(&path_restored), expected_len)
+            .unwrap()
+            .slice(expected_len)
+            .unwrap()
+            .to_vec();
+        assert_eq!(restored, clean_view);
+
+        shared.sessions.remove(pid);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

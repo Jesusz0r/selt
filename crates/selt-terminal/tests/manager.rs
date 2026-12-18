@@ -177,6 +177,7 @@ fn terminal_view_publishes_ime_cursor_and_renders_preedit_overlay() {
         TerminalHooks {
             get: Rc::new(|s| &s.mgr),
             get_find_mut: Rc::new(|s| &mut s.mgr.find.query),
+            get_tab_rename_mut: Rc::new(|s| &mut s.mgr.tab_rename.edit),
             has_project: Rc::new(|_| false),
             on_new_tab: Rc::new(|_, _| {}),
             on_new_agent: Rc::new(|_, _| {}),
@@ -185,6 +186,10 @@ fn terminal_view_publishes_ime_cursor_and_renders_preedit_overlay() {
             on_activate_tab: Rc::new(|s, idx, _| s.mgr.activate_tab(idx)),
             on_close_tab: Rc::new(|s, idx, _| s.mgr.close_tab(idx)),
             on_move_tab: Rc::new(|s, from, to, _| s.mgr.move_tab(from, to)),
+            on_begin_tab_rename: Rc::new(|_, _, _| {}),
+            on_commit_tab_rename: Rc::new(|_, _| {}),
+            on_cancel_tab_rename: Rc::new(|_, _| {}),
+            on_tab_context_menu: Rc::new(|_, _, _, _, _| {}),
             on_toggle_find: Rc::new(|_, _| {}),
             on_find_step: Rc::new(|_, _, _| {}),
             on_jump_bottom: Rc::new(|_, _| {}),
@@ -401,6 +406,7 @@ fn agent_alt_screen_plain_click_opens_osc8_file_link_and_ignores_composer_band()
         TerminalHooks {
             get: Rc::new(|s| &s.mgr),
             get_find_mut: Rc::new(|s| &mut s.mgr.find.query),
+            get_tab_rename_mut: Rc::new(|s| &mut s.mgr.tab_rename.edit),
             has_project: Rc::new(|_| true),
             on_new_tab: Rc::new(|_, _| {}),
             on_new_agent: Rc::new(|_, _| {}),
@@ -409,6 +415,10 @@ fn agent_alt_screen_plain_click_opens_osc8_file_link_and_ignores_composer_band()
             on_activate_tab: Rc::new(|s, idx, _| s.mgr.activate_tab(idx)),
             on_close_tab: Rc::new(|s, idx, _| s.mgr.close_tab(idx)),
             on_move_tab: Rc::new(|s, from, to, _| s.mgr.move_tab(from, to)),
+            on_begin_tab_rename: Rc::new(|_, _, _| {}),
+            on_commit_tab_rename: Rc::new(|_, _| {}),
+            on_cancel_tab_rename: Rc::new(|_, _| {}),
+            on_tab_context_menu: Rc::new(|_, _, _, _, _| {}),
             on_toggle_find: Rc::new(|_, _| {}),
             on_find_step: Rc::new(|_, _, _| {}),
             on_jump_bottom: Rc::new(|_, _| {}),
@@ -568,4 +578,68 @@ fn dec_mode_2026_timeout_drains_dsr_osc11_title_and_osc52_replies() {
         joined.contains(&expected_osc11),
         "expected Light theme OSC 11 reply ({expected_osc11}) in child output, got:\n{joined}"
     );
+}
+
+#[test]
+fn default_session_titles_and_custom_title_guard_against_osc_and_auto() {
+    let mut mgr = TerminalManager::new(None);
+    mgr.set_active_project("proj-x");
+    assert_eq!(mgr.next_default_session_title("proj-x", None), "Session 1");
+    let id1 = mgr.seed_demo_tab("Session 1", b"");
+    assert_eq!(mgr.next_default_session_title("proj-x", None), "Session 2");
+    assert_eq!(
+        mgr.next_default_session_title("proj-x", Some(&id1)),
+        "Session 1"
+    );
+
+    // Inline rename start / cancel / commit.
+    assert!(mgr.start_tab_rename(0));
+    assert!(mgr.tab_rename.is_open());
+    mgr.tab_rename.edit.text = "Cancelled".into();
+    mgr.cancel_tab_rename();
+    assert!(!mgr.tab_rename.is_open());
+    assert_eq!(mgr.tabs[0].title, "Session 1");
+    assert!(!mgr.tabs[0].custom_title);
+
+    // Committing unchanged "Session 1" is a no-op and does not lock custom_title.
+    assert!(mgr.start_tab_rename(0));
+    assert_eq!(mgr.commit_tab_rename(), None);
+    assert!(!mgr.tab_rename.is_open());
+    assert_eq!(mgr.tabs[0].title, "Session 1");
+    assert!(!mgr.tabs[0].custom_title);
+
+    assert!(mgr.start_tab_rename(0));
+    mgr.tab_rename.edit.text = "  Billing\nAudit  ".into();
+    assert_eq!(mgr.commit_tab_rename(), Some((0, "Billing Audit".into())));
+    assert_eq!(mgr.tabs[0].title, "Billing Audit");
+    assert!(mgr.tabs[0].custom_title);
+
+    // Auto-title does not overwrite custom title; explicit custom title does.
+    let tab_gen = mgr.tabs[0].generation;
+    assert!(
+        mgr.apply_tab_title(&id1, tab_gen, "Auto prompt", false)
+            .is_none()
+    );
+    assert_eq!(mgr.tabs[0].title, "Billing Audit");
+    assert_eq!(
+        mgr.apply_tab_title(&id1, tab_gen, "Renamed via TUI", true)
+            .as_deref(),
+        Some("proj-x")
+    );
+    assert_eq!(mgr.tabs[0].title, "Renamed via TUI");
+
+    // Empty auto-title resets non-custom tab back to default Session N.
+    let id2 = mgr.seed_demo_tab("Fix bug", b"");
+    let gen2 = mgr.tabs[1].generation;
+    assert_eq!(
+        mgr.apply_tab_title(&id2, gen2, "", false).as_deref(),
+        Some("proj-x")
+    );
+    assert_eq!(mgr.tabs[1].title, "Session 1");
+
+    // Switching tabs cancels an open inline rename.
+    assert!(mgr.start_tab_rename(1));
+    assert!(mgr.tab_rename.is_open());
+    mgr.next_tab();
+    assert!(!mgr.tab_rename.is_open());
 }

@@ -17,7 +17,8 @@ use selt_shared::permissions::AgentPermissionMode;
 use serde_json::Value;
 
 use crate::permissions::{
-    is_blocked_external_read_path, is_secret_credential_read_path, is_sensitive_path,
+    is_blocked_external_read_path, is_blocked_selt_internal_path, is_secret_credential_read_path,
+    is_sensitive_path,
 };
 use crate::skills::{
     ATTACHED_RULES_CAP_BYTES, FileStamp, file_freshness_stamp, is_under_root, is_valid_path_rule,
@@ -92,6 +93,16 @@ pub(super) fn resolve_read_path(
     };
     let canon =
         fs::canonicalize(&joined).map_err(|e| format!("error: cannot resolve '{}': {e}", raw))?;
+    if is_blocked_selt_internal_path(&canon) {
+        if is_under_root(&canon, &root) || ctx.allow_paths.contains(&canon) {
+            return Err(format!(
+                "error: refused to read protected Selt internal path '{raw}'"
+            ));
+        }
+        return Err(format!(
+            "error: refused to read sensitive path outside project root '{raw}'"
+        ));
+    }
     if is_under_root(&canon, &root) || ctx.allow_paths.contains(&canon) {
         return Ok((root, canon));
     }
@@ -867,6 +878,9 @@ fn resolve_attachable_tag(root: &Path, tag: &str, allow_external: bool) -> Optio
         root.join(expanded)
     };
     let canon = fs::canonicalize(&joined).ok()?;
+    if is_blocked_selt_internal_path(&canon) {
+        return None;
+    }
     if is_under_root(&canon, root) {
         if let Ok(rel) = canon.strip_prefix(root) {
             let rel_s = rel.to_string_lossy();
@@ -1378,5 +1392,67 @@ mod tests {
         assert!(empty_neg.is_error);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selt_internal_paths_are_blocked_even_inside_workspace_root() {
+        let base = std::env::temp_dir().join(format!(
+            "selt-internal-block-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dir = base.join(".selt");
+        let rel_files = [
+            "cli-control.json",
+            "auth.json",
+            "mcp-auth.json",
+            "secrets/key.txt",
+            "cef-profiles/default/Cookies",
+            "preview-profiles/p1/state",
+            "preview-shots/shot.png",
+            "selt-preview/data",
+            "selt-preview-profiles/p2/data",
+        ];
+        for rel in rel_files {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "sensitive").unwrap();
+        }
+        let ok_file = dir.join("README.md");
+        fs::write(&ok_file, "hello").unwrap();
+
+        let root = fs::canonicalize(&dir).unwrap();
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: std::collections::BTreeSet::from([fs::canonicalize(
+                dir.join("auth.json"),
+            )
+            .unwrap()]),
+            protected_paths: std::collections::BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+        };
+
+        for rel in rel_files {
+            assert!(
+                resolve_read_path(&ctx, rel).is_err(),
+                "resolve_read_path should block {rel} inside root"
+            );
+            assert!(
+                resolve_attachable_tag(&root, rel, true).is_none(),
+                "resolve_attachable_tag should block {rel} inside root"
+            );
+        }
+        assert!(resolve_read_path(&ctx, "README.md").is_ok());
+        assert!(resolve_attachable_tag(&root, "README.md", true).is_some());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

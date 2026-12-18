@@ -49,6 +49,12 @@ impl AppState {
                   \r\n\
                   \x1b[33m>\x1b[0m Ready for prompt ",
             );
+            if let Some(tab) = self.terminals.tabs.last_mut() {
+                tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                    session_id: None,
+                    session_file: None,
+                };
+            }
             self.terminals.activity.apply_sidecar_event(&SidecarEvent {
                 terminal_id: term_id,
                 generation: 1,

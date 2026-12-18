@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use selt_shared::session_meta::{derive_session_name_from_prompt, read_session_meta};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -26,6 +27,8 @@ const TOOL_SEARCH_KEYS: [&str; 5] = ["command", "pattern", "query", "url", "path
 pub struct SessionHit {
     pub session_id: String,
     pub session_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub role: String,
     pub snippet: String,
     pub mtime_ms: u64,
@@ -206,10 +209,10 @@ fn build_snippet(text: &str, first_term: Option<&str>) -> String {
     }
     let center = first_term
         .and_then(|term| {
-            let lower = text.to_ascii_lowercase();
+            let lower = text.to_lowercase();
             lower
                 .find(term)
-                .map(|byte_idx| text[..byte_idx].chars().count())
+                .map(|byte_idx| lower[..byte_idx].chars().count())
         })
         .unwrap_or(0);
     let half = SNIPPET_MAX_CHARS / 2;
@@ -261,7 +264,7 @@ pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit>
         .take(MAX_SESSION_SEARCH_QUERY)
         .collect();
     let terms: Vec<String> = bounded_q
-        .to_ascii_lowercase()
+        .to_lowercase()
         .split_whitespace()
         .map(ToString::to_string)
         .collect();
@@ -273,6 +276,14 @@ pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit>
         let mut lines_read = 0usize;
         let mut bytes_read = 0u64;
         let mut best_for_empty: Option<(String, String, u64)> = None;
+        let mut first_user_text: Option<String> = None;
+        let mut matched_body = false;
+        let meta_title = read_session_meta(&sess.session_dir).map(|m| m.name);
+        let title_matches = !terms.is_empty()
+            && meta_title.as_deref().is_some_and(|t| {
+                let lower = t.to_lowercase();
+                terms.iter().all(|term| lower.contains(term.as_str()))
+            });
 
         'segments: for seg in &sess.segments {
             let Ok(file) = File::open(seg) else {
@@ -306,26 +317,43 @@ pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit>
                     continue;
                 };
 
+                if first_user_text.is_none() && role == "user" {
+                    first_user_text = Some(text.clone());
+                }
+                if best_for_empty.is_none()
+                    || (role == "user"
+                        && best_for_empty.as_ref().is_some_and(|(r, _, _)| r != "user"))
+                {
+                    best_for_empty = Some((role.clone(), text.clone(), seq));
+                }
+
                 if terms.is_empty() {
-                    if role == "user" || best_for_empty.is_none() {
-                        best_for_empty = Some((role, text, seq));
-                        if best_for_empty.as_ref().is_some_and(|(r, _, _)| r == "user") {
-                            break 'segments;
-                        }
+                    if best_for_empty.as_ref().is_some_and(|(r, _, _)| r == "user") {
+                        break 'segments;
                     }
                     continue;
                 }
 
-                let lower = text.to_ascii_lowercase();
+                let lower = text.to_lowercase();
                 if terms.iter().all(|t| lower.contains(t.as_str())) {
+                    let title = meta_title
+                        .clone()
+                        .or_else(|| {
+                            first_user_text
+                                .as_deref()
+                                .and_then(derive_session_name_from_prompt)
+                        })
+                        .or_else(|| derive_session_name_from_prompt(&text));
                     hits.push(SessionHit {
                         session_id: sess.session_id.clone(),
                         session_dir: sess.session_dir.clone(),
+                        title,
                         role,
                         snippet: build_snippet(&text, first_term),
                         mtime_ms: sess.mtime_ms,
                         storage_seq: seq,
                     });
+                    matched_body = true;
                     if hits.len() >= MAX_SESSION_SEARCH_HITS {
                         break 'sessions;
                     }
@@ -337,11 +365,39 @@ pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit>
         if terms.is_empty()
             && let Some((role, text, seq)) = best_for_empty
         {
+            let title = meta_title.or_else(|| {
+                first_user_text
+                    .as_deref()
+                    .and_then(derive_session_name_from_prompt)
+            });
             hits.push(SessionHit {
                 session_id: sess.session_id.clone(),
                 session_dir: sess.session_dir.clone(),
+                title,
                 role,
                 snippet: build_snippet(&text, None),
+                mtime_ms: sess.mtime_ms,
+                storage_seq: seq,
+            });
+            if hits.len() >= MAX_SESSION_SEARCH_HITS {
+                break;
+            }
+        } else if !matched_body && title_matches {
+            let (role, snippet, seq) = best_for_empty
+                .map(|(r, t, s)| (r, build_snippet(&t, None), s))
+                .unwrap_or_else(|| {
+                    (
+                        "session".to_string(),
+                        meta_title.clone().unwrap_or_default(),
+                        0,
+                    )
+                });
+            hits.push(SessionHit {
+                session_id: sess.session_id.clone(),
+                session_dir: sess.session_dir.clone(),
+                title: meta_title,
+                role,
+                snippet,
                 mtime_ms: sess.mtime_ms,
                 storage_seq: seq,
             });
@@ -433,6 +489,72 @@ mod tests {
         let hits = search_sessions(&root, "needle");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].storage_seq, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_custom_and_derived_titles_and_matches_custom_name() {
+        let root = temp_root("titles");
+        let named_dir = root.join("sess-named");
+        fs::create_dir_all(named_dir.join("current")).unwrap();
+        fs::write(
+            named_dir.join("current").join("session.jsonl"),
+            "{\"storageSeq\":1,\"message\":{\"role\":\"user\",\"content\":\"Inspect webhook HMAC check\"}}\n",
+        )
+        .unwrap();
+        selt_shared::session_meta::write_session_meta(
+            &named_dir,
+            &selt_shared::session_meta::SessionMeta {
+                name: "Stripe Billing Audit".to_string(),
+                custom: true,
+            },
+        )
+        .unwrap();
+
+        let derived_dir = root.join("sess-derived");
+        fs::create_dir_all(derived_dir.join("current")).unwrap();
+        fs::write(
+            derived_dir.join("current").join("session.jsonl"),
+            "{\"storageSeq\":1,\"message\":{\"role\":\"user\",\"content\":\"Tune Rune grid layout\"}}\n",
+        )
+        .unwrap();
+
+        // Searching by custom title matches even though "billing" isn't in message body.
+        let by_name = search_sessions(&root, "stripe billing");
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].session_id, "sess-named");
+        assert_eq!(by_name[0].title.as_deref(), Some("Stripe Billing Audit"));
+        assert!(by_name[0].snippet.contains("webhook HMAC"));
+
+        // Unnamed session derives title from first user prompt.
+        let recent = search_sessions(&root, "");
+        let derived = recent
+            .iter()
+            .find(|h| h.session_id == "sess-derived")
+            .unwrap();
+        assert_eq!(derived.title.as_deref(), Some("Tune Rune grid layout"));
+
+        // Unicode/Spanish accented case-insensitive title match.
+        let es_dir = root.join("sess-es");
+        fs::create_dir_all(es_dir.join("current")).unwrap();
+        fs::write(
+            es_dir.join("current").join("session.jsonl"),
+            "{\"storageSeq\":1,\"message\":{\"role\":\"user\",\"content\":\"Actualizar tablas\"}}\n",
+        )
+        .unwrap();
+        selt_shared::session_meta::write_session_meta(
+            &es_dir,
+            &selt_shared::session_meta::SessionMeta {
+                name: "Migración de Sesión".to_string(),
+                custom: true,
+            },
+        )
+        .unwrap();
+        let es_hits = search_sessions(&root, "migración SESIÓN");
+        assert_eq!(es_hits.len(), 1);
+        assert_eq!(es_hits[0].session_id, "sess-es");
+        assert_eq!(es_hits[0].title.as_deref(), Some("Migración de Sesión"));
 
         let _ = fs::remove_dir_all(&root);
     }

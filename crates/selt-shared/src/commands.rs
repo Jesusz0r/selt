@@ -176,6 +176,14 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Main,
     },
     CommandDefinition {
+        command: "rename-session",
+        label: "Rename session",
+        category: CommandCategory::Terminal,
+        description: "Rename the active terminal or agent session",
+        default_shortcut: "",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
         command: "abort-terminal",
         label: "Abort terminal",
         category: CommandCategory::Terminal,
@@ -542,7 +550,7 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 61);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 62);
         assert!(
             COMMAND_DEFINITIONS
                 .iter()

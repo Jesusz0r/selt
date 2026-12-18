@@ -4,7 +4,7 @@ use rune::{Key, KeyEvent, Mods};
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 
 use crate::app::{ActiveModal, AppState, RightPane};
-use crate::notifications::{collect_attention_entries, project_work_counts};
+use crate::notifications::{ToastTone, collect_attention_entries, project_work_counts};
 use crate::settings::SettingsTab;
 use crate::shortcuts::effective_shortcut;
 use crate::tests::{temp_dir, test_runtime_with};
@@ -419,13 +419,30 @@ fn project_rail_per_project_counts_reorder_and_corrupt_prefs_guard() {
     fs::write(data_dir.join("preferences.json"), "{corrupt").unwrap();
 
     let mut state = AppState::with_data_dir(data_dir.clone());
-    assert!(state.workspace.load_preferences_checked().is_err());
-    state.prefs_load_error = Some("corrupt".into());
+    state.load_preferences_on_startup(false);
+    assert!(state.prefs_load_error.is_some());
+    assert!(state.stacked_toasts.is_empty());
+    state.load_preferences_on_startup(true);
+    assert!(state.prefs_load_error.is_some());
+    assert!(state.stacked_toasts.iter().any(|t| {
+        t.tone == ToastTone::Error
+            && t.message
+                .contains("Preferences file could not be loaded (saves paused)")
+    }));
     state.set_active_modal(ActiveModal::Settings);
 
     let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
     assert!(rt.find("settings-prefs-error").is_some());
+
+    // Retry while still corrupt surfaces an error toast instead of failing silently.
+    rt.state.stacked_toasts.clear();
+    rt.click("settings-prefs-retry");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.prefs_load_error.is_some());
+    assert!(rt.state.stacked_toasts.iter().any(|t| {
+        t.tone == ToastTone::Error && t.message.contains("Preferences file could not be loaded")
+    }));
 
     // Reset clears error and restores normal settings.
     rt.click("settings-prefs-reset");
@@ -886,9 +903,10 @@ fn background_agent_edits_previews_and_panels_stay_isolated_per_project() {
     assert_eq!(state.previews.active_project_key(), key_b);
     assert!(state.previews.visible_session_indices().is_empty());
 
-    // Switching back to project A reveals its own auto-opened README.md and latest active right pane (Preview).
+    // Switching back to project A reveals its own auto-opened README.md; passive `preview status`
+    // must NOT hijack project A's open Editor pane.
     state.select_project_index(0);
-    assert_eq!(state.right_pane, RightPane::Preview);
+    assert_eq!(state.right_pane, RightPane::Editor);
     assert_eq!(state.editor.tabs.len(), 1);
     assert_eq!(state.editor.tabs[0].rel_path, "README.md");
     assert_eq!(state.previews.visible_session_indices().len(), 1);

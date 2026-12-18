@@ -37,9 +37,10 @@ impl AppState {
                 self.show_update_check_error_pill = false;
                 if self.manual_update_check_pending {
                     self.manual_update_check_pending = false;
-                    let msg = format!("Selt v{} is up to date", self.app_updater.current_version());
-                    self.push_toast(ToastTone::Success, msg.clone());
-                    self.status_message = Some(msg);
+                    self.push_toast(
+                        ToastTone::Success,
+                        format!("Selt v{} is up to date", self.app_updater.current_version()),
+                    );
                 }
             }
             AppUpdateState::Error { phase, message } => {
@@ -52,9 +53,7 @@ impl AppState {
                     } else {
                         "Update check failed"
                     };
-                    let msg = format!("{prefix}: {message}");
-                    self.push_toast(ToastTone::Error, msg.clone());
-                    self.status_message = Some(msg);
+                    self.push_toast(ToastTone::Error, format!("{prefix}: {message}"));
                 } else {
                     self.show_update_check_error_pill = false;
                 }
@@ -73,10 +72,10 @@ impl AppState {
         match self.app_update_state.clone() {
             AppUpdateState::Ready { version } => {
                 self.notified_update_ready_version = Some(version.clone());
-                let msg =
-                    format!("Selt v{version} is ready — click Update in the status bar to restart");
-                self.push_toast(ToastTone::Success, msg.clone());
-                self.status_message = Some(msg);
+                self.push_toast(
+                    ToastTone::Success,
+                    format!("Selt v{version} is ready — click Update in the status bar to restart"),
+                );
                 return;
             }
             AppUpdateState::Checking => {
@@ -106,8 +105,7 @@ impl AppState {
             }
             Err(err) => {
                 self.manual_update_check_pending = false;
-                self.push_toast(ToastTone::Error, err.clone());
-                self.status_message = Some(err);
+                self.push_toast(ToastTone::Error, err);
             }
         }
     }
@@ -135,8 +133,7 @@ impl AppState {
                 }
                 Err(err) => {
                     self.manual_update_check_pending = false;
-                    self.push_toast(ToastTone::Error, err.clone());
-                    self.status_message = Some(err);
+                    self.push_toast(ToastTone::Error, err);
                 }
             },
             _ => {
@@ -154,19 +151,17 @@ impl AppState {
 
     pub(crate) fn finish_install_app_update(&mut self, tx: &mut Tx, discard_drafts: bool) {
         match self.app_updater.install_and_restart() {
-            Ok(version) => {
+            Ok(_version) => {
                 if discard_drafts {
                     self.clear_all_discarded_drafts();
                 }
-                self.status_message = Some(format!("Restarting to install Selt v{version}…"));
                 let _ = self.flush_pending_drafts(true);
                 self.save_layout_prefs();
                 tx.quit();
             }
             Err(err) => {
                 self.app_update_state = self.app_updater.state();
-                self.push_toast(ToastTone::Error, err.clone());
-                self.status_message = Some(err);
+                self.push_toast(ToastTone::Error, err);
             }
         }
     }
@@ -481,7 +476,6 @@ mod tests {
                     permissions: None,
                 },
             });
-            state.status_message = Some("Long status message ".repeat(10));
             state.app_update_state = AppUpdateState::Ready {
                 version: "0.3.1".into(),
             };
@@ -568,6 +562,7 @@ mod tests {
             rune::col().w_full().h_full().child(crate::topbar::topbar(
                 crate::topbar::TopbarProps {
                     chrome_insets,
+                    active_project_key: "",
                     project_name: Some("very-long-repository-name-for-topbar-truncation-check"),
                     branch: Some("feature/long-branch-name"),
                     show_explorer: true,

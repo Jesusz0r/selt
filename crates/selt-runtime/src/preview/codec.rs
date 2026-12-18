@@ -1,8 +1,23 @@
 //! PNG/JPEG encoding and bounded RGBA cropping for Web Preview captures.
 
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use selt_shared::web_preview::WebPreviewRect;
+
+pub const DEFAULT_JPEG_QUALITY: u8 = 82;
+pub const MAX_PREVIEW_FRAME_DIM: u32 = 4096;
+
+/// Returns `width * height * 4` when both dimensions are in `1..=MAX_PREVIEW_FRAME_DIM`.
+pub fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_PREVIEW_FRAME_DIM || height > MAX_PREVIEW_FRAME_DIM
+    {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+}
 
 pub fn crop_rgba(
     width: u32,
@@ -47,21 +62,138 @@ pub fn crop_rgba(
     Ok((cw, ch, out))
 }
 
+/// Downscales an RGBA8 buffer to `target_width x target_height`.
+/// Uses a fast 2x2 box average when dimensions are exact multiples of 2 and
+/// bilinear sampling otherwise. Returns a copy unchanged if target is invalid
+/// or not smaller than the source.
+pub fn downscale_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    target_width: u32,
+    target_height: u32,
+) -> (u32, u32, Vec<u8>) {
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return (width, height, rgba.to_vec());
+    };
+    if width == 0
+        || height == 0
+        || target_width == 0
+        || target_height == 0
+        || rgba.len() != expected
+        || (target_width >= width && target_height >= height)
+    {
+        return (width, height, rgba.to_vec());
+    }
+    let tw = target_width.min(width) as usize;
+    let th = target_height.min(height) as usize;
+    let sw = width as usize;
+    let sh = height as usize;
+    let mut out = vec![0u8; tw * th * 4];
+
+    if sw == tw * 2 && sh == th * 2 {
+        let src_stride = sw * 4;
+        for y in 0..th {
+            let row0 = (y * 2) * src_stride;
+            let row1 = row0 + src_stride;
+            let dst_row = y * tw * 4;
+            for x in 0..tw {
+                let s00 = row0 + x * 8;
+                let s01 = s00 + 4;
+                let s10 = row1 + x * 8;
+                let s11 = s10 + 4;
+                let d = dst_row + x * 4;
+                for c in 0..4 {
+                    let sum = rgba[s00 + c] as u32
+                        + rgba[s01 + c] as u32
+                        + rgba[s10 + c] as u32
+                        + rgba[s11 + c] as u32
+                        + 2;
+                    out[d + c] = (sum >> 2) as u8;
+                }
+            }
+        }
+        return (tw as u32, th as u32, out);
+    }
+
+    let x_ratio = sw as f32 / tw as f32;
+    let y_ratio = sh as f32 / th as f32;
+    for y in 0..th {
+        let sy = ((y as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = sy - y0 as f32;
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
+        let dst_row = y * tw * 4;
+        for x in 0..tw {
+            let sx = ((x as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = sx - x0 as f32;
+            let w00 = (1.0 - wx) * (1.0 - wy);
+            let w01 = wx * (1.0 - wy);
+            let w10 = (1.0 - wx) * wy;
+            let w11 = wx * wy;
+            let s00 = row0 + x0 * 4;
+            let s01 = row0 + x1 * 4;
+            let s10 = row1 + x0 * 4;
+            let s11 = row1 + x1 * 4;
+            let d = dst_row + x * 4;
+            for c in 0..4 {
+                let v = rgba[s00 + c] as f32 * w00
+                    + rgba[s01 + c] as f32 * w01
+                    + rgba[s10 + c] as f32 * w10
+                    + rgba[s11 + c] as f32 * w11;
+                out[d + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    (tw as u32, th as u32, out)
+}
+
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("Cannot encode empty PNG image".to_string());
     }
-    let mut out = Vec::new();
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "PNG dimensions overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err("Invalid RGBA buffer size for PNG encode".to_string());
+    }
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+    let mut out = Vec::with_capacity(expected / 4 + 1024);
     {
         let mut encoder = png::Encoder::new(Cursor::new(&mut out), width, height);
-        encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("PNG header failed: {e}"))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|e| format!("PNG write failed: {e}"))?;
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
+        if opaque {
+            encoder.set_color(png::ColorType::Rgb);
+            let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+            for px in rgba.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| format!("PNG header failed: {e}"))?;
+            writer
+                .write_image_data(&rgb)
+                .map_err(|e| format!("PNG write failed: {e}"))?;
+        } else {
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| format!("PNG header failed: {e}"))?;
+            writer
+                .write_image_data(rgba)
+                .map_err(|e| format!("PNG write failed: {e}"))?;
+        }
     }
     Ok(out)
 }
@@ -72,7 +204,13 @@ pub fn encode_jpeg(width: u32, height: u32, rgba: &[u8], quality: u8) -> Result<
     if width == 0 || height == 0 {
         return Err("Cannot encode empty JPEG image".to_string());
     }
-    let expected = (width as usize) * (height as usize) * 4;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "JPEG dimensions overflow".to_string())?;
+    if width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err("JPEG dimensions exceed 65535".to_string());
+    }
     if rgba.len() != expected {
         return Err("Invalid RGBA buffer size for JPEG encode".to_string());
     }
@@ -121,10 +259,9 @@ pub fn encode_jpeg(width: u32, height: u32, rgba: &[u8], quality: u8) -> Result<
     // SOS
     out.extend_from_slice(&[0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
 
-    let dc_luma = HuffmanTable::build(&STD_DC_LUMA_BITS, &STD_DC_LUMA_VALS);
-    let ac_luma = HuffmanTable::build(&STD_AC_LUMA_BITS, &STD_AC_LUMA_VALS);
-    let dc_chroma = HuffmanTable::build(&STD_DC_CHROMA_BITS, &STD_DC_CHROMA_VALS);
-    let ac_chroma = HuffmanTable::build(&STD_AC_CHROMA_BITS, &STD_AC_CHROMA_VALS);
+    let (dc_luma, ac_luma, dc_chroma, ac_chroma) = std_huffman_tables();
+    let y_inv_q = invert_qtable(&y_qtable);
+    let c_inv_q = invert_qtable(&c_qtable);
 
     let mut bits = BitWriter::new(&mut out);
     let mut prev_dc = [0i32; 3];
@@ -133,47 +270,67 @@ pub fn encode_jpeg(width: u32, height: u32, rgba: &[u8], quality: u8) -> Result<
 
     let mut by = 0usize;
     while by < h {
+        let full_y = by + 8 <= h;
         let mut bx = 0usize;
         while bx < w {
             let mut y_block = [0.0f32; 64];
             let mut cb_block = [0.0f32; 64];
             let mut cr_block = [0.0f32; 64];
-            for py in 0..8 {
-                let sy = (by + py).min(h - 1);
-                for px in 0..8 {
-                    let sx = (bx + px).min(w - 1);
-                    let idx = (sy * w + sx) * 4;
-                    let r = rgba[idx] as f32;
-                    let g = rgba[idx + 1] as f32;
-                    let b = rgba[idx + 2] as f32;
-                    let k = py * 8 + px;
-                    y_block[k] = (0.299 * r + 0.587 * g + 0.114 * b) - 128.0;
-                    cb_block[k] = -0.168736 * r - 0.331264 * g + 0.5 * b;
-                    cr_block[k] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+            if full_y && bx + 8 <= w {
+                for py in 0..8 {
+                    let row_idx = ((by + py) * w + bx) * 4;
+                    let k_row = py * 8;
+                    for px in 0..8 {
+                        let idx = row_idx + px * 4;
+                        let r = rgba[idx] as f32;
+                        let g = rgba[idx + 1] as f32;
+                        let b = rgba[idx + 2] as f32;
+                        let k = k_row + px;
+                        y_block[k] = (0.299 * r + 0.587 * g + 0.114 * b) - 128.0;
+                        cb_block[k] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+                        cr_block[k] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+                    }
+                }
+            } else {
+                for py in 0..8 {
+                    let sy = (by + py).min(h - 1);
+                    let row_base = sy * w;
+                    let k_row = py * 8;
+                    for px in 0..8 {
+                        let sx = (bx + px).min(w - 1);
+                        let idx = (row_base + sx) * 4;
+                        let r = rgba[idx] as f32;
+                        let g = rgba[idx + 1] as f32;
+                        let b = rgba[idx + 2] as f32;
+                        let k = k_row + px;
+                        y_block[k] = (0.299 * r + 0.587 * g + 0.114 * b) - 128.0;
+                        cb_block[k] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+                        cr_block[k] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+                    }
                 }
             }
             encode_block(
                 &y_block,
-                &y_qtable,
+                &y_inv_q,
                 &mut prev_dc[0],
-                &dc_luma,
-                &ac_luma,
+                dc_luma,
+                ac_luma,
                 &mut bits,
             );
             encode_block(
                 &cb_block,
-                &c_qtable,
+                &c_inv_q,
                 &mut prev_dc[1],
-                &dc_chroma,
-                &ac_chroma,
+                dc_chroma,
+                ac_chroma,
                 &mut bits,
             );
             encode_block(
                 &cr_block,
-                &c_qtable,
+                &c_inv_q,
                 &mut prev_dc[2],
-                &dc_chroma,
-                &ac_chroma,
+                dc_chroma,
+                ac_chroma,
                 &mut bits,
             );
             bx += 8;
@@ -215,9 +372,36 @@ fn write_dht(out: &mut Vec<u8>, tc_th: u8, bits: &[u8; 16], vals: &[u8]) {
     out.extend_from_slice(vals);
 }
 
+fn invert_qtable(qtable: &[u8; 64]) -> [f32; 64] {
+    let mut out = [0.0f32; 64];
+    for (i, &pos) in ZIGZAG.iter().enumerate() {
+        out[i] = 1.0 / (qtable[pos] as f32);
+    }
+    out
+}
+
+fn std_huffman_tables() -> (
+    &'static HuffmanTable,
+    &'static HuffmanTable,
+    &'static HuffmanTable,
+    &'static HuffmanTable,
+) {
+    static TABLES: OnceLock<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> =
+        OnceLock::new();
+    let (dc_l, ac_l, dc_c, ac_c) = TABLES.get_or_init(|| {
+        (
+            HuffmanTable::build(&STD_DC_LUMA_BITS, &STD_DC_LUMA_VALS),
+            HuffmanTable::build(&STD_AC_LUMA_BITS, &STD_AC_LUMA_VALS),
+            HuffmanTable::build(&STD_DC_CHROMA_BITS, &STD_DC_CHROMA_VALS),
+            HuffmanTable::build(&STD_AC_CHROMA_BITS, &STD_AC_CHROMA_VALS),
+        )
+    });
+    (dc_l, ac_l, dc_c, ac_c)
+}
+
 fn encode_block(
     input: &[f32; 64],
-    qtable: &[u8; 64],
+    inv_q_zz: &[f32; 64],
     prev_dc: &mut i32,
     dc_tbl: &HuffmanTable,
     ac_tbl: &HuffmanTable,
@@ -226,8 +410,7 @@ fn encode_block(
     let dct = fdct_8x8(input);
     let mut zz = [0i32; 64];
     for (i, &pos) in ZIGZAG.iter().enumerate() {
-        let q = qtable[pos] as f32;
-        zz[i] = (dct[pos] / q).round() as i32;
+        zz[i] = (dct[pos] * inv_q_zz[i]).round() as i32;
     }
 
     let dc_diff = zz[0] - *prev_dc;

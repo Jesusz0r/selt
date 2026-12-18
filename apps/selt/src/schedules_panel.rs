@@ -390,12 +390,6 @@ impl AppState {
         if let Err(err) = self.schedules_ui.store.save() {
             self.push_toast(ToastTone::Error, err);
         }
-        let label = if self.schedules_ui.store.global_enabled {
-            "enabled"
-        } else {
-            "paused"
-        };
-        self.status_message = Some(format!("Scheduled tasks {label}"));
     }
 
     pub(crate) fn toggle_scheduled_task_enabled(&mut self, id: &str) {
@@ -430,11 +424,10 @@ impl AppState {
         if self.schedules_ui.editing_id.as_deref() == Some(id) {
             self.cancel_schedule_form();
         }
-        if let Ok(task) = self.schedules_ui.store.delete(id) {
-            if let Err(err) = self.schedules_ui.store.save() {
-                self.push_toast(ToastTone::Error, err);
-            }
-            self.status_message = Some(format!("Deleted scheduled task '{}'", task.title));
+        if let Ok(_task) = self.schedules_ui.store.delete(id)
+            && let Err(err) = self.schedules_ui.store.save()
+        {
+            self.push_toast(ToastTone::Error, err);
         }
     }
 }

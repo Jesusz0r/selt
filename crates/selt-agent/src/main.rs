@@ -432,6 +432,9 @@ fn run_interactive(args: &[String]) -> ExitCode {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(1);
     let resume = env::var("SELT_CORE_RESUME").as_deref() == Ok("1");
+    let initial_session_title = env::var("SELT_SESSION_TITLE")
+        .ok()
+        .and_then(|s| selt_shared::session_meta::normalize_session_name(&s));
     let (user_agents_path, user_skill_dir) = default_user_paths();
 
     let res = selt_agent::tui::run_interactive_tui(selt_agent::tui::InteractiveLaunchOpts {
@@ -443,6 +446,7 @@ fn run_interactive(args: &[String]) -> ExitCode {
         hide_thinking,
         session_bundle_dir: session_bundle_dir.clone(),
         session_id,
+        initial_session_title,
         resume,
         sidecar_events_dir,
         terminal_id,

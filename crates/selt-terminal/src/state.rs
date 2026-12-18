@@ -8,12 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rune::TextEdit;
 use selt_runtime::activity::ActivityReducer;
 use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind, SidecarTailer};
 use selt_runtime::terminal::{PtyEvent, PtySession, PtySpawnSpec, default_shell};
 use selt_shared::preferences::ThemeId;
 use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
+use selt_shared::session_meta::normalize_session_name;
 
 use crate::emulator::{EmulatorEvent, TerminalEmulator};
 use crate::find::TerminalFindState;
@@ -151,9 +153,36 @@ pub(crate) struct ActiveSelectionDrag {
     pub had_selection_at_down: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct TerminalTabRenameState {
+    pub target_tab_id: Option<String>,
+    pub edit: TextEdit,
+}
+
+impl Default for TerminalTabRenameState {
+    fn default() -> Self {
+        Self {
+            target_tab_id: None,
+            edit: TextEdit::new(""),
+        }
+    }
+}
+
+impl TerminalTabRenameState {
+    pub fn is_open(&self) -> bool {
+        self.target_tab_id.is_some()
+    }
+
+    pub fn cancel(&mut self) {
+        self.target_tab_id = None;
+        self.edit = TextEdit::new("");
+    }
+}
+
 pub struct TerminalTab {
     pub id: String,
     pub title: String,
+    pub custom_title: bool,
     pub cwd: PathBuf,
     pub generation: u64,
     pub project_key: String,
@@ -177,6 +206,7 @@ pub struct TerminalManager {
     pub(crate) cached_cell_width: RefCell<Option<(u8, String, u64, f32)>>,
     pub(crate) cached_cursor_prefix: RefCell<CursorPrefixCache>,
     pub find: TerminalFindState,
+    pub tab_rename: TerminalTabRenameState,
     pub ime_preedit: Option<String>,
     pub sidecar: SidecarTailer,
     pub activity: ActivityReducer,
@@ -219,6 +249,7 @@ impl TerminalManager {
             cached_cell_width: RefCell::new(None),
             cached_cursor_prefix: RefCell::new(CursorPrefixCache::default()),
             find: TerminalFindState::default(),
+            tab_rename: TerminalTabRenameState::default(),
             ime_preedit: None,
             sidecar: SidecarTailer::new(events_dir.clone()),
             activity: ActivityReducer::new(),
@@ -329,6 +360,7 @@ impl TerminalManager {
         self.tabs.push(TerminalTab {
             id: id.clone(),
             title,
+            custom_title: false,
             cwd,
             generation,
             project_key: self.active_project_key.clone(),
@@ -353,11 +385,7 @@ impl TerminalManager {
         session_id: Option<String>,
         session_file: Option<PathBuf>,
     ) -> Result<String, String> {
-        let title = cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "General".to_string());
+        let title = self.next_default_session_title(&self.active_project_key, None);
         let id = self.spawn_command_with_env(title, program, args, cwd, extra_env)?;
         if let Some(tab) = self.tabs.last_mut() {
             tab.kind = TerminalTabKind::Agent {
@@ -458,6 +486,7 @@ impl TerminalManager {
         }
         self.active_drag = None;
         self.last_autoscroll_at = None;
+        self.tab_rename.cancel();
         if let Some(tab) = self.active_tab()
             && tab.project_key == self.active_project_key
         {
@@ -491,6 +520,9 @@ impl TerminalManager {
     pub fn close_project_tabs(&mut self, project_key: &str) {
         self.active_drag = None;
         self.last_autoscroll_at = None;
+        if self.active_project_key == project_key {
+            self.tab_rename.cancel();
+        }
         self.last_active_by_project.remove(project_key);
         self.restored_projects.remove(project_key);
         let active_id = self.active_tab().map(|t| t.id.clone());
@@ -513,9 +545,13 @@ impl TerminalManager {
     }
 
     pub fn to_roster_entries(&self) -> Vec<TerminalRosterEntry> {
+        self.to_roster_entries_for_project(&self.active_project_key)
+    }
+
+    pub fn to_roster_entries_for_project(&self, project_key: &str) -> Vec<TerminalRosterEntry> {
         self.tabs
             .iter()
-            .filter(|tab| tab.pty.is_some() && tab.project_key == self.active_project_key)
+            .filter(|tab| tab.pty.is_some() && tab.project_key == project_key)
             .map(|tab| {
                 let cwd = (!tab.cwd.as_os_str().is_empty())
                     .then(|| tab.cwd.to_string_lossy().into_owned());
@@ -569,6 +605,8 @@ impl TerminalManager {
                         })
                         .flatten(),
                     session_file,
+                    title: Some(tab.title.clone()),
+                    custom_title: tab.custom_title,
                 }
             })
             .collect()
@@ -586,6 +624,7 @@ impl TerminalManager {
         self.tabs.push(TerminalTab {
             id: id.clone(),
             title: title.to_string(),
+            custom_title: false,
             cwd: PathBuf::new(),
             generation,
             project_key: self.active_project_key.clone(),
@@ -608,6 +647,12 @@ impl TerminalManager {
             if self.active != Some(index) {
                 self.ime_preedit = None;
                 self.active_drag = None;
+            }
+            let target_id = self.tabs[index].id.as_str();
+            if self.tab_rename.is_open()
+                && self.tab_rename.target_tab_id.as_deref() != Some(target_id)
+            {
+                self.tab_rename.cancel();
             }
             self.active = Some(index);
             if let Some((w, h)) = self.last_viewport_px {
@@ -686,6 +731,92 @@ impl TerminalManager {
         self.activate_tab(vis[pos]);
     }
 
+    pub fn next_default_session_title(
+        &self,
+        project_key: &str,
+        exclude_tab_id: Option<&str>,
+    ) -> String {
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("Session {n}");
+            let used = self.tabs.iter().any(|t| {
+                t.project_key == project_key
+                    && exclude_tab_id != Some(t.id.as_str())
+                    && t.title == candidate
+            });
+            if !used {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn start_tab_rename(&mut self, index: usize) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
+        };
+        let id = tab.id.clone();
+        let current = tab.title.clone();
+        self.activate_tab(index);
+        let mut edit = TextEdit::new(&current);
+        edit.set_selection(0, current.len());
+        self.tab_rename.target_tab_id = Some(id);
+        self.tab_rename.edit = edit;
+        true
+    }
+
+    pub fn cancel_tab_rename(&mut self) {
+        self.tab_rename.cancel();
+    }
+
+    pub fn commit_tab_rename(&mut self) -> Option<(usize, String)> {
+        let target_id = self.tab_rename.target_tab_id.clone()?;
+        let raw = self.tab_rename.edit.text.clone();
+        self.tab_rename.cancel();
+        let clean = normalize_session_name(&raw)?;
+        let idx = self.tabs.iter().position(|t| t.id == target_id)?;
+        if self.tabs[idx].title == clean {
+            return None;
+        }
+        self.tabs[idx].title = clean.clone();
+        self.tabs[idx].custom_title = true;
+        Some((idx, clean))
+    }
+
+    /// Apply a live sidecar session title update while respecting explicit custom
+    /// names. Returns the updated tab's `project_key` when the title changed.
+    pub fn apply_tab_title(
+        &mut self,
+        terminal_id: &str,
+        generation: u64,
+        title: &str,
+        custom: bool,
+    ) -> Option<String> {
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == terminal_id && t.generation == generation)?;
+        if !custom && self.tabs[idx].custom_title {
+            return None;
+        }
+        let proj_key = self.tabs[idx].project_key.clone();
+        let next_title = if let Some(clean) = normalize_session_name(title) {
+            clean
+        } else if title.trim().is_empty() && !custom && !self.tabs[idx].custom_title {
+            self.next_default_session_title(&proj_key, Some(terminal_id))
+        } else {
+            return None;
+        };
+        let tab = &mut self.tabs[idx];
+        let next_custom = tab.custom_title || custom;
+        if tab.title == next_title && tab.custom_title == next_custom {
+            return None;
+        }
+        tab.title = next_title;
+        tab.custom_title = next_custom;
+        Some(proj_key)
+    }
+
     pub fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -693,6 +824,9 @@ impl TerminalManager {
         self.ime_preedit = None;
         self.active_drag = None;
         let removed = self.tabs.remove(index);
+        if self.tab_rename.target_tab_id.as_deref() == Some(removed.id.as_str()) {
+            self.tab_rename.cancel();
+        }
         self.unregister_tab(&removed.id);
         let vis = self.visible_tab_indices();
         self.active = if vis.is_empty() {
@@ -889,7 +1023,7 @@ impl TerminalManager {
                 for emu_ev in tab.emulator.drain_events() {
                     match emu_ev {
                         EmulatorEvent::Title(title) if !title.trim().is_empty() => {
-                            if tab.title != title {
+                            if !tab.custom_title && tab.title != title {
                                 tab.title = title;
                                 if tab.project_key == active_project {
                                     changed = true;

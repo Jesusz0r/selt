@@ -1,6 +1,6 @@
 //! Bash command safety classification, 3-pillar permission checks, and sensitive-path guards.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use selt_shared::permissions::{
     AgentPermissionMode, ProjectPermissionRules, normalize_bash_prefix_rule,
@@ -26,16 +26,22 @@ pub enum PermissionDecision {
     Prompt(String),
 }
 
-fn strip_env_prefix(mut tokens: &[String]) -> &[String] {
+fn strip_env_prefix(mut tokens: &[String]) -> Option<&[String]> {
     while let Some(head) = tokens.first() {
         let s = head.as_str();
-        if WRAPPER_BINS.contains(&s) || (s.contains('=') && !s.starts_with('=')) {
+        let base = s.rsplit('/').next().unwrap_or(s).to_ascii_lowercase();
+        if WRAPPER_BINS.contains(&base.as_str()) {
+            tokens = &tokens[1..];
+            if tokens.first().is_some_and(|next| next.starts_with('-')) {
+                return None;
+            }
+        } else if s.contains('=') && !s.starts_with('=') {
             tokens = &tokens[1..];
         } else {
             break;
         }
     }
-    tokens
+    Some(tokens)
 }
 
 /// Quote-aware bash command segmenter (`v0.1.80:main/permissions.ts:scanBashCommand`).
@@ -87,7 +93,8 @@ fn scan_bash_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
         match ch {
             '\'' => in_single = true,
             '"' => in_double = true,
-            '>' => return None,
+            '>' | '(' | ')' | '{' | '}' => return None,
+            '<' if chars.get(i + 1) == Some(&'(') => return None,
             ';' | '|' | '&' | '\n' => {
                 if !cur_tok.is_empty() {
                     cur_seg.push(std::mem::take(&mut cur_tok));
@@ -123,9 +130,9 @@ pub fn bash_command_prefix(command: &str) -> Option<String> {
     if segs.len() != 1 {
         return None;
     }
-    let core = strip_env_prefix(&segs[0]);
+    let core = strip_env_prefix(&segs[0])?;
     let bin = core.first()?;
-    let bin_name = bin.rsplit('/').next().unwrap_or(bin);
+    let bin_name = bin.rsplit('/').next().unwrap_or(bin).to_ascii_lowercase();
     if bin_name.is_empty() {
         return None;
     }
@@ -151,11 +158,18 @@ pub fn classify_bash_command(command: &str) -> BashSafety {
     };
 
     for seg in &segments {
-        let core = strip_env_prefix(seg);
+        let Some(core) = strip_env_prefix(seg) else {
+            return BashSafety::Dangerous("command wrapper uses flags".to_string());
+        };
         let Some(bin) = core.first() else {
             continue;
         };
-        let bin_name = bin.rsplit('/').next().unwrap_or(bin.as_str());
+        let bin_lower = bin
+            .rsplit('/')
+            .next()
+            .unwrap_or(bin.as_str())
+            .to_ascii_lowercase();
+        let bin_name = bin_lower.as_str();
         if DESTRUCTIVE_BINS.contains(&bin_name) || bin_name == "source" {
             return BashSafety::Dangerous(format!(
                 "destructive or privileged command '{bin_name}'"
@@ -170,6 +184,14 @@ pub fn classify_bash_command(command: &str) -> BashSafety {
             && core.iter().skip(1).any(|a| a == "-e" || a == "-c")
         {
             return BashSafety::Dangerous(format!("inline script execution via '{bin_name}'"));
+        }
+        if bin_name == "selt" {
+            let sub = core.get(1).map(String::as_str).unwrap_or("");
+            if matches!(sub, "preview" | "secret") {
+                return BashSafety::Dangerous(format!(
+                    "selt {sub} accesses live desktop preview or secrets; use the dedicated tool"
+                ));
+            }
         }
         if bin_name == "git" {
             let sub = core.get(1).map(String::as_str).unwrap_or("");
@@ -283,9 +305,54 @@ pub fn is_secret_credential_read_path(rel_path: &str) -> bool {
         || has_path_segment(&lower, ".aws")
 }
 
+fn is_under_selt_state_dir(canon: &Path, lower_norm: &str) -> bool {
+    if has_path_segment(lower_norm, ".selt")
+        || has_path_segment(lower_norm, "library/application support/selt")
+        || has_path_segment(lower_norm, ".local/share/selt")
+        || has_path_segment(lower_norm, ".config/selt")
+    {
+        return true;
+    }
+    for var in ["SELT_DATA_DIR", "SELT_AGENT_DIR"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            let dir = PathBuf::from(val);
+            let dir_canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+            if canon.starts_with(&dir_canon) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Unconditionally blocked internal Selt runtime, credential, and preview paths.
+/// Enforced before `is_under_root` so even opening `~/.selt` or `/tmp` as a workspace
+/// cannot expose live IPC sockets/tokens, auth stores, vault secrets, or preview profiles.
+pub fn is_blocked_selt_internal_path(canon: &Path) -> bool {
+    let norm = canon.to_string_lossy().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or("");
+    if matches!(base, "cli-control.json" | "mcp-auth.json")
+        || has_path_segment(&lower, "cef-profiles")
+        || has_path_segment(&lower, "preview-profiles")
+        || has_path_segment(&lower, "preview-shots")
+        || has_path_segment(&lower, "selt-preview")
+        || has_path_segment(&lower, "selt-preview-profiles")
+    {
+        return true;
+    }
+    (base == "auth.json" || has_path_segment(&lower, "secrets"))
+        && is_under_selt_state_dir(canon, &lower)
+}
+
 /// Fail-closed sensitive credential/secret locations hard-blocked for reads outside project root
 /// (even in `Always` permission mode).
 pub fn is_blocked_external_read_path(canon: &Path) -> bool {
+    if is_blocked_selt_internal_path(canon) {
+        return true;
+    }
     let norm = canon.to_string_lossy().replace('\\', "/");
     let lower = norm.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or("");
@@ -297,16 +364,13 @@ pub fn is_blocked_external_read_path(canon: &Path) -> bool {
         || has_path_segment(&lower, ".password-store")
         || has_path_segment(&lower, ".azure")
         || has_path_segment(&lower, "library/keychains")
-        || has_path_segment(&lower, ".config/gcloud")
-        || has_path_segment(&lower, ".selt/app/secrets");
+        || has_path_segment(&lower, ".config/gcloud");
     if blocked_dir {
         return true;
     }
 
     let blocked_file = lower.ends_with("/.docker/config.json")
         || lower.ends_with("/.config/gh/hosts.yml")
-        || lower.ends_with("/.selt/agent/auth.json")
-        || lower.ends_with("/.selt/agent/mcp-auth.json")
         || lower == "/etc/shadow"
         || lower == "/etc/gshadow"
         || lower == "/etc/master.passwd";
@@ -335,4 +399,118 @@ pub fn is_blocked_external_read_path(canon: &Path) -> bool {
         || base.ends_with(".jks")
         || base.ends_with(".keystore")
         || base.ends_with(".kdbx")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_external_read_paths_cover_preview_and_cli_control() {
+        assert!(is_blocked_external_read_path(Path::new(
+            "/Users/dev/.selt/app/cli-control.json"
+        )));
+        assert!(is_blocked_external_read_path(Path::new(
+            "/Users/dev/.selt/app/cef-profiles/default/Cookies"
+        )));
+        assert!(is_blocked_external_read_path(Path::new(
+            "/Users/dev/.selt/app/preview-profiles/p1/Local Storage"
+        )));
+        assert!(is_blocked_external_read_path(Path::new(
+            "/Users/dev/.selt/app/preview-shots/shot-1.png"
+        )));
+        assert!(!is_blocked_external_read_path(Path::new(
+            "/Users/dev/project/README.md"
+        )));
+    }
+
+    #[test]
+    fn selt_preview_and_secret_are_not_classified_safe() {
+        assert!(matches!(
+            classify_bash_command("selt preview open https://example.com"),
+            BashSafety::Dangerous(_)
+        ));
+        assert!(matches!(
+            classify_bash_command("/usr/local/bin/selt secret list"),
+            BashSafety::Dangerous(_)
+        ));
+        assert!(matches!(
+            classify_bash_command("FOO=1 selt preview status"),
+            BashSafety::Dangerous(_)
+        ));
+    }
+
+    #[test]
+    fn classify_bash_command_hardens_grouping_wrappers_and_case() {
+        for cmd in [
+            "(rm -rf /)",
+            "{ echo hi; }",
+            "cat <(echo hi)",
+            "tee >(cat)",
+            "echo )oops",
+            "echo }oops",
+            "env -i rm -rf /",
+            "env -u PATH git status",
+            "env -S 'rm -rf /'",
+            "env -- git status",
+            "command -p rm -rf /",
+            "time -p ls",
+            "/usr/bin/ENV -i ls",
+            "ENV rm -rf /",
+            "/usr/bin/Env SUDO ls",
+            "RM -rf /tmp/x",
+            "Sudo ls",
+            "/BIN/SH -c 'echo hi'",
+            "Python3 -c 'import os'",
+            "SELT preview open https://example.com",
+            "GIT push --force",
+        ] {
+            assert!(
+                matches!(classify_bash_command(cmd), BashSafety::Dangerous(_)),
+                "expected Dangerous for: {cmd}"
+            );
+        }
+        assert_eq!(
+            classify_bash_command(r#"echo "(safe)" "{ok}""#),
+            BashSafety::Safe
+        );
+        assert_eq!(
+            classify_bash_command("ENV FOO=1 cargo test"),
+            BashSafety::Safe
+        );
+        assert_eq!(bash_command_prefix("env -i cargo test"), None);
+        assert_eq!(
+            bash_command_prefix("ENV Cargo test").as_deref(),
+            Some("cargo test")
+        );
+    }
+
+    #[test]
+    fn blocked_selt_internal_paths_cover_all_sensitive_names() {
+        for p in [
+            "/tmp/cli-control.json",
+            "/Users/dev/.selt/agent/auth.json",
+            "/Users/dev/.selt/agent/mcp-auth.json",
+            "/Users/dev/.selt/app/secrets/vault.bin",
+            "/Users/dev/.selt/app/cef-profiles/default/Cookies",
+            "/Users/dev/.selt/preview-profiles/p1/db",
+            "/Users/dev/.selt/app/preview-shots/s.png",
+            "/tmp/selt-preview/sock",
+            "/tmp/selt-preview-profiles/p1",
+        ] {
+            assert!(
+                is_blocked_selt_internal_path(Path::new(p)),
+                "expected blocked: {p}"
+            );
+        }
+        assert!(!is_blocked_selt_internal_path(Path::new(
+            "/Users/dev/project/src/main.rs"
+        )));
+        assert!(!is_blocked_selt_internal_path(Path::new(
+            "/Users/dev/project/src/secrets/mod.rs"
+        )));
+        assert!(!is_blocked_selt_internal_path(Path::new(
+            "/Users/dev/project/fixtures/auth.json"
+        )));
+    }
 }

@@ -32,6 +32,16 @@ use crate::tool_dispatch::{SchemaType, ToolSchema};
 
 pub type BashApprovalHook = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
+/// True when a parent environment variable must be stripped from spawned child processes
+/// (bash, MCP stdio servers, bounded browser/desktop CLIs) to preserve process isolation.
+pub fn is_stripped_child_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("PI_")
+        || upper.starts_with("SELT_CLI_")
+        || upper.starts_with("SELT_EXTERNAL_HOOK_")
+        || upper == "SELT_INITIAL_PROMPT"
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
@@ -375,33 +385,158 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: preview::PREVIEW_TOOL_NAME,
             wire_definition: json!({
                 "name": preview::PREVIEW_TOOL_NAME,
-                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, get, scroll, hover, back, forward, logs, handoff, close). `action: \"open\"` reuses an existing open preview tab in this project by default (navigating it to `url`) so you do not accumulate extra tabs; pass `new_tab: true` only when you genuinely need to keep the currently open tab(s) alive (e.g., comparing two pages or keeping a reference/auth tab open). `open`, `status`, and `close` return `openTabs` for this project, and `[meter]` lists remaining `open_previews`. Before finishing, close every preview tab you no longer need (`action: \"close\"` with `preview_id`, or `all: true` to close all non-handoff tabs in this project at once), leaving a tab open only when it is useful for the user (e.g., to review a visual change, test the page, or complete a handoff). For API keys or secrets displayed on a page, use the `secret` tool (`capture_preview` or `capture_clipboard`) instead of `get` or `screenshot`, and pass `{{secret:sec_...}}` handles to `fill`/`type` so raw secrets never enter context.",
+                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, handoff, close). `action: \"open\"` reuses an existing open preview tab in this project by default (navigating it to `url`) so you do not accumulate extra tabs; pass `new_tab: true` only when you genuinely need to keep the currently open tab(s) alive (e.g., comparing two pages or keeping a reference/auth tab open). `open`, `status`, and `close` return `openTabs` for this project, and `[meter]` lists remaining `open_previews`. Before finishing, close every preview tab you no longer need (`action: \"close\"` with `preview_id`, or `all: true` to close all non-handoff tabs in this project at once), leaving a tab open only when it is useful for the user (e.g., to review a visual change, test the page, or complete a handoff). For API keys or secrets displayed on a page, use the `secret` tool (`capture_preview` or `capture_clipboard`) instead of `get` or `screenshot`, and pass `{{secret:sec_...}}` handles to `fill`/`type` so raw secrets never enter context.",
                 "input_schema": {
                     "type": "object",
-                    "additionalProperties": true,
+                    "additionalProperties": false,
                     "required": ["action"],
                     "properties": {
-                        "action": { "type": "string", "minLength": 1 },
-                        "url": { "type": "string" },
-                        "viewport": { "type": "string" },
-                        "selector": { "type": "string" },
-                        "text": { "type": "string" },
-                        "key": { "type": "string" },
-                        "property": { "type": "string" },
-                        "direction": { "type": "string" },
-                        "kind": { "type": "string" },
-                        "reason": { "type": "string" },
-                        "preview_id": { "type": "string" },
-                        "expected_origin": { "type": "string" },
-                        "ms": { "type": "integer", "minimum": 1, "maximum": 20000 },
-                        "amount": { "type": "integer", "minimum": 1, "maximum": 10000 },
-                        "interactive": { "type": "boolean" },
-                        "compact": { "type": "boolean" },
-                        "urls": { "type": "boolean" },
-                        "clear": { "type": "boolean" },
-                        "clear_errors": { "type": "boolean" },
-                        "new_tab": { "type": "boolean" },
-                        "all": { "type": "boolean" }
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "open",
+                                "reload",
+                                "status",
+                                "screenshot",
+                                "viewport",
+                                "close",
+                                "snapshot",
+                                "click",
+                                "fill",
+                                "type",
+                                "press",
+                                "wait",
+                                "select_option",
+                                "get",
+                                "scroll",
+                                "hover",
+                                "back",
+                                "forward",
+                                "logs",
+                                "handoff"
+                            ],
+                            "description": "Web Preview action to execute."
+                        },
+                        "url": {
+                            "type": "string",
+                            "description": "Target http(s) URL for action=open."
+                        },
+                        "viewport": {
+                            "type": "string",
+                            "enum": ["desktop", "tablet", "mobile"],
+                            "description": "Viewport preset for action=viewport."
+                        },
+                        "selector": {
+                            "type": "string",
+                            "description": "CSS selector or snapshot @ref targeting a DOM element."
+                        },
+                        "text": {
+                            "type": "string",
+                            "description": "Text to set/type (for fill/type; empty string clears on fill; whitespace, newlines, and tabs are preserved) or text to wait for (for wait)."
+                        },
+                        "key": {
+                            "type": "string",
+                            "description": "Keyboard key name or chord for action=press (clipboard paste chords are blocked)."
+                        },
+                        "value": {
+                            "type": "string",
+                            "description": "Option value attribute to select for action=select_option."
+                        },
+                        "label": {
+                            "type": "string",
+                            "description": "Visible option label text to select for action=select_option."
+                        },
+                        "property": {
+                            "type": "string",
+                            "enum": ["text", "html", "value", "title", "url"],
+                            "description": "Page or element property to read for action=get."
+                        },
+                        "direction": {
+                            "type": "string",
+                            "enum": ["up", "down", "left", "right", "top", "bottom"],
+                            "description": "Scroll direction for action=scroll. Omitting direction when selector is provided scrolls that element into view."
+                        },
+                        "kind": {
+                            "type": "string",
+                            "enum": ["all", "console", "network", "errors"],
+                            "description": "Log stream filter for action=logs (default: all)."
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["jpeg", "png"],
+                            "description": "Image encoding format for action=screenshot."
+                        },
+                        "state": {
+                            "type": "string",
+                            "enum": ["visible", "hidden", "detached"],
+                            "description": "Expected element visibility/DOM state for action=wait (requires selector)."
+                        },
+                        "url_contains": {
+                            "type": "string",
+                            "description": "Substring that the page URL must contain for action=wait."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short explanation shown to the user for action=handoff."
+                        },
+                        "preview_id": {
+                            "type": "string",
+                            "description": "Target Web Preview tab ID (e.g. preview-1); omit to use the active project tab."
+                        },
+                        "expected_origin": {
+                            "type": "string",
+                            "description": "Expected http(s) origin guard checked by the host before executing the action."
+                        },
+                        "ms": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 20000,
+                            "description": "Fixed delay duration in milliseconds for action=wait (1-20000)."
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 20000,
+                            "description": "Maximum wait timeout in milliseconds for condition-based action=wait (1-20000)."
+                        },
+                        "amount": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10000,
+                            "description": "Scroll distance in pixels for directional action=scroll (1-10000)."
+                        },
+                        "interactive": {
+                            "type": "boolean",
+                            "description": "For action=snapshot: include interactive elements and assign @refs (default: true)."
+                        },
+                        "compact": {
+                            "type": "boolean",
+                            "description": "For action=snapshot: omit empty structural wrappers for concise output (default: true)."
+                        },
+                        "urls": {
+                            "type": "boolean",
+                            "description": "For action=snapshot: include link/media URLs in snapshot lines (default: false)."
+                        },
+                        "full_scale": {
+                            "type": "boolean",
+                            "description": "For action=screenshot: capture at full native resolution instead of downscaling (default: false)."
+                        },
+                        "clear": {
+                            "type": "boolean",
+                            "description": "For action=logs: clear buffered logs after reading (default: false)."
+                        },
+                        "clear_errors": {
+                            "type": "boolean",
+                            "description": "For open/reload/status: clear buffered page errors after executing."
+                        },
+                        "new_tab": {
+                            "type": "boolean",
+                            "description": "For action=open: open in a new tab instead of reusing an existing project tab (default: false)."
+                        },
+                        "all": {
+                            "type": "boolean",
+                            "description": "For action=close: close all non-handoff preview tabs in this project (default: false)."
+                        }
                     }
                 }
             }),

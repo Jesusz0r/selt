@@ -4,6 +4,7 @@ pub mod auth_flow;
 pub mod commands;
 pub mod composer;
 pub mod interactions;
+mod math;
 pub mod mcp_ops;
 pub mod ops;
 mod pickers;
@@ -71,6 +72,7 @@ pub struct InteractiveLaunchOpts {
     pub hide_thinking: bool,
     pub session_bundle_dir: PathBuf,
     pub session_id: String,
+    pub initial_session_title: Option<String>,
     pub resume: bool,
     pub sidecar_events_dir: Option<PathBuf>,
     pub terminal_id: Option<String>,
@@ -160,6 +162,7 @@ pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
         app.composer = "/login".to_string();
         app.cursor_chars = app.composer.chars().count();
     }
+    ops::load_session_title_into_app(&mut app, &bundle, opts.initial_session_title.as_deref());
 
     let sidecar = SidecarWriter::new(
         opts.sidecar_events_dir.clone(),
@@ -216,6 +219,9 @@ fn run_tui_loop(
     let mut engine_actor =
         EngineActorHandle::spawn(auth_store.clone(), opts.clone(), bg_tx.clone());
     sidecar.emit_session_ready(&opts.session_id, &app.model);
+    if let Some(title) = app.session_title.as_deref() {
+        sidecar.emit_session_title(title, app.session_title_custom);
+    }
     let mut last_emitted_route = (
         app.provider,
         app.model.clone(),
@@ -272,7 +278,14 @@ fn run_tui_loop(
         if let Some(ctrl) = crate::host::consume_startup_control(events_dir, tid, &bridge_id) {
             let text = crate::host::structured_startup_text(&ctrl);
             if ctrl.action == "prompt" && !text.trim().is_empty() {
-                submit_or_steer_prompt(app, text, &engine_actor, &mut active_cancel);
+                submit_or_steer_prompt(
+                    app,
+                    text,
+                    bundle,
+                    sidecar,
+                    &engine_actor,
+                    &mut active_cancel,
+                );
                 startup_submitted = true;
             }
         }
@@ -281,7 +294,14 @@ fn run_tui_loop(
         && let Ok(initial_prompt) = std::env::var("SELT_INITIAL_PROMPT")
         && !initial_prompt.trim().is_empty()
     {
-        submit_or_steer_prompt(app, initial_prompt, &engine_actor, &mut active_cancel);
+        submit_or_steer_prompt(
+            app,
+            initial_prompt,
+            bundle,
+            sidecar,
+            &engine_actor,
+            &mut active_cancel,
+        );
     }
 
     loop {
@@ -493,6 +513,8 @@ fn run_tui_loop(
                                 submit_turn_to_actor(
                                     app,
                                     next_prompt,
+                                    bundle,
+                                    sidecar,
                                     &engine_actor,
                                     &mut active_cancel,
                                 );
@@ -829,8 +851,17 @@ fn run_tui_loop(
                             let _ = stdout.write_all(seq.as_bytes());
                             let _ = stdout.flush();
                         }
+                        SlashOutcome::SessionTitleChanged { title, custom } => {
+                            sidecar.emit_session_title(&title, custom);
+                        }
                         SlashOutcome::ClearSession => {
+                            crate::tools::preview::clear_session_approved_origins(Some(
+                                &opts.session_id,
+                            ));
                             engine_actor.reset_engine();
+                            if !app.session_title_custom {
+                                sidecar.emit_session_title("", false);
+                            }
                         }
                         SlashOutcome::Quit => {
                             cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
@@ -919,6 +950,9 @@ fn run_tui_loop(
                         }
                         SlashOutcome::ResetPermissions => {
                             let _ = ops::clear_project_permission_rules(&opts.cwd);
+                            crate::tools::preview::clear_session_approved_origins(Some(
+                                &opts.session_id,
+                            ));
                             engine_actor.mark_permission_rules_dirty();
                         }
                         SlashOutcome::ResumeSession => {
@@ -935,6 +969,11 @@ fn run_tui_loop(
                                 );
                             } else {
                                 ops::apply_resume_session(app, bundle, now_ms());
+                                if let Some((title, custom)) =
+                                    ops::load_session_title_into_app(app, bundle, None)
+                                {
+                                    sidecar.emit_session_title(&title, custom);
+                                }
                             }
                         }
                         SlashOutcome::CompactNow => {
@@ -956,7 +995,14 @@ fn run_tui_loop(
                                 );
                             }
                             app.scroll_to_bottom();
-                            submit_or_steer_prompt(app, p, &engine_actor, &mut active_cancel);
+                            submit_or_steer_prompt(
+                                app,
+                                p,
+                                bundle,
+                                sidecar,
+                                &engine_actor,
+                                &mut active_cancel,
+                            );
                         }
                     }
                 }
@@ -1010,7 +1056,14 @@ fn run_tui_loop(
                         );
                     }
                     app.scroll_to_bottom();
-                    submit_or_steer_prompt(app, prompt, &engine_actor, &mut active_cancel);
+                    submit_or_steer_prompt(
+                        app,
+                        prompt,
+                        bundle,
+                        sidecar,
+                        &engine_actor,
+                        &mut active_cancel,
+                    );
                 }
             }
         }

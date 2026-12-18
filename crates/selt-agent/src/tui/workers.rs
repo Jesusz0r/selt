@@ -430,6 +430,7 @@ fn run_engine_actor(
                 }
             }
             EngineCmd::ResetEngine => {
+                crate::tools::preview::clear_session_approved_origins(Some(&opts.session_id));
                 engine = None;
                 active_route = None;
             }
@@ -596,6 +597,8 @@ fn run_engine_actor(
 pub(super) fn submit_turn_to_actor(
     app: &mut TuiApp,
     prompt: String,
+    bundle: &SessionBundle,
+    sidecar: &SidecarWriter,
     actor: &EngineActorHandle,
     active_cancel: &mut Option<Arc<AtomicBool>>,
 ) {
@@ -622,6 +625,7 @@ pub(super) fn submit_turn_to_actor(
         prompt
     };
 
+    ops::maybe_auto_title_session(app, bundle, sidecar, &effective_prompt);
     app.push_user(&display_prompt);
     app.busy = true;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -659,6 +663,8 @@ pub(super) fn submit_turn_to_actor(
 pub(super) fn submit_or_steer_prompt(
     app: &mut TuiApp,
     prompt: String,
+    bundle: &SessionBundle,
+    sidecar: &SidecarWriter,
     actor: &EngineActorHandle,
     active_cancel: &mut Option<Arc<AtomicBool>>,
 ) {
@@ -682,7 +688,7 @@ pub(super) fn submit_or_steer_prompt(
         }
         return;
     }
-    submit_turn_to_actor(app, prompt, actor, active_cancel);
+    submit_turn_to_actor(app, prompt, bundle, sidecar, actor, active_cancel);
 }
 
 pub(super) fn spawn_file_index_scan(cwd: &Path, bg_tx: &BgSender) {

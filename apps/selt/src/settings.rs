@@ -99,6 +99,7 @@ fn nav_item(
         .border(1.0, if active { p.border } else { Color::TRANSPARENT })
         .on_press(move |s: &mut AppState| {
             s.shortcut_recorder.command = None;
+            s.confirm_clear_browser_data = false;
             s.settings_tab = tab;
             match tab {
                 SettingsTab::Mcp => s.refresh_mcp_inventory(),
@@ -418,9 +419,13 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                                         } else {
                                             ColorScheme::Dark
                                         });
-                                        s.status_message = Some("Reloaded preferences".into());
+                                        s.push_success_toast("Reloaded preferences");
                                     }
                                     Err(e) => {
+                                        s.push_toast(
+                                            crate::notifications::ToastTone::Error,
+                                            format!("Preferences file could not be loaded: {e}"),
+                                        );
                                         s.prefs_load_error = Some(e);
                                     }
                                 }
@@ -601,11 +606,9 @@ impl AppState {
             Ok(rules) => {
                 self.project_permissions = rules;
                 self.perm_rule_input = rune::TextEdit::new("");
-                self.status_message = Some("Added project permission rule".into());
             }
             Err(err) => {
-                self.push_toast(crate::notifications::ToastTone::Warning, err.clone());
-                self.status_message = Some(err);
+                self.push_toast(crate::notifications::ToastTone::Warning, err);
             }
         }
     }
@@ -624,9 +627,8 @@ impl AppState {
         ) {
             Ok(rules) => {
                 self.project_permissions = rules;
-                self.status_message = Some("Removed permission rule".into());
             }
-            Err(err) => self.status_message = Some(err),
+            Err(err) => self.push_toast(crate::notifications::ToastTone::Error, err),
         }
     }
 
@@ -638,9 +640,8 @@ impl AppState {
         ) {
             Ok(rules) => {
                 self.project_permissions = rules;
-                self.status_message = Some("Cleared project permission rules".into());
             }
-            Err(err) => self.status_message = Some(err),
+            Err(err) => self.push_toast(crate::notifications::ToastTone::Error, err),
         }
     }
 
@@ -655,31 +656,39 @@ impl AppState {
 
     pub(crate) fn install_cli_command(&mut self) {
         let Ok(exe) = std::env::current_exe() else {
-            self.status_message = Some("Could not locate running selt binary".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Error,
+                "Could not locate running selt binary",
+            );
             return;
         };
         let Some(target) = selt_runtime::cli_install::default_cli_target_path() else {
-            self.status_message = Some("HOME directory not set".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Error,
+                "HOME directory not set",
+            );
             return;
         };
         match selt_runtime::cli_install::install_cli_symlink(&exe, &target) {
             Ok(path) => {
                 self.cli_installed = true;
-                let msg = format!("Installed CLI at {}", path.display());
-                self.push_success_toast(msg.clone());
-                self.status_message = Some(msg);
+                self.push_success_toast(format!("Installed CLI at {}", path.display()));
             }
             Err(err) => {
-                let msg = format!("CLI install failed: {err}");
-                self.push_toast(crate::notifications::ToastTone::Error, msg.clone());
-                self.status_message = Some(msg);
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("CLI install failed: {err}"),
+                );
             }
         }
     }
 
     pub(crate) fn uninstall_cli_command(&mut self) {
         let Some(target) = selt_runtime::cli_install::default_cli_target_path() else {
-            self.status_message = Some("HOME directory not set".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Error,
+                "HOME directory not set",
+            );
             return;
         };
         match selt_runtime::cli_install::uninstall_cli_symlink(&target) {
@@ -691,16 +700,16 @@ impl AppState {
                     "CLI symlink was not installed".to_string()
                 };
                 if removed {
-                    self.push_success_toast(msg.clone());
+                    self.push_success_toast(msg);
                 } else {
-                    self.push_info_toast(msg.clone());
+                    self.push_info_toast(msg);
                 }
-                self.status_message = Some(msg);
             }
             Err(err) => {
-                let msg = format!("CLI uninstall failed: {err}");
-                self.push_toast(crate::notifications::ToastTone::Error, msg.clone());
-                self.status_message = Some(msg);
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("CLI uninstall failed: {err}"),
+                );
             }
         }
     }
@@ -731,7 +740,7 @@ impl AppState {
                 self.bg_wake.clone(),
             );
             self.worldlines_ui.bg_retention_rx = Some(rx);
-            self.status_message = Some("Pruning old sessions in background…".to_string());
+            self.push_info_toast("Pruning old sessions in background…");
         } else {
             let rep = selt_runtime::session_retention::prune_old_sessions(
                 &sessions_root,
@@ -739,10 +748,105 @@ impl AppState {
                 &policy,
                 now_ms,
             );
-            self.status_message = Some(format!(
-                "Sessions pruned: {} removed, {} kept ({} bytes reclaimed)",
-                rep.pruned, rep.kept, rep.reclaimed_bytes
+            self.notify_retention_report(&rep);
+        }
+    }
+
+    pub(crate) fn notify_retention_report(
+        &mut self,
+        rep: &selt_runtime::session_retention::RetentionReport,
+    ) {
+        if rep.pruned > 0 {
+            let reclaimed = if rep.reclaimed_bytes < 1024 {
+                format!("{} B", rep.reclaimed_bytes)
+            } else {
+                format!("{} KB", rep.reclaimed_bytes / 1024)
+            };
+            self.push_success_toast(format!(
+                "Pruned {} old session(s) ({reclaimed} reclaimed)",
+                rep.pruned
             ));
+        } else {
+            self.push_info_toast(format!("No old sessions to prune ({} kept)", rep.kept));
+        }
+    }
+
+    pub(crate) fn clear_all_browser_data_command(&mut self) {
+        self.confirm_clear_browser_data = false;
+        let _ = self.poll_bg_preview_rpc();
+        if self.bg_clear_browser_data.is_some() || self.guard_preview_busy() {
+            return;
+        }
+        let pending_handoffs: Vec<_> = self.pending_cli_handoffs.drain().collect();
+        self.previews.close_all_sessions();
+        for (pid, waiters) in pending_handoffs {
+            for (_, waiter_tx) in waiters {
+                let _ = waiter_tx.send(selt_runtime::cli_server::CliControlResponse::ok_data(
+                    serde_json::json!({
+                        "previewId": pid,
+                        "decision": "cancel",
+                        "reason": "browser data cleared",
+                        "openTabs": [],
+                    }),
+                ));
+            }
+        }
+        let _ = self.sync_preview_pixels();
+        self.preview_errors_open = false;
+        self.preview_confirm_clear_site = None;
+        self.preview_inspect_drag = None;
+        self.preview_expanded_log = None;
+        self.preview_wheel_accum = [0.0, 0.0];
+        if self.right_pane == crate::app::RightPane::Preview {
+            self.close_right_pane_completely();
+        }
+        for ui in self.project_ui.values_mut() {
+            if ui.right_pane == crate::app::RightPane::Preview {
+                ui.right_pane = crate::app::RightPane::None;
+            }
+            ui.preview_errors_open = false;
+        }
+        self.save_layout_prefs();
+        let cache_dir = self.previews.cache_dir().to_path_buf();
+        if let Some(wake) = self.bg_wake.clone() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.bg_clear_browser_data = Some(rx);
+            let _ = std::thread::Builder::new()
+                .name("selt-clear-browser-data".into())
+                .spawn(move || {
+                    let res = selt_runtime::preview::manager::wipe_preview_browser_data(&cache_dir);
+                    let _ = tx.send(res);
+                    wake();
+                });
+        } else {
+            let res = selt_runtime::preview::manager::wipe_preview_browser_data(&cache_dir);
+            self.notify_clear_browser_data_result(res);
+        }
+    }
+
+    pub(crate) fn notify_clear_browser_data_result(&mut self, res: Result<u64, String>) {
+        match res {
+            Ok(bytes) if bytes >= 1024 * 1024 => {
+                let mb = (bytes as f64) / (1024.0 * 1024.0);
+                self.push_success_toast(format!(
+                    "Cleared browser cookies & site data ({mb:.1} MB reclaimed)"
+                ));
+            }
+            Ok(bytes) if bytes >= 1024 => {
+                self.push_success_toast(format!(
+                    "Cleared browser cookies & site data ({} KB reclaimed)",
+                    bytes / 1024
+                ));
+            }
+            Ok(_) => {
+                self.push_success_toast("Cleared browser cookies & site data");
+            }
+            Err(err) => {
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Failed to clear browser data: {err}"),
+                );
+            }
         }
     }
 }

@@ -49,7 +49,7 @@ impl AppState {
         let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) else {
             return;
         };
-        let count = self.timeline.accept_all_files(&tid);
+        let _ = self.timeline.accept_all_files(&tid);
         self.activity_ui.confirm_clear_files = false;
         self.review_ui.active_path = None;
         if self
@@ -62,7 +62,6 @@ impl AppState {
         }
         self.refresh_review_hunks();
         self.hide_review_pane_if_empty();
-        self.status_message = Some(format!("Accepted {count} modified file(s)"));
     }
 
     pub(crate) fn activity_revert_all_files_step(&mut self) {
@@ -81,10 +80,13 @@ impl AppState {
         }
         if !self.activity_ui.confirm_clear_files {
             self.activity_ui.confirm_clear_files = true;
-            self.status_message = Some(format!(
-                "Click Confirm Revert all to restore {} modified file(s) to baseline",
-                files.len()
-            ));
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                format!(
+                    "Click Confirm Revert all to restore {} modified file(s) to baseline",
+                    files.len()
+                ),
+            );
             return;
         }
         let Some(root) = self.active_root() else {
@@ -95,7 +97,7 @@ impl AppState {
             Ok(l) => l,
             Err(err) => {
                 self.activity_ui.confirm_clear_files = false;
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -137,11 +139,12 @@ impl AppState {
         self.refresh_review_hunks();
         self.hide_review_pane_if_empty();
         if failed > 0 {
-            self.status_message = Some(format!(
-                "Reverted {reverted} file(s); {failed} could not be reverted"
-            ));
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                format!("Reverted {reverted} file(s); {failed} could not be reverted"),
+            );
         } else {
-            self.status_message = Some(format!("Reverted {reverted} modified file(s)"));
+            self.push_success_toast(format!("Reverted {reverted} modified file(s)"));
         }
     }
 }

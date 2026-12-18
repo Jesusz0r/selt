@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
 
+use selt_shared::session_meta::{
+    derive_session_name_from_prompt, read_first_user_prompt_from_bundle, read_session_meta,
+};
 use serde_json::{Value, json};
 
 use crate::session::{MessageRole, ReplayContent, ReplayMessage, SessionBundle};
@@ -619,12 +622,18 @@ pub fn run_sessions(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 .take(limit)
                 .map(|s| {
                     let (model, effort, msg_count, preview) = summarize_session_meta(s);
+                    let name = s
+                        .is_bundle_dir
+                        .then(|| read_session_meta(&s.bundle_dir).map(|m| m.name))
+                        .flatten()
+                        .or_else(|| derive_session_name_from_prompt(&preview));
                     let is_current = ctx
                         .current_session_id
                         .as_deref()
                         .is_some_and(|cur| cur == s.session_id);
                     json!({
                         "session_id": s.session_id,
+                        "name": name,
                         "is_current": is_current,
                         "updated_at_ms": s.mtime_ms,
                         "model": model,
@@ -676,6 +685,11 @@ pub fn run_sessions(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             let mut hits = Vec::new();
             'outer: for s in &discovered {
                 let mut lines_scanned = 0usize;
+                let mut session_name = s
+                    .is_bundle_dir
+                    .then(|| read_session_meta(&s.bundle_dir).map(|m| m.name))
+                    .flatten();
+                let mut matched_session = false;
                 for seg in &s.segments {
                     if fs::metadata(seg)
                         .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
@@ -712,8 +726,15 @@ pub fn run_sessions(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                             };
                             let lower = text.to_lowercase();
                             if terms.iter().all(|t| lower.contains(t.as_str())) {
+                                if session_name.is_none() {
+                                    session_name =
+                                        read_first_user_prompt_from_bundle(&s.bundle_dir)
+                                            .and_then(|p| derive_session_name_from_prompt(&p));
+                                }
+                                matched_session = true;
                                 hits.push(json!({
                                     "session_id": s.session_id,
+                                    "name": session_name,
                                     "storage_seq": seq,
                                     "role": role,
                                     "updated_at_ms": s.mtime_ms,
@@ -728,6 +749,25 @@ pub fn run_sessions(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                         },
                     );
                     if hit_limit {
+                        break 'outer;
+                    }
+                }
+                if !matched_session
+                    && let Some(ref name) = session_name
+                    && {
+                        let lower_name = name.to_lowercase();
+                        terms.iter().all(|t| lower_name.contains(t.as_str()))
+                    }
+                {
+                    hits.push(json!({
+                        "session_id": s.session_id,
+                        "name": name,
+                        "storage_seq": 0,
+                        "role": "session",
+                        "updated_at_ms": s.mtime_ms,
+                        "snippet": name,
+                    }));
+                    if hits.len() >= limit {
                         break 'outer;
                     }
                 }
@@ -978,6 +1018,33 @@ mod tests {
         let listed_cur = run_sessions(&cur_ctx, &json!({ "action": "list" }));
         let parsed_cur: Value = serde_json::from_str(&listed_cur.content).unwrap();
         assert_eq!(parsed_cur["sessions"][0]["is_current"], true);
+        assert_eq!(
+            parsed_cur["sessions"][0]["name"],
+            "Refactor OAuth PKCE flow"
+        );
+
+        // Search matching a later line (assistant reply, skipping line 1 via prefilter)
+        // still derives `name` from the first user prompt.
+        let later_hit = run_sessions(
+            &ctx,
+            &json!({ "action": "search", "query": "Updated verifier" }),
+        );
+        let parsed_later: Value = serde_json::from_str(&later_hit.content).unwrap();
+        assert_eq!(parsed_later["hits"][0]["name"], "Refactor OAuth PKCE flow");
+
+        // Custom `meta.json` name is searchable even when not in message text.
+        selt_shared::session_meta::write_session_meta(
+            &root.join("core-100"),
+            &selt_shared::session_meta::SessionMeta {
+                name: "Auth Overhaul".to_string(),
+                custom: true,
+            },
+        )
+        .unwrap();
+        let by_name = run_sessions(&ctx, &json!({ "action": "search", "query": "overhaul" }));
+        let parsed_name: Value = serde_json::from_str(&by_name.content).unwrap();
+        assert_eq!(parsed_name["hits"][0]["session_id"], "core-100");
+        assert_eq!(parsed_name["hits"][0]["name"], "Auth Overhaul");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -13,12 +13,15 @@ use selt_shared::permissions::AgentPermissionMode;
 use serde_json::{Map, Value, json};
 
 use crate::tool_dispatch::{SchemaType, ToolSchema};
-use crate::tools::preview::{CliDiscoveryTarget, discover_cli_target, send_cli_request};
+use crate::tools::preview::{
+    CliDiscoveryTarget, discover_cli_target, is_external_origin_allowed, preflight_preview_status,
+    record_origin_approved_for_session, send_cli_request_with_cancel,
+};
 use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult};
 
 pub const SECRET_TOOL_NAME: &str = "secret";
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_EXEC_TIMEOUT_S: u64 = 300;
 const ALLOWED_ACTIONS: &[&str] = &[
     "list",
@@ -363,7 +366,7 @@ pub fn build_secret_cli_payload(
                 .unwrap_or(60)
                 .clamp(1, MAX_EXEC_TIMEOUT_S);
             payload.insert("timeoutS".into(), json!(timeout_s));
-            timeout = Duration::from_secs(timeout_s + 10);
+            timeout = Duration::from_secs(timeout_s + 20);
         }
         "copy_to_clipboard" | "delete" => {
             payload.insert("handle".into(), json!(req_str(obj, "handle", &action)?));
@@ -405,8 +408,14 @@ fn approval_summary(action: &str, payload: &Value) -> Option<(String, &'static s
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or("secret");
+            let origin_suffix = payload
+                .get("expectedOrigin")
+                .and_then(Value::as_str)
+                .filter(|o| !o.trim().is_empty())
+                .map(|o| format!(" on {o}"))
+                .unwrap_or_default();
             Some((
-                format!("capture_preview '{label}' from {sel}"),
+                format!("capture_preview '{label}' from {sel}{origin_suffix}"),
                 "captures a secret from Web Preview into Selt's RAM vault without exposing it to the model",
             ))
         }
@@ -415,10 +424,19 @@ fn approval_summary(action: &str, payload: &Value) -> Option<(String, &'static s
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or("secret");
-            Some((
-                format!("capture_clipboard '{label}'"),
-                "reads the system clipboard into Selt's RAM vault without exposing it to the model",
-            ))
+            let keep_clipboard =
+                payload.get("clearClipboard").and_then(Value::as_bool) == Some(false);
+            if keep_clipboard {
+                Some((
+                    format!("capture_clipboard '{label}' (clear_clipboard=false)"),
+                    "reads the system clipboard into Selt's RAM vault without exposing it to the model (WARNING: clipboard will NOT be cleared after capture)",
+                ))
+            } else {
+                Some((
+                    format!("capture_clipboard '{label}'"),
+                    "reads the system clipboard into Selt's RAM vault without exposing it to the model",
+                ))
+            }
         }
         "capture_env" => {
             let k = payload.get("key").and_then(Value::as_str).unwrap_or("?");
@@ -451,8 +469,14 @@ fn approval_summary(action: &str, payload: &Value) -> Option<(String, &'static s
                 .get("selector")
                 .and_then(Value::as_str)
                 .unwrap_or("?");
+            let origin_suffix = payload
+                .get("expectedOrigin")
+                .and_then(Value::as_str)
+                .filter(|o| !o.trim().is_empty())
+                .map(|o| format!(" on {o}"))
+                .unwrap_or_default();
             Some((
-                format!("fill_preview {h} -> {sel}"),
+                format!("fill_preview {h} -> {sel}{origin_suffix}"),
                 "injects a vaulted secret into a Web Preview input",
             ))
         }
@@ -517,22 +541,10 @@ fn run_secret_with_target(
     if ctx.cancel.load(Ordering::Relaxed) {
         return ToolExecResult::err("error: secret operation cancelled");
     }
-    let (action, payload, timeout) = match build_secret_cli_payload(input, &ctx.cwd) {
+    let (action, mut payload, timeout) = match build_secret_cli_payload(input, &ctx.cwd) {
         Ok(v) => v,
         Err(e) => return ToolExecResult::refused(format!("error: {e}")),
     };
-
-    if ctx.permission_mode != AgentPermissionMode::Always
-        && let Some((summary, reason)) = approval_summary(&action, &payload)
-    {
-        let approved = ctx
-            .approve_bash
-            .as_ref()
-            .is_some_and(|hook| hook(&format!("secret {summary}"), reason));
-        if !approved {
-            return ToolExecResult::refused(format!("error: secret ({summary}) was not approved"));
-        }
-    }
 
     let Some(cli_target) = target else {
         return ToolExecResult::refused(
@@ -540,7 +552,84 @@ fn run_secret_with_target(
         );
     };
 
-    match send_cli_request(&cli_target, &payload, timeout) {
+    // For preview-backed secret actions, resolve the real active tab origin when omitted so the
+    // approval prompt covers it and `expectedOrigin` is pinned on the dispatched IPC request.
+    let mut resolved_external_origin: Option<String> = None;
+    if matches!(action.as_str(), "capture_preview" | "fill_preview") {
+        let existing_origin = payload
+            .get("expectedOrigin")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(exp) = existing_origin {
+            if let Ok(norm) = selt_shared::web_preview::normalize_preview_url(&exp)
+                && !norm.is_localhost
+                && let Some(rule) =
+                    selt_shared::permissions::normalize_preview_origin_rule(&norm.url)
+            {
+                resolved_external_origin = Some(rule);
+            }
+        } else {
+            let preview_id = payload
+                .get("previewId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match preflight_preview_status(
+                &cli_target,
+                &ctx.cwd,
+                preview_id.as_deref(),
+                &ctx.cancel,
+            ) {
+                Err(err) => return ToolExecResult::err(format!("error: {err}")),
+                Ok((resp, origin_info)) => {
+                    if !resp.ok {
+                        let err = resp.error.or(resp.message).unwrap_or_else(|| {
+                            format!("preview status failed (exit {})", resp.exit_code)
+                        });
+                        return ToolExecResult::err(format!("error: {err}"));
+                    }
+                    if let Some((origin, is_localhost)) = origin_info
+                        && !origin.is_empty()
+                    {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("expectedOrigin".into(), json!(origin));
+                        }
+                        if !is_localhost {
+                            resolved_external_origin = Some(origin);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ctx.permission_mode != AgentPermissionMode::Always
+        && let Some((summary, base_reason)) = approval_summary(&action, &payload)
+    {
+        let unapproved_external = resolved_external_origin
+            .as_deref()
+            .filter(|o| !is_external_origin_allowed(ctx, o));
+        let reason = match (action.as_str(), unapproved_external) {
+            ("capture_preview", Some(_)) => {
+                "captures a secret from Web Preview on an external origin not in project previewOrigins into Selt's RAM vault without exposing it to the model"
+            }
+            ("fill_preview", Some(_)) => {
+                "injects a vaulted secret into a Web Preview input on an external origin not in project previewOrigins"
+            }
+            _ => base_reason,
+        };
+        let approved = ctx
+            .approve_bash
+            .as_ref()
+            .is_some_and(|hook| hook(&format!("secret {summary}"), reason));
+        if !approved {
+            return ToolExecResult::refused(format!("error: secret ({summary}) was not approved"));
+        }
+        if let Some(origin) = unapproved_external {
+            record_origin_approved_for_session(ctx.current_session_id.as_deref(), origin);
+        }
+    }
+
+    match send_cli_request_with_cancel(&cli_target, &payload, timeout, Some(&ctx.cancel)) {
         Ok(resp) => {
             if resp.ok {
                 let msg = resp
@@ -629,6 +718,22 @@ mod tests {
 
         let listener = UnixListener::bind(&sock).unwrap();
         let handle = std::thread::spawn(move || {
+            // Expect 3 preflight status calls (denied, headless, approved) + 1 capture_preview.
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["token"], "tok-sec");
+                assert_eq!(req["command"]["type"], "preview");
+                assert_eq!(req["command"]["action"], "status");
+                let resp = json!({
+                    "ok": true,
+                    "exitCode": 0,
+                    "data": { "previewId": "preview-1", "url": "https://vault.example.com/keys" }
+                });
+                writeln!(stream, "{resp}").unwrap();
+            }
             let (mut stream, _) = listener.accept().unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -637,6 +742,10 @@ mod tests {
             assert_eq!(req["command"]["type"], "secret");
             assert_eq!(req["command"]["action"], "capture_preview");
             assert_eq!(req["command"]["selector"], "#api-key-input");
+            assert_eq!(
+                req["command"]["expectedOrigin"],
+                "https://vault.example.com"
+            );
             let resp = json!({
                 "ok": true,
                 "exitCode": 0,
@@ -682,7 +791,9 @@ mod tests {
         assert!(headless_denied.is_error && !headless_denied.executed);
 
         let approved_ctx = ToolContext {
-            approve_bash: Some(Arc::new(|_, _| true)),
+            approve_bash: Some(Arc::new(|summary, reason| {
+                summary.contains("https://vault.example.com") && reason.contains("external origin")
+            })),
             ..denied_ctx
         };
         let ok = run_secret_with_target(&approved_ctx, &input, Some(target));
@@ -691,5 +802,63 @@ mod tests {
 
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_approval_summary_includes_origin_and_clipboard_warning() {
+        let (cap_summary, _) = approval_summary(
+            "capture_preview",
+            &json!({
+                "selector": "#tok",
+                "label": "API",
+                "expectedOrigin": "https://dashboard.example.com"
+            }),
+        )
+        .unwrap();
+        assert!(cap_summary.contains("https://dashboard.example.com"));
+
+        let (fill_summary, _) = approval_summary(
+            "fill_preview",
+            &json!({
+                "handle": "sec_11223344",
+                "selector": "#pw",
+                "expectedOrigin": "https://app.example.com"
+            }),
+        )
+        .unwrap();
+        assert!(fill_summary.contains("https://app.example.com"));
+
+        let (clip_keep_summary, clip_keep_reason) = approval_summary(
+            "capture_clipboard",
+            &json!({ "label": "Token", "clearClipboard": false }),
+        )
+        .unwrap();
+        assert!(clip_keep_summary.contains("clear_clipboard=false"));
+        assert!(clip_keep_reason.contains("NOT be cleared"));
+
+        let (clip_default_summary, clip_default_reason) =
+            approval_summary("capture_clipboard", &json!({ "label": "Token" })).unwrap();
+        assert!(!clip_default_summary.contains("clear_clipboard=false"));
+        assert!(!clip_default_reason.contains("NOT be cleared"));
+    }
+
+    #[test]
+    fn secret_timeouts_have_server_headroom() {
+        let (_, _, default_t) =
+            build_secret_cli_payload(&json!({ "action": "list" }), std::path::Path::new("/tmp"))
+                .unwrap();
+        assert_eq!(default_t, Duration::from_secs(30));
+
+        let (_, _, exec_t) = build_secret_cli_payload(
+            &json!({
+                "action": "exec",
+                "command": "echo ok",
+                "env": { "TOK": "sec_12345678" },
+                "timeout_s": 45
+            }),
+            std::path::Path::new("/tmp"),
+        )
+        .unwrap();
+        assert_eq!(exec_t, Duration::from_secs(65));
     }
 }

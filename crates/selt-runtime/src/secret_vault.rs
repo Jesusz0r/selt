@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const MAX_VAULT_SECRETS: usize = 64;
+pub const MAX_REDACTION_TOMBSTONES: usize = 256;
 pub const MAX_SECRET_BYTES: usize = 16 * 1024;
 pub const MAX_SECRET_LABEL_CHARS: usize = 80;
 pub const MIN_REDACT_LEN: usize = 4;
@@ -85,6 +86,10 @@ impl SecretRedactor {
         self.inner.pairs.is_empty()
     }
 
+    pub fn max_needle_len(&self) -> usize {
+        self.inner.pairs.first().map_or(0, |(n, _)| n.len())
+    }
+
     pub fn redact_str(&self, input: &str) -> String {
         if self.inner.pairs.is_empty() || input.is_empty() {
             return input.to_string();
@@ -127,7 +132,19 @@ impl SecretRedactor {
 #[derive(Default)]
 pub struct SecretVault {
     entries: BTreeMap<String, SecretEntry>,
+    /// Session-lifetime tombstones of every secret ever stored, evicted, deleted,
+    /// or cleared so `secret delete`/`clear` can never un-redact a prior secret.
+    redaction_tombstones: Vec<String>,
     cached_redactor: Arc<SecretRedactor>,
+}
+
+impl Drop for SecretVault {
+    fn drop(&mut self) {
+        for tombstone in &mut self.redaction_tombstones {
+            let mut bytes = std::mem::take(tombstone).into_bytes();
+            volatile_zero_bytes(&mut bytes);
+        }
+    }
 }
 
 impl SecretVault {
@@ -141,6 +158,10 @@ impl SecretVault {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn has_redactions(&self) -> bool {
+        !self.cached_redactor.is_empty()
     }
 
     /// Store a secret in RAM and return ONLY safe metadata (never the raw value).
@@ -160,6 +181,7 @@ impl SecretVault {
                 "Captured secret exceeds maximum size of {MAX_SECRET_BYTES} bytes"
             ));
         }
+        self.record_tombstone(trimmed);
         if self.entries.len() >= MAX_VAULT_SECRETS {
             // Evict oldest secret to stay bounded.
             if let Some(oldest_handle) = self
@@ -167,8 +189,9 @@ impl SecretVault {
                 .values()
                 .min_by_key(|e| e.meta.created_at_ms)
                 .map(|e| e.meta.handle.clone())
+                && let Some(evicted) = self.entries.remove(&oldest_handle)
             {
-                self.entries.remove(&oldest_handle);
+                self.record_tombstone(&evicted.value);
             }
         }
 
@@ -226,18 +249,23 @@ impl SecretVault {
     }
 
     pub fn remove(&mut self, handle: &str) -> bool {
-        let removed = self.entries.remove(normalize_handle(handle)).is_some();
-        if removed {
-            self.rebuild_redactor();
-        }
-        removed
+        let Some(removed) = self.entries.remove(normalize_handle(handle)) else {
+            return false;
+        };
+        self.record_tombstone(&removed.value);
+        self.rebuild_redactor();
+        true
     }
 
     pub fn clear(&mut self) -> usize {
         let n = self.entries.len();
         if n > 0 {
-            self.entries.clear();
-            self.cached_redactor = Arc::new(SecretRedactor::default());
+            let drained: Vec<SecretEntry> =
+                std::mem::take(&mut self.entries).into_values().collect();
+            for entry in drained {
+                self.record_tombstone(&entry.value);
+            }
+            self.rebuild_redactor();
         }
         n
     }
@@ -283,6 +311,19 @@ impl SecretVault {
         Arc::clone(&self.cached_redactor)
     }
 
+    fn record_tombstone(&mut self, raw: &str) {
+        if raw.len() < MIN_REDACT_LEN {
+            return;
+        }
+        if !self.redaction_tombstones.iter().any(|t| t == raw) {
+            while self.redaction_tombstones.len() >= MAX_REDACTION_TOMBSTONES {
+                let mut evicted = self.redaction_tombstones.remove(0).into_bytes();
+                volatile_zero_bytes(&mut evicted);
+            }
+            self.redaction_tombstones.push(raw.to_string());
+        }
+    }
+
     fn rebuild_redactor(&mut self) {
         let mut pairs = Vec::new();
         for entry in self.entries.values() {
@@ -290,70 +331,94 @@ impl SecretVault {
                 continue;
             }
             let repl = format!("[REDACTED:{}]", entry.meta.handle);
-            let raw = entry.value.clone();
-            let b64_std = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
-            let b64_nopad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw.as_bytes());
-            let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
-            let mut raw_nl = raw.clone();
-            raw_nl.push('\n');
-            let b64_nl = base64::engine::general_purpose::STANDARD.encode(raw_nl.as_bytes());
-            let pct_upper = percent_encode_secret(&raw, true);
-            let pct_lower = percent_encode_secret(&raw, false);
-
-            pairs.push((raw.clone(), repl.clone()));
-            for variant in [b64_std, b64_nopad, b64_url, b64_nl, pct_upper, pct_lower] {
-                if variant != raw && variant.len() >= MIN_REDACT_LEN {
-                    pairs.push((variant, repl.clone()));
-                }
-            }
-            if let Ok(json_quoted) = serde_json::to_string(&raw)
-                && json_quoted.len() >= 2
-            {
-                let json_escaped = &json_quoted[1..json_quoted.len() - 1];
-                if json_escaped != raw && json_escaped.len() >= MIN_REDACT_LEN {
-                    pairs.push((json_escaped.to_string(), repl.clone()));
-                }
-            }
-            if raw.len() <= 512 {
-                let mut hex_lower = String::with_capacity(raw.len() * 2);
-                for &b in raw.as_bytes() {
-                    hex_lower.push_str(&format!("{b:02x}"));
-                }
-                let hex_upper = hex_lower.to_ascii_uppercase();
-                pairs.push((hex_lower, repl.clone()));
-                pairs.push((hex_upper, repl.clone()));
-            }
-            if raw.contains('\n') {
-                for line in raw.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.len() >= 12
-                        && !trimmed.starts_with("-----BEGIN ")
-                        && !trimmed.starts_with("-----END ")
-                    {
-                        pairs.push((trimmed.to_string(), repl.clone()));
-                    }
-                }
-            }
+            push_redaction_variants(&mut pairs, &entry.value, &repl);
         }
-        pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-        pairs.dedup_by(|a, b| a.0 == b.0);
+        for tombstone in &self.redaction_tombstones {
+            if tombstone.len() < MIN_REDACT_LEN {
+                continue;
+            }
+            if self.entries.values().any(|e| e.value == *tombstone) {
+                continue;
+            }
+            push_redaction_variants(&mut pairs, tombstone, "[REDACTED]");
+        }
+        pairs.sort_by(|a, b| {
+            std::cmp::Reverse(a.0.len())
+                .cmp(&std::cmp::Reverse(b.0.len()))
+                .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+        });
+        pairs.dedup_by(|a, b| {
+            if a.0 == b.0 {
+                let mut bytes = std::mem::take(&mut a.0).into_bytes();
+                volatile_zero_bytes(&mut bytes);
+                true
+            } else {
+                false
+            }
+        });
         self.cached_redactor = Arc::new(SecretRedactor {
             inner: Arc::new(SecretRedactorInner { pairs }),
         });
     }
 
     pub fn redact_str(&self, input: &str) -> String {
-        if self.entries.is_empty() || input.is_empty() {
+        if self.cached_redactor.is_empty() || input.is_empty() {
             return input.to_string();
         }
         self.cached_redactor.redact_str(input)
     }
 
     pub fn redact_json(&self, val: &mut Value) {
-        if self.entries.is_empty() {
+        if self.cached_redactor.is_empty() {
             return;
         }
         self.cached_redactor.redact_json(val);
+    }
+}
+
+fn push_redaction_variants(pairs: &mut Vec<(String, String)>, raw: &str, repl: &str) {
+    let b64_std = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+    let b64_nopad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw.as_bytes());
+    let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
+    let mut raw_nl = raw.to_string();
+    raw_nl.push('\n');
+    let b64_nl = base64::engine::general_purpose::STANDARD.encode(raw_nl.as_bytes());
+    let pct_upper = percent_encode_secret(raw, true);
+    let pct_lower = percent_encode_secret(raw, false);
+
+    pairs.push((raw.to_string(), repl.to_string()));
+    for variant in [b64_std, b64_nopad, b64_url, b64_nl, pct_upper, pct_lower] {
+        if variant != raw && variant.len() >= MIN_REDACT_LEN {
+            pairs.push((variant, repl.to_string()));
+        }
+    }
+    if let Ok(json_quoted) = serde_json::to_string(raw)
+        && json_quoted.len() >= 2
+    {
+        let json_escaped = &json_quoted[1..json_quoted.len() - 1];
+        if json_escaped != raw && json_escaped.len() >= MIN_REDACT_LEN {
+            pairs.push((json_escaped.to_string(), repl.to_string()));
+        }
+    }
+    if raw.len() <= 512 {
+        let mut hex_lower = String::with_capacity(raw.len() * 2);
+        for &b in raw.as_bytes() {
+            hex_lower.push_str(&format!("{b:02x}"));
+        }
+        let hex_upper = hex_lower.to_ascii_uppercase();
+        pairs.push((hex_lower, repl.to_string()));
+        pairs.push((hex_upper, repl.to_string()));
+    }
+    if raw.contains('\n') {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.len() >= 12
+                && !trimmed.starts_with("-----BEGIN ")
+                && !trimmed.starts_with("-----END ")
+            {
+                pairs.push((trimmed.to_string(), repl.to_string()));
+            }
+        }
     }
 }
 
@@ -409,6 +474,15 @@ pub fn is_valid_env_var_name(key: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn has_forbidden_repo_meta_component(path: &Path) -> bool {
+    path.components().any(|comp| {
+        matches!(comp, Component::Normal(seg) if {
+            let s = seg.to_string_lossy();
+            s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".husky")
+        })
+    })
+}
+
 fn resolve_safe_project_file(project_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let trimmed = rel_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -433,20 +507,38 @@ fn resolve_safe_project_file(project_root: &Path, rel_path: &str) -> Result<Path
     let canon_root = fs::canonicalize(project_root)
         .map_err(|e| format!("Failed to resolve project root: {e}"))?;
     let candidate = canon_root.join(rel);
-    if let Ok(meta) = fs::symlink_metadata(&candidate)
-        && meta.file_type().is_symlink()
-    {
-        return Err("Refusing to write secret through a symlink".into());
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to write secret through a symlink".into());
+        }
+        let canon_cand = fs::canonicalize(&candidate)
+            .map_err(|e| format!("Failed to resolve target file: {e}"))?;
+        let Ok(rel_canon) = canon_cand.strip_prefix(&canon_root) else {
+            return Err("Target file escapes project root".into());
+        };
+        if has_forbidden_repo_meta_component(rel_canon) {
+            return Err("Refusing to write secret inside .git or .husky".into());
+        }
     }
-    // Verify deepest existing ancestor is inside `canon_root`.
+    // Verify deepest existing ancestor (via symlink_metadata so dangling symlinks are caught)
+    // stays inside `canon_root` and does not traverse `.git` or `.husky`.
     let mut cur = candidate.parent();
     while let Some(dir) = cur {
-        if dir.exists() {
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to write secret through a symlink directory".into());
+            }
             let canon_dir =
                 fs::canonicalize(dir).map_err(|e| format!("Failed to resolve parent dir: {e}"))?;
-            if !canon_dir.starts_with(&canon_root) {
+            let Ok(rel_canon) = canon_dir.strip_prefix(&canon_root) else {
                 return Err("Target parent directory escapes project root".into());
+            };
+            if has_forbidden_repo_meta_component(rel_canon) {
+                return Err("Refusing to write secret inside .git or .husky".into());
             }
+            break;
+        }
+        if dir == canon_root {
             break;
         }
         cur = dir.parent();
@@ -962,6 +1054,58 @@ mod tests {
         vault.remove(&meta.handle);
         let r3 = vault.redactor_arc();
         assert!(!Arc::ptr_eq(&r1, &r3), "mutation must rebuild cached Arc");
-        assert!(r3.is_empty());
+        assert!(
+            !r3.is_empty(),
+            "tombstone must keep previously vaulted secret redacted"
+        );
+        assert_eq!(r3.redact_str("super-secret-value"), "[REDACTED]");
+
+        vault.store("k2", "test", "second-secret-value", 2).unwrap();
+        assert_eq!(vault.clear(), 1);
+        assert!(vault.is_empty());
+        assert_eq!(vault.redact_str("second-secret-value"), "[REDACTED]");
+        let mut doc = serde_json::json!({ "leaked": "second-secret-value" });
+        vault.redact_json(&mut doc);
+        assert_eq!(doc["leaked"], "[REDACTED]");
+    }
+
+    #[test]
+    fn tombstones_capped_no_duplicate_needles_and_symlink_git_blocked() {
+        let mut vault = SecretVault::new();
+        for i in 0..300usize {
+            let val = format!("secret-value-item-{i:04}");
+            vault.store("k", "test", &val, i as u64).unwrap();
+        }
+        assert_eq!(vault.redaction_tombstones.len(), MAX_REDACTION_TOMBSTONES);
+        assert!(
+            !vault
+                .redaction_tombstones
+                .iter()
+                .any(|t| t == "secret-value-item-0000")
+        );
+        assert!(
+            vault
+                .redaction_tombstones
+                .iter()
+                .any(|t| t == "secret-value-item-0299")
+        );
+
+        // Verify no duplicate needles exist in the compiled redactor.
+        let mut seen = std::collections::HashSet::new();
+        for (needle, _) in &vault.cached_redactor.inner.pairs {
+            assert!(seen.insert(needle.as_str()), "duplicate needle: {needle}");
+        }
+        // Preserve required signatures.
+        assert!(vault.has_redactions());
+        assert!(vault.redactor().max_needle_len() > 0);
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("selt-sec-sym-{}", Uuid::new_v4()));
+            fs::create_dir_all(dir.join(".git")).unwrap();
+            std::os::unix::fs::symlink(dir.join(".git"), dir.join("gitlink")).unwrap();
+            assert!(write_secret_file(&dir, "gitlink/config", "bad").is_err());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -64,11 +64,17 @@ fn write_pending_agent_image(
 
 pub(crate) fn stage_clipboard_image(state: &mut AppState, png_bytes: &[u8]) {
     if png_bytes.is_empty() || png_bytes.len() as u64 > MAX_DROP_IMAGE_BYTES {
-        state.status_message = Some("Clipboard image rejected (empty or > 10 MB)".to_string());
+        state.push_toast(
+            crate::notifications::ToastTone::Warning,
+            "Clipboard image rejected (empty or > 10 MB)",
+        );
         return;
     }
     let Some(events_dir) = state.terminals.events_dir().cloned() else {
-        state.status_message = Some("No events dir configured for clipboard image".to_string());
+        state.push_toast(
+            crate::notifications::ToastTone::Warning,
+            "No events dir configured for clipboard image",
+        );
         return;
     };
     let Some(tab) = state.terminals.active_tab_mut() else {
@@ -78,32 +84,80 @@ pub(crate) fn stage_clipboard_image(state: &mut AppState, png_bytes: &[u8]) {
         || tab.exited_code.is_some()
         || tab.pty.is_none()
     {
-        state.status_message = Some("Active agent terminal cannot accept images".to_string());
+        state.push_toast(
+            crate::notifications::ToastTone::Warning,
+            "Active agent terminal cannot accept images",
+        );
         return;
     }
     let tab_id = tab.id.clone();
     if let Err(err) = write_pending_agent_image(&events_dir, &tab_id, png_bytes, "png") {
-        state.status_message = Some(format!("Clipboard image failed: {err}"));
+        state.push_toast(
+            crate::notifications::ToastTone::Error,
+            format!("Clipboard image failed: {err}"),
+        );
         return;
     }
     if let Some(pty) = tab.pty.as_mut() {
         let _ = pty.write_bytes(b"\x1b[201~");
     }
     state.active_pane = ActivePane::Terminal;
-    state.status_message = Some("Attached clipboard image".to_string());
+    state.push_info_toast("Attached clipboard image");
+}
+
+/// Stages a PNG exported from Web Preview into `terminal_id` when it is a live
+/// core agent terminal with an attached PTY. Returns `Ok(true)` if staged,
+/// `Ok(false)` if skipped (e.g. external CLI or headless test without a PTY),
+/// or `Err` on validation/I/O failure. Caller emits any user-facing toast.
+pub(crate) fn stage_preview_image(
+    state: &mut AppState,
+    terminal_id: &str,
+    png_bytes: &[u8],
+) -> Result<bool, String> {
+    if png_bytes.is_empty() || png_bytes.len() as u64 > MAX_DROP_IMAGE_BYTES {
+        return Err("Preview image rejected (empty or > 10 MB)".to_string());
+    }
+    let Some(events_dir) = state.terminals.events_dir().cloned() else {
+        return Ok(false);
+    };
+    let Some(tab) = state
+        .terminals
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == terminal_id)
+    else {
+        return Ok(false);
+    };
+    if !matches!(tab.kind, TerminalTabKind::Agent { .. })
+        || tab.exited_code.is_some()
+        || tab.pty.is_none()
+    {
+        return Ok(false);
+    }
+    write_pending_agent_image(&events_dir, terminal_id, png_bytes, "png")?;
+    if let Some(pty) = tab.pty.as_mut() {
+        let _ = pty.write_bytes(b"\x1b[201~");
+    }
+    Ok(true)
 }
 
 pub(crate) fn handle_terminal_drop(state: &mut AppState, paths: Vec<PathBuf>) {
     state.terminal_drop_hover = false;
     let Some(tab) = state.terminals.active_tab() else {
-        state.status_message = Some("No active terminal to drop files into".to_string());
+        state.push_toast(
+            crate::notifications::ToastTone::Warning,
+            "No active terminal to drop files into",
+        );
         return;
     };
     let tab_id = tab.id.clone();
     let cwd = tab.cwd.clone();
     let is_agent = matches!(tab.kind, TerminalTabKind::Agent { .. });
     if tab.exited_code.is_some() || tab.pty.is_none() {
-        state.status_message = Some("Active terminal cannot accept input".to_string());
+        state.push_toast(
+            crate::notifications::ToastTone::Warning,
+            "Active terminal cannot accept input",
+        );
         return;
     }
 
@@ -117,7 +171,10 @@ pub(crate) fn handle_terminal_drop(state: &mut AppState, paths: Vec<PathBuf>) {
         }
     }
     if existing.is_empty() {
-        state.status_message = Some("Drop failed: file not found".to_string());
+        state.push_toast(
+            crate::notifications::ToastTone::Error,
+            "Drop failed: file not found",
+        );
         return;
     }
 
@@ -193,7 +250,10 @@ pub(crate) fn handle_terminal_drop(state: &mut AppState, paths: Vec<PathBuf>) {
         match format_terminal_drop(&text_paths, &cwd, is_agent) {
             Ok(text) => state.terminals.send_paste(&text),
             Err(err) => {
-                state.status_message = Some(format!("Drop failed: {err}"));
+                state.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Drop failed: {err}"),
+                );
                 return;
             }
         }
@@ -213,5 +273,9 @@ pub(crate) fn handle_terminal_drop(state: &mut AppState, paths: Vec<PathBuf>) {
     if skipped_cap > 0 {
         msg.push_str(&format!(" ({skipped_cap} over 8-image cap skipped)"));
     }
-    state.status_message = Some(msg);
+    if skipped_cap > 0 {
+        state.push_toast(crate::notifications::ToastTone::Warning, msg);
+    } else {
+        state.push_info_toast(msg);
+    }
 }

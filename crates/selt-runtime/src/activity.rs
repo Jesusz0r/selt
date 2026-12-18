@@ -203,6 +203,7 @@ impl ActivityReducer {
             SidecarEventKind::SubagentSpawn { .. }
             | SidecarEventKind::SubagentCancel { .. }
             | SidecarEventKind::Plan { .. }
+            | SidecarEventKind::SessionTitle { .. }
             | SidecarEventKind::Unknown(_) => {}
         }
     }

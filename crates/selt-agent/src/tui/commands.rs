@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use selt_shared::permissions::AgentPermissionMode;
+use selt_shared::session_meta::{
+    SessionMeta, clear_session_meta, normalize_session_name, read_session_meta, write_session_meta,
+};
 use serde_json::json;
 
 use crate::auth::{AuthReadResult, AuthStore, StoredCredential};
@@ -70,6 +73,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/plan",
         description: "Toggle read-only /plan execution gate",
+    },
+    SlashCommand {
+        name: "/rename",
+        description: "Rename this session (/rename <name>)",
     },
     SlashCommand {
         name: "/copy",
@@ -209,6 +216,10 @@ pub enum SlashOutcome {
     ResumeSession,
     ResetPermissions,
     CopyClipboard(String),
+    SessionTitleChanged {
+        title: String,
+        custom: bool,
+    },
 }
 
 /// Execute one submitted slash command against `app`, `auth_store`, and `bundle`.
@@ -235,6 +246,52 @@ pub fn execute_slash_command(
             SlashOutcome::Handled
         }
         "/quit" | "/exit" => SlashOutcome::Quit,
+        "/rename" => {
+            let rest = raw
+                .trim()
+                .strip_prefix("/rename")
+                .map(str::trim)
+                .unwrap_or("");
+            if rest.is_empty() {
+                if let Some(meta) = read_session_meta(bundle.bundle_dir()) {
+                    app.session_title = Some(meta.name);
+                    app.session_title_custom = meta.custom;
+                }
+                match app.session_title.as_deref() {
+                    Some(name) => {
+                        app.push_system(format!("(session name: \"{name}\")"), false);
+                    }
+                    None => {
+                        app.push_system(
+                            "(session has no name yet — use /rename <name>)".to_string(),
+                            false,
+                        );
+                    }
+                }
+                return SlashOutcome::Handled;
+            }
+            let Some(name) = normalize_session_name(rest) else {
+                app.push_system("(session name cannot be empty)".to_string(), true);
+                return SlashOutcome::Handled;
+            };
+            if let Err(err) = write_session_meta(
+                bundle.bundle_dir(),
+                &SessionMeta {
+                    name: name.clone(),
+                    custom: true,
+                },
+            ) {
+                app.push_system(format!("(failed to save session name: {err})"), true);
+                return SlashOutcome::Handled;
+            }
+            app.session_title = Some(name.clone());
+            app.session_title_custom = true;
+            app.push_system(format!("(session renamed to \"{name}\")"), false);
+            SlashOutcome::SessionTitleChanged {
+                title: name,
+                custom: true,
+            }
+        }
         "/copy" => {
             let mode = args.first().copied().unwrap_or("").to_ascii_lowercase();
             let (label, text) = match mode.as_str() {
@@ -677,6 +734,16 @@ pub fn execute_slash_command(
                     app.estimated_context_tokens = 0;
                     app.last_call_cost_usd = None;
                     app.single_turn_plan = false;
+                    if let Some(meta) = read_session_meta(bundle.bundle_dir())
+                        && meta.custom
+                    {
+                        app.session_title = Some(meta.name);
+                        app.session_title_custom = true;
+                    } else {
+                        let _ = clear_session_meta(bundle.bundle_dir());
+                        app.session_title = None;
+                        app.session_title_custom = false;
+                    }
                     crate::tools::fs_tools::clear_injected_path_rules(None, Some(project_root));
                     app.push_system("(session cleared)", false);
                     app.scroll_to_bottom();
@@ -836,5 +903,139 @@ pub mod json_marker {
             mode: LoginMode,
         },
         LogoutProvider(ProviderId),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front_matter::FrontMatterDiagnostics;
+    use crate::sidecar::SidecarWriter;
+    use crate::tui::ops::maybe_auto_title_session;
+    use crate::tui::state::TuiSessionConfig;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("selt-tui-cmd-{label}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_app(cwd: PathBuf) -> TuiApp {
+        TuiApp::new(TuiSessionConfig {
+            provider: Some(ProviderId::OpenAi),
+            model: "gpt-5.4".to_string(),
+            cwd,
+            effort: EffortLevel::Medium,
+            context_window: 128_000,
+            permission_mode: AgentPermissionMode::Ask,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: crate::front_matter::InstructionLoad::NotLoaded,
+                project_instructions: crate::front_matter::InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn rename_auto_title_ui_precedence_and_clear_work() {
+        let root = temp_dir("rename");
+        let bundle_dir = root.join("bundle");
+        let bundle = SessionBundle::new(&bundle_dir);
+        let auth = AuthStore::new(root.join("auth.json"));
+        let sidecar = SidecarWriter::noop();
+        let mut app = test_app(root.clone());
+
+        // Auto-title derives from first prompt (including /plan request wrapper) once.
+        maybe_auto_title_session(
+            &mut app,
+            &bundle,
+            &sidecar,
+            &plan_slash_submit("/plan Audit webhook retries").unwrap(),
+        );
+        assert_eq!(app.session_title.as_deref(), Some("Audit webhook retries"));
+        assert!(!app.session_title_custom);
+
+        // Subsequent prompts do not overwrite the auto-title.
+        maybe_auto_title_session(&mut app, &bundle, &sidecar, "Second unrelated prompt");
+        assert_eq!(app.session_title.as_deref(), Some("Audit webhook retries"));
+
+        // `/clear` clears non-custom auto-title so the next prompt can name the fresh session.
+        let out = execute_slash_command(&mut app, "/clear", &auth, &bundle, &root);
+        assert_eq!(out, SlashOutcome::ClearSession);
+        assert_eq!(app.session_title, None);
+        assert!(!app.session_title_custom);
+        assert!(read_session_meta(&bundle_dir).is_none());
+
+        // If desktop UI wrote a custom meta.json before the first prompt, auto-title respects it.
+        write_session_meta(
+            &bundle_dir,
+            &SessionMeta {
+                name: "UI Custom Name".to_string(),
+                custom: true,
+            },
+        )
+        .unwrap();
+        maybe_auto_title_session(&mut app, &bundle, &sidecar, "Should not clobber");
+        assert_eq!(app.session_title.as_deref(), Some("UI Custom Name"));
+        assert!(app.session_title_custom);
+
+        // `/clear` preserves custom name.
+        let out = execute_slash_command(&mut app, "/clear", &auth, &bundle, &root);
+        assert_eq!(out, SlashOutcome::ClearSession);
+        assert_eq!(app.session_title.as_deref(), Some("UI Custom Name"));
+        assert!(app.session_title_custom);
+
+        // `/rename` updates title, writes meta.json, and emits SessionTitleChanged.
+        let out =
+            execute_slash_command(&mut app, "/rename  Billing   Fix  ", &auth, &bundle, &root);
+        assert_eq!(
+            out,
+            SlashOutcome::SessionTitleChanged {
+                title: "Billing Fix".to_string(),
+                custom: true,
+            }
+        );
+        assert_eq!(
+            read_session_meta(&bundle_dir),
+            Some(SessionMeta {
+                name: "Billing Fix".to_string(),
+                custom: true,
+            })
+        );
+
+        // Explicit startup title (e.g. `SELT_SESSION_TITLE` from handoff) is set synchronously
+        // so `SELT_INITIAL_PROMPT` cannot overwrite it with an auto-title.
+        let handoff_dir = root.join("handoff-bundle");
+        let handoff_bundle = SessionBundle::new(&handoff_dir);
+        let mut handoff_app = test_app(root.clone());
+        assert_eq!(
+            crate::tui::ops::load_session_title_into_app(
+                &mut handoff_app,
+                &handoff_bundle,
+                Some("PKCE Handoff")
+            ),
+            Some(("PKCE Handoff".to_string(), true))
+        );
+        maybe_auto_title_session(
+            &mut handoff_app,
+            &handoff_bundle,
+            &sidecar,
+            "Initial handoff prompt should not override",
+        );
+        assert_eq!(handoff_app.session_title.as_deref(), Some("PKCE Handoff"));
+        assert!(handoff_app.session_title_custom);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

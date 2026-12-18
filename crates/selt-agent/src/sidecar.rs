@@ -154,6 +154,14 @@ impl SidecarWriter {
         self.emit(obj);
     }
 
+    pub fn emit_session_title(&self, title: &str, custom: bool) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), json!("session_title"));
+        obj.insert("title".into(), json!(title));
+        obj.insert("custom".into(), json!(custom));
+        self.emit(obj);
+    }
+
     pub fn emit_plan(&self, text: &str) {
         let trimmed = text.trim();
         if trimmed.is_empty() {

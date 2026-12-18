@@ -202,7 +202,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "plan-board") {
             Ok(l) => l,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -212,7 +212,10 @@ impl AppState {
         let write_res = selt_shared::durable_write::durable_atomic_write(&path, next.as_bytes());
         self.leases.release(&lease);
         if let Err(err) = write_res {
-            self.status_message = Some(format!("Failed to save {src}: {err}"));
+            self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Failed to save {src}: {err}"),
+            );
         }
     }
 
@@ -234,8 +237,10 @@ impl AppState {
             self.persist_plan_file();
             self.plan_board_ui.new_task_input = TextEdit::new("");
         } else {
-            self.status_message =
-                Some("Task text is empty or exceeds the 500-character limit".into());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "Task text is empty or exceeds the 500-character limit",
+            );
         }
     }
 

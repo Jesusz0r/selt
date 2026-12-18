@@ -34,6 +34,7 @@ pub(crate) struct ProjectUiState {
     pub(crate) preview_note_input: TextEdit,
     pub(crate) preview_errors_note_input: TextEdit,
     pub(crate) preview_errors_open: bool,
+    pub(crate) preview_drawer_filter: TextEdit,
 }
 
 impl Default for ProjectUiState {
@@ -52,6 +53,7 @@ impl Default for ProjectUiState {
             preview_note_input: TextEdit::new(""),
             preview_errors_note_input: TextEdit::new(""),
             preview_errors_open: false,
+            preview_drawer_filter: TextEdit::new(""),
         }
     }
 }
@@ -147,7 +149,8 @@ impl AppState {
                 && self.right_pane == RightPane::Preview
                 && (self.preview_url_input.focused
                     || self.preview_note_input.focused
-                    || (self.preview_errors_open && self.preview_errors_note_input.focused)))
+                    || (self.preview_errors_open && self.preview_errors_note_input.focused)
+                    || (self.preview_errors_open && self.preview_drawer_filter.focused)))
             || (settings_open
                 && (self.perm_rule_input.focused
                     || self.mcp_ui.name_input.focused
@@ -172,6 +175,9 @@ impl AppState {
                 && (self.commit_modal.subject_input.focused
                     || self.commit_modal.body_input.focused))
             || (terminal_open && self.terminals.find.open && self.terminals.find.query.focused)
+            || (terminal_open
+                && self.terminals.tab_rename.is_open()
+                && self.terminals.tab_rename.edit.focused)
             || (self.palette.open && self.palette.query.focused)
             || (right_open
                 && self.right_pane == RightPane::Editor
@@ -210,11 +216,8 @@ impl AppState {
     }
 
     pub(crate) fn set_preview_active_project(&mut self, project_key: String) {
-        if self.bg_preview_rpc.is_busy() {
-            self.bg_preview_rpc.defer_set_active_project(project_key);
-        } else {
-            self.previews.set_active_project(project_key);
-        }
+        self.previews.set_active_project(project_key);
+        self.sync_preview_visibility();
     }
 
     pub(crate) fn swap_editor_for_active_project(&mut self) {
@@ -269,6 +272,10 @@ impl AppState {
                 &mut self.preview_errors_open,
                 next_ui.preview_errors_open,
             ),
+            preview_drawer_filter: std::mem::replace(
+                &mut self.preview_drawer_filter,
+                next_ui.preview_drawer_filter,
+            ),
         };
         self.project_ui.insert(prev_key, prev_ui);
         self.review_ui.terminal_id = None;
@@ -285,6 +292,7 @@ impl AppState {
         self.pending_delete = None;
         self.preview_inspect_drag = None;
         self.preview_synced_url = None;
+        self.preview_confirm_clear_site = None;
         self.set_preview_active_project(next_key);
         if !self.show_terminal && !self.has_right_pane_open() {
             self.show_terminal = true;
@@ -335,7 +343,10 @@ impl AppState {
                 body.to_string(),
             );
         } else if let Err(err) = self.drafts.save_draft(storage_key, rel_path, body) {
-            self.status_message = Some(format!("Draft save failed ({rel_path}): {err}"));
+            self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Draft save failed ({rel_path}): {err}"),
+            );
         }
     }
 
@@ -600,7 +611,7 @@ impl AppState {
         };
         let root = project.root.clone();
         let storage_key = project.storage_key.clone();
-        save_paths_in_editor(
+        let res = save_paths_in_editor(
             &mut self.editor,
             &mut self.leases,
             &self.drafts,
@@ -610,8 +621,14 @@ impl AppState {
             &root,
             &storage_key,
             paths,
-            &mut self.status_message,
-        )
+        );
+        match res {
+            Ok(()) => true,
+            Err(err) => {
+                self.push_toast(crate::notifications::ToastTone::Error, err);
+                false
+            }
+        }
     }
 
     fn save_project_dirty(&mut self, project_idx: usize) -> bool {
@@ -622,7 +639,7 @@ impl AppState {
         if dirty.is_empty() {
             return true;
         }
-        if self.editor_project_key == project.storage_key {
+        let res = if self.editor_project_key == project.storage_key {
             save_paths_in_editor(
                 &mut self.editor,
                 &mut self.leases,
@@ -633,7 +650,6 @@ impl AppState {
                 &project.root,
                 &project.storage_key,
                 &dirty,
-                &mut self.status_message,
             )
         } else if let Some(ed) = self.project_editors.get_mut(&project.storage_key) {
             save_paths_in_editor(
@@ -646,10 +662,16 @@ impl AppState {
                 &project.root,
                 &project.storage_key,
                 &dirty,
-                &mut self.status_message,
             )
         } else {
-            true
+            Ok(())
+        };
+        match res {
+            Ok(()) => true,
+            Err(err) => {
+                self.push_toast(crate::notifications::ToastTone::Error, err);
+                false
+            }
         }
     }
 
@@ -665,7 +687,7 @@ impl AppState {
             if dirty.is_empty() {
                 continue;
             }
-            let ok = if self.editor_project_key == key {
+            let res = if self.editor_project_key == key {
                 save_paths_in_editor(
                     &mut self.editor,
                     &mut self.leases,
@@ -676,7 +698,6 @@ impl AppState {
                     &root,
                     &key,
                     &dirty,
-                    &mut self.status_message,
                 )
             } else if let Some(ed) = self.project_editors.get_mut(&key) {
                 save_paths_in_editor(
@@ -689,12 +710,12 @@ impl AppState {
                     &root,
                     &key,
                     &dirty,
-                    &mut self.status_message,
                 )
             } else {
-                true
+                Ok(())
             };
-            if !ok {
+            if let Err(err) = res {
+                self.push_toast(crate::notifications::ToastTone::Error, err);
                 return false;
             }
         }
@@ -784,11 +805,32 @@ impl AppState {
                 self.clear_draft_ordered(&key, &rel);
             }
             self.terminals.close_project_tabs(&key);
-            if self.bg_preview_rpc.is_busy() {
-                self.bg_preview_rpc.defer_close_project(key.clone());
-            } else {
-                self.previews.close_project_sessions(&key);
+            let closed_preview_ids: Vec<String> = self
+                .previews
+                .sessions()
+                .iter()
+                .filter(|s| s.state.project_id == key)
+                .map(|s| s.state.preview_id.clone())
+                .collect();
+            for pid in closed_preview_ids {
+                if let Some(waiters) = self.pending_cli_handoffs.remove(&pid) {
+                    for (_, tx) in waiters {
+                        let _ = tx.send(selt_runtime::cli_server::CliControlResponse::ok_data(
+                            serde_json::json!({
+                                "previewId": pid,
+                                "decision": "cancel",
+                                "reason": "project closed",
+                                "openTabs": [],
+                            }),
+                        ));
+                    }
+                }
             }
+            for (rpc_id, pending) in self.bg_preview_rpc.drain_for_project(&key) {
+                self.previews.cancel_agent_rpc(rpc_id);
+                pending.reply_err("Project closed");
+            }
+            self.previews.close_project_sessions(&key);
             self.project_ui.remove(&key);
             if self.editor_project_key == key {
                 self.editor = EditorState::default();
@@ -806,6 +848,7 @@ impl AppState {
                 self.preview_note_input = TextEdit::new("");
                 self.preview_errors_note_input = TextEdit::new("");
                 self.preview_errors_open = false;
+                self.preview_drawer_filter = TextEdit::new("");
             } else {
                 self.project_editors.remove(&key);
             }
@@ -833,8 +876,7 @@ fn save_paths_in_editor(
     root: &std::path::Path,
     storage_key: &str,
     paths: &[String],
-    status_message: &mut Option<String>,
-) -> bool {
+) -> Result<(), String> {
     let to_save: Vec<(String, String, String)> = editor
         .tabs
         .iter()
@@ -847,15 +889,9 @@ fn save_paths_in_editor(
         })
         .collect();
     if to_save.is_empty() {
-        return true;
+        return Ok(());
     }
-    let lease = match leases.acquire(root, "editor") {
-        Ok(l) => l,
-        Err(err) => {
-            *status_message = Some(err.to_string());
-            return false;
-        }
-    };
+    let lease = leases.acquire(root, "editor").map_err(|e| e.to_string())?;
     for (rel_path, content, language) in to_save {
         match WorkspaceManager::write_text_file(root, &rel_path, &content) {
             Ok(()) => {
@@ -869,14 +905,13 @@ fn save_paths_in_editor(
                 lsp.did_save(root, &rel_path, &language);
             }
             Err(err) => {
-                *status_message = Some(format!("Save failed ({rel_path}): {err}"));
                 leases.release(&lease);
-                return false;
+                return Err(format!("Save failed ({rel_path}): {err}"));
             }
         }
     }
     leases.release(&lease);
-    true
+    Ok(())
 }
 
 pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Option<El> {

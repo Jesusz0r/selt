@@ -120,7 +120,12 @@ pub fn normalize_preview_origin_rule(raw: &str) -> Option<String> {
         return None;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let (host, port) = crate::web_preview::parse_authority(authority).ok()?;
+    let (raw_host, port) = crate::web_preview::parse_authority(authority).ok()?;
+    let host = if raw_host == "0.0.0.0" {
+        "localhost".to_string()
+    } else {
+        raw_host
+    };
     let normalized_port = match (scheme, port) {
         ("http", Some(80)) | ("https", Some(443)) => None,
         (_, other) => other,
@@ -228,6 +233,14 @@ mod tests {
         assert_eq!(
             normalize_preview_origin_rule(r"https://169.254.169.254\latest"),
             None
+        );
+        assert_eq!(
+            normalize_preview_origin_rule("http://0.0.0.0:3000/app"),
+            Some("http://localhost:3000".into())
+        );
+        assert_eq!(
+            normalize_preview_origin_rule("http://0.0.0.0:80/"),
+            Some("http://localhost".into())
         );
         assert_eq!(normalize_preview_origin_rule("file:///etc/passwd"), None);
     }

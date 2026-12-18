@@ -5,30 +5,36 @@ use std::rc::Rc;
 
 use rune::tok::{TextStyle, type_};
 use rune::{
-    Align, Color, Cursor, El, KeyEvent, Phase, Pixels, ScrollSpec, SurfaceFit, SurfacePlace,
+    Align, Color, Cursor, El, KeyEvent, Mods, Phase, Pixels, ScrollSpec, SurfaceFit, SurfacePlace,
     TextEdit, Tx, col, el, row, text, text_input,
 };
 use selt_runtime::preview::{PreviewSession, WebPreviewManager};
-use selt_shared::web_preview::{HandoffDecision, PreviewPointerPhase};
+use selt_shared::web_preview::{
+    HandoffDecision, PREVIEW_MOD_ALT, PREVIEW_MOD_CTRL, PREVIEW_MOD_META, PREVIEW_MOD_SHIFT,
+    PickKind, PreviewCursor, PreviewMouseButton, PreviewPointerPhase, WebPreviewViewport,
+};
 
-use crate::bg_ops::PreviewShadow;
+use crate::app::PreviewDrawerTab;
 use crate::theme::SeltPalette;
 
 pub type PreviewTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 pub type PreviewIdxHook<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
+pub type PreviewTabMenuHook<S> = Rc<dyn Fn(&mut S, usize, f32, f32, &mut Tx)>;
 pub type PreviewStrHook<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
-pub type PreviewPointerHook<S> = Rc<dyn Fn(&mut S, PreviewPointerPhase, i32, i32, u32, &mut Tx)>;
+pub type PreviewPointerHook<S> =
+    Rc<dyn Fn(&mut S, PreviewPointerPhase, i32, i32, u32, PreviewMouseButton, u32, &mut Tx)>;
 pub type PreviewKeyHook<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
 pub type PreviewMenuHook<S> = Rc<dyn Fn(&mut S, f32, f32, &mut Tx)>;
-pub type PreviewWheelHook<S> = Rc<dyn Fn(&mut S, f32, f32, Option<(i32, i32)>, &mut Tx)>;
-pub type PreviewHoverHook<S> = Rc<dyn Fn(&mut S, Option<(i32, i32)>, &mut Tx)>;
+pub type PreviewWheelHook<S> =
+    Rc<dyn Fn(&mut S, f32, f32, [f32; 2], (u32, u32), (u32, u32), f32, u32, &mut Tx)>;
+pub type PreviewHoverHook<S> = Rc<dyn Fn(&mut S, Option<(i32, i32)>, u32, &mut Tx)>;
 pub type PreviewLayoutHook<S> = Rc<dyn Fn(&mut S, [f32; 2], f32, &mut Tx)>;
 pub type PreviewDecisionHook<S> = Rc<dyn Fn(&mut S, HandoffDecision, &mut Tx)>;
+pub type PreviewDrawerTabHook<S> = Rc<dyn Fn(&mut S, PreviewDrawerTab, &mut Tx)>;
 pub type PreviewEditMutHook<S> = Rc<dyn Fn(&mut S) -> &mut TextEdit>;
 
 pub struct PreviewProps<'a> {
     pub previews: &'a WebPreviewManager,
-    pub shadow: Option<&'a PreviewShadow>,
     pub pixels: &'a HashMap<String, Pixels>,
     pub url_edit: &'a TextEdit,
     pub note_edit: &'a TextEdit,
@@ -36,60 +42,19 @@ pub struct PreviewProps<'a> {
     pub errors_open: bool,
     pub include_errors: bool,
     pub inspect_drag: Option<(i32, i32, i32, i32)>,
-}
-
-impl<'a> PreviewProps<'a> {
-    fn active_session(&self) -> Option<&'a PreviewSession> {
-        self.shadow.map_or_else(
-            || self.previews.active_session(),
-            PreviewShadow::active_session,
-        )
-    }
-
-    fn active_index(&self) -> Option<usize> {
-        self.shadow
-            .map_or_else(|| self.previews.active_index(), |s| s.active)
-    }
-
-    fn visible_session_indices(&self) -> Vec<usize> {
-        self.shadow.map_or_else(
-            || self.previews.visible_session_indices(),
-            PreviewShadow::visible_session_indices,
-        )
-    }
-
-    fn sessions(&self) -> &'a [PreviewSession] {
-        self.shadow
-            .map_or_else(|| self.previews.sessions(), |s| s.sessions.as_slice())
-    }
-
-    fn canvas_span(&self) -> [f32; 2] {
-        self.shadow
-            .map_or_else(|| self.previews.canvas_span(), |s| s.canvas_span)
-    }
-
-    fn logical_viewport_size(&self, session: &PreviewSession) -> (u32, u32) {
-        if let Some(shadow) = self.shadow {
-            if session.state.viewport == selt_shared::web_preview::WebPreviewViewport::Desktop
-                && shadow.canvas_span[0] > 0.0
-                && shadow.canvas_span[1] > 0.0
-            {
-                return (
-                    shadow.canvas_span[0].round().max(1.0) as u32,
-                    shadow.canvas_span[1].round().max(1.0) as u32,
-                );
-            }
-            return session.state.viewport.dimensions();
-        }
-        self.previews
-            .logical_viewport_size(&session.state.preview_id)
-    }
+    pub drawer_tab: PreviewDrawerTab,
+    pub drawer_filter: &'a TextEdit,
+    pub confirm_clear_site: Option<&'a str>,
+    pub expanded_log: Option<usize>,
+    pub is_high_contrast: bool,
 }
 
 #[derive(Clone)]
 pub struct PreviewHooks<S: 'static> {
+    pub on_focus_pane: PreviewTxHook<S>,
     pub on_activate_tab: PreviewIdxHook<S>,
     pub on_close_tab: PreviewIdxHook<S>,
+    pub on_tab_context_menu: PreviewTabMenuHook<S>,
     pub on_new_tab: PreviewStrHook<S>,
     pub on_switch_to_editor: PreviewTxHook<S>,
     pub on_minimize: PreviewTxHook<S>,
@@ -98,13 +63,16 @@ pub struct PreviewHooks<S: 'static> {
     pub on_back: PreviewTxHook<S>,
     pub on_forward: PreviewTxHook<S>,
     pub on_reload: PreviewTxHook<S>,
+    pub on_stop_loading: PreviewTxHook<S>,
+    pub on_restart_sidecar: PreviewTxHook<S>,
     pub on_cycle_viewport: PreviewTxHook<S>,
     pub on_toggle_inspect: PreviewTxHook<S>,
     pub on_toggle_errors: PreviewTxHook<S>,
     pub on_clear_session: PreviewTxHook<S>,
-    pub on_toggle_persistent: PreviewTxHook<S>,
+    pub on_toggle_private: PreviewTxHook<S>,
     pub on_resolve_handoff: PreviewDecisionHook<S>,
     pub on_canvas_pointer: PreviewPointerHook<S>,
+    pub on_canvas_drag_cancel: PreviewTxHook<S>,
     pub on_canvas_key: PreviewKeyHook<S>,
     pub on_canvas_context_menu: PreviewMenuHook<S>,
     pub on_canvas_wheel: PreviewWheelHook<S>,
@@ -114,67 +82,247 @@ pub struct PreviewHooks<S: 'static> {
     pub on_toggle_include_errors: PreviewTxHook<S>,
     pub on_send_selection: PreviewTxHook<S>,
     pub on_dismiss_selection: PreviewTxHook<S>,
+    pub on_select_drawer_tab: PreviewDrawerTabHook<S>,
+    pub get_drawer_filter_mut: PreviewEditMutHook<S>,
+    pub on_toggle_expand_log: PreviewIdxHook<S>,
+    pub on_copy_log_line: PreviewStrHook<S>,
+    pub on_copy_all_logs: PreviewTxHook<S>,
     pub get_errors_note_mut: PreviewEditMutHook<S>,
     pub on_send_errors: PreviewTxHook<S>,
     pub on_clear_errors: PreviewTxHook<S>,
 }
 
-fn toolbar_btn<S: 'static>(
+pub(crate) fn mods_to_preview_bits(mods: Mods) -> u32 {
+    let mut bits = 0u32;
+    if mods.shift {
+        bits |= PREVIEW_MOD_SHIFT;
+    }
+    if mods.ctrl {
+        bits |= PREVIEW_MOD_CTRL;
+    }
+    if mods.alt {
+        bits |= PREVIEW_MOD_ALT;
+    }
+    if mods.logo {
+        bits |= PREVIEW_MOD_META;
+    }
+    bits
+}
+
+pub(crate) fn preview_cursor_to_rune(cursor: PreviewCursor) -> Cursor {
+    match cursor {
+        PreviewCursor::Default => Cursor::Default,
+        PreviewCursor::Pointer => Cursor::Pointer,
+        PreviewCursor::Text => Cursor::Text,
+        PreviewCursor::Crosshair => Cursor::Crosshair,
+        PreviewCursor::Move => Cursor::Move,
+        PreviewCursor::Grab => Cursor::Grab,
+        PreviewCursor::Grabbing => Cursor::Grabbing,
+        PreviewCursor::NotAllowed => Cursor::NotAllowed,
+        PreviewCursor::Wait => Cursor::Wait,
+        PreviewCursor::Progress => Cursor::Progress,
+        PreviewCursor::EwResize => Cursor::ResizeEw,
+        PreviewCursor::NsResize => Cursor::ResizeNs,
+        PreviewCursor::NeswResize => Cursor::ResizeNesw,
+        PreviewCursor::NwseResize => Cursor::ResizeNwse,
+        PreviewCursor::ZoomIn => Cursor::ZoomIn,
+        PreviewCursor::ZoomOut => Cursor::ZoomOut,
+    }
+}
+
+pub(crate) fn map_canvas_point(
+    canvas: [f32; 2],
+    frame: (u32, u32),
+    viewport: (u32, u32),
+    pt: [f32; 2],
+    scale: f32,
+    clamped: bool,
+) -> Option<(i32, i32)> {
+    if frame.0 == 0 || frame.1 == 0 || canvas[0] <= 0.0 || canvas[1] <= 0.0 {
+        return None;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let [sx, sy] = if clamped {
+        SurfaceFit::Fit.source_point_clamped_scaled(
+            SurfacePlace::default(),
+            canvas,
+            frame,
+            pt,
+            scale,
+        )?
+    } else {
+        SurfaceFit::Fit.source_point_scaled(SurfacePlace::default(), canvas, frame, pt, scale)?
+    };
+    Some((
+        (sx * viewport.0 as f32 / frame.0 as f32).round() as i32,
+        (sy * viewport.1 as f32 / frame.1 as f32).round() as i32,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn viewport_rect_to_canvas(
+    cw: f32,
+    ch: f32,
+    vw: u32,
+    vh: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> (f32, f32, f32, f32) {
+    let sx = cw / (vw as f32).max(1.0);
+    let sy = ch / (vh as f32).max(1.0);
+    let fit = sx.min(sy).max(0.01);
+    let dw = (vw as f32) * fit;
+    let dh = (vh as f32) * fit;
+    let pad_x = ((cw - dw) * 0.5).max(0.0);
+    let pad_y = ((ch - dh) * 0.5).max(0.0);
+    (
+        pad_x + (x.max(0) as f32) * fit,
+        pad_y + (y.max(0) as f32) * fit,
+        (w.max(2) as f32) * fit,
+        (h.max(2) as f32) * fit,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum BtnTone {
+    Neutral,
+    Active,
+    Primary,
+    Danger,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview_btn<S: 'static>(
     key: &'static str,
     label: &str,
     a11y_label: &'static str,
-    active: bool,
+    tooltip: &str,
+    tone: BtnTone,
+    checked: Option<bool>,
     disabled: bool,
+    hc: bool,
     p: SeltPalette,
     on_press: PreviewTxHook<S>,
 ) -> El {
+    let (fill, border, fg, hover) = match tone {
+        BtnTone::Neutral => (
+            Color::TRANSPARENT,
+            if hc { p.border } else { Color::TRANSPARENT },
+            p.text_dim,
+            p.bg_hover,
+        ),
+        BtnTone::Active => (p.bg_raised, p.accent, p.accent, p.bg_hover),
+        BtnTone::Primary => (p.accent, p.accent, p.on_accent, p.accent.alpha(0.88)),
+        BtnTone::Danger => (p.red.alpha(0.14), p.red, p.red, p.red.alpha(0.24)),
+    };
     let mut base = el()
         .key(key)
         .role("button")
         .label(a11y_label)
-        .checked(active)
+        .help(tooltip)
+        .disabled(disabled)
         .h(26.0)
         .px(8.0)
+        .shrink_by(0.0)
         .center()
         .radius(6.0)
-        .fill(if active {
-            p.bg_raised
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(1.0, if active { p.accent } else { Color::TRANSPARENT })
+        .fill(if disabled { Color::TRANSPARENT } else { fill })
+        .border(
+            1.0,
+            if disabled && !hc {
+                Color::TRANSPARENT
+            } else if disabled {
+                p.border.alpha(0.45)
+            } else {
+                border
+            },
+        )
         .child(
             text(label.to_string())
-                .font(TextStyle::new(11.5, 500.0))
-                .color(if disabled {
-                    p.text_dim.alpha(0.45)
-                } else if active {
-                    p.accent
-                } else {
-                    p.text_dim
-                })
+                .font(TextStyle::new(
+                    11.5,
+                    if matches!(tone, BtnTone::Primary) {
+                        600.0
+                    } else {
+                        500.0
+                    },
+                ))
+                .color(if disabled { p.text_dim.alpha(0.45) } else { fg })
                 .a11y_hidden(),
         );
+    if let Some(is_checked) = checked {
+        base = base.checked(is_checked);
+    }
     if !disabled {
         base = base
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .hover(p.bg_hover)
+            .hover(hover)
             .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx));
     }
     base
 }
 
-fn idle_btn<S: 'static>(
+fn push_btn<S: 'static>(
     key: &'static str,
     label: &str,
-    a11y_label: &'static str,
+    tooltip: &'static str,
+    disabled: bool,
+    hc: bool,
     p: SeltPalette,
     on_press: PreviewTxHook<S>,
 ) -> El {
-    toolbar_btn(key, label, a11y_label, false, false, p, on_press)
+    preview_btn(
+        key,
+        label,
+        tooltip,
+        tooltip,
+        BtnTone::Neutral,
+        None,
+        disabled,
+        hc,
+        p,
+        on_press,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn toggle_btn<S: 'static>(
+    key: &'static str,
+    label: &str,
+    a11y_label: &'static str,
+    tooltip: &str,
+    active: bool,
+    disabled: bool,
+    hc: bool,
+    p: SeltPalette,
+    on_press: PreviewTxHook<S>,
+) -> El {
+    preview_btn(
+        key,
+        label,
+        a11y_label,
+        tooltip,
+        if active {
+            BtnTone::Active
+        } else {
+            BtnTone::Neutral
+        },
+        Some(active),
+        disabled,
+        hc,
+        p,
+        on_press,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn note_input<S: 'static>(
     key: &'static str,
     label: &'static str,
@@ -183,6 +331,7 @@ fn note_input<S: 'static>(
     p: SeltPalette,
     get_mut: PreviewEditMutHook<S>,
     on_submit: PreviewTxHook<S>,
+    on_focus_pane: PreviewTxHook<S>,
 ) -> El {
     text_input(edit, TextStyle::new(11.5, 400.0))
         .key(key)
@@ -195,27 +344,12 @@ fn note_input<S: 'static>(
         .px(8.0)
         .radius(6.0)
         .fill(p.bg)
-        .border(1.0, p.border)
+        .border(1.0, if edit.focused { p.accent } else { p.border })
         .color(p.text)
         .placeholder(placeholder, p.text_dim)
         .on_edit(move |s: &mut S| get_mut(s))
+        .on_input_change(move |s: &mut S, tx: &mut Tx| on_focus_pane(s, tx))
         .on_submit(move |s: &mut S, tx: &mut Tx| on_submit(s, tx))
-}
-
-fn map_canvas_point(
-    canvas: [f32; 2],
-    frame: (u32, u32),
-    viewport: (u32, u32),
-    pt: [f32; 2],
-) -> Option<(i32, i32)> {
-    if frame.0 == 0 || frame.1 == 0 || canvas[0] <= 0.0 || canvas[1] <= 0.0 {
-        return None;
-    }
-    let [sx, sy] = SurfaceFit::Fit.source_point(SurfacePlace::default(), canvas, frame, pt)?;
-    Some((
-        (sx * viewport.0 as f32 / frame.0 as f32).round() as i32,
-        (sy * viewport.1 as f32 / frame.1 as f32).round() as i32,
-    ))
 }
 
 fn tab_host_label(url: &str) -> String {
@@ -228,66 +362,249 @@ fn tab_host_label(url: &str) -> String {
     "web preview".to_string()
 }
 
+fn tab_display_label(session: &PreviewSession) -> String {
+    let title = session.state.title.trim();
+    if !title.is_empty() && title != "about:blank" {
+        title.to_string()
+    } else {
+        tab_host_label(&session.state.url)
+    }
+}
+
+fn log_line_color(tab: PreviewDrawerTab, line: &str, p: SeltPalette) -> Color {
+    if tab == PreviewDrawerTab::Errors {
+        return p.red;
+    }
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("[error]")
+        || lower.contains("uncaught")
+        || lower.contains(" 500")
+        || lower.contains(" 502")
+        || lower.contains(" 503")
+        || lower.contains(" 504")
+        || lower.contains(" 404")
+        || lower.contains(" 401")
+        || lower.contains(" 403")
+        || lower.contains("failed")
+    {
+        p.red
+    } else if lower.contains("[warn]") || lower.contains("warning") || lower.contains(" 30") {
+        p.yellow
+    } else {
+        p.text
+    }
+}
+
+fn drawer_tab_btn<S: 'static>(
+    key: &'static str,
+    label: String,
+    tab: PreviewDrawerTab,
+    active: bool,
+    hc: bool,
+    p: SeltPalette,
+    on_select: PreviewDrawerTabHook<S>,
+) -> El {
+    el().key(key)
+        .role("tab")
+        .label(label.clone())
+        .checked(active)
+        .focusable(true)
+        .h(22.0)
+        .px(8.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(5.0)
+        .cursor(Cursor::Pointer)
+        .fill(if active {
+            p.bg_raised
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.bg_hover)
+        .border(
+            1.0,
+            if active {
+                p.accent
+            } else if hc {
+                p.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| on_select(s, tab, tx))
+        .child(
+            text(label)
+                .font(TextStyle::new(10.5, if active { 600.0 } else { 500.0 }))
+                .color(if active { p.text } else { p.text_dim })
+                .a11y_hidden(),
+        )
+}
+
+fn overlay_card(
+    key: &'static str,
+    title: &str,
+    body: &str,
+    accent: Color,
+    cta: El,
+    p: SeltPalette,
+) -> El {
+    el().key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(p.bg.alpha(0.92))
+        .center()
+        .padding(20.0)
+        .child(
+            col()
+                .w(340.0)
+                .max_w(420.0)
+                .padding(18.0)
+                .gap(10.0)
+                .radius(10.0)
+                .fill(p.bg_panel)
+                .border(1.0, accent.alpha(0.55))
+                .child(
+                    text(title.to_string())
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(p.text),
+                )
+                .child(
+                    text(body.to_string())
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(p.text_dim)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+                .child(row().w_full().pt(4.0).justify_end().child(cta)),
+        )
+}
+
 pub fn web_preview_pane<S: 'static>(
     props: PreviewProps<'_>,
     p: SeltPalette,
     hooks: &PreviewHooks<S>,
 ) -> El {
     let mono = TextStyle::new(11.5, 500.0).mono();
-    let active = props.active_session();
-    let active_idx = props.active_index();
+    let hc = props.is_high_contrast;
+    let active = props.previews.active_session();
+    let active_idx = props.previews.active_index();
+    let active_id = active.map(|s| s.state.preview_id.as_str());
 
     // 1. Tab header (38px, matching editor-tabs & terminal-tabs)
     let mut tabs_row = row().center_y().gap(4.0);
 
-    for idx in props.visible_session_indices() {
-        let session = &props.sessions()[idx];
+    for idx in props.previews.visible_session_indices() {
+        let session = &props.previews.sessions()[idx];
         let is_active = active_idx == Some(idx);
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();
-        let label = tab_host_label(&session.state.url);
+        let on_mid_close = hooks.on_close_tab.clone();
+        let on_tab_menu = hooks.on_tab_context_menu.clone();
+        let is_tab_private = session.state.private;
+        let is_tab_loading = session.state.loading;
+        let has_inactive_handoff = !is_active && session.state.handoff.is_some();
+        let label = tab_display_label(session);
+        let tooltip = format!("{label}\n{}", session.state.url);
 
-        tabs_row = tabs_row.child(
-            row()
-                .key(format!("preview-tab-{idx}"))
-                .role("tab")
-                .label(session.state.url.clone())
-                .checked(is_active)
-                .focusable(true)
-                .h(26.0)
-                .pl(10.0)
-                .pr(6.0)
-                .center_y()
-                .gap(6.0)
-                .radius(7.0)
-                .cursor(Cursor::Pointer)
-                .fill(if is_active {
-                    p.bg_raised
+        let mut tab_el = row()
+            .key(format!("preview-tab-{idx}"))
+            .role("tab")
+            .label(if is_tab_private {
+                format!("Private: {label}")
+            } else {
+                label.clone()
+            })
+            .help(tooltip)
+            .checked(is_active)
+            .focusable(true)
+            .h(26.0)
+            .max_w(190.0)
+            .shrink_by(0.0)
+            .pl(10.0)
+            .pr(6.0)
+            .center_y()
+            .gap(6.0)
+            .radius(7.0)
+            .cursor(Cursor::Pointer)
+            .fill(if is_active {
+                p.bg_raised
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(p.bg_hover)
+            .border(
+                1.0,
+                if is_active || hc {
+                    p.border
                 } else {
                     Color::TRANSPARENT
-                })
-                .hover(p.bg_hover)
-                .border(
-                    1.0,
-                    if is_active {
-                        p.border
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .on_press(move |s: &mut S, tx: &mut Tx| on_activate(s, idx, tx))
+                },
+            )
+            .on_press(move |s: &mut S, tx: &mut Tx| on_activate(s, idx, tx))
+            .on_middle_press(move |s: &mut S, tx: &mut Tx| on_mid_close(s, idx, tx))
+            .on_secondary_press(move |s: &mut S, press, tx| {
+                on_tab_menu(s, idx, press.x, press.y, tx);
+            });
+
+        if has_inactive_handoff {
+            tab_el = tab_el.child(
+                el().key(format!("preview-tab-handoff-dot-{idx}"))
+                    .size(6.0, 6.0)
+                    .shrink_by(0.0)
+                    .radius(3.0)
+                    .fill(p.yellow)
+                    .a11y_hidden(),
+            );
+        } else if is_tab_loading {
+            tab_el = tab_el.child(
+                text("◌")
+                    .key(format!("preview-tab-loading-{idx}"))
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(p.accent)
+                    .shrink_by(0.0)
+                    .a11y_hidden(),
+            );
+        }
+
+        if is_tab_private {
+            tab_el = tab_el.child(
+                el().key(format!("preview-tab-private-badge-{idx}"))
+                    .h(15.0)
+                    .px(5.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(p.accent.alpha(0.16))
+                    .border(1.0, p.accent.alpha(0.45))
+                    .child(
+                        text("Private")
+                            .font(TextStyle::new(9.5, 600.0))
+                            .color(p.accent)
+                            .a11y_hidden(),
+                    ),
+            );
+        }
+
+        tabs_row = tabs_row.child(
+            tab_el
                 .child(
                     text(label)
                         .font(mono)
                         .color(if is_active { p.text } else { p.text_dim })
+                        .min_w(0.0)
+                        .truncate()
                         .a11y_hidden(),
                 )
                 .child(
                     el().key(format!("preview-tab-close-{idx}"))
                         .role("button")
                         .label("Close preview")
+                        .help("Close tab")
                         .focusable(true)
                         .size(16.0, 16.0)
+                        .shrink_by(0.0)
                         .center()
                         .radius(4.0)
                         .cursor(Cursor::Pointer)
@@ -302,6 +619,7 @@ pub fn web_preview_pane<S: 'static>(
     let on_switch_ed = hooks.on_switch_to_editor.clone();
     let on_min = hooks.on_minimize.clone();
     let tabs_scroll = row()
+        .key("preview-tabs-scroll")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -319,57 +637,80 @@ pub fn web_preview_pane<S: 'static>(
         .gap(8.0)
         .fill(p.bg_panel)
         .child(tabs_scroll)
-        .child(idle_btn(
+        .child(push_btn(
             "preview-new-tab",
             "+",
             "New preview tab",
+            false,
+            hc,
             p,
             Rc::new(move |s: &mut S, tx: &mut Tx| on_new(s, "http://localhost:3000", tx)),
         ))
-        .child(idle_btn(
+        .child(push_btn(
             "preview-switch-editor",
             "Editor",
             "Switch to code editor",
+            false,
+            hc,
             p,
             on_switch_ed,
         ))
-        .child(idle_btn(
+        .child(push_btn(
             "preview-minimize",
             "–",
             "Minimize preview",
+            false,
+            hc,
             p,
             on_min,
         ));
 
-    // 2. Navigation & inspector toolbar (36px)
+    // 2. Navigation & inspector toolbar (36px, scrollable horizontally so buttons never clip)
     let can_back = active.is_some_and(|s| s.state.can_go_back);
     let can_forward = active.is_some_and(|s| s.state.can_go_forward);
     let has_active = active.is_some();
+    let is_loading = active.is_some_and(|s| s.state.loading);
     let is_inspect = active.is_some_and(|s| s.state.inspect);
-    let is_persistent = active.is_some_and(|s| s.state.persistent);
+    let is_private = active.is_some_and(|s| s.state.private);
     let error_count = active.map_or(0, |s| s.errors.len());
     let viewport_text = active.map_or_else(
         || "Desktop".to_string(),
         |s| s.state.viewport.label().to_string(),
     );
     let is_https = active.is_some_and(|s| s.state.url.starts_with("https://"));
+    let confirm_clear = active_id.is_some() && props.confirm_clear_site == active_id;
     let get_url_mut = hooks.get_url_mut.clone();
     let on_nav = hooks.on_navigate.clone();
+    let on_focus_url = hooks.on_focus_pane.clone();
+    let on_focus_url_edit = hooks.on_focus_pane.clone();
+    let on_focus_toolbar = hooks.on_focus_pane.clone();
 
     let url_box = row()
         .grow(1.0)
-        .min_w(72.0)
+        .min_w(80.0)
         .h(26.0)
         .px(8.0)
         .center_y()
         .gap(6.0)
         .radius(6.0)
         .fill(p.bg)
-        .border(1.0, p.border)
+        .border(
+            1.0,
+            if props.url_edit.focused {
+                p.accent
+            } else {
+                p.border
+            },
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            on_focus_url(s, tx);
+            tx.focus("preview-url-input", false);
+        })
         .child(
             text(if is_https { "●" } else { "○" })
                 .font(TextStyle::new(10.0, 600.0))
                 .color(if is_https { p.green } else { p.text_dim })
+                .shrink_by(0.0)
                 .a11y_hidden(),
         )
         .child(
@@ -383,6 +724,7 @@ pub fn web_preview_pane<S: 'static>(
                 .color(p.text)
                 .placeholder("http://localhost:3000 or https://...", p.text_dim)
                 .on_edit(move |s: &mut S| get_url_mut(s))
+                .on_input_change(move |s: &mut S, tx: &mut Tx| on_focus_url_edit(s, tx))
                 .on_submit(move |s: &mut S, tx: &mut Tx| on_nav(s, tx)),
         );
 
@@ -395,82 +737,151 @@ pub fn web_preview_pane<S: 'static>(
     let toolbar = row()
         .key("preview-toolbar")
         .w_full()
-        .h(36.0)
+        .h(34.0)
         .px(8.0)
         .center_y()
         .gap(4.0)
         .fill(p.bg)
-        .scroll(ScrollSpec::default())
-        .child(toolbar_btn(
+        .on_press(move |s: &mut S, tx: &mut Tx| on_focus_toolbar(s, tx))
+        .child(push_btn(
             "preview-back",
             "←",
             "Back",
-            false,
             !can_back,
+            hc,
             p,
             hooks.on_back.clone(),
         ))
-        .child(toolbar_btn(
+        .child(push_btn(
             "preview-forward",
             "→",
             "Forward",
-            false,
             !can_forward,
+            hc,
             p,
             hooks.on_forward.clone(),
         ))
-        .child(toolbar_btn(
-            "preview-reload",
-            "↻",
-            "Reload preview",
-            false,
-            !has_active,
-            p,
-            hooks.on_reload.clone(),
-        ))
-        .child(url_box)
-        .child(toolbar_btn(
+        .child(if is_loading {
+            push_btn(
+                "preview-reload",
+                "✕",
+                "Stop loading (Esc)",
+                !has_active,
+                hc,
+                p,
+                hooks.on_stop_loading.clone(),
+            )
+        } else {
+            push_btn(
+                "preview-reload",
+                "↻",
+                "Reload preview",
+                !has_active,
+                hc,
+                p,
+                hooks.on_reload.clone(),
+            )
+        })
+        .child(url_box);
+
+    let actions_bar = row()
+        .key("preview-actions-bar")
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .center_y()
+        .gap(4.0)
+        .fill(p.bg)
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .child(push_btn(
             "preview-viewport",
             &viewport_text,
-            "Cycle viewport preset",
-            false,
+            "Cycle viewport preset (Desktop / Tablet / Mobile)",
             !has_active,
+            hc,
             p,
             hooks.on_cycle_viewport.clone(),
         ))
-        .child(toolbar_btn(
+        .child(toggle_btn(
             "preview-inspect",
             "⌖",
             "Toggle element inspector",
+            if is_inspect {
+                "Stop inspecting (Esc)"
+            } else {
+                "Inspect element or drag a region"
+            },
             is_inspect,
             !has_active,
+            hc,
             p,
             hooks.on_toggle_inspect.clone(),
         ))
-        .child(toolbar_btn(
+        .child(preview_btn(
             "preview-errors-toggle",
             &err_label,
-            "Toggle preview errors",
-            props.errors_open || error_count > 0,
+            "Toggle preview console and errors drawer",
+            "Toggle Errors / Console / Network drawer",
+            if error_count > 0 && !props.errors_open {
+                BtnTone::Danger
+            } else if props.errors_open {
+                BtnTone::Active
+            } else {
+                BtnTone::Neutral
+            },
+            Some(props.errors_open),
             !has_active,
+            hc,
             p,
             hooks.on_toggle_errors.clone(),
         ))
-        .child(toolbar_btn(
-            "preview-persistent",
-            "Cookies",
-            "Keep cookies and session across reloads",
-            is_persistent,
+        .child(toggle_btn(
+            "preview-private",
+            "Private",
+            if is_private {
+                "Private tab active (isolated cookies)"
+            } else {
+                "Switch tab to private session"
+            },
+            if is_private {
+                "Private tab active (isolated cookies) — click to use shared browser profile"
+            } else {
+                "Switch tab to private session (no shared cookies)"
+            },
+            is_private,
             !has_active,
+            hc,
             p,
-            hooks.on_toggle_persistent.clone(),
+            hooks.on_toggle_private.clone(),
         ))
-        .child(toolbar_btn(
+        .child(preview_btn(
             "preview-clear-session",
-            "Reset",
-            "Clear cookies and session storage",
-            false,
+            if confirm_clear {
+                "Confirm clear"
+            } else {
+                "Clear site"
+            },
+            if is_private {
+                "Clear this private tab's cookies and storage"
+            } else {
+                "Clear cookies and storage for this site"
+            },
+            if confirm_clear {
+                "Click again to confirm clearing cookies and storage"
+            } else if is_private {
+                "Clear this private tab's cookies and storage"
+            } else {
+                "Clear cookies and storage for this site only"
+            },
+            if confirm_clear {
+                BtnTone::Danger
+            } else {
+                BtnTone::Neutral
+            },
+            None,
             !has_active,
+            hc,
             p,
             hooks.on_clear_session.clone(),
         ));
@@ -488,6 +899,7 @@ pub fn web_preview_pane<S: 'static>(
         .child(header)
         .child(el().w_full().h(1.0).fill(p.border))
         .child(toolbar)
+        .child(actions_bar)
         .child(el().w_full().h(1.0).fill(p.border));
 
     // 3. Human handoff bar
@@ -503,72 +915,267 @@ pub fn web_preview_pane<S: 'static>(
                     .w_full()
                     .px(10.0)
                     .py(7.0)
-                    .center_y()
+                    .items_start()
                     .gap(8.0)
                     .fill(p.yellow.alpha(0.10))
-                    .child(el().size(7.0, 7.0).radius(3.5).fill(p.yellow))
+                    .child(
+                        el().mt(5.0)
+                            .size(7.0, 7.0)
+                            .shrink_by(0.0)
+                            .radius(3.5)
+                            .fill(p.yellow),
+                    )
                     .child(
                         text(handoff.reason.clone())
                             .font(TextStyle::new(11.5, 500.0))
                             .color(p.text)
                             .grow(1.0)
                             .min_w(0.0)
-                            .truncate(),
+                            .wrap_anywhere(),
                     )
-                    .child(toolbar_btn(
-                        "preview-handoff-continue",
-                        "Continue",
-                        "Continue after manual handoff",
-                        true,
-                        false,
-                        p,
-                        Rc::new(move |s: &mut S, tx: &mut Tx| {
-                            on_cont(s, HandoffDecision::Continue, tx)
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "preview-handoff-cancel",
-                        "Cancel",
-                        "Cancel manual handoff",
-                        false,
-                        false,
-                        p,
-                        Rc::new(move |s: &mut S, tx: &mut Tx| {
-                            on_cancel(s, HandoffDecision::Cancel, tx)
-                        }),
-                    )),
+                    .child(
+                        row()
+                            .shrink_by(0.0)
+                            .center_y()
+                            .gap(6.0)
+                            .child(preview_btn(
+                                "preview-handoff-continue",
+                                "Continue",
+                                "Continue after manual handoff",
+                                "Continue after manual handoff",
+                                BtnTone::Primary,
+                                None,
+                                false,
+                                hc,
+                                p,
+                                Rc::new(move |s: &mut S, tx: &mut Tx| {
+                                    on_cont(s, HandoffDecision::Continue, tx)
+                                }),
+                            ))
+                            .child(push_btn(
+                                "preview-handoff-cancel",
+                                "Cancel",
+                                "Cancel manual handoff",
+                                false,
+                                hc,
+                                p,
+                                Rc::new(move |s: &mut S, tx: &mut Tx| {
+                                    on_cancel(s, HandoffDecision::Cancel, tx)
+                                }),
+                            )),
+                    ),
             )
             .child(el().w_full().h(1.0).fill(p.yellow.alpha(0.45)));
     }
 
-    // 4. Errors drawer
+    // 4. Tabbed DevTools-lite drawer (Errors / Console / Network)
     if let Some(session) = active
         && props.errors_open
     {
+        let raw_lines: &[String] = match props.drawer_tab {
+            PreviewDrawerTab::Errors => &session.errors,
+            PreviewDrawerTab::Console => &session.console_logs,
+            PreviewDrawerTab::Network => &session.network_logs,
+        };
+        let query = props.drawer_filter.text.trim().to_ascii_lowercase();
+        let filtered: Vec<(usize, &String)> = raw_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| query.is_empty() || line.to_ascii_lowercase().contains(&query))
+            .collect();
+
+        let on_sel_tab = hooks.on_select_drawer_tab.clone();
+        let get_filter_mut = hooks.get_drawer_filter_mut.clone();
+        let on_copy_all = hooks.on_copy_all_logs.clone();
+        let on_clear_errs = hooks.on_clear_errors.clone();
+
+        let drawer_header = row()
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .child(drawer_tab_btn(
+                "preview-drawer-tab-errors",
+                format!("Errors ({})", session.errors.len()),
+                PreviewDrawerTab::Errors,
+                props.drawer_tab == PreviewDrawerTab::Errors,
+                hc,
+                p,
+                on_sel_tab.clone(),
+            ))
+            .child(drawer_tab_btn(
+                "preview-drawer-tab-console",
+                format!("Console ({})", session.console_logs.len()),
+                PreviewDrawerTab::Console,
+                props.drawer_tab == PreviewDrawerTab::Console,
+                hc,
+                p,
+                on_sel_tab.clone(),
+            ))
+            .child(drawer_tab_btn(
+                "preview-drawer-tab-network",
+                format!("Network ({})", session.network_logs.len()),
+                PreviewDrawerTab::Network,
+                props.drawer_tab == PreviewDrawerTab::Network,
+                hc,
+                p,
+                on_sel_tab,
+            ))
+            .child(
+                text_input(props.drawer_filter, TextStyle::new(11.0, 400.0))
+                    .key("preview-drawer-filter")
+                    .label("Filter preview logs")
+                    .single_line()
+                    .align_y(Align::Center)
+                    .grow(1.0)
+                    .min_w(80.0)
+                    .h(22.0)
+                    .px(7.0)
+                    .radius(5.0)
+                    .fill(p.bg)
+                    .border(
+                        1.0,
+                        if props.drawer_filter.focused {
+                            p.accent
+                        } else {
+                            p.border
+                        },
+                    )
+                    .color(p.text)
+                    .placeholder("Filter...", p.text_dim)
+                    .on_edit(move |s: &mut S| get_filter_mut(s))
+                    .on_input_change({
+                        let on_focus = hooks.on_focus_pane.clone();
+                        move |s: &mut S, tx: &mut Tx| on_focus(s, tx)
+                    }),
+            )
+            .child(push_btn(
+                "preview-drawer-copy-all",
+                "Copy all",
+                "Copy visible log lines",
+                filtered.is_empty(),
+                hc,
+                p,
+                on_copy_all,
+            ));
+
         let mut list = col()
             .w_full()
-            .gap(4.0)
-            .max_h(110.0)
+            .gap(3.0)
+            .max_h(130.0)
             .scroll(ScrollSpec::default());
-        if session.errors.is_empty() {
-            list = list.child(
-                text("No preview errors captured.")
-                    .font(type_::LABEL)
-                    .color(p.text_dim),
-            );
+        if filtered.is_empty() {
+            let empty_msg = if !raw_lines.is_empty() {
+                "No log lines match the current filter."
+            } else {
+                match props.drawer_tab {
+                    PreviewDrawerTab::Errors => "No preview errors captured.",
+                    PreviewDrawerTab::Console => "No console output captured.",
+                    PreviewDrawerTab::Network => "No network entries captured.",
+                }
+            };
+            list = list.child(text(empty_msg).font(type_::LABEL).color(p.text_dim));
         } else {
-            for err in &session.errors {
+            for (orig_idx, line) in filtered {
+                let expanded = props.expanded_log == Some(orig_idx);
+                let on_expand = hooks.on_toggle_expand_log.clone();
+                let on_copy = hooks.on_copy_log_line.clone();
+                let line_copy = line.clone();
+                let line_color = log_line_color(props.drawer_tab, line, p);
+                let mut line_text = text(line.clone())
+                    .font(TextStyle::new(11.0, 400.0).mono())
+                    .color(line_color)
+                    .grow(1.0)
+                    .min_w(0.0);
+                if expanded {
+                    line_text = line_text.wrap_anywhere();
+                } else {
+                    line_text = line_text.truncate();
+                }
                 list = list.child(
-                    text(err.clone())
-                        .font(TextStyle::new(11.0, 400.0).mono())
-                        .color(p.yellow)
-                        .truncate(),
+                    row()
+                        .key(format!("preview-log-row-{orig_idx}"))
+                        .w_full()
+                        .px(6.0)
+                        .py(3.0)
+                        .items_start()
+                        .gap(6.0)
+                        .radius(4.0)
+                        .fill(if expanded {
+                            p.bg_raised
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover(p.bg_hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut S, tx: &mut Tx| on_expand(s, orig_idx, tx))
+                        .child(line_text)
+                        .child(
+                            el().key(format!("preview-log-copy-{orig_idx}"))
+                                .role("button")
+                                .label("Copy log line")
+                                .help("Copy line")
+                                .focusable(true)
+                                .h(18.0)
+                                .px(5.0)
+                                .shrink_by(0.0)
+                                .center()
+                                .radius(4.0)
+                                .cursor(Cursor::Pointer)
+                                .hover(p.bg)
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
+                                    on_copy(s, &line_copy, tx);
+                                })
+                                .child(
+                                    text("Copy")
+                                        .font(TextStyle::new(9.5, 500.0))
+                                        .color(p.text_dim)
+                                        .a11y_hidden(),
+                                ),
+                        ),
                 );
             }
         }
+
         let get_err_note = hooks.get_errors_note_mut.clone();
         let on_send_errs = hooks.on_send_errors.clone();
-        let on_clear_errs = hooks.on_clear_errors.clone();
+
+        let mut footer = row().w_full().center_y().gap(6.0);
+        if props.drawer_tab == PreviewDrawerTab::Errors {
+            footer = footer
+                .child(note_input(
+                    "preview-errors-note",
+                    "Error note for terminal",
+                    "Optional note before sending errors...",
+                    props.errors_note_edit,
+                    p,
+                    get_err_note,
+                    on_send_errs.clone(),
+                    hooks.on_focus_pane.clone(),
+                ))
+                .child(preview_btn(
+                    "preview-send-errors",
+                    "Send to terminal",
+                    "Send preview errors to terminal",
+                    "Send preview errors to terminal",
+                    BtnTone::Primary,
+                    None,
+                    session.errors.is_empty(),
+                    hc,
+                    p,
+                    on_send_errs,
+                ));
+        }
+        footer = footer.child(push_btn(
+            "preview-clear-errors",
+            "Clear",
+            "Clear active log tab",
+            raw_lines.is_empty(),
+            hc,
+            p,
+            on_clear_errs,
+        ));
 
         pane = pane
             .child(
@@ -578,40 +1185,9 @@ pub fn web_preview_pane<S: 'static>(
                     .padding(10.0)
                     .gap(8.0)
                     .fill(p.bg_panel)
+                    .child(drawer_header)
                     .child(list)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(6.0)
-                            .child(note_input(
-                                "preview-errors-note",
-                                "Error note for terminal",
-                                "Optional note before sending errors...",
-                                props.errors_note_edit,
-                                p,
-                                get_err_note,
-                                on_send_errs.clone(),
-                            ))
-                            .child(toolbar_btn(
-                                "preview-send-errors",
-                                "Send to terminal",
-                                "Send preview errors to terminal",
-                                true,
-                                session.errors.is_empty(),
-                                p,
-                                on_send_errs,
-                            ))
-                            .child(toolbar_btn(
-                                "preview-clear-errors",
-                                "Clear",
-                                "Clear preview errors",
-                                false,
-                                session.errors.is_empty(),
-                                p,
-                                on_clear_errs,
-                            )),
-                    ),
+                    .child(footer),
             )
             .child(el().w_full().h(1.0).fill(p.border));
     }
@@ -620,10 +1196,17 @@ pub fn web_preview_pane<S: 'static>(
     if let Some(session) = active
         && let Some(picked) = &session.picked
     {
-        let summary = format!(
-            "<{}> {} ({}×{})",
-            picked.tag, picked.selector, picked.rect.width, picked.rect.height
-        );
+        let summary = if picked.kind == PickKind::Region {
+            format!(
+                "Region {}×{} at ({}, {})",
+                picked.rect.width, picked.rect.height, picked.rect.x, picked.rect.y
+            )
+        } else {
+            format!(
+                "<{}> {} ({}×{})",
+                picked.tag, picked.selector, picked.rect.width, picked.rect.height
+            )
+        };
         let get_note = hooks.get_note_mut.clone();
         let on_send = hooks.on_send_selection.clone();
         let on_dismiss = hooks.on_dismiss_selection.clone();
@@ -651,7 +1234,7 @@ pub fn web_preview_pane<S: 'static>(
                                     .min_w(0.0)
                                     .truncate(),
                             )
-                            .child(toolbar_btn(
+                            .child(toggle_btn(
                                 "preview-include-errors",
                                 if props.include_errors {
                                     "+ Errors"
@@ -659,17 +1242,19 @@ pub fn web_preview_pane<S: 'static>(
                                     "No errors"
                                 },
                                 "Include recent errors with selection",
+                                "Include recent errors with selection",
                                 props.include_errors,
                                 false,
+                                hc,
                                 p,
                                 on_toggle_inc,
                             ))
-                            .child(toolbar_btn(
+                            .child(push_btn(
                                 "preview-dismiss-selection",
                                 "×",
                                 "Dismiss picked element",
                                 false,
-                                false,
+                                hc,
                                 p,
                                 on_dismiss,
                             )),
@@ -687,13 +1272,17 @@ pub fn web_preview_pane<S: 'static>(
                                 p,
                                 get_note,
                                 on_send.clone(),
+                                hooks.on_focus_pane.clone(),
                             ))
-                            .child(toolbar_btn(
+                            .child(preview_btn(
                                 "preview-send-selection",
                                 "Send to terminal",
                                 "Send selection draft to terminal",
-                                true,
+                                "Send selection draft to terminal",
+                                BtnTone::Primary,
+                                None,
                                 false,
+                                hc,
                                 p,
                                 on_send,
                             )),
@@ -702,180 +1291,307 @@ pub fn web_preview_pane<S: 'static>(
             .child(el().w_full().h(1.0).fill(p.border));
     }
 
-    // 6. Live viewport surface or empty state
-    let stage = if let Some(session) = active {
-        let is_desktop =
-            session.state.viewport == selt_shared::web_preview::WebPreviewViewport::Desktop;
-        let (vw, vh) = props.logical_viewport_size(session);
+    // 6. Live viewport surface or empty state (with on_layout_tx captured on stage even before open)
+    let on_stage_layout = hooks.on_canvas_layout.clone();
+    let is_desktop = active.is_none_or(|s| s.state.viewport == WebPreviewViewport::Desktop);
+    let stage_pad = if is_desktop { 0.0 } else { 8.0 };
+
+    let mut stage = el()
+        .key("preview-stage")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(stage_pad)
+        .center()
+        .fill(p.bg)
+        .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx: &mut Tx| {
+            let w = (rect[2] - stage_pad * 2.0).max(0.0);
+            let h = (rect[3] - stage_pad * 2.0).max(0.0);
+            on_stage_layout(s, [w, h], tx.scale(), tx);
+        });
+
+    if let Some(session) = active {
+        let (vw, vh) = props
+            .previews
+            .logical_viewport_size(&session.state.preview_id);
         let (fw, fh) = session
             .frame
             .as_ref()
             .map_or((vw, vh), |f| (f.width, f.height));
         if let Some(pixels) = props.pixels.get(&session.state.preview_id) {
             let on_pointer = hooks.on_canvas_pointer.clone();
+            let on_drag_cancel = hooks.on_canvas_drag_cancel.clone();
             let on_key = hooks.on_canvas_key.clone();
             let on_menu = hooks.on_canvas_context_menu.clone();
             let on_wheel = hooks.on_canvas_wheel.clone();
             let on_hover_move = hooks.on_canvas_hover.clone();
             let on_hover_leave = hooks.on_canvas_hover.clone();
-            let on_canvas_layout = hooks.on_canvas_layout.clone();
-            let [cw, ch] = props.canvas_span();
-            el().key("preview-stage")
+            let [cw, ch] = props.previews.canvas_span();
+            let canvas_cursor = if session.state.inspect {
+                Cursor::Crosshair
+            } else {
+                preview_cursor_to_rune(session.state.cursor)
+            };
+            let mut canvas = el()
+                .key("preview-canvas")
+                .focusable(true)
+                .focus_on_press()
+                .cursor(canvas_cursor)
                 .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .padding(if is_desktop { 0.0 } else { 8.0 })
-                .center()
-                .fill(p.bg)
-                .child({
-                    let mut canvas = el()
-                        .key("preview-canvas")
-                        .focusable(true)
-                        .focus_on_press()
-                        .cursor(if session.state.inspect {
-                            Cursor::Crosshair
-                        } else {
-                            Cursor::Default
-                        })
-                        .w_full()
-                        .h_full()
-                        .radius(if is_desktop { 0.0 } else { 6.0 })
-                        .clip_rounded(if is_desktop { 0.0 } else { 6.0 })
-                        .border(
-                            if is_desktop && !session.state.inspect {
-                                0.0
-                            } else {
-                                1.0
-                            },
-                            if session.state.inspect {
-                                p.accent
-                            } else {
-                                p.border
-                            },
-                        )
-                        .pixels_fit(pixels, SurfaceFit::Fit)
-                        .on_drag(move |s: &mut S, drag, tx| {
-                            if drag.cancelled() {
-                                return;
-                            }
-                            let phase = match drag.phase {
-                                Phase::Down => PreviewPointerPhase::Down,
-                                Phase::Move => PreviewPointerPhase::Move,
-                                Phase::Up => PreviewPointerPhase::Up,
-                            };
-                            if let Some((vx, vy)) = map_canvas_point(
-                                [drag.w, drag.h],
-                                (fw, fh),
-                                (vw, vh),
-                                [drag.x, drag.y],
-                            ) {
-                                on_pointer(s, phase, vx, vy, drag.clicks, tx);
-                            }
-                        })
-                        .on_pointer_move_local(move |s: &mut S, ev, tx| {
-                            if ev.pressing {
-                                return;
-                            }
-                            if let Some(pt) =
-                                map_canvas_point([ev.w, ev.h], (fw, fh), (vw, vh), [ev.x, ev.y])
-                            {
-                                on_hover_move(s, Some(pt), tx);
-                            }
-                        })
-                        .on_hover_change(move |s: &mut S, over, tx| {
-                            if !over {
-                                on_hover_leave(s, None, tx);
-                            }
-                        })
-                        .on_key(move |s: &mut S, ev, tx| on_key(s, ev, tx))
-                        .on_secondary_press(move |s: &mut S, press, tx| {
-                            on_menu(s, press.x, press.y, tx);
-                        })
-                        .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx: &mut Tx| {
-                            let scale = tx.scale();
-                            on_canvas_layout(s, [rect[2], rect[3]], scale, tx);
-                        })
-                        .on_wheel(move |s: &mut S, ev, tx| {
-                            let pos = map_canvas_point([cw, ch], (fw, fh), (vw, vh), [ev.x, ev.y]);
-                            on_wheel(s, ev.dx, ev.dy, pos, tx);
-                            true
-                        });
-                    if session.state.inspect
-                        && let Some((x0, y0, x1, y1)) = props.inspect_drag
-                    {
-                        let (scale_x, scale_y, pad_x, pad_y) = {
-                            let sx = cw / (vw as f32).max(1.0);
-                            let sy = ch / (vh as f32).max(1.0);
-                            let fit = sx.min(sy).max(0.01);
-                            let dw = (vw as f32) * fit;
-                            let dh = (vh as f32) * fit;
-                            (
-                                fit,
-                                fit,
-                                ((cw - dw) * 0.5).max(0.0),
-                                ((ch - dh) * 0.5).max(0.0),
-                            )
-                        };
-                        let rx = pad_x + (x0.min(x1).max(0) as f32) * scale_x;
-                        let ry = pad_y + (y0.min(y1).max(0) as f32) * scale_y;
-                        let rw = ((x1 - x0).unsigned_abs().max(2) as f32) * scale_x;
-                        let rh = ((y1 - y0).unsigned_abs().max(2) as f32) * scale_y;
-                        canvas = canvas.child(
-                            el().key("preview-inspect-highlight")
-                                .absolute(rx, ry)
-                                .size(rw, rh)
-                                .fill(p.accent.alpha(0.18))
-                                .border(1.5, p.accent),
+                .h_full()
+                .radius(if is_desktop { 0.0 } else { 6.0 })
+                .clip_rounded(if is_desktop { 0.0 } else { 6.0 })
+                .border(
+                    if is_desktop && !session.state.inspect && !hc {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                    if session.state.inspect {
+                        p.accent
+                    } else {
+                        p.border
+                    },
+                )
+                .pixels_fit(pixels, SurfaceFit::Fit)
+                .on_drag(move |s: &mut S, drag, tx| {
+                    if drag.cancelled() {
+                        on_drag_cancel(s, tx);
+                        return;
+                    }
+                    let (phase, clamped, mods) = match drag.phase {
+                        Phase::Down => (
+                            PreviewPointerPhase::Down,
+                            false,
+                            mods_to_preview_bits(drag.press_mods()),
+                        ),
+                        Phase::Move => (
+                            PreviewPointerPhase::Move,
+                            true,
+                            mods_to_preview_bits(tx.mods()),
+                        ),
+                        Phase::Up => (
+                            PreviewPointerPhase::Up,
+                            true,
+                            mods_to_preview_bits(tx.mods()),
+                        ),
+                    };
+                    if let Some((vx, vy)) = map_canvas_point(
+                        [drag.w, drag.h],
+                        (fw, fh),
+                        (vw, vh),
+                        [drag.x, drag.y],
+                        tx.scale(),
+                        clamped,
+                    ) {
+                        on_pointer(
+                            s,
+                            phase,
+                            vx,
+                            vy,
+                            drag.clicks,
+                            PreviewMouseButton::Left,
+                            mods,
+                            tx,
                         );
                     }
-                    canvas
                 })
+                .on_pointer_move_local(move |s: &mut S, ev, tx| {
+                    if ev.pressing {
+                        return;
+                    }
+                    let mods = mods_to_preview_bits(tx.mods());
+                    if let Some(pt) = map_canvas_point(
+                        [ev.w, ev.h],
+                        (fw, fh),
+                        (vw, vh),
+                        [ev.x, ev.y],
+                        tx.scale(),
+                        false,
+                    ) {
+                        on_hover_move(s, Some(pt), mods, tx);
+                    }
+                })
+                .on_hover_change(move |s: &mut S, over, tx| {
+                    if !over {
+                        on_hover_leave(s, None, mods_to_preview_bits(tx.mods()), tx);
+                    }
+                })
+                .on_key(move |s: &mut S, ev, tx| on_key(s, ev, tx))
+                .on_secondary_press(move |s: &mut S, press, tx| {
+                    on_menu(s, press.x, press.y, tx);
+                })
+                .on_wheel(move |s: &mut S, ev, tx| {
+                    tx.live_only();
+                    let mods = mods_to_preview_bits(ev.mods);
+                    on_wheel(
+                        s,
+                        ev.dx,
+                        ev.dy,
+                        [ev.x, ev.y],
+                        (fw, fh),
+                        (vw, vh),
+                        tx.scale(),
+                        mods,
+                        tx,
+                    );
+                    true
+                });
+
+            if session.state.inspect
+                && let Some((x0, y0, x1, y1)) = props.inspect_drag
+            {
+                let (rx, ry, rw, rh) = viewport_rect_to_canvas(
+                    cw,
+                    ch,
+                    vw,
+                    vh,
+                    x0.min(x1),
+                    y0.min(y1),
+                    (x1 - x0).unsigned_abs(),
+                    (y1 - y0).unsigned_abs(),
+                );
+                canvas = canvas.child(
+                    el().key("preview-inspect-highlight")
+                        .absolute(rx, ry)
+                        .size(rw, rh)
+                        .fill(p.accent.alpha(0.18))
+                        .border(1.5, p.accent),
+                );
+            } else if let Some(picked) = &session.picked {
+                let (rx, ry, rw, rh) = viewport_rect_to_canvas(
+                    cw,
+                    ch,
+                    vw,
+                    vh,
+                    picked.rect.x,
+                    picked.rect.y,
+                    picked.rect.width,
+                    picked.rect.height,
+                );
+                canvas = canvas.child(
+                    el().key("preview-picked-highlight")
+                        .absolute(rx, ry)
+                        .size(rw, rh)
+                        .fill(p.accent.alpha(0.12))
+                        .border(1.5, p.accent),
+                );
+            }
+            stage = stage.child(canvas);
         } else {
-            el().w_full().grow(1.0).center().child(
+            stage = stage.child(
                 text("Loading Web Preview...")
                     .font(type_::LABEL)
                     .color(p.text_dim),
-            )
+            );
+        }
+
+        // Loading progress bar (thin 2px accent bar at top of stage)
+        let progress = session.state.loading_progress;
+        if session.state.loading || progress.is_some_and(|pct| pct > 0 && pct < 100) {
+            let frac = progress.map_or(0.25, |pct| (pct.clamp(5, 100) as f32) / 100.0);
+            stage = stage.child(
+                row()
+                    .key("preview-loading-bar")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h(2.0)
+                    .fill(p.border.alpha(0.3))
+                    .child(el().h_full().grow(frac).fill(p.accent))
+                    .child(el().h_full().grow((1.0 - frac).max(0.0))),
+            );
+        }
+
+        // Sidecar crash / page load-error overlay cards
+        if props.previews.sidecar_crashed() {
+            let msg = props.previews.sidecar_crash_message().unwrap_or(
+                "The preview engine stopped unexpectedly. Restart it to reload this tab.",
+            );
+            let cta = preview_btn(
+                "preview-restart-sidecar",
+                "Restart Preview Engine",
+                "Restart preview engine",
+                "Restart the isolated browser preview engine",
+                BtnTone::Primary,
+                None,
+                false,
+                hc,
+                p,
+                hooks.on_restart_sidecar.clone(),
+            );
+            stage = stage.child(overlay_card(
+                "preview-crash-card",
+                "Preview engine stopped",
+                msg,
+                p.red,
+                cta,
+                p,
+            ));
+        } else if let Some(err) = &session.state.last_load_error {
+            let cta = preview_btn(
+                "preview-retry-load",
+                "Retry",
+                "Retry loading page",
+                "Reload this page",
+                BtnTone::Primary,
+                None,
+                false,
+                hc,
+                p,
+                hooks.on_reload.clone(),
+            );
+            stage = stage.child(overlay_card(
+                "preview-error-card",
+                "Page failed to load",
+                err,
+                p.yellow,
+                cta,
+                p,
+            ));
         }
     } else {
         let on_3000 = hooks.on_new_tab.clone();
         let on_5173 = hooks.on_new_tab.clone();
-        col()
-            .key("preview-empty")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(10.0)
-            .child(text("Web Preview").font(type_::TITLE).color(p.text))
-            .child(
-                text("Isolated localhost & HTTPS preview.")
-                    .font(type_::LABEL)
-                    .color(p.text_dim),
-            )
-            .child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .child(idle_btn(
-                        "preview-quick-3000",
-                        "localhost:3000",
-                        "Open localhost:3000",
-                        p,
-                        Rc::new(move |s: &mut S, tx: &mut Tx| {
-                            on_3000(s, "http://localhost:3000", tx)
-                        }),
-                    ))
-                    .child(idle_btn(
-                        "preview-quick-5173",
-                        "localhost:5173",
-                        "Open localhost:5173",
-                        p,
-                        Rc::new(move |s: &mut S, tx: &mut Tx| {
-                            on_5173(s, "http://localhost:5173", tx)
-                        }),
-                    )),
-            )
-    };
+        stage = stage.child(
+            col()
+                .key("preview-empty")
+                .center()
+                .gap(10.0)
+                .child(text("Web Preview").font(type_::TITLE).color(p.text))
+                .child(
+                    text("Isolated localhost & HTTPS preview.")
+                        .font(type_::LABEL)
+                        .color(p.text_dim),
+                )
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(push_btn(
+                            "preview-quick-3000",
+                            "localhost:3000",
+                            "Open localhost:3000",
+                            false,
+                            hc,
+                            p,
+                            Rc::new(move |s: &mut S, tx: &mut Tx| {
+                                on_3000(s, "http://localhost:3000", tx)
+                            }),
+                        ))
+                        .child(push_btn(
+                            "preview-quick-5173",
+                            "localhost:5173",
+                            "Open localhost:5173",
+                            false,
+                            hc,
+                            p,
+                            Rc::new(move |s: &mut S, tx: &mut Tx| {
+                                on_5173(s, "http://localhost:5173", tx)
+                            }),
+                        )),
+                ),
+        );
+    }
 
     pane.child(stage)
 }

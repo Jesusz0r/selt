@@ -24,8 +24,10 @@ impl AppState {
             return;
         }
         let Some(root) = self.active_root() else {
-            self.status_message =
-                Some("Open a Git project folder before starting a challenge".into());
+            self.push_toast(
+                ToastTone::Warning,
+                "Open a Git project folder before starting a challenge",
+            );
             return;
         };
         let prompt = self.worldlines_ui.challenge_input.text.trim().to_string();
@@ -35,7 +37,6 @@ impl AppState {
             let (tx, rx) = mpsc::channel();
             self.worldlines_ui.busy_op = Some("Starting A/B challenge…".into());
             self.worldlines_ui.bg_op_rx = Some(rx);
-            self.status_message = Some("Starting A/B challenge…".into());
             std::thread::spawn(move || {
                 let mut mgr = WorldlineManager::new(ddir);
                 let result = mgr.start_challenge(&root, &prompt, active_session.as_deref(), None);
@@ -89,16 +90,9 @@ impl AppState {
                     }
                 }
                 self.open_worldlines_panel();
-                if launched > 0 {
-                    self.status_message = Some(format!(
-                        "Started A/B challenge {} · launched {launched} candidate agent(s)",
-                        cmp.id
-                    ));
-                } else {
-                    self.status_message = Some(format!("Started A/B challenge {}", cmp.id));
-                }
+                let _ = (cmp, launched);
             }
-            Err(err) => self.status_message = Some(err),
+            Err(err) => self.push_toast(ToastTone::Error, err),
         }
     }
 
@@ -160,7 +154,6 @@ impl AppState {
             let ddir = data_dir.clone();
             self.worldlines_ui.evaluating_cmp = Some(cid.clone());
             self.worldlines_ui.bg_evidence_rx = Some(rx);
-            self.status_message = Some(format!("Evaluating evidence for {cmp_id}…"));
             std::thread::spawn(move || {
                 let mut bg_mgr = WorldlineManager::new(ddir.clone());
                 let res = evaluate_worldline_evidence(&mut bg_mgr, &cid, profile, &opts);
@@ -179,9 +172,11 @@ impl AppState {
                 self.worldlines_ui
                     .evidence_by_cmp
                     .insert(cmp_id.to_string(), verdict);
-                self.status_message = Some(format!("Evidence evaluated for {cmp_id}"));
             }
-            Err(err) => self.status_message = Some(format!("Evidence evaluation failed: {err}")),
+            Err(err) => self.push_toast(
+                ToastTone::Error,
+                format!("Evidence evaluation failed: {err}"),
+            ),
         }
     }
 
@@ -193,10 +188,9 @@ impl AppState {
                     label.as_str(),
                     dir.display()
                 );
-                self.push_success_toast(msg.clone());
-                self.status_message = Some(msg);
+                self.push_success_toast(msg);
             }
-            Err(err) => self.status_message = Some(format!("Bundle export failed: {err}")),
+            Err(err) => self.push_toast(ToastTone::Error, format!("Bundle export failed: {err}")),
         }
     }
 
@@ -306,12 +300,10 @@ impl AppState {
                         WorldlineBgOutcome::Fork { manager, result } => {
                             self.merge_worldlines_manager(manager);
                             match result {
-                                Ok(cmp) => {
+                                Ok(_cmp) => {
                                     self.open_worldlines_panel();
-                                    self.status_message =
-                                        Some(format!("Forked worldline pair {}", cmp.id));
                                 }
-                                Err(err) => self.status_message = Some(err),
+                                Err(err) => self.push_toast(ToastTone::Error, err),
                             }
                         }
                         WorldlineBgOutcome::Challenge {
@@ -322,10 +314,8 @@ impl AppState {
                             self.merge_worldlines_manager(manager);
                             self.apply_start_challenge_result(&prompt, result);
                         }
-                        WorldlineBgOutcome::Refresh { manager, refreshed } => {
+                        WorldlineBgOutcome::Refresh { manager } => {
                             self.merge_worldlines_manager(manager);
-                            self.status_message =
-                                Some(format!("Refreshed {refreshed} worldline pair(s)"));
                         }
                         WorldlineBgOutcome::Promote {
                             manager,
@@ -360,8 +350,7 @@ impl AppState {
                         self.leases.release(&lease);
                     }
                     let msg = format!("{op} terminated unexpectedly");
-                    self.push_toast(ToastTone::Error, msg.clone());
-                    self.status_message = Some(msg);
+                    self.push_toast(ToastTone::Error, msg);
                     changed = true;
                 }
             }
@@ -378,11 +367,12 @@ impl AppState {
                             self.worldlines_ui
                                 .evidence_by_cmp
                                 .insert(cid.clone(), verdict);
-                            self.status_message = Some(format!("Evidence evaluated for {cid}"));
                         }
                         Err(err) => {
-                            self.status_message =
-                                Some(format!("Evidence evaluation failed: {err}"));
+                            self.push_toast(
+                                ToastTone::Error,
+                                format!("Evidence evaluation failed: {err}"),
+                            );
                         }
                     }
                     changed = true;
@@ -392,8 +382,7 @@ impl AppState {
                     self.worldlines_ui.bg_evidence_rx = None;
                     self.worldlines_ui.evaluating_cmp = None;
                     let msg = "Evidence evaluation worker terminated unexpectedly".to_string();
-                    self.push_toast(ToastTone::Error, msg.clone());
-                    self.status_message = Some(msg);
+                    self.push_toast(ToastTone::Error, msg);
                     changed = true;
                 }
             }
@@ -402,14 +391,8 @@ impl AppState {
             match rx.try_recv() {
                 Ok(msg) => {
                     self.worldlines_ui.bg_retention_rx = None;
-                    if let crate::bg_ops::BgSearchResult::Retention(rep) = msg
-                        && rep.pruned > 0
-                    {
-                        self.status_message = Some(format!(
-                            "Pruned {} old session(s) ({} KB reclaimed)",
-                            rep.pruned,
-                            rep.reclaimed_bytes / 1024
-                        ));
+                    if let crate::bg_ops::BgSearchResult::Retention(rep) = msg {
+                        self.notify_retention_report(&rep);
                         changed = true;
                     }
                 }
@@ -417,8 +400,7 @@ impl AppState {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.worldlines_ui.bg_retention_rx = None;
                     let msg = "Session retention worker terminated unexpectedly".to_string();
-                    self.push_toast(ToastTone::Error, msg.clone());
-                    self.status_message = Some(msg);
+                    self.push_toast(ToastTone::Error, msg);
                     changed = true;
                 }
             }

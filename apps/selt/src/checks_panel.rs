@@ -63,11 +63,17 @@ impl AppState {
             .active_tab()
             .map(|t| (t.id.clone(), t.generation))
         else {
-            self.status_message = Some("No active terminal for Verify".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "No active terminal for Verify",
+            );
             return;
         };
         let Some(root) = self.active_root() else {
-            self.status_message = Some("Open a project folder before running Verify".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "Open a project folder before running Verify",
+            );
             return;
         };
         let custom = self.checks_ui.custom_command.text.trim().to_string();
@@ -84,13 +90,12 @@ impl AppState {
                 self.checks_ui.show_report = true;
                 self.terminal_fullscreen = false;
                 self.active_pane = ActivePane::Editor;
-                self.status_message = Some("Verify started".to_string());
             }
             Err(err) => {
                 self.set_right_pane(RightPane::Checks);
                 self.terminal_fullscreen = false;
                 self.active_pane = ActivePane::Editor;
-                self.status_message = Some(err);
+                self.push_toast(crate::notifications::ToastTone::Error, err);
             }
         }
     }
@@ -98,7 +103,6 @@ impl AppState {
     pub(crate) fn cancel_verify_for_active_terminal(&mut self) {
         if let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) {
             self.verify.cancel_verify(&tid);
-            self.status_message = Some("Cancelling Verify…".to_string());
         }
     }
 
@@ -111,13 +115,15 @@ impl AppState {
             return;
         };
         let Some(report) = self.verify.report_for(&tid, generation) else {
-            self.status_message = Some("No check report available for this terminal".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "No check report available for this terminal",
+            );
             return;
         };
         self.terminals.send_paste(&report);
         self.last_preview_draft = Some(report);
         self.active_pane = ActivePane::Terminal;
-        self.status_message = Some("Sent verify report to terminal".to_string());
     }
 }
 

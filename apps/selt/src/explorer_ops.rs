@@ -91,7 +91,10 @@ impl AppState {
         tx: &mut Tx,
     ) {
         if self.active_root().is_none() {
-            self.status_message = Some("Open a project folder first".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "Open a project folder first",
+            );
             return;
         }
         self.terminal_fullscreen = false;
@@ -154,7 +157,7 @@ impl AppState {
             || new_name == "."
             || new_name == ".."
         {
-            self.status_message = Some("Invalid name".to_string());
+            self.push_toast(crate::notifications::ToastTone::Warning, "Invalid name");
             return;
         }
         let parent = parent_dir_of(&target.rel_path);
@@ -171,7 +174,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "editor") {
             Ok(lease) => lease,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -184,10 +187,12 @@ impl AppState {
                 self.remap_expanded_and_clipboard(&target.rel_path, &to_rel);
                 self.cancel_rename_entry();
                 self.refresh_tree();
-                self.status_message = Some(format!("Renamed to {to_rel}"));
             }
             Err(err) => {
-                self.status_message = Some(format!("Rename failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Rename failed: {err}"),
+                );
             }
         }
     }
@@ -217,7 +222,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "editor") {
             Ok(lease) => lease,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -246,10 +251,12 @@ impl AppState {
                 }
                 self.pending_delete = None;
                 self.refresh_tree();
-                self.status_message = Some(format!("Deleted {}", target.rel_path));
             }
             Err(err) => {
-                self.status_message = Some(format!("Delete failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Delete failed: {err}"),
+                );
             }
         }
     }
@@ -264,7 +271,6 @@ impl AppState {
             is_dir,
             cut,
         });
-        self.status_message = Some(format!("{} {rel_path}", if cut { "Cut" } else { "Copied" }));
     }
 
     pub(crate) fn explorer_can_paste(&self) -> bool {
@@ -283,14 +289,17 @@ impl AppState {
             return;
         };
         if clip.project_root != root {
-            self.status_message = Some("Clipboard belongs to another project".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "Clipboard belongs to another project",
+            );
             return;
         }
         let base_name = base_name_of(&clip.rel_path);
         let lease = match self.leases.acquire(&root, "editor") {
             Ok(lease) => lease,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -330,10 +339,12 @@ impl AppState {
                     self.expanded_dirs.insert(dest_dir.to_string());
                 }
                 self.refresh_tree();
-                self.status_message = Some(format!("Pasted {dst}"));
             }
             Err(err) => {
-                self.status_message = Some(format!("Paste failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Paste failed: {err}"),
+                );
             }
         }
     }
@@ -347,7 +358,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "editor") {
             Ok(lease) => lease,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -356,28 +367,28 @@ impl AppState {
         self.leases.release(&lease);
 
         match res {
-            Ok(dst) => {
+            Ok(_dst) => {
                 self.refresh_tree();
-                self.status_message = Some(format!("Duplicated to {dst}"));
             }
             Err(err) => {
-                self.status_message = Some(format!("Duplicate failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Duplicate failed: {err}"),
+                );
             }
         }
     }
 
     pub(crate) fn explorer_toggle_mine(&mut self, rel_path: &str) {
         match self.workspace.toggle_mine(rel_path) {
-            Ok(marked) => {
+            Ok(_marked) => {
                 self.refresh_tree();
-                self.status_message = Some(if marked {
-                    format!("Marked {rel_path} as Mine")
-                } else {
-                    format!("Unmarked {rel_path}")
-                });
             }
             Err(err) => {
-                self.status_message = Some(format!("Mine toggle failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Mine toggle failed: {err}"),
+                );
             }
         }
     }
@@ -390,14 +401,20 @@ impl AppState {
         #[cfg(target_os = "macos")]
         {
             if let Err(err) = Command::new("open").arg("-R").arg(&full).spawn() {
-                self.status_message = Some(format!("Reveal failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Reveal failed: {err}"),
+                );
             }
         }
         #[cfg(target_os = "windows")]
         {
             let arg = format!("/select,{}", full.display());
             if let Err(err) = Command::new("explorer").arg(arg).spawn() {
-                self.status_message = Some(format!("Reveal failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Reveal failed: {err}"),
+                );
             }
         }
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -408,7 +425,10 @@ impl AppState {
                 full.parent().unwrap_or(full.as_path())
             };
             if let Err(err) = Command::new("xdg-open").arg(dir).spawn() {
-                self.status_message = Some(format!("Reveal failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Reveal failed: {err}"),
+                );
             }
         }
     }

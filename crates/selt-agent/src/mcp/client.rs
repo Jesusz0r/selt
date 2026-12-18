@@ -63,7 +63,7 @@ impl McpStdioConn {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         for (k, v) in std::env::vars() {
-            if !k.starts_with("PI_") {
+            if !crate::tools::is_stripped_child_env_key(&k) {
                 builder.env(k, v);
             }
         }

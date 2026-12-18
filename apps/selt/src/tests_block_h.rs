@@ -123,12 +123,11 @@ fn settings_remote_companion_starts_pairs_receives_prompt_and_revokes() {
     );
     assert!(
         rt.state
-            .status_message
-            .as_deref()
-            .unwrap_or("")
-            .contains("agent tabs only"),
-        "expected rejection status message, got {:?}",
-        rt.state.status_message
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message.contains("agent tabs only")),
+        "expected rejection toast, got {:?}",
+        rt.state.stacked_toasts
     );
 
     // Revoke all sessions & stop server via Settings UI buttons.
@@ -172,10 +171,9 @@ fn companion_send_prompt_rejects_shell_tab_and_allows_agent_tab() {
     assert!(state.last_preview_draft.is_none());
     assert!(
         state
-            .status_message
-            .as_deref()
-            .unwrap_or("")
-            .contains("agent tabs only")
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message.contains("agent tabs only"))
     );
 
     // Agent tab MUST succeed.

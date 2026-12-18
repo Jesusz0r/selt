@@ -3,14 +3,16 @@ use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
-use selt_runtime::session_retention::RetentionPolicy;
+use selt_runtime::session_retention::{RetentionPolicy, RetentionReport};
 use selt_runtime::worldline_evidence::EvidenceProfile;
 use selt_runtime::worldlines::WorldlineLabel;
 
 use crate::app::AppState;
 use crate::bg_ops::{AsyncSearchHub, BgSearchResult};
+use crate::notifications::ToastTone;
 use crate::palette::PaletteMode;
 use crate::tests::{temp_dir, test_runtime_with};
 
@@ -110,9 +112,9 @@ fn worldlines_challenge_evidence_profiles_clickable_diff_bundle_and_mine_guard()
     rt.frame(1.0 / 60.0);
     assert!(
         rt.state
-            .status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("Exported Candidate A bundle"))
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message.contains("Exported Candidate A bundle"))
     );
 
     // Switch profile to `Fewer Deps` and evaluate 6-adapter Evidence.
@@ -139,9 +141,9 @@ fn worldlines_challenge_evidence_profiles_clickable_diff_bundle_and_mine_guard()
     rt.frame(1.0 / 60.0);
     assert!(
         rt.state
-            .status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("Mine-protected"))
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message.contains("Mine-protected"))
     );
     assert!(
         fs::read_to_string(proj_dir.join("src/lib.rs"))
@@ -226,14 +228,46 @@ fn async_search_hub_runs_content_search_and_retention_off_ui_thread() {
         Some(waker),
     );
     let msg = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    match msg {
+    let rep = match msg {
         BgSearchResult::Retention(rep) => {
             assert_eq!(rep.scanned, 3);
             assert_eq!(rep.kept, 1);
             assert_eq!(rep.pruned, 2);
+            assert!(rep.reclaimed_bytes > 0 && rep.reclaimed_bytes < 1024);
+            rep
         }
         _ => panic!("expected Retention result"),
-    }
+    };
+
+    let (ret_tx, ret_rx) = mpsc::channel();
+    ret_tx.send(BgSearchResult::Retention(rep)).unwrap();
+    state.worldlines_ui.bg_retention_rx = Some(ret_rx);
+    assert!(state.poll_worldlines_background());
+    assert!(state.worldlines_ui.bg_retention_rx.is_none());
+    let toast = state
+        .stacked_toasts
+        .last()
+        .expect("retention success toast");
+    assert_eq!(toast.tone, ToastTone::Success);
+    assert!(toast.message.contains("Pruned 2 old session(s)"));
+    assert!(toast.message.contains("B reclaimed"));
+    assert!(!toast.message.contains("0 KB"));
+
+    let (ret_tx, ret_rx) = mpsc::channel();
+    ret_tx
+        .send(BgSearchResult::Retention(RetentionReport {
+            scanned: 1,
+            kept: 1,
+            pruned: 0,
+            reclaimed_bytes: 0,
+        }))
+        .unwrap();
+    state.worldlines_ui.bg_retention_rx = Some(ret_rx);
+    assert!(state.poll_worldlines_background());
+    assert!(state.worldlines_ui.bg_retention_rx.is_none());
+    let toast = state.stacked_toasts.last().expect("retention info toast");
+    assert_eq!(toast.tone, ToastTone::Info);
+    assert_eq!(toast.message, "No old sessions to prune (1 kept)");
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

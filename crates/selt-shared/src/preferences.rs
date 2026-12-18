@@ -15,7 +15,6 @@ const MAX_PROVIDER_ID_LENGTH: usize = 64;
 const MAX_MODEL_ID_LENGTH: usize = 256;
 const MAX_RECENT_FILES: usize = 20;
 const MAX_RECENT_PATH_LENGTH: usize = 1024;
-const MAX_PERSIST_PREVIEW_PROJECTS: usize = 64;
 
 pub const CODE_FONT_FAMILIES: &[&str] = &[
     "",
@@ -134,7 +133,6 @@ pub struct AppPreferences {
     pub companion_enabled: bool,
     pub companion_bind_mode: CompanionBindMode,
     pub companion_port: u16,
-    pub preview_persist_projects: Vec<String>,
 }
 
 impl Default for AppPreferences {
@@ -167,7 +165,6 @@ pub fn default_app_preferences() -> AppPreferences {
         companion_enabled: false,
         companion_bind_mode: CompanionBindMode::Loopback,
         companion_port: 0,
-        preview_persist_projects: Vec::new(),
     }
 }
 
@@ -421,35 +418,6 @@ fn sanitize_companion_port(raw: Option<&Value>, fallback: u16) -> u16 {
     }
 }
 
-fn sanitize_preview_persist_projects(raw: Option<&Value>) -> Vec<String> {
-    let Some(Value::Array(arr)) = raw else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for entry in arr {
-        let Some(s) = entry.as_str() else {
-            continue;
-        };
-        let trimmed = s.trim();
-        let valid_chars = trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-        if trimmed.is_empty()
-            || trimmed.len() > 128
-            || !valid_chars
-            || !seen.insert(trimmed.to_string())
-        {
-            continue;
-        }
-        out.push(trimmed.to_string());
-        if out.len() >= MAX_PERSIST_PREVIEW_PROJECTS {
-            break;
-        }
-    }
-    out
-}
-
 /// Normalizes untrusted JSON (e.g. an on-disk `v0.1.80` preferences file) into `AppPreferences`.
 pub fn normalize_app_preferences(raw: &Value) -> AppPreferences {
     let defaults = default_app_preferences();
@@ -528,9 +496,6 @@ pub fn normalize_app_preferences(raw: &Value) -> AppPreferences {
             input.get("companionPort"),
             defaults.companion_port,
         ),
-        preview_persist_projects: sanitize_preview_persist_projects(
-            input.get("previewPersistProjects"),
-        ),
     }
 }
 
@@ -603,7 +568,6 @@ mod tests {
         assert!(prefs.companion_enabled);
         assert_eq!(prefs.companion_bind_mode, CompanionBindMode::Tailscale);
         assert_eq!(prefs.companion_port, 45000);
-        assert_eq!(prefs.preview_persist_projects, vec!["--proj-a--"]);
 
         // Ensure camelCase round-trip serialization succeeds cleanly.
         let json_out = serde_json::to_value(&prefs).unwrap();

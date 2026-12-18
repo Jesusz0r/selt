@@ -369,12 +369,12 @@ impl AppState {
                         .store
                         .set_last_run_terminal_id(&task.id, term_id.clone());
                     let summary = format!("Scheduled task started: {}", task.title);
-                    self.toast_notice = Some(ToastNotice {
-                        terminal_id: term_id.clone(),
-                        summary: summary.clone(),
-                        tone: ToastTone::Info,
-                        title: "Scheduled task",
-                    });
+                    self.toast_notice = Some(ToastNotice::new(
+                        term_id.clone(),
+                        summary.clone(),
+                        ToastTone::Info,
+                        "Scheduled task",
+                    ));
                     dispatch_os_notification(
                         &mut self.os_notify_cooldowns,
                         &format!("sched-start::{}::{}", task.id, now_ms / 60_000),
@@ -422,12 +422,12 @@ impl AppState {
         }
         let summary = format!("Scheduled task started: {}", task.title);
         if !focus {
-            self.toast_notice = Some(ToastNotice {
-                terminal_id: term_id.clone(),
+            self.toast_notice = Some(ToastNotice::new(
+                term_id.clone(),
                 summary,
-                tone: ToastTone::Info,
-                title: "Scheduled task",
-            });
+                ToastTone::Info,
+                "Scheduled task",
+            ));
         } else {
             self.push_toast(ToastTone::Info, summary);
         }

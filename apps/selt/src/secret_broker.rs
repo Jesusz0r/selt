@@ -5,7 +5,7 @@
 //! and safe metadata (`label`, `length`, `sha256Prefix`). Every command output and
 //! Web Preview response is scrubbed through `SecretRedactor` before returning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -24,18 +24,103 @@ use selt_shared::web_preview::{PreviewAgentRequest, PreviewGetProperty};
 use serde_json::{Value, json};
 
 use crate::app::AppState;
-use crate::bg_ops::QueuedPreviewRpc;
+use crate::bg_ops::PendingPreviewRpc;
 use crate::notifications::ToastTone;
 use crate::schedules_runner::now_epoch_ms;
 
 const EXEC_MAX_OUTPUT_BYTES: usize = 20 * 1024;
 const EXEC_DEFAULT_TIMEOUT_S: u64 = 60;
 const EXEC_MAX_TIMEOUT_S: u64 = 300;
+pub(crate) const CLIPBOARD_CLEAR_TTL: Duration = Duration::from_secs(30);
+pub(crate) const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct PendingSecretClipboardRead {
     pub(crate) label: String,
     pub(crate) clear_clipboard: bool,
+    pub(crate) requested_at: Instant,
     pub(crate) reply_tx: mpsc::Sender<CliControlResponse>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingSecretClipboardClear {
+    pub(crate) sha256_hex: String,
+    pub(crate) expires_at: Instant,
+}
+
+pub(crate) fn should_clear_clipboard_for_hash(expected_sha256_hex: &str, current: &str) -> bool {
+    !current.is_empty()
+        && selt_runtime::timeline::content_sha256_hex(current.as_bytes()) == expected_sha256_hex
+}
+
+#[cfg(not(test))]
+fn clear_os_clipboard_if_matches_hash(expected_sha256_hex: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = Command::new("/usr/bin/pbpaste")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let current = String::from_utf8_lossy(&out.stdout);
+        if should_clear_clipboard_for_hash(expected_sha256_hex, &current)
+            && let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            drop(child.stdin.take());
+            let _ = child.wait();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pairs: &[(&str, &[&str], &str, &[&str])] = &[
+            ("wl-paste", &["--no-newline"], "wl-copy", &["--clear"]),
+            (
+                "xclip",
+                &["-o", "-selection", "clipboard"],
+                "xclip",
+                &["-i", "-selection", "clipboard"],
+            ),
+        ];
+        for (read_bin, read_args, write_bin, write_args) in pairs {
+            let Ok(out) = Command::new(read_bin)
+                .args(*read_args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let current = String::from_utf8_lossy(&out.stdout);
+            if should_clear_clipboard_for_hash(expected_sha256_hex, &current) {
+                if let Ok(mut child) = Command::new(write_bin)
+                    .args(*write_args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    drop(child.stdin.take());
+                    let _ = child.wait();
+                }
+            }
+            break;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = expected_sha256_hex;
+    }
 }
 
 struct ZeroingEnvPairs(Vec<(String, String)>);
@@ -156,34 +241,7 @@ fn is_blocked_exec_host_env(name: &str) -> bool {
 }
 
 fn compute_vault_redaction_overlap(vault: &SecretVault) -> usize {
-    let mut max_len = 0usize;
-    for meta in vault.list() {
-        let Some(raw) = vault.get_value(&meta.handle) else {
-            continue;
-        };
-        let raw_len = raw.len();
-        let b64_len = (raw_len + 1).div_ceil(3) * 4;
-        let hex_len = if raw_len <= 512 { raw_len * 2 } else { 0 };
-        let pct_len: usize = raw
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                    1
-                } else {
-                    3
-                }
-            })
-            .sum();
-        let json_len = serde_json::to_string(raw)
-            .map(|s| s.len().saturating_sub(2))
-            .unwrap_or(raw_len);
-        max_len = max_len
-            .max(raw_len)
-            .max(b64_len)
-            .max(hex_len)
-            .max(pct_len)
-            .max(json_len);
-    }
+    let max_len = vault.redactor().max_needle_len();
     if max_len == 0 { 0 } else { max_len.max(64) }
 }
 
@@ -493,7 +551,11 @@ fn run_blind_exec_thread(
 }
 
 impl AppState {
-    fn resolve_secret_project_and_cwd(&self, cmd: &Value) -> Result<(String, PathBuf), String> {
+    fn resolve_secret_project_and_cwd(
+        &self,
+        cmd: &Value,
+        requires_project_root: bool,
+    ) -> Result<(String, PathBuf), String> {
         let source_tid = cmd
             .get("terminalId")
             .and_then(Value::as_str)
@@ -518,37 +580,42 @@ impl AppState {
             if !raw_path.is_absolute() {
                 return Err(format!("Refusing cwd '{raw}': path must be absolute"));
             }
-            let canon_cwd = std::fs::canonicalize(raw_path)
-                .ok()
-                .filter(|p| p.is_dir())
-                .ok_or_else(|| format!("Invalid cwd '{raw}': directory does not exist"))?;
-            let matched_project = self
-                .workspace
-                .projects()
-                .iter()
-                .filter_map(|p| {
-                    let canon_root =
-                        std::fs::canonicalize(&p.root).unwrap_or_else(|_| p.root.clone());
-                    canon_cwd
-                        .starts_with(&canon_root)
-                        .then_some((canon_root.as_os_str().len(), p.storage_key.clone()))
-                })
-                .max_by_key(|(len, _)| *len)
-                .map(|(_, key)| key);
-            let Some(matched_key) = matched_project else {
-                return Err(format!(
-                    "Refusing cwd '{raw}': path must be inside an open workspace project root"
-                ));
-            };
-            if let Some(src_key) = source_project_key.as_deref()
-                && src_key != crate::unsaved::GENERAL_WORKSPACE_KEY
-                && src_key != matched_key
-            {
-                return Err(format!(
-                    "Refusing cross-project cwd '{raw}': path escapes calling terminal's project root"
-                ));
+            let canon_cwd = std::fs::canonicalize(raw_path).ok().filter(|p| p.is_dir());
+            let matched_project = canon_cwd.as_ref().and_then(|canon| {
+                self.workspace
+                    .projects()
+                    .iter()
+                    .filter_map(|p| {
+                        let canon_root =
+                            std::fs::canonicalize(&p.root).unwrap_or_else(|_| p.root.clone());
+                        canon
+                            .starts_with(&canon_root)
+                            .then_some((canon_root.as_os_str().len(), p.storage_key.clone()))
+                    })
+                    .max_by_key(|(len, _)| *len)
+                    .map(|(_, key)| key)
+            });
+            if let (Some(canon), Some(matched_key)) = (canon_cwd, matched_project) {
+                if let Some(src_key) = source_project_key.as_deref()
+                    && src_key != crate::unsaved::GENERAL_WORKSPACE_KEY
+                    && src_key != matched_key
+                {
+                    return Err(format!(
+                        "Refusing cross-project cwd '{raw}': path escapes calling terminal's project root"
+                    ));
+                }
+                return Ok((matched_key, canon));
             }
-            return Ok((matched_key, canon_cwd));
+            if requires_project_root {
+                let exists = std::path::Path::new(raw).is_dir();
+                return Err(if !exists {
+                    format!("Invalid cwd '{raw}': directory does not exist")
+                } else {
+                    format!(
+                        "Refusing cwd '{raw}': path must be inside an open workspace project root"
+                    )
+                });
+            }
         }
 
         let project_key = source_project_key.unwrap_or_else(|| self.active_project_key());
@@ -617,24 +684,26 @@ impl AppState {
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "list".to_string());
-        let (target_project, cwd) = match self.resolve_secret_project_and_cwd(cmd) {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = pending.reply_tx.send(CliControlResponse::err(err));
-                return;
-            }
-        };
         let is_file_action = matches!(
             action.as_str(),
-            "capture_env" | "write_file" | "replace_in_file" | "set_env"
+            "capture_env" | "write_file" | "write_env" | "replace_in_file" | "set_env"
         );
+        let requires_project_root = is_file_action || action == "exec";
+        let (target_project, cwd) =
+            match self.resolve_secret_project_and_cwd(cmd, requires_project_root) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            };
         let has_open_project_root = target_project != crate::unsaved::GENERAL_WORKSPACE_KEY
             && self
                 .workspace
                 .projects()
                 .iter()
                 .any(|p| p.storage_key == target_project);
-        if is_file_action && !has_open_project_root {
+        if requires_project_root && !has_open_project_root {
             let _ = pending.reply_tx.send(CliControlResponse::err(format!(
                 "Refusing secret {action}: open a workspace project first"
             )));
@@ -643,15 +712,21 @@ impl AppState {
         let now = now_epoch_ms();
 
         match action.as_str() {
-            "list" => {
+            "list" | "status" => {
                 let items = self.secret_vault.list();
                 let count = items.len();
                 let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                     format!("{count} secret handle(s) in ephemeral RAM vault"),
-                    Some(json!({ "secrets": items })),
+                    Some(json!({ "count": count, "secrets": items })),
                 ));
             }
             "capture_preview" => {
+                if self.bg_clear_browser_data.is_some() {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        "Web Preview is clearing browser data; retry in a moment",
+                    ));
+                    return;
+                }
                 let Some(selector) = cmd
                     .get("selector")
                     .and_then(Value::as_str)
@@ -674,7 +749,15 @@ impl AppState {
                 let expected_origin = cmd
                     .get("expectedOrigin")
                     .or_else(|| cmd.get("expected_origin"))
-                    .and_then(Value::as_str);
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let terminal_id = cmd
+                    .get("terminalId")
+                    .or_else(|| cmd.get("terminal_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let label = cmd
                     .get("label")
                     .and_then(Value::as_str)
@@ -685,79 +768,25 @@ impl AppState {
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_ascii_lowercase());
 
-                let props_to_try = match requested_prop.as_deref() {
-                    Some("text") => vec![PreviewGetProperty::Text],
-                    Some("value") => vec![PreviewGetProperty::Value],
-                    _ => vec![PreviewGetProperty::Value, PreviewGetProperty::Text],
+                let remaining_props = match requested_prop.as_deref() {
+                    Some("text") => VecDeque::from([PreviewGetProperty::Text]),
+                    Some("value") => VecDeque::from([PreviewGetProperty::Value]),
+                    _ => VecDeque::from([PreviewGetProperty::Value, PreviewGetProperty::Text]),
                 };
-
-                if let Some(wake) = self.bg_wake.clone() {
-                    let redactor = self.secret_vault.redactor();
-                    self.bg_preview_rpc.enqueue_or_start(
-                        &mut self.previews,
-                        QueuedPreviewRpc::SecretCapture {
-                            selector,
-                            preview_id,
-                            target_project,
-                            expected_origin: expected_origin.map(ToString::to_string),
-                            label,
-                            props_to_try,
-                            redactor,
-                            reply_tx: pending.reply_tx,
-                        },
-                        wake,
-                    );
-                    return;
-                }
-
-                let mut captured: Option<String> = None;
-                let mut last_err: Option<String> = None;
-                for prop in props_to_try {
-                    let resp = self.previews.handle_agent_request_for_project(
-                        PreviewAgentRequest::Get {
-                            property: prop,
-                            selector: Some(selector.clone()),
-                            preview_id: preview_id.clone(),
-                        },
-                        Some(&target_project),
-                        expected_origin,
-                    );
-                    if resp.ok {
-                        if resp
-                            .data
-                            .as_ref()
-                            .and_then(|d| d.get("masked").and_then(Value::as_bool))
-                            == Some(true)
-                        {
-                            last_err = Some(
-                                "Target input is masked (type=password); reveal it first or click the page's Copy button and use capture_clipboard".to_string(),
-                            );
-                            continue;
-                        }
-                        let val = resp
-                            .data
-                            .as_ref()
-                            .and_then(|d| d.get("value").and_then(Value::as_str))
-                            .map(str::trim)
-                            .unwrap_or("");
-                        if !val.is_empty() {
-                            captured = Some(val.to_string());
-                            break;
-                        }
-                    } else {
-                        last_err = resp.error;
-                    }
-                }
-
-                let outcome = match captured {
-                    Some(raw) => Ok(raw),
-                    None => Err(last_err.unwrap_or_else(|| {
-                        format!("No non-empty secret found at selector '{selector}'")
-                    })),
-                };
-                self.finish_secret_capture_preview(&label, outcome, pending.reply_tx);
+                self.dispatch_secret_capture_step(
+                    selector,
+                    preview_id,
+                    target_project,
+                    expected_origin,
+                    terminal_id,
+                    label,
+                    remaining_props,
+                    None,
+                    pending.reply_tx,
+                );
             }
             "capture_clipboard" => {
+                let _ = self.prune_stale_clipboard_reads(CLIPBOARD_READ_TIMEOUT);
                 let label = cmd
                     .get("label")
                     .and_then(Value::as_str)
@@ -772,6 +801,7 @@ impl AppState {
                     .push(PendingSecretClipboardRead {
                         label,
                         clear_clipboard,
+                        requested_at: Instant::now(),
                         reply_tx: pending.reply_tx,
                     });
             }
@@ -985,6 +1015,12 @@ impl AppState {
                 }
             }
             "fill_preview" => {
+                if self.bg_clear_browser_data.is_some() {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        "Web Preview is clearing browser data; retry in a moment",
+                    ));
+                    return;
+                }
                 let Some(handle) = cmd.get("handle").and_then(Value::as_str) else {
                     let _ = pending
                         .reply_tx
@@ -1022,6 +1058,12 @@ impl AppState {
                     .get("expectedOrigin")
                     .or_else(|| cmd.get("expected_origin"))
                     .and_then(Value::as_str);
+                let terminal_id = cmd
+                    .get("terminalId")
+                    .or_else(|| cmd.get("terminal_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let use_type = cmd
                     .get("mode")
                     .and_then(Value::as_str)
@@ -1039,27 +1081,40 @@ impl AppState {
                         preview_id,
                     }
                 };
-                if let Some(wake) = self.bg_wake.clone() {
-                    let redactor = self.secret_vault.redactor();
-                    self.bg_preview_rpc.enqueue_or_start(
-                        &mut self.previews,
-                        QueuedPreviewRpc::SecretFill {
-                            req,
-                            selector,
-                            handle: handle.to_string(),
-                            target_project,
-                            expected_origin: expected_origin.map(ToString::to_string),
-                            redactor,
-                            reply_tx: pending.reply_tx,
-                        },
-                        wake,
-                    );
+                if self.bg_wake.is_some() {
+                    match self.previews.submit_agent_rpc(
+                        req,
+                        Some(&target_project),
+                        expected_origin,
+                        terminal_id,
+                    ) {
+                        Ok(rpc_id) => {
+                            self.bg_preview_rpc.insert(
+                                rpc_id,
+                                PendingPreviewRpc::SecretFill {
+                                    selector,
+                                    handle: handle.to_string(),
+                                    target_project,
+                                    reply_tx: pending.reply_tx,
+                                },
+                            );
+                        }
+                        Err(resp) => {
+                            self.finish_secret_fill_preview(
+                                &selector,
+                                handle,
+                                resp,
+                                pending.reply_tx,
+                            );
+                        }
+                    }
                     return;
                 }
-                let resp = self.previews.handle_agent_request_for_project(
+                let resp = self.previews.handle_agent_request_with_context(
                     req,
                     Some(&target_project),
                     expected_origin,
+                    terminal_id,
                 );
                 self.finish_secret_fill_preview(&selector, handle, resp, pending.reply_tx);
             }
@@ -1248,13 +1303,19 @@ impl AppState {
                     )));
                     return;
                 };
+                let sha256_hex = selt_runtime::timeline::content_sha256_hex(raw.as_bytes());
                 self.pending_secret_clipboard_writes.push(raw);
+                self.schedule_secret_clipboard_clear(sha256_hex);
                 let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                     format!(
-                        "Copied secret {} to the system clipboard.",
-                        normalize_handle(handle)
+                        "Copied secret {} to the system clipboard (auto-clears in {}s if unchanged).",
+                        normalize_handle(handle),
+                        CLIPBOARD_CLEAR_TTL.as_secs()
                     ),
-                    Some(json!({ "handle": normalize_handle(handle) })),
+                    Some(json!({
+                        "handle": normalize_handle(handle),
+                        "clearAfterSeconds": CLIPBOARD_CLEAR_TTL.as_secs(),
+                    })),
                 ));
             }
             "delete" => {
@@ -1289,6 +1350,209 @@ impl AppState {
                 )));
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_secret_capture_step(
+        &mut self,
+        selector: String,
+        preview_id: Option<String>,
+        target_project: String,
+        expected_origin: Option<String>,
+        terminal_id: Option<String>,
+        label: String,
+        mut remaining_props: VecDeque<PreviewGetProperty>,
+        last_err: Option<String>,
+        reply_tx: mpsc::Sender<CliControlResponse>,
+    ) {
+        let Some(prop) = remaining_props.pop_front() else {
+            let err = last_err
+                .unwrap_or_else(|| format!("No non-empty secret found at selector '{selector}'"));
+            self.finish_secret_capture_preview(&label, Err(err), reply_tx);
+            return;
+        };
+        let req = PreviewAgentRequest::Get {
+            property: prop,
+            selector: Some(selector.clone()),
+            preview_id: preview_id.clone(),
+        };
+        if self.bg_wake.is_some() {
+            match self.previews.submit_agent_rpc(
+                req,
+                Some(&target_project),
+                expected_origin.as_deref(),
+                terminal_id.as_deref(),
+            ) {
+                Ok(rpc_id) => {
+                    self.bg_preview_rpc.insert(
+                        rpc_id,
+                        PendingPreviewRpc::SecretCapture {
+                            selector,
+                            preview_id,
+                            target_project,
+                            expected_origin,
+                            terminal_id,
+                            label,
+                            remaining_props,
+                            last_err,
+                            reply_tx,
+                        },
+                    );
+                }
+                Err(resp) => {
+                    self.handle_secret_capture_step_response(
+                        selector,
+                        preview_id,
+                        target_project,
+                        expected_origin,
+                        terminal_id,
+                        label,
+                        remaining_props,
+                        last_err,
+                        resp,
+                        reply_tx,
+                    );
+                }
+            }
+            return;
+        }
+        let resp = self.previews.handle_agent_request_with_context(
+            req,
+            Some(&target_project),
+            expected_origin.as_deref(),
+            terminal_id.as_deref(),
+        );
+        self.handle_secret_capture_step_response(
+            selector,
+            preview_id,
+            target_project,
+            expected_origin,
+            terminal_id,
+            label,
+            remaining_props,
+            last_err,
+            resp,
+            reply_tx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_secret_capture_step_response(
+        &mut self,
+        selector: String,
+        preview_id: Option<String>,
+        target_project: String,
+        expected_origin: Option<String>,
+        terminal_id: Option<String>,
+        label: String,
+        remaining_props: VecDeque<PreviewGetProperty>,
+        mut last_err: Option<String>,
+        resp: selt_shared::web_preview::PreviewAgentResponse,
+        reply_tx: mpsc::Sender<CliControlResponse>,
+    ) {
+        if resp.ok {
+            if resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("masked").and_then(Value::as_bool))
+                == Some(true)
+            {
+                self.finish_secret_capture_preview(
+                    &label,
+                    Err("Target input is masked (type=password); reveal it first or click the page's Copy button and use capture_clipboard".to_string()),
+                    reply_tx,
+                );
+                return;
+            } else {
+                let val = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("value").and_then(Value::as_str))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !val.is_empty() {
+                    self.finish_secret_capture_preview(&label, Ok(val.to_string()), reply_tx);
+                    return;
+                }
+            }
+        } else if let Some(err) = resp.error {
+            last_err = Some(err);
+        }
+
+        if remaining_props.is_empty() {
+            let err = last_err
+                .unwrap_or_else(|| format!("No non-empty secret found at selector '{selector}'"));
+            self.finish_secret_capture_preview(&label, Err(err), reply_tx);
+        } else {
+            self.dispatch_secret_capture_step(
+                selector,
+                preview_id,
+                target_project,
+                expected_origin,
+                terminal_id,
+                label,
+                remaining_props,
+                last_err,
+                reply_tx,
+            );
+        }
+    }
+
+    pub(crate) fn schedule_secret_clipboard_clear(&mut self, sha256_hex: String) {
+        self.secret_clipboard_clear = Some(PendingSecretClipboardClear {
+            sha256_hex,
+            expires_at: Instant::now() + CLIPBOARD_CLEAR_TTL,
+        });
+        #[cfg(not(test))]
+        if let Some(wake) = self.bg_wake.clone() {
+            let _ = std::thread::Builder::new()
+                .name("selt-clip-ttl".into())
+                .spawn(move || {
+                    std::thread::sleep(CLIPBOARD_CLEAR_TTL + Duration::from_millis(50));
+                    wake();
+                });
+        }
+    }
+
+    pub(crate) fn prune_stale_clipboard_reads(&mut self, max_age: Duration) -> bool {
+        if self.pending_secret_clipboard_reads.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut kept = Vec::with_capacity(self.pending_secret_clipboard_reads.len());
+        let mut pruned = false;
+        for req in self.pending_secret_clipboard_reads.drain(..) {
+            if now.saturating_duration_since(req.requested_at) >= max_age {
+                let _ = req.reply_tx.send(CliControlResponse::err(
+                    "Clipboard capture request expired before the clipboard could be read",
+                ));
+                pruned = true;
+            } else {
+                kept.push(req);
+            }
+        }
+        self.pending_secret_clipboard_reads = kept;
+        pruned
+    }
+
+    pub(crate) fn poll_secret_clipboard_clear(&mut self) -> bool {
+        let mut changed = self.prune_stale_clipboard_reads(CLIPBOARD_READ_TIMEOUT);
+        if let Some(entry) = self.secret_clipboard_clear.as_ref()
+            && Instant::now() >= entry.expires_at
+        {
+            let expired = self.secret_clipboard_clear.take().unwrap();
+            #[cfg(not(test))]
+            if self.bg_wake.is_some() {
+                let hash = expired.sha256_hex;
+                let _ = std::thread::Builder::new()
+                    .name("selt-clip-clear".into())
+                    .spawn(move || clear_os_clipboard_if_matches_hash(&hash));
+            }
+            #[cfg(test)]
+            let _ = expired;
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -1613,5 +1877,152 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn general_workspace_allows_non_file_secret_actions_and_refuses_write_env() {
+        let data_dir = temp_dir("sec-broker-gen-data");
+        let outside = temp_dir("sec-broker-gen-outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        let meta = state
+            .secret_vault
+            .store("tok", "test", "general_ws_secret_9876", 1_000)
+            .unwrap();
+
+        // `write_env` must be refused in General workspace.
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_secret_command(PendingCliCommand {
+            command: json!({
+                "type": "secret",
+                "action": "write_env",
+                "key": "API_KEY",
+                "handle": meta.handle,
+            }),
+            reply_tx: tx,
+        });
+        assert!(
+            !rx.recv().unwrap().ok,
+            "write_env must be refused in General workspace"
+        );
+
+        // Non-file actions must succeed in General workspace even with an outside absolute cwd.
+        let outside_str = outside.to_string_lossy().into_owned();
+        for action in ["list", "status"] {
+            let (tx, rx) = mpsc::channel();
+            state.handle_cli_secret_command(PendingCliCommand {
+                command: json!({ "type": "secret", "action": action, "cwd": outside_str }),
+                reply_tx: tx,
+            });
+            let resp = rx.recv().unwrap();
+            assert!(
+                resp.ok,
+                "{action} should succeed in General workspace: {:?}",
+                resp.error
+            );
+        }
+
+        // `capture_clipboard` queues without rejecting outside cwd.
+        let (tx, _rx) = mpsc::channel();
+        state.handle_cli_secret_command(PendingCliCommand {
+            command: json!({
+                "type": "secret",
+                "action": "capture_clipboard",
+                "label": "clip",
+                "cwd": outside_str,
+            }),
+            reply_tx: tx,
+        });
+        assert_eq!(state.pending_secret_clipboard_reads.len(), 1);
+        state.pending_secret_clipboard_reads.clear();
+
+        // `copy_to_clipboard` succeeds and arms the 30s TTL auto-clear hash.
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_secret_command(PendingCliCommand {
+            command: json!({
+                "type": "secret",
+                "action": "copy_to_clipboard",
+                "handle": meta.handle,
+                "cwd": outside_str,
+            }),
+            reply_tx: tx,
+        });
+        assert!(rx.recv().unwrap().ok);
+        let clear = state
+            .secret_clipboard_clear
+            .as_ref()
+            .expect("copy_to_clipboard must schedule TTL auto-clear");
+        let expected_hash = selt_runtime::timeline::content_sha256_hex(b"general_ws_secret_9876");
+        assert_eq!(clear.sha256_hex, expected_hash);
+        assert!(should_clear_clipboard_for_hash(
+            &expected_hash,
+            "general_ws_secret_9876"
+        ));
+        assert!(!should_clear_clipboard_for_hash(
+            &expected_hash,
+            "user copied something else"
+        ));
+        assert!(!should_clear_clipboard_for_hash(&expected_hash, ""));
+
+        // `delete` and `clear` succeed in General workspace.
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_secret_command(PendingCliCommand {
+            command: json!({
+                "type": "secret",
+                "action": "delete",
+                "handle": meta.handle,
+                "cwd": outside_str,
+            }),
+            reply_tx: tx,
+        });
+        assert!(rx.recv().unwrap().ok);
+
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_secret_command(PendingCliCommand {
+            command: json!({ "type": "secret", "action": "clear", "cwd": outside_str }),
+            reply_tx: tx,
+        });
+        assert!(rx.recv().unwrap().ok);
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn clipboard_ttl_clear_and_stale_read_pruning() {
+        let data_dir = temp_dir("sec-broker-clip-ttl");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+
+        // Not yet expired -> poll returns false and keeps entry.
+        state.schedule_secret_clipboard_clear("abc".to_string());
+        assert!(!state.poll_secret_clipboard_clear());
+        assert!(state.secret_clipboard_clear.is_some());
+
+        // Expired -> poll clears entry and returns true.
+        state.secret_clipboard_clear.as_mut().unwrap().expires_at =
+            Instant::now() - Duration::from_secs(1);
+        assert!(state.poll_secret_clipboard_clear());
+        assert!(state.secret_clipboard_clear.is_none());
+
+        // Stale clipboard read request gets rejected on prune.
+        let (tx, rx) = mpsc::channel();
+        state
+            .pending_secret_clipboard_reads
+            .push(PendingSecretClipboardRead {
+                label: "stale".to_string(),
+                clear_clipboard: true,
+                requested_at: Instant::now() - Duration::from_secs(30),
+                reply_tx: tx,
+            });
+        assert!(state.poll_secret_clipboard_clear());
+        assert!(state.pending_secret_clipboard_reads.is_empty());
+        let resp = rx
+            .try_recv()
+            .expect("stale read must receive timeout error");
+        assert!(!resp.ok);
+        assert!(resp.error.as_deref().unwrap_or("").contains("expired"));
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

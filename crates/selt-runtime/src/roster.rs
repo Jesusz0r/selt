@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use selt_shared::durable_write::{durable_atomic_write, reap_write_temps};
 use selt_shared::fsync::sync_parent_dir;
+use selt_shared::session_meta::normalize_session_name;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,6 +20,10 @@ const KNOWN_CLIS: [&str; 5] = ["codex", "claude", "grok", "gemini", "muse"];
 pub enum RosterTerminalType {
     Agent,
     Shell,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +48,10 @@ pub struct TerminalRosterEntry {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_title: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +305,15 @@ pub fn parse_terminal_roster(raw: &Value) -> Vec<TerminalRosterEntry> {
             .and_then(|v| v.as_str())
             .filter(|s| is_valid_abs_path(s))
             .map(ToString::to_string);
+        let title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .and_then(normalize_session_name);
+        let custom_title = obj
+            .get("customTitle")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && title.is_some();
 
         seen.insert(id.to_string());
         out.push(TerminalRosterEntry {
@@ -309,6 +327,8 @@ pub fn parse_terminal_roster(raw: &Value) -> Vec<TerminalRosterEntry> {
             cli_session,
             model,
             session_file,
+            title,
+            custom_title,
         });
     }
     out
@@ -353,6 +373,8 @@ mod tests {
                 cli_session: None,
                 model: None,
                 session_file: Some("/tmp/session.jsonl".into()),
+                title: Some("OAuth PKCE fix".into()),
+                custom_title: true,
             },
             TerminalRosterEntry {
                 id: "term-2".into(),
@@ -365,6 +387,8 @@ mod tests {
                 cli_session: None,
                 model: None,
                 session_file: None,
+                title: Some("dev-shell".into()),
+                custom_title: false,
             },
             TerminalRosterEntry {
                 id: "term-3".into(),
@@ -377,6 +401,8 @@ mod tests {
                 cli_session: None,
                 model: None,
                 session_file: None,
+                title: None,
+                custom_title: false,
             },
         ];
         store.save("proj-a", &entries).expect("save roster");
@@ -407,6 +433,8 @@ mod tests {
         assert_eq!(parsed.entries.len(), 1);
         assert_eq!(parsed.entries[0].id, "term-1");
         assert_eq!(parsed.entries[0].kind, RosterTerminalType::Agent);
+        assert_eq!(parsed.entries[0].title, None);
+        assert!(!parsed.entries[0].custom_title);
 
         // Corrupt JSON is moved aside cleanly rather than crashing or pretending first launch.
         let corrupt_path = store.roster_path("corrupt");
@@ -438,6 +466,8 @@ mod tests {
                     cli_session: None,
                     model: None,
                     session_file: None,
+                    title: None,
+                    custom_title: false,
                 }],
             )
             .unwrap();
@@ -455,6 +485,8 @@ mod tests {
                     cli_session: Some("cli-b".into()),
                     model: None,
                     session_file: None,
+                    title: None,
+                    custom_title: false,
                 }],
             )
             .unwrap();

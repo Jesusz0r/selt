@@ -644,19 +644,46 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
     assert!(rt.presented("terminal-empty-agent").is_some());
     assert!(rt.presented("terminal-empty-shell").is_some());
 
-    // 2. Pressing the + button opens the Terminal Chooser with Agent (core) first + all 5 CLIs + shells.
+    // 2. Pressing the + button opens the Terminal Chooser with Agent (core) first + only installed CLIs + shells.
     rt.click("terminal-new");
     assert!(rt.state.terminal_chooser.open);
     assert_eq!(rt.state.terminal_chooser.selected, 0);
     assert!(rt.presented("terminal-chooser").is_some());
     assert!(rt.presented("terminal-chooser-item-agent").is_some());
-    for cli_id in ["codex", "claude", "grok", "gemini", "muse"] {
-        assert!(
-            rt.presented(&format!("terminal-chooser-item-cli-{cli_id}"))
-                .is_some(),
-            "expected CLI option {cli_id} in chooser"
+    for cli in selt_runtime::terminal::external_cli_options() {
+        let shown = rt
+            .presented(&format!("terminal-chooser-item-cli-{}", cli.id))
+            .is_some();
+        assert_eq!(
+            shown,
+            cli.resolved_path.is_some(),
+            "CLI {} visibility mismatch (installed={})",
+            cli.id,
+            cli.resolved_path.is_some()
         );
     }
+    // Deterministic check: installed CLIs appear and missing CLIs (e.g. codex) are omitted.
+    rt.update(|s, _| {
+        s.terminal_chooser.open_with_clis(vec![
+            selt_runtime::terminal::ExternalCliOption {
+                id: "claude",
+                label: "Claude Code",
+                binary: "claude",
+                description: "Anthropic CLI",
+                resolved_path: Some("/usr/local/bin/claude".into()),
+            },
+            selt_runtime::terminal::ExternalCliOption {
+                id: "codex",
+                label: "Codex",
+                binary: "codex",
+                description: "OpenAI CLI",
+                resolved_path: None,
+            },
+        ]);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("terminal-chooser-item-cli-claude").is_some());
+    assert!(rt.find("terminal-chooser-item-cli-codex").is_none());
     let first_shell_key = rt
         .state
         .terminal_chooser
@@ -930,9 +957,11 @@ fn terminal_drop_hover_and_path_insertion_respect_tab_kind() {
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.terminal_drop_hover);
     assert!(rt.find("terminal-drop-highlight").is_none());
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Inserted 1 dropped path")
+    assert!(
+        rt.state
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message == "Inserted 1 dropped path")
     );
 
     let _ = fs::remove_dir_all(&data_dir);
@@ -954,12 +983,12 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
 
         let long_title = "Nightly integration verification and release readiness audit for https://example.com/very/long/unbreakable_path_segment_without_any_spaces_abcdefghijklmnopqrstuvwxyz_0123456789_0123456789 and extra trailing words to exceed three wrapped lines comfortably";
         let summary = format!("Scheduled task started: {long_title}");
-        state.toast_notice = Some(ToastNotice {
-            terminal_id: "term-scheduled-very-long-identifier-without-spaces-0123456789".into(),
-            summary: summary.clone(),
-            tone: ToastTone::Info,
-            title: "Scheduled task",
-        });
+        state.toast_notice = Some(ToastNotice::new(
+            "term-scheduled-very-long-identifier-without-spaces-0123456789",
+            summary.clone(),
+            ToastTone::Info,
+            "Scheduled task",
+        ));
         let tones = [
             ToastTone::Info,
             ToastTone::Success,
@@ -1126,12 +1155,12 @@ fn modal_scoped_toast_dismiss_does_not_close_settings_or_pierce_through() {
     state.set_active_modal(ActiveModal::Settings);
     state.push_toast(ToastTone::Info, "Background notice while settings open");
     let toast_id = state.stacked_toasts[0].id;
-    state.toast_notice = Some(ToastNotice {
-        terminal_id: "term-1".into(),
-        summary: "Verify passed: cargo test".into(),
-        tone: ToastTone::Success,
-        title: "Verify passed",
-    });
+    state.toast_notice = Some(ToastNotice::new(
+        "term-1",
+        "Verify passed: cargo test",
+        ToastTone::Success,
+        "Verify passed",
+    ));
 
     let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
@@ -1154,6 +1183,163 @@ fn modal_scoped_toast_dismiss_does_not_close_settings_or_pierce_through() {
         ActiveModal::Settings,
         "dismissing notification toast must not dismiss Settings modal"
     );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn toasts_and_notification_notices_arm_wake_and_auto_expire_without_reappearing() {
+    use std::time::{Duration, Instant};
+
+    let data_dir = temp_dir("toast-auto-expire");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.seed_workspace_scene();
+    state.terminals.seed_demo_tab("term-1", b"ready\r\n");
+    let tid_2 = state.terminals.seed_demo_tab("term-2", b"waiting\r\n");
+    state.terminals.activate_tab(0);
+
+    let mut rt = test_runtime_with(state);
+    rt.poll = Some(crate::poll_app);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.next_toast_expiry_delay().is_none());
+    assert!(!rt.state.toast_wake_armed);
+    assert!(
+        rt.wake_deadline().is_none(),
+        "no toast wake should be armed before any toast exists"
+    );
+
+    // Raise both a Warning ToastNotice (blocked background terminal) and an Info StackedToast.
+    rt.update(|s, _| {
+        s.terminals.activity.apply_sidecar_event(&SidecarEvent {
+            terminal_id: tid_2.clone(),
+            generation: 1,
+            kind: SidecarEventKind::PermissionRequest {
+                reason: "Approve bash command".into(),
+            },
+        });
+        s.sync_attention_and_notifications();
+        s.push_info_toast("Saved file");
+    });
+    rt.frame(1.0 / 60.0);
+    let stacked_id = rt.state.stacked_toasts[0].id;
+    assert!(rt.presented("notification-toast").is_some());
+    assert!(
+        rt.presented(&format!("stacked-toast-{stacked_id}"))
+            .is_some()
+    );
+    assert!(
+        rt.wake_deadline().is_some(),
+        "active toasts must arm WakeKey(4) in Rune runtime"
+    );
+
+    // Expire the Info stacked toast (4.5s) while the Warning ToastNotice (7s) stays alive.
+    rt.state.stacked_toasts[0].created_at = Instant::now()
+        .checked_sub(Duration::from_secs(6))
+        .expect("backdate stacked toast");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.stacked_toasts.is_empty());
+    assert!(rt.find("stacked-toasts").is_none());
+    assert!(rt.presented("notification-toast").is_some());
+    assert!(
+        rt.wake_deadline().is_some(),
+        "wake must remain armed while ToastNotice has not expired"
+    );
+
+    // Expire the Warning ToastNotice (7s): disappears, wake is cancelled, and Attention stays intact.
+    rt.state.toast_notice.as_mut().unwrap().created_at = Instant::now()
+        .checked_sub(Duration::from_secs(8))
+        .expect("backdate warning notice");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.toast_notice.is_none());
+    assert!(rt.find("notification-toast").is_none());
+    assert!(rt.state.next_toast_expiry_delay().is_none());
+    assert!(!rt.state.toast_wake_armed);
+    assert!(
+        rt.wake_deadline().is_none(),
+        "wake must be cancelled once all toasts expire"
+    );
+
+    // Subsequent sync_attention_and_notifications must not re-pop the expired notice while
+    // keeping the unresolved entry in the persistent Attention list.
+    rt.state.sync_attention_and_notifications();
+    assert!(rt.state.toast_notice.is_none());
+    assert!(
+        crate::notifications::collect_attention_entries(&rt.state)
+            .iter()
+            .any(|e| e.terminal_id == tid_2),
+        "unresolved blocked terminal must remain in Attention after toast auto-dismisses"
+    );
+
+    // Success "Turn finished" ToastNotice also arms the wake and auto-expires after 4.5s.
+    rt.update(|s, _| {
+        s.toast_notice = Some(ToastNotice::new(
+            tid_2.clone(),
+            "Session 2 finished its turn",
+            ToastTone::Success,
+            "Turn finished",
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("notification-toast").is_some());
+    assert!(rt.wake_deadline().is_some());
+    rt.state.toast_notice.as_mut().unwrap().created_at = Instant::now()
+        .checked_sub(Duration::from_secs(6))
+        .expect("backdate success notice");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.toast_notice.is_none());
+    assert!(rt.find("notification-toast").is_none());
+    assert!(!rt.state.toast_wake_armed);
+    assert!(rt.wake_deadline().is_none());
+
+    // Manual dismiss via `toast-dismiss` disarms WakeKey(4) in the same frame via follow-up poll.
+    rt.update(|s, _| {
+        s.toast_notice = Some(ToastNotice::new(
+            tid_2.clone(),
+            "Session 2 finished its turn",
+            ToastTone::Success,
+            "Turn finished",
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.toast_wake_armed);
+    assert!(rt.wake_deadline().is_some());
+    rt.click("toast-dismiss");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.toast_notice.is_none());
+    assert!(!rt.state.toast_wake_armed);
+    assert!(
+        rt.wake_deadline().is_none(),
+        "manual toast dismiss must cancel WakeKey(4) in the same frame"
+    );
+
+    // Clicking directly onto the notifying terminal tab clears its ToastNotice and disarms wake.
+    rt.update(|s, _| {
+        s.terminals.activate_tab(0);
+        s.toast_notice = Some(ToastNotice::new(
+            tid_2.clone(),
+            "Session 2 finished its turn",
+            ToastTone::Success,
+            "Turn finished",
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("notification-toast").is_some());
+    assert!(rt.state.toast_wake_armed);
+    let vis_idx = rt
+        .state
+        .terminals
+        .visible_tab_indices()
+        .iter()
+        .position(|&i| rt.state.terminals.tabs[i].id == tid_2)
+        .expect("tid_2 visible");
+    rt.click(&format!("terminal-tab-{vis_idx}"));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.toast_notice.is_none(),
+        "clicking the notifying terminal tab must immediately clear its ToastNotice"
+    );
+    assert!(!rt.state.toast_wake_armed);
+    assert!(rt.wake_deadline().is_none());
 
     let _ = fs::remove_dir_all(&data_dir);
 }
@@ -1221,6 +1407,181 @@ fn subagent_approval_targets_selected_request_id_and_run_failed_clears_on_jump()
             .iter()
             .any(|e| e.kind == crate::notifications::AttentionKind::RunFailed
                 && e.terminal_id == tid_a)
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn preview_toolbar_private_toggle_is_per_tab_and_leaves_prefs_unchanged() {
+    let data_dir = temp_dir("preview-private-toggle");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let id_other = state
+        .previews
+        .seed_demo_preview("proj-other", "https://example.org/", "Other");
+    let proj_key = state.active_project_key();
+    let id_active =
+        state
+            .previews
+            .seed_demo_preview(&proj_key, "http://localhost:3000/", "Local App");
+    state.set_right_pane(RightPane::Preview);
+    let prefs_before = state.prefs.clone();
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state
+            .previews
+            .session_by_id(&id_active)
+            .unwrap()
+            .state
+            .private
+    );
+    assert!(
+        !rt.state
+            .previews
+            .session_by_id(&id_other)
+            .unwrap()
+            .state
+            .private
+    );
+
+    rt.click("preview-private");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .previews
+            .session_by_id(&id_active)
+            .unwrap()
+            .state
+            .private
+    );
+    assert!(
+        !rt.state
+            .previews
+            .session_by_id(&id_other)
+            .unwrap()
+            .state
+            .private
+    );
+    assert!(
+        rt.find("preview-tab-private-badge-1").is_some()
+            || rt.find("preview-tab-private-badge-0").is_some(),
+        "expected Private badge in preview tab strip"
+    );
+    assert_eq!(rt.state.prefs, prefs_before);
+
+    rt.click("preview-private");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state
+            .previews
+            .session_by_id(&id_active)
+            .unwrap()
+            .state
+            .private
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn settings_clear_browser_data_requires_confirmation_and_wipes_temp_profile() {
+    let data_dir = temp_dir("settings-clear-browser-data");
+    let cache_dir = data_dir.join("preview-shots").join("cef-profiles");
+    fs::create_dir_all(cache_dir.join("shared")).unwrap();
+    fs::create_dir_all(cache_dir.join("p_legacy")).unwrap();
+    fs::write(cache_dir.join("shared/Cookies"), vec![1u8; 2048]).unwrap();
+    fs::write(cache_dir.join("p_legacy/Cookies"), vec![2u8; 1024]).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let proj_key = state.active_project_key();
+    let preview_id =
+        state
+            .previews
+            .seed_demo_preview(&proj_key, "http://localhost:3000/", "Local App");
+    let (handoff_tx, handoff_rx) = std::sync::mpsc::channel();
+    state
+        .pending_cli_handoffs
+        .insert(preview_id, vec![(None, handoff_tx)]);
+    state.project_ui.insert(
+        "proj-bg".to_string(),
+        crate::unsaved::ProjectUiState {
+            right_pane: RightPane::Preview,
+            preview_errors_open: true,
+            ..Default::default()
+        },
+    );
+    state.show_terminal = false;
+    state.set_right_pane(RightPane::Preview);
+    state.set_active_modal(ActiveModal::Settings);
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    // Scroll the Settings body down so the Web Preview card is inside the visible viewport.
+    rt.wheel_event(rune::WheelEvent::new(0.0, -300.0).at(700.0, 320.0));
+    rt.frame(2.1);
+    assert!(!rt.state.confirm_clear_browser_data);
+
+    let sub_rect = rt.presented("settings-web-preview-subtitle").unwrap().0;
+    let btn_rect = rt.presented("settings-clear-browser-data").unwrap().0;
+    assert!(
+        sub_rect[0] + sub_rect[2] <= btn_rect[0] + 0.5,
+        "subtitle {sub_rect:?} overlaps Clear Browser Data button {btn_rect:?}"
+    );
+
+    rt.click("settings-clear-browser-data");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.confirm_clear_browser_data);
+    assert!(cache_dir.join("shared/Cookies").exists());
+    let sub_confirm = rt.presented("settings-web-preview-subtitle").unwrap().0;
+    let cancel_rect = rt
+        .presented("settings-clear-browser-data-cancel")
+        .unwrap()
+        .0;
+    assert!(
+        sub_confirm[0] + sub_confirm[2] <= cancel_rect[0] + 0.5,
+        "subtitle {sub_confirm:?} overlaps Cancel button {cancel_rect:?}"
+    );
+
+    rt.click("settings-clear-browser-data-cancel");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.confirm_clear_browser_data);
+    assert!(cache_dir.join("shared/Cookies").exists());
+
+    rt.click("settings-clear-browser-data");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-clear-browser-data-confirm");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.confirm_clear_browser_data);
+    assert!(!cache_dir.join("shared").exists());
+    assert!(!cache_dir.join("p_legacy").exists());
+    assert!(rt.state.previews.sessions().is_empty());
+    assert_eq!(rt.state.right_pane, RightPane::None);
+    assert!(
+        rt.state.show_terminal,
+        "closing Preview on Clear Browser Data must restore terminal when hidden"
+    );
+    let bg_ui = rt.state.project_ui.get("proj-bg").unwrap();
+    assert_eq!(bg_ui.right_pane, RightPane::None);
+    assert!(!bg_ui.preview_errors_open);
+    let handoff_resp = handoff_rx
+        .try_recv()
+        .expect("pending CLI handoff must be cancelled immediately");
+    assert_eq!(
+        handoff_resp
+            .data
+            .as_ref()
+            .and_then(|d| d["decision"].as_str()),
+        Some("cancel")
+    );
+    assert!(
+        rt.state
+            .stacked_toasts
+            .iter()
+            .any(|t| t.tone == ToastTone::Success && t.message.contains("Cleared browser cookies")),
+        "expected success toast, got {:?}",
+        rt.state.stacked_toasts
     );
 
     let _ = fs::remove_dir_all(&data_dir);

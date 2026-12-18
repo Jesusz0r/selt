@@ -12,7 +12,7 @@ use selt_shared::permissions::AgentPermissionMode;
 use serde_json::{Value, json};
 
 use crate::tool_dispatch::{SchemaType, ToolSchema};
-use crate::tools::browser::run_bounded_cli;
+use crate::tools::browser::{resolve_binary, run_bounded_cli};
 use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult};
 
 pub const DESKTOP_TOOL_NAME: &str = "desktop";
@@ -321,20 +321,7 @@ pub fn build_desktop_cli_args(req: &DesktopRequest) -> Vec<String> {
 }
 
 fn resolve_desktop_binary() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("SELT_AGENT_DESKTOP_BIN").filter(|v| !v.is_empty()) {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join("agent-desktop");
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    resolve_binary("SELT_AGENT_DESKTOP_BIN", "agent-desktop")
 }
 
 pub fn is_desktop_available() -> bool {

@@ -396,9 +396,9 @@ fn create_new_entry_respects_active_write_lease() {
     assert!(!proj.join("blocked.rs").exists());
     assert!(
         state
-            .status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("write lease already held"))
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message.contains("write lease already held"))
     );
 
     assert!(state.leases.release(&lease));
@@ -762,10 +762,9 @@ fn explorer_context_menu_new_copy_paste_duplicate_rename_and_delete() {
     assert!(proj.join("src/helper.rs").is_file());
     assert!(
         rt.state
-            .status_message
-            .as_deref()
-            .unwrap_or("")
-            .contains("write lease")
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message.contains("write lease"))
     );
     assert!(rt.state.leases.release(&blocker));
 
@@ -773,8 +772,8 @@ fn explorer_context_menu_new_copy_paste_duplicate_rename_and_delete() {
     rt.click("explorer-delete-confirm");
     assert!(
         !proj.join("src/helper.rs").exists(),
-        "status={:?}, pending={:?}",
-        rt.state.status_message,
+        "toasts={:?}, pending={:?}",
+        rt.state.stacked_toasts,
         rt.state.pending_delete
     );
     assert!(

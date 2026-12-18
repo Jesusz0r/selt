@@ -1,7 +1,7 @@
 //! Tab body builders for the Mineral Precision Settings modal.
 
 use rune::tok::{TextStyle, radius, type_};
-use rune::{Align, El, col, el, row, spacer, text, text_input};
+use rune::{Align, El, Tx, col, el, row, spacer, text, text_input};
 use selt_editor::kit::{SeltPalette, code_font_family};
 use selt_runtime::app_update::AppUpdateState;
 use selt_shared::commands::{COMMAND_DEFINITIONS, CommandCategory};
@@ -180,7 +180,119 @@ pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
                         }),
                 ),
         )
+        .child(web_preview_settings_section(state, p))
         .child(updates_settings_section(state, p))
+}
+
+fn web_preview_settings_section(state: &AppState, p: SeltPalette) -> El {
+    let controls = if state.bg_clear_browser_data.is_some() {
+        el().key("settings-clear-browser-data-busy")
+            .h(28.0)
+            .px(11.0)
+            .shrink_by(0.0)
+            .center()
+            .radius(radius::SM)
+            .fill(p.bg_raised)
+            .border(1.0, p.border)
+            .child(
+                text("Clearing…")
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(p.text_dim),
+            )
+    } else if state.confirm_clear_browser_data {
+        row()
+            .shrink_by(0.0)
+            .center_y()
+            .gap(6.0)
+            .child(choice_pill(
+                "settings-clear-browser-data-cancel".to_string(),
+                "Cancel",
+                TextStyle::new(11.5, 500.0),
+                false,
+                p,
+                |s, tx| {
+                    tx.instant();
+                    s.confirm_clear_browser_data = false;
+                },
+            ))
+            .child(
+                el().key("settings-clear-browser-data-confirm")
+                    .role("button")
+                    .label("Confirm clear all browser data")
+                    .focusable(true)
+                    .h(28.0)
+                    .px(11.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .radius(radius::SM)
+                    .cursor(rune::Cursor::Pointer)
+                    .fill(p.red)
+                    .hover(p.red.alpha(0.88))
+                    .border(1.0, p.red)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        tx.instant();
+                        s.clear_all_browser_data_command();
+                    })
+                    .child(
+                        text("Confirm Clear")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(p.on_accent)
+                            .a11y_hidden(),
+                    ),
+            )
+    } else {
+        choice_pill(
+            "settings-clear-browser-data".to_string(),
+            "Clear Browser Data",
+            TextStyle::new(11.5, 500.0),
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                s.confirm_clear_browser_data = true;
+            },
+        )
+    };
+
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(group_label("WEB PREVIEW", p))
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .instant_changes()
+                .radius(radius::MD)
+                .fill(p.bg)
+                .border(1.0, p.border)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Browser cookies & site data")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(p.text),
+                        )
+                        .child(
+                            text("Shared across projects and restarts. Use Private on a tab to isolate.")
+                                .key("settings-web-preview-subtitle")
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap_anywhere()
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(p.text_dim),
+                        ),
+                )
+                .child(controls),
+        )
 }
 
 fn updates_settings_section(state: &AppState, p: SeltPalette) -> El {

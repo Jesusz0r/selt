@@ -6,7 +6,7 @@ use selt_shared::commands::{COMMAND_DEFINITIONS, default_shortcuts};
 use selt_shared::preferences::AppPreferences;
 use selt_terminal::state::TerminalTabKind;
 
-use crate::app::{ActiveModal, ActivePane, AppState};
+use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::menu::matches_chord;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -280,7 +280,7 @@ pub(crate) fn is_standard_edit_chord(event: &KeyEvent) -> bool {
     let primary_only = if cfg!(target_os = "macos") {
         event.mods.cmd && !event.mods.ctrl && !event.mods.alt
     } else {
-        event.mods.ctrl && !event.mods.cmd && !event.mods.alt
+        event.mods.ctrl && !event.mods.logo && !event.mods.alt
     };
     if !primary_only {
         return false;
@@ -293,6 +293,128 @@ pub(crate) fn is_standard_edit_chord(event: &KeyEvent) -> bool {
         event.is_command(ch)
             || matches!(&event.key, Key::Text(s) if s.len() == 1 && s.eq_ignore_ascii_case(&ch.to_string()))
     })
+}
+
+fn handle_preview_shortcuts(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.active_pane != ActivePane::Preview
+        || state.right_pane != RightPane::Preview
+        || state.terminal_fullscreen
+        || state.active_modal != ActiveModal::None
+    {
+        return false;
+    }
+    if matches!(event.key, Key::Escape) {
+        let cleared_confirm = state.preview_confirm_clear_site.take().is_some();
+        if !state.has_focused_text_input()
+            && let Some(id) = state
+                .previews
+                .active_session()
+                .filter(|s| s.state.loading)
+                .map(|s| s.state.preview_id.clone())
+        {
+            state.previews.stop_loading(&id);
+            return true;
+        }
+        if cleared_confirm {
+            return true;
+        }
+    }
+    let primary_only = if cfg!(target_os = "macos") {
+        event.mods.cmd && !event.mods.ctrl && !event.mods.alt
+    } else {
+        event.mods.ctrl && !event.mods.logo && !event.mods.alt
+    };
+    if !primary_only {
+        return false;
+    }
+    let is_char = |ch: char| {
+        event.is_command(ch)
+            || matches!(&event.key, Key::Text(s) if s.len() == 1 && s.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&ch)))
+    };
+    if is_char('=') || is_char('+') {
+        if let Some(id) = state.active_preview_id() {
+            state.previews.adjust_zoom(&id, 10);
+        }
+        return true;
+    }
+    if event.mods.shift {
+        return false;
+    }
+    if is_char('l') {
+        let len = state.preview_url_input.text.len();
+        state.preview_url_input.set_selection(0, len);
+        tx.focus("preview-url-input", false);
+        return true;
+    }
+    if is_char('w') {
+        if let Some(idx) = state.previews.active_index() {
+            crate::hooks::close_preview_tab_at(state, idx, tx);
+        } else {
+            state.close_right_pane_completely();
+            state.save_layout_prefs();
+            state.focus_terminal_if_visible(tx);
+        }
+        return true;
+    }
+    if is_char('t') {
+        crate::hooks::reset_preview_tab_transient_ui(state);
+        state.open_new_preview_tab("http://localhost:3000");
+        state.previews.sync_tab_visibility(true);
+        if let Some(idx) = state.previews.active_index() {
+            tx.scroll_into_view_in("preview-tabs-scroll", format!("preview-tab-{idx}"));
+        }
+        let len = state.preview_url_input.text.len();
+        state.preview_url_input.set_selection(0, len);
+        tx.focus("preview-url-input", false);
+        return true;
+    }
+    if is_char('r') {
+        state.preview_confirm_clear_site = None;
+        if !state.guard_preview_busy()
+            && let Some(id) = state.active_preview_id()
+            && let Err(err) = state.previews.reload(&id)
+        {
+            state.push_toast(crate::notifications::ToastTone::Error, err);
+        }
+        return true;
+    }
+    if is_char('[') {
+        state.preview_confirm_clear_site = None;
+        if !state.guard_preview_busy()
+            && let Some(id) = state.active_preview_id()
+            && let Err(err) = state.previews.back(&id)
+        {
+            state.push_toast(crate::notifications::ToastTone::Error, err);
+        }
+        return true;
+    }
+    if is_char(']') {
+        state.preview_confirm_clear_site = None;
+        if !state.guard_preview_busy()
+            && let Some(id) = state.active_preview_id()
+            && let Err(err) = state.previews.forward(&id)
+        {
+            state.push_toast(crate::notifications::ToastTone::Error, err);
+        }
+        return true;
+    }
+    if is_char('f') && !state.has_focused_text_input() {
+        // Prevent hijacking terminal find while interacting with Web Preview.
+        return true;
+    }
+    if is_char('-') {
+        if let Some(id) = state.active_preview_id() {
+            state.previews.adjust_zoom(&id, -10);
+        }
+        return true;
+    }
+    if is_char('0') {
+        if let Some(id) = state.active_preview_id() {
+            state.previews.reset_zoom(&id);
+        }
+        return true;
+    }
+    false
 }
 
 /// Dispatch any command bound in `state.prefs.shortcuts` (falling back to defaults),
@@ -321,6 +443,10 @@ pub(crate) fn dispatch_custom_shortcuts(
             return true;
         }
         return false;
+    }
+
+    if handle_preview_shortcuts(state, event, tx) {
+        return true;
     }
 
     // Alt+Up / Alt+Down reorders projects only when outside Terminal and no text/code input is focused.

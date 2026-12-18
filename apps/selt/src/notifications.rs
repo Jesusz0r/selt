@@ -73,6 +73,7 @@ pub(crate) struct StackedToast {
     pub(crate) tone: ToastTone,
     pub(crate) message: String,
     pub(crate) created_at: Instant,
+    pub(crate) preview_handoff_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,13 +185,7 @@ pub(crate) fn collect_attention_entries(state: &AppState) -> Vec<AttentionEntry>
     }
 
     // 4. Pending Web Preview handoffs awaiting user Continue/Cancel.
-    let preview_sessions = state
-        .bg_preview_rpc
-        .shadow
-        .as_ref()
-        .map(|s| s.sessions.as_slice())
-        .unwrap_or_else(|| state.previews.sessions());
-    for session in preview_sessions {
+    for session in state.previews.sessions() {
         if let Some(handoff) = &session.state.handoff {
             let project_key = canonicalize_project_key(&session.state.project_id);
             let summary = if handoff.reason.trim().is_empty() {
@@ -381,8 +376,17 @@ impl AppState {
                     }
                 };
                 let has_terminal = !entry.terminal_id.is_empty();
-                let should_notify =
-                    allow && (!has_terminal || !self.is_terminal_focused(&entry.terminal_id));
+                let is_handoff = entry.kind == AttentionKind::PreviewHandoff;
+                let viewing_handoff_tab = is_handoff
+                    && entry.target_id.as_deref().is_some_and(|pid| {
+                        self.window_focused
+                            && !self.terminal_fullscreen
+                            && self.right_pane == RightPane::Preview
+                            && self.active_preview_id().as_deref() == Some(pid)
+                    });
+                let should_notify = allow
+                    && !viewing_handoff_tab
+                    && (!has_terminal || !self.is_terminal_focused(&entry.terminal_id));
                 if should_notify {
                     if has_terminal {
                         let (tone, title) = match entry.kind {
@@ -402,12 +406,19 @@ impl AppState {
                                 (ToastTone::Warning, "Plan needs attention")
                             }
                         };
-                        newest_toast = Some(ToastNotice {
-                            terminal_id: entry.terminal_id.clone(),
-                            summary: format!("{}: {}", entry.title, entry.summary),
+                        newest_toast = Some(ToastNotice::new(
+                            entry.terminal_id.clone(),
+                            format!("{}: {}", entry.title, entry.summary),
                             tone,
                             title,
-                        });
+                        ));
+                    } else if is_handoff && let Some(pid) = entry.target_id.as_ref() {
+                        newest_toast = Some(ToastNotice::new(
+                            pid.clone(),
+                            format!("{}: {}", entry.title, entry.summary),
+                            ToastTone::Warning,
+                            "Preview handoff",
+                        ));
                     }
                     dispatch_os_notification(
                         &mut self.os_notify_cooldowns,
@@ -442,12 +453,12 @@ impl AppState {
                 {
                     let key = format!("done::{}", tab.id);
                     let summary = format!("{} finished its turn", tab.title);
-                    newest_toast = Some(ToastNotice {
-                        terminal_id: tab.id.clone(),
-                        summary: summary.clone(),
-                        tone: ToastTone::Success,
-                        title: "Turn finished",
-                    });
+                    newest_toast = Some(ToastNotice::new(
+                        tab.id.clone(),
+                        summary.clone(),
+                        ToastTone::Success,
+                        "Turn finished",
+                    ));
                     dispatch_os_notification(
                         &mut self.os_notify_cooldowns,
                         &key,
@@ -465,14 +476,27 @@ impl AppState {
         if let Some(notice) = newest_toast {
             self.toast_notice = Some(notice);
         } else if let Some(cur) = &self.toast_notice {
-            if self.is_terminal_focused(&cur.terminal_id) {
+            if cur.title == "Preview handoff" {
+                let viewing = self.window_focused
+                    && !self.terminal_fullscreen
+                    && self.right_pane == RightPane::Preview
+                    && self.active_preview_id().as_deref() == Some(cur.terminal_id.as_str());
+                let still_pending = entries.iter().any(|e| {
+                    e.kind == AttentionKind::PreviewHandoff
+                        && e.target_id.as_deref() == Some(cur.terminal_id.as_str())
+                });
+                if viewing || !still_pending {
+                    self.toast_notice = None;
+                }
+            } else if self.is_terminal_focused(&cur.terminal_id) {
                 self.toast_notice = None;
             } else if !entries
                 .iter()
                 .any(|e| e.terminal_id == cur.terminal_id && cur.summary.contains(&e.summary))
                 && !matches!(cur.tone, ToastTone::Success | ToastTone::Info)
             {
-                // Keep task-done / verify-passed toasts until dismissed; clear resolved blocked/verify-fail toasts.
+                // Keep task-done / verify-passed / scheduled toasts until auto-dismiss or manual
+                // dismissal; clear resolved blocked/verify-fail toasts immediately.
                 self.toast_notice = None;
             }
         }
@@ -499,30 +523,48 @@ impl AppState {
                 self.prefs.notify_only_when_unfocused,
                 self.window_focused,
             );
-            self.toast_notice = Some(ToastNotice {
-                terminal_id: terminal_id.to_string(),
+            self.toast_notice = Some(ToastNotice::new(
+                terminal_id.to_string(),
                 summary,
-                tone: ToastTone::Success,
-                title: "Verify passed",
-            });
+                ToastTone::Success,
+                "Verify passed",
+            ));
         }
     }
 
-    pub(crate) fn push_toast(&mut self, tone: ToastTone, message: impl Into<String>) {
-        let message = message.into();
+    fn push_toast_inner(
+        &mut self,
+        tone: ToastTone,
+        message: String,
+        preview_handoff_id: Option<String>,
+    ) {
         // Coalesce identical visible toasts so repeated triggers refresh instead of stacking.
-        self.stacked_toasts
-            .retain(|t| !(t.tone == tone && t.message == message));
+        self.stacked_toasts.retain(|t| {
+            !(t.tone == tone && t.message == message && t.preview_handoff_id == preview_handoff_id)
+        });
         self.toast_seq = self.toast_seq.wrapping_add(1);
         self.stacked_toasts.push(StackedToast {
             id: self.toast_seq,
             tone,
             message,
             created_at: Instant::now(),
+            preview_handoff_id,
         });
         while self.stacked_toasts.len() > MAX_STACKED_TOASTS {
             self.stacked_toasts.remove(0);
         }
+    }
+
+    pub(crate) fn push_toast(&mut self, tone: ToastTone, message: impl Into<String>) {
+        self.push_toast_inner(tone, message.into(), None);
+    }
+
+    pub(crate) fn push_preview_handoff_toast(
+        &mut self,
+        preview_id: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.push_toast_inner(ToastTone::Warning, message.into(), Some(preview_id.into()));
     }
 
     pub(crate) fn push_info_toast(&mut self, message: impl Into<String>) {
@@ -538,29 +580,41 @@ impl AppState {
     }
 
     pub(crate) fn expire_old_toasts(&mut self) -> bool {
-        let before = self.stacked_toasts.len();
         let now = Instant::now();
+        let before = self.stacked_toasts.len();
         self.stacked_toasts
-            .retain(|t| now.duration_since(t.created_at) < t.tone.auto_dismiss());
-        self.stacked_toasts.len() != before
+            .retain(|t| now.saturating_duration_since(t.created_at) < t.tone.auto_dismiss());
+        let mut changed = self.stacked_toasts.len() != before;
+        if let Some(notice) = &self.toast_notice
+            && now.saturating_duration_since(notice.created_at) >= notice.tone.auto_dismiss()
+        {
+            self.toast_notice = None;
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn next_toast_expiry_delay(&self) -> Option<Duration> {
-        if self.stacked_toasts.is_empty() {
-            return None;
-        }
         let now = Instant::now();
-        let min_remaining = self
-            .stacked_toasts
-            .iter()
-            .map(|t| {
-                t.tone
-                    .auto_dismiss()
-                    .saturating_sub(now.duration_since(t.created_at))
-            })
-            .min()
-            .unwrap_or(Duration::ZERO);
-        Some(min_remaining.max(Duration::from_millis(25)))
+        let mut min_remaining: Option<Duration> = None;
+        for toast in &self.stacked_toasts {
+            let rem = toast
+                .tone
+                .auto_dismiss()
+                .saturating_sub(now.saturating_duration_since(toast.created_at));
+            min_remaining = Some(min_remaining.map_or(rem, |m| m.min(rem)));
+        }
+        if let Some(notice) = &self.toast_notice {
+            let rem = notice
+                .tone
+                .auto_dismiss()
+                .saturating_sub(now.saturating_duration_since(notice.created_at));
+            min_remaining = Some(min_remaining.map_or(rem, |m| m.min(rem)));
+        }
+        min_remaining.map(|rem| {
+            rem.saturating_add(Duration::from_millis(15))
+                .max(Duration::from_millis(25))
+        })
     }
 
     fn select_project_by_key(&mut self, proj_key: &str) {
@@ -592,27 +646,19 @@ impl AppState {
                 self.activity_ui.expanded = Some(true);
             }
             AttentionKind::PreviewHandoff => {
-                self.select_project_by_key(&entry.project_key);
                 if let Some(pid) = entry.target_id.as_deref() {
-                    if self.bg_preview_rpc.is_busy() {
-                        self.bg_preview_rpc
-                            .defer_activate_preview_id(pid.to_string());
-                    } else if let Some(idx) = self
-                        .previews
-                        .sessions()
-                        .iter()
-                        .position(|s| s.state.preview_id == pid)
-                    {
-                        self.previews.activate_tab(idx);
+                    self.focus_preview_handoff_by_id(pid);
+                } else {
+                    self.select_project_by_key(&entry.project_key);
+                    self.set_terminal_fullscreen(false);
+                    self.set_right_pane(RightPane::Preview);
+                    self.active_pane = ActivePane::Preview;
+                    if self.active_modal == ActiveModal::Attention {
+                        self.close_active_modal();
                     }
+                    self.previews.sync_tab_visibility(true);
+                    let _ = self.sync_preview_pixels();
                 }
-                self.terminal_fullscreen = false;
-                self.set_right_pane(RightPane::Preview);
-                self.active_pane = ActivePane::Preview;
-                if self.active_modal == ActiveModal::Attention {
-                    self.close_active_modal();
-                }
-                let _ = self.sync_preview_pixels();
             }
             AttentionKind::VerifyFailed => {
                 self.focus_attention_terminal(&entry.terminal_id);
@@ -630,6 +676,63 @@ impl AppState {
                     self.close_active_modal();
                 }
             }
+        }
+    }
+
+    pub(crate) fn focus_preview_handoff_by_id(&mut self, preview_id: &str) {
+        if let Some(proj_key) = self
+            .previews
+            .sessions()
+            .iter()
+            .find(|s| s.state.preview_id == preview_id)
+            .map(|s| s.state.project_id.clone())
+        {
+            self.select_project_by_key(&proj_key);
+        }
+        if let Some(idx) = self
+            .previews
+            .sessions()
+            .iter()
+            .position(|s| s.state.preview_id == preview_id)
+        {
+            self.previews.activate_tab(idx);
+        }
+        self.set_terminal_fullscreen(false);
+        self.set_right_pane(RightPane::Preview);
+        self.active_pane = ActivePane::Preview;
+        self.close_active_modal();
+        self.palette.close();
+        self.terminal_chooser.close();
+        if self
+            .toast_notice
+            .as_ref()
+            .is_some_and(|n| n.title == "Preview handoff" && n.terminal_id == preview_id)
+        {
+            self.toast_notice = None;
+        }
+        self.previews.sync_tab_visibility(true);
+        let _ = self.sync_preview_pixels();
+    }
+
+    pub(crate) fn focus_first_pending_preview_handoff(&mut self) {
+        let active_key = self.active_project_key();
+        let pid = self
+            .previews
+            .any_pending_handoff_in_project(&active_key)
+            .or_else(|| {
+                self.previews
+                    .sessions()
+                    .iter()
+                    .find(|s| s.state.handoff.is_some())
+                    .map(|s| s.state.preview_id.clone())
+            });
+        if let Some(pid) = pid {
+            self.focus_preview_handoff_by_id(&pid);
+        } else {
+            self.set_terminal_fullscreen(false);
+            self.set_right_pane(RightPane::Preview);
+            self.active_pane = ActivePane::Preview;
+            self.previews.sync_tab_visibility(true);
         }
     }
 
@@ -664,7 +767,7 @@ impl AppState {
         }
         self.terminals.activate_by_id(terminal_id);
         self.terminals.activity.clear_failure(terminal_id);
-        self.terminal_fullscreen = false;
+        self.set_terminal_fullscreen(false);
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
         self.close_active_modal();
@@ -774,13 +877,15 @@ pub(crate) fn notification_toast(
     p: SeltPalette,
 ) -> El {
     let tid = notice.terminal_id.clone();
+    let is_preview_handoff = notice.title == "Preview handoff";
     let width = (window_span[0] - 32.0).clamp(220.0, 340.0);
     let is_light = theme == ThemeId::Light;
     let tone = notice.tone;
     let title = notice.title;
     let body_style = TextStyle::new(12.5, 400.0).lh(17.5);
+    let card_tid = tid.clone();
 
-    toast_card_style(
+    let mut card = toast_card_style(
         row()
             .key("notification-toast")
             .role("status")
@@ -789,84 +894,104 @@ pub(crate) fn notification_toast(
         width,
         p,
         is_light,
-    )
-    .px(12.0)
-    .py(11.0)
-    .items_start()
-    .gap(10.0)
-    .child(toast_icon_badge(tone, p).mt(1.0))
-    .child(
-        col()
-            .grow(1.0)
-            .shrink_by(1.0)
-            .min_w(0.0)
-            .gap(4.0)
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .center_y()
-                    .gap(6.0)
-                    .child(
-                        text(title)
-                            .font(TextStyle::new(12.5, 600.0))
-                            .color(p.text)
-                            .shrink_by(0.0),
-                    )
-                    .child(
-                        text(notice.terminal_id.clone())
-                            .font(TextStyle::new(10.5, 500.0).mono())
-                            .color(p.text_dim)
-                            .grow(1.0)
-                            .shrink_by(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(toast_close_button(
-                        "toast-dismiss",
-                        "Dismiss notification",
-                        p,
-                        |s: &mut AppState| s.toast_notice = None,
-                    )),
-            )
-            .child(
-                text(notice.summary.clone())
-                    .key("toast-summary")
-                    .font(body_style)
-                    .color(p.text_dim)
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap_anywhere()
-                    .max_lines(3),
-            )
-            .child(
-                row().w_full().pt(4.0).justify_end().child(
-                    el().key("toast-jump")
-                        .role("button")
-                        .label("Jump to terminal")
-                        .focusable(true)
-                        .h(24.0)
-                        .px(10.0)
-                        .center()
-                        .radius(6.0)
-                        .continuous_corners()
-                        .cursor(Cursor::Pointer)
-                        .fill(p.bg_hover)
-                        .hover(p.selection)
-                        .border(1.0, p.border)
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.focus_attention_terminal(&tid);
-                            s.focus_terminal_if_visible(tx);
-                        })
+    );
+    if is_preview_handoff {
+        card = card
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState| {
+                s.focus_preview_handoff_by_id(&card_tid);
+            });
+    }
+    card.px(12.0)
+        .py(11.0)
+        .items_start()
+        .gap(10.0)
+        .child(toast_icon_badge(tone, p).mt(1.0))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink_by(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(6.0)
                         .child(
-                            text("Open terminal →")
+                            text(title)
+                                .font(TextStyle::new(12.5, 600.0))
+                                .color(p.text)
+                                .shrink_by(0.0),
+                        )
+                        .child(
+                            text(notice.terminal_id.clone())
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(p.text_dim)
+                                .grow(1.0)
+                                .shrink_by(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(toast_close_button(
+                            "toast-dismiss",
+                            "Dismiss notification",
+                            p,
+                            |s: &mut AppState| s.toast_notice = None,
+                        )),
+                )
+                .child(
+                    text(notice.summary.clone())
+                        .key("toast-summary")
+                        .font(body_style)
+                        .color(p.text_dim)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .max_lines(3),
+                )
+                .child(
+                    row().w_full().pt(4.0).justify_end().child(
+                        el().key("toast-jump")
+                            .role("button")
+                            .label(if is_preview_handoff {
+                                "Jump to preview"
+                            } else {
+                                "Jump to terminal"
+                            })
+                            .focusable(true)
+                            .h(24.0)
+                            .px(10.0)
+                            .center()
+                            .radius(6.0)
+                            .continuous_corners()
+                            .cursor(Cursor::Pointer)
+                            .fill(p.bg_hover)
+                            .hover(p.selection)
+                            .border(1.0, p.border)
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                if is_preview_handoff {
+                                    s.focus_preview_handoff_by_id(&tid);
+                                    tx.focus("preview-canvas", false);
+                                } else {
+                                    s.focus_attention_terminal(&tid);
+                                    s.focus_terminal_if_visible(tx);
+                                }
+                            })
+                            .child(
+                                text(if is_preview_handoff {
+                                    "Open preview →"
+                                } else {
+                                    "Open terminal →"
+                                })
                                 .font(TextStyle::new(11.5, 500.0))
                                 .color(p.text)
                                 .a11y_hidden(),
-                        ),
+                            ),
+                    ),
                 ),
-            ),
-    )
+        )
 }
 
 pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
@@ -884,35 +1009,51 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
         .pin(None, None, Some(16.0), Some(40.0));
     for toast in &state.stacked_toasts {
         let tid = toast.id;
+        let is_handoff_toast = toast.preview_handoff_id.is_some();
+        let mut card = toast_card_style(
+            row().key(format!("stacked-toast-{tid}")).role("status"),
+            width,
+            p,
+            is_light,
+        );
+        if is_handoff_toast {
+            let handoff_preview_id = toast.preview_handoff_id.clone();
+            card = card
+                .cursor(Cursor::Pointer)
+                .help("Click to open Web Preview tab awaiting handoff")
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    if let Some(pid) = handoff_preview_id.as_deref() {
+                        s.focus_preview_handoff_by_id(pid);
+                    } else {
+                        s.focus_first_pending_preview_handoff();
+                    }
+                    s.dismiss_stacked_toast(tid);
+                    tx.focus("preview-canvas", false);
+                });
+        }
         stack = stack.child(
-            toast_card_style(
-                row().key(format!("stacked-toast-{tid}")).role("status"),
-                width,
-                p,
-                is_light,
-            )
-            .px(12.0)
-            .py(10.0)
-            .items_start()
-            .gap(10.0)
-            .child(toast_icon_badge(toast.tone, p).mt(1.0))
-            .child(
-                text(toast.message.clone())
-                    .key(format!("stacked-toast-text-{tid}"))
-                    .font(body_style)
-                    .color(p.text)
-                    .grow(1.0)
-                    .shrink_by(1.0)
-                    .min_w(0.0)
-                    .wrap_anywhere()
-                    .max_lines(3),
-            )
-            .child(toast_close_button(
-                format!("stacked-toast-dismiss-{tid}"),
-                "Dismiss notification",
-                p,
-                move |s: &mut AppState| s.dismiss_stacked_toast(tid),
-            )),
+            card.px(12.0)
+                .py(10.0)
+                .items_start()
+                .gap(10.0)
+                .child(toast_icon_badge(toast.tone, p).mt(1.0))
+                .child(
+                    text(toast.message.clone())
+                        .key(format!("stacked-toast-text-{tid}"))
+                        .font(body_style)
+                        .color(p.text)
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .max_lines(3),
+                )
+                .child(toast_close_button(
+                    format!("stacked-toast-dismiss-{tid}"),
+                    "Dismiss notification",
+                    p,
+                    move |s: &mut AppState| s.dismiss_stacked_toast(tid),
+                )),
         );
     }
     Some(stack)

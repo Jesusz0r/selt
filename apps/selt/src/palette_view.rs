@@ -386,10 +386,15 @@ pub fn palette_overlay<S: 'static>(
                 PaletteItem::Session(hit) => {
                     let hit_clone = hit.clone();
                     let on_sess = hooks.on_open_session.clone();
+                    let heading = hit
+                        .title
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or(&hit.session_id);
                     col()
                         .key(row_key)
                         .role("button")
-                        .label(format!("Session {}", hit.session_id))
+                        .label(format!("Resume session {heading}"))
                         .checked(is_selected)
                         .focusable(true)
                         .w_full()
@@ -413,7 +418,7 @@ pub fn palette_overlay<S: 'static>(
                         .hover(p.bg_hover)
                         .on_press(move |s: &mut S, tx: &mut Tx| on_sess(s, hit_clone.clone(), tx))
                         .child(
-                            text(format!("{} · {}", hit.session_id, hit.role))
+                            text(format!("{heading} · {}", hit.role))
                                 .font(mono)
                                 .color(p.accent)
                                 .truncate()

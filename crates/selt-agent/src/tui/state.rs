@@ -170,6 +170,8 @@ pub struct TuiApp {
     pub plan_mode: bool,
     pub diagnostics: FrontMatterDiagnostics,
     pub skills: Vec<SkillIndexSkill>,
+    pub session_title: Option<String>,
+    pub session_title_custom: bool,
 
     pub entries: Vec<TranscriptEntry>,
     pub thinking_visible: bool,
@@ -220,6 +222,8 @@ impl TuiApp {
             plan_mode: cfg.plan_mode,
             diagnostics: cfg.diagnostics,
             skills: cfg.skills,
+            session_title: None,
+            session_title_custom: false,
             entries: Vec::new(),
             thinking_visible: true,
             scroll_top: Cell::new(0),

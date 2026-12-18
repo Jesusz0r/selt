@@ -17,6 +17,8 @@ pub(crate) struct DomElement {
     pub(crate) placeholder: String,
     pub(crate) href: Option<String>,
     pub(crate) input_type: String,
+    pub(crate) sensitive: bool,
+    pub(crate) options: Vec<(String, String)>,
     pub(crate) hidden: bool,
     pub(crate) disabled: bool,
     pub(crate) onclick: Option<String>,
@@ -48,6 +50,13 @@ impl DomElement {
         self.tag == "input" && self.input_type.eq_ignore_ascii_case("password")
     }
 
+    pub(crate) fn is_secret(&self) -> bool {
+        self.is_password()
+            || self.sensitive
+            || (matches!(self.tag.as_str(), "input" | "textarea")
+                && looks_like_secret_value(&self.value))
+    }
+
     pub(crate) fn selector(&self, idx: usize) -> String {
         if let Some(id) = &self.dom_id
             && !id.is_empty()
@@ -60,15 +69,37 @@ impl DomElement {
 
     pub(crate) fn display_label(&self) -> String {
         if matches!(self.tag.as_str(), "input" | "textarea") {
-            if !self.value.is_empty() {
-                return if self.is_password() {
-                    "*".repeat(self.value.chars().count().min(16))
+            if self.is_secret() {
+                if !self.placeholder.is_empty() {
+                    return self.placeholder.clone();
+                }
+                return if !self.value.is_empty() {
+                    "[redacted]".to_string()
                 } else {
-                    self.value.clone()
+                    String::new()
                 };
+            }
+            if !self.value.is_empty() {
+                return self.value.clone();
             }
             if !self.placeholder.is_empty() {
                 return self.placeholder.clone();
+            }
+        }
+        if self.tag == "select" {
+            if let Some((val, lbl)) = self.options.iter().find(|(v, _)| v == &self.value) {
+                return if lbl.is_empty() {
+                    val.clone()
+                } else {
+                    lbl.clone()
+                };
+            }
+            if let Some((val, lbl)) = self.options.first() {
+                return if lbl.is_empty() {
+                    val.clone()
+                } else {
+                    lbl.clone()
+                };
             }
         }
         self.text.clone()
@@ -167,6 +198,8 @@ impl DomDocument {
                 continue;
             }
 
+            let mut options = Vec::new();
+            let mut selected_option_value = None;
             let inner_text = if self_closing || matches!(tag_name.as_str(), "input") {
                 String::new()
             } else {
@@ -174,6 +207,11 @@ impl DomDocument {
                 if let Some(close_rel) = html[pos..].to_ascii_lowercase().find(&close_pat) {
                     let raw_inner = &html[pos..pos + close_rel];
                     pos += close_rel + close_pat.len();
+                    if tag_name == "select" {
+                        let (opts, selected) = extract_select_options(raw_inner);
+                        options = opts;
+                        selected_option_value = selected;
+                    }
                     strip_inner_tags(raw_inner)
                 } else {
                     String::new()
@@ -184,10 +222,19 @@ impl DomDocument {
             let role = extract_attr(attrs_raw, "role")
                 .map(|r| r.to_ascii_lowercase())
                 .unwrap_or_else(|| default_role(&tag_name).to_string());
-            let value = extract_attr(attrs_raw, "value").unwrap_or_default();
+            let value = if tag_name == "select" {
+                selected_option_value
+                    .or_else(|| options.first().map(|(v, _)| v.clone()))
+                    .unwrap_or_default()
+            } else if tag_name == "textarea" {
+                inner_text.clone()
+            } else {
+                extract_attr(attrs_raw, "value").unwrap_or_default()
+            };
             let placeholder = extract_attr(attrs_raw, "placeholder").unwrap_or_default();
             let href = extract_attr(attrs_raw, "href");
             let input_type = extract_attr(attrs_raw, "type").unwrap_or_default();
+            let sensitive = is_secret_element_attrs(&tag_name, attrs_raw);
             let hidden = has_flag_attr(attrs_raw, "hidden")
                 || extract_attr(attrs_raw, "aria-hidden")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true"))
@@ -197,7 +244,7 @@ impl DomDocument {
                 || extract_attr(attrs_raw, "aria-disabled")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true"));
             let onclick = extract_attr(attrs_raw, "onclick");
-            let text = if inner_text.is_empty() {
+            let text = if inner_text.is_empty() || tag_name == "textarea" {
                 extract_attr(attrs_raw, "aria-label").unwrap_or_default()
             } else {
                 sanitize_preview_text(&inner_text, 200)
@@ -220,6 +267,8 @@ impl DomDocument {
                 placeholder,
                 href,
                 input_type,
+                sensitive,
+                options,
                 hidden,
                 disabled,
                 onclick,
@@ -415,28 +464,61 @@ impl DomDocument {
                 }
                 DomActionOutcome::ok(serde_json::json!({ "pressed": key }), false)
             }
-            PreviewDomAction::Wait { ms, selector, text } => {
-                if let Some(delay) = ms {
-                    std::thread::sleep(std::time::Duration::from_millis(delay.min(20_000)));
-                    return DomActionOutcome::ok(serde_json::json!({ "waitedMs": delay }), false);
-                }
-                if let Some(sel) = selector {
-                    if self.resolve_selector(&sel).is_some() {
-                        return DomActionOutcome::ok(serde_json::json!({ "matched": sel }), false);
-                    }
-                    return DomActionOutcome::err(format!("Timed out waiting for {sel}"));
-                }
-                if let Some(needle) = text {
-                    let found = self.elements.iter().any(|el| {
-                        !el.hidden && (el.text.contains(&needle) || el.value.contains(&needle))
-                    }) || self.title.contains(&needle);
-                    if found {
+            PreviewDomAction::Wait {
+                ms,
+                selector,
+                text,
+                timeout_ms,
+                state,
+                url_contains,
+            } => {
+                let has_condition = selector.is_some()
+                    || text.is_some()
+                    || state.is_some()
+                    || url_contains.is_some();
+                if !has_condition {
+                    if let Some(delay) = ms.or(timeout_ms) {
+                        std::thread::sleep(std::time::Duration::from_millis(delay.min(20_000)));
                         return DomActionOutcome::ok(
-                            serde_json::json!({ "matchedText": needle }),
+                            serde_json::json!({ "waitedMs": delay }),
                             false,
                         );
                     }
-                    return DomActionOutcome::err(format!("Timed out waiting for text: {needle}"));
+                    return DomActionOutcome::ok(serde_json::json!({ "waited": true }), false);
+                }
+                if let Some(ref sub) = url_contains
+                    && !current_url.contains(sub.as_str())
+                {
+                    return DomActionOutcome::err(format!(
+                        "Timed out waiting for URL containing: {sub}"
+                    ));
+                }
+                if let Some(ref sel) = selector {
+                    let found_idx = self.resolve_selector(sel);
+                    let want = state.as_deref().unwrap_or("visible");
+                    let ok = match want {
+                        "detached" => found_idx.is_none(),
+                        "hidden" => found_idx.is_none_or(|i| self.elements[i].hidden),
+                        "attached" => found_idx.is_some(),
+                        _ => found_idx.is_some_and(|i| !self.elements[i].hidden),
+                    };
+                    if !ok {
+                        return DomActionOutcome::err(format!(
+                            "Timed out waiting for {sel} ({want})"
+                        ));
+                    }
+                }
+                if let Some(ref needle) = text {
+                    let found = self.elements.iter().any(|el| {
+                        !el.hidden
+                            && (el.text.contains(needle.as_str())
+                                || (!el.is_secret() && el.value.contains(needle.as_str())))
+                    }) || self.title.contains(needle.as_str());
+                    if !found {
+                        return DomActionOutcome::err(format!(
+                            "Timed out waiting for text: {needle}"
+                        ));
+                    }
                 }
                 DomActionOutcome::ok(serde_json::json!({ "waited": true }), false)
             }
@@ -448,13 +530,26 @@ impl DomDocument {
                         Some(sel) => match self.resolve_selector(&sel) {
                             Some(idx) => {
                                 let el = &self.elements[idx];
-                                format!("<{}>{}</{}>", el.tag, el.text, el.tag)
+                                if el.is_secret() {
+                                    if el.tag == "textarea" {
+                                        "<textarea>[redacted]</textarea>".to_string()
+                                    } else {
+                                        let kind = if el.input_type.is_empty() {
+                                            "password"
+                                        } else {
+                                            el.input_type.as_str()
+                                        };
+                                        format!("<input type=\"{kind}\" value=\"[redacted]\"/>")
+                                    }
+                                } else {
+                                    format!("<{}>{}</{}>", el.tag, el.text, el.tag)
+                                }
                             }
                             None => {
                                 return DomActionOutcome::err(format!("Element not found: {sel}"));
                             }
                         },
-                        None => self.raw_html.clone(),
+                        None => redact_password_values_in_html(&self.raw_html),
                     },
                     PreviewGetProperty::Text => match selector {
                         Some(sel) => match self.resolve_selector(&sel) {
@@ -481,9 +576,10 @@ impl DomDocument {
                             return DomActionOutcome::err(format!("Element not found: {sel}"));
                         };
                         let el = &self.elements[idx];
-                        if el.is_password() {
-                            return DomActionOutcome::err(
-                                "cannot read password field value".to_string(),
+                        if el.is_secret() {
+                            return DomActionOutcome::ok(
+                                serde_json::json!({ "value": "[redacted]", "masked": true }),
+                                false,
                             );
                         }
                         el.value.clone()
@@ -497,10 +593,21 @@ impl DomDocument {
                 amount,
                 selector,
             } => {
-                if let Some(sel) = &selector
-                    && self.resolve_selector(sel).is_none()
-                {
-                    return DomActionOutcome::err(format!("Element not found: {sel}"));
+                let target_idx = if let Some(sel) = &selector {
+                    let Some(idx) = self.resolve_selector(sel) else {
+                        return DomActionOutcome::err(format!("Element not found: {sel}"));
+                    };
+                    Some(idx)
+                } else {
+                    None
+                };
+                if let (None, Some(idx)) = (direction, target_idx) {
+                    let rect = self.elements[idx].rect;
+                    *scroll_y = (rect.y - 200).max(0);
+                    return DomActionOutcome::ok(
+                        serde_json::json!({ "scrollY": *scroll_y, "intoView": true }),
+                        true,
+                    );
                 }
                 let amt = amount.unwrap_or(240).clamp(0, 10_000);
                 match direction.unwrap_or(PreviewScrollDirection::Down) {
@@ -514,7 +621,7 @@ impl DomDocument {
                             .map(|e| e.rect.y + e.rect.height as i32)
                             .max()
                             .unwrap_or(0);
-                        *scroll_y = max_y.saturating_sub(200);
+                        *scroll_y = max_y.saturating_sub(200).max(0);
                     }
                     PreviewScrollDirection::Left | PreviewScrollDirection::Right => {}
                 }
@@ -536,6 +643,37 @@ impl DomDocument {
                 };
                 let rect = self.elements[idx].rect;
                 DomActionOutcome::ok(serde_json::json!({ "rect": rect }), false)
+            }
+            PreviewDomAction::SelectOption {
+                selector,
+                value,
+                label,
+            } => {
+                let Some(idx) = self.resolve_selector(&selector) else {
+                    return DomActionOutcome::err(format!("Element not found: {selector}"));
+                };
+                if self.elements[idx].disabled {
+                    return DomActionOutcome::err(format!("Element is disabled: {selector}"));
+                }
+                if self.elements[idx].tag != "select" {
+                    return DomActionOutcome::err(format!("Element is not a <select>: {selector}"));
+                }
+                let matched = self.elements[idx]
+                    .options
+                    .iter()
+                    .find(|(opt_val, opt_lbl)| {
+                        value.as_deref().is_some_and(|v| opt_val == v)
+                            || label.as_deref().is_some_and(|l| opt_lbl == l)
+                    })
+                    .cloned();
+                let Some((chosen_val, chosen_lbl)) = matched else {
+                    return DomActionOutcome::err(format!("Option not found in {selector}"));
+                };
+                self.elements[idx].value = chosen_val.clone();
+                DomActionOutcome::ok(
+                    serde_json::json!({ "selected": selector, "value": chosen_val, "label": chosen_lbl }),
+                    true,
+                )
             }
         }
     }
@@ -665,6 +803,279 @@ fn default_role(tag: &str) -> &'static str {
     }
 }
 
+fn extract_select_options(raw_inner: &str) -> (Vec<(String, String)>, Option<String>) {
+    let mut out = Vec::new();
+    let mut selected = None;
+    let lower = raw_inner.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<option") {
+        let start = pos + rel;
+        let after_name = start + "<option".len();
+        if let Some(next_b) = raw_inner.as_bytes().get(after_name).copied()
+            && !next_b.is_ascii_whitespace()
+            && !matches!(next_b, b'>' | b'/')
+        {
+            pos = after_name;
+            continue;
+        }
+        let Some(gt) = raw_inner[start..].find('>') else {
+            break;
+        };
+        let attrs = &raw_inner[after_name..start + gt];
+        let body_start = start + gt + 1;
+        let body_end = lower[body_start..]
+            .find("</option>")
+            .map(|r| body_start + r)
+            .unwrap_or(raw_inner.len());
+        let label = sanitize_preview_text(&strip_inner_tags(&raw_inner[body_start..body_end]), 200);
+        let value = extract_attr(attrs, "value").unwrap_or_else(|| label.clone());
+        if has_flag_attr(attrs, "selected") {
+            selected = Some(value.clone());
+        }
+        out.push((value, label));
+        pos = (body_end + "</option>".len()).min(raw_inner.len());
+    }
+    (out, selected)
+}
+
+const SECRET_HINT_TOKENS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "api_key",
+    "api-key",
+    "apikey",
+    "auth_key",
+    "auth-key",
+    "authkey",
+    "private_key",
+    "private-key",
+    "privatekey",
+    "cvv",
+    "cvc",
+    "ssn",
+];
+
+fn is_secret_hint(hint: &str) -> bool {
+    let lower = hint.to_ascii_lowercase();
+    SECRET_HINT_TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+fn is_secret_element_attrs(tag: &str, attrs: &str) -> bool {
+    if !matches!(tag, "input" | "textarea") {
+        return false;
+    }
+    let spans = parse_attr_spans(attrs);
+    for span in spans {
+        let name = &attrs[span.name_start..span.name_end];
+        let Some((vs, ve)) = span.value_span else {
+            continue;
+        };
+        let val = &attrs[vs..ve];
+        if name.eq_ignore_ascii_case("type") && val.eq_ignore_ascii_case("password") {
+            return true;
+        }
+        if (name.eq_ignore_ascii_case("name")
+            || name.eq_ignore_ascii_case("id")
+            || name.eq_ignore_ascii_case("autocomplete"))
+            && is_secret_hint(val)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_secret_value(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let len = bytes.len();
+    for i in 0..len {
+        if i > 0 {
+            let prev = bytes[i - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+        }
+        let rest = &bytes[i..];
+        let prefixed = |prefix: &[u8], min_tail: usize, pred: fn(u8) -> bool| -> bool {
+            if !rest.starts_with(prefix) {
+                return false;
+            }
+            rest[prefix.len()..]
+                .iter()
+                .take_while(|&&b| pred(b))
+                .count()
+                >= min_tail
+        };
+        let is_tok: fn(u8) -> bool = |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        let is_alnum: fn(u8) -> bool = |b| b.is_ascii_alphanumeric();
+        let is_upper_num: fn(u8) -> bool = |b| b.is_ascii_uppercase() || b.is_ascii_digit();
+        let is_slack: fn(u8) -> bool = |b| b.is_ascii_alphanumeric() || b == b'-';
+        let is_bearer_tok: fn(u8) -> bool =
+            |b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+
+        if prefixed(b"sk_live_", 1, is_tok)
+            || prefixed(b"sk_test_", 1, is_tok)
+            || prefixed(b"rk_live_", 1, is_tok)
+            || prefixed(b"rk_test_", 1, is_tok)
+            || prefixed(b"whsec_", 1, is_tok)
+            || prefixed(b"github_pat_", 1, is_tok)
+            || prefixed(b"ghp_", 1, is_alnum)
+            || prefixed(b"gho_", 1, is_alnum)
+            || prefixed(b"ghu_", 1, is_alnum)
+            || prefixed(b"ghs_", 1, is_alnum)
+            || prefixed(b"ghr_", 1, is_alnum)
+            || prefixed(b"xoxb-", 1, is_slack)
+            || prefixed(b"xoxa-", 1, is_slack)
+            || prefixed(b"xoxp-", 1, is_slack)
+            || prefixed(b"xoxr-", 1, is_slack)
+            || prefixed(b"xoxs-", 1, is_slack)
+            || prefixed(b"sk-", 16, is_tok)
+            || prefixed(b"AIza", 20, is_tok)
+            || (rest.starts_with(b"AKIA")
+                && rest.len() >= 20
+                && rest[4..20].iter().all(|&b| is_upper_num(b)))
+        {
+            return true;
+        }
+        if rest.starts_with(b"Bearer") && rest.len() > 7 && rest[6].is_ascii_whitespace() {
+            let mut j = 6;
+            while j < rest.len() && rest[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if rest[j..].iter().take_while(|&&b| is_bearer_tok(b)).count() >= 16 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn redact_value_attrs_in_tag(tag: &str, attrs_offset: usize, attrs_raw: &str) -> String {
+    let mut scrubbed = tag.to_string();
+    let spans = parse_attr_spans(attrs_raw);
+    for span in spans.into_iter().rev() {
+        if attrs_raw[span.name_start..span.name_end].eq_ignore_ascii_case("value")
+            && let Some((rs, re)) = span.raw_value_span
+        {
+            scrubbed.replace_range(attrs_offset + rs..attrs_offset + re, "\"[redacted]\"");
+        }
+    }
+    scrubbed
+}
+
+fn redact_password_values_in_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0usize;
+    let bytes = html.as_bytes();
+    while pos < bytes.len() {
+        let Some(rel) = html[pos..].find('<') else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        let start = pos + rel;
+        out.push_str(&html[pos..start]);
+        let after_lt = start + 1;
+        let mut name_end = after_lt;
+        while name_end < bytes.len()
+            && !bytes[name_end].is_ascii_whitespace()
+            && !matches!(bytes[name_end], b'>' | b'/')
+        {
+            name_end += 1;
+        }
+        let tag_name = &html[after_lt..name_end];
+        let is_input = tag_name.eq_ignore_ascii_case("input");
+        let is_textarea = tag_name.eq_ignore_ascii_case("textarea");
+        if !is_input && !is_textarea {
+            out.push('<');
+            pos = after_lt;
+            continue;
+        }
+        let Some(gt) = find_tag_end(html, name_end) else {
+            out.push_str(&html[start..]);
+            break;
+        };
+        let open_tag = &html[start..=gt];
+        let attrs_raw = html[name_end..gt].trim_end_matches('/');
+        let attrs_offset = name_end - start;
+
+        if is_input {
+            let is_secret = is_secret_element_attrs("input", attrs_raw)
+                || extract_attr(attrs_raw, "value").is_some_and(|v| looks_like_secret_value(&v));
+            if is_secret {
+                out.push_str(&redact_value_attrs_in_tag(
+                    open_tag,
+                    attrs_offset,
+                    attrs_raw,
+                ));
+            } else {
+                out.push_str(open_tag);
+            }
+            pos = gt + 1;
+        } else {
+            let body_start = gt + 1;
+            let close_rel = find_ascii_case_insensitive(&html[body_start..], b"</textarea>");
+            let (body_end, next_pos) = match close_rel {
+                Some(r) => (body_start + r, body_start + r + "</textarea>".len()),
+                None => (html.len(), html.len()),
+            };
+            let body = &html[body_start..body_end];
+            let is_secret = is_secret_element_attrs("textarea", attrs_raw)
+                || looks_like_secret_value(body)
+                || extract_attr(attrs_raw, "value").is_some_and(|v| looks_like_secret_value(&v));
+            if is_secret {
+                out.push_str(&redact_value_attrs_in_tag(
+                    open_tag,
+                    attrs_offset,
+                    attrs_raw,
+                ));
+                if !body.is_empty() {
+                    out.push_str("[redacted]");
+                }
+                if close_rel.is_some() {
+                    out.push_str(&html[body_end..next_pos]);
+                }
+            } else {
+                out.push_str(&html[start..next_pos]);
+            }
+            pos = next_pos;
+        }
+    }
+    out
+}
+
 fn strip_inner_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_tag = false;
@@ -689,24 +1100,89 @@ fn extract_tag_text(html: &str, tag: &str) -> Option<String> {
     Some(sanitize_preview_text(&html[after_open..end], 240))
 }
 
-fn extract_attr(attrs: &str, name: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    for quote in ['"', '\''] {
-        let needle = format!("{name}={quote}");
-        if let Some(pos) = lower.find(&needle) {
-            let val_start = pos + needle.len();
-            if let Some(end) = attrs[val_start..].find(quote) {
-                return Some(attrs[val_start..val_start + end].to_string());
-            }
+#[derive(Clone, Copy, Debug)]
+struct AttrSpan {
+    name_start: usize,
+    name_end: usize,
+    value_span: Option<(usize, usize)>,
+    raw_value_span: Option<(usize, usize)>,
+}
+
+fn parse_attr_spans(attrs: &str) -> Vec<AttrSpan> {
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
         }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let name_end = i;
+        if name_end == name_start {
+            i += 1;
+            continue;
+        }
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let (value_span, raw_value_span) = if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                let raw_start = i;
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != quote {
+                    i += 1;
+                }
+                let val_end = i;
+                if i < len && bytes[i] == quote {
+                    i += 1;
+                }
+                (Some((val_start, val_end)), Some((raw_start, i)))
+            } else {
+                let val_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                (Some((val_start, i)), Some((val_start, i)))
+            }
+        } else {
+            (None, None)
+        };
+        out.push(AttrSpan {
+            name_start,
+            name_end,
+            value_span,
+            raw_value_span,
+        });
     }
-    None
+    out
+}
+
+fn extract_attr(attrs: &str, name: &str) -> Option<String> {
+    parse_attr_spans(attrs)
+        .into_iter()
+        .find(|s| attrs[s.name_start..s.name_end].eq_ignore_ascii_case(name))
+        .and_then(|s| s.value_span)
+        .map(|(a, b)| attrs[a..b].to_string())
 }
 
 fn has_flag_attr(attrs: &str, name: &str) -> bool {
-    attrs.split_whitespace().any(|tok| {
-        tok.eq_ignore_ascii_case(name) || tok.to_ascii_lowercase().starts_with(&format!("{name}="))
-    })
+    parse_attr_spans(attrs)
+        .into_iter()
+        .any(|s| attrs[s.name_start..s.name_end].eq_ignore_ascii_case(name))
 }
 
 fn extract_script_logs(html: &str) -> Vec<ParsedScriptLog> {
@@ -764,5 +1240,171 @@ pub(crate) fn resolve_href(base_url: &str, href: &str) -> String {
         format!("{origin}{href}")
     } else {
         format!("{origin}/{href}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_bottom_clamps_to_zero_on_short_and_empty_pages() {
+        let mut empty = DomDocument::empty("Empty");
+        let mut scroll_y = 0;
+        let out = empty.run_action(
+            "about:blank",
+            &mut scroll_y,
+            PreviewDomAction::Scroll {
+                direction: Some(PreviewScrollDirection::Bottom),
+                amount: None,
+                selector: None,
+            },
+        );
+        assert!(out.ok);
+        assert_eq!(scroll_y, 0);
+
+        let mut short = DomDocument::from_html("<p>Hi</p>", 800);
+        let out2 = short.run_action(
+            "http://localhost/",
+            &mut scroll_y,
+            PreviewDomAction::Scroll {
+                direction: Some(PreviewScrollDirection::Bottom),
+                amount: None,
+                selector: None,
+            },
+        );
+        assert!(out2.ok);
+        assert_eq!(scroll_y, 0);
+    }
+
+    #[test]
+    fn select_initial_value_and_display_label() {
+        let doc_default = DomDocument::from_html(
+            "<select id=\"s1\"><option value=\"a\">Alpha</option><option value=\"b\">Beta</option></select>",
+            800,
+        );
+        let s1 = &doc_default.elements[doc_default.resolve_selector("#s1").unwrap()];
+        assert_eq!(s1.value, "a");
+        assert_eq!(s1.display_label(), "Alpha");
+
+        let mut doc_sel = DomDocument::from_html(
+            "<select id=\"s2\"><option value=\"a\">Alpha</option><option value=\"b\" selected>Beta</option></select>",
+            800,
+        );
+        let idx = doc_sel.resolve_selector("#s2").unwrap();
+        assert_eq!(doc_sel.elements[idx].value, "b");
+        assert_eq!(doc_sel.elements[idx].display_label(), "Beta");
+
+        let mut scroll_y = 0;
+        let res = doc_sel.run_action(
+            "http://localhost/",
+            &mut scroll_y,
+            PreviewDomAction::SelectOption {
+                selector: "#s2".into(),
+                value: Some("a".into()),
+                label: None,
+            },
+        );
+        assert!(res.ok);
+        assert_eq!(doc_sel.elements[idx].display_label(), "Alpha");
+    }
+
+    #[test]
+    fn attribute_boundary_whitespace_and_unquoted_values() {
+        let attrs = "data-value=\"ignore\" value = \"real\" type = password";
+        assert_eq!(extract_attr(attrs, "value").as_deref(), Some("real"));
+        assert_eq!(extract_attr(attrs, "data-value").as_deref(), Some("ignore"));
+        assert_eq!(extract_attr(attrs, "type").as_deref(), Some("password"));
+
+        let unquoted = "id=pw1 type=password value=s3cr3t";
+        assert_eq!(extract_attr(unquoted, "id").as_deref(), Some("pw1"));
+        assert_eq!(extract_attr(unquoted, "type").as_deref(), Some("password"));
+        assert_eq!(extract_attr(unquoted, "value").as_deref(), Some("s3cr3t"));
+
+        assert!(!has_flag_attr("data-disabled=\"true\"", "disabled"));
+        assert!(has_flag_attr("data-disabled=\"true\" disabled", "disabled"));
+        assert!(has_flag_attr("disabled = \"disabled\"", "disabled"));
+
+        let html = "<input type=\"password\" data-value=\"keep\" value = \"drop\" /><input type=password value=plain/>";
+        let redacted = redact_password_values_in_html(html);
+        assert!(redacted.contains("data-value=\"keep\""));
+        assert!(!redacted.contains("drop"));
+        assert!(!redacted.contains("plain"));
+        assert_eq!(redacted.matches("[redacted]").count(), 2);
+    }
+
+    #[test]
+    fn secret_name_and_value_redaction_parity() {
+        for sample in [
+            "sk_live_51abc123",
+            "sk_test_51abc123",
+            "rk_live_51abc123",
+            "rk_test_51abc123",
+            "whsec_abcdef123456",
+            "github_pat_11ABC_xyz",
+            "ghp_1234567890abcdef",
+            "gho_1234567890abcdef",
+            "ghu_1234567890abcdef",
+            "ghs_1234567890abcdef",
+            "ghr_1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-123-456-abc",
+            "xoxp-123-456-abc",
+        ] {
+            assert!(
+                looks_like_secret_value(sample),
+                "expected {sample} to be detected as secret"
+            );
+        }
+        assert!(!looks_like_secret_value("hello world"));
+        assert!(!looks_like_secret_value("AKIA1234"));
+
+        let html = concat!(
+            "<input id=\"k1\" name=\"api_key\" value=\"plain-api-key\" />",
+            "<input id=\"k2\" name=\"apikey\" value=\"plain-apikey\" />",
+            "<input id=\"k3\" name=\"private_key\" value=\"plain-priv\" />",
+            "<input id=\"k4\" type=\"text\" value=\"sk_live_999888\" />",
+            "<textarea id=\"t1\" name=\"secret_token\">ghp_tok999</textarea>",
+            "<textarea id=\"t2\">AKIAIOSFODNN7EXAMPLE</textarea>",
+            "<textarea id=\"t3\">public note</textarea>",
+        );
+        let redacted = redact_password_values_in_html(html);
+        for leaked in [
+            "plain-api-key",
+            "plain-apikey",
+            "plain-priv",
+            "sk_live_999888",
+            "ghp_tok999",
+            "AKIAIOSFODNN7EXAMPLE",
+        ] {
+            assert!(!redacted.contains(leaked), "leaked {leaked} in {redacted}");
+        }
+        assert!(redacted.contains("public note"));
+
+        let mut doc = DomDocument::from_html(html, 800);
+        let mut scroll_y = 0;
+        for sel in ["#k1", "#k4", "#t1", "#t2"] {
+            let res = doc.run_action(
+                "http://localhost/",
+                &mut scroll_y,
+                PreviewDomAction::Get {
+                    property: PreviewGetProperty::Value,
+                    selector: Some(sel.into()),
+                },
+            );
+            assert!(res.ok);
+            let data = res.data.unwrap();
+            assert_eq!(data["value"], "[redacted]", "selector {sel}");
+            assert_eq!(data["masked"], true, "selector {sel}");
+        }
+        let ok_res = doc.run_action(
+            "http://localhost/",
+            &mut scroll_y,
+            PreviewDomAction::Get {
+                property: PreviewGetProperty::Value,
+                selector: Some("#t3".into()),
+            },
+        );
+        assert_eq!(ok_res.data.unwrap()["value"], "public note");
     }
 }

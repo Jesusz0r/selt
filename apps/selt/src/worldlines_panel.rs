@@ -41,7 +41,6 @@ pub(crate) enum WorldlineBgOutcome {
     },
     Refresh {
         manager: WorldlineManager,
-        refreshed: usize,
     },
     Promote {
         manager: WorldlineManager,
@@ -169,7 +168,10 @@ impl AppState {
             return;
         }
         let Some(root) = self.active_root() else {
-            self.status_message = Some("Open a Git project folder before forking".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "Open a Git project folder before forking",
+            );
             return;
         };
         let active_session = self.active_agent_session_bundle_dir();
@@ -178,7 +180,6 @@ impl AppState {
             let (tx, rx) = mpsc::channel();
             self.worldlines_ui.busy_op = Some("Forking worldline pair…".into());
             self.worldlines_ui.bg_op_rx = Some(rx);
-            self.status_message = Some("Forking worldline pair…".into());
             std::thread::spawn(move || {
                 let mut mgr = WorldlineManager::new(ddir);
                 let result = mgr.fork_comparison(&root, active_session.as_deref(), through_seq);
@@ -194,12 +195,11 @@ impl AppState {
             .worldlines
             .fork_comparison(&root, active_session.as_deref(), through_seq)
         {
-            Ok(cmp) => {
+            Ok(_cmp) => {
                 self.open_worldlines_panel();
-                self.status_message = Some(format!("Forked worldline pair {}", cmp.id));
             }
             Err(err) => {
-                self.status_message = Some(err);
+                self.push_toast(crate::notifications::ToastTone::Error, err);
             }
         }
     }
@@ -224,38 +224,28 @@ impl AppState {
             self.worldlines_ui.bg_op_rx = Some(rx);
             std::thread::spawn(move || {
                 let mut mgr = WorldlineManager::new(ddir);
-                let mut refreshed = 0usize;
                 for id in ids {
-                    if mgr.refresh_comparison(&id).is_ok() {
-                        refreshed += 1;
-                    }
+                    let _ = mgr.refresh_comparison(&id);
                 }
-                let _ = tx.send(WorldlineBgOutcome::Refresh {
-                    manager: mgr,
-                    refreshed,
-                });
+                let _ = tx.send(WorldlineBgOutcome::Refresh { manager: mgr });
                 wake();
             });
             return;
         }
-        let mut refreshed = 0usize;
         for id in ids {
-            if self.worldlines.refresh_comparison(&id).is_ok() {
-                refreshed += 1;
-            }
+            let _ = self.worldlines.refresh_comparison(&id);
         }
-        self.status_message = Some(format!("Refreshed {refreshed} worldline pair(s)"));
     }
 
     pub(crate) fn compare_worldline_ab(&mut self, cmp_id: &str) {
         match self.worldlines.diff_ab(cmp_id) {
             Ok(files) => {
-                let count = files.len();
                 self.worldlines_ui.ab_diff = Some((cmp_id.to_string(), files));
-                self.status_message =
-                    Some(format!("A ⇄ B diff for {cmp_id}: {count} file(s) differ"));
             }
-            Err(err) => self.status_message = Some(format!("Compare A ⇄ B failed: {err}")),
+            Err(err) => self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Compare A ⇄ B failed: {err}"),
+            ),
         }
     }
 
@@ -325,10 +315,11 @@ impl AppState {
                     patch
                 };
                 self.worldlines_ui.patch_preview = Some((title, body));
-                self.status_message =
-                    Some(format!("Exported patch for {cmp_id} ({})", label.as_str()));
             }
-            Err(err) => self.status_message = Some(format!("Export patch failed: {err}")),
+            Err(err) => self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Export patch failed: {err}"),
+            ),
         }
     }
 
@@ -349,7 +340,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "worldline-promote") {
             Ok(l) => l,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -360,7 +351,6 @@ impl AppState {
             self.worldlines_ui.pending_promote_lease = Some(lease);
             self.worldlines_ui.busy_op = Some(format!("Promoting Candidate {}…", label.as_str()));
             self.worldlines_ui.bg_op_rx = Some(rx);
-            self.status_message = Some(format!("Promoting Candidate {}…", label.as_str()));
             std::thread::spawn(move || {
                 let mut mgr = WorldlineManager::new(ddir);
                 let result = mgr.promote_candidate_checked(&cid, label, &mine_paths, allow_mine);
@@ -427,7 +417,7 @@ impl AppState {
                 self.refresh_tree();
                 self.verify
                     .invalidate_all("Promoted worldline candidate into primary workspace.");
-                self.status_message = Some(format!(
+                self.push_success_toast(format!(
                     "Promoted Candidate {} ({} file(s) updated)",
                     outcome.label.as_str(),
                     outcome.applied_files.len()
@@ -436,11 +426,10 @@ impl AppState {
             Err(err) => {
                 if err.contains("Mine-protected") {
                     self.worldlines_ui.pending_mine_override = Some((cmp_id.to_string(), label));
-                    self.push_toast(crate::notifications::ToastTone::Warning, err.clone());
+                    self.push_toast(crate::notifications::ToastTone::Warning, err);
                 } else {
-                    self.push_toast(crate::notifications::ToastTone::Error, err.clone());
+                    self.push_toast(crate::notifications::ToastTone::Error, err);
                 }
-                self.status_message = Some(err);
             }
         }
     }
@@ -455,7 +444,6 @@ impl AppState {
             let (tx, rx) = mpsc::channel();
             self.worldlines_ui.busy_op = Some(format!("Discarding worldline {cmp_id}…"));
             self.worldlines_ui.bg_op_rx = Some(rx);
-            self.status_message = Some(format!("Discarding worldline {cmp_id}…"));
             std::thread::spawn(move || {
                 let mut mgr = WorldlineManager::new(ddir);
                 let result = mgr.discard_comparison(&cid);
@@ -494,9 +482,11 @@ impl AppState {
                 self.worldlines_ui.evidence_by_cmp.remove(cmp_id);
                 self.worldlines_ui.patch_preview = None;
                 self.worldlines_ui.file_diff_preview = None;
-                self.status_message = Some(format!("Discarded worldline {cmp_id}"));
             }
-            Err(err) => self.status_message = Some(format!("Discard failed: {err}")),
+            Err(err) => self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Discard failed: {err}"),
+            ),
         }
     }
 
@@ -514,7 +504,6 @@ impl AppState {
             self.terminals.activate_tab(tab_idx);
             self.show_terminal = true;
             self.active_pane = ActivePane::Terminal;
-            self.status_message = Some(format!("Focused Candidate {} terminal", label.as_str()));
             return;
         }
         let Some((primary_root, sibling_root, cand_root, session_dir)) =
@@ -590,9 +579,11 @@ impl AppState {
                 self.worldlines.set_candidate_terminal(cmp_id, label, tid);
                 self.show_terminal = true;
                 self.active_pane = ActivePane::Terminal;
-                self.status_message = Some(format!("Opened Candidate {} terminal", label.as_str()));
             }
-            Err(err) => self.status_message = Some(format!("Terminal spawn failed: {err}")),
+            Err(err) => self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Terminal spawn failed: {err}"),
+            ),
         }
     }
 }

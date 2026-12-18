@@ -11,6 +11,7 @@ use selt_runtime::cli_server::{
     CliControlResponse, CliControlServer, PendingCliCommand, discover_cli_control,
     parse_cli_subcommand, send_cli_command,
 };
+use selt_shared::project_keys::canonicalize_project_key;
 use selt_shared::web_preview::{
     HandoffDecision, PreviewAgentRequest, PreviewGetProperty, PreviewLogKind,
     PreviewScrollDirection, ScreenshotFormat, WebPreviewViewport,
@@ -18,18 +19,8 @@ use selt_shared::web_preview::{
 use serde_json::{Value, json};
 
 use crate::app::{ActivePane, AppState};
-use crate::bg_ops::QueuedPreviewRpc;
+use crate::bg_ops::PendingPreviewRpc;
 use crate::notifications::collect_attention_entries;
-
-fn is_blocking_preview_request(req: &PreviewAgentRequest) -> bool {
-    !matches!(
-        req,
-        PreviewAgentRequest::Status { .. }
-            | PreviewAgentRequest::Close { .. }
-            | PreviewAgentRequest::Logs { .. }
-            | PreviewAgentRequest::Handoff { .. }
-    )
-}
 
 /// If the process was invoked as a `selt` CLI subcommand (`open`, `verify`, `preview`,
 /// `attention`), dispatch it to the running Selt desktop instance and return the exit code.
@@ -51,12 +42,20 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
     };
     let mut command = command;
     if command.get("type").and_then(Value::as_str) == Some("preview")
-        && let Ok(project_key) = std::env::var("SELT_PROJECT_KEY")
-        && !project_key.trim().is_empty()
         && let Some(map) = command.as_object_mut()
     {
-        map.entry("projectId".to_string())
-            .or_insert_with(|| Value::String(project_key.trim().to_string()));
+        if let Ok(project_key) = std::env::var("SELT_PROJECT_KEY")
+            && !project_key.trim().is_empty()
+        {
+            map.entry("projectId".to_string())
+                .or_insert_with(|| Value::String(canonicalize_project_key(project_key.trim())));
+        }
+        if let Ok(terminal_id) = std::env::var("SELT_TERMINAL_ID")
+            && !terminal_id.trim().is_empty()
+        {
+            map.entry("terminalId".to_string())
+                .or_insert_with(|| Value::String(terminal_id.trim().to_string()));
+        }
     }
     let is_long_wait = (command.get("type").and_then(Value::as_str) == Some("preview")
         && command.get("action").and_then(Value::as_str) == Some("handoff"))
@@ -64,6 +63,16 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
             && command.get("wait").and_then(Value::as_bool) == Some(true));
     let timeout = if is_long_wait {
         Duration::from_secs(300)
+    } else if command.get("type").and_then(Value::as_str) == Some("preview")
+        && command.get("action").and_then(Value::as_str) == Some("wait")
+    {
+        let ms = command.get("ms").and_then(Value::as_u64).unwrap_or(0);
+        let timeout_ms = command
+            .get("timeoutMs")
+            .or_else(|| command.get("timeout_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Duration::from_millis(ms.max(timeout_ms).min(60_000) + 11_000).max(Duration::from_secs(30))
     } else {
         Duration::from_secs(25)
     };
@@ -177,8 +186,17 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
         "screenshot" => PreviewAgentRequest::Screenshot {
             selector,
             rect: None,
-            format: Some(ScreenshotFormat::Png),
+            format: match cmd.get("format").and_then(Value::as_str) {
+                Some("jpeg" | "jpg") => Some(ScreenshotFormat::Jpeg),
+                Some("png") => Some(ScreenshotFormat::Png),
+                _ => None,
+            },
             preview_id,
+            full_scale: cmd
+                .get("full_scale")
+                .or_else(|| cmd.get("fullScale"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         "viewport" => PreviewAgentRequest::Viewport {
             viewport: parse_viewport(cmd.get("viewport").and_then(Value::as_str))
@@ -235,6 +253,31 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
             selector,
             text: cmd
                 .get("text")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            preview_id,
+            timeout_ms: cmd
+                .get("timeout_ms")
+                .or_else(|| cmd.get("timeoutMs"))
+                .and_then(Value::as_u64),
+            state: cmd
+                .get("state")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            url_contains: cmd
+                .get("url_contains")
+                .or_else(|| cmd.get("urlContains"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        },
+        "select_option" => PreviewAgentRequest::SelectOption {
+            selector: selector.ok_or_else(|| "selector is required".to_string())?,
+            value: cmd
+                .get("value")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            label: cmd
+                .get("label")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
             preview_id,
@@ -344,7 +387,7 @@ impl AppState {
             .map(|s| s.state.project_id.clone())
             .unwrap_or_else(|| self.active_project_key());
         if let Err(err) = self.previews.resolve_handoff(preview_id, decision) {
-            self.status_message = Some(err);
+            self.push_toast(crate::notifications::ToastTone::Error, err);
         }
         if let Some(waiters) = self.pending_cli_handoffs.remove(preview_id) {
             let label = match decision {
@@ -352,7 +395,7 @@ impl AppState {
                 HandoffDecision::Cancel => "cancel",
             };
             let open_tabs = self.previews.open_tabs_json_for_project(&proj_id);
-            for tx in waiters {
+            for (_, tx) in waiters {
                 let _ = tx.send(CliControlResponse::ok_data(json!({
                     "previewId": preview_id,
                     "decision": label,
@@ -430,6 +473,13 @@ impl AppState {
             .command
             .get("type")
             .and_then(Value::as_str)
+            .or_else(|| {
+                pending
+                    .command
+                    .get("cmd")
+                    .and_then(Value::as_str)
+                    .filter(|s| *s == "cancel_handoff")
+            })
             .unwrap_or("");
         match kind {
             "open" => {
@@ -578,6 +628,12 @@ impl AppState {
                 ));
             }
             "preview" => {
+                if self.bg_clear_browser_data.is_some() {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        "Web Preview is clearing browser data; retry in a moment",
+                    ));
+                    return;
+                }
                 let active_project = self.active_project_key();
                 let target_project = pending
                     .command
@@ -586,7 +642,7 @@ impl AppState {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
+                    .map(canonicalize_project_key)
                     .unwrap_or_else(|| active_project.clone());
                 let mut req = match json_to_preview_request(&pending.command, &target_project) {
                     Ok(r) => r,
@@ -613,52 +669,168 @@ impl AppState {
                 }
                 let is_handoff = matches!(req, PreviewAgentRequest::Handoff { .. });
                 let is_close = matches!(req, PreviewAgentRequest::Close { .. });
+                let is_open = matches!(req, PreviewAgentRequest::Open { .. });
                 let expected_origin = pending
                     .command
                     .get("expectedOrigin")
                     .or_else(|| pending.command.get("expected_origin"))
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                if let Some(wake) = self.bg_wake.clone()
-                    && (self.bg_preview_rpc.is_busy() || is_blocking_preview_request(&req))
-                {
-                    let redactor = self.secret_vault.redactor();
-                    self.bg_preview_rpc.enqueue_or_start(
-                        &mut self.previews,
-                        QueuedPreviewRpc::Agent {
-                            req,
-                            target_project,
-                            expected_origin,
-                            is_handoff,
-                            is_close,
-                            redactor,
-                            reply_tx: pending.reply_tx,
-                        },
-                        wake,
-                    );
+                let terminal_id = pending
+                    .command
+                    .get("terminalId")
+                    .or_else(|| pending.command.get("terminal_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let handoff_request_id = pending
+                    .command
+                    .get("handoffRequestId")
+                    .or_else(|| pending.command.get("handoff_request_id"))
+                    .and_then(Value::as_u64);
+                if self.bg_wake.is_some() {
+                    match self.previews.submit_agent_rpc(
+                        req,
+                        Some(&target_project),
+                        expected_origin.as_deref(),
+                        terminal_id.as_deref(),
+                    ) {
+                        Ok(rpc_id) => {
+                            self.bg_preview_rpc.insert(
+                                rpc_id,
+                                PendingPreviewRpc::Agent {
+                                    target_project,
+                                    is_handoff,
+                                    is_close,
+                                    is_open,
+                                    terminal_id,
+                                    handoff_request_id,
+                                    reply_tx: pending.reply_tx,
+                                },
+                            );
+                        }
+                        Err(resp) => {
+                            self.finish_agent_preview_response(
+                                &target_project,
+                                is_handoff,
+                                is_close,
+                                is_open,
+                                terminal_id.as_deref(),
+                                handoff_request_id,
+                                resp,
+                                pending.reply_tx,
+                            );
+                        }
+                    }
                     return;
                 }
-                let mut resp = self.previews.handle_agent_request_for_project(
+                let resp = self.previews.handle_agent_request_with_context(
                     req,
                     Some(&target_project),
                     expected_origin.as_deref(),
+                    terminal_id.as_deref(),
                 );
-                // Scrub any active vault secrets from preview DOM snapshots, get values, logs, or errors.
-                if !self.secret_vault.is_empty() {
-                    if let Some(d) = resp.data.as_mut() {
-                        self.secret_vault.redact_json(d);
-                    }
-                    if let Some(e) = resp.error.as_mut() {
-                        *e = self.secret_vault.redact_str(e);
-                    }
-                }
                 self.finish_agent_preview_response(
                     &target_project,
                     is_handoff,
                     is_close,
+                    is_open,
+                    terminal_id.as_deref(),
+                    handoff_request_id,
                     resp,
                     pending.reply_tx,
                 );
+            }
+            "cancel_handoff" => {
+                let preview_id = pending
+                    .command
+                    .get("previewId")
+                    .or_else(|| pending.command.get("preview_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let handoff_request_id = pending
+                    .command
+                    .get("handoffRequestId")
+                    .or_else(|| pending.command.get("handoff_request_id"))
+                    .and_then(Value::as_u64);
+                let reason = pending
+                    .command
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("handoff client disconnected");
+                if let Some(req_id) = handoff_request_id {
+                    let target_pid = preview_id.map(ToString::to_string).or_else(|| {
+                        self.pending_cli_handoffs.iter().find_map(|(pid, waiters)| {
+                            waiters
+                                .iter()
+                                .any(|(id, _)| *id == Some(req_id))
+                                .then(|| pid.clone())
+                        })
+                    });
+                    if let Some(pid) = target_pid {
+                        let mut cancelled = Vec::new();
+                        let mut became_empty = false;
+                        if let Some(waiters) = self.pending_cli_handoffs.get_mut(&pid) {
+                            let mut keep = Vec::with_capacity(waiters.len());
+                            for (id, tx) in waiters.drain(..) {
+                                if id == Some(req_id) {
+                                    cancelled.push(tx);
+                                } else {
+                                    keep.push((id, tx));
+                                }
+                            }
+                            *waiters = keep;
+                            if waiters.is_empty() {
+                                self.pending_cli_handoffs.remove(&pid);
+                                became_empty = true;
+                            }
+                        }
+                        if !cancelled.is_empty() {
+                            let proj_id = self
+                                .previews
+                                .session_by_id(&pid)
+                                .map(|s| s.state.project_id.clone())
+                                .unwrap_or_else(|| self.active_project_key());
+                            let open_tabs = self.previews.open_tabs_json_for_project(&proj_id);
+                            for tx in cancelled {
+                                let _ = tx.send(CliControlResponse::ok_data(json!({
+                                    "previewId": pid,
+                                    "decision": "cancel",
+                                    "reason": reason,
+                                    "openTabs": open_tabs,
+                                })));
+                            }
+                        }
+                        if became_empty {
+                            self.previews.cancel_handoff_for_preview(&pid);
+                        }
+                    }
+                } else if let Some(pid) = preview_id {
+                    if let Some(waiters) = self.pending_cli_handoffs.remove(pid) {
+                        let proj_id = self
+                            .previews
+                            .session_by_id(pid)
+                            .map(|s| s.state.project_id.clone())
+                            .unwrap_or_else(|| self.active_project_key());
+                        let open_tabs = self.previews.open_tabs_json_for_project(&proj_id);
+                        for (_, tx) in waiters {
+                            let _ = tx.send(CliControlResponse::ok_data(json!({
+                                "previewId": pid,
+                                "decision": "cancel",
+                                "reason": reason,
+                                "openTabs": open_tabs,
+                            })));
+                        }
+                    }
+                    self.previews.cancel_handoff_for_preview(pid);
+                }
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::ok_msg("ok", None));
             }
             "handoff" => {
                 let prompt = pending
@@ -812,11 +984,6 @@ impl AppState {
                             if effective_focus {
                                 self.pending_focus_terminal = true;
                             }
-                            if is_active_project {
-                                let label = tab_title.as_deref().unwrap_or("Agent");
-                                self.status_message =
-                                    Some(format!("Handed off to {label} · {term_id}"));
-                            }
                             let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                                 format!("Opened new Selt agent session ({term_id})"),
                                 Some(json!({
@@ -891,5 +1058,89 @@ impl AppState {
                 )));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::RightPane;
+    use crate::tests::temp_dir;
+    use std::fs;
+    use std::sync::mpsc;
+
+    #[test]
+    fn cancel_handoff_unblocks_waiters_and_clears_session_handoff() {
+        let data_dir = temp_dir("cli-bridge-cancel-handoff");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        let proj = state.active_project_key();
+        let pid = state
+            .previews
+            .seed_demo_preview(&proj, "http://localhost:3000", "Demo");
+        let (wait_tx, wait_rx) = mpsc::channel();
+        state
+            .pending_cli_handoffs
+            .entry(pid.clone())
+            .or_default()
+            .push((None, wait_tx));
+
+        let (ack_tx, ack_rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "cancel_handoff",
+                "previewId": pid,
+                "reason": "client timed out",
+            }),
+            reply_tx: ack_tx,
+        });
+        assert!(ack_rx.recv().unwrap().ok);
+        assert!(!state.pending_cli_handoffs.contains_key(&pid));
+        let waiter_resp = wait_rx.recv().unwrap();
+        assert!(waiter_resp.ok);
+        assert_eq!(
+            waiter_resp
+                .data
+                .as_ref()
+                .and_then(|d| d["decision"].as_str()),
+            Some("cancel")
+        );
+        assert_eq!(
+            waiter_resp.data.as_ref().and_then(|d| d["reason"].as_str()),
+            Some("client timed out")
+        );
+        assert!(
+            state
+                .previews
+                .session_by_id(&pid)
+                .unwrap()
+                .state
+                .handoff
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn preview_status_with_terminal_id_does_not_hijack_editor_pane() {
+        let data_dir = temp_dir("cli-bridge-status-tid");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        let proj = state.active_project_key();
+        state
+            .previews
+            .seed_demo_preview(&proj, "http://localhost:3000", "Demo");
+        state.set_right_pane(RightPane::Editor);
+
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "preview",
+                "action": "status",
+                "terminalId": "term-1",
+            }),
+            reply_tx: tx,
+        });
+        assert!(rx.recv().unwrap().ok);
+        assert_eq!(state.right_pane, RightPane::Editor);
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

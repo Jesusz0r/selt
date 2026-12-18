@@ -31,7 +31,7 @@ use selt_shared::preferences::{AppPreferences, default_app_preferences};
 use selt_terminal::state::{TerminalLayout, TerminalManager};
 
 use crate::activity_pane::ActivityUiState;
-use crate::bg_ops::{AsyncTreeHub, BgDraftWriter, BgPreviewRpcHub};
+use crate::bg_ops::{AsyncPreviewRpcTable, AsyncTreeHub, BgDraftWriter};
 use crate::checks_panel::ChecksUiState;
 use crate::commit_modal::CommitModalState;
 use crate::context_menu::ContextMenuState;
@@ -43,9 +43,10 @@ use crate::github_modal::GithubModalState;
 use crate::notifications::StackedToast;
 use crate::palette::PaletteState;
 use crate::plan_board_panel::PlanBoardUiState;
+use crate::preview_ops::PreviewSelectionExport;
 use crate::review_panel::ReviewUiState;
 use crate::schedules_panel::SchedulesUiState;
-use crate::secret_broker::PendingSecretClipboardRead;
+use crate::secret_broker::{PendingSecretClipboardClear, PendingSecretClipboardRead};
 use crate::settings::SettingsTab;
 use crate::settings_mcp::McpSettingsUiState;
 use crate::shortcuts::ShortcutRecorderState;
@@ -63,6 +64,32 @@ pub(crate) struct ToastNotice {
     pub(crate) summary: String,
     pub(crate) tone: crate::notifications::ToastTone,
     pub(crate) title: &'static str,
+    pub(crate) created_at: Instant,
+}
+
+impl ToastNotice {
+    pub(crate) fn new(
+        terminal_id: impl Into<String>,
+        summary: impl Into<String>,
+        tone: crate::notifications::ToastTone,
+        title: &'static str,
+    ) -> Self {
+        Self {
+            terminal_id: terminal_id.into(),
+            summary: summary.into(),
+            tone,
+            title,
+            created_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PreviewDrawerTab {
+    #[default]
+    Errors,
+    Console,
+    Network,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,6 +136,8 @@ pub(crate) fn default_data_dir() -> PathBuf {
     home.join(".selt").join("app")
 }
 
+pub(crate) type PendingCliHandoffWaiter = (Option<u64>, mpsc::Sender<CliControlResponse>);
+
 pub(crate) struct AppState {
     pub(crate) prefs: AppPreferences,
     pub(crate) workspace: WorkspaceManager,
@@ -152,7 +181,8 @@ pub(crate) struct AppState {
     pub(crate) pending_delete: Option<DeleteTarget>,
     pub(crate) palette: PaletteState,
     pub(crate) previews: WebPreviewManager,
-    pub(crate) bg_preview_rpc: BgPreviewRpcHub,
+    pub(crate) bg_preview_rpc: AsyncPreviewRpcTable,
+    pub(crate) preview_selection_export_rx: Option<mpsc::Receiver<PreviewSelectionExport>>,
     pub(crate) preview_pixels: HashMap<String, Pixels>,
     pub(crate) preview_synced_gen: HashMap<String, u64>,
     pub(crate) preview_synced_url: Option<(String, String)>,
@@ -160,6 +190,11 @@ pub(crate) struct AppState {
     pub(crate) preview_note_input: TextEdit,
     pub(crate) preview_errors_note_input: TextEdit,
     pub(crate) preview_errors_open: bool,
+    pub(crate) preview_drawer_tab: PreviewDrawerTab,
+    pub(crate) preview_drawer_filter: TextEdit,
+    pub(crate) preview_confirm_clear_site: Option<String>,
+    pub(crate) preview_wheel_accum: [f32; 2],
+    pub(crate) preview_expanded_log: Option<usize>,
     pub(crate) preview_include_errors: bool,
     pub(crate) preview_inspect_drag: Option<(i32, i32, i32, i32)>,
     pub(crate) last_preview_draft: Option<String>,
@@ -189,6 +224,7 @@ pub(crate) struct AppState {
     pub(crate) toast_notice: Option<ToastNotice>,
     pub(crate) stacked_toasts: Vec<StackedToast>,
     pub(crate) toast_seq: u64,
+    pub(crate) toast_wake_armed: bool,
     pub(crate) seen_attention_keys: HashSet<String>,
     pub(crate) previously_working_terminals: HashSet<String>,
     pub(crate) os_notify_cooldowns: HashMap<String, Instant>,
@@ -196,10 +232,11 @@ pub(crate) struct AppState {
     pub(crate) bg_draft_writer: Option<BgDraftWriter>,
     pub(crate) hook_server: Option<HookServer>,
     pub(crate) cli_server: Option<CliControlServer>,
-    pub(crate) pending_cli_handoffs: HashMap<String, Vec<mpsc::Sender<CliControlResponse>>>,
+    pub(crate) pending_cli_handoffs: HashMap<String, Vec<PendingCliHandoffWaiter>>,
     pub(crate) secret_vault: SecretVault,
     pub(crate) pending_secret_clipboard_reads: Vec<PendingSecretClipboardRead>,
     pub(crate) pending_secret_clipboard_writes: Vec<String>,
+    pub(crate) secret_clipboard_clear: Option<PendingSecretClipboardClear>,
     pub(crate) pending_focus_terminal: bool,
     pub(crate) github_intake_rx: Option<mpsc::Receiver<GithubIntakeResult>>,
     pub(crate) last_github_ref: Option<String>,
@@ -211,8 +248,9 @@ pub(crate) struct AppState {
     pub(crate) notified_update_ready_version: Option<String>,
     pub(crate) manual_update_check_pending: bool,
     pub(crate) show_update_check_error_pill: bool,
+    pub(crate) confirm_clear_browser_data: bool,
+    pub(crate) bg_clear_browser_data: Option<mpsc::Receiver<Result<u64, String>>>,
     pub(crate) window_span: [f32; 2],
-    pub(crate) status_message: Option<String>,
 }
 
 impl Default for AppState {
@@ -279,7 +317,8 @@ impl AppState {
             pending_delete: None,
             palette: PaletteState::default(),
             previews,
-            bg_preview_rpc: BgPreviewRpcHub::default(),
+            bg_preview_rpc: AsyncPreviewRpcTable::default(),
+            preview_selection_export_rx: None,
             preview_pixels: HashMap::new(),
             preview_synced_gen: HashMap::new(),
             preview_synced_url: None,
@@ -287,6 +326,11 @@ impl AppState {
             preview_note_input: TextEdit::new(""),
             preview_errors_note_input: TextEdit::new(""),
             preview_errors_open: false,
+            preview_drawer_tab: PreviewDrawerTab::Errors,
+            preview_drawer_filter: TextEdit::new(""),
+            preview_confirm_clear_site: None,
+            preview_wheel_accum: [0.0, 0.0],
+            preview_expanded_log: None,
             preview_include_errors: true,
             preview_inspect_drag: None,
             last_preview_draft: None,
@@ -316,6 +360,7 @@ impl AppState {
             toast_notice: None,
             stacked_toasts: Vec::new(),
             toast_seq: 0,
+            toast_wake_armed: false,
             seen_attention_keys: HashSet::new(),
             previously_working_terminals: HashSet::new(),
             os_notify_cooldowns: HashMap::new(),
@@ -327,6 +372,7 @@ impl AppState {
             secret_vault: SecretVault::new(),
             pending_secret_clipboard_reads: Vec::new(),
             pending_secret_clipboard_writes: Vec::new(),
+            secret_clipboard_clear: None,
             pending_focus_terminal: false,
             github_intake_rx: None,
             last_github_ref: None,
@@ -338,26 +384,37 @@ impl AppState {
             notified_update_ready_version: None,
             manual_update_check_pending: false,
             show_update_check_error_pill: false,
+            confirm_clear_browser_data: false,
+            bg_clear_browser_data: None,
             window_span: [1440.0, 900.0],
-            status_message: None,
         };
         state.init_scheduled_tasks_store(&data_dir);
         state
     }
 
-    pub(crate) fn from_cli_args() -> Self {
-        let mut state = Self::default();
-        match state.workspace.load_preferences_checked() {
+    pub(crate) fn load_preferences_on_startup(&mut self, emit_toast: bool) {
+        match self.workspace.load_preferences_checked() {
             Ok(prefs) => {
-                state.prefs = prefs;
-                state.prefs_load_error = None;
+                self.prefs = prefs;
+                self.prefs_load_error = None;
             }
             Err(err) => {
-                state.prefs = default_app_preferences();
-                state.prefs_load_error = Some(err.clone());
-                state.status_message = Some(err);
+                self.prefs = default_app_preferences();
+                if emit_toast {
+                    self.push_toast(
+                        crate::notifications::ToastTone::Error,
+                        format!("Preferences file could not be loaded (saves paused): {err}"),
+                    );
+                }
+                self.prefs_load_error = Some(err);
             }
         }
+    }
+
+    pub(crate) fn from_cli_args() -> Self {
+        let mut state = Self::default();
+        let is_headless_scene = std::env::args().any(|a| a == "--snap" || a == "--scene");
+        state.load_preferences_on_startup(!is_headless_scene);
         let saved_layout = load_layout_state(state.workspace.data_dir());
         state.last_saved_layout = saved_layout.clone();
         if let Some(layout) = &saved_layout {
@@ -462,8 +519,6 @@ impl AppState {
             .set_font_family(self.prefs.font_family.clone());
         self.terminals.set_font_size(self.prefs.terminal_font_size);
         self.terminals.set_theme_id(self.prefs.theme);
-        self.previews
-            .set_persistent_projects(self.prefs.preview_persist_projects.iter().cloned());
     }
 
     pub(crate) fn persist_preferences_if_healthy(&mut self) {
@@ -471,7 +526,10 @@ impl AppState {
             return;
         }
         if let Err(err) = self.workspace.save_preferences(&self.prefs) {
-            self.status_message = Some(format!("Failed to save preferences: {err}"));
+            self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Failed to save preferences: {err}"),
+            );
         }
     }
 
@@ -572,8 +630,10 @@ impl AppState {
 
     pub(crate) fn update_prefs(&mut self, mutate: impl FnOnce(&mut AppPreferences)) {
         if self.prefs_load_error.is_some() {
-            self.status_message =
-                Some("Preferences file is corrupt — retry or Reset all in Settings".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "Preferences file is corrupt — retry or Reset all in Settings",
+            );
             return;
         }
         mutate(&mut self.prefs);
@@ -605,7 +665,7 @@ impl AppState {
         self.persist_preferences_if_healthy();
         self.save_layout_prefs();
         tx.set_color_scheme(ColorScheme::Dark);
-        self.status_message = Some("Settings reset to defaults".to_string());
+        self.push_info_toast("Settings reset to defaults");
     }
 
     pub(crate) fn default_terminal_cwd(&self) -> PathBuf {
@@ -731,11 +791,18 @@ impl AppState {
             }
         }
         self.persist_preferences_if_healthy();
-        self.status_message = self
-            .workspace
-            .active_project()
-            .map(|p| format!("Opened {}", p.name));
         Ok(())
+    }
+
+    pub(crate) fn sync_preview_visibility(&mut self) {
+        self.previews.sync_tab_visibility(
+            self.right_pane == RightPane::Preview && !self.terminal_fullscreen,
+        );
+    }
+
+    pub(crate) fn set_terminal_fullscreen(&mut self, fullscreen: bool) {
+        self.terminal_fullscreen = fullscreen;
+        self.sync_preview_visibility();
     }
 
     pub(crate) fn open_file(&mut self, rel_path: &str, preview: bool) {
@@ -746,25 +813,31 @@ impl AppState {
             MediaKind::Image => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_image(rel_path, bytes);
-                    self.terminal_fullscreen = false;
+                    self.set_terminal_fullscreen(false);
                     self.set_right_pane(RightPane::Editor);
                     self.active_pane = ActivePane::Editor;
                 }
-                Err(err) => self.status_message = Some(format!("Open image failed: {err}")),
+                Err(err) => self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Open image failed: {err}"),
+                ),
             },
             MediaKind::Pdf => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_pdf(rel_path, bytes);
-                    self.terminal_fullscreen = false;
+                    self.set_terminal_fullscreen(false);
                     self.set_right_pane(RightPane::Editor);
                     self.active_pane = ActivePane::Editor;
                 }
-                Err(err) => self.status_message = Some(format!("Open PDF failed: {err}")),
+                Err(err) => self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Open PDF failed: {err}"),
+                ),
             },
             MediaKind::Text => match WorkspaceManager::read_text_file(&root, rel_path) {
                 Ok(text) => {
                     let idx = self.editor.open_text(rel_path, &text, preview);
-                    self.terminal_fullscreen = false;
+                    self.set_terminal_fullscreen(false);
                     self.set_right_pane(RightPane::Editor);
                     self.active_pane = ActivePane::Editor;
                     if let Some(tab) = self.editor.tabs.get(idx)
@@ -776,7 +849,10 @@ impl AppState {
                             .did_open(&root, rel_path, language, *version, &text);
                     }
                 }
-                Err(err) => self.status_message = Some(format!("Open failed: {err}")),
+                Err(err) => self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Open failed: {err}"),
+                ),
             },
         }
     }
@@ -808,7 +884,10 @@ impl AppState {
             return;
         };
         if tab.read_only {
-            self.status_message = Some("Snapshot tab is read-only".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "Snapshot tab is read-only",
+            );
             return;
         }
         let rel_path = tab.rel_path.clone();
@@ -821,7 +900,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "editor") {
             Ok(lease) => lease,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -835,10 +914,12 @@ impl AppState {
                     .remove(&format!("{storage_key}::{rel_path}"));
                 self.clear_draft_ordered(&storage_key, &rel_path);
                 self.lsp.did_save(&root, &rel_path, &language);
-                self.status_message = Some(format!("Saved {rel_path}"));
             }
             Err(err) => {
-                self.status_message = Some(format!("Save failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Save failed: {err}"),
+                );
             }
         }
     }
@@ -858,7 +939,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "editor") {
             Ok(lease) => lease,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -878,7 +959,10 @@ impl AppState {
                 }
             }
             Err(err) => {
-                self.status_message = Some(format!("Create failed: {err}"));
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Create failed: {err}"),
+                );
             }
         }
     }
@@ -985,14 +1069,10 @@ impl AppState {
         if let Some(writer) = &self.bg_draft_writer
             && let Some(err) = writer.poll_error()
         {
-            self.status_message = Some(err);
+            self.push_toast(crate::notifications::ToastTone::Error, err);
             changed = true;
         }
-        if self.poll_bg_preview_rpc() {
-            self.sync_attention_and_notifications();
-            changed = true;
-        }
-        if !self.bg_preview_rpc.is_busy() {
+        {
             let prev_sessions: Vec<(String, String)> = self
                 .previews
                 .sessions()
@@ -1000,11 +1080,12 @@ impl AppState {
                 .map(|s| (s.state.preview_id.clone(), s.state.project_id.clone()))
                 .collect();
             let preview_poll = self.previews.poll_detailed();
+            let rpc_changed = self.poll_bg_preview_rpc();
             let pixels_changed = self.sync_preview_pixels();
-            if preview_poll.state_changed {
+            if preview_poll.state_changed || rpc_changed {
                 self.sync_attention_and_notifications();
             }
-            if preview_poll.state_changed || pixels_changed {
+            if preview_poll.state_changed || rpc_changed || pixels_changed {
                 changed = true;
             }
             if preview_poll.state_changed && !prev_sessions.is_empty() {
@@ -1025,7 +1106,7 @@ impl AppState {
                     for (pid, proj_id) in removed {
                         if let Some(waiters) = self.pending_cli_handoffs.remove(&pid) {
                             let open_tabs = self.previews.open_tabs_json_for_project(&proj_id);
-                            for tx in waiters {
+                            for (_, tx) in waiters {
                                 let _ =
                                     tx.send(selt_runtime::cli_server::CliControlResponse::ok_data(
                                         serde_json::json!({
@@ -1042,6 +1123,7 @@ impl AppState {
                                 self.preview_errors_open = false;
                                 if self.right_pane == RightPane::Preview {
                                     self.close_right_pane_completely();
+                                    self.sync_preview_visibility();
                                     self.request_terminal_focus_if_unoccupied();
                                 }
                             }
@@ -1060,8 +1142,18 @@ impl AppState {
                     changed = true;
                 }
             }
+            if preview_poll.state_changed {
+                self.sync_preview_visibility();
+            }
+        }
+        if self.poll_preview_selection_export() {
+            changed = true;
+        }
+        if self.poll_secret_clipboard_clear() {
+            changed = true;
         }
         if self.poll_cli_commands() {
+            let _ = self.poll_bg_preview_rpc();
             self.sync_attention_and_notifications();
             changed = true;
         }
@@ -1072,8 +1164,20 @@ impl AppState {
         if self.terminals.poll() {
             let active_root = self.active_root();
             let mut mutated = false;
+            let mut dirty_rosters: HashSet<String> = HashSet::new();
             let sidecar_events = self.terminals.take_sidecar_events();
             for ev in &sidecar_events {
+                if let selt_runtime::sidecar::SidecarEventKind::SessionTitle { ref title, custom } =
+                    ev.kind
+                    && let Some(proj_key) = self.terminals.apply_tab_title(
+                        &ev.terminal_id,
+                        ev.generation,
+                        title,
+                        custom,
+                    )
+                {
+                    dirty_rosters.insert(proj_key);
+                }
                 if matches!(
                     ev.kind,
                     selt_runtime::sidecar::SidecarEventKind::ToolEnd {
@@ -1103,6 +1207,9 @@ impl AppState {
                     .or_else(|| active_root.clone());
                 self.timeline.record_sidecar_event(term_root.as_deref(), ev);
                 self.handle_sidecar_workflow_event(ev);
+            }
+            for proj_key in dirty_rosters {
+                crate::terminal_chooser::save_roster_for_project(self, &proj_key);
             }
             if mutated {
                 self.verify
@@ -1149,11 +1256,10 @@ impl AppState {
                 }
                 self.last_preview_draft = Some(res.draft.clone());
                 self.terminals.send_paste(&res.draft);
-                self.terminal_fullscreen = false;
+                self.set_terminal_fullscreen(false);
                 self.show_terminal = true;
                 self.active_pane = ActivePane::Terminal;
-                self.status_message =
-                    Some(format!("Sent GitHub {} to terminal", res.reference_label));
+                self.push_info_toast(format!("Sent GitHub {} to terminal", res.reference_label));
             }
             changed = true;
         }

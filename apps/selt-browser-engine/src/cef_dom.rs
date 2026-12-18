@@ -1,11 +1,11 @@
-//! Renderer-side JS bridge scripts and input/pixel helpers for the `cef` backend.
+//! Renderer-side JS bridge scripts and pixel conversion helpers for the `cef` backend.
 
 #![cfg(feature = "cef")]
 
 use selt_shared::web_preview::{
     PREVIEW_GET_MAX_BYTES, PREVIEW_PASTE_CHORD_ERROR, PREVIEW_SNAPSHOT_MAX_BYTES,
     PREVIEW_SNAPSHOT_MAX_REFS, PreviewDomAction, PreviewGetProperty, PreviewScrollDirection,
-    is_preview_paste_chord,
+    is_preview_paste_chord, preview_url_origin,
 };
 
 pub(crate) const DOM_MSG_NAME: &str = "selt.dom";
@@ -14,30 +14,55 @@ pub(crate) const PICK_MSG_NAME: &str = "selt.pick";
 pub(crate) const PICK_RESULT_MSG_NAME: &str = "selt.pick.result";
 
 /// Common JS preamble resolved inside the page's V8 context via CEF process messages.
-/// Ref state (`@e1`..`@eN`) is attached via a non-enumerable `Symbol` on `document`
-/// so `window` / `document` enumerable properties stay clean.
+/// Ref state (`@e1`..`@eN`) and captured intrinsics are passed in via `__SELT_REF_STORE__`,
+/// held solely in the renderer process's Rust thread-local table (never attached to `document`
+/// or `Symbol.for`) so page JavaScript cannot inspect or tamper with them.
 const JS_HELPERS: &str = r#"
-const REF_SYM = Symbol.for('selt.preview.refs');
-function getRefMap() {
-  const store = document[REF_SYM];
-  if (store && store.url === location.href && store.map instanceof Map) {
-    return store.map;
+const _store = __SELT_REF_STORE__ || Object.create(null);
+const _Map = _store.Map || Map;
+const _WeakMap = _store.WeakMap || WeakMap;
+const _defineProperty = _store.defineProperty || Object.defineProperty;
+const _getOwnPropDesc = _store.getOwnPropDesc || Object.getOwnPropertyDescriptor;
+const _SECRET_RE = /(?:password|passwd|pwd|secret|token|api[_-]?key|auth[_-]?key|private[_-]?key|cvv|cvc|ssn)/i;
+const _SECRET_VAL_RE = /^(?:sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9_-]{10,}|rk_(?:live|test)_[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{10,}|github_pat_[A-Za-z0-9_]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|Bearer\s+[A-Za-z0-9._-]{16,})/;
+function getRefEntry() {
+  try {
+    return _store.entry || null;
+  } catch (_) {
+    return null;
   }
-  return null;
 }
 function setRefMap(map) {
-  document[REF_SYM] = { url: location.href, map };
+  _store.entry = { url: location.href, map };
 }
 function normText(s, maxLen) {
   const cleaned = String(s || '').replace(/\s+/g, ' ').trim();
   if (!maxLen || cleaned.length <= maxLen) return cleaned;
   return cleaned.slice(0, maxLen);
 }
+function isEditable(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.isContentEditable) return true;
+  const ce = el.getAttribute('contenteditable');
+  return ce === '' || (ce && ce.toLowerCase() === 'true');
+}
+function isSecretInput(el) {
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag !== 'input' && tag !== 'textarea') return false;
+  const t = (el.type || '').toLowerCase();
+  if (t === 'password') return true;
+  const hint = (el.getAttribute('name') || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('autocomplete') || '');
+  if (_SECRET_RE.test(hint)) return true;
+  if (typeof el.value === 'string' && _SECRET_VAL_RE.test(el.value.trim())) return true;
+  return false;
+}
 function isVisible(el) {
   if (!el || el.nodeType !== 1) return false;
   if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
-  const st = getComputedStyle(el);
-  if (st.display === 'none' || st.visibility === 'hidden') return false;
+  if (el.closest && el.closest('[inert],[aria-hidden="true"]')) return false;
+  const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  const st = win.getComputedStyle(el);
+  if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
   const r = el.getBoundingClientRect();
   return r.width > 0 || r.height > 0 || el.getClientRects().length > 0;
 }
@@ -46,8 +71,9 @@ function isInteractive(el) {
   if (tag === 'button' || tag === 'select' || tag === 'textarea' || tag === 'summary') return true;
   if (tag === 'a' && el.hasAttribute('href')) return true;
   if (tag === 'input' && (el.type || '').toLowerCase() !== 'hidden') return true;
+  if (isEditable(el)) return true;
   const role = (el.getAttribute('role') || '').toLowerCase();
-  if (['button','link','textbox','checkbox','radio','combobox','switch','tab','menuitem','option'].includes(role)) return true;
+  if (['button','link','textbox','searchbox','checkbox','radio','combobox','switch','tab','menuitem','option','slider','spinbutton','treeitem'].includes(role)) return true;
   const ti = el.getAttribute('tabindex');
   return ti !== null && ti !== '-1';
 }
@@ -57,6 +83,7 @@ function isDisabled(el) {
 function defaultRole(el) {
   const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
   if (explicit) return explicit;
+  if (isEditable(el)) return 'textbox';
   const tag = (el.tagName || '').toLowerCase();
   if (tag === 'a') return 'link';
   if (tag === 'button') return 'button';
@@ -64,41 +91,118 @@ function defaultRole(el) {
     const t = (el.type || 'text').toLowerCase();
     if (t === 'checkbox') return 'checkbox';
     if (t === 'radio') return 'radio';
+    if (t === 'search') return 'searchbox';
+    if (t === 'range') return 'slider';
+    if (t === 'number') return 'spinbutton';
     if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
     return 'textbox';
   }
   if (tag === 'textarea') return 'textbox';
   if (tag === 'select') return 'combobox';
+  if (tag === 'option') return 'option';
   if (/^h[1-6]$/.test(tag)) return 'heading';
+  if (tag === 'img') return 'img';
   return tag;
+}
+function ariaStates(el) {
+  const out = [];
+  const tag = (el.tagName || '').toLowerCase();
+  const type = (el.type || '').toLowerCase();
+  if (isDisabled(el)) out.push('disabled');
+  if (el.readOnly || el.getAttribute('aria-readonly') === 'true') out.push('readonly');
+  if (el.required || el.getAttribute('aria-required') === 'true') out.push('required');
+  const checked = el.getAttribute('aria-checked');
+  if (checked === 'true' || ((tag === 'input') && (type === 'checkbox' || type === 'radio') && el.checked)) out.push('checked');
+  else if (checked === 'false' || ((tag === 'input') && (type === 'checkbox' || type === 'radio') && !el.checked)) out.push('unchecked');
+  else if (checked === 'mixed') out.push('mixed');
+  const sel = el.getAttribute('aria-selected');
+  if (sel === 'true' || (tag === 'option' && el.selected)) out.push('selected');
+  const exp = el.getAttribute('aria-expanded');
+  if (exp === 'true') out.push('expanded');
+  else if (exp === 'false') out.push('collapsed');
+  const pressed = el.getAttribute('aria-pressed');
+  if (pressed === 'true') out.push('pressed');
+  return out;
 }
 function elementLabel(el) {
   const aria = el.getAttribute('aria-label');
   if (aria) return normText(aria, 200);
+  const doc = el.ownerDocument || document;
+  const labelledBy = el.getAttribute('aria-labelledby');
+  if (labelledBy) {
+    const parts = labelledBy.trim().split(/\s+/).map(id => {
+      const ref = doc.getElementById(id);
+      return ref ? normText(ref.innerText || ref.textContent || '', 120) : '';
+    }).filter(Boolean);
+    if (parts.length > 0) return normText(parts.join(' '), 200);
+  }
   const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'img') {
+    const alt = el.getAttribute('alt');
+    if (alt) return normText(alt, 200);
+  }
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    if (el.id) {
+      try {
+        const lbl = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (lbl) {
+          const lt = normText(lbl.innerText || lbl.textContent || '', 200);
+          if (lt && (tag === 'select' || isSecretInput(el) || !el.value)) return lt;
+        }
+      } catch (_) {}
+    }
+    const wrap = el.closest ? el.closest('label') : null;
+    if (wrap && (tag === 'select' || isSecretInput(el) || !el.value)) {
+      const wt = normText(wrap.innerText || wrap.textContent || '', 200);
+      if (wt) return wt;
+    }
+  }
   if (tag === 'input' || tag === 'textarea') {
-    const t = (el.type || '').toLowerCase();
-    if (t !== 'password' && el.value) return normText(el.value, 200);
+    if (isSecretInput(el)) {
+      if (el.placeholder) return normText(el.placeholder, 200);
+      return el.value ? '[redacted]' : '';
+    }
+    if (el.value) return normText(el.value, 200);
     if (el.placeholder) return normText(el.placeholder, 200);
   }
-  return normText(el.innerText || el.textContent || el.title || '', 200);
+  if (tag === 'select') {
+    const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+    if (opt) return normText(opt.textContent || opt.value || '', 200);
+  }
+  const direct = normText(el.innerText || el.textContent || el.title || '', 200);
+  if (direct) return direct;
+  const img = el.querySelector ? el.querySelector('img[alt]') : null;
+  if (img) return normText(img.getAttribute('alt') || '', 200);
+  return '';
 }
-function collectRoots(root, out) {
+function collectRoots(root, out, xorigin) {
   if (!root) return;
   out.push(root);
+  if (root.shadowRoot) collectRoots(root.shadowRoot, out, xorigin);
+  if ((root.tagName || '').toLowerCase() === 'iframe') {
+    try {
+      if (root.contentDocument) collectRoots(root.contentDocument, out, xorigin);
+      else if (xorigin) xorigin.push(root.getAttribute('src') || 'about:blank');
+    } catch (_) {
+      if (xorigin) xorigin.push(root.getAttribute('src') || 'cross-origin');
+    }
+  }
   const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
   for (const el of els) {
-    if (el.shadowRoot) collectRoots(el.shadowRoot, out);
+    if (el.shadowRoot) collectRoots(el.shadowRoot, out, xorigin);
     if ((el.tagName || '').toLowerCase() === 'iframe') {
       try {
-        if (el.contentDocument) collectRoots(el.contentDocument, out);
-      } catch (_) {}
+        if (el.contentDocument) collectRoots(el.contentDocument, out, xorigin);
+        else if (xorigin) xorigin.push(el.getAttribute('src') || 'about:blank');
+      } catch (_) {
+        if (xorigin) xorigin.push(el.getAttribute('src') || 'cross-origin');
+      }
     }
   }
 }
 function deepQueryAll(root, selector) {
   const roots = [];
-  collectRoots(root || document, roots);
+  collectRoots(root || document, roots, null);
   const found = [];
   for (const r of roots) {
     try {
@@ -106,6 +210,60 @@ function deepQueryAll(root, selector) {
     } catch (_) {}
   }
   return found;
+}
+function deepQueryFirst(selector) {
+  try {
+    const fast = document.querySelector(selector);
+    if (fast) return fast;
+  } catch (_) {}
+  const q = deepQueryAll(document, selector);
+  return q.length > 0 ? q[0] : null;
+}
+function frameContentOffset(fe) {
+  const fr = fe.getBoundingClientRect();
+  const fwin = (fe.ownerDocument && fe.ownerDocument.defaultView) || window;
+  const cs = fwin.getComputedStyle(fe);
+  const bl = parseFloat(cs.borderLeftWidth) || 0;
+  const bt = parseFloat(cs.borderTopWidth) || 0;
+  const pl = parseFloat(cs.paddingLeft) || 0;
+  const pt = parseFloat(cs.paddingTop) || 0;
+  return { left: fr.left + bl + pl, top: fr.top + bt + pt };
+}
+function isDeepConnected(el) {
+  if (!el || !el.isConnected) return false;
+  let win = el.ownerDocument && el.ownerDocument.defaultView;
+  for (let d = 0; d < 8 && win && win !== window; d++) {
+    try {
+      const fe = win.frameElement;
+      if (!fe || !fe.isConnected) return false;
+      win = win.parent;
+    } catch (_) {
+      return false;
+    }
+  }
+  return true;
+}
+function scrollIntoViewDeep(el) {
+  const frames = [];
+  let win = el && el.ownerDocument && el.ownerDocument.defaultView;
+  for (let d = 0; d < 8 && win && win !== window; d++) {
+    try {
+      const fe = win.frameElement;
+      if (!fe) break;
+      frames.push(fe);
+      win = win.parent;
+    } catch (_) {
+      break;
+    }
+  }
+  for (let i = frames.length - 1; i >= 0; i--) {
+    if (typeof frames[i].scrollIntoView === 'function') {
+      frames[i].scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    }
+  }
+  if (el && typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  }
 }
 function deepElementFromPoint(x, y) {
   let doc = document;
@@ -120,9 +278,9 @@ function deepElementFromPoint(x, y) {
     if ((el.tagName || '').toLowerCase() === 'iframe') {
       try {
         if (el.contentDocument) {
-          const r = el.getBoundingClientRect();
-          px -= r.left;
-          py -= r.top;
+          const off = frameContentOffset(el);
+          px -= off.left;
+          py -= off.top;
           const inner = el.contentDocument.elementFromPoint(px, py);
           if (inner) { el = inner; continue; }
         }
@@ -132,31 +290,94 @@ function deepElementFromPoint(x, y) {
   }
   return el;
 }
-function redactedOuterHtml(el) {
-  if (!el || !el.cloneNode) return '';
+function isHitTarget(el, hit) {
+  if (!hit || !el) return false;
+  if (hit === el || (el.contains && el.contains(hit))) return true;
+  let cur = hit;
+  while (cur) {
+    if (cur === el) return true;
+    cur = cur.parentNode || cur.host || null;
+  }
+  return false;
+}
+function deepRectObj(el) {
+  const r = el.getBoundingClientRect();
+  let ox = 0, oy = 0;
+  let win = el.ownerDocument && el.ownerDocument.defaultView;
+  for (let d = 0; d < 8 && win && win !== window; d++) {
+    try {
+      const fe = win.frameElement;
+      if (!fe) break;
+      const off = frameContentOffset(fe);
+      ox += off.left;
+      oy += off.top;
+      win = win.parent;
+    } catch (_) {
+      break;
+    }
+  }
+  return {
+    x: Math.round(r.left + ox),
+    y: Math.round(r.top + oy),
+    width: Math.max(0, Math.round(r.width)),
+    height: Math.max(0, Math.round(r.height))
+  };
+}
+function cloneWithRedactedSecrets(el) {
   const clone = el.cloneNode(true);
-  const scrub = (n) => {
-    if ((n.tagName || '').toLowerCase() === 'input' && (n.type || '').toLowerCase() === 'password') {
+  const scrub = (orig, n) => {
+    if (n.nodeType === 1 && isSecretInput(orig || n)) {
       n.setAttribute('value', '[redacted]');
       n.value = '[redacted]';
+      if ((n.tagName || '').toLowerCase() === 'textarea') {
+        n.textContent = '[redacted]';
+      }
     }
   };
-  scrub(clone);
+  scrub(el, clone);
   if (clone.querySelectorAll) {
-    for (const inp of clone.querySelectorAll('input[type="password"]')) scrub(inp);
+    const origInputs = el.querySelectorAll ? Array.from(el.querySelectorAll('input,textarea')) : [];
+    const cloneInputs = Array.from(clone.querySelectorAll('input,textarea'));
+    for (let i = 0; i < cloneInputs.length; i++) {
+      scrub(origInputs[i], cloneInputs[i]);
+    }
   }
-  return clone.outerHTML || '';
+  return clone;
 }
-function resolveElement(sel) {
-  const s = String(sel || '').trim();
-  if (!s) return null;
-  if (s.startsWith('@')) {
-    const map = getRefMap();
-    const el = map ? map.get(s) : null;
-    return el && el.isConnected ? el : null;
+function redactedOuterHtml(el) {
+  if (!el || !el.cloneNode) return '';
+  return cloneWithRedactedSecrets(el).outerHTML || '';
+}
+function redactedText(el) {
+  if (!el) return '';
+  if (el.nodeType === 1 && isSecretInput(el)) return '[redacted]';
+  const inputs = el.querySelectorAll ? Array.from(el.querySelectorAll('input,textarea')) : [];
+  const hasSecret = inputs.some(isSecretInput);
+  if (!hasSecret) {
+    return (el.innerText || el.textContent || '').trim();
   }
-  const q = deepQueryAll(document, s);
-  if (q.length > 0) return q[0];
+  const clone = cloneWithRedactedSecrets(el);
+  for (const s of clone.querySelectorAll('script,style,noscript')) s.remove();
+  return (clone.textContent || '').trim();
+}
+function resolveElementWithError(sel) {
+  const s = String(sel || '').trim();
+  if (!s) return { el: null, error: 'Empty selector' };
+  if (s.startsWith('@')) {
+    const entry = getRefEntry();
+    if (!entry || !(entry.map instanceof _Map)) {
+      return { el: null, error: 'Stale ref: ' + s + ' (no snapshot yet — run snapshot first)' };
+    }
+    if (entry.url !== location.href) {
+      return { el: null, error: 'Stale ref: ' + s + ' (page navigated — run snapshot again)' };
+    }
+    const el = entry.map.get(s);
+    if (!el) return { el: null, error: 'Unknown ref: ' + s };
+    if (!isDeepConnected(el)) return { el: null, error: 'Stale ref: ' + s + ' (element detached — run snapshot again)' };
+    return { el, error: null };
+  }
+  const fast = deepQueryFirst(s);
+  if (fast) return { el: fast, error: null };
   const lower = s.toLowerCase();
   const all = deepQueryAll(document, '*');
   for (const el of all) {
@@ -164,45 +385,84 @@ function resolveElement(sel) {
     const txt = normText(el.innerText || el.textContent || '', 200).toLowerCase();
     const ph = normText(el.getAttribute('placeholder') || '', 200).toLowerCase();
     if (tag === lower || (txt && txt === lower) || (ph && ph === lower)) {
-      return el;
+      return { el, error: null };
     }
   }
-  return null;
-}
-function rectObj(el) {
-  const r = el.getBoundingClientRect();
-  return {
-    x: Math.round(r.left),
-    y: Math.round(r.top),
-    width: Math.max(0, Math.round(r.width)),
-    height: Math.max(0, Math.round(r.height))
-  };
+  return { el: null, error: 'Element not found: ' + s };
 }
 function setNativeValue(el, val) {
-  const proto = el.tagName === 'TEXTAREA'
-    ? HTMLTextAreaElement.prototype
-    : (el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
-  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-  if (desc && typeof desc.set === 'function') {
-    desc.set.call(el, val);
-  } else {
-    el.value = val;
+  const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  if (isEditable(el)) {
+    el.textContent = String(val);
+    const IE = win.InputEvent || InputEvent;
+    el.dispatchEvent(new IE('input', { bubbles: true, composed: true, data: String(val), inputType: 'insertText' }));
+    return;
   }
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
+  if (el.tagName === 'SELECT') {
+    const s = String(val);
+    let matched = false;
+    for (const opt of el.options) {
+      if (opt.value === s || (opt.textContent || '').trim() === s) {
+        opt.selected = true;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) el.value = s;
+  } else {
+    const proto = el.tagName === 'TEXTAREA'
+      ? win.HTMLTextAreaElement.prototype
+      : win.HTMLInputElement.prototype;
+    const desc = _getOwnPropDesc(proto, 'value');
+    if (desc && typeof desc.set === 'function') {
+      desc.set.call(el, val);
+    } else {
+      el.value = val;
+    }
+  }
+  const IE = win.InputEvent || InputEvent;
+  const Ev = win.Event || Event;
+  try {
+    el.dispatchEvent(new IE('input', { bubbles: true, composed: true, data: String(val), inputType: 'insertText' }));
+  } catch (_) {
+    el.dispatchEvent(new Ev('input', { bubbles: true, composed: true }));
+  }
+  el.dispatchEvent(new Ev('change', { bubbles: true, composed: true }));
+}
+function scrollGeometry(scroller) {
+  if (scroller) {
+    return {
+      scrollX: Math.round(scroller.scrollLeft || 0),
+      scrollY: Math.round(scroller.scrollTop || 0),
+      scrollWidth: Math.round(scroller.scrollWidth || 0),
+      scrollHeight: Math.round(scroller.scrollHeight || 0),
+      clientWidth: Math.round(scroller.clientWidth || 0),
+      clientHeight: Math.round(scroller.clientHeight || 0)
+    };
+  }
+  const de = document.documentElement || {};
+  return {
+    scrollX: Math.round(window.scrollX || 0),
+    scrollY: Math.round(window.scrollY || 0),
+    scrollWidth: Math.round(de.scrollWidth || 0),
+    scrollHeight: Math.round(de.scrollHeight || 0),
+    clientWidth: Math.round(window.innerWidth || de.clientWidth || 0),
+    clientHeight: Math.round(window.innerHeight || de.clientHeight || 0)
+  };
 }
 function cssSelectorFor(el) {
   if (!el || el.nodeType !== 1) return 'body';
   if (el.id) {
     try {
-      if (document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
+      if ((el.ownerDocument || document).querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
         return '#' + CSS.escape(el.id);
       }
     } catch (_) {}
   }
   const parts = [];
   let cur = el;
-  while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+  const doc = el.ownerDocument || document;
+  while (cur && cur.nodeType === 1 && cur !== doc.documentElement) {
     const tag = cur.tagName.toLowerCase();
     if (cur.id) {
       parts.unshift('#' + CSS.escape(cur.id));
@@ -215,14 +475,28 @@ function cssSelectorFor(el) {
       sib = sib.previousElementSibling;
     }
     parts.unshift(nth > 1 ? `${tag}:nth-of-type(${nth})` : tag);
-    if (cur === document.body) break;
+    if (cur === doc.body) break;
     cur = cur.parentElement;
   }
   return parts.join(' > ') || 'body';
 }
 "#;
 
-pub(crate) fn build_dom_action_js(action: &PreviewDomAction) -> Result<String, String> {
+pub(crate) fn build_dom_action_js(
+    action: &PreviewDomAction,
+    expected_origin: Option<&str>,
+) -> Result<String, String> {
+    let origin_guard = if let Some(origin) = expected_origin {
+        let normalized = preview_url_origin(origin)
+            .ok_or_else(|| format!("Invalid expected_origin: {origin}"))?;
+        let orig_json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
+        format!(
+            "if (location.origin !== {orig_json}) return {{ ok: false, error: 'Origin mismatch: expected ' + {orig_json} + ', got ' + location.origin }};\n"
+        )
+    } else {
+        String::new()
+    };
+
     let body = match action {
         PreviewDomAction::Snapshot {
             interactive,
@@ -234,49 +508,79 @@ pub(crate) fn build_dom_action_js(action: &PreviewDomAction) -> Result<String, S
             format!(
                 r#"
 const rootSel = {sel_json};
-const root = rootSel ? resolveElement(rootSel) : (document.body || document.documentElement);
-if (rootSel && !root) return {{ ok: false, error: 'Target selector not found' }};
-if (!root) return {{ ok: true, data: {{ snapshot: '', refs: [] }} }};
+let root = document.body || document.documentElement;
+if (rootSel) {{
+  const res = resolveElementWithError(rootSel);
+  if (!res.el) return {{ ok: false, error: res.error }};
+  root = res.el;
+}}
+if (!root) return {{ ok: true, data: {{ snapshot: '', refs: [], truncated: false, total: 0 }} }};
 const interactiveOnly = {interactive};
 const compact = {compact};
 const includeUrls = {urls};
 const maxRefs = {PREVIEW_SNAPSHOT_MAX_REFS};
 const maxBytes = {PREVIEW_SNAPSHOT_MAX_BYTES};
-const map = new Map();
+const map = new _Map();
 const lines = [];
 const refs = [];
+const xorigin = [];
 const enc = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 const byteLen = (s) => enc ? enc.encode(s).length : s.length;
 let usedBytes = 0;
+let truncated = false;
+let total = 0;
 const candidateSel = interactiveOnly
-  ? 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="tab"], [tabindex]:not([tabindex="-1"])'
-  : 'h1, h2, h3, h4, h5, h6, p, a, button, input:not([type="hidden"]), select, textarea, label, li, summary, [role], [tabindex]';
+  ? 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="tab"], [role="menuitem"], [role="option"], [role="slider"], [role="spinbutton"], [role="treeitem"], [tabindex]:not([tabindex="-1"])'
+  : 'h1, h2, h3, h4, h5, h6, p, a, button, input:not([type="hidden"]), select, textarea, label, li, summary, img[alt], [contenteditable="true"], [contenteditable=""], [role], [tabindex]';
+const roots = [];
+collectRoots(root, roots, xorigin);
 const nodes = [];
 if (rootSel) nodes.push(root);
-for (const n of deepQueryAll(root, candidateSel)) nodes.push(n);
+for (const r of roots) {{
+  try {{
+    for (const n of r.querySelectorAll(candidateSel)) nodes.push(n);
+  }} catch (_) {{}}
+}}
+const seenText = compact ? new Set() : null;
 for (const el of nodes) {{
-  if (el.id === '__selt_inspect_overlay__') continue;
+  if (el.id === '__selt_inspect_overlay__' || el.id === '__selt_inspect_label__') continue;
   if (!isVisible(el)) continue;
   const inter = isInteractive(el);
   if (interactiveOnly && !inter) continue;
   const label = elementLabel(el);
-  if (compact && !label && !inter) continue;
   if (!inter && !label) continue;
-  if (refs.length >= maxRefs) break;
+  if (compact && !inter) {{
+    const key = label.toLowerCase();
+    if (seenText.has(key)) continue;
+    seenText.add(key);
+  }}
+  total++;
+  if (refs.length >= maxRefs) {{ truncated = true; continue; }}
   const refId = '@e' + (refs.length + 1);
   const role = defaultRole(el);
   const tag = (el.tagName || '').toLowerCase();
+  const states = ariaStates(el);
+  const stateSuffix = states.length > 0 ? ' [' + states.join(', ') + ']' : '';
   const href = includeUrls && el.getAttribute('href') ? ` (${{el.getAttribute('href')}})` : '';
-  const line = `[${{refId}}] ${{role}} "${{label}}"${{href}}`;
+  const line = `[${{refId}}] ${{role}} "${{label}}"${{stateSuffix}}${{href}}`;
   const lineBytes = byteLen(line) + 1;
-  if (usedBytes + lineBytes > maxBytes) break;
+  if (usedBytes + lineBytes > maxBytes) {{ truncated = true; continue; }}
   usedBytes += lineBytes;
   map.set(refId, el);
   lines.push(line);
-  refs.push({{ ref: refId, label, tag, role, text: label, rect: rectObj(el) }});
+  refs.push({{ ref: refId, label, tag, role, text: label, rect: deepRectObj(el) }});
+}}
+for (const src of xorigin) {{
+  const line = `[iframe (cross-origin) src="${{normText(src, 120)}}"]`;
+  if (usedBytes + byteLen(line) + 1 <= maxBytes) {{
+    usedBytes += byteLen(line) + 1;
+    lines.push(line);
+  }} else {{
+    truncated = true;
+  }}
 }}
 setRefMap(map);
-return {{ ok: true, data: {{ snapshot: lines.join('\n'), refs }} }};
+return {{ ok: true, data: {{ snapshot: lines.join('\n'), refs, truncated, total }} }};
 "#
             )
         }
@@ -285,13 +589,22 @@ return {{ ok: true, data: {{ snapshot: lines.join('\n'), refs }} }};
             format!(
                 r#"
 const sel = {sel_json};
-const el = resolveElement(sel);
-if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+const res = resolveElementWithError(sel);
+if (!res.el) return {{ ok: false, error: res.error }};
+const el = res.el;
 if (!isVisible(el) || isDisabled(el)) return {{ ok: false, error: 'Element is not interactive: ' + sel }};
-el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
+scrollIntoViewDeep(el);
+const r = deepRectObj(el);
+const cx = Math.round(r.x + r.width / 2);
+const cy = Math.round(r.y + r.height / 2);
+const inView = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight;
+const hit = inView ? deepElementFromPoint(cx, cy) : null;
+if (inView && isHitTarget(el, hit)) {{
+  return {{ ok: true, data: {{ clicked: sel, tag: (el.tagName || '').toLowerCase(), native: true, x: cx, y: cy }} }};
+}}
 if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
 el.click();
-return {{ ok: true, data: {{ clicked: sel, tag: (el.tagName || '').toLowerCase() }} }};
+return {{ ok: true, data: {{ clicked: sel, tag: (el.tagName || '').toLowerCase(), native: false, fallback: true }} }};
 "#
             )
         }
@@ -302,9 +615,11 @@ return {{ ok: true, data: {{ clicked: sel, tag: (el.tagName || '').toLowerCase()
                 r#"
 const sel = {sel_json};
 const val = {text_json};
-const el = resolveElement(sel);
-if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+const res = resolveElementWithError(sel);
+if (!res.el) return {{ ok: false, error: res.error }};
+const el = res.el;
 if (isDisabled(el)) return {{ ok: false, error: 'Element is disabled: ' + sel }};
+scrollIntoViewDeep(el);
 if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
 setNativeValue(el, val);
 return {{ ok: true, data: {{ filled: sel }} }};
@@ -318,13 +633,50 @@ return {{ ok: true, data: {{ filled: sel }} }};
                 r#"
 const sel = {sel_json};
 const val = {text_json};
-const el = resolveElement(sel);
-if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
+const res = resolveElementWithError(sel);
+if (!res.el) return {{ ok: false, error: res.error }};
+const el = res.el;
 if (isDisabled(el)) return {{ ok: false, error: 'Element is disabled: ' + sel }};
+scrollIntoViewDeep(el);
 if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
-const cur = typeof el.value === 'string' ? el.value : '';
-setNativeValue(el, cur + val);
-return {{ ok: true, data: {{ typed: sel }} }};
+if (el.tagName === 'SELECT') {{
+  setNativeValue(el, val);
+  return {{ ok: true, data: {{ typed: sel, native: false }} }};
+}}
+return {{ ok: true, data: {{ typed: sel, native: true }} }};
+"#
+            )
+        }
+        PreviewDomAction::SelectOption {
+            selector,
+            value,
+            label,
+        } => {
+            let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            let val_json = serde_json::to_string(value).map_err(|e| e.to_string())?;
+            let lbl_json = serde_json::to_string(label).map_err(|e| e.to_string())?;
+            format!(
+                r#"
+const sel = {sel_json};
+const wantVal = {val_json};
+const wantLbl = {lbl_json};
+const res = resolveElementWithError(sel);
+if (!res.el) return {{ ok: false, error: res.error }};
+const el = res.el;
+if (isDisabled(el)) return {{ ok: false, error: 'Element is disabled: ' + sel }};
+if (el.tagName !== 'SELECT') return {{ ok: false, error: 'Element is not a <select>: ' + sel }};
+let chosen = null;
+for (const opt of el.options) {{
+  if (wantVal !== null && opt.value === wantVal) {{ chosen = opt; break; }}
+  if (wantLbl !== null && normText(opt.textContent || '', 400) === wantLbl) {{ chosen = opt; break; }}
+}}
+if (!chosen) return {{ ok: false, error: 'Option not found in ' + sel }};
+chosen.selected = true;
+const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+const Ev = win.Event || Event;
+el.dispatchEvent(new Ev('input', {{ bubbles: true, composed: true }}));
+el.dispatchEvent(new Ev('change', {{ bubbles: true, composed: true }}));
+return {{ ok: true, data: {{ selected: sel, value: chosen.value, label: normText(chosen.textContent || '', 200) }} }};
 "#
             )
         }
@@ -338,40 +690,58 @@ return {{ ok: true, data: {{ typed: sel }} }};
                 r#"
 const key = {key_json};
 const sel = {sel_json};
-let target = document.activeElement || document.body;
 if (sel) {{
-  target = resolveElement(sel);
-  if (!target) return {{ ok: false, error: 'Element not found: ' + sel }};
-  if (typeof target.focus === 'function') target.focus({{ preventScroll: true }});
+  const res = resolveElementWithError(sel);
+  if (!res.el) return {{ ok: false, error: res.error }};
+  if (typeof res.el.focus === 'function') res.el.focus({{ preventScroll: true }});
 }}
-if (target) {{
-  target.dispatchEvent(new KeyboardEvent('keydown', {{ key, bubbles: true, cancelable: true }}));
-  target.dispatchEvent(new KeyboardEvent('keyup', {{ key, bubbles: true, cancelable: true }}));
-}}
-return {{ ok: true, data: {{ pressed: key }} }};
+return {{ ok: true, data: {{ pressed: key, native: true }} }};
 "#
             )
         }
-        PreviewDomAction::Wait { selector, text, .. } => {
+        PreviewDomAction::Wait {
+            selector,
+            text,
+            state,
+            url_contains,
+            ..
+        } => {
             let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
             let text_json = serde_json::to_string(text).map_err(|e| e.to_string())?;
+            let state_json = serde_json::to_string(state.as_deref().unwrap_or("visible"))
+                .map_err(|e| e.to_string())?;
+            let url_json = serde_json::to_string(url_contains).map_err(|e| e.to_string())?;
             format!(
                 r#"
 const sel = {sel_json};
 const needle = {text_json};
+const wantState = {state_json};
+const urlSub = {url_json};
+if (urlSub && !location.href.includes(urlSub)) {{
+  return {{ ok: false, error: 'Timed out waiting for URL containing: ' + urlSub }};
+}}
 if (sel) {{
-  const el = resolveElement(sel);
-  if (el && isVisible(el)) return {{ ok: true, data: {{ matched: sel }} }};
-  return {{ ok: false, error: 'Timed out waiting for ' + sel }};
+  const el = sel.startsWith('@') ? resolveElementWithError(sel).el : (deepQueryFirst(sel) || resolveElementWithError(sel).el);
+  let ok = false;
+  if (wantState === 'detached') ok = !el || !isDeepConnected(el);
+  else if (wantState === 'hidden') ok = !el || !isDeepConnected(el) || !isVisible(el);
+  else if (wantState === 'attached') ok = Boolean(el && isDeepConnected(el));
+  else ok = Boolean(el && isDeepConnected(el) && isVisible(el));
+  if (!ok) return {{ ok: false, error: 'Timed out waiting for ' + sel + ' (' + wantState + ')' }};
 }}
 if (needle) {{
-  const bodyText = (document.body && document.body.innerText) || '';
-  if (bodyText.includes(needle) || (document.title || '').includes(needle)) {{
-    return {{ ok: true, data: {{ matchedText: needle }} }};
+  let found = (document.title || '').includes(needle);
+  if (!found) {{
+    const roots = [];
+    collectRoots(document, roots, null);
+    for (const r of roots) {{
+      const txt = (r.body && r.body.innerText) || r.innerText || r.textContent || '';
+      if (txt.includes(needle)) {{ found = true; break; }}
+    }}
   }}
-  return {{ ok: false, error: 'Timed out waiting for text: ' + needle }};
+  if (!found) return {{ ok: false, error: 'Timed out waiting for text: ' + needle }};
 }}
-return {{ ok: true, data: {{ waited: true }} }};
+return {{ ok: true, data: {{ waited: true, url: location.href }} }};
 "#
             )
         }
@@ -392,27 +762,28 @@ if (prop === 'url') return {{ ok: true, data: {{ value: location.href }} }};
 if (prop === 'title') return {{ ok: true, data: {{ value: document.title || '' }} }};
 if (prop === 'html') {{
   if (sel) {{
-    const el = resolveElement(sel);
-    if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
-    return {{ ok: true, data: {{ value: redactedOuterHtml(el) }} }};
+    const res = resolveElementWithError(sel);
+    if (!res.el) return {{ ok: false, error: res.error }};
+    return {{ ok: true, data: {{ value: redactedOuterHtml(res.el) }} }};
   }}
   return {{ ok: true, data: {{ value: document.documentElement ? redactedOuterHtml(document.documentElement) : '' }} }};
 }}
 if (prop === 'text') {{
   if (sel) {{
-    const el = resolveElement(sel);
-    if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
-    return {{ ok: true, data: {{ value: (el.innerText || el.textContent || '').trim() }} }};
+    const res = resolveElementWithError(sel);
+    if (!res.el) return {{ ok: false, error: res.error }};
+    return {{ ok: true, data: {{ value: redactedText(res.el) }} }};
   }}
-  return {{ ok: true, data: {{ value: (document.body && (document.body.innerText || document.body.textContent) || '').trim() }} }};
+  return {{ ok: true, data: {{ value: document.body ? redactedText(document.body) : '' }} }};
 }}
 if (!sel) return {{ ok: false, error: 'selector is required for get value' }};
-const el = resolveElement(sel);
-if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
-if ((el.tagName || '').toLowerCase() === 'input' && (el.type || '').toLowerCase() === 'password') {{
+const res = resolveElementWithError(sel);
+if (!res.el) return {{ ok: false, error: res.error }};
+const el = res.el;
+if (isSecretInput(el)) {{
   return {{ ok: true, data: {{ value: '[redacted]', masked: true }} }};
 }}
-return {{ ok: true, data: {{ value: el.value !== undefined ? String(el.value) : '' }} }};
+return {{ ok: true, data: {{ value: el.value !== undefined ? String(el.value) : (isEditable(el) ? (el.textContent || '') : '') }} }};
 "#
             )
         }
@@ -422,34 +793,42 @@ return {{ ok: true, data: {{ value: el.value !== undefined ? String(el.value) : 
             selector,
         } => {
             let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
-            let dir = match direction.unwrap_or(PreviewScrollDirection::Down) {
+            let dir_json = serde_json::to_string(&direction.map(|d| match d {
                 PreviewScrollDirection::Up => "up",
                 PreviewScrollDirection::Down => "down",
                 PreviewScrollDirection::Left => "left",
                 PreviewScrollDirection::Right => "right",
                 PreviewScrollDirection::Top => "top",
                 PreviewScrollDirection::Bottom => "bottom",
-            };
+            }))
+            .map_err(|e| e.to_string())?;
             let amt = amount.unwrap_or(240).clamp(0, 10_000);
             format!(
                 r#"
 const sel = {sel_json};
-const dir = '{dir}';
+const dir = {dir_json};
 const amt = {amt};
 let scroller = null;
 if (sel) {{
-  scroller = resolveElement(sel);
-  if (!scroller) return {{ ok: false, error: 'Element not found: ' + sel }};
+  const res = resolveElementWithError(sel);
+  if (!res.el) return {{ ok: false, error: res.error }};
+  scroller = res.el;
+}}
+if (!dir && scroller) {{
+  scrollIntoViewDeep(scroller);
+  const geom = scrollGeometry(null);
+  geom.intoView = true;
+  return {{ ok: true, data: geom }};
 }}
 const t = scroller || window;
-if (dir === 'up') t.scrollBy(0, -amt);
-else if (dir === 'down') t.scrollBy(0, amt);
-else if (dir === 'left') t.scrollBy(-amt, 0);
-else if (dir === 'right') t.scrollBy(amt, 0);
-else if (dir === 'top') t.scrollTo(0, 0);
-else if (dir === 'bottom') t.scrollTo(0, (scroller ? scroller.scrollHeight : document.documentElement.scrollHeight));
-const y = scroller ? Math.round(scroller.scrollTop) : Math.round(window.scrollY);
-return {{ ok: true, data: {{ scrollY: y }} }};
+const d = dir || 'down';
+if (d === 'up') t.scrollBy({{ left: 0, top: -amt, behavior: 'instant' }});
+else if (d === 'down') t.scrollBy({{ left: 0, top: amt, behavior: 'instant' }});
+else if (d === 'left') t.scrollBy({{ left: -amt, top: 0, behavior: 'instant' }});
+else if (d === 'right') t.scrollBy({{ left: amt, top: 0, behavior: 'instant' }});
+else if (d === 'top') t.scrollTo({{ left: 0, top: 0, behavior: 'instant' }});
+else if (d === 'bottom') t.scrollTo({{ left: 0, top: (scroller ? scroller.scrollHeight : document.documentElement.scrollHeight), behavior: 'instant' }});
+return {{ ok: true, data: scrollGeometry(scroller) }};
 "#
             )
         }
@@ -458,12 +837,20 @@ return {{ ok: true, data: {{ scrollY: y }} }};
             format!(
                 r#"
 const sel = {sel_json};
-const el = resolveElement(sel);
-if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
-el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
+const res = resolveElementWithError(sel);
+if (!res.el) return {{ ok: false, error: res.error }};
+const el = res.el;
+scrollIntoViewDeep(el);
+const r = deepRectObj(el);
+const cx = Math.round(r.x + r.width / 2);
+const cy = Math.round(r.y + r.height / 2);
+const inView = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight;
+if (inView) {{
+  return {{ ok: true, data: {{ hovered: sel, rect: r, native: true, x: cx, y: cy }} }};
+}}
 el.dispatchEvent(new MouseEvent('mouseover', {{ bubbles: true }}));
 el.dispatchEvent(new MouseEvent('mouseenter', {{ bubbles: false }}));
-return {{ ok: true, data: {{ hovered: sel, rect: rectObj(el) }} }};
+return {{ ok: true, data: {{ hovered: sel, rect: r, native: false }} }};
 "#
             )
         }
@@ -472,22 +859,23 @@ return {{ ok: true, data: {{ hovered: sel, rect: rectObj(el) }} }};
             format!(
                 r#"
 const sel = {sel_json};
-const el = resolveElement(sel);
-if (!el) return {{ ok: false, error: 'Element not found: ' + sel }};
-return {{ ok: true, data: {{ rect: rectObj(el) }} }};
+const res = resolveElementWithError(sel);
+if (!res.el) return {{ ok: false, error: res.error }};
+scrollIntoViewDeep(res.el);
+return {{ ok: true, data: {{ rect: deepRectObj(res.el) }} }};
 "#
             )
         }
     };
 
     Ok(format!(
-        "JSON.stringify((function(){{\n{JS_HELPERS}\n{body}\n}})())"
+        "(function(__SELT_REF_STORE__){{ return JSON.stringify((function(){{\n{origin_guard}{JS_HELPERS}\n{body}\n}})()); }})"
     ))
 }
 
 pub(crate) fn build_pick_at_js(x: i32, y: i32) -> String {
     format!(
-        r#"JSON.stringify((function(){{
+        r#"(function(__SELT_REF_STORE__){{ return JSON.stringify((function(){{
 {JS_HELPERS}
 let ov = document.getElementById('__selt_inspect_overlay__');
 const lbl = document.getElementById('__selt_inspect_label__');
@@ -497,7 +885,7 @@ const el = deepElementFromPoint({x}, {y}) || document.body || document.documentE
 if (ov) ov.style.display = 'block';
 if (lbl) lbl.style.display = 'block';
 if (!el) return {{ ok: false, error: 'No element at point' }};
-const rect = rectObj(el);
+const rect = deepRectObj(el);
 if (!ov) {{
   ov = document.createElement('div');
   ov.id = '__selt_inspect_overlay__';
@@ -525,7 +913,7 @@ return {{
     url: location.href
   }}
 }};
-}})())"#
+}})()); }})"#,
     )
 }
 
@@ -548,8 +936,12 @@ window.__seltHoverHighlight = function(x, y) {
       try {
         if (el.contentDocument) {
           const ir = el.getBoundingClientRect();
-          const inner = el.contentDocument.elementFromPoint(x - ox - ir.left, y - oy - ir.top);
-          if (inner) { ox += ir.left; oy += ir.top; el = inner; continue; }
+          const fwin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+          const cs = fwin.getComputedStyle(el);
+          const il = ir.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+          const it = ir.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+          const inner = el.contentDocument.elementFromPoint(x - ox - il, y - oy - it);
+          if (inner) { ox += il; oy += it; el = inner; continue; }
         }
       } catch (_) {}
     }
@@ -687,212 +1079,6 @@ pub(crate) fn clamp_get_value_json(data: &mut serde_json::Value) {
     data["value"] = serde_json::Value::String(clamped);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CefKeySpec {
-    pub windows_key_code: i32,
-    pub native_key_code: i32,
-    pub character: u16,
-    pub unmodified_character: u16,
-    pub modifiers: u32,
-    pub is_char_input: bool,
-}
-
-const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
-const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
-const EVENTFLAG_ALT_DOWN: u32 = 1 << 3;
-const EVENTFLAG_COMMAND_DOWN: u32 = 1 << 7;
-
-#[cfg(target_os = "macos")]
-fn mac_native_key_code_for_ascii(c: char) -> i32 {
-    match c.to_ascii_lowercase() {
-        'a' => 0x00,
-        's' => 0x01,
-        'd' => 0x02,
-        'f' => 0x03,
-        'h' => 0x04,
-        'g' => 0x05,
-        'z' => 0x06,
-        'x' => 0x07,
-        'c' => 0x08,
-        'v' => 0x09,
-        'b' => 0x0B,
-        'q' => 0x0C,
-        'w' => 0x0D,
-        'e' => 0x0E,
-        'r' => 0x0F,
-        'y' => 0x10,
-        't' => 0x11,
-        '1' | '!' => 0x12,
-        '2' | '@' => 0x13,
-        '3' | '#' => 0x14,
-        '4' | '$' => 0x15,
-        '6' | '^' => 0x16,
-        '5' | '%' => 0x17,
-        '=' | '+' => 0x18,
-        '9' | '(' => 0x19,
-        '7' | '&' => 0x1A,
-        '-' | '_' => 0x1B,
-        '8' | '*' => 0x1C,
-        '0' | ')' => 0x1D,
-        ']' | '}' => 0x1E,
-        'o' => 0x1F,
-        'u' => 0x20,
-        '[' | '{' => 0x21,
-        'i' => 0x22,
-        'p' => 0x23,
-        'l' => 0x25,
-        'j' => 0x26,
-        '\'' | '"' => 0x27,
-        'k' => 0x28,
-        ';' | ':' => 0x29,
-        '\\' | '|' => 0x2A,
-        ',' | '<' => 0x2B,
-        '/' | '?' => 0x2C,
-        'n' => 0x2D,
-        'm' => 0x2E,
-        '.' | '>' => 0x2F,
-        '`' | '~' => 0x32,
-        // Avoid 0 (kVK_ANSI_A) for non-ASCII / unmapped characters.
-        _ => 0xFF,
-    }
-}
-
-pub(crate) fn parse_key_spec(key: &str) -> Option<CefKeySpec> {
-    if is_preview_paste_chord(key) {
-        return None;
-    }
-    let parts: Vec<&str> = key
-        .split('+')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    let main = *parts.last()?;
-    let mut modifiers = 0u32;
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        match part.to_ascii_lowercase().as_str() {
-            "shift" => modifiers |= EVENTFLAG_SHIFT_DOWN,
-            "ctrl" | "control" => modifiers |= EVENTFLAG_CONTROL_DOWN,
-            "alt" | "option" => modifiers |= EVENTFLAG_ALT_DOWN,
-            "meta" | "cmd" | "command" | "super" => modifiers |= EVENTFLAG_COMMAND_DOWN,
-            _ => {}
-        }
-    }
-
-    let (vk, mac_nk, ch, is_char) = match main.to_ascii_lowercase().as_str() {
-        "enter" | "return" => (0x0D, 0x24, b'\r' as u16, true),
-        "tab" => (0x09, 0x30, b'\t' as u16, false),
-        "backspace" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0x007F_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0008_u16;
-            (0x08, 0x33, ch, false)
-        }
-        "escape" | "esc" => (0x1B, 0x35, 0x001B, false),
-        "space" | " " => (0x20, 0x31, b' ' as u16, true),
-        "plus" => (0xBB, 0x18, b'+' as u16, true),
-        "delete" | "del" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0xF728_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0000_u16;
-            (0x2E, 0x75, ch, false)
-        }
-        "home" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0xF729_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0000_u16;
-            (0x24, 0x73, ch, false)
-        }
-        "end" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0xF72B_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0000_u16;
-            (0x23, 0x77, ch, false)
-        }
-        "pageup" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0xF72C_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0000_u16;
-            (0x21, 0x74, ch, false)
-        }
-        "pagedown" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0xF72D_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0000_u16;
-            (0x22, 0x79, ch, false)
-        }
-        "arrowleft" | "left" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0xF702_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0000_u16;
-            (0x25, 0x7B, ch, false)
-        }
-        "arrowup" | "up" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0xF700_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0000_u16;
-            (0x26, 0x7E, ch, false)
-        }
-        "arrowright" | "right" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0xF703_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0000_u16;
-            (0x27, 0x7C, ch, false)
-        }
-        "arrowdown" | "down" => {
-            #[cfg(target_os = "macos")]
-            let ch = 0xF701_u16;
-            #[cfg(not(target_os = "macos"))]
-            let ch = 0x0000_u16;
-            (0x28, 0x7D, ch, false)
-        }
-        _ => {
-            let mut chars = main.chars();
-            let c = chars.next()?;
-            if chars.next().is_some() {
-                return None;
-            }
-            let vk = if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase() as i32
-            } else {
-                c as i32
-            };
-            #[cfg(target_os = "macos")]
-            let nk = mac_native_key_code_for_ascii(c);
-            #[cfg(not(target_os = "macos"))]
-            let nk = vk;
-            let has_shortcut_mod =
-                (modifiers & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_COMMAND_DOWN)) != 0;
-            (vk, nk, c as u16, !has_shortcut_mod)
-        }
-    };
-
-    #[cfg(target_os = "macos")]
-    let native_key_code = mac_nk;
-    #[cfg(not(target_os = "macos"))]
-    let native_key_code = {
-        let _ = mac_nk;
-        vk
-    };
-
-    Some(CefKeySpec {
-        windows_key_code: vk,
-        native_key_code,
-        character: ch,
-        unmodified_character: ch,
-        modifiers,
-        is_char_input: is_char,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,27 +1102,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_paste_chords_and_parses_enter() {
-        assert!(parse_key_spec("Cmd+V").is_none());
-        assert!(parse_key_spec("Ctrl+V").is_none());
-        let enter = parse_key_spec("Enter").unwrap();
-        assert_eq!(enter.windows_key_code, 0x0D);
-        assert!(enter.is_char_input);
-        let plus = parse_key_spec("Plus").unwrap();
-        assert_eq!(plus.character, b'+' as u16);
-        assert!(plus.is_char_input);
-    }
-
-    #[test]
     fn snapshot_js_counts_utf8_bytes_with_text_encoder() {
-        let js = build_dom_action_js(&PreviewDomAction::Snapshot {
-            interactive: false,
-            compact: false,
-            urls: false,
-            selector: None,
-        })
+        let js = build_dom_action_js(
+            &PreviewDomAction::Snapshot {
+                interactive: false,
+                compact: false,
+                urls: false,
+                selector: None,
+            },
+            Some("http://localhost:3000/some/path?x=1"),
+        )
         .unwrap();
         assert!(js.contains("new TextEncoder()"));
         assert!(js.contains("byteLen(line)"));
+        assert!(js.contains("location.origin !== \"http://localhost:3000\""));
+        assert!(js.contains("__SELT_REF_STORE__"));
+        assert!(!js.contains("Symbol.for"));
+        assert!(js.contains("sk_(?:live|test)_"));
+        assert!(js.contains("cur.parentNode || cur.host || null"));
     }
 }

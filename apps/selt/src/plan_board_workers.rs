@@ -24,7 +24,6 @@ use crate::notifications::ToastTone;
 
 #[derive(Clone, Debug)]
 pub(crate) struct DispatchedWorker {
-    pub(crate) task_text: String,
     pub(crate) paths: Vec<String>,
     pub(crate) tool_outcomes: BTreeMap<String, bool>,
 }
@@ -64,12 +63,6 @@ impl AppState {
 
     pub(crate) fn toggle_plan_scheduler(&mut self) {
         self.plan_board_ui.scheduler.enabled = !self.plan_board_ui.scheduler.enabled;
-        let label = if self.plan_board_ui.scheduler.enabled {
-            "enabled"
-        } else {
-            "paused"
-        };
-        self.status_message = Some(format!("Plan schedules {label}"));
     }
 
     pub(crate) fn release_agent_lease(&mut self, terminal_id: &str) {
@@ -419,31 +412,19 @@ impl AppState {
         if self.plan_board_ui.selected_approval_request_id.as_deref() == Some(request_id) {
             self.plan_board_ui.selected_approval_request_id = None;
         }
-        if let Some(dir) = self.terminals.events_dir().cloned() {
-            match write_approval_response(
+        if let Some(dir) = self.terminals.events_dir().cloned()
+            && let Err(err) = write_approval_response(
                 &dir,
                 &req.parent_terminal_id,
                 &req.run_id,
                 &req.request_id,
                 approved,
-            ) {
-                Ok(()) => {
-                    let verb = if approved { "Approved" } else { "Denied" };
-                    let cmd_preview: String = req.command.chars().take(72).collect();
-                    let suffix = if req.command.chars().count() > 72 {
-                        "…"
-                    } else {
-                        ""
-                    };
-                    self.status_message = Some(format!(
-                        "{verb} subagent {} command: {cmd_preview}{suffix}",
-                        req.run_id
-                    ));
-                }
-                Err(err) => {
-                    self.status_message = Some(format!("Approval relay failed: {err}"));
-                }
-            }
+            )
+        {
+            self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Approval relay failed: {err}"),
+            );
         }
         self.sync_attention_and_notifications();
         true
@@ -500,17 +481,13 @@ impl AppState {
             .iter_mut()
             .find(|t| t.worker_id.as_deref() == Some(worker_id))
         {
-            let outcome = settle_dispatch_task(
+            let _ = settle_dispatch_task(
                 task,
                 worker_id,
                 &worker.tool_outcomes,
                 ended_cleanly,
                 interrupted,
             );
-            self.status_message = Some(format!(
-                "Worker {worker_id} settled ({outcome:?}): {}",
-                worker.task_text
-            ));
         }
     }
 
@@ -533,7 +510,7 @@ impl AppState {
         ) {
             Ok(list) => list,
             Err(err) => {
-                self.status_message = Some(err);
+                self.push_toast(crate::notifications::ToastTone::Warning, err);
                 return;
             }
         };
@@ -552,7 +529,7 @@ impl AppState {
             match pick_dispatch_tasks(&self.plan_board_ui.tasks, remaining, &in_flight, None) {
                 Ok(list) => list,
                 Err(err) => {
-                    self.status_message = Some(err);
+                    self.push_toast(crate::notifications::ToastTone::Warning, err);
                     return;
                 }
             };
@@ -569,7 +546,10 @@ impl AppState {
             .filter(|t| t.exited_code.is_none())
             .map(|t| t.id.clone())
         else {
-            self.status_message = Some("Open an active terminal before dispatching tasks".into());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "Open an active terminal before dispatching tasks",
+            );
             return;
         };
         let mut jobs: Vec<(String, PlanTask)> = Vec::new();
@@ -599,7 +579,6 @@ impl AppState {
             self.plan_board_ui.workers.insert(
                 wid.clone(),
                 DispatchedWorker {
-                    task_text: task.text.clone(),
                     paths: task.paths.clone(),
                     tool_outcomes: BTreeMap::new(),
                 },
@@ -612,7 +591,6 @@ impl AppState {
         self.last_preview_draft = Some(combined);
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
-        self.status_message = Some(format!("Dispatched {} plan worker(s)", jobs.len()));
     }
 
     fn normalize_plan_rel_path(&self, raw: &str) -> String {

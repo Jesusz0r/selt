@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -18,8 +18,8 @@ const SIDECAR_STDIN_QUEUE_CAP: usize = 256;
 
 type ShutdownSignal = Arc<(Mutex<bool>, Condvar)>;
 
-fn pending_profile_shutdowns() -> &'static Mutex<HashMap<PathBuf, ShutdownSignal>> {
-    static MAP: OnceLock<Mutex<HashMap<PathBuf, ShutdownSignal>>> = OnceLock::new();
+fn pending_profile_shutdowns() -> &'static Mutex<HashMap<PathBuf, Vec<ShutdownSignal>>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, Vec<ShutdownSignal>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -28,18 +28,72 @@ fn active_profile_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn mark_profile_active(dir: &Path) {
-    if let Ok(mut map) = active_profile_counts().lock() {
-        *map.entry(dir.to_path_buf()).or_insert(0) += 1;
+/// Normalize `cache_dir` into a canonical map key so `/var` vs `/private/var` or
+/// relative paths always share the same lock/shutdown barrier, even before `dir` exists.
+fn canonical_profile_key(dir: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        return canon;
     }
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    let base = loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            break Some(canon);
+        }
+        let Some(name) = cur.file_name() else {
+            break None;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break None;
+        };
+        cur = parent;
+    };
+    let joined = if let Some(mut b) = base {
+        for seg in tail.into_iter().rev() {
+            b.push(seg);
+        }
+        b
+    } else {
+        abs
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn mark_profile_active(dir: &Path) -> PathBuf {
+    let key = canonical_profile_key(dir);
+    let mut map = active_profile_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *map.entry(key.clone()).or_insert(0) += 1;
+    key
 }
 
 fn unmark_profile_active(dir: &Path) {
-    if let Ok(mut map) = active_profile_counts().lock()
-        && let Some(count) = map.get_mut(dir)
-    {
+    let key = canonical_profile_key(dir);
+    let mut map = active_profile_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(count) = map.get_mut(&key) {
         if *count <= 1 {
-            map.remove(dir);
+            map.remove(&key);
         } else {
             *count -= 1;
         }
@@ -49,27 +103,31 @@ fn unmark_profile_active(dir: &Path) {
 /// Process-wide per-profile mutex serializing sidecar spawn against background cache pruning.
 pub(crate) fn profile_cache_lock(cache_dir: &Path) -> Arc<Mutex<()>> {
     static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = canonical_profile_key(cache_dir);
     let map = MAP.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        guard
-            .entry(cache_dir.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
 /// Returns `true` when this process currently owns an active sidecar or a pending
 /// reaper shutdown barrier for `cache_dir`.
 pub(crate) fn is_profile_active_or_stopping(cache_dir: &Path) -> bool {
+    let key = canonical_profile_key(cache_dir);
     let active = active_profile_counts()
         .lock()
-        .is_ok_and(|m| m.get(cache_dir).copied().unwrap_or(0) > 0);
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+        > 0;
     if active {
         return true;
     }
     pending_profile_shutdowns()
         .lock()
-        .is_ok_and(|m| m.contains_key(cache_dir))
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .is_some_and(|list| !list.is_empty())
 }
 
 struct ActiveProfileGuard(Option<PathBuf>);
@@ -82,30 +140,60 @@ impl Drop for ActiveProfileGuard {
     }
 }
 
-fn wait_for_profile_shutdown(cache_dir: Option<&Path>) {
+pub(crate) fn wait_for_profile_shutdown(cache_dir: Option<&Path>) {
     let Some(dir) = cache_dir else {
         return;
     };
-    let sig = {
-        let Ok(map) = pending_profile_shutdowns().lock() else {
-            return;
-        };
-        map.get(dir).cloned()
+    let key = canonical_profile_key(dir);
+    let sigs = {
+        let map = pending_profile_shutdowns()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&key).cloned().unwrap_or_default()
     };
-    if let Some(sig) = sig {
+    if sigs.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    for sig in sigs {
         let (lock, cv) = &*sig;
-        if let Ok(mut done) = lock.lock() {
-            let deadline = Instant::now() + Duration::from_millis(2000);
-            while !*done {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                match cv.wait_timeout(done, rem) {
-                    Ok((g, _)) => done = g,
-                    Err(_) => break,
-                }
-            }
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            let (guard, _) = cv
+                .wait_timeout(done, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
         }
+    }
+}
+
+/// Non-reaping child exit probe on Unix using `waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)`.
+/// Keeps the zombie alive until `kill_process_group` completes so the PID cannot be recycled first.
+#[cfg(unix)]
+fn child_has_exited_unreaped(pid: u32) -> bool {
+    let id = libc::id_t::from(pid);
+    // SAFETY: `siginfo_t` is POD; POSIX `waitid` requires zeroing so `si_pid == 0` when no child exited.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: Peeks exit status of `pid` without reaping it.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            id,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let si_pid = unsafe { info.si_pid() };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let si_pid = info.si_pid;
+        si_pid != 0
+    } else {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
     }
 }
 
@@ -123,6 +211,7 @@ pub(crate) struct BrowserEngineProcess {
     rx: Receiver<BrowserEngineEvent>,
     reader_thread: Option<JoinHandle<()>>,
     dead: Arc<AtomicBool>,
+    reaped: bool,
     backend_name: String,
 }
 
@@ -137,6 +226,13 @@ impl BrowserEngineProcess {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            // Place the sidecar and any spawned Chromium helper processes in their own
+            // process group so teardown can terminate the entire tree cleanly via killpg.
+            cmd.process_group(0);
+        }
         cmd.env_clear();
         for (k, v) in sanitize_child_env(&[]) {
             cmd.env(k, v);
@@ -145,12 +241,12 @@ impl BrowserEngineProcess {
             cmd.env("SELT_PREVIEW_CACHE_DIR", dir);
         }
 
-        let cache_lock = cache_dir.map(profile_cache_lock);
-        let _cache_guard = cache_lock.as_ref().and_then(|l| l.lock().ok());
-        let mut active_guard = ActiveProfileGuard(cache_dir.map(|dir| {
-            mark_profile_active(dir);
-            dir.to_path_buf()
-        }));
+        let cache_key = cache_dir.map(canonical_profile_key);
+        let cache_lock = cache_key.as_deref().map(profile_cache_lock);
+        let _cache_guard = cache_lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut active_guard = ActiveProfileGuard(cache_key.as_deref().map(mark_profile_active));
 
         let mut child = cmd
             .spawn()
@@ -213,12 +309,13 @@ impl BrowserEngineProcess {
         active_guard.0 = None;
         Ok(Self {
             child: Some(child),
-            cache_dir: cache_dir.map(Path::to_path_buf),
+            cache_dir: cache_key,
             stdin_tx: Some(stdin_tx),
             writer_thread: Some(writer_thread),
             rx,
             reader_thread: Some(reader_thread),
             dead,
+            reaped: false,
             backend_name: "local-http".to_string(),
         })
     }
@@ -290,13 +387,24 @@ impl BrowserEngineProcess {
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {
-        if self.dead.load(Ordering::Acquire) {
+        if self.dead.load(Ordering::Acquire) || self.reaped {
             return false;
         }
-        let alive = self
-            .child
-            .as_mut()
-            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        let Some(child) = self.child.as_mut() else {
+            self.dead.store(true, Ordering::Release);
+            return false;
+        };
+        #[cfg(unix)]
+        let alive = !child_has_exited_unreaped(child.id());
+        #[cfg(not(unix))]
+        let alive = match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                self.reaped = true;
+                false
+            }
+            Err(_) => false,
+        };
         if !alive {
             self.dead.store(true, Ordering::Release);
         }
@@ -321,14 +429,32 @@ impl Drop for BrowserEngineProcess {
         };
         let writer = self.writer_thread.take();
         let reader = self.reader_thread.take();
-
-        // Fast path: if already exited, reap immediately with zero sleep.
-        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-            if let Some(h) = writer {
-                let _ = h.join();
+        let mut reaped = self.reaped;
+        let child_pid = child.id();
+        let already_exited = if reaped {
+            true
+        } else {
+            #[cfg(unix)]
+            {
+                child_has_exited_unreaped(child_pid)
             }
-            if let Some(h) = reader {
-                let _ = h.join();
+            #[cfg(not(unix))]
+            {
+                match child.try_wait() {
+                    Ok(None) => false,
+                    Ok(Some(_)) => {
+                        reaped = true;
+                        true
+                    }
+                    Err(_) => true,
+                }
+            }
+        };
+
+        if already_exited && writer.is_none() && reader.is_none() {
+            if !reaped {
+                let _ = selt_shared::kill_process_group(child_pid, true);
+                let _ = child.try_wait();
             }
             if let Some(dir) = self.cache_dir.take() {
                 unmark_profile_active(&dir);
@@ -336,58 +462,99 @@ impl Drop for BrowserEngineProcess {
             return;
         }
 
-        // Hand off graceful shutdown wait + kill/reap to a short-lived background reaper
-        // so `Drop` never blocks the UI thread for up to 1.5s, while registering a profile
-        // shutdown barrier so an immediate respawn on the same CEF cache dir waits cleanly
-        // for `SingletonLock` release.
+        // Hand off graceful shutdown wait, process-group kill/reap, and writer/reader
+        // thread joins to a short-lived background reaper so `Drop` never blocks the
+        // calling (UI) thread, while registering a profile shutdown barrier so an
+        // immediate respawn or `ClearBrowserData` waits cleanly for `SingletonLock` release.
         let cache_dir = self.cache_dir.take();
         let signal = cache_dir.as_ref().map(|dir| {
             let sig = Arc::new((Mutex::new(false), Condvar::new()));
-            if let Ok(mut map) = pending_profile_shutdowns().lock() {
-                map.insert(dir.clone(), Arc::clone(&sig));
-            }
+            pending_profile_shutdowns()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(dir.clone())
+                .or_default()
+                .push(Arc::clone(&sig));
             sig
         });
         let finish_signal = |dir: Option<PathBuf>, sig: Option<ShutdownSignal>| {
-            if let Some(sig) = sig {
-                if let Ok(mut done) = sig.0.lock() {
-                    *done = true;
-                }
-                sig.1.notify_all();
-                if let Some(ref dir) = dir
-                    && let Ok(mut map) = pending_profile_shutdowns().lock()
-                    && map.get(dir).is_some_and(|cur| Arc::ptr_eq(cur, &sig))
-                {
-                    map.remove(dir);
-                }
-            }
             if let Some(ref dir) = dir {
+                if let Some(ref sig) = sig {
+                    let mut map = pending_profile_shutdowns()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(list) = map.get_mut(dir) {
+                        list.retain(|cur| !Arc::ptr_eq(cur, sig));
+                        if list.is_empty() {
+                            map.remove(dir);
+                        }
+                    }
+                }
                 unmark_profile_active(dir);
+            }
+            if let Some(sig) = sig {
+                *sig.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                sig.1.notify_all();
             }
         };
 
-        let child_pid = child.id();
         let dir_for_thread = cache_dir.clone();
         let sig_for_thread = signal.clone();
         let spawn_res = thread::Builder::new()
             .name("selt-browser-reaper".to_string())
             .spawn(move || {
-                let deadline = Instant::now() + Duration::from_millis(1500);
-                while Instant::now() < deadline {
-                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                        if let Some(h) = writer {
-                            let _ = h.join();
-                        }
-                        if let Some(h) = reader {
-                            let _ = h.join();
-                        }
-                        finish_signal(dir_for_thread, sig_for_thread);
-                        return;
+                let mut exited = already_exited;
+                let probe_exited = |child: &mut Child, reaped: &mut bool| -> bool {
+                    if *reaped {
+                        return true;
                     }
-                    thread::sleep(Duration::from_millis(20));
+                    #[cfg(unix)]
+                    {
+                        let _ = child;
+                        child_has_exited_unreaped(child_pid)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        match child.try_wait() {
+                            Ok(None) => false,
+                            Ok(Some(_)) => {
+                                *reaped = true;
+                                true
+                            }
+                            Err(_) => true,
+                        }
+                    }
+                };
+                if !exited {
+                    let graceful_deadline = Instant::now() + Duration::from_millis(1200);
+                    while Instant::now() < graceful_deadline {
+                        if probe_exited(&mut child, &mut reaped) {
+                            exited = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
                 }
-                let _ = child.kill();
-                let _ = child.wait();
+                if !exited && !reaped {
+                    let _ = selt_shared::kill_process_group(child_pid, false);
+                    let term_deadline = Instant::now() + Duration::from_millis(300);
+                    while Instant::now() < term_deadline {
+                        if probe_exited(&mut child, &mut reaped) {
+                            exited = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                if !reaped {
+                    // Kill any lingering Chromium helper processes in the sidecar's pgroup
+                    // BEFORE reaping `child` so its PID cannot be recycled first.
+                    let _ = selt_shared::kill_process_group(child_pid, true);
+                    if !exited {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                }
                 if let Some(h) = writer {
                     let _ = h.join();
                 }
@@ -397,17 +564,9 @@ impl Drop for BrowserEngineProcess {
                 finish_signal(dir_for_thread, sig_for_thread);
             });
         if spawn_res.is_err() {
-            #[cfg(unix)]
-            if let Ok(pid) = libc::pid_t::try_from(child_pid)
-                && pid > 0
-            {
-                // SAFETY: `child_pid` is the live sidecar PID spawned by this process.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
+            if !reaped {
+                let _ = selt_shared::kill_process_group(child_pid, true);
             }
-            #[cfg(not(unix))]
-            let _ = child_pid;
             finish_signal(cache_dir, signal);
         }
     }

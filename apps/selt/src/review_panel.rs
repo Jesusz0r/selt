@@ -169,7 +169,10 @@ impl AppState {
 
     pub(crate) fn open_review_for_active_terminal(&mut self) {
         let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) else {
-            self.status_message = Some("No active terminal to review".to_string());
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                "No active terminal to review",
+            );
             return;
         };
         let files = self.timeline.modified_files(&tid);
@@ -250,7 +253,6 @@ impl AppState {
             .first()
             .map(|f| f.rel_path.clone());
         self.refresh_review_hunks();
-        self.status_message = Some(format!("Accepted changes in {path}"));
         self.hide_review_pane_if_empty();
     }
 
@@ -265,7 +267,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "review") {
             Ok(l) => l,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -296,10 +298,12 @@ impl AppState {
                     .first()
                     .map(|f| f.rel_path.clone());
                 self.refresh_review_hunks();
-                self.status_message = Some(format!("Reverted {path}"));
                 self.hide_review_pane_if_empty();
             }
-            Err(err) => self.status_message = Some(format!("Revert failed: {err}")),
+            Err(err) => self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Revert failed: {err}"),
+            ),
         }
     }
 
@@ -311,7 +315,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "review-undo") {
             Ok(l) => l,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -331,9 +335,11 @@ impl AppState {
                 self.editor.apply_disk_change(&undo.rel_path, &undo.content);
                 self.refresh_tree();
                 self.refresh_review_hunks();
-                self.status_message = Some(format!("Restored changes to {}", undo.rel_path));
             }
-            Err(err) => self.status_message = Some(format!("Undo failed: {err}")),
+            Err(err) => self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Undo failed: {err}"),
+            ),
         }
     }
 
@@ -354,14 +360,14 @@ impl AppState {
                         .modified_files(&tid)
                         .first()
                         .map(|f| f.rel_path.clone());
-                    self.status_message = Some(format!("Accepted all hunks in {path}"));
-                } else {
-                    self.status_message = Some(format!("Accepted hunk in {path}"));
                 }
                 self.refresh_review_hunks();
                 self.hide_review_pane_if_empty();
             }
-            Err(err) => self.status_message = Some(format!("Accept hunk failed: {err}")),
+            Err(err) => self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Accept hunk failed: {err}"),
+            ),
         }
     }
 
@@ -377,7 +383,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "review-hunk") {
             Ok(l) => l,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -397,14 +403,14 @@ impl AppState {
                         .modified_files(&tid)
                         .first()
                         .map(|f| f.rel_path.clone());
-                    self.status_message = Some(format!("Reverted {path}"));
-                } else {
-                    self.status_message = Some(format!("Reverted hunk in {path}"));
                 }
                 self.refresh_review_hunks();
                 self.hide_review_pane_if_empty();
             }
-            Err(err) => self.status_message = Some(format!("Revert hunk failed: {err}")),
+            Err(err) => self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Revert hunk failed: {err}"),
+            ),
         }
     }
 }

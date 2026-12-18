@@ -129,8 +129,11 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         "command-palette",
     ));
 
+    let active_project_key =
+        selt_shared::project_keys::canonicalize_project_key(&state.active_project_key());
     let tb_props = TopbarProps {
         chrome_insets,
+        active_project_key: &active_project_key,
         project_name,
         branch: state.active_branch.as_deref(),
         show_explorer: state.show_explorer,
@@ -217,7 +220,6 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             RightPane::Preview => Some(web_preview_pane(
                 PreviewProps {
                     previews: &state.previews,
-                    shadow: state.bg_preview_rpc.shadow.as_ref(),
                     pixels: &state.preview_pixels,
                     url_edit: &state.preview_url_input,
                     note_edit: &state.preview_note_input,
@@ -225,6 +227,11 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                     errors_open: state.preview_errors_open,
                     include_errors: state.preview_include_errors,
                     inspect_drag: state.preview_inspect_drag,
+                    drawer_tab: state.preview_drawer_tab,
+                    drawer_filter: &state.preview_drawer_filter,
+                    confirm_clear_site: state.preview_confirm_clear_site.as_deref(),
+                    expanded_log: state.preview_expanded_log,
+                    is_high_contrast: state.prefs.theme == ThemeId::HighContrast,
                 },
                 p,
                 &preview_hooks(),
@@ -347,6 +354,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(topbar(
             TopbarProps {
                 chrome_insets: tb_props.chrome_insets,
+                active_project_key: tb_props.active_project_key,
                 project_name: tb_props.project_name,
                 branch: tb_props.branch,
                 show_explorer: tb_props.show_explorer,
@@ -466,15 +474,43 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             state.close_active_modal();
             return true;
         }
-        if state.right_pane == RightPane::Preview
-            && let Some((pid, true)) = state
+        if state.right_pane == RightPane::Preview && !state.terminal_fullscreen {
+            let cleared_confirm = state.preview_confirm_clear_site.take().is_some();
+            if state.preview_url_input.focused {
+                let restored = state
+                    .previews
+                    .active_session()
+                    .map(|s| s.state.url.as_str())
+                    .filter(|u| !u.is_empty() && *u != "about:blank")
+                    .unwrap_or("http://localhost:3000")
+                    .to_string();
+                state.preview_url_input.replace_text(restored);
+                state.preview_url_input.focused = false;
+                tx.focus("preview-canvas", false);
+                return true;
+            }
+            if let Some((pid, true)) = state
                 .previews
                 .active_session()
                 .map(|s| (s.state.preview_id.clone(), s.state.inspect))
-        {
-            let _ = state.previews.set_inspect(&pid, false);
-            state.preview_inspect_drag = None;
-            return true;
+            {
+                let _ = state.previews.set_inspect(&pid, false);
+                state.preview_inspect_drag = None;
+                return true;
+            }
+            if state.active_pane == ActivePane::Preview
+                && !state.has_focused_text_input()
+                && let Some((pid, true)) = state
+                    .previews
+                    .active_session()
+                    .map(|s| (s.state.preview_id.clone(), s.state.loading))
+            {
+                state.previews.stop_loading(&pid);
+                return true;
+            }
+            if cleared_confirm {
+                return true;
+            }
         }
         if state.editor.find_open
             && state.right_pane == RightPane::Editor
@@ -482,6 +518,10 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             && state.active_pane == ActivePane::Editor
         {
             state.editor.close_find();
+            return true;
+        }
+        if state.terminals.tab_rename.is_open() {
+            state.cancel_terminal_tab_rename(tx);
             return true;
         }
         if state.terminals.find.open && state.show_terminal {
@@ -700,6 +740,23 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
         });
         changed = true;
     }
+    if let Some(rx) = &state.bg_clear_browser_data {
+        match rx.try_recv() {
+            Ok(res) => {
+                state.bg_clear_browser_data = None;
+                state.notify_clear_browser_data_result(res);
+                changed = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.bg_clear_browser_data = None;
+                state.notify_clear_browser_data_result(Err(
+                    "Browser data cleanup worker exited unexpectedly".to_string(),
+                ));
+                changed = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
     if state.terminals.is_selection_autoscrolling() {
         if state.terminals.tick_selection_autoscroll() {
             changed = true;
@@ -712,18 +769,6 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
         state.focus_terminal_if_visible(tx);
         changed = true;
     }
-    if state.timeline_ui.replaying {
-        tx.wake_after_key(rune::WakeKey::new(1), std::time::Duration::from_millis(200));
-    }
-    if let Some(delay) = state.next_schedule_wake_delay() {
-        tx.wake_after_key(rune::WakeKey::new(3), delay);
-    }
-    if let Some(delay) = state.next_toast_expiry_delay() {
-        tx.wake_after_key(rune::WakeKey::new(4), delay);
-    }
-    if let Some(delay) = state.next_draft_flush_delay() {
-        tx.wake_after_key(rune::WakeKey::new(5), delay);
-    }
     if let Some(tid) = selt_runtime::os_notify::drain_clicked_notification_terminals()
         .into_iter()
         .last()
@@ -733,6 +778,21 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
         state.focus_terminal_if_visible(tx);
         changed = true;
     }
+    if state.timeline_ui.replaying {
+        tx.wake_after_key(rune::WakeKey::new(1), std::time::Duration::from_millis(200));
+    }
+    if let Some(delay) = state.next_schedule_wake_delay() {
+        tx.wake_after_key(rune::WakeKey::new(3), delay);
+    }
+    if let Some(delay) = state.next_toast_expiry_delay() {
+        state.toast_wake_armed = true;
+        tx.wake_after_key(rune::WakeKey::new(4), delay);
+    } else if std::mem::take(&mut state.toast_wake_armed) {
+        tx.cancel_wake(rune::WakeKey::new(4));
+    }
+    if let Some(delay) = state.next_draft_flush_delay() {
+        tx.wake_after_key(rune::WakeKey::new(5), delay);
+    }
     changed
 }
 
@@ -740,11 +800,22 @@ fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
     if state.active_pane == ActivePane::Preview
         && state.right_pane == RightPane::Preview
         && !state.terminal_fullscreen
+        && state.active_modal == ActiveModal::None
+        && !state.palette.open
+        && !state.terminal_chooser.open
+        && state.context_menu.is_none()
+        && state.pending_unsaved.is_none()
+        && state.pending_delete.is_none()
+        && state.bg_clear_browser_data.is_none()
         && !state.has_focused_text_input()
         && let Ime::Commit(text) = ime
         && let Some(id) = state.active_preview_id()
     {
-        return state.send_preview_text(&id, text);
+        if !text.is_empty() {
+            state.previews.commit_text(&id, text);
+            return true;
+        }
+        return false;
     }
     if (state.terminals.ime_preedit.is_some() || hooks::terminal_accepts_ime(state))
         && !state.has_focused_text_input()
@@ -838,12 +909,12 @@ fn main() {
                     phase: selt_runtime::app_update::AppUpdateErrorPhase::Stage,
                     message: "Downloaded Selt.app failed signature verification.".into(),
                 };
-                s.toast_notice = Some(crate::app::ToastNotice {
-                    terminal_id: "term-2".into(),
-                    summary: "Verify passed: cargo test --workspace (142 passed)".into(),
-                    tone: notifications::ToastTone::Success,
-                    title: "Verify passed",
-                });
+                s.toast_notice = Some(crate::app::ToastNotice::new(
+                    "term-2",
+                    "Verify passed: cargo test --workspace (142 passed)",
+                    notifications::ToastTone::Success,
+                    "Verify passed",
+                ));
                 s.push_toast(notifications::ToastTone::Info, "Checking for Selt updates…");
                 s.push_toast(
                     notifications::ToastTone::Success,

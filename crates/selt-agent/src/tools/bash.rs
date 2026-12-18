@@ -142,6 +142,27 @@ fn kill_process_group(child: &mut Child) {
     let _ = child.kill();
 }
 
+pub(crate) fn strip_sensitive_env(cmd: &mut Command) {
+    // Strip leftover PI_* host environment variables, handoff initial prompt,
+    // and desktop IPC/hook control socket credentials so child processes cannot
+    // bypass tool-level permission and secret-vault boundaries.
+    for (k, _) in std::env::vars_os() {
+        if crate::tools::is_stripped_child_env_key(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+    let staged: Vec<std::ffi::OsString> = cmd
+        .get_envs()
+        .filter(|&(k, v)| {
+            v.is_some() && crate::tools::is_stripped_child_env_key(&k.to_string_lossy())
+        })
+        .map(|(k, _)| k.to_os_string())
+        .collect();
+    for key in staged {
+        cmd.env_remove(key);
+    }
+}
+
 pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let command = input.get("command").and_then(Value::as_str).unwrap_or("");
     if command.trim().is_empty() {
@@ -189,13 +210,7 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Strip leftover PI_* host environment variables and handoff initial prompt.
-    for (k, _) in std::env::vars_os() {
-        let ks = k.to_string_lossy();
-        if ks.starts_with("PI_") || ks == "SELT_INITIAL_PROMPT" {
-            cmd.env_remove(&k);
-        }
-    }
+    strip_sensitive_env(&mut cmd);
 
     #[cfg(unix)]
     {
@@ -327,6 +342,61 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             exit_code,
             touched_path: None,
             repro: Some(command.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_sensitive_env_removes_selt_ipc_and_hook_credentials() {
+        let mut cmd = Command::new("bash");
+        cmd.env("SELT_CLI_SOCK", "sentinel-sock")
+            .env("SELT_CLI_TOKEN", "sentinel-tok")
+            .env("SELT_EXTERNAL_HOOK_SOCKET", "sentinel-hook-sock")
+            .env("SELT_EXTERNAL_HOOK_TOKEN", "sentinel-hook-tok")
+            .env("SELT_KEEP_ME", "ok");
+        strip_sensitive_env(&mut cmd);
+        let out = cmd
+            .arg("-c")
+            .arg("printf '%s|%s|%s|%s|%s' \"$SELT_CLI_SOCK\" \"$SELT_CLI_TOKEN\" \"$SELT_EXTERNAL_HOOK_SOCKET\" \"$SELT_EXTERNAL_HOOK_TOKEN\" \"$SELT_KEEP_ME\"")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "||||ok");
+    }
+
+    #[test]
+    fn is_stripped_child_env_key_matches_canonical_prefixes_case_insensitively() {
+        use crate::tools::is_stripped_child_env_key;
+        for blocked in [
+            "PI_SESSION_ID",
+            "pi_foo",
+            "SELT_CLI_SOCK",
+            "SELT_CLI_TOKEN",
+            "SELT_CLI_EXTRA",
+            "selt_cli_lower",
+            "SELT_EXTERNAL_HOOK_SOCKET",
+            "SELT_EXTERNAL_HOOK_TOKEN",
+            "SELT_EXTERNAL_HOOK_ANY",
+            "SELT_INITIAL_PROMPT",
+            "selt_initial_prompt",
+        ] {
+            assert!(
+                is_stripped_child_env_key(blocked),
+                "expected stripped: {blocked}"
+            );
+        }
+        for kept in [
+            "PATH",
+            "HOME",
+            "SELT_KEEP_ME",
+            "SELT_PROJECT_KEY",
+            "API_KEY",
+        ] {
+            assert!(!is_stripped_child_env_key(kept), "expected kept: {kept}");
         }
     }
 }

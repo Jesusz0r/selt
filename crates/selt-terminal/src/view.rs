@@ -9,8 +9,8 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{
-    Color, Cursor, El, Icon, ImePurpose, KeyEvent, Phase, PointerPress, TextEdit, Tx, WheelEvent,
-    col, el, icon, row, text,
+    Align, Color, Cursor, El, Icon, ImePurpose, Key, KeyEvent, Phase, PointerPress, TextEdit, Tx,
+    WheelEvent, col, el, icon, row, text, text_input,
 };
 use selt_editor::kit::{SeltPalette, code_font_family, palette};
 use selt_runtime::activity::ActivityStatus;
@@ -98,6 +98,7 @@ pub type TerminalMenuHook<S> = Rc<dyn Fn(&mut S, PointerPress, &mut Tx)>;
 pub type TerminalTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 pub type TerminalArgHook<S, A> = Rc<dyn Fn(&mut S, A, &mut Tx)>;
 pub type TerminalMoveTabHook<S> = Rc<dyn Fn(&mut S, usize, usize, &mut Tx)>;
+pub type TerminalTabMenuHook<S> = Rc<dyn Fn(&mut S, usize, f32, f32, &mut Tx)>;
 pub type TerminalWheelHook<S> = Rc<dyn Fn(&mut S, WheelEvent, &mut Tx) -> bool>;
 pub type TerminalKeyHook<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
 
@@ -105,6 +106,7 @@ pub type TerminalKeyHook<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
 pub struct TerminalHooks<S: 'static> {
     pub get: Rc<dyn Fn(&S) -> &TerminalManager>,
     pub get_find_mut: Rc<dyn Fn(&mut S) -> &mut TextEdit>,
+    pub get_tab_rename_mut: Rc<dyn Fn(&mut S) -> &mut TextEdit>,
     pub has_project: Rc<dyn Fn(&S) -> bool>,
     pub on_new_tab: TerminalTxHook<S>,
     pub on_new_agent: TerminalTxHook<S>,
@@ -113,6 +115,10 @@ pub struct TerminalHooks<S: 'static> {
     pub on_activate_tab: TerminalArgHook<S, usize>,
     pub on_close_tab: TerminalArgHook<S, usize>,
     pub on_move_tab: TerminalMoveTabHook<S>,
+    pub on_begin_tab_rename: TerminalArgHook<S, usize>,
+    pub on_commit_tab_rename: TerminalTxHook<S>,
+    pub on_cancel_tab_rename: TerminalTxHook<S>,
+    pub on_tab_context_menu: TerminalTabMenuHook<S>,
     pub on_toggle_find: TerminalTxHook<S>,
     pub on_find_step: TerminalArgHook<S, i32>,
     pub on_jump_bottom: TerminalTxHook<S>,
@@ -323,22 +329,24 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();
         let on_move = hooks.on_move_tab.clone();
+        let on_begin_rename = hooks.on_begin_tab_rename.clone();
+        let on_tab_menu = hooks.on_tab_context_menu.clone();
         let visible_map = visible.clone();
+        let is_renaming = mgr.tab_rename.target_tab_id.as_deref() == Some(tab.id.as_str());
 
-        let on_activate_press = hooks.on_activate_tab.clone();
-        let row_item = row()
+        let mut tab_el = row()
             .key(format!("terminal-tab-{vis_idx}"))
-            .role("button")
+            .role(if is_renaming { "group" } else { "button" })
             .label(format!("Terminal {}", tab.title))
             .checked(is_active)
-            .focusable(true)
+            .focusable(!is_renaming)
             .h(26.0)
             .pl(10.0)
             .pr(6.0)
             .center_y()
             .gap(6.0)
             .radius(7.0)
-            .fill(if is_active {
+            .fill(if is_active || is_renaming {
                 p.bg_raised
             } else {
                 Color::TRANSPARENT
@@ -346,35 +354,46 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
             .hover(p.bg_hover)
             .border(
                 1.0,
-                if is_active {
+                if is_renaming {
+                    p.accent
+                } else if is_active {
                     p.border
                 } else {
                     Color::TRANSPARENT
                 },
-            )
-            .on_press(move |s: &mut S, tx: &mut Tx| on_activate_press(s, idx, tx))
-            .on_drag(move |s: &mut S, drag, tx| {
-                if drag.phase != Phase::Up || drag.cancelled() {
-                    return;
-                }
-                if drag.dx.abs() >= 28.0 && tab_count > 1 {
-                    let steps = (drag.dx / 96.0).round() as isize;
-                    let steps = if steps == 0 {
-                        if drag.dx > 0.0 { 1 } else { -1 }
-                    } else {
-                        steps
-                    };
-                    let target_vis =
-                        (vis_idx as isize + steps).clamp(0, (tab_count - 1) as isize) as usize;
-                    let target_idx = visible_map[target_vis];
-                    if target_idx != idx {
-                        on_move(s, idx, target_idx, tx);
+            );
+        if !is_renaming {
+            let on_activate_press = hooks.on_activate_tab.clone();
+            tab_el = tab_el
+                .on_press(move |s: &mut S, tx: &mut Tx| on_activate_press(s, idx, tx))
+                .on_drag(move |s: &mut S, drag, tx| {
+                    if drag.phase != Phase::Up || drag.cancelled() {
+                        return;
                     }
-                } else {
-                    on_activate(s, idx, tx);
-                }
-            });
-        let mut tab_el = row_item;
+                    if drag.dx.abs() >= 28.0 && tab_count > 1 {
+                        let steps = (drag.dx / 96.0).round() as isize;
+                        let steps = if steps == 0 {
+                            if drag.dx > 0.0 { 1 } else { -1 }
+                        } else {
+                            steps
+                        };
+                        let target_vis =
+                            (vis_idx as isize + steps).clamp(0, (tab_count - 1) as isize) as usize;
+                        let target_idx = visible_map[target_vis];
+                        if target_idx != idx {
+                            on_move(s, idx, target_idx, tx);
+                        }
+                    } else {
+                        on_activate(s, idx, tx);
+                        if drag.clicks >= 2 {
+                            on_begin_rename(s, idx, tx);
+                        }
+                    }
+                })
+                .on_secondary_press(move |s: &mut S, press, tx| {
+                    on_tab_menu(s, idx, press.x, press.y, tx);
+                });
+        }
         if let Some(badge) = tab_shell_badge(&tab.kind) {
             tab_el = tab_el.child(
                 el().h(16.0)
@@ -391,27 +410,87 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                     ),
             );
         }
-        let tab_el = tab_el
-            .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
-            .child(
-                text(truncate_tab_title(&tab.title, 26))
-                    .font(mono)
-                    .max_w(200.0)
-                    .color(if is_active { p.text } else { p.text_dim })
-                    .a11y_hidden(),
-            )
-            .child(
-                el().key(format!("terminal-tab-close-{vis_idx}"))
-                    .role("button")
-                    .label(format!("Close {}", tab.id))
-                    .focusable(true)
-                    .size(16.0, 16.0)
-                    .center()
-                    .radius(4.0)
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-                    .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
-            );
+        let tab_el = tab_el.child(el().size(7.0, 7.0).radius(3.5).fill(dot_color));
+        let tab_el = if is_renaming {
+            let get_rename_mut = hooks.get_tab_rename_mut.clone();
+            let on_commit_submit = hooks.on_commit_tab_rename.clone();
+            let on_commit_btn = hooks.on_commit_tab_rename.clone();
+            let on_cancel_key = hooks.on_cancel_tab_rename.clone();
+            let on_cancel_btn = hooks.on_cancel_tab_rename.clone();
+            tab_el
+                .child(
+                    text_input(&mgr.tab_rename.edit, mono)
+                        .key("terminal-tab-rename-input")
+                        .label("Session name")
+                        .single_line()
+                        .autofocus()
+                        .align_y(Align::Center)
+                        .w(148.0)
+                        .h(20.0)
+                        .px(4.0)
+                        .radius(4.0)
+                        .fill(p.bg)
+                        .border(1.0, p.accent)
+                        .color(p.text)
+                        .on_edit(move |s: &mut S| get_rename_mut(s))
+                        .on_submit(move |s: &mut S, tx: &mut Tx| on_commit_submit(s, tx))
+                        .on_key_preview(move |s: &mut S, ev, tx| {
+                            if ev.key == Key::Escape {
+                                on_cancel_key(s, tx);
+                                true
+                            } else {
+                                false
+                            }
+                        }),
+                )
+                .child(
+                    el().key("terminal-tab-rename-confirm")
+                        .role("button")
+                        .label("Confirm rename")
+                        .focusable(true)
+                        .size(16.0, 16.0)
+                        .center()
+                        .radius(4.0)
+                        .cursor(Cursor::Pointer)
+                        .hover(p.bg_hover)
+                        .on_press(move |s: &mut S, tx: &mut Tx| on_commit_btn(s, tx))
+                        .child(text("✓").font(type_::LABEL).color(p.accent).a11y_hidden()),
+                )
+                .child(
+                    el().key("terminal-tab-rename-cancel")
+                        .role("button")
+                        .label("Cancel rename")
+                        .focusable(true)
+                        .size(16.0, 16.0)
+                        .center()
+                        .radius(4.0)
+                        .cursor(Cursor::Pointer)
+                        .hover(p.bg_hover)
+                        .on_press(move |s: &mut S, tx: &mut Tx| on_cancel_btn(s, tx))
+                        .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
+                )
+        } else {
+            tab_el
+                .child(
+                    text(truncate_tab_title(&tab.title, 26))
+                        .font(mono)
+                        .max_w(200.0)
+                        .color(if is_active { p.text } else { p.text_dim })
+                        .a11y_hidden(),
+                )
+                .child(
+                    el().key(format!("terminal-tab-close-{vis_idx}"))
+                        .role("button")
+                        .label(format!("Close {}", tab.id))
+                        .focusable(true)
+                        .size(16.0, 16.0)
+                        .center()
+                        .radius(4.0)
+                        .hover(p.bg_hover)
+                        .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
+                        .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
+                )
+        };
         list = list.child(tab_el);
     }
 
@@ -960,6 +1039,7 @@ mod tests {
         TerminalHooks {
             get: Rc::new(|s| &s.mgr),
             get_find_mut: Rc::new(|s| &mut s.mgr.find.query),
+            get_tab_rename_mut: Rc::new(|s| &mut s.mgr.tab_rename.edit),
             has_project: Rc::new(|_| false),
             on_new_tab: Rc::new(|_, _| {}),
             on_new_agent: Rc::new(|_, _| {}),
@@ -968,6 +1048,14 @@ mod tests {
             on_activate_tab: Rc::new(|s, idx, _| s.mgr.activate_tab(idx)),
             on_close_tab: Rc::new(|s, idx, _| s.mgr.close_tab(idx)),
             on_move_tab: Rc::new(|s, from, to, _| s.mgr.move_tab(from, to)),
+            on_begin_tab_rename: Rc::new(|s, idx, _| {
+                s.mgr.start_tab_rename(idx);
+            }),
+            on_commit_tab_rename: Rc::new(|s, _| {
+                s.mgr.commit_tab_rename();
+            }),
+            on_cancel_tab_rename: Rc::new(|s, _| s.mgr.cancel_tab_rename()),
+            on_tab_context_menu: Rc::new(|_, _, _, _, _| {}),
             on_toggle_find: Rc::new(|s, _| {
                 s.mgr.toggle_find();
             }),

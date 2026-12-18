@@ -88,7 +88,7 @@ impl AppState {
             self.prefs.companion_enabled = false;
             self.persist_preferences_if_healthy();
             self.refresh_companion_status();
-            self.status_message = Some("Remote Companion stopped".into());
+            self.push_info_toast("Remote Companion stopped");
             return;
         }
         let mode = self.mcp_ui.companion.bind_mode;
@@ -99,7 +99,10 @@ impl AppState {
             match raw_port.parse::<u16>() {
                 Ok(p) if p == 0 || p >= 1024 => p,
                 _ => {
-                    self.status_message = Some("Invalid port: enter 0 (auto) or 1024–65535".into());
+                    self.push_toast(
+                        crate::notifications::ToastTone::Warning,
+                        "Invalid port: enter 0 (auto) or 1024–65535",
+                    );
                     return;
                 }
             }
@@ -115,9 +118,9 @@ impl AppState {
                 self.persist_preferences_if_healthy();
                 self.push_companion_attention();
                 self.refresh_companion_status();
-                self.status_message = Some(format!("Remote Companion listening on {url}"));
+                self.push_success_toast(format!("Remote Companion listening on {url}"));
             }
-            Err(err) => self.status_message = Some(err),
+            Err(err) => self.push_toast(crate::notifications::ToastTone::Error, err),
         }
     }
 
@@ -142,7 +145,10 @@ impl AppState {
         let port = match raw.parse::<u16>() {
             Ok(p) if p == 0 || p >= 1024 => p,
             _ => {
-                self.status_message = Some("Invalid port: enter 0 (auto) or 1024–65535".into());
+                self.push_toast(
+                    crate::notifications::ToastTone::Warning,
+                    "Invalid port: enter 0 (auto) or 1024–65535",
+                );
                 return;
             }
         };
@@ -162,7 +168,7 @@ impl AppState {
         if let Some(srv) = &self.mcp_ui.companion.server {
             let info = srv.generate_pairing_code();
             self.refresh_companion_status();
-            self.status_message = Some(format!("Pairing code generated: {}", info.code));
+            self.push_info_toast(format!("Pairing code generated: {}", info.code));
         }
     }
 
@@ -170,7 +176,7 @@ impl AppState {
         if let Some(srv) = &self.mcp_ui.companion.server {
             let count = srv.revoke_all_sessions();
             self.refresh_companion_status();
-            self.status_message = Some(format!("Revoked {count} paired companion session(s)"));
+            self.push_info_toast(format!("Revoked {count} paired companion session(s)"));
         }
     }
 
@@ -291,9 +297,12 @@ impl AppState {
                     return false;
                 };
                 if matches!(self.terminals.tabs[pos].kind, TerminalTabKind::Shell { .. }) {
-                    self.status_message = Some(format!(
-                        "Rejected remote prompt targeting shell terminal {terminal_id} (agent tabs only)"
-                    ));
+                    self.push_toast(
+                        crate::notifications::ToastTone::Warning,
+                        format!(
+                            "Rejected remote prompt targeting shell terminal {terminal_id} (agent tabs only)"
+                        ),
+                    );
                     return true;
                 }
                 self.terminals.active = Some(pos);
@@ -302,7 +311,7 @@ impl AppState {
                     let _ = pty.write_bytes(b"\r");
                 }
                 self.last_preview_draft = Some(text);
-                self.status_message = Some(format!("Received remote prompt for {terminal_id}"));
+                self.push_info_toast(format!("Received remote prompt for {terminal_id}"));
                 true
             }
             CompanionCommand::ResolveApproval {
@@ -448,7 +457,7 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
             p,
             move |s, tx| {
                 tx.copy(u.clone());
-                s.status_message = Some("Copied Remote Companion URL".into());
+                s.push_info_toast("Copied Remote Companion URL");
             },
         ));
     }

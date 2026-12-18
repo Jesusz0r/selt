@@ -13,10 +13,10 @@ use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use selt_shared::durable_write::durable_atomic_write;
 use serde::{Deserialize, Serialize};
@@ -26,8 +26,12 @@ use uuid::Uuid;
 use crate::terminal::WakeCallback;
 
 const MAX_CLI_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_CLI_CLIENTS: usize = 32;
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(25);
 const HANDOFF_CLI_TIMEOUT: Duration = Duration::from_secs(300);
+const CLIENT_TIMEOUT_MARGIN: Duration = Duration::from_secs(3);
+#[cfg(unix)]
+static NEXT_HANDOFF_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,8 +167,11 @@ pub fn send_cli_command(
 ) -> Result<CliControlResponse, String> {
     let mut stream =
         UnixStream::connect(socket_path).map_err(|e| format!("CLI connect failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    // Allow a small margin beyond the server timeout so the server's structured timeout
+    // response arrives before the client socket read times out.
+    let sock_timeout = timeout.saturating_add(CLIENT_TIMEOUT_MARGIN);
+    let _ = stream.set_read_timeout(Some(sock_timeout));
+    let _ = stream.set_write_timeout(Some(sock_timeout));
 
     let encoded = serde_json::to_string(&json!({
         "token": token,
@@ -300,8 +307,79 @@ pub(crate) fn wait_for_accept_or_shutdown(
     false
 }
 
+#[cfg(unix)]
+fn is_world_writable_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::metadata(dir) else {
+        return false;
+    };
+    meta.is_dir() && (meta.permissions().mode() & 0o002) != 0
+}
+
+#[cfg(unix)]
+fn create_exclusive_socket_dir() -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let short = &Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from(format!("/tmp/selt-cli-{pid}-{short}"));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => {
+                // Ensure exact 0o700 regardless of process umask.
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create exclusive CLI socket dir: {e}")),
+        }
+    }
+    Err("Failed to allocate unique CLI socket directory".to_string())
+}
+
+#[cfg(unix)]
+fn is_unix_stream_disconnected(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to a valid `pollfd` for the live socket fd.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return true;
+    }
+    if (pfd.revents & libc::POLLIN) != 0 {
+        let mut byte = [0u8; 1];
+        // SAFETY: `byte` is a 1-byte writable buffer; MSG_PEEK | MSG_DONTWAIT does not consume data.
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                byte.as_mut_ptr().cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        return n == 0;
+    }
+    false
+}
+
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct CliControlServer {
     socket_path: PathBuf,
+    owned_socket_dir: Option<PathBuf>,
     discovery_path: Option<PathBuf>,
     token: String,
     stop: Arc<AtomicBool>,
@@ -318,14 +396,29 @@ impl CliControlServer {
         discovery_dir: Option<&Path>,
         waker: Option<WakeCallback>,
     ) -> Result<Self, String> {
-        if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create CLI socket dir: {e}"))?;
-            reap_stale_unix_sockets(parent, "selt-cli-");
-        }
+        let needs_private_dir = socket_path.to_string_lossy().len() > 96
+            || socket_path.parent().is_some_and(is_world_writable_dir);
+        let (socket_path, owned_socket_dir) = if needs_private_dir {
+            let dir = create_exclusive_socket_dir()?;
+            (dir.join("s.sock"), Some(dir))
+        } else {
+            if let Some(parent) = socket_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create CLI socket dir: {e}"))?;
+                reap_stale_unix_sockets(parent, "selt-cli-");
+            }
+            (socket_path, None)
+        };
         let _ = fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path)
-            .map_err(|e| format!("Failed to bind CLI control socket: {e}"))?;
+        let listener = match UnixListener::bind(&socket_path) {
+            Ok(l) => l,
+            Err(e) => {
+                if let Some(ref dir) = owned_socket_dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(format!("Failed to bind CLI control socket: {e}"));
+            }
+        };
         let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
 
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -346,6 +439,7 @@ impl CliControlServer {
         let (wake_read, wake_write) =
             create_cloexec_pipe().map_err(|e| format!("Failed to create CLI wake pipe: {e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
+        let active_clients = Arc::new(AtomicUsize::new(0));
         let inbox: Arc<Mutex<Vec<PendingCliCommand>>> = Arc::new(Mutex::new(Vec::new()));
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
@@ -356,18 +450,39 @@ impl CliControlServer {
             .spawn(move || {
                 while wait_for_accept_or_shutdown(&listener, &wake_read, &stop_bg) {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((mut stream, _)) => {
                             if stop_bg.load(Ordering::Acquire) {
                                 break;
                             }
+                            let acquired = active_clients
+                                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                    (n < MAX_CONCURRENT_CLI_CLIENTS).then_some(n + 1)
+                                })
+                                .is_ok();
+                            if !acquired {
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                                write_response(
+                                    &mut stream,
+                                    &CliControlResponse::err(
+                                        "Too many concurrent CLI connections; try again",
+                                    ),
+                                );
+                                continue;
+                            }
+                            let guard = ActiveClientGuard(Arc::clone(&active_clients));
                             let tok_c = tok_bg.clone();
                             let inbox_c = Arc::clone(&inbox_bg);
                             let waker_c = waker.clone();
-                            let _ = thread::Builder::new()
+                            if thread::Builder::new()
                                 .name("selt-cli-client".to_string())
                                 .spawn(move || {
+                                    let _guard = guard;
                                     handle_cli_client(stream, &tok_c, &inbox_c, waker_c.as_ref());
-                                });
+                                })
+                                .is_err()
+                            {
+                                // `guard` was moved into closure; nothing extra needed if dropped on Err.
+                            }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
@@ -378,6 +493,7 @@ impl CliControlServer {
 
         Ok(Self {
             socket_path,
+            owned_socket_dir,
             discovery_path,
             token,
             stop,
@@ -421,6 +537,9 @@ impl Drop for CliControlServer {
             let _ = h.join();
         }
         let _ = fs::remove_file(&self.socket_path);
+        if let Some(ref dir) = self.owned_socket_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
         if let Some(ref disc) = self.discovery_path
             && let Ok(raw) = fs::read_to_string(disc)
             && let Ok(parsed) = serde_json::from_str::<CliDiscoveryFile>(&raw)
@@ -492,45 +611,113 @@ fn handle_cli_client(
         return;
     }
 
-    let is_long_wait = (env.command.get("type").and_then(Value::as_str) == Some("preview")
-        && env.command.get("action").and_then(Value::as_str) == Some("handoff"))
-        || (env.command.get("type").and_then(Value::as_str) == Some("verify")
-            && env.command.get("wait").and_then(Value::as_bool) == Some(true));
+    let mut command = env.command;
+    let is_handoff = command.get("type").and_then(Value::as_str) == Some("preview")
+        && command.get("action").and_then(Value::as_str) == Some("handoff");
+    let handoff_request_id = is_handoff.then(|| {
+        let id = NEXT_HANDOFF_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(obj) = command.as_object_mut() {
+            obj.insert("handoffRequestId".into(), json!(id));
+        }
+        id
+    });
+    let handoff_preview_id = is_handoff.then(|| {
+        command
+            .get("previewId")
+            .or_else(|| command.get("preview_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let is_long_wait = is_handoff
+        || (command.get("type").and_then(Value::as_str) == Some("verify")
+            && command.get("wait").and_then(Value::as_bool) == Some(true));
     let timeout = if is_long_wait {
         HANDOFF_CLI_TIMEOUT
-    } else if env.command.get("type").and_then(Value::as_str) == Some("secret")
-        && env.command.get("action").and_then(Value::as_str) == Some("exec")
+    } else if command.get("type").and_then(Value::as_str) == Some("secret")
+        && command.get("action").and_then(Value::as_str) == Some("exec")
     {
-        let secs = env
-            .command
+        let secs = command
             .get("timeoutS")
-            .or_else(|| env.command.get("timeout_s"))
+            .or_else(|| command.get("timeout_s"))
             .and_then(Value::as_u64)
             .unwrap_or(60)
             .clamp(1, 300);
         Duration::from_secs(secs + 15)
+    } else if command.get("type").and_then(Value::as_str) == Some("preview")
+        && command.get("action").and_then(Value::as_str) == Some("wait")
+    {
+        let ms = command.get("ms").and_then(Value::as_u64).unwrap_or(0);
+        let timeout_ms = command
+            .get("timeoutMs")
+            .or_else(|| command.get("timeout_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let derived = Duration::from_millis(ms.max(timeout_ms).min(60_000) + 6_000);
+        derived.max(DEFAULT_CLI_TIMEOUT)
     } else {
         DEFAULT_CLI_TIMEOUT
     };
 
     let (reply_tx, reply_rx) = mpsc::channel();
     if let Ok(mut guard) = inbox.lock() {
-        guard.push(PendingCliCommand {
-            command: env.command,
-            reply_tx,
-        });
+        guard.push(PendingCliCommand { command, reply_tx });
     }
     if let Some(wake) = waker {
         wake();
     }
 
-    let resp = match reply_rx.recv_timeout(timeout) {
-        Ok(r) => r,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            CliControlResponse::err("Timed out waiting for Selt desktop response")
+    let send_cancel_handoff = |preview_id: Option<String>, request_id: Option<u64>| {
+        let (dummy_tx, _) = mpsc::channel();
+        let mut cancel_cmd = serde_json::Map::new();
+        cancel_cmd.insert("type".into(), json!("cancel_handoff"));
+        cancel_cmd.insert("cmd".into(), json!("cancel_handoff"));
+        if let Some(id) = request_id {
+            cancel_cmd.insert("handoffRequestId".into(), json!(id));
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            CliControlResponse::err("Selt desktop closed before replying")
+        if let Some(pid) = preview_id {
+            cancel_cmd.insert("previewId".into(), json!(pid));
+        }
+        if let Ok(mut guard) = inbox.lock() {
+            guard.push(PendingCliCommand {
+                command: Value::Object(cancel_cmd),
+                reply_tx: dummy_tx,
+            });
+        }
+        if let Some(wake) = waker {
+            wake();
+        }
+    };
+
+    let resp = if is_handoff {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                send_cancel_handoff(handoff_preview_id.flatten(), handoff_request_id);
+                break CliControlResponse::err("Timed out waiting for Selt desktop response");
+            };
+            let slice = rem.min(Duration::from_millis(200));
+            match reply_rx.recv_timeout(slice) {
+                Ok(r) => break r,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if is_unix_stream_disconnected(&stream) {
+                        send_cancel_handoff(handoff_preview_id.flatten(), handoff_request_id);
+                        return;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break CliControlResponse::err("Selt desktop closed before replying");
+                }
+            }
+        }
+    } else {
+        match reply_rx.recv_timeout(timeout) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                CliControlResponse::err("Timed out waiting for Selt desktop response")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                CliControlResponse::err("Selt desktop closed before replying")
+            }
         }
     };
     write_response(&mut stream, &resp);
@@ -584,28 +771,66 @@ pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
         }
         "attention" => Some(Ok(json!({ "type": "attention" }))),
         "preview" => {
-            let first = args.get(1).map(String::as_str).unwrap_or("status");
             let mut cmd = serde_json::Map::new();
             cmd.insert("type".into(), json!("preview"));
-            // Shorthand `selt preview http://localhost:3000`
-            if first.starts_with("http://") || first.starts_with("https://") {
-                cmd.insert("action".into(), json!("open"));
-                cmd.insert("url".into(), json!(first));
-                return Some(Ok(Value::Object(cmd)));
-            }
-            let action = first;
+            // Shorthand `selt preview http://localhost:3000 [--new-tab] ...`
+            // Default action to `status` when omitted or when `args[1]` starts with `-`.
+            let (action, mut i) = match args.get(1).map(String::as_str) {
+                None => ("status", 2),
+                Some(first) if first.starts_with('-') => ("status", 1),
+                Some(first) if first.starts_with("http://") || first.starts_with("https://") => {
+                    cmd.insert("url".into(), json!(first));
+                    ("open", 2)
+                }
+                Some(first) => (first, 2),
+            };
             cmd.insert("action".into(), json!(action));
             let mut pos: Vec<&str> = Vec::new();
-            let mut i = 2;
+            let mut after_double_dash = false;
             while i < args.len() {
-                match args[i].as_str() {
-                    "--preview-id" if i + 1 < args.len() => {
-                        cmd.insert("previewId".into(), json!(args[i + 1]));
+                let arg = args[i].as_str();
+                if after_double_dash {
+                    pos.push(arg);
+                    i += 1;
+                    continue;
+                }
+                match arg {
+                    "--" => {
+                        after_double_dash = true;
+                        i += 1;
+                    }
+                    "--preview-id" | "--selector" | "--text" | "--format" | "--state"
+                    | "--url-contains" | "--value" | "--label" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return Some(Err(format!("Missing value for {arg}")));
+                        };
+                        let key = match arg {
+                            "--preview-id" => "previewId",
+                            "--selector" => "selector",
+                            "--text" => "text",
+                            "--format" => "format",
+                            "--state" => "state",
+                            "--url-contains" => "urlContains",
+                            "--value" => "value",
+                            "--label" => "label",
+                            _ => unreachable!(),
+                        };
+                        cmd.insert(key.into(), json!(val));
                         i += 2;
                     }
-                    "--selector" if i + 1 < args.len() => {
-                        cmd.insert("selector".into(), json!(args[i + 1]));
+                    "--timeout-ms" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return Some(Err("Missing value for --timeout-ms".into()));
+                        };
+                        let Ok(ms) = val.parse::<u64>() else {
+                            return Some(Err(format!("Invalid value for --timeout-ms: {val}")));
+                        };
+                        cmd.insert("timeoutMs".into(), json!(ms));
                         i += 2;
+                    }
+                    "--full-scale" => {
+                        cmd.insert("fullScale".into(), json!(true));
+                        i += 1;
                     }
                     "--clear-errors" => {
                         cmd.insert("clearErrors".into(), json!(true));
@@ -635,6 +860,9 @@ pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
                         cmd.insert("urls".into(), json!(true));
                         i += 1;
                     }
+                    other if other.starts_with('-') && other.parse::<i32>().is_err() => {
+                        return Some(Err(format!("Unknown preview flag: {other}")));
+                    }
                     other => {
                         pos.push(other);
                         i += 1;
@@ -643,73 +871,107 @@ pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
             }
             match action {
                 "open" => {
-                    let Some(url) = pos.first() else {
-                        return Some(Err("Usage: selt preview open <url>".into()));
-                    };
-                    cmd.insert("url".into(), json!(url));
+                    if !cmd.contains_key("url") {
+                        let Some(url) = pos.first() else {
+                            return Some(Err("Usage: selt preview open <url>".into()));
+                        };
+                        cmd.insert("url".into(), json!(url));
+                    }
                 }
                 "viewport" => {
-                    let Some(vp) = pos.first() else {
-                        return Some(Err(
-                            "Usage: selt preview viewport <desktop|tablet|mobile>".into()
-                        ));
-                    };
-                    cmd.insert("viewport".into(), json!(vp));
+                    if !cmd.contains_key("viewport") {
+                        let Some(vp) = pos.first() else {
+                            return Some(Err(
+                                "Usage: selt preview viewport <desktop|tablet|mobile>".into(),
+                            ));
+                        };
+                        cmd.insert("viewport".into(), json!(vp));
+                    }
                 }
                 "click" | "hover" => {
-                    let Some(sel) = pos.first() else {
-                        return Some(Err(format!("Usage: selt preview {action} <selector>")));
-                    };
-                    cmd.insert("selector".into(), json!(sel));
+                    if !cmd.contains_key("selector") {
+                        let Some(sel) = pos.first() else {
+                            return Some(Err(format!("Usage: selt preview {action} <selector>")));
+                        };
+                        cmd.insert("selector".into(), json!(sel));
+                    }
                 }
                 "fill" | "type" => {
-                    let (Some(sel), Some(txt)) = (pos.first(), pos.get(1)) else {
-                        return Some(Err(format!(
-                            "Usage: selt preview {action} <selector> <text>"
-                        )));
-                    };
-                    cmd.insert("selector".into(), json!(sel));
-                    cmd.insert("text".into(), json!(txt));
+                    let mut pi = 0;
+                    if !cmd.contains_key("selector") {
+                        let Some(sel) = pos.get(pi) else {
+                            return Some(Err(format!(
+                                "Usage: selt preview {action} <selector> <text>"
+                            )));
+                        };
+                        cmd.insert("selector".into(), json!(sel));
+                        pi += 1;
+                    }
+                    if !cmd.contains_key("text") {
+                        let Some(txt) = pos.get(pi) else {
+                            return Some(Err(format!(
+                                "Usage: selt preview {action} <selector> <text>"
+                            )));
+                        };
+                        cmd.insert("text".into(), json!(txt));
+                    }
                 }
                 "press" => {
-                    let Some(key) = pos.first() else {
-                        return Some(Err("Usage: selt preview press <key>".into()));
-                    };
-                    cmd.insert("key".into(), json!(key));
-                    if let Some(sel) = pos.get(1) {
+                    if !cmd.contains_key("key") {
+                        let Some(key) = pos.first() else {
+                            return Some(Err("Usage: selt preview press <key>".into()));
+                        };
+                        cmd.insert("key".into(), json!(key));
+                    }
+                    if !cmd.contains_key("selector")
+                        && let Some(sel) = pos.get(1)
+                    {
                         cmd.insert("selector".into(), json!(sel));
                     }
                 }
                 "get" => {
-                    let Some(prop) = pos.first() else {
-                        return Some(Err(
-                            "Usage: selt preview get <text|html|value|title|url> [selector]".into(),
-                        ));
-                    };
-                    cmd.insert("property".into(), json!(prop));
-                    if let Some(sel) = pos.get(1) {
+                    if !cmd.contains_key("property") {
+                        let Some(prop) = pos.first() else {
+                            return Some(Err(
+                                "Usage: selt preview get <text|html|value|title|url> [selector]"
+                                    .into(),
+                            ));
+                        };
+                        cmd.insert("property".into(), json!(prop));
+                    }
+                    if !cmd.contains_key("selector")
+                        && let Some(sel) = pos.get(1)
+                    {
                         cmd.insert("selector".into(), json!(sel));
                     }
                 }
                 "wait" => {
                     if let Some(arg) = pos.first() {
                         if let Ok(ms) = arg.parse::<u64>() {
-                            cmd.insert("ms".into(), json!(ms));
-                        } else {
+                            if !cmd.contains_key("ms") {
+                                cmd.insert("ms".into(), json!(ms));
+                            }
+                        } else if !cmd.contains_key("selector") {
                             cmd.insert("selector".into(), json!(arg));
                         }
                     }
                 }
                 "scroll" => {
-                    if let Some(dir) = pos.first() {
+                    if !cmd.contains_key("direction")
+                        && let Some(dir) = pos.first()
+                    {
                         cmd.insert("direction".into(), json!(dir));
                     }
-                    if let Some(amt) = pos.get(1).and_then(|s| s.parse::<i32>().ok()) {
+                    if !cmd.contains_key("amount")
+                        && let Some(amt) = pos.get(1).and_then(|s| s.parse::<i32>().ok())
+                    {
                         cmd.insert("amount".into(), json!(amt));
                     }
                 }
                 "logs" => {
-                    if let Some(kind) = pos.first() {
+                    if !cmd.contains_key("kind")
+                        && let Some(kind) = pos.first()
+                    {
                         cmd.insert("kind".into(), json!(kind));
                     }
                 }
@@ -742,8 +1004,18 @@ mod tests {
     fn cli_server_authenticates_dispatches_and_parses_subcommands() {
         let dir = std::env::temp_dir().join(format!("selt-cli-srv-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let sock = PathBuf::from(format!("/tmp/selt-cli-ut-{}.sock", std::process::id()));
-        let srv = CliControlServer::bind(sock.clone(), Some(&dir), None).unwrap();
+        let sock_req = PathBuf::from(format!("/tmp/selt-cli-ut-{}.sock", std::process::id()));
+        let srv = CliControlServer::bind(sock_req, Some(&dir), None).unwrap();
+        let sock = srv.socket_path().to_path_buf();
+        #[cfg(unix)]
+        {
+            let parent_mode = fs::metadata(sock.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700, "fallback socket dir must be 0o700");
+        }
 
         let (disc_sock, disc_tok) = discover_cli_control(Some(&dir)).unwrap();
         assert_eq!(disc_sock, sock);
@@ -812,7 +1084,8 @@ mod tests {
         let sock2 = PathBuf::from(format!("/tmp/selt-cli-ut-2-{}.sock", std::process::id()));
 
         let srv1 = CliControlServer::bind(sock1, Some(&dir), None).unwrap();
-        let srv2 = CliControlServer::bind(sock2.clone(), Some(&dir), None).unwrap();
+        let srv2 = CliControlServer::bind(sock2, Some(&dir), None).unwrap();
+        let sock2 = srv2.socket_path().to_path_buf();
 
         // Dropping the older server must NOT unlink the newer server's cli-control.json.
         drop(srv1);
@@ -824,6 +1097,195 @@ mod tests {
         // Dropping the owning server unlinks its own cli-control.json.
         drop(srv2);
         assert!(!cli_discovery_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_cli_parses_wait_text_and_url_shorthand_trailing_flags() {
+        let wait_cmd = parse_cli_subcommand(&[
+            "preview".into(),
+            "wait".into(),
+            "--text".into(),
+            "Dashboard".into(),
+            "--preview-id".into(),
+            "preview-1".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(wait_cmd["action"], "wait");
+        assert_eq!(wait_cmd["text"], "Dashboard");
+        assert_eq!(wait_cmd["previewId"], "preview-1");
+
+        let open_cmd = parse_cli_subcommand(&[
+            "preview".into(),
+            "http://localhost:3000".into(),
+            "--new-tab".into(),
+            "--clear-errors".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(open_cmd["action"], "open");
+        assert_eq!(open_cmd["url"], "http://localhost:3000");
+        assert_eq!(open_cmd["newTab"], true);
+        assert_eq!(open_cmd["clearErrors"], true);
+    }
+
+    #[test]
+    fn preview_cli_parser_hardening_and_new_flags() {
+        // Default action to "status" when args[1] starts with '-'.
+        let st = parse_cli_subcommand(&["preview".into(), "--preview-id".into(), "p-1".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(st["action"], "status");
+        assert_eq!(st["previewId"], "p-1");
+
+        // New flags: --format, --full-scale, --timeout-ms, --state, --url-contains, --value, --label.
+        let shot = parse_cli_subcommand(&[
+            "preview".into(),
+            "screenshot".into(),
+            "--format".into(),
+            "png".into(),
+            "--full-scale".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(shot["format"], "png");
+        assert_eq!(shot["fullScale"], true);
+
+        let wait = parse_cli_subcommand(&[
+            "preview".into(),
+            "wait".into(),
+            "--timeout-ms".into(),
+            "5000".into(),
+            "--state".into(),
+            "visible".into(),
+            "--url-contains".into(),
+            "/dash".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(wait["timeoutMs"], 5000);
+        assert_eq!(wait["state"], "visible");
+        assert_eq!(wait["urlContains"], "/dash");
+
+        let sel = parse_cli_subcommand(&[
+            "preview".into(),
+            "select_option".into(),
+            "#country".into(),
+            "--value".into(),
+            "US".into(),
+            "--label".into(),
+            "United States".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(sel["selector"], "#country");
+        assert_eq!(sel["value"], "US");
+        assert_eq!(sel["label"], "United States");
+
+        // Does not overwrite flag-provided selector with positional arg.
+        let fill = parse_cli_subcommand(&[
+            "preview".into(),
+            "fill".into(),
+            "--selector".into(),
+            "#email".into(),
+            "user@example.com".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(fill["selector"], "#email");
+        assert_eq!(fill["text"], "user@example.com");
+
+        // Negative scroll amount stays positional.
+        let scroll = parse_cli_subcommand(&[
+            "preview".into(),
+            "scroll".into(),
+            "down".into(),
+            "-120".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(scroll["direction"], "down");
+        assert_eq!(scroll["amount"], -120);
+
+        // Dangling and unknown flags are rejected cleanly.
+        assert!(
+            parse_cli_subcommand(&["preview".into(), "status".into(), "--preview-id".into()])
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            parse_cli_subcommand(&["preview".into(), "status".into(), "--bogus".into()])
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            parse_cli_subcommand(&[
+                "preview".into(),
+                "wait".into(),
+                "--timeout-ms".into(),
+                "nope".into(),
+            ])
+            .unwrap()
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_mints_unique_request_id_and_emits_matching_cancel_on_disconnect() {
+        let dir = std::env::temp_dir().join(format!("selt-cli-ho-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let sock_req = PathBuf::from(format!("/tmp/selt-cli-ho-{}.sock", std::process::id()));
+        let srv = CliControlServer::bind(sock_req, Some(&dir), None).unwrap();
+        let sock = srv.socket_path().to_path_buf();
+
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        let payload = json!({
+            "token": srv.token(),
+            "command": {
+                "type": "preview",
+                "action": "handoff",
+                "previewId": "preview-9",
+                "reason": "solve login"
+            }
+        });
+        stream
+            .write_all(format!("{payload}\n").as_bytes())
+            .and_then(|_| stream.flush())
+            .unwrap();
+
+        let mut handoff_cmd = None;
+        for _ in 0..80 {
+            if let Some(cmd) = srv.drain().into_iter().next() {
+                handoff_cmd = Some(cmd);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let handoff_cmd = handoff_cmd.expect("handoff command should arrive");
+        let req_id = handoff_cmd.command["handoffRequestId"]
+            .as_u64()
+            .expect("handoffRequestId must be injected");
+        assert!(req_id >= 1);
+
+        // Disconnect client without replying -> server emits cancel_handoff with matching ID.
+        drop(stream);
+        let mut cancel_cmd = None;
+        for _ in 0..80 {
+            if let Some(cmd) = srv.drain().into_iter().next() {
+                cancel_cmd = Some(cmd);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let cancel_cmd = cancel_cmd.expect("cancel_handoff should be emitted on disconnect");
+        assert_eq!(cancel_cmd.command["type"], "cancel_handoff");
+        assert_eq!(cancel_cmd.command["cmd"], "cancel_handoff");
+        assert_eq!(cancel_cmd.command["handoffRequestId"], req_id);
+        assert_eq!(cancel_cmd.command["previewId"], "preview-9");
+
+        drop(srv);
         let _ = fs::remove_dir_all(&dir);
     }
 }

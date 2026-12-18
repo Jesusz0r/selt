@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::notifications::AttentionEntry;
+use crate::notifications::{AttentionEntry, AttentionKind};
 use crate::theme::SeltPalette;
 use rune::tok::{TextStyle, type_};
 use rune::{
@@ -42,6 +42,7 @@ pub struct TopbarHooks<S: 'static> {
 
 pub struct TopbarProps<'a> {
     pub chrome_insets: ChromeInsets,
+    pub active_project_key: &'a str,
     pub project_name: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub show_explorer: bool,
@@ -341,10 +342,22 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
     }
 
     let on_toggle_preview = hooks.on_toggle_preview.clone();
-    let preview_btn = el()
+    let preview_handoff_pending = props.attention_items.iter().any(|e| {
+        e.kind == AttentionKind::PreviewHandoff && e.project_key == props.active_project_key
+    });
+    let mut preview_btn = el()
         .key("topbar-toggle-preview")
         .role("button")
-        .label("Toggle Web Preview")
+        .label(if preview_handoff_pending {
+            "Toggle Web Preview (handoff pending)"
+        } else {
+            "Toggle Web Preview"
+        })
+        .help(if preview_handoff_pending {
+            "Web Preview — handoff awaiting your decision"
+        } else {
+            "Toggle Web Preview"
+        })
         .checked(props.show_preview)
         .focusable(true)
         .size(28.0, 28.0)
@@ -362,6 +375,8 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
             1.0,
             if props.show_preview {
                 p.border
+            } else if preview_handoff_pending {
+                p.yellow.alpha(0.6)
             } else {
                 Color::TRANSPARENT
             },
@@ -371,11 +386,23 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
             icon(&BROWSER_ICON, 15.0)
                 .color(if props.show_preview {
                     p.accent
+                } else if preview_handoff_pending {
+                    p.yellow
                 } else {
                     p.text_dim
                 })
                 .a11y_hidden(),
         );
+    if preview_handoff_pending {
+        preview_btn = preview_btn.child(
+            el().key("topbar-preview-handoff-dot")
+                .absolute(19.0, 4.0)
+                .size(5.5, 5.5)
+                .radius(3.0)
+                .fill(p.yellow)
+                .a11y_hidden(),
+        );
+    }
 
     let right_cluster = row().grow(1.0).center_y().justify_end().child(
         row()

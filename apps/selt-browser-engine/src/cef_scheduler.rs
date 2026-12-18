@@ -3,17 +3,22 @@
 #![cfg(feature = "cef")]
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cef::{Browser, ImplBrowser, ImplFrame};
 use selt_shared::web_preview::BrowserEngineEvent;
 
+use crate::cef_backend::emit_settled_navigated_if_idle;
 use crate::cef_dom::DOM_MSG_NAME;
-use crate::cef_state::{FRAME_MIN_INTERVAL, SharedState, browser_for, send_frame_message};
+use crate::cef_state::{
+    FRAME_MIN_INTERVAL, PendingClearSession, SharedState, browser_for, send_frame_message,
+};
 
 const WAIT_PROBE_INTERVAL: Duration = Duration::from_millis(50);
 const WAIT_PROBE_STALL_RETRY: Duration = Duration::from_millis(400);
+pub(crate) const HISTORY_FALLBACK_SETTLE_DELAY: Duration = Duration::from_millis(120);
 
 pub(crate) const PUMP_MIN_INTERVAL: Duration = Duration::from_millis(1);
 pub(crate) const PUMP_ACTIVE_INTERVAL: Duration = Duration::from_millis(4);
@@ -41,12 +46,26 @@ pub(crate) fn next_pump_wait(state: &SharedState, now: Instant) -> Duration {
     };
 
     for sess in state.sessions.values() {
+        if sess.closed {
+            continue;
+        }
         if sess.frame_dirty && !sess.latest_rgba.is_empty() && sess.frame_w > 0 && sess.frame_h > 0
         {
             consider_deadline(sess.last_frame_sent + FRAME_MIN_INTERVAL);
         }
         if let Some(fb) = &sess.pending_history_fallback {
             consider_deadline(fb.deadline);
+        }
+        if let Some(settle) = sess.pending_history_settle {
+            consider_deadline(settle);
+        }
+    }
+
+    for c in &state.pending_clears {
+        if c.done.load(Ordering::Acquire) {
+            consider_deadline(now);
+        } else {
+            consider_deadline(c.deadline);
         }
     }
 
@@ -63,6 +82,8 @@ pub(crate) fn next_pump_wait(state: &SharedState, now: Instant) -> Duration {
             } else {
                 consider_deadline(click.settled_deadline.min(click.max_deadline));
             }
+        } else {
+            consider_deadline(entry.deadline);
         }
     }
 
@@ -84,9 +105,14 @@ pub(crate) fn next_pump_wait(state: &SharedState, now: Instant) -> Duration {
         }
     }
 
-    let has_active_session_work = state.sessions.values().any(|sess| {
-        sess.loading || sess.browser.is_none() || sess.pending_history_fallback.is_some()
-    });
+    let has_active_session_work = !state.pending_clears.is_empty()
+        || state.sessions.values().any(|sess| {
+            !sess.closed
+                && (sess.loading
+                    || sess.browser.is_none()
+                    || sess.pending_history_fallback.is_some()
+                    || sess.pending_history_settle.is_some())
+        });
     let has_pending_dom = !state.pending_dom.is_empty();
     let since_input = now.saturating_duration_since(state.last_input_at);
     let since_paint = now.saturating_duration_since(state.last_paint_at);
@@ -98,7 +124,7 @@ pub(crate) fn next_pump_wait(state: &SharedState, now: Instant) -> Duration {
         PUMP_ANIMATING_INTERVAL
     } else if since_activity < COOLDOWN_WINDOW {
         PUMP_COOLDOWN_INTERVAL
-    } else if state.sessions.is_empty() && state.pending_waits.is_empty() {
+    } else if state.sessions.values().all(|s| s.closed) && state.pending_waits.is_empty() {
         PUMP_NO_SESSION_IDLE_INTERVAL
     } else if since_activity < DEEP_IDLE_AFTER {
         PUMP_IDLE_INTERVAL
@@ -117,30 +143,127 @@ pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
     let now = Instant::now();
 
     // 0. Fallback to `history.back()`/`history.forward()` if `browser.go_back/forward` was skipped.
-    let history_fallbacks: Vec<(Browser, &'static str)> = {
+    let history_fallbacks: Vec<(String, Browser, &'static str)> = {
         let Ok(mut s) = shared.lock() else {
             return;
         };
         let mut out = Vec::new();
-        for sess in s.sessions.values_mut() {
+        for (id, sess) in &mut s.sessions {
             let due = sess
                 .pending_history_fallback
                 .as_ref()
                 .is_some_and(|f| now >= f.deadline);
             if due
                 && let Some(fb) = sess.pending_history_fallback.take()
-                && !sess.loading
                 && sess.url == fb.initial_url
                 && let Some(b) = &sess.browser
             {
-                out.push((b.clone(), fb.script));
+                sess.pending_history_settle = Some(now + HISTORY_FALLBACK_SETTLE_DELAY);
+                sess.browser_history_nav_until = Some(now + Duration::from_secs(2));
+                out.push((id.clone(), b.clone(), fb.script));
             }
         }
         out
     };
-    for (browser, script) in history_fallbacks {
+    for (id, browser, script) in history_fallbacks {
         if let Some(frame) = browser.main_frame() {
             frame.execute_java_script(Some(&cef::CefString::from(script)), None, 1);
+        } else {
+            if let Ok(mut s) = shared.lock()
+                && let Some(sess) = s.sessions.get_mut(&id)
+            {
+                sess.loading = false;
+                sess.pending_history_settle = None;
+                sess.browser_history_nav_until = None;
+            }
+            emit_settled_navigated_if_idle(shared, &id);
+        }
+    }
+
+    // 0b. Bounded settle ack after JS `history.back()`/`history.forward()` fallback.
+    let history_settles: Vec<String> = {
+        let Ok(mut s) = shared.lock() else {
+            return;
+        };
+        let mut out = Vec::new();
+        for (id, sess) in &mut s.sessions {
+            if sess
+                .pending_history_settle
+                .is_some_and(|deadline| now >= deadline)
+            {
+                sess.pending_history_settle = None;
+                let browser_loading = sess.browser.as_ref().is_some_and(|b| b.is_loading() != 0);
+                if !browser_loading && sess.pending_url.is_none() && sess.requested_url.is_none() {
+                    sess.loading = false;
+                    out.push(id.clone());
+                }
+            }
+        }
+        out
+    };
+    for id in history_settles {
+        emit_settled_navigated_if_idle(shared, &id);
+    }
+
+    // 0c. Retire completed or timed-out non-blocking `ClearSession` tasks.
+    let (completed_clears, finished_clears): (Vec<String>, Vec<PendingClearSession>) = {
+        let Ok(mut s) = shared.lock() else {
+            return;
+        };
+        let mut out = Vec::new();
+        let mut finished = Vec::new();
+        let old = std::mem::take(&mut s.pending_clears);
+        for c in old {
+            if c.done.load(Ordering::Acquire) || now >= c.deadline {
+                if !out.contains(&c.preview_id) {
+                    out.push(c.preview_id.clone());
+                }
+                finished.push(c);
+            } else {
+                s.pending_clears.push(c);
+            }
+        }
+        out.retain(|id| !s.pending_clears.iter().any(|c| &c.preview_id == id));
+        (out, finished)
+    };
+    // Drop `Registration` handles outside `shared.lock()`.
+    drop(finished_clears);
+    for id in completed_clears {
+        let deferred = shared.lock().ok().and_then(|mut s| {
+            let sess = s.sessions.get_mut(&id)?;
+            let browser = sess.browser.clone()?;
+            if let Some(url) = sess.pending_url.take() {
+                sess.pending_reload = false;
+                Some((browser, Some(url)))
+            } else if sess.pending_reload {
+                sess.pending_reload = false;
+                Some((browser, None))
+            } else {
+                None
+            }
+        });
+        match deferred {
+            Some((browser, Some(url))) => {
+                if let Some(frame) = browser.main_frame() {
+                    frame.load_url(Some(&cef::CefString::from(url.as_str())));
+                } else {
+                    if let Ok(mut s) = shared.lock()
+                        && let Some(sess) = s.sessions.get_mut(&id)
+                    {
+                        sess.loading = false;
+                        sess.requested_url = None;
+                        let cur = sess.url.clone();
+                        sess.update_main_is_localhost(&cur);
+                    }
+                    emit_settled_navigated_if_idle(shared, &id);
+                }
+            }
+            Some((browser, None)) => {
+                browser.reload_ignore_cache();
+            }
+            None => {
+                emit_settled_navigated_if_idle(shared, &id);
+            }
         }
     }
 
@@ -163,12 +286,13 @@ pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
         }
     }
 
-    // 2. Settle deferred Click actions once navigation settles or grace window expires.
-    let ready_clicks: Vec<String> = {
+    // 2. Settle deferred Click actions and expire timed-out pending DOM actions.
+    let (ready_clicks, expired_dom): (Vec<String>, Vec<String>) = {
         let Ok(mut s) = shared.lock() else {
             return;
         };
-        let mut out = Vec::new();
+        let mut ready = Vec::new();
+        let mut expired = Vec::new();
         let loading_map: HashMap<String, bool> = s
             .sessions
             .iter()
@@ -188,13 +312,15 @@ pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
                     now >= click.settled_deadline
                 };
                 if done {
-                    out.push(req_id.clone());
+                    ready.push(req_id.clone());
                 }
+            } else if now >= entry.deadline {
+                expired.push(req_id.clone());
             }
         }
-        out
+        (ready, expired)
     };
-    if !ready_clicks.is_empty()
+    if (!ready_clicks.is_empty() || !expired_dom.is_empty())
         && let Ok(mut s) = shared.lock()
     {
         for req_id in ready_clicks {
@@ -205,6 +331,17 @@ pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
                     ok: entry.ok,
                     data: entry.data,
                     error: entry.error,
+                });
+            }
+        }
+        for req_id in expired_dom {
+            if let Some(entry) = s.pending_dom.remove(&req_id) {
+                s.emit(BrowserEngineEvent::DomActionResult {
+                    request_id: req_id,
+                    preview_id: entry.preview_id,
+                    ok: false,
+                    data: None,
+                    error: Some("DOM action timed out".to_string()),
                 });
             }
         }
@@ -234,7 +371,6 @@ pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
                 continue;
             }
 
-            let mut last_probe_err: Option<String> = None;
             if let Some(ref pid) = w.probe_id
                 && let Some((ok, data, err)) = s.wait_probe_results.remove(pid)
             {
@@ -250,7 +386,9 @@ pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
                     });
                     continue;
                 }
-                last_probe_err = err;
+                if err.is_some() {
+                    w.last_error = err;
+                }
             }
 
             if now >= w.deadline {
@@ -262,7 +400,8 @@ pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
                     preview_id: w.preview_id,
                     ok: false,
                     data: None,
-                    error: last_probe_err
+                    error: w
+                        .last_error
                         .or_else(|| Some("Timed out waiting for condition".to_string())),
                 });
                 continue;
@@ -303,6 +442,7 @@ pub(crate) fn tick_pending_work(shared: &Arc<Mutex<SharedState>>) {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     use selt_shared::web_preview::WebPreviewViewport;
@@ -317,12 +457,19 @@ mod tests {
             root_cache_dir: PathBuf::from("/tmp/selt-test"),
             fallback_frames_dir: PathBuf::from("/tmp/selt-test-frames"),
             sessions: HashMap::new(),
-            ephemeral_contexts: HashMap::new(),
-            persistent_contexts: HashMap::new(),
+            shared_context: None,
+            private_contexts: HashMap::new(),
             pending_dom: HashMap::new(),
             pending_waits: Vec::new(),
             wait_probe_seq: 0,
             wait_probe_results: HashMap::new(),
+            pending_clears: Vec::new(),
+            pending_stale_closes: Vec::new(),
+            retired_contexts: Vec::new(),
+            open_browsers: Arc::new(AtomicUsize::new(0)),
+            pending_browser_creations: Arc::new(AtomicUsize::new(0)),
+            pending_popups: HashMap::new(),
+            popup_seq: 0,
             last_input_at: now - idle_for,
             last_paint_at: now - idle_for,
             last_activity_at: now - idle_for,
@@ -364,6 +511,7 @@ mod tests {
             next_probe: now + Duration::from_millis(12),
             probe_id: None,
             probe_sent_at: None,
+            last_error: None,
         });
         assert_eq!(next_pump_wait(&state, now), Duration::from_millis(12));
 
@@ -373,6 +521,11 @@ mod tests {
         sess.loading = false;
         state.sessions.insert("p1".to_string(), sess);
         assert_eq!(next_pump_wait(&state, now), PUMP_ACTIVE_INTERVAL);
+
+        // Closed session is ignored by `next_pump_wait`.
+        state.sessions.get_mut("p1").unwrap().closed = true;
+        assert_eq!(next_pump_wait(&state, now), PUMP_NO_SESSION_IDLE_INTERVAL);
+        state.sessions.get_mut("p1").unwrap().closed = false;
 
         // Dirty frame throttled by FRAME_MIN_INTERVAL clamps wait to remaining flush window.
         if let Some(s) = state.sessions.get_mut("p1") {

@@ -352,7 +352,6 @@ impl AppState {
                     self.close_right_pane_completely();
                 }
             }
-            self.status_message = Some(format!("Timeline #{seq}: {label}"));
         }
     }
 
@@ -361,7 +360,10 @@ impl AppState {
             return;
         };
         let Some(content) = ev.snapshot_content else {
-            self.status_message = Some(format!("Timeline #{seq} has no file snapshot"));
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                format!("Timeline #{seq} has no file snapshot"),
+            );
             return;
         };
         let rel_path = match &ev.kind {
@@ -379,7 +381,6 @@ impl AppState {
         self.set_right_pane(RightPane::Editor);
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
-        self.status_message = Some(format!("Opened read-only snapshot #{seq} for {rel_path}"));
     }
 
     pub(crate) fn restore_timeline_moment(&mut self, terminal_id: &str, seq: u64) {
@@ -402,7 +403,7 @@ impl AppState {
         let lease = match self.leases.acquire(&root, "timeline-restore") {
             Ok(l) => l,
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
                 return;
             }
         };
@@ -431,22 +432,17 @@ impl AppState {
                 self.editor.apply_disk_change(&rel_path, &content);
                 self.refresh_tree();
                 self.refresh_review_hunks();
-                let msg = format!("Restored {rel_path} to timeline #{seq}");
-                self.push_success_toast(msg.clone());
-                self.status_message = Some(msg);
+                self.push_success_toast(format!("Restored {rel_path} to timeline #{seq}"));
             }
-            Err(err) => self.status_message = Some(format!("Restore failed: {err}")),
+            Err(err) => self.push_toast(
+                crate::notifications::ToastTone::Error,
+                format!("Restore failed: {err}"),
+            ),
         }
     }
 
     pub(crate) fn fork_worldline_at_timeline_dot(&mut self, terminal_id: &str, seq: u64) {
         self.timeline_ui.selected_seq = Some(seq);
-        let state_tag = self
-            .timeline
-            .event_by_seq(terminal_id, seq)
-            .and_then(|e| e.state_id.as_deref())
-            .map(|s| format!(" (#{})", &s[..s.len().min(8)]))
-            .unwrap_or_default();
 
         // Reconstruct file contents at timeline `#seq` from baselines + snapshots up to `#seq`.
         let mut moment_files: std::collections::BTreeMap<String, Option<String>> =
@@ -501,12 +497,6 @@ impl AppState {
                 }
             }
             let _ = self.worldlines.refresh_comparison(&new_cmp.id);
-        }
-
-        if let Some(msg) = self.status_message.as_mut()
-            && msg.starts_with("Forked worldline")
-        {
-            msg.push_str(&format!(" from timeline #{seq}{state_tag}"));
         }
     }
 

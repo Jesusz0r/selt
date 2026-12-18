@@ -88,10 +88,28 @@ const EXTERNAL_CLI_SPECS: &[(&str, &str, &str, &str)] = &[
     ("muse", "Muse", "muse", "Muse Code TUI"),
 ];
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn find_binary_in_dirs(binary: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in dirs {
         let candidate = dir.join(binary);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -650,16 +668,36 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let fake_bin = dir.join("custom-cli");
-        std::fs::write(&fake_bin, "#!/bin/sh\n").expect("write fake bin");
+        let dir_nonexec = dir.join("nonexec");
+        let dir_exec = dir.join("exec");
+        std::fs::create_dir_all(&dir_nonexec).expect("create nonexec dir");
+        std::fs::create_dir_all(&dir_exec).expect("create exec dir");
+        let nonexec_bin = dir_nonexec.join("custom-cli");
+        let exec_bin = dir_exec.join("custom-cli");
+        std::fs::write(&nonexec_bin, "#!/bin/sh\n").expect("write nonexec bin");
+        std::fs::write(&exec_bin, "#!/bin/sh\n").expect("write exec bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&nonexec_bin, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+            assert_eq!(
+                find_binary_in_dirs("custom-cli", std::slice::from_ref(&dir_nonexec)),
+                None
+            );
+        }
 
         assert_eq!(
-            find_binary_in_dirs("custom-cli", &[PathBuf::from("/nonexistent"), dir.clone()]),
-            Some(fake_bin)
+            find_binary_in_dirs(
+                "custom-cli",
+                &[PathBuf::from("/nonexistent"), dir_nonexec, dir_exec.clone()]
+            ),
+            Some(exec_bin)
         );
         assert_eq!(
-            find_binary_in_dirs("missing-cli", std::slice::from_ref(&dir)),
+            find_binary_in_dirs("missing-cli", std::slice::from_ref(&dir_exec)),
             None
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -21,7 +21,12 @@ use selt_runtime::external_cli::session::{
 };
 use selt_runtime::roster::RosterTerminalType;
 use selt_runtime::terminal::{
-    available_shells, default_shell, external_cli_options, resolve_external_cli,
+    ExternalCliOption, available_shells, default_shell, external_cli_options, resolve_external_cli,
+};
+use selt_shared::session_meta::{
+    SessionMeta, derive_session_name_from_prompt, normalize_session_name,
+    read_first_user_prompt_from_bundle, read_session_meta, session_bundle_dir_from_file,
+    write_session_meta,
 };
 use selt_terminal::links::{TerminalLinkTarget, is_allowed_preview_url};
 use selt_terminal::state::{TerminalLayout, TerminalTabKind};
@@ -35,8 +40,7 @@ pub(crate) enum TerminalChoiceKind {
     ExternalCli {
         id: &'static str,
         label: &'static str,
-        binary: &'static str,
-        resolved_path: Option<String>,
+        resolved_path: String,
     },
     Shell {
         name: String,
@@ -62,6 +66,10 @@ pub(crate) struct TerminalChooserState {
 
 impl TerminalChooserState {
     pub(crate) fn open(&mut self) {
+        self.open_with_clis(external_cli_options());
+    }
+
+    pub(crate) fn open_with_clis(&mut self, clis: Vec<ExternalCliOption>) {
         let mut items = Vec::new();
         items.push(TerminalChoice {
             key: "agent".to_string(),
@@ -70,18 +78,19 @@ impl TerminalChooserState {
             badge: "agent",
             kind: TerminalChoiceKind::CoreAgent,
         });
-        for cli in external_cli_options() {
-            let installed = cli.resolved_path.is_some();
+        for cli in clis {
+            let Some(resolved_path) = cli.resolved_path.filter(|p| !p.trim().is_empty()) else {
+                continue;
+            };
             items.push(TerminalChoice {
                 key: format!("cli-{}", cli.id),
                 label: cli.label.to_string(),
                 description: cli.description.to_string(),
-                badge: if installed { "cli" } else { "not found" },
+                badge: "cli",
                 kind: TerminalChoiceKind::ExternalCli {
                     id: cli.id,
                     label: cli.label,
-                    binary: cli.binary,
-                    resolved_path: cli.resolved_path,
+                    resolved_path,
                 },
             });
         }
@@ -139,31 +148,26 @@ pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoic
         TerminalChoiceKind::ExternalCli {
             id,
             label,
-            binary,
             resolved_path,
         } => {
-            let Some(path) = resolved_path.or_else(|| resolve_external_cli(binary)) else {
-                state.status_message = Some(format!(
-                    "{label} ({binary}) is not installed — not found in PATH"
-                ));
-                return;
-            };
             let cwd = state.default_terminal_cwd();
-            spawn_external_cli_tab(state, cwd, id, label, path, None, true);
+            let _ = spawn_external_cli_tab(state, cwd, id, label, resolved_path, None, true);
         }
-        TerminalChoiceKind::Shell { name, path } => {
+        TerminalChoiceKind::Shell { name: _, path } => {
             let cwd = state.default_terminal_cwd();
             let env = state.shell_hook_and_cli_env();
             match state.terminals.spawn_shell_path_with_env(cwd, path, env) {
-                Ok(term_id) => {
+                Ok(_term_id) => {
                     state.show_terminal = true;
                     state.active_pane = ActivePane::Terminal;
-                    state.terminal_fullscreen = false;
-                    state.status_message = Some(format!("Opened {name} · {term_id}"));
+                    state.set_terminal_fullscreen(false);
                     save_active_roster(state);
                 }
                 Err(err) => {
-                    state.status_message = Some(format!("Terminal failed: {err}"));
+                    state.push_toast(
+                        crate::notifications::ToastTone::Error,
+                        format!("Terminal failed: {err}"),
+                    );
                 }
             }
         }
@@ -178,10 +182,35 @@ pub(crate) fn active_roster_key(state: &AppState) -> String {
         .unwrap_or_else(|| crate::unsaved::GENERAL_WORKSPACE_KEY.to_string())
 }
 
+pub(crate) fn save_roster_for_project(state: &AppState, project_key: &str) {
+    let entries = state.terminals.to_roster_entries_for_project(project_key);
+    let _ = state.roster.save(project_key, &entries);
+}
+
 pub(crate) fn save_active_roster(state: &AppState) {
     let key = active_roster_key(state);
-    let entries = state.terminals.to_roster_entries();
-    let _ = state.roster.save(&key, &entries);
+    save_roster_for_project(state, &key);
+}
+
+fn persist_agent_session_meta(
+    bg_wake_present: bool,
+    session_file: Option<&Path>,
+    name: String,
+    custom: bool,
+) {
+    let Some(bundle_dir) = session_file.and_then(session_bundle_dir_from_file) else {
+        return;
+    };
+    let meta = SessionMeta { name, custom };
+    if bg_wake_present {
+        let _ = std::thread::Builder::new()
+            .name("selt-session-meta".into())
+            .spawn(move || {
+                let _ = write_session_meta(&bundle_dir, &meta);
+            });
+    } else {
+        let _ = write_session_meta(&bundle_dir, &meta);
+    }
 }
 
 pub(crate) fn restore_active_roster(state: &mut AppState) {
@@ -204,12 +233,30 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
             .unwrap_or_else(|| fallback_cwd.clone());
         match entry.kind {
             RosterTerminalType::Agent => {
-                state.spawn_core_agent_with_resume(
+                let explicit_title = entry.custom_title.then(|| entry.title.clone()).flatten();
+                let fallback_roster_title =
+                    (!entry.custom_title).then(|| entry.title.clone()).flatten();
+                if let Ok((term_id, _)) = state.spawn_core_agent_configured(
                     Some(cwd),
+                    None,
+                    None,
                     entry.session_id,
                     entry.session_file.map(PathBuf::from),
+                    None,
+                    None,
+                    None,
+                    None,
+                    explicit_title,
+                    true,
                     false,
-                );
+                ) && let Some(saved_title) = fallback_roster_title
+                    && !saved_title.starts_with("Session ")
+                    && let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == term_id)
+                    && !tab.custom_title
+                    && tab.title.starts_with("Session ")
+                {
+                    tab.title = saved_title;
+                }
             }
             RosterTerminalType::Shell => {
                 if let Some(cli_id) = entry.cli.as_deref() {
@@ -218,8 +265,7 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
                             .resolved_path
                             .clone()
                             .or_else(|| resolve_external_cli(spec.binary))
-                    {
-                        spawn_external_cli_tab(
+                        && let Some(term_id) = spawn_external_cli_tab(
                             state,
                             cwd,
                             spec.id,
@@ -227,7 +273,12 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
                             path,
                             entry.cli_session.or(entry.session_id),
                             false,
-                        );
+                        )
+                        && let Some(saved_title) = entry.title
+                        && let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == term_id)
+                    {
+                        tab.title = saved_title;
+                        tab.custom_title = entry.custom_title;
                     }
                     continue;
                 }
@@ -236,11 +287,16 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
                     .filter(|s| std::path::Path::new(s).is_file())
                     .unwrap_or_else(default_shell);
                 let extra_env = state.shell_hook_and_cli_env();
-                if state
+                if let Ok(term_id) = state
                     .terminals
                     .spawn_shell_path_with_env(cwd, shell_path, extra_env)
-                    .is_ok()
                 {
+                    if let Some(saved_title) = entry.title
+                        && let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == term_id)
+                    {
+                        tab.title = saved_title;
+                        tab.custom_title = entry.custom_title;
+                    }
                     state.show_terminal = true;
                 }
             }
@@ -269,12 +325,18 @@ pub(crate) fn open_terminal_link(state: &mut AppState, target: TerminalLinkTarge
                 return;
             }
             if tx.open_url(&url).is_err() {
-                state.status_message = Some(format!("Blocked external URL: {url}"));
+                state.push_toast(
+                    crate::notifications::ToastTone::Warning,
+                    format!("Blocked external URL: {url}"),
+                );
             }
         }
         TerminalLinkTarget::File { path, line, column } => {
             let Some(root) = state.active_root() else {
-                state.status_message = Some("Open a project folder to open file links".to_string());
+                state.push_toast(
+                    crate::notifications::ToastTone::Warning,
+                    "Open a project folder to open file links",
+                );
                 return;
             };
             let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
@@ -290,7 +352,10 @@ pub(crate) fn open_terminal_link(state: &mut AppState, target: TerminalLinkTarge
                 .strip_prefix(&canon_root)
                 .or_else(|_| canon_file.strip_prefix(&root))
             else {
-                state.status_message = Some(format!("Link outside active project: {path}"));
+                state.push_toast(
+                    crate::notifications::ToastTone::Warning,
+                    format!("Link outside active project: {path}"),
+                );
                 return;
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -328,13 +393,14 @@ fn spawn_external_cli_tab(
     program: String,
     session_id: Option<String>,
     announce: bool,
-) {
+) -> Option<String> {
     let args = ExternalCli::from_id(cli_id)
         .map(|cli| external_cli_resume_args(cli, session_id.as_deref()))
         .unwrap_or_default();
-    let _ = spawn_external_cli_tab_with_args(
+    spawn_external_cli_tab_with_args(
         state, cwd, None, cli_id, label, program, args, session_id, None, true, announce,
-    );
+    )
+    .ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,6 +454,7 @@ fn spawn_external_cli_tab_with_args(
                 tab.project_key = target_proj_key;
                 if let Some(title) = title_override.filter(|t| !t.trim().is_empty()) {
                     tab.title = title.trim().to_string();
+                    tab.custom_title = true;
                 }
             }
             if !effective_focus && (!is_active_project || prev_active.is_some()) {
@@ -399,10 +466,9 @@ fn spawn_external_cli_tab_with_args(
             if announce {
                 if effective_focus {
                     state.active_pane = ActivePane::Terminal;
-                    state.terminal_fullscreen = false;
+                    state.set_terminal_fullscreen(false);
                 }
                 if is_active_project {
-                    state.status_message = Some(format!("Opened {label} · {term_id}"));
                     save_active_roster(state);
                 } else {
                     state.push_toast(
@@ -418,7 +484,10 @@ fn spawn_external_cli_tab_with_args(
                 srv.revoke(&next_id);
             }
             if announce && is_active_project {
-                state.status_message = Some(format!("{label} failed: {err}"));
+                state.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("{label} failed: {err}"),
+                );
             }
             Err(err.to_string())
         }
@@ -612,38 +681,12 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mu
         }
         Key::Enter => {
             if let Some(choice) = state.terminal_chooser.selected_item() {
-                if matches!(
-                    choice.kind,
-                    TerminalChoiceKind::ExternalCli {
-                        resolved_path: None,
-                        ..
-                    }
-                ) {
-                    state.status_message = Some(format!(
-                        "{} is not installed — not found in PATH",
-                        choice.label
-                    ));
-                    return true;
-                }
                 launch_terminal_choice(state, choice);
                 state.focus_terminal_if_visible(tx);
             }
         }
         Key::Text(s) if s == " " => {
             if let Some(choice) = state.terminal_chooser.selected_item() {
-                if matches!(
-                    choice.kind,
-                    TerminalChoiceKind::ExternalCli {
-                        resolved_path: None,
-                        ..
-                    }
-                ) {
-                    state.status_message = Some(format!(
-                        "{} is not installed — not found in PATH",
-                        choice.label
-                    ));
-                    return true;
-                }
                 launch_terminal_choice(state, choice);
                 state.focus_terminal_if_visible(tx);
             }
@@ -655,14 +698,6 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mu
 
 fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El {
     let is_agent = matches!(choice.kind, TerminalChoiceKind::CoreAgent);
-    let is_missing_cli = matches!(
-        choice.kind,
-        TerminalChoiceKind::ExternalCli {
-            resolved_path: None,
-            ..
-        }
-    );
-    let label_color = if is_missing_cli { p.text_dim } else { p.text };
     let badge_bg = if is_agent {
         p.accent.alpha(0.16)
     } else {
@@ -671,12 +706,12 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
     let badge_fg = if is_agent { p.accent } else { p.text_dim };
     let owned = choice.clone();
 
-    let mut item = row()
+    row()
         .key(format!("terminal-chooser-item-{}", choice.key))
         .role("menuitem")
         .label(choice.label.clone())
         .checked(is_selected)
-        .focusable(!is_missing_cli)
+        .focusable(true)
         .w_full()
         .h(46.0)
         .px(space::S2)
@@ -684,61 +719,59 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
         .justify_between()
         .gap(space::S2)
         .radius(radius::SM)
-        .fill(if is_selected && !is_missing_cli {
+        .cursor(Cursor::Pointer)
+        .fill(if is_selected {
             p.bg_raised
         } else {
             Color::TRANSPARENT
         })
+        .hover(p.bg_hover)
         .border(
             1.0,
-            if is_selected && !is_missing_cli {
+            if is_selected {
                 p.accent
             } else {
                 Color::TRANSPARENT
             },
-        );
-    if !is_missing_cli {
-        item = item.cursor(Cursor::Pointer).hover(p.bg_hover).on_press(
-            move |s: &mut AppState, tx: &mut Tx| {
-                launch_terminal_choice(s, owned.clone());
-                s.focus_terminal_if_visible(tx);
-            },
-        );
-    }
-    item.child(
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(
-                text(choice.label.clone())
-                    .font(TextStyle::new(12.5, 600.0))
-                    .color(label_color)
-                    .truncate()
-                    .a11y_hidden(),
-            )
-            .child(
-                text(choice.description.clone())
-                    .font(TextStyle::new(11.0, 400.0))
-                    .color(p.text_dim)
-                    .truncate()
-                    .a11y_hidden(),
-            ),
-    )
-    .child(
-        el().h(20.0)
-            .px(7.0)
-            .center()
-            .radius(radius::SM)
-            .fill(badge_bg)
-            .border(1.0, if is_agent { p.accent } else { p.border })
-            .child(
-                text(choice.badge)
-                    .font(TextStyle::new(10.5, 500.0).mono())
-                    .color(badge_fg)
-                    .a11y_hidden(),
-            ),
-    )
+        )
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            launch_terminal_choice(s, owned.clone());
+            s.focus_terminal_if_visible(tx);
+        })
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(choice.label.clone())
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(p.text)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(choice.description.clone())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(p.text_dim)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            el().h(20.0)
+                .px(7.0)
+                .center()
+                .radius(radius::SM)
+                .fill(badge_bg)
+                .border(1.0, if is_agent { p.accent } else { p.border })
+                .child(
+                    text(choice.badge)
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(badge_fg)
+                        .a11y_hidden(),
+                ),
+        )
 }
 
 pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
@@ -971,9 +1004,43 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == tid) {
             tab.title = format!("Candidate {}", label.as_str());
+            tab.custom_title = true;
         }
         self.show_terminal = true;
         Ok(tid)
+    }
+
+    pub(crate) fn begin_terminal_tab_rename(&mut self, idx: usize, tx: &mut Tx) {
+        self.active_pane = ActivePane::Terminal;
+        self.context_menu = None;
+        if self.terminals.start_tab_rename(idx) {
+            tx.focus("terminal-tab-rename-input", false);
+        }
+    }
+
+    pub(crate) fn commit_terminal_tab_rename(&mut self, tx: &mut Tx) {
+        if let Some((idx, new_name)) = self.terminals.commit_tab_rename()
+            && let Some(tab) = self.terminals.tabs.get(idx)
+        {
+            let proj_key = tab.project_key.clone();
+            let session_file = match &tab.kind {
+                TerminalTabKind::Agent { session_file, .. } => session_file.clone(),
+                _ => None,
+            };
+            save_roster_for_project(self, &proj_key);
+            persist_agent_session_meta(
+                self.bg_wake.is_some(),
+                session_file.as_deref(),
+                new_name,
+                true,
+            );
+        }
+        self.focus_terminal_if_visible(tx);
+    }
+
+    pub(crate) fn cancel_terminal_tab_rename(&mut self, tx: &mut Tx) {
+        self.terminals.cancel_tab_rename();
+        self.focus_terminal_if_visible(tx);
     }
 
     pub(crate) fn spawn_core_agent_with_resume(
@@ -1038,7 +1105,7 @@ impl AppState {
         let Some(bin) = resolve_core_agent_bin() else {
             let err = "Could not locate selt-agent binary (build selt-agent or set SELT_CORE_BIN)"
                 .to_string();
-            self.status_message = Some(err.clone());
+            self.push_toast(crate::notifications::ToastTone::Error, err.clone());
             return Err(err);
         };
         self.spawn_core_agent_with_bin(
@@ -1114,6 +1181,11 @@ impl AppState {
             ),
         ];
         extra_env.extend(self.cli_env_vars_for_project(&proj_key));
+        let explicit_name = title_override.as_deref().and_then(normalize_session_name);
+        if let Some(ref name) = explicit_name {
+            extra_env.push(("SELT_SESSION_TITLE".to_string(), name.clone()));
+        }
+        let initial_prompt_for_title = initial_prompt.clone();
         if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
             extra_env.push(("SELT_INITIAL_PROMPT".to_string(), prompt));
         }
@@ -1196,12 +1268,59 @@ impl AppState {
                     let _ = selt_runtime::session_retention::SessionRetentionOwner::new(root)
                         .acquire_claim(&session_id, &term_id);
                 }
+                let bundle_dir = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == term_id)
+                    .and_then(|tab| match &tab.kind {
+                        TerminalTabKind::Agent { session_file, .. } => session_file
+                            .as_deref()
+                            .and_then(session_bundle_dir_from_file),
+                        _ => None,
+                    });
+                let (resolved_title, resolved_custom) = if let Some(ref name) = explicit_name {
+                    let sfile = self
+                        .terminals
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == term_id)
+                        .and_then(|tab| match &tab.kind {
+                            TerminalTabKind::Agent { session_file, .. } => session_file.clone(),
+                            _ => None,
+                        });
+                    persist_agent_session_meta(
+                        self.bg_wake.is_some(),
+                        sfile.as_deref(),
+                        name.clone(),
+                        true,
+                    );
+                    (name.clone(), true)
+                } else if let Some(meta) = bundle_dir.as_deref().and_then(read_session_meta) {
+                    (meta.name, meta.custom)
+                } else if resuming
+                    && let Some(derived) = bundle_dir
+                        .as_deref()
+                        .and_then(read_first_user_prompt_from_bundle)
+                        .and_then(|p| derive_session_name_from_prompt(&p))
+                {
+                    (derived, false)
+                } else if let Some(derived) = initial_prompt_for_title
+                    .as_deref()
+                    .and_then(derive_session_name_from_prompt)
+                {
+                    (derived, false)
+                } else {
+                    (
+                        self.terminals
+                            .next_default_session_title(&proj_key, Some(&term_id)),
+                        false,
+                    )
+                };
                 if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == term_id) {
                     tab.project_key = proj_key;
-                    if let Some(title) = title_override.as_deref().filter(|t| !t.trim().is_empty())
-                    {
-                        tab.title = title.trim().to_string();
-                    }
+                    tab.title = resolved_title;
+                    tab.custom_title = resolved_custom;
                 }
                 if !effective_focus && (!is_active_project || prev_active.is_some()) {
                     self.terminals.active = prev_active;
@@ -1210,7 +1329,7 @@ impl AppState {
                     self.show_terminal = true;
                     if effective_focus {
                         self.active_pane = ActivePane::Terminal;
-                        self.terminal_fullscreen = false;
+                        self.set_terminal_fullscreen(false);
                     }
                     if persist_roster {
                         save_active_roster(self);
@@ -1229,7 +1348,7 @@ impl AppState {
             Err(err) => {
                 let msg = format!("Agent failed: {err}");
                 if is_active_project {
-                    self.status_message = Some(msg.clone());
+                    self.push_toast(crate::notifications::ToastTone::Error, msg.clone());
                 }
                 Err(msg)
             }

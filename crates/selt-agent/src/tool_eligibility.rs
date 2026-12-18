@@ -25,10 +25,24 @@ pub fn session_omits_tool(name: &str, scope: SessionToolScope) -> bool {
         && matches!(name, "spawn_subagent" | "handoff" | "schedule" | "secret")
 }
 
+/// True when the host environment exposes the backing runtime/binary for `name`.
+pub fn is_host_tool_available(name: &str) -> bool {
+    match name {
+        "preview" | "handoff" | "schedule" | "secret" => {
+            crate::tools::preview::is_preview_available()
+        }
+        "browser" => crate::tools::browser::is_browser_available(),
+        "desktop" => crate::tools::desktop::is_desktop_available(),
+        _ => true,
+    }
+}
+
 /// Process-stable omissions including `read_only` subagent schema filtering (omits refused
 /// write/shell/UI/network tools from declared schemas so read-only runs save schema tokens).
 pub fn session_omits_tool_for_mode(name: &str, scope: SessionToolScope, read_only: bool) -> bool {
-    session_omits_tool(name, scope) || (read_only && read_only_rejects_tool(name))
+    session_omits_tool(name, scope)
+        || (read_only && read_only_rejects_tool(name))
+        || !is_host_tool_available(name)
 }
 
 /// True when a `/plan` turn must refuse executing `name` without changing declared schemas.

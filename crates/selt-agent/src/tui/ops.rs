@@ -15,6 +15,10 @@ use selt_shared::permissions::{
     normalize_bash_prefix_rule, normalize_mcp_rule, normalize_preview_origin_rule,
     normalize_project_permission_rules,
 };
+use selt_shared::session_meta::{
+    SessionMeta, derive_session_name_from_prompt, normalize_session_name, read_session_meta,
+    write_session_meta,
+};
 use serde_json::Value;
 
 use crate::auth::AuthStore;
@@ -176,6 +180,79 @@ pub fn persist_route_settings(
         effort: effort.as_str().to_string(),
         model: model_ref,
     })
+}
+
+/// Load a persisted session title from an explicit startup env override or
+/// `<bundle_dir>/meta.json`, or derive one from the first replayed user message
+/// for legacy sessions lacking `meta.json`.
+pub fn load_session_title_into_app(
+    app: &mut TuiApp,
+    bundle: &SessionBundle,
+    explicit_title: Option<&str>,
+) -> Option<(String, bool)> {
+    if let Some(name) = explicit_title.and_then(normalize_session_name) {
+        app.session_title = Some(name.clone());
+        app.session_title_custom = true;
+        let _ = write_session_meta(
+            bundle.bundle_dir(),
+            &SessionMeta {
+                name: name.clone(),
+                custom: true,
+            },
+        );
+        return Some((name, true));
+    }
+    if let Some(meta) = read_session_meta(bundle.bundle_dir()) {
+        app.session_title = Some(meta.name.clone());
+        app.session_title_custom = meta.custom;
+        return Some((meta.name, meta.custom));
+    }
+    let first_user = app.entries.iter().find_map(|entry| match entry {
+        TranscriptEntry::User { text } => Some(text.as_str()),
+        _ => None,
+    })?;
+    let name = derive_session_name_from_prompt(first_user)?;
+    app.session_title = Some(name.clone());
+    app.session_title_custom = false;
+    let _ = write_session_meta(
+        bundle.bundle_dir(),
+        &SessionMeta {
+            name: name.clone(),
+            custom: false,
+        },
+    );
+    Some((name, false))
+}
+
+/// Automatically name an untitled session from its first user prompt without
+/// overwriting a custom title set either in-TUI or concurrently from the UI.
+pub fn maybe_auto_title_session(
+    app: &mut TuiApp,
+    bundle: &SessionBundle,
+    sidecar: &crate::sidecar::SidecarWriter,
+    raw_prompt: &str,
+) {
+    if app.session_title_custom || app.session_title.is_some() {
+        return;
+    }
+    if let Some(meta) = read_session_meta(bundle.bundle_dir()) {
+        app.session_title = Some(meta.name);
+        app.session_title_custom = meta.custom;
+        return;
+    }
+    let Some(name) = derive_session_name_from_prompt(raw_prompt) else {
+        return;
+    };
+    app.session_title = Some(name.clone());
+    app.session_title_custom = false;
+    let _ = write_session_meta(
+        bundle.bundle_dir(),
+        &SessionMeta {
+            name: name.clone(),
+            custom: false,
+        },
+    );
+    sidecar.emit_session_title(&name, false);
 }
 
 fn push_replay_text(app: &mut TuiApp, role: &MessageRole, text: &str) {
@@ -555,7 +632,7 @@ pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> 
         .stderr(Stdio::piped())
         .env_clear();
     for (k, v) in std::env::vars() {
-        if !k.starts_with("PI_") {
+        if !crate::tools::is_stripped_child_env_key(&k) {
             builder.env(k, v);
         }
     }

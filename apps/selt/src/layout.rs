@@ -6,7 +6,7 @@ use selt_runtime::app_update::{AppUpdateErrorPhase, AppUpdateState};
 use selt_runtime::verify::VerifyState;
 use selt_terminal::state::TerminalTabKind;
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{ActivePane, AppState, RightPane};
 use crate::theme::SeltPalette;
 
 pub(crate) fn explorer_divider(p: SeltPalette) -> El {
@@ -217,7 +217,7 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
             "Exit Fullscreen",
             "Exit terminal fullscreen",
             p,
-            |s, _| s.terminal_fullscreen = false,
+            |s, _| s.set_terminal_fullscreen(false),
         ));
     } else if !state.show_terminal {
         left = left.child(restore_btn(
@@ -337,57 +337,6 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
         );
     }
 
-    if let Some(msg) = state
-        .status_message
-        .as_deref()
-        .filter(|m| !m.trim().is_empty())
-    {
-        let lower = msg.to_ascii_lowercase();
-        let msg_color = if lower.contains("failed")
-            || lower.contains("error")
-            || lower.contains("invalid")
-            || lower.contains("not found")
-            || lower.contains("corrupt")
-            || lower.contains("denied")
-            || lower.contains("conflict")
-        {
-            p.red
-        } else if lower.contains("confirm")
-            || lower.contains("warning")
-            || lower.contains("mine-protected")
-            || lower.contains("no ")
-        {
-            p.yellow
-        } else {
-            p.text_dim
-        };
-        left = left.child(
-            row()
-                .key("status-message")
-                .role("status")
-                .label(msg.to_string())
-                .grow(1.0)
-                .min_w(0.0)
-                .clip_x()
-                .h(18.0)
-                .px(6.0)
-                .center_y()
-                .radius(4.0)
-                .cursor(Cursor::Pointer)
-                .hover(p.bg_raised)
-                .on_press(|s: &mut AppState| s.status_message = None)
-                .child(
-                    text(msg.to_string())
-                        .font(mono)
-                        .color(msg_color)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .a11y_hidden(),
-                ),
-        );
-    }
-
     let usage_line = active_tab
         .filter(|t| matches!(t.kind, TerminalTabKind::Agent { .. }))
         .and_then(|t| state.terminals.activity.activity_for(&t.id))
@@ -404,6 +353,44 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
         .center_y()
         .gap(10.0)
         .child(left);
+
+    if !state.terminal_fullscreen
+        && state.right_pane == RightPane::Preview
+        && let Some(session) = state.previews.active_session()
+    {
+        let (vw, vh) = state
+            .previews
+            .logical_viewport_size(&session.state.preview_id);
+        let zoom = state.previews.zoom_percent(&session.state.preview_id);
+        let label = format!("{} {vw}×{vh} · {zoom}%", session.state.viewport.label());
+        let mut preview_status = row()
+            .key("status-preview-info")
+            .shrink_by(0.0)
+            .center_y()
+            .gap(5.0);
+        if session.state.private {
+            preview_status = preview_status.child(
+                el().key("status-preview-private")
+                    .h(16.0)
+                    .px(5.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(p.accent.alpha(0.14))
+                    .border(1.0, p.accent.alpha(0.4))
+                    .child(
+                        text("Private")
+                            .font(TextStyle::new(9.5, 600.0))
+                            .color(p.accent),
+                    ),
+            );
+        }
+        preview_status = preview_status.child(text(label).font(mono).color(if zoom != 100 {
+            p.accent
+        } else {
+            p.text_dim
+        }));
+        bar = bar.child(preview_status);
+    }
 
     if let Some(usage) = usage_line {
         bar = bar.child(

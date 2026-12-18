@@ -327,17 +327,35 @@ pub fn build_browser_cli_args(req: &BrowserRequest, session: &str) -> Vec<String
     args
 }
 
-fn resolve_binary(env_var: &str, name: &str) -> Option<PathBuf> {
+pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn resolve_binary(env_var: &str, name: &str) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
         let pb = PathBuf::from(p);
-        if pb.is_file() {
+        if is_executable_file(&pb) {
             return Some(pb);
         }
     }
-    let path_var = std::env::var_os("PATH")?;
+    let path_var = crate::tools::bash::trusted_path();
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(name);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return Some(cand);
         }
     }
@@ -388,12 +406,8 @@ pub fn run_bounded_cli(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Strip leftover PI_* vars per AGENTS.md process-isolation invariant.
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("PI_") {
-            cmd.env_remove(&k);
-        }
-    }
+    // Strip sensitive host environment variables per AGENTS.md process-isolation invariant.
+    crate::tools::bash::strip_sensitive_env(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -577,5 +591,24 @@ mod tests {
         );
         assert!(!res.is_error, "{}", res.content);
         assert_eq!(res.content, "captured-before-daemon");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_file_requires_execute_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "selt-browser-exec-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fake-bin");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&file));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&file));
+        assert!(!is_executable_file(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

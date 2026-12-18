@@ -5,19 +5,18 @@
 //! Keeps Rune UI frames at 60–120 Hz while allowing headless Rune tests
 //! (`bg_wake == None`) to stay deterministic and synchronous.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
 use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::drafts::DraftStore;
-use selt_runtime::preview::{PreviewSession, WebPreviewManager};
+use selt_runtime::preview::AsyncPreviewRpcId;
 use selt_runtime::search::{ContentMatch, content_search, list_project_files};
-use selt_runtime::secret_vault::SecretRedactor;
 use selt_runtime::session_retention::{RetentionPolicy, RetentionReport, SessionRetentionOwner};
 use selt_runtime::session_search::{SessionHit, search_sessions};
 use selt_runtime::workspace::{TreeNode, scan_tree};
-use selt_shared::web_preview::{PreviewAgentRequest, PreviewAgentResponse, PreviewGetProperty};
+use selt_shared::web_preview::PreviewGetProperty;
 
 pub(crate) enum BgSearchResult {
     ProjectFiles {
@@ -310,61 +309,16 @@ impl BgDraftWriter {
     }
 }
 
-/// Lightweight UI-side snapshot of `WebPreviewManager` sessions rendered while a
-/// blocking CEF agent RPC runs on a background worker thread.
-#[derive(Clone, Debug)]
-pub(crate) struct PreviewShadow {
-    pub(crate) sessions: Vec<PreviewSession>,
-    pub(crate) active: Option<usize>,
-    pub(crate) active_project_key: String,
-    pub(crate) canvas_span: [f32; 2],
-}
-
-impl PreviewShadow {
-    pub(crate) fn capture(mgr: &WebPreviewManager) -> Self {
-        let sessions = mgr
-            .sessions()
-            .iter()
-            .map(|s| {
-                let mut cloned = s.clone();
-                // GPU `Pixels` handles already live in `AppState::preview_pixels`;
-                // avoid duplicating multi-MB raw RGBA frame buffers in the shadow.
-                if let Some(frame) = cloned.frame.as_mut() {
-                    frame.rgba.clear();
-                    frame.dirty_rects.clear();
-                }
-                cloned
-            })
-            .collect();
-        Self {
-            sessions,
-            active: mgr.active_index(),
-            active_project_key: mgr.active_project_key().to_string(),
-            canvas_span: mgr.canvas_span(),
-        }
-    }
-
-    pub(crate) fn active_session(&self) -> Option<&PreviewSession> {
-        self.active.and_then(|i| self.sessions.get(i))
-    }
-
-    pub(crate) fn visible_session_indices(&self) -> Vec<usize> {
-        self.sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| (s.state.project_id == self.active_project_key).then_some(i))
-            .collect()
-    }
-}
-
-pub(crate) enum QueuedPreviewRpc {
+/// Continuation metadata for an in-flight non-blocking Web Preview agent RPC
+/// dispatched through `WebPreviewManager::submit_agent_rpc`.
+pub(crate) enum PendingPreviewRpc {
     Agent {
-        req: PreviewAgentRequest,
         target_project: String,
-        expected_origin: Option<String>,
         is_handoff: bool,
         is_close: bool,
-        redactor: SecretRedactor,
+        is_open: bool,
+        terminal_id: Option<String>,
+        handoff_request_id: Option<u64>,
         reply_tx: mpsc::Sender<CliControlResponse>,
     },
     SecretCapture {
@@ -372,337 +326,81 @@ pub(crate) enum QueuedPreviewRpc {
         preview_id: Option<String>,
         target_project: String,
         expected_origin: Option<String>,
+        terminal_id: Option<String>,
         label: String,
-        props_to_try: Vec<PreviewGetProperty>,
-        redactor: SecretRedactor,
-        reply_tx: mpsc::Sender<CliControlResponse>,
-    },
-    SecretFill {
-        req: PreviewAgentRequest,
-        selector: String,
-        handle: String,
-        target_project: String,
-        expected_origin: Option<String>,
-        redactor: SecretRedactor,
-        reply_tx: mpsc::Sender<CliControlResponse>,
-    },
-}
-
-pub(crate) enum PreviewRpcCompletion {
-    Agent {
-        target_project: String,
-        is_handoff: bool,
-        is_close: bool,
-        resp: PreviewAgentResponse,
-        reply_tx: mpsc::Sender<CliControlResponse>,
-    },
-    SecretCapture {
-        label: String,
-        captured: Result<String, String>,
+        remaining_props: VecDeque<PreviewGetProperty>,
+        last_err: Option<String>,
         reply_tx: mpsc::Sender<CliControlResponse>,
     },
     SecretFill {
         selector: String,
         handle: String,
-        resp: PreviewAgentResponse,
+        target_project: String,
         reply_tx: mpsc::Sender<CliControlResponse>,
     },
 }
 
+impl PendingPreviewRpc {
+    pub(crate) fn target_project(&self) -> &str {
+        match self {
+            Self::Agent { target_project, .. }
+            | Self::SecretCapture { target_project, .. }
+            | Self::SecretFill { target_project, .. } => target_project,
+        }
+    }
+
+    pub(crate) fn reply_err(self, msg: impl Into<String>) {
+        let reply_tx = match self {
+            Self::Agent { reply_tx, .. }
+            | Self::SecretCapture { reply_tx, .. }
+            | Self::SecretFill { reply_tx, .. } => reply_tx,
+        };
+        let _ = reply_tx.send(CliControlResponse::err(msg));
+    }
+}
+
+/// Lightweight correlation table mapping `AsyncPreviewRpcId` handles returned
+/// by `WebPreviewManager::submit_agent_rpc` to their UI-thread continuation.
+///
+/// `AppState::previews` always stays owned by `AppState` so live frames, human
+/// input, and handoffs are never frozen while an agent RPC is in flight.
 #[derive(Default)]
-pub(crate) struct BgPreviewRpcHub {
-    pub(crate) shadow: Option<PreviewShadow>,
-    rx: Option<mpsc::Receiver<(WebPreviewManager, PreviewRpcCompletion)>>,
-    queue: VecDeque<QueuedPreviewRpc>,
-    pending_active_project: Option<String>,
-    pending_activate_preview_id: Option<String>,
-    pending_closed_projects: Vec<String>,
-    pending_canvas_span: Option<[f32; 2]>,
-    pending_canvas_resize: Option<(u32, u32, f32)>,
+pub(crate) struct AsyncPreviewRpcTable {
+    pending: HashMap<AsyncPreviewRpcId, PendingPreviewRpc>,
 }
 
-impl BgPreviewRpcHub {
-    pub(crate) fn is_busy(&self) -> bool {
-        self.rx.is_some()
+impl AsyncPreviewRpcTable {
+    pub(crate) fn insert(&mut self, id: AsyncPreviewRpcId, meta: PendingPreviewRpc) {
+        self.pending.insert(id, meta);
     }
 
-    pub(crate) fn defer_set_active_project(&mut self, project_key: String) {
-        self.pending_active_project = Some(project_key.clone());
-        if let Some(shadow) = self.shadow.as_mut() {
-            shadow.active_project_key = project_key;
-            let still_visible = shadow.active.is_some_and(|i| {
-                shadow
-                    .sessions
-                    .get(i)
-                    .is_some_and(|s| s.state.project_id == shadow.active_project_key)
-            });
-            if !still_visible {
-                shadow.active = shadow.visible_session_indices().last().copied();
-            }
-        }
+    pub(crate) fn remove(&mut self, id: AsyncPreviewRpcId) -> Option<PendingPreviewRpc> {
+        self.pending.remove(&id)
     }
 
-    pub(crate) fn defer_close_project(&mut self, project_key: String) {
-        if !self.pending_closed_projects.contains(&project_key) {
-            self.pending_closed_projects.push(project_key.clone());
-        }
-        if let Some(shadow) = self.shadow.as_mut() {
-            shadow
-                .sessions
-                .retain(|s| s.state.project_id != project_key);
-            shadow.active = shadow.visible_session_indices().last().copied();
-        }
-    }
-
-    pub(crate) fn defer_activate_preview_id(&mut self, preview_id: String) {
-        self.pending_activate_preview_id = Some(preview_id.clone());
-        if let Some(shadow) = self.shadow.as_mut()
-            && let Some(idx) = shadow
-                .sessions
-                .iter()
-                .position(|s| s.state.preview_id == preview_id)
-        {
-            shadow.active = Some(idx);
-        }
-    }
-
-    pub(crate) fn defer_canvas_span(&mut self, span: [f32; 2], resize: Option<(u32, u32, f32)>) {
-        self.pending_canvas_span = Some(span);
-        if let Some(r) = resize {
-            self.pending_canvas_resize = Some(r);
-        }
-        if let Some(shadow) = self.shadow.as_mut() {
-            shadow.canvas_span = span;
-        }
-    }
-
-    fn apply_deferred(&mut self, previews: &mut WebPreviewManager) {
-        for closed in self.pending_closed_projects.drain(..) {
-            previews.close_project_sessions(&closed);
-        }
-        if let Some(project_key) = self.pending_active_project.take() {
-            previews.set_active_project(project_key);
-        }
-        if let Some(preview_id) = self.pending_activate_preview_id.take()
-            && let Some(idx) = previews
-                .sessions()
-                .iter()
-                .position(|s| s.state.preview_id == preview_id)
-        {
-            previews.activate_tab(idx);
-        }
-        if let Some(span) = self.pending_canvas_span.take() {
-            previews.set_canvas_span(span);
-        }
-        if let Some((w, h, scale)) = self.pending_canvas_resize.take() {
-            previews.resize_active_to_canvas(w, h, scale);
-        }
-    }
-
-    fn fail_queued(&mut self, msg: &str) {
-        while let Some(job) = self.queue.pop_front() {
-            let reply_tx = match job {
-                QueuedPreviewRpc::Agent { reply_tx, .. }
-                | QueuedPreviewRpc::SecretCapture { reply_tx, .. }
-                | QueuedPreviewRpc::SecretFill { reply_tx, .. } => reply_tx,
-            };
-            let _ = reply_tx.send(CliControlResponse::err(msg));
-        }
-    }
-
-    pub(crate) fn enqueue_or_start(
+    pub(crate) fn drain_for_project(
         &mut self,
-        previews: &mut WebPreviewManager,
-        job: QueuedPreviewRpc,
-        waker: Arc<dyn Fn() + Send + Sync>,
-    ) {
-        if self.rx.is_some() {
-            self.queue.push_back(job);
-        } else {
-            self.start_job(previews, job, waker);
-        }
-    }
-
-    fn start_job(
-        &mut self,
-        previews: &mut WebPreviewManager,
-        job: QueuedPreviewRpc,
-        waker: Arc<dyn Fn() + Send + Sync>,
-    ) {
-        self.shadow = Some(PreviewShadow::capture(previews));
-        let mut mgr = std::mem::take(previews);
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        std::thread::spawn(move || {
-            let completion = match job {
-                QueuedPreviewRpc::Agent {
-                    req,
-                    target_project,
-                    expected_origin,
-                    is_handoff,
-                    is_close,
-                    redactor,
-                    reply_tx,
-                } => {
-                    let mut resp = mgr.handle_agent_request_for_project(
-                        req,
-                        Some(&target_project),
-                        expected_origin.as_deref(),
-                    );
-                    if !redactor.is_empty() {
-                        if let Some(d) = resp.data.as_mut() {
-                            redactor.redact_json(d);
-                        }
-                        if let Some(e) = resp.error.as_mut() {
-                            *e = redactor.redact_str(e);
-                        }
-                    }
-                    PreviewRpcCompletion::Agent {
-                        target_project,
-                        is_handoff,
-                        is_close,
-                        resp,
-                        reply_tx,
-                    }
-                }
-                QueuedPreviewRpc::SecretCapture {
-                    selector,
-                    preview_id,
-                    target_project,
-                    expected_origin,
-                    label,
-                    props_to_try,
-                    redactor,
-                    reply_tx,
-                } => {
-                    let mut captured: Option<String> = None;
-                    let mut last_err: Option<String> = None;
-                    for prop in props_to_try {
-                        let resp = mgr.handle_agent_request_for_project(
-                            PreviewAgentRequest::Get {
-                                property: prop,
-                                selector: Some(selector.clone()),
-                                preview_id: preview_id.clone(),
-                            },
-                            Some(&target_project),
-                            expected_origin.as_deref(),
-                        );
-                        if resp.ok {
-                            if resp
-                                .data
-                                .as_ref()
-                                .and_then(|d| d.get("masked").and_then(serde_json::Value::as_bool))
-                                == Some(true)
-                            {
-                                last_err = Some(
-                                    "Target input is masked (type=password); reveal it first or click the page's Copy button and use capture_clipboard".to_string(),
-                                );
-                                continue;
-                            }
-                            let val = resp
-                                .data
-                                .as_ref()
-                                .and_then(|d| d.get("value").and_then(serde_json::Value::as_str))
-                                .map(str::trim)
-                                .unwrap_or("");
-                            if !val.is_empty() {
-                                captured = Some(val.to_string());
-                                break;
-                            }
-                        } else {
-                            last_err = resp.error;
-                        }
-                    }
-                    let outcome = match captured {
-                        Some(raw) => Ok(raw),
-                        None => Err(redactor.redact_str(&last_err.unwrap_or_else(|| {
-                            format!("No non-empty secret found at selector '{selector}'")
-                        }))),
-                    };
-                    PreviewRpcCompletion::SecretCapture {
-                        label,
-                        captured: outcome,
-                        reply_tx,
-                    }
-                }
-                QueuedPreviewRpc::SecretFill {
-                    req,
-                    selector,
-                    handle,
-                    target_project,
-                    expected_origin,
-                    redactor,
-                    reply_tx,
-                } => {
-                    let mut resp = mgr.handle_agent_request_for_project(
-                        req,
-                        Some(&target_project),
-                        expected_origin.as_deref(),
-                    );
-                    if let Some(e) = resp.error.as_mut() {
-                        *e = redactor.redact_str(e);
-                    }
-                    PreviewRpcCompletion::SecretFill {
-                        selector,
-                        handle,
-                        resp,
-                        reply_tx,
-                    }
-                }
-            };
-            let _ = tx.send((mgr, completion));
-            waker();
-        });
-    }
-
-    pub(crate) fn poll_completion(
-        &mut self,
-        previews: &mut WebPreviewManager,
-    ) -> Option<PreviewRpcCompletion> {
-        let rx = self.rx.as_ref()?;
-        match rx.try_recv() {
-            Ok((mgr, completion)) => {
-                *previews = mgr;
-                self.rx = None;
-                self.shadow = None;
-                self.apply_deferred(previews);
-                Some(completion)
-            }
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.rx = None;
-                self.shadow = None;
-                self.apply_deferred(previews);
-                self.fail_queued("Preview RPC worker terminated");
-                None
-            }
-        }
-    }
-
-    pub(crate) fn pump_queue(
-        &mut self,
-        previews: &mut WebPreviewManager,
-        waker: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) {
-        if self.rx.is_none()
-            && let Some(next_job) = self.queue.pop_front()
-            && let Some(wake) = waker
-        {
-            self.start_job(previews, next_job, wake);
-        }
+        project_key: &str,
+    ) -> Vec<(AsyncPreviewRpcId, PendingPreviewRpc)> {
+        let matching: Vec<AsyncPreviewRpcId> = self
+            .pending
+            .iter()
+            .filter_map(|(id, meta)| (meta.target_project() == project_key).then_some(*id))
+            .collect();
+        matching
+            .into_iter()
+            .filter_map(|id| self.pending.remove(&id).map(|meta| (id, meta)))
+            .collect()
     }
 
     #[cfg(test)]
-    pub(crate) fn poll(
-        &mut self,
-        previews: &mut WebPreviewManager,
-        waker: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Option<PreviewRpcCompletion> {
-        let completion = self.poll_completion(previews);
-        if completion.is_some() {
-            self.pump_queue(previews, waker);
-        }
-        completion
+    pub(crate) fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
     }
 }
 
@@ -737,104 +435,68 @@ mod tests {
     }
 
     #[test]
-    fn bg_preview_rpc_hub_replays_deferred_project_switch_close_and_drains_queue_on_disconnect() {
-        let mut mgr = WebPreviewManager::default();
-        mgr.seed_demo_preview("proj-a", "https://a.local", "A");
-        mgr.seed_demo_preview("proj-b", "https://b.local", "B");
-        mgr.set_active_project("proj-a");
-        assert_eq!(mgr.active_project_key(), "proj-a");
+    fn async_preview_rpc_table_tracks_and_drains_by_project() {
+        let mut table = AsyncPreviewRpcTable::default();
+        assert!(table.is_empty());
 
-        // Simulate an in-flight background RPC holding `mgr`.
-        let shadow = PreviewShadow::capture(&mgr);
-        let taken_mgr = std::mem::take(&mut mgr);
-        let (tx, rx) = mpsc::channel();
-        let mut hub = BgPreviewRpcHub {
-            shadow: Some(shadow),
-            rx: Some(rx),
-            ..Default::default()
-        };
-        assert!(hub.is_busy());
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let (tx3, _rx3) = mpsc::channel();
 
-        // While busy: close proj-a, switch active project to proj-b, and update canvas span.
-        hub.defer_close_project("proj-a".to_string());
-        hub.defer_set_active_project("proj-b".to_string());
-        hub.defer_canvas_span([900.0, 640.0], None);
-
-        // Shadow immediately reflects the UI mutations for rendering.
-        let shadow = hub.shadow.as_ref().unwrap();
-        assert_eq!(shadow.active_project_key, "proj-b");
-        assert_eq!(shadow.canvas_span, [900.0, 640.0]);
-        assert!(
-            shadow
-                .sessions
-                .iter()
-                .all(|s| s.state.project_id != "proj-a"),
-            "closed project must be hidden from shadow immediately"
-        );
-
-        // Complete the RPC and return `taken_mgr`.
-        let (reply_tx, _reply_rx) = mpsc::channel();
-        tx.send((
-            taken_mgr,
-            PreviewRpcCompletion::Agent {
+        table.insert(
+            AsyncPreviewRpcId(1),
+            PendingPreviewRpc::Agent {
                 target_project: "proj-a".to_string(),
                 is_handoff: false,
                 is_close: false,
-                resp: PreviewAgentResponse::ok("prev-1", serde_json::json!({})),
-                reply_tx,
+                is_open: true,
+                terminal_id: Some("term-1".to_string()),
+                handoff_request_id: None,
+                reply_tx: tx1,
             },
-        ))
-        .unwrap();
-
-        let completion = hub.poll(&mut mgr, None);
-        assert!(completion.is_some());
-        assert!(!hub.is_busy());
-        assert_eq!(mgr.active_project_key(), "proj-b");
-        assert_eq!(mgr.canvas_span(), [900.0, 640.0]);
-        assert!(
-            mgr.session_indices_for_project("proj-a").is_empty(),
-            "deferred close_project_sessions must replay onto restored manager"
         );
-        assert_eq!(mgr.session_indices_for_project("proj-b").len(), 1);
-
-        // Now verify Disconnected drains all queued jobs with an explicit error response.
-        let (tx_drop, rx_drop) = mpsc::channel();
-        hub.rx = Some(rx_drop);
-        let (q1_tx, q1_rx) = mpsc::channel();
-        let (q2_tx, q2_rx) = mpsc::channel();
-        hub.queue.push_back(QueuedPreviewRpc::Agent {
-            req: PreviewAgentRequest::Reload {
-                preview_id: None,
-                clear_errors: false,
+        table.insert(
+            AsyncPreviewRpcId(2),
+            PendingPreviewRpc::SecretCapture {
+                selector: "#tok".to_string(),
+                preview_id: Some("prev-1".to_string()),
+                target_project: "proj-a".to_string(),
+                expected_origin: None,
+                terminal_id: None,
+                label: "tok".to_string(),
+                remaining_props: VecDeque::from([PreviewGetProperty::Text]),
+                last_err: None,
+                reply_tx: tx2,
             },
-            target_project: "proj-b".to_string(),
-            expected_origin: None,
-            is_handoff: false,
-            is_close: false,
-            redactor: SecretRedactor::default(),
-            reply_tx: q1_tx,
-        });
-        hub.queue.push_back(QueuedPreviewRpc::SecretCapture {
-            selector: "#tok".to_string(),
-            preview_id: None,
-            target_project: "proj-b".to_string(),
-            expected_origin: None,
-            label: "tok".to_string(),
-            props_to_try: vec![PreviewGetProperty::Value],
-            redactor: SecretRedactor::default(),
-            reply_tx: q2_tx,
-        });
-        drop(tx_drop);
+        );
+        table.insert(
+            AsyncPreviewRpcId(3),
+            PendingPreviewRpc::SecretFill {
+                selector: "#pw".to_string(),
+                handle: "sec_12345678".to_string(),
+                target_project: "proj-b".to_string(),
+                reply_tx: tx3,
+            },
+        );
+        assert_eq!(table.len(), 3);
 
-        assert!(hub.poll(&mut mgr, None).is_none());
-        assert!(!hub.is_busy());
-        assert!(hub.queue.is_empty());
+        let drained = table.drain_for_project("proj-a");
+        assert_eq!(drained.len(), 2);
+        assert_eq!(table.len(), 1);
+        for (_, pending) in drained {
+            pending.reply_err("Project closed");
+        }
+        assert_eq!(
+            rx1.try_recv().unwrap().error.as_deref(),
+            Some("Project closed")
+        );
+        assert_eq!(
+            rx2.try_recv().unwrap().error.as_deref(),
+            Some("Project closed")
+        );
 
-        let r1 = q1_rx.try_recv().expect("queued job 1 must get error");
-        assert!(!r1.ok);
-        assert_eq!(r1.error.as_deref(), Some("Preview RPC worker terminated"));
-        let r2 = q2_rx.try_recv().expect("queued job 2 must get error");
-        assert!(!r2.ok);
-        assert_eq!(r2.error.as_deref(), Some("Preview RPC worker terminated"));
+        let remaining = table.remove(AsyncPreviewRpcId(3));
+        assert!(remaining.is_some());
+        assert!(table.is_empty());
     }
 }
