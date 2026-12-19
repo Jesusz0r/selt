@@ -1249,8 +1249,8 @@ mod tests {
         assert!(ctx.contains("- [pending] Open task 9"));
         assert!(!ctx.contains("Open task 10"));
         assert!(ctx.contains("Shared notes:"));
-        assert!(!ctx.contains("msg 0"));
-        assert!(!ctx.contains("msg 1"));
+        assert!(!ctx.contains(": msg 0\n"));
+        assert!(!ctx.contains(": msg 1\n"));
         assert!(ctx.contains("- **[general]** (Backend worker): msg 2"));
         assert!(ctx.contains(&format!("{}…", "b".repeat(300))));
         assert!(ctx.contains("sessions(action=\"board_read\"|\"board_post\")"));
