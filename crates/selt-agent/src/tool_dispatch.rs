@@ -10,14 +10,7 @@ use crate::hash::stable_json;
 pub const TOOL_CONCURRENCY: usize = 4;
 pub const READ_TOOL_CONCURRENCY: usize = 8;
 pub const SUBAGENT_SPAWN_BATCH_CAP: usize = 4;
-pub const READ_TOOLS: [&str; 6] = [
-    "read_file",
-    "read_files",
-    "grep",
-    "glob",
-    "fetch",
-    "sessions",
-];
+pub const READ_TOOLS: [&str; 5] = ["read_file", "grep", "glob", "fetch", "sessions"];
 pub const FILE_WRITE_TOOLS: [&str; 3] = ["write_file", "edit", "edit_file"];
 pub const TOOL_CALL_ARGUMENT_ERROR: &str =
     "provider protocol error: tool call arguments must be a JSON object";

@@ -223,9 +223,6 @@ fn contract_rejection(text: &str) -> Option<String> {
     if line == "error: cannot combine offset with start_line/end_line" {
         return Some("offset-line-range-exclusive".to_string());
     }
-    if line == "error: read_files.paths is required" {
-        return Some("read-files-paths-required".to_string());
-    }
     None
 }
 

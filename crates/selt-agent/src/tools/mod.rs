@@ -1,5 +1,5 @@
 //! Built-in tool schemas, execution context, and dispatcher (`read_file`,
-//! `read_files`, `edit`, `write_file`, `grep`, `glob`, `bash`, `fetch`, `preview`).
+//! `edit`, `write_file`, `grep`, `glob`, `bash`, `fetch`, `preview`).
 
 pub mod bash;
 pub mod browser;
@@ -177,39 +177,6 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             ),
         },
         BuiltinToolDef {
-            name: "read_files",
-            wire_definition: json!({
-                "name": "read_files",
-                "description": "Read 1-10 files or list dirs in one parallel call (prefer over repeated read_file or shell cat/ls).",
-                "input_schema": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["paths"],
-                    "properties": {
-                        "paths": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 10,
-                            "items": { "type": "string", "minLength": 1 }
-                        }
-                    }
-                }
-            }),
-            schema: obj_schema(
-                vec!["paths"],
-                vec![(
-                    "paths",
-                    ToolSchema {
-                        kind: SchemaType::Array,
-                        min_items: Some(1),
-                        max_items: Some(10),
-                        items: Some(Box::new(str_prop(Some(1)))),
-                        ..Default::default()
-                    },
-                )],
-            ),
-        },
-        BuiltinToolDef {
             name: "edit",
             wire_definition: json!({
                 "name": "edit",
@@ -346,7 +313,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "bash",
             wire_definition: json!({
                 "name": "bash",
-                "description": "Run a shell command in the project dir. Prefer read_file/read_files, grep, glob, edit, write_file over cat/sed/grep/find; use bash for builds, tests, git, and CLIs.",
+                "description": "Run a shell command in the project dir. Prefer read_file, grep, glob, edit, write_file over cat/sed/grep/find; use bash for builds, tests, git, and CLIs.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -555,7 +522,6 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
 pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolExecResult {
     match name {
         "read_file" => fs_tools::run_read_file(ctx, input),
-        "read_files" => fs_tools::run_read_files(ctx, input),
         "edit" | "edit_file" => fs_tools::run_edit(ctx, input),
         "write_file" => fs_tools::run_write_file(ctx, input),
         "grep" => fs_tools::run_grep(ctx, input),

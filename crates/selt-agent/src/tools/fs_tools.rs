@@ -1,4 +1,4 @@
-//! Filesystem tools (`read_file`, `read_files`, `edit`, `write_file`, `grep`, `glob`).
+//! Filesystem tools (`read_file`, `edit`, `write_file`, `grep`, `glob`).
 //! Writes, edits, `grep`, `glob`, and Worldline candidates are strictly confined to `cwd`;
 //! non-Worldline reads may access external files/directories except hard-blocked sensitive paths.
 
@@ -234,22 +234,26 @@ fn attach_rule_bodies_for_files(
     let mut used_bytes = 0usize;
     let mut truncated = false;
     let mut omitted_paths: Vec<PathBuf> = Vec::new();
-    let mut newly_emitted: Vec<(PathBuf, Option<FileStamp>)> = Vec::new();
-
-    let already_injected: HashMap<PathBuf, Option<FileStamp>> = injected_path_rules()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&dedup_key).cloned())
-        .unwrap_or_default();
-
+    let mut matched_batches = Vec::with_capacity(canon_files.len());
     for &canon in canon_files {
-        let matched = match_path_rules(&ctx.skills, root, canon);
+        matched_batches.push(match_path_rules(&ctx.skills, root, canon));
+    }
+
+    let Ok(mut guard) = injected_path_rules().lock() else {
+        return;
+    };
+    if guard.len() >= MAX_TRACKED_RULE_SESSIONS && !guard.contains_key(&dedup_key) {
+        guard.clear();
+    }
+    let entry = guard.entry(dedup_key).or_default();
+
+    for matched in matched_batches {
         for rule in matched.rules {
             if !seen_in_call.insert(rule.abs_path.clone()) {
                 continue;
             }
             let stamp = file_freshness_stamp(&rule.abs_path);
-            if already_injected.get(&rule.abs_path).copied() == Some(stamp) {
+            if entry.get(&rule.abs_path).copied() == Some(stamp) {
                 continue;
             }
             if used_bytes + rule.content.len() > ATTACHED_RULES_CAP_BYTES {
@@ -266,12 +270,12 @@ fn attach_rule_bodies_for_files(
                 rule.abs_path.display(),
                 rule.content.trim()
             ));
-            newly_emitted.push((rule.abs_path, stamp));
+            entry.insert(rule.abs_path, stamp);
         }
         if matched.truncated {
             for p in matched.omitted_paths {
                 let stamp = file_freshness_stamp(&p);
-                if already_injected.get(&p).copied() == Some(stamp) {
+                if entry.get(&p).copied() == Some(stamp) {
                     continue;
                 }
                 truncated = true;
@@ -281,18 +285,7 @@ fn attach_rule_bodies_for_files(
             }
         }
     }
-
-    if !newly_emitted.is_empty()
-        && let Ok(mut guard) = injected_path_rules().lock()
-    {
-        if guard.len() >= MAX_TRACKED_RULE_SESSIONS && !guard.contains_key(&dedup_key) {
-            guard.clear();
-        }
-        let entry = guard.entry(dedup_key).or_default();
-        for (path, stamp) in newly_emitted {
-            entry.insert(path, stamp);
-        }
-    }
+    drop(guard);
 
     if truncated && !omitted_paths.is_empty() {
         let paths: Vec<String> = omitted_paths
@@ -475,41 +468,6 @@ pub fn run_read_file(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     res.touched_path = Some(canon.display().to_string());
     res.repro = Some(format!("read_file {path}"));
     res
-}
-
-pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
-    let Some(paths) = input.get("paths").and_then(Value::as_array) else {
-        return ToolExecResult::err("error: read_files.paths is required");
-    };
-    let mut sections = Vec::new();
-    let mut read_targets: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut total_bytes = 0usize;
-    for item in paths {
-        let Some(p) = item.as_str() else { continue };
-        match resolve_read_path(ctx, p).and_then(|(root, canon)| {
-            gate_secret_read(ctx, &root, &canon)?;
-            let body = read_bounded_text(p, &canon, None, None, None)?;
-            Ok((root, canon, body))
-        }) {
-            Ok((root, canon, body)) => {
-                let sec = format!("=== {p} ===\n{body}");
-                if total_bytes + sec.len() > READ_CAP_BYTES {
-                    sections.push(format!("=== {p} ===\n...[omitted due to batch cap]"));
-                    break;
-                }
-                total_bytes += sec.len();
-                sections.push(sec);
-                read_targets.push((root, canon));
-            }
-            Err(err) => sections.push(format!("=== {p} ===\n{err}")),
-        }
-    }
-    let mut combined = sections.join("\n\n");
-    if let Some((first_root, _)) = read_targets.first() {
-        let canons: Vec<&Path> = read_targets.iter().map(|(_, c)| c.as_path()).collect();
-        attach_rule_bodies_for_files(ctx, first_root, &canons, &mut combined);
-    }
-    ToolExecResult::ok(combined)
 }
 
 pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
@@ -1061,20 +1019,24 @@ mod tests {
             provider: None,
             worldline_candidate: false,
         };
-        let rf = run_read_files(
+        let r1 = run_read_file(
             &ctx,
-            &serde_json::json!({
-                "paths": [
-                    csv_accent.to_string_lossy(),
-                    csv_space.to_string_lossy(),
-                    downloads.to_string_lossy(),
-                ]
-            }),
+            &serde_json::json!({ "path": csv_accent.to_string_lossy() }),
         );
-        assert!(!rf.is_error);
-        assert!(rf.content.contains("fecha,indexadas"));
-        assert!(rf.content.contains("motivo,urls"));
-        assert!(rf.content.contains("Problemas críticos.csv"));
+        let r2 = run_read_file(
+            &ctx,
+            &serde_json::json!({ "path": csv_space.to_string_lossy() }),
+        );
+        let r3 = run_read_file(
+            &ctx,
+            &serde_json::json!({ "path": downloads.to_string_lossy() }),
+        );
+        assert!(!r1.is_error);
+        assert!(!r2.is_error);
+        assert!(!r3.is_error);
+        assert!(r1.content.contains("fecha,indexadas"));
+        assert!(r2.content.contains("motivo,urls"));
+        assert!(r3.content.contains("Problemas críticos.csv"));
 
         for blocked in [&ext_env, &ext_pem, &ssh_key, &auth_json] {
             let res = run_read_file(
@@ -1276,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn read_files_deduplicates_path_rules_outside_cap_and_avoids_repeat_spam() {
+    fn read_file_deduplicates_path_rules_across_parallel_reads_and_avoids_repeat_spam() {
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1315,15 +1277,29 @@ mod tests {
             worldline_candidate: false,
         };
 
-        let batch = run_read_files(
-            &ctx,
-            &serde_json::json!({ "paths": ["src/f1.rs", "src/f2.rs", "src/f3.rs", "src/f4.rs", "src/f5.rs", "src/f6.rs"] }),
-        );
-        assert!(!batch.is_error);
-        // All 6 files (18 KB total) fit without being truncated by 6 x 5 KB rule duplication.
-        assert!(batch.content.contains("=== src/f6.rs ==="));
-        assert_eq!(batch.content.matches("<path_rule ").count(), 1);
-        assert!(batch.content.contains("RULE_MARKER_"));
+        let results: Vec<ToolExecResult> = std::thread::scope(|s| {
+            let handles: Vec<_> = (1..=6)
+                .map(|i| {
+                    let ctx_ref = &ctx;
+                    s.spawn(move || {
+                        run_read_file(
+                            ctx_ref,
+                            &serde_json::json!({ "path": format!("src/f{i}.rs") }),
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for res in &results {
+            assert!(!res.is_error);
+        }
+        let rule_count: usize = results
+            .iter()
+            .map(|r| r.content.matches("<path_rule ").count())
+            .sum();
+        assert_eq!(rule_count, 1);
+        assert!(results.iter().any(|r| r.content.contains("RULE_MARKER_")));
 
         // Second read in the same session does not re-spam the identical 5 KB rule.
         let second = run_read_file(&ctx, &serde_json::json!({ "path": "src/f1.rs" }));
