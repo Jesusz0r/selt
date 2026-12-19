@@ -99,8 +99,13 @@ Run = one agent session (`agent_start` → `agent_settled`). Sidecar = JSONL per
 - Terminals `term-N`, app-created snapshot commits `selt <dev@selt.local>`, release tags `v<version>`.
 - Preserve unrelated working-tree changes. Keep edits scoped to the task.
 - Cargo workspace root: `/Cargo.toml`.
-- Unit & integration tests:
-  - `bash scripts/no-git-cli.sh`
+- **No local compilation by default.** Do **not** run local Rust-compiling Cargo commands (`cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo run`) on the host machine unless the user explicitly asks for a local build/test run (avoids large `target/` bloat and SSD wear).
+  - Non-compiling checks safe to run locally:
+    - `bash scripts/no-git-cli.sh`
+    - `cargo fmt --all -- --check`
+    - `cargo update --workspace --offline` (lockfile updates without building `target/`)
+  - Run compiling checks in CI or a remote sandbox, or locally only when explicitly requested. Never claim unrun checks passed — state clearly what ran locally and what is deferred to CI.
+- When builds/tests are run in CI, a remote sandbox, or by explicit user request:
   - `cargo test --offline -p selt-core`
   - `cargo test --offline -p selt-shared`
   - `cargo test --offline -p selt-runtime`
@@ -108,8 +113,8 @@ Run = one agent session (`agent_start` → `agent_settled`). Sidecar = JSONL per
   - `cargo test --offline -p selt-terminal`
   - `cargo test --offline -p selt-agent`
   - `cargo test --offline -p selt` (Rune `Runtime` UI tests)
-- Headless UI verification (always available via Rune):
-  - `cargo run --offline -p selt -- --snap /tmp/selt-check.png --tree /tmp/selt-check.json`
+  - Headless UI verification (always available via Rune):
+    - `cargo run --offline -p selt -- --snap /tmp/selt-check.png --tree /tmp/selt-check.json`
 - Clean up temporary `/tmp/selt-*` artifacts after verification. Never modify the host `~/.selt/agent` tree in tests.
 
 ## Test scope
