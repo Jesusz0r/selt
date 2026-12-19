@@ -33,6 +33,7 @@ mod scenes;
 mod schedules_panel;
 mod schedules_runner;
 mod secret_broker;
+mod session_messaging;
 mod settings;
 mod settings_companion;
 mod settings_mcp;

@@ -622,6 +622,9 @@ fn spawn_external_cli_tab_with_args(
 pub(crate) struct ExternalCliHandoff<'a> {
     pub(crate) cwd: PathBuf,
     pub(crate) project_key_override: Option<String>,
+    pub(crate) source_terminal_id: Option<String>,
+    pub(crate) source_session_id: Option<String>,
+    pub(crate) notify_parent: bool,
     pub(crate) cli: ExternalCli,
     pub(crate) prompt: &'a str,
     pub(crate) model: Option<&'a str>,
@@ -634,6 +637,8 @@ pub(crate) struct CoreAgentHandoffOpts {
     pub(crate) cwd_override: Option<PathBuf>,
     pub(crate) project_key_override: Option<String>,
     pub(crate) source_terminal_id: Option<String>,
+    pub(crate) source_session_id: Option<String>,
+    pub(crate) notify_parent: bool,
     pub(crate) provider_override: Option<String>,
     pub(crate) model_override: Option<String>,
     pub(crate) effort_override: Option<String>,
@@ -649,6 +654,9 @@ pub(crate) fn spawn_external_cli_handoff(
     let ExternalCliHandoff {
         cwd,
         project_key_override,
+        source_terminal_id,
+        source_session_id,
+        notify_parent,
         cli,
         prompt,
         model,
@@ -678,7 +686,7 @@ pub(crate) fn spawn_external_cli_handoff(
         .filter(|t| !t.trim().is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("{} · Handoff", cli.label()));
-    spawn_external_cli_tab_with_args(
+    let term_id = spawn_external_cli_tab_with_args(
         state,
         cwd,
         project_key_override,
@@ -690,7 +698,19 @@ pub(crate) fn spawn_external_cli_handoff(
         Some(&default_title),
         focus,
         true,
-    )
+    )?;
+    if notify_parent
+        && let Some(parent_tid) = source_terminal_id
+        && parent_tid != term_id
+        && let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == term_id)
+    {
+        tab.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
+            terminal_id: parent_tid,
+            session_id: source_session_id,
+            notify_on_settle: true,
+        });
+    }
+    Ok(term_id)
 }
 
 pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessage) -> bool {
@@ -736,6 +756,7 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
     let events = hook_facts_to_sidecar_events(&msg.terminal_id, msg.generation, &facts);
     for ev in &events {
         state.terminals.activity.apply_sidecar_event(ev);
+        state.handle_sidecar_workflow_event(ev);
         changed = true;
     }
     changed
@@ -1196,7 +1217,10 @@ impl AppState {
         &mut self,
         opts: CoreAgentHandoffOpts,
     ) -> Result<(String, String), String> {
-        self.spawn_core_agent_configured(
+        let source_tid_for_parent = opts.source_terminal_id.clone();
+        let source_sid_for_parent = opts.source_session_id;
+        let notify_parent = opts.notify_parent;
+        let (term_id, session_id) = self.spawn_core_agent_configured(
             opts.cwd_override,
             opts.project_key_override,
             opts.source_terminal_id,
@@ -1209,7 +1233,19 @@ impl AppState {
             opts.title_override,
             opts.focus,
             true,
-        )
+        )?;
+        if notify_parent
+            && let Some(parent_tid) = source_tid_for_parent
+            && parent_tid != term_id
+            && let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == term_id)
+        {
+            tab.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
+                terminal_id: parent_tid,
+                session_id: source_sid_for_parent,
+                notify_on_settle: true,
+            });
+        }
+        Ok((term_id, session_id))
     }
 
     #[allow(clippy::too_many_arguments)]

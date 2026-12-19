@@ -1256,6 +1256,7 @@ impl AppState {
             if mutated || !sidecar_events.is_empty() {
                 self.refresh_review_hunks();
             }
+            self.poll_exited_handoff_children();
             self.sync_attention_and_notifications();
             changed = true;
         }

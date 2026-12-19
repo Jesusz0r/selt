@@ -1,0 +1,650 @@
+//! Durable, FIFO, multi-writer session inbox for cross-session messages,
+//! handoff completions, and async subagent results.
+//!
+//! Stored under `<events_dir>/inbox-<terminal_id>/` as individual JSON files
+//! written via atomic rename (`0o600` on Unix) and drained via atomic rename
+//! to `.claimed-<claimer_id>-<name>` so concurrent writers never lose messages
+//! and concurrent readers deliver each message exactly once.
+
+use std::fs::{self, DirBuilder};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::durable_write::atomic_write_no_sync;
+use crate::subagent_wire::{BoundedRead, is_valid_terminal_id, read_bounded_file};
+
+pub const SESSION_INBOX_VERSION: u32 = 1;
+pub const MAX_SESSION_INBOX_MSGS: usize = 64;
+pub const MAX_SESSION_INBOX_BODY_CHARS: usize = 12_000;
+pub const MAX_SESSION_INBOX_FILE_BYTES: usize = 32 * 1024;
+pub const MAX_SESSION_MSG_HOPS: u8 = 6;
+
+const NOTICE_PREVIEW_MAX_CHARS: usize = 90;
+
+static MSG_SEQ: AtomicU64 = AtomicU64::new(0);
+static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionInboxKind {
+    SessionMessage,
+    HandoffCompleted,
+    SubagentCompleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInboxMessage {
+    pub version: u32,
+    pub id: String,
+    pub kind: SessionInboxKind,
+    #[serde(default)]
+    pub from_session_id: Option<String>,
+    #[serde(default)]
+    pub from_terminal_id: Option<String>,
+    #[serde(default)]
+    pub from_title: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub remaining_siblings: Option<usize>,
+    pub body: String,
+    #[serde(default)]
+    pub hop: u8,
+    pub created_at: u64,
+}
+
+impl SessionInboxMessage {
+    pub fn new(kind: SessionInboxKind, body: impl Into<String>) -> Self {
+        let created_at = crate::now_ms();
+        let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("msg-{created_at}-{}-{seq}", std::process::id());
+        Self {
+            version: SESSION_INBOX_VERSION,
+            id,
+            kind,
+            from_session_id: None,
+            from_terminal_id: None,
+            from_title: None,
+            outcome: None,
+            remaining_siblings: None,
+            body: body.into(),
+            hop: 0,
+            created_at,
+        }
+    }
+}
+
+/// Resolve `<events_dir>/inbox-<terminal_id>` after validating `terminal_id`.
+pub fn session_inbox_dir(events_dir: &Path, terminal_id: &str) -> Option<PathBuf> {
+    is_valid_terminal_id(terminal_id).then(|| events_dir.join(format!("inbox-{terminal_id}")))
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn ensure_inbox_dir(events_dir: &Path, dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                return Ok(());
+            }
+            return Err("session inbox path is not a regular directory".to_string());
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed to inspect session inbox dir: {err}")),
+    }
+
+    fs::create_dir_all(events_dir)
+        .map_err(|err| format!("failed to create events dir for session inbox: {err}"))?;
+
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        DirBuilder::new().mode(0o700).create(dir)
+    };
+    #[cfg(not(unix))]
+    let created = DirBuilder::new().create(dir);
+    match created {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            if is_non_symlink_dir(dir) {
+                Ok(())
+            } else {
+                Err("session inbox path is not a regular directory".to_string())
+            }
+        }
+        Err(err) => Err(format!("failed to create session inbox dir: {err}")),
+    }
+}
+
+fn is_valid_inbox_json_file(path: &Path, name: &str) -> bool {
+    if name.starts_with('.') || !name.ends_with(".json") {
+        return false;
+    }
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_valid_claimer_id(claimer_id: &str) -> bool {
+    !claimer_id.is_empty()
+        && claimer_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validate and append a message to `<events_dir>/inbox-<target_terminal_id>/`.
+const STALE_CLAIM_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn validate_inbox_message(msg: &SessionInboxMessage) -> Result<(), String> {
+    if msg.version != SESSION_INBOX_VERSION {
+        return Err(format!(
+            "unsupported session inbox version: {}",
+            msg.version
+        ));
+    }
+    if msg.id.trim().is_empty() {
+        return Err("session inbox message id must not be empty".to_string());
+    }
+    if msg.hop > MAX_SESSION_MSG_HOPS {
+        return Err(format!(
+            "session message hop limit exceeded ({}/{MAX_SESSION_MSG_HOPS})",
+            msg.hop
+        ));
+    }
+    if msg.body.contains('\0') {
+        return Err("session inbox message body must not contain NUL bytes".to_string());
+    }
+    if msg.body.trim().is_empty() {
+        return Err("session inbox message body must not be empty".to_string());
+    }
+    if msg.body.chars().count() > MAX_SESSION_INBOX_BODY_CHARS {
+        return Err(format!(
+            "session inbox message body exceeds {MAX_SESSION_INBOX_BODY_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
+pub fn append_session_inbox_message(
+    events_dir: &Path,
+    target_terminal_id: &str,
+    msg: &SessionInboxMessage,
+) -> Result<String, String> {
+    let dir = session_inbox_dir(events_dir, target_terminal_id)
+        .ok_or_else(|| "invalid target terminal id".to_string())?;
+    validate_inbox_message(msg)?;
+
+    ensure_inbox_dir(events_dir, &dir)?;
+
+    let existing = fs::read_dir(&dir)
+        .map_err(|err| format!("failed to read session inbox dir: {err}"))?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return false;
+            };
+            is_valid_inbox_json_file(&entry.path(), name_str)
+        })
+        .count();
+    if existing >= MAX_SESSION_INBOX_MSGS {
+        return Err(format!(
+            "target session inbox is full ({MAX_SESSION_INBOX_MSGS} unread messages)"
+        ));
+    }
+
+    let bytes = serde_json::to_vec(msg).map_err(|err| err.to_string())?;
+    if bytes.len() > MAX_SESSION_INBOX_FILE_BYTES {
+        return Err(format!(
+            "session inbox message exceeds {MAX_SESSION_INBOX_FILE_BYTES} bytes"
+        ));
+    }
+
+    let seq = FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = format!(
+        "{:020}-{}-{:06}.json",
+        msg.created_at,
+        std::process::id(),
+        seq
+    );
+    atomic_write_no_sync(&dir.join(file_name), &bytes).map_err(|err| err.to_string())?;
+    Ok(msg.id.clone())
+}
+
+/// Non-mutating check for at least one unread non-symlink `.json` message.
+pub fn has_unread_session_inbox(events_dir: &Path, terminal_id: &str) -> bool {
+    let Some(dir) = session_inbox_dir(events_dir, terminal_id) else {
+        return false;
+    };
+    if !is_non_symlink_dir(&dir) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return false;
+        };
+        is_valid_inbox_json_file(&entry.path(), name_str)
+    })
+}
+
+/// Atomically claim, read, remove, and validate all unread messages in FIFO order.
+pub fn drain_session_inbox(
+    events_dir: &Path,
+    terminal_id: &str,
+    claimer_id: &str,
+) -> Vec<SessionInboxMessage> {
+    if !is_valid_claimer_id(claimer_id) {
+        return Vec::new();
+    }
+    let Some(dir) = session_inbox_dir(events_dir, terminal_id) else {
+        return Vec::new();
+    };
+    if !is_non_symlink_dir(&dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            is_valid_inbox_json_file(&entry.path(), &name).then_some(name)
+        })
+        .collect();
+    names.sort();
+
+    let mut messages = Vec::new();
+    for name in names {
+        let src = dir.join(&name);
+        let claimed = dir.join(format!(".claimed-{claimer_id}-{name}"));
+        if fs::rename(&src, &claimed).is_err() {
+            continue;
+        }
+        let read_res = read_bounded_file(&claimed, MAX_SESSION_INBOX_FILE_BYTES);
+        let _ = fs::remove_file(&claimed);
+        let BoundedRead::Ok(raw) = read_res else {
+            continue;
+        };
+        let Ok(msg) = serde_json::from_str::<SessionInboxMessage>(&raw) else {
+            continue;
+        };
+        if validate_inbox_message(&msg).is_err() {
+            continue;
+        }
+        messages.push(msg);
+    }
+    messages
+}
+
+fn sweep_stale_session_inbox_claims_older_than(
+    events_dir: &Path,
+    terminal_id: &str,
+    max_age: std::time::Duration,
+) -> usize {
+    let Some(dir) = session_inbox_dir(events_dir, terminal_id) else {
+        return 0;
+    };
+    if !is_non_symlink_dir(&dir) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !(name_str.starts_with(".claimed-") || name_str.ends_with(".tmp")) {
+            continue;
+        }
+        let path = entry.path();
+        let is_stale = fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|mtime| mtime.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale && fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Remove stale `.claimed-*` and `*.tmp` files older than the in-flight grace window.
+pub fn sweep_stale_session_inbox_claims(events_dir: &Path, terminal_id: &str) -> usize {
+    sweep_stale_session_inbox_claims_older_than(events_dir, terminal_id, STALE_CLAIM_GRACE)
+}
+
+fn sender_label(msg: &SessionInboxMessage) -> &str {
+    msg.from_title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            msg.from_session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            msg.from_terminal_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("unknown")
+}
+
+fn collapsed_preview(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+/// Concise 1-line TUI banner describing a single delivered inbox message.
+pub fn format_inbox_system_notice(msg: &SessionInboxMessage) -> String {
+    match msg.kind {
+        SessionInboxKind::HandoffCompleted => {
+            let label = sender_label(msg);
+            let outcome = msg.outcome.as_deref().unwrap_or("done");
+            let sibling_suffix = match msg.remaining_siblings {
+                Some(0) => ", all done".to_string(),
+                Some(1) => ", 1 sibling left".to_string(),
+                Some(n) => format!(", {n} siblings left"),
+                None => String::new(),
+            };
+            format!("← Handoff finished: {label} ({outcome}{sibling_suffix})")
+        }
+        SessionInboxKind::SessionMessage => {
+            let label = sender_label(msg);
+            let preview = collapsed_preview(&msg.body, NOTICE_PREVIEW_MAX_CHARS);
+            format!("← Message from {label}: {preview}")
+        }
+        SessionInboxKind::SubagentCompleted => {
+            let id = msg
+                .from_session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| msg.from_title.as_deref().filter(|s| !s.trim().is_empty()))
+                .unwrap_or("unknown");
+            let outcome = msg.outcome.as_deref().unwrap_or("done");
+            format!("← Subagent {id} {outcome}")
+        }
+    }
+}
+
+/// Format one or more inbox messages into a single user-role prompt string.
+pub fn format_inbox_messages_for_prompt(msgs: &[SessionInboxMessage]) -> String {
+    let mut sections = Vec::with_capacity(msgs.len());
+    for msg in msgs {
+        let title = msg.from_title.as_deref().unwrap_or("untitled");
+        let sid = msg.from_session_id.as_deref().unwrap_or("unknown");
+        let tid = msg.from_terminal_id.as_deref().unwrap_or("unknown");
+        let outcome = msg.outcome.as_deref().unwrap_or("done");
+        let section = match msg.kind {
+            SessionInboxKind::HandoffCompleted => {
+                let sibling_status = match msg.remaining_siblings {
+                    Some(0) => "all siblings done".to_string(),
+                    Some(1) => "1 sibling remaining".to_string(),
+                    Some(n) => format!("{n} siblings remaining"),
+                    None => "standalone".to_string(),
+                };
+                format!(
+                    "[Handoff completed: \"{title}\" | session={sid} | terminal={tid} | outcome={outcome} | {sibling_status}]\n{}\nUse sessions(action=\"read\", session_id=\"{sid}\") for the full transcript or sessions(action=\"send\", ...) to follow up.",
+                    msg.body
+                )
+            }
+            SessionInboxKind::SessionMessage => {
+                format!(
+                    "[Message from session \"{title}\" | session={sid} | terminal={tid} | hop={}/{MAX_SESSION_MSG_HOPS}]\n{}\nReply with sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") only if a response is needed.",
+                    msg.hop, msg.body
+                )
+            }
+            SessionInboxKind::SubagentCompleted => {
+                format!(
+                    "[Subagent result (async): {sid} | outcome={outcome}]\n{}",
+                    msg.body
+                )
+            }
+        };
+        sections.push(section);
+    }
+    sections.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_events_dir(label: &str) -> PathBuf {
+        let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "selt-session-inbox-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn appends_and_drains_in_fifo_order() {
+        let events = temp_events_dir("fifo");
+        assert!(!has_unread_session_inbox(&events, "term-1"));
+
+        for i in 0..5 {
+            let mut msg =
+                SessionInboxMessage::new(SessionInboxKind::SessionMessage, format!("message {i}"));
+            msg.created_at = 1_700_000_000_000 + i;
+            append_session_inbox_message(&events, "term-1", &msg).unwrap();
+        }
+        assert!(has_unread_session_inbox(&events, "term-1"));
+
+        let drained = drain_session_inbox(&events, "term-1", "agent-a");
+        let bodies: Vec<&str> = drained.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "message 0",
+                "message 1",
+                "message 2",
+                "message 3",
+                "message 4"
+            ]
+        );
+        assert!(!has_unread_session_inbox(&events, "term-1"));
+
+        // Second drain returns nothing (exactly-once delivery).
+        assert!(drain_session_inbox(&events, "term-1", "agent-b").is_empty());
+
+        let _ = fs::remove_dir_all(&events);
+    }
+
+    #[test]
+    fn concurrent_appends_lose_zero_messages() {
+        let events = Arc::new(temp_events_dir("concurrent"));
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let dir = Arc::clone(&events);
+            handles.push(thread::spawn(move || {
+                for i in 0..10usize {
+                    let msg = SessionInboxMessage::new(
+                        SessionInboxKind::SessionMessage,
+                        format!("t{t}-m{i}"),
+                    );
+                    append_session_inbox_message(&dir, "term-1", &msg).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let drained = drain_session_inbox(&events, "term-1", "reader-1");
+        assert_eq!(drained.len(), 40);
+
+        let _ = fs::remove_dir_all(&*events);
+    }
+
+    #[test]
+    fn enforces_inbox_cap_body_cap_nul_and_hop_limits() {
+        let events = temp_events_dir("limits");
+
+        // Body char cap
+        let too_long = SessionInboxMessage::new(
+            SessionInboxKind::SessionMessage,
+            "a".repeat(MAX_SESSION_INBOX_BODY_CHARS + 1),
+        );
+        assert!(append_session_inbox_message(&events, "term-1", &too_long).is_err());
+
+        // NUL rejection
+        let with_nul = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "hi\0there");
+        assert!(append_session_inbox_message(&events, "term-1", &with_nul).is_err());
+
+        // Hop cap
+        let mut too_many_hops = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "ping");
+        too_many_hops.hop = MAX_SESSION_MSG_HOPS + 1;
+        assert!(append_session_inbox_message(&events, "term-1", &too_many_hops).is_err());
+
+        // Inbox cap (64)
+        for i in 0..MAX_SESSION_INBOX_MSGS {
+            let msg =
+                SessionInboxMessage::new(SessionInboxKind::SessionMessage, format!("msg {i}"));
+            append_session_inbox_message(&events, "term-1", &msg).unwrap();
+        }
+        let overflow = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "overflow");
+        assert!(append_session_inbox_message(&events, "term-1", &overflow).is_err());
+
+        let _ = fs::remove_dir_all(&events);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_inbox_dir_and_symlink_entries() {
+        use std::os::unix::fs::symlink;
+
+        let events = temp_events_dir("symlink");
+        let real_target = temp_events_dir("symlink-target");
+        let link_dir = session_inbox_dir(&events, "term-link").unwrap();
+        symlink(&real_target, &link_dir).unwrap();
+
+        let msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "hello");
+        assert!(append_session_inbox_message(&events, "term-link", &msg).is_err());
+        assert!(!has_unread_session_inbox(&events, "term-link"));
+        assert!(drain_session_inbox(&events, "term-link", "c1").is_empty());
+
+        // Symlinked message file inside a valid inbox dir is skipped.
+        append_session_inbox_message(&events, "term-real", &msg).unwrap();
+        let inbox_real = session_inbox_dir(&events, "term-real").unwrap();
+        let secret = real_target.join("secret.json");
+        fs::write(&secret, serde_json::to_vec(&msg).unwrap()).unwrap();
+        symlink(
+            &secret,
+            inbox_real.join("00000000000000000001-1-000001.json"),
+        )
+        .unwrap();
+
+        let drained = drain_session_inbox(&events, "term-real", "c1");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].id, msg.id);
+
+        let _ = fs::remove_dir_all(&events);
+        let _ = fs::remove_dir_all(&real_target);
+    }
+
+    #[test]
+    fn sweeps_stale_claims_and_temp_files() {
+        let events = temp_events_dir("sweep");
+        let inbox = session_inbox_dir(&events, "term-1").unwrap();
+        fs::create_dir_all(&inbox).unwrap();
+        fs::write(inbox.join(".claimed-old-1.json"), b"{}").unwrap();
+        fs::write(inbox.join("123.json.456.uuid.tmp"), b"{}").unwrap();
+        fs::write(inbox.join("00000000000000000001-1-000000.json"), b"{}").unwrap();
+
+        // Fresh in-flight files must not be deleted by the grace-window sweep.
+        assert_eq!(sweep_stale_session_inbox_claims(&events, "term-1"), 0);
+        // Once past the grace window, stale claims and temps are swept without touching unread `.json`.
+        assert_eq!(
+            sweep_stale_session_inbox_claims_older_than(
+                &events,
+                "term-1",
+                std::time::Duration::ZERO
+            ),
+            2
+        );
+        assert!(has_unread_session_inbox(&events, "term-1"));
+
+        let _ = fs::remove_dir_all(&events);
+    }
+
+    #[test]
+    fn formats_notices_and_prompts() {
+        let mut handoff =
+            SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "Tests passed.");
+        handoff.from_title = Some("Auth refactor".to_string());
+        handoff.from_session_id = Some("sess-2".to_string());
+        handoff.from_terminal_id = Some("term-2".to_string());
+        handoff.outcome = Some("settled".to_string());
+        handoff.remaining_siblings = Some(0);
+        assert_eq!(
+            format_inbox_system_notice(&handoff),
+            "← Handoff finished: Auth refactor (settled, all done)"
+        );
+        let prompt = format_inbox_messages_for_prompt(&[handoff]);
+        assert!(prompt.contains("[Handoff completed: \"Auth refactor\" | session=sess-2 | terminal=term-2 | outcome=settled | all siblings done]"));
+        assert!(prompt.contains("Tests passed."));
+        assert!(prompt.contains("sessions(action=\"read\", session_id=\"sess-2\")"));
+
+        let mut dm = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "line 1\nline 2");
+        dm.from_title = Some("Reviewer".to_string());
+        dm.from_session_id = Some("sess-3".to_string());
+        dm.from_terminal_id = Some("term-3".to_string());
+        dm.hop = 2;
+        assert_eq!(
+            format_inbox_system_notice(&dm),
+            "← Message from Reviewer: line 1 line 2"
+        );
+        let dm_prompt = format_inbox_messages_for_prompt(&[dm]);
+        assert!(dm_prompt.contains("hop=2/6"));
+        assert!(dm_prompt.contains("Reply with sessions(action=\"send\", session_id=\"sess-3\""));
+
+        let mut sub = SessionInboxMessage::new(SessionInboxKind::SubagentCompleted, "Done.");
+        sub.from_session_id = Some("bg-1".to_string());
+        sub.outcome = Some("settled".to_string());
+        assert_eq!(format_inbox_system_notice(&sub), "← Subagent bg-1 settled");
+        assert!(
+            format_inbox_messages_for_prompt(&[sub])
+                .contains("[Subagent result (async): bg-1 | outcome=settled]\nDone.")
+        );
+    }
+}

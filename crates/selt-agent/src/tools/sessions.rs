@@ -1,20 +1,23 @@
-//! Read-only `sessions` tool allowing the agent to list, search, and read
-//! saved sessions belonging to the current project.
+//! `sessions` tool allowing the agent to list, search, read, or message
+//! Selt sessions belonging to the current project.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
+use selt_shared::session_inbox::{MAX_SESSION_INBOX_BODY_CHARS, MAX_SESSION_MSG_HOPS};
 use selt_shared::session_meta::{
     derive_session_name_from_prompt, read_first_user_prompt_from_bundle, read_session_meta,
 };
+use selt_shared::subagent_wire::is_valid_terminal_id;
 use serde_json::{Value, json};
 
 use crate::session::{MessageRole, ReplayContent, ReplayMessage, SessionBundle};
 use crate::tool_dispatch::{SchemaType, ToolSchema};
+use crate::tools::preview::{CliDiscoveryTarget, discover_cli_target, send_cli_request};
 use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult};
 
 pub const SESSIONS_TOOL_NAME: &str = "sessions";
@@ -83,12 +86,35 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    props.insert(
+        "terminal_id".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "message".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "notify_on_done".to_string(),
+        ToolSchema {
+            kind: SchemaType::Boolean,
+            ..Default::default()
+        },
+    );
 
     BuiltinToolDef {
         name: SESSIONS_TOOL_NAME,
         wire_definition: json!({
             "name": SESSIONS_TOOL_NAME,
-            "description": "List, search, or read saved Selt sessions in this project (read-only, /plan-safe). read returns latest messages unless offset is set.",
+            "description": "List, search, read, or message live Selt sessions in this project (list/search/read are /plan-safe; send messages another live session in this project).",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -96,12 +122,26 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "search", "read"]
+                        "enum": ["list", "search", "read", "send"]
                     },
                     "session_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Session ID from list/search/handoff (read)."
+                        "description": "Session ID from list/search/handoff (read/send)."
+                    },
+                    "terminal_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Target live terminal ID (e.g. 'term-2') for send."
+                    },
+                    "message": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Message text to deliver to the target live session (send)."
+                    },
+                    "notify_on_done": {
+                        "type": "boolean",
+                        "description": "When true on send, automatically notify this session when the target finishes responding (default false)."
                     },
                     "query": {
                         "type": "string",
@@ -596,18 +636,76 @@ fn load_messages_fallback(segments: &[PathBuf]) -> Vec<ReplayMessage> {
     out
 }
 
+const LIVE_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+const SESSION_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn fetch_live_sessions(target: &CliDiscoveryTarget) -> Vec<Value> {
+    let mut cmd = json!({ "type": "session_list_live" });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(tid) = non_empty_env("SELT_TERMINAL_ID") {
+            obj.insert("terminalId".into(), json!(tid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+    let Ok(resp) = send_cli_request(target, &cmd, LIVE_LIST_TIMEOUT) else {
+        return Vec::new();
+    };
+    if !resp.ok {
+        return Vec::new();
+    }
+    resp.data
+        .as_ref()
+        .and_then(|d| d.get("sessions"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
 pub fn run_sessions(ctx: &ToolContext, input: &Value) -> ToolExecResult {
+    run_sessions_with_options(ctx, input, discover_cli_target(), 0)
+}
+
+pub fn run_sessions_with_hop(ctx: &ToolContext, input: &Value, current_hop: u8) -> ToolExecResult {
+    run_sessions_with_options(ctx, input, discover_cli_target(), current_hop)
+}
+
+fn run_sessions_with_options(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    current_hop: u8,
+) -> ToolExecResult {
     if ctx.cancel.load(Ordering::Relaxed) {
         return ToolExecResult::err("error: sessions cancelled");
     }
-    let Some(root) = ctx.sessions_root.as_deref() else {
-        return ToolExecResult::err("error: project sessions directory is unavailable");
-    };
     let action = input
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
+
+    if action == "send" {
+        return run_sessions_send(
+            ctx,
+            input,
+            cli_target,
+            current_hop,
+            non_empty_env("SELT_TERMINAL_ID").as_deref(),
+        );
+    }
+
+    let Some(root) = ctx.sessions_root.as_deref() else {
+        return ToolExecResult::err("error: project sessions directory is unavailable");
+    };
 
     match action {
         "list" => {
@@ -616,35 +714,107 @@ pub fn run_sessions(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 .and_then(Value::as_u64)
                 .map(|n| (n as usize).clamp(1, MAX_LIST_SESSIONS))
                 .unwrap_or(DEFAULT_LIST_LIMIT);
+            let live_entries = cli_target
+                .as_ref()
+                .map(fetch_live_sessions)
+                .unwrap_or_default();
+            let mut live_by_sid: BTreeMap<String, Value> = BTreeMap::new();
+            for entry in &live_entries {
+                if let Some(sid) = entry
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    live_by_sid.insert(sid.to_string(), entry.clone());
+                }
+            }
+
             let discovered = discover_project_sessions(root);
-            let items: Vec<Value> = discovered
-                .iter()
-                .take(limit)
-                .map(|s| {
-                    let (model, effort, msg_count, preview) = summarize_session_meta(s);
-                    let name = s
-                        .is_bundle_dir
-                        .then(|| read_session_meta(&s.bundle_dir).map(|m| m.name))
-                        .flatten()
-                        .or_else(|| derive_session_name_from_prompt(&preview));
-                    let is_current = ctx
-                        .current_session_id
-                        .as_deref()
-                        .is_some_and(|cur| cur == s.session_id);
-                    json!({
-                        "session_id": s.session_id,
-                        "name": name,
-                        "is_current": is_current,
-                        "updated_at_ms": s.mtime_ms,
-                        "model": model,
-                        "effort": effort,
-                        "messages": msg_count,
-                        "preview": preview,
-                    })
-                })
-                .collect();
+            let disk_sids: BTreeSet<String> =
+                discovered.iter().map(|s| s.session_id.clone()).collect();
+
+            let mut items: Vec<Value> = Vec::new();
+            let mut unseen_live_count = 0usize;
+            for entry in &live_entries {
+                let Some(sid) = entry
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if disk_sids.contains(sid) {
+                    continue;
+                }
+                unseen_live_count += 1;
+                if items.len() >= limit {
+                    continue;
+                }
+                let is_current = ctx
+                    .current_session_id
+                    .as_deref()
+                    .is_some_and(|cur| cur == sid);
+                let mut item = json!({
+                    "session_id": sid,
+                    "name": entry.get("title").and_then(Value::as_str),
+                    "is_current": is_current,
+                    "live": true,
+                    "terminal_id": entry.get("terminalId").and_then(Value::as_str),
+                    "busy": entry.get("busy").and_then(Value::as_bool),
+                    "handoff_parent_terminal_id": entry.get("handoffParentTerminalId").and_then(Value::as_str),
+                });
+                if let Some(obj) = item.as_object_mut()
+                    && let Some(m) = entry.get("model").and_then(Value::as_str)
+                {
+                    obj.insert("model".into(), json!(m));
+                }
+                items.push(item);
+            }
+
+            for s in discovered.iter().take(limit.saturating_sub(items.len())) {
+                let (model, effort, msg_count, preview) = summarize_session_meta(s);
+                let name = s
+                    .is_bundle_dir
+                    .then(|| read_session_meta(&s.bundle_dir).map(|m| m.name))
+                    .flatten()
+                    .or_else(|| derive_session_name_from_prompt(&preview));
+                let is_current = ctx
+                    .current_session_id
+                    .as_deref()
+                    .is_some_and(|cur| cur == s.session_id);
+                let mut item = json!({
+                    "session_id": s.session_id,
+                    "name": name,
+                    "is_current": is_current,
+                    "updated_at_ms": s.mtime_ms,
+                    "model": model,
+                    "effort": effort,
+                    "messages": msg_count,
+                    "preview": preview,
+                });
+                if let Some(live) = live_by_sid.get(&s.session_id)
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    obj.insert("live".into(), json!(true));
+                    if let Some(tid) = live.get("terminalId").and_then(Value::as_str) {
+                        obj.insert("terminal_id".into(), json!(tid));
+                    }
+                    if let Some(busy) = live.get("busy").and_then(Value::as_bool) {
+                        obj.insert("busy".into(), json!(busy));
+                    }
+                    if let Some(parent_tid) =
+                        live.get("handoffParentTerminalId").and_then(Value::as_str)
+                    {
+                        obj.insert("handoff_parent_terminal_id".into(), json!(parent_tid));
+                    }
+                }
+                items.push(item);
+            }
+
             let payload = json!({
-                "total": discovered.len(),
+                "total": discovered.len() + unseen_live_count,
                 "sessions": items,
             });
             ToolExecResult::ok(bound_utf8(
@@ -847,8 +1017,140 @@ pub fn run_sessions(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             ToolExecResult::ok(bound_utf8(&body, MAX_OUTPUT_BYTES))
         }
         other => ToolExecResult::refused(format!(
-            "error: unsupported sessions action '{other}' (expected list, search, or read)"
+            "error: unsupported sessions action '{other}' (expected list, search, read, or send)"
         )),
+    }
+}
+
+fn run_sessions_send(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    current_hop: u8,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused("error: sessions send is disabled in worldline candidates");
+    }
+
+    let message = input
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if message.is_empty() {
+        return ToolExecResult::refused("error: sessions send requires non-empty message");
+    }
+    if message.contains('\0') {
+        return ToolExecResult::refused("error: sessions send message must not contain NUL bytes");
+    }
+    if message.chars().count() > MAX_SESSION_INBOX_BODY_CHARS {
+        return ToolExecResult::refused(format!(
+            "error: sessions send message exceeds {MAX_SESSION_INBOX_BODY_CHARS} chars"
+        ));
+    }
+
+    let session_id = match input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sid) => {
+            if !is_valid_session_id(sid) {
+                return ToolExecResult::refused("error: invalid session_id");
+            }
+            Some(sid)
+        }
+        None => None,
+    };
+
+    let terminal_id = match input
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tid) => {
+            if !is_valid_terminal_id(tid) {
+                return ToolExecResult::refused("error: invalid terminal_id");
+            }
+            Some(tid)
+        }
+        None => None,
+    };
+
+    if session_id.is_none() && terminal_id.is_none() {
+        return ToolExecResult::refused("error: sessions send requires session_id or terminal_id");
+    }
+
+    let notify_on_done = input
+        .get("notify_on_done")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if (session_id.is_some() && session_id == ctx.current_session_id.as_deref())
+        || (terminal_id.is_some() && terminal_id == env_tid)
+    {
+        return ToolExecResult::refused("error: cannot send a message to the current session");
+    }
+
+    let next_hop = current_hop.saturating_add(1);
+    if next_hop > MAX_SESSION_MSG_HOPS {
+        return ToolExecResult::refused(format!(
+            "error: inter-session message hop limit ({MAX_SESSION_MSG_HOPS}) reached; wait for user input"
+        ));
+    }
+
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions send requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+
+    let mut cmd = json!({
+        "type": "session_send",
+        "message": message,
+        "hop": next_hop,
+        "notifyOnDone": notify_on_done,
+    });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(sid) = session_id {
+            obj.insert("targetSessionId".into(), json!(sid));
+        }
+        if let Some(tid) = terminal_id {
+            obj.insert("targetTerminalId".into(), json!(tid));
+        }
+        if let Some(src_sid) = &ctx.current_session_id {
+            obj.insert("sourceSessionId".into(), json!(src_sid));
+        }
+        if let Some(src_tid) = env_tid {
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+
+    match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "Delivered message to target session".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("sessions send failed (exit {})", resp.exit_code));
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
     }
 }
 
@@ -1045,6 +1347,271 @@ mod tests {
         let parsed_name: Value = serde_json::from_str(&by_name.content).unwrap();
         assert_eq!(parsed_name["hits"][0]["session_id"], "core-100");
         assert_eq!(parsed_name["hits"][0]["name"], "Auth Overhaul");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sessions_send_validates_target_message_guards_and_hop_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-send-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut ctx = test_ctx(root.clone(), Some("core-self"));
+        ctx.sessions_root = None;
+
+        // Worldline refusal
+        let mut wl_ctx = ctx.clone();
+        wl_ctx.worldline_candidate = true;
+        let wl = run_sessions_send(
+            &wl_ctx,
+            &json!({ "action": "send", "session_id": "core-other", "message": "hi" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(wl.is_error && !wl.executed);
+        assert!(wl.content.contains("worldline"));
+
+        // Missing target
+        let no_target = run_sessions_send(
+            &ctx,
+            &json!({ "action": "send", "message": "hi" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(no_target.is_error && !no_target.executed);
+        assert!(no_target.content.contains("session_id or terminal_id"));
+
+        // Empty, NUL, oversized message
+        let empty = run_sessions_send(
+            &ctx,
+            &json!({ "action": "send", "session_id": "core-other", "message": "   " }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(empty.is_error && !empty.executed);
+        assert!(empty.content.contains("non-empty message"));
+
+        let nul = run_sessions_send(
+            &ctx,
+            &json!({ "action": "send", "session_id": "core-other", "message": "a\0b" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(nul.is_error && !nul.executed);
+        assert!(nul.content.contains("NUL"));
+
+        let oversized = run_sessions_send(
+            &ctx,
+            &json!({
+                "action": "send",
+                "session_id": "core-other",
+                "message": "x".repeat(MAX_SESSION_INBOX_BODY_CHARS + 1)
+            }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(oversized.is_error && !oversized.executed);
+        assert!(oversized.content.contains("exceeds"));
+
+        // Self-send refusal by session_id and terminal_id
+        let self_sid = run_sessions_send(
+            &ctx,
+            &json!({ "action": "send", "session_id": "core-self", "message": "ping" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(self_sid.is_error && !self_sid.executed);
+        assert!(self_sid.content.contains("current session"));
+
+        let self_tid = run_sessions_send(
+            &ctx,
+            &json!({ "action": "send", "terminal_id": "term-1", "message": "ping" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(self_tid.is_error && !self_tid.executed);
+        assert!(self_tid.content.contains("current session"));
+
+        // Hop cap refusal
+        let hop_cap = run_sessions_send(
+            &ctx,
+            &json!({ "action": "send", "session_id": "core-other", "message": "ping" }),
+            None,
+            MAX_SESSION_MSG_HOPS,
+            Some("term-1"),
+        );
+        assert!(hop_cap.is_error && !hop_cap.executed);
+        assert!(hop_cap.content.contains("hop limit"));
+
+        // Missing socket error (even when sessions_root is None)
+        let no_sock = run_sessions_with_options(
+            &ctx,
+            &json!({ "action": "send", "session_id": "core-other", "message": "ping" }),
+            None,
+            0,
+        );
+        assert!(no_sock.is_error);
+        assert!(no_sock.content.contains("SELT_CLI_SOCK is unavailable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_send_and_list_live_round_trip_over_unix_socket() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        // 1. session_send round-trip
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::path::PathBuf::from(format!("/tmp/selt-ss-{short_id}.sock"));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "message": "Queued message for term-2",
+                "data": { "targetTerminalId": "term-2", "hop": 3 }
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-live-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ctx_no_root = {
+            let mut c = test_ctx(root.clone(), Some("core-origin"));
+            c.sessions_root = None;
+            c
+        };
+        let target = CliDiscoveryTarget {
+            socket_path: sock_path.clone(),
+            token: "tok-sess-1".into(),
+        };
+        let res = run_sessions_send(
+            &ctx_no_root,
+            &json!({
+                "action": "send",
+                "session_id": "core-dest",
+                "terminal_id": "term-2",
+                "message": "Please check the test failures",
+                "notify_on_done": true
+            }),
+            Some(target),
+            2,
+            Some("term-1"),
+        );
+        assert!(!res.is_error, "send failed: {}", res.content);
+        let received = server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        assert!(res.content.contains("Queued message for term-2"));
+        assert_eq!(received["token"], "tok-sess-1");
+        assert_eq!(received["command"]["type"], "session_send");
+        assert_eq!(received["command"]["targetSessionId"], "core-dest");
+        assert_eq!(received["command"]["targetTerminalId"], "term-2");
+        assert_eq!(received["command"]["sourceSessionId"], "core-origin");
+        assert_eq!(received["command"]["sourceTerminalId"], "term-1");
+        assert_eq!(
+            received["command"]["message"],
+            "Please check the test failures"
+        );
+        assert_eq!(received["command"]["hop"], 3);
+        assert_eq!(received["command"]["notifyOnDone"], true);
+
+        // 2. session_list_live enrichment
+        let bundle = SessionBundle::new(root.join("core-disk"));
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: 1,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Text("Disk session prompt".into()),
+                    sseq: 1,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+
+        let short_id2 = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path2 = std::path::PathBuf::from(format!("/tmp/selt-sl-{short_id2}.sock"));
+        let _ = std::fs::remove_file(&sock_path2);
+        let listener2 = UnixListener::bind(&sock_path2).unwrap();
+
+        let server2 = std::thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "data": {
+                    "sessions": [
+                        {
+                            "sessionId": "core-fresh",
+                            "terminalId": "term-5",
+                            "title": "Fresh tab",
+                            "busy": true,
+                            "handoffParentTerminalId": "term-1"
+                        },
+                        {
+                            "sessionId": "core-disk",
+                            "terminalId": "term-2",
+                            "busy": false,
+                            "handoffParentTerminalId": "term-1"
+                        }
+                    ]
+                }
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let ctx = test_ctx(root.clone(), Some("core-origin"));
+        let target2 = CliDiscoveryTarget {
+            socket_path: sock_path2.clone(),
+            token: "tok-sess-2".into(),
+        };
+        let listed =
+            run_sessions_with_options(&ctx, &json!({ "action": "list" }), Some(target2), 0);
+        assert!(!listed.is_error, "list failed: {}", listed.content);
+        let req2 = server2.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path2);
+        assert_eq!(req2["command"]["type"], "session_list_live");
+
+        let parsed: Value = serde_json::from_str(&listed.content).unwrap();
+        assert_eq!(parsed["total"], 2);
+        let arr = parsed["sessions"].as_array().unwrap();
+        assert_eq!(arr[0]["session_id"], "core-fresh");
+        assert_eq!(arr[0]["live"], true);
+        assert_eq!(arr[0]["terminal_id"], "term-5");
+        assert_eq!(arr[0]["busy"], true);
+        assert_eq!(arr[0]["handoff_parent_terminal_id"], "term-1");
+        assert_eq!(arr[1]["session_id"], "core-disk");
+        assert_eq!(arr[1]["live"], true);
+        assert_eq!(arr[1]["terminal_id"], "term-2");
+        assert_eq!(arr[1]["busy"], false);
+        assert_eq!(arr[1]["handoff_parent_terminal_id"], "term-1");
 
         let _ = fs::remove_dir_all(&root);
     }

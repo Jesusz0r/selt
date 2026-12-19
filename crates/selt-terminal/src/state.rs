@@ -179,6 +179,13 @@ impl TerminalTabRenameState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalHandoffParent {
+    pub terminal_id: String,
+    pub session_id: Option<String>,
+    pub notify_on_settle: bool,
+}
+
 pub struct TerminalTab {
     pub id: String,
     pub title: String,
@@ -193,6 +200,7 @@ pub struct TerminalTab {
     pub cols: u16,
     pub rows: u16,
     pub agent_selection_active: bool,
+    pub handoff_parent: Option<TerminalHandoffParent>,
 }
 
 pub struct TerminalManager {
@@ -375,6 +383,7 @@ impl TerminalManager {
             cols,
             rows,
             agent_selection_active: false,
+            handoff_parent: None,
         });
         self.active = Some(self.tabs.len() - 1);
         Ok(id)
@@ -485,6 +494,23 @@ impl TerminalManager {
             .enumerate()
             .filter_map(|(i, t)| (t.project_key == self.active_project_key).then_some(i))
             .collect()
+    }
+
+    pub fn remaining_handoff_siblings(
+        &self,
+        parent_terminal_id: &str,
+        exclude_terminal_id: &str,
+    ) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| {
+                t.id != exclude_terminal_id
+                    && t.exited_code.is_none()
+                    && t.handoff_parent
+                        .as_ref()
+                        .is_some_and(|p| p.terminal_id == parent_terminal_id && p.notify_on_settle)
+            })
+            .count()
     }
 
     pub fn set_active_project(&mut self, project_key: impl Into<String>) {
@@ -649,6 +675,7 @@ impl TerminalManager {
             cols: 80,
             rows: 24,
             agent_selection_active: false,
+            handoff_parent: None,
         });
         self.active = Some(self.tabs.len() - 1);
         id
@@ -1119,5 +1146,54 @@ impl TerminalManager {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remaining_handoff_siblings_filters_self_exited_disarmed_and_other_parents() {
+        let mut mgr = TerminalManager::new(None);
+        let self_id = mgr.seed_demo_tab("self", b"");
+        let sibling_active_id = mgr.seed_demo_tab("sibling-active", b"");
+        let sibling_exited_id = mgr.seed_demo_tab("sibling-exited", b"");
+        let sibling_disarmed_id = mgr.seed_demo_tab("sibling-disarmed", b"");
+        let other_parent_id = mgr.seed_demo_tab("other-parent", b"");
+        let _unlinked_id = mgr.seed_demo_tab("unlinked", b"");
+
+        let make_parent = |terminal_id: &str, notify_on_settle: bool| {
+            Some(TerminalHandoffParent {
+                terminal_id: terminal_id.to_string(),
+                session_id: Some("sess-1".to_string()),
+                notify_on_settle,
+            })
+        };
+
+        for tab in &mut mgr.tabs {
+            if tab.id == self_id || tab.id == sibling_active_id {
+                tab.handoff_parent = make_parent("parent-a", true);
+            } else if tab.id == sibling_exited_id {
+                tab.handoff_parent = make_parent("parent-a", true);
+                tab.exited_code = Some(0);
+            } else if tab.id == sibling_disarmed_id {
+                tab.handoff_parent = make_parent("parent-a", false);
+            } else if tab.id == other_parent_id {
+                tab.handoff_parent = make_parent("parent-b", true);
+            }
+        }
+
+        assert_eq!(mgr.remaining_handoff_siblings("parent-a", &self_id), 1);
+        assert_eq!(
+            mgr.remaining_handoff_siblings("parent-a", &sibling_active_id),
+            1
+        );
+        assert_eq!(mgr.remaining_handoff_siblings("parent-b", &self_id), 1);
+        assert_eq!(
+            mgr.remaining_handoff_siblings("parent-b", &other_parent_id),
+            0
+        );
+        assert_eq!(mgr.remaining_handoff_siblings("parent-c", &self_id), 0);
     }
 }

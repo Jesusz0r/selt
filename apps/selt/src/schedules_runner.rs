@@ -458,6 +458,8 @@ impl AppState {
             cwd_override: Some(cwd_resolved),
             project_key_override: Some(task.project_key.clone()),
             source_terminal_id: None,
+            source_session_id: None,
+            notify_parent: false,
             provider_override,
             model_override,
             effort_override: task.effort.clone(),

@@ -32,6 +32,7 @@ pub struct ParsedHandoffRequest {
     pub effort: Option<String>,
     pub title: Option<String>,
     pub focus: bool,
+    pub notify_parent: bool,
 }
 
 pub fn handoff_tool_definition() -> BuiltinToolDef {
@@ -83,12 +84,19 @@ pub fn handoff_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    props.insert(
+        "notify_parent".to_string(),
+        ToolSchema {
+            kind: SchemaType::Boolean,
+            ..Default::default()
+        },
+    );
 
     BuiltinToolDef {
         name: HANDOFF_TOOL_NAME,
         wire_definition: json!({
             "name": HANDOFF_TOOL_NAME,
-            "description": "Open a new interactive Selt terminal tab and hand off work to a fresh native Selt agent or external CLI (claude, codex, grok, gemini/agy, muse). Use for fresh sessions, model switches, or separate interactive streams (use spawn_subagent for silent background subtasks).",
+            "description": "Open a new interactive Selt terminal tab and hand off work to a fresh native Selt agent or external CLI (claude, codex, grok, gemini/agy, muse). By default (notify_parent=true), the child notifies this session automatically with its summary on completion. Pass focus=false when opening multiple parallel tabs, and use sessions(action=\"send\") to message live tabs. Use spawn_subagent for silent background subtasks.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -122,6 +130,10 @@ pub fn handoff_tool_definition() -> BuiltinToolDef {
                     "focus": {
                         "type": "boolean",
                         "description": "Focus new tab immediately (default true)."
+                    },
+                    "notify_parent": {
+                        "type": "boolean",
+                        "description": "Notify this session automatically when the handed-off session finishes (default true)."
                     }
                 }
             }
@@ -267,6 +279,10 @@ pub fn parse_handoff_request(
         });
 
     let focus = obj.get("focus").and_then(Value::as_bool).unwrap_or(true);
+    let notify_parent = obj
+        .get("notify_parent")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     Ok(ParsedHandoffRequest {
         target,
@@ -276,6 +292,7 @@ pub fn parse_handoff_request(
         effort,
         title,
         focus,
+        notify_parent,
     })
 }
 
@@ -370,10 +387,17 @@ fn run_handoff_with_target(
         && let Some(ref sid) = ctx.current_session_id
         && !req.prompt.contains(sid)
     {
-        format!(
-            "{}\n\n[Handoff from session {sid} — use the `sessions` tool (action=\"read\", session_id=\"{sid}\") if you need earlier context.]",
-            req.prompt
-        )
+        if req.notify_parent {
+            format!(
+                "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\", session_id=\"{sid}\") for earlier context or sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") to message the parent. Your final response will automatically be reported back to session {sid} when you finish.]",
+                req.prompt
+            )
+        } else {
+            format!(
+                "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\", session_id=\"{sid}\") for earlier context or sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") to message it.]",
+                req.prompt
+            )
+        }
     } else {
         req.prompt.clone()
     };
@@ -383,6 +407,7 @@ fn run_handoff_with_target(
         "target": req.target,
         "prompt": effective_prompt,
         "focus": req.focus,
+        "notifyParent": req.notify_parent,
         "cwd": ctx.cwd.to_string_lossy().to_string(),
     });
     if let Some(obj) = cmd.as_object_mut() {
@@ -424,9 +449,12 @@ fn run_handoff_with_target(
                 .data
                 .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
                 .unwrap_or_default();
-            ToolExecResult::ok(format!(
-                "{msg}{details}\nThe new session has been started; summarize the handoff briefly for the user and conclude this turn."
-            ))
+            let suffix = if req.notify_parent {
+                "The new session has been started and will automatically notify this session when it finishes. You can launch more sessions in parallel or conclude this turn and wait for completion notifications."
+            } else {
+                "The new session has been started; summarize the handoff briefly for the user and conclude this turn."
+            };
+            ToolExecResult::ok(format!("{msg}{details}\n{suffix}"))
         }
         Ok(resp) => {
             let err = resp
@@ -495,18 +523,21 @@ mod tests {
         assert_eq!(native.effort.as_deref(), Some("high"));
         assert_eq!(native.title.as_deref(), Some("Settings migration"));
         assert!(native.focus);
+        assert!(native.notify_parent);
 
         let agy = parse_handoff_request(
             &json!({
                 "prompt": "Review UI",
                 "target": "agy",
-                "focus": false
+                "focus": false,
+                "notify_parent": false
             }),
             Some(ProviderId::Anthropic),
         )
         .unwrap();
         assert_eq!(agy.target, "gemini");
         assert!(!agy.focus);
+        assert!(!agy.notify_parent);
 
         assert!(parse_handoff_request(&json!({ "prompt": "   " }), None).is_err());
         assert!(parse_handoff_request(&json!({ "prompt": "hi", "target": "vim" }), None).is_err());
@@ -636,10 +667,86 @@ mod tests {
         assert_eq!(received["command"]["effort"], "high");
         assert_eq!(received["command"]["title"], "Auth tests");
         assert_eq!(received["command"]["focus"], true);
+        assert_eq!(received["command"]["notifyParent"], true);
         assert_eq!(received["command"]["sourceSessionId"], "core-origin-42");
         let sent_prompt = received["command"]["prompt"].as_str().unwrap();
         assert!(sent_prompt.contains("Finish writing unit tests for auth.rs"));
         assert!(sent_prompt.contains("core-origin-42"));
-        assert!(sent_prompt.contains("sessions"));
+        assert!(sent_prompt.contains("sessions(action=\"read\""));
+        assert!(sent_prompt.contains("sessions(action=\"send\""));
+        assert!(sent_prompt.contains("automatically be reported back to session core-origin-42"));
+        assert!(
+            res.content
+                .contains("automatically notify this session when it finishes")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_with_notify_parent_false_sends_flag_and_omits_auto_report_hint() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::path::PathBuf::from(format!("/tmp/selt-ho-np-{short_id}.sock"));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "message": "Opened new Selt agent session (term-10)"
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let ctx = ToolContext {
+            cwd: std::env::temp_dir(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: Some("core-origin-99".into()),
+            provider: Some(ProviderId::Anthropic),
+            worldline_candidate: false,
+        };
+        let target = CliDiscoveryTarget {
+            socket_path: sock_path.clone(),
+            token: "tok-handoff-2".into(),
+        };
+        let res = run_handoff_with_target(
+            &ctx,
+            &json!({
+                "prompt": "Explore architecture options",
+                "target": "agent",
+                "notify_parent": false
+            }),
+            Some(target),
+        );
+        assert!(!res.is_error, "handoff failed: {}", res.content);
+        let received = server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        assert_eq!(received["command"]["notifyParent"], false);
+        let sent_prompt = received["command"]["prompt"].as_str().unwrap();
+        assert!(sent_prompt.contains("sessions(action=\"send\""));
+        assert!(!sent_prompt.contains("automatically be reported back"));
+        assert!(
+            res.content
+                .contains("summarize the handoff briefly for the user and conclude this turn.")
+        );
     }
 }

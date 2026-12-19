@@ -5,13 +5,17 @@
 //! `CacheUsageTracker`, and `codex_turn_state` persist cleanly between prompts.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+use selt_shared::session_inbox::{
+    SessionInboxKind, SessionInboxMessage, drain_session_inbox, format_inbox_messages_for_prompt,
+    format_inbox_system_notice, has_unread_session_inbox, sweep_stale_session_inbox_claims,
+};
 use serde_json::Value;
 
 use crate::auth::AuthStore;
@@ -98,11 +102,13 @@ pub(super) enum BgWorkerMsg {
         name: String,
         result: Result<(), String>,
     },
+    InboxMessages(Vec<SessionInboxMessage>),
 }
 
 struct RunPromptJob {
     prompt: String,
     images: Vec<Value>,
+    session_message_hop: u8,
     provider: ProviderId,
     model: String,
     effort: EffortLevel,
@@ -578,6 +584,7 @@ fn run_engine_actor(
                 let res = if let Some(ref mut eng) = engine {
                     match eng.sync_bundle_if_newer() {
                         Ok(()) => {
+                            eng.set_session_message_hop(job.session_message_hop);
                             eng.run_prompt_with_images(&job.prompt, &job.images, None, &mut |ev| {
                                 let _ = bg_tx.send(BgWorkerMsg::EngineEvent(ev));
                             })
@@ -647,6 +654,94 @@ pub(super) fn submit_turn_to_actor(
         .send(EngineCmd::RunPrompt(Box::new(RunPromptJob {
             prompt: effective_prompt,
             images: image_blocks,
+            session_message_hop: 0,
+            provider,
+            model: app.model.clone(),
+            effort: app.effort,
+            context_window: app.context_window,
+            output_limit,
+            catalog_hints,
+            permission_mode: app.permission_mode,
+            permission_rules,
+            plan_mode: app.plan_mode,
+            cancel,
+        })));
+}
+
+pub(super) fn max_inbox_batch_hop(msgs: &[SessionInboxMessage]) -> u8 {
+    msgs.iter()
+        .filter(|m| m.kind == SessionInboxKind::SessionMessage)
+        .map(|m| m.hop)
+        .max()
+        .unwrap_or(0)
+}
+
+pub(super) fn spawn_session_inbox_watcher(
+    events_dir: PathBuf,
+    terminal_id: String,
+    bg_tx: BgSender,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("selt-inbox-watch".into())
+        .spawn(move || {
+            sweep_stale_session_inbox_claims(&events_dir, &terminal_id);
+            let claimer_id = format!("tui-{}", std::process::id());
+            while !stop.load(Ordering::Relaxed) {
+                if has_unread_session_inbox(&events_dir, &terminal_id) {
+                    let msgs = drain_session_inbox(&events_dir, &terminal_id, &claimer_id);
+                    if !msgs.is_empty() && bg_tx.send(BgWorkerMsg::InboxMessages(msgs)).is_err() {
+                        break;
+                    }
+                }
+                for _ in 0..4 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+}
+
+pub(super) fn submit_inbox_turn_to_actor(
+    app: &mut TuiApp,
+    msgs: Vec<SessionInboxMessage>,
+    actor: &EngineActorHandle,
+    active_cancel: &mut Option<Arc<AtomicBool>>,
+) {
+    let Some(provider) = app.provider else {
+        app.push_system("No active provider. Run /login first.", true);
+        return;
+    };
+
+    for msg in &msgs {
+        app.push_system(format_inbox_system_notice(msg), false);
+    }
+    let prompt = format_inbox_messages_for_prompt(&msgs);
+    let session_message_hop = max_inbox_batch_hop(&msgs);
+
+    app.busy = true;
+    let cancel = Arc::new(AtomicBool::new(false));
+    *active_cancel = Some(Arc::clone(&cancel));
+
+    let matched_model = app
+        .catalogs
+        .get(&provider)
+        .and_then(|list| find_catalog_model(list, &app.model));
+    let output_limit = matched_model.and_then(|m| m.output_limit);
+    let catalog_hints = matched_model
+        .map(CatalogRouteHints::from_model)
+        .unwrap_or_default();
+    let permission_rules = ops::load_project_permission_rules(&app.cwd);
+    actor.set_permission_mode(app.permission_mode);
+
+    let _ = actor
+        .cmd_tx
+        .send(EngineCmd::RunPrompt(Box::new(RunPromptJob {
+            prompt,
+            images: Vec::new(),
+            session_message_hop,
             provider,
             model: app.model.clone(),
             effort: app.effort,
@@ -870,5 +965,94 @@ pub(super) fn cleanup_on_exit(
     for (request_id, tx) in pending {
         sidecar.emit_intervention_resolved(&request_id);
         let _ = tx.send(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front_matter::{FrontMatterDiagnostics, InstructionLoad};
+    use crate::host_images::AttachedImage;
+    use crate::tui::state::TuiSessionConfig;
+
+    fn test_app() -> TuiApp {
+        TuiApp::new(TuiSessionConfig {
+            provider: Some(ProviderId::Anthropic),
+            model: "claude-sonnet-4-20250514".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            effort: EffortLevel::Medium,
+            context_window: 128_000,
+            permission_mode: AgentPermissionMode::Default,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: InstructionLoad::NotLoaded,
+                project_instructions: InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn max_inbox_batch_hop_ignores_non_session_messages_and_uses_max_hop() {
+        let mut handoff = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "done");
+        handoff.hop = 4;
+        let mut subagent = SessionInboxMessage::new(SessionInboxKind::SubagentCompleted, "ok");
+        subagent.hop = 5;
+        assert_eq!(max_inbox_batch_hop(&[handoff.clone(), subagent]), 0);
+
+        let mut msg_low = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "hi");
+        msg_low.hop = 1;
+        let mut msg_high = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "follow up");
+        msg_high.hop = 3;
+        assert_eq!(max_inbox_batch_hop(&[handoff, msg_low, msg_high]), 3);
+    }
+
+    #[test]
+    fn submit_inbox_turn_preserves_composer_images_and_title() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let actor = EngineActorHandle {
+            cmd_tx,
+            steering: SteeringQueue::default(),
+            turn_active: Arc::new(AtomicBool::new(false)),
+            live_permissions: LivePermissionSync::new(AgentPermissionMode::Default),
+            handle: None,
+        };
+        let mut app = test_app();
+        app.composer = "draft in progress".to_string();
+        app.session_title = Some("Existing Title".to_string());
+        app.attached_images.push(AttachedImage {
+            id: "img-1".to_string(),
+            label: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            bytes_len: 128,
+            data_b64: "AAAA".to_string(),
+        });
+
+        let mut msg1 = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "finished");
+        msg1.hop = 5;
+        let mut msg2 = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "check status");
+        msg2.hop = 2;
+        let expected_prompt = format_inbox_messages_for_prompt(&[msg1.clone(), msg2.clone()]);
+        let mut active_cancel = None;
+
+        submit_inbox_turn_to_actor(&mut app, vec![msg1, msg2], &actor, &mut active_cancel);
+
+        assert!(app.busy);
+        assert!(active_cancel.is_some());
+        assert_eq!(app.composer, "draft in progress");
+        assert_eq!(app.attached_images.len(), 1);
+        assert_eq!(app.session_title.as_deref(), Some("Existing Title"));
+
+        match cmd_rx.try_recv().expect("expected RunPrompt command") {
+            EngineCmd::RunPrompt(job) => {
+                assert_eq!(job.prompt, expected_prompt);
+                assert!(job.images.is_empty());
+                assert_eq!(job.session_message_hop, 2);
+            }
+            _ => panic!("expected EngineCmd::RunPrompt"),
+        }
     }
 }

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use selt_agent::engine::{AgentConfig, AgentEngine, SubagentRuntimeConfig};
+use selt_agent::engine::{AgentConfig, AgentEngine, EngineEvent, SubagentRuntimeConfig};
 use selt_agent::models::EffortLevel;
 use selt_agent::protocol::client::ProviderTransport;
 use selt_agent::protocol::wire::{
@@ -893,4 +893,348 @@ fn cli_subagent_task_emits_framed_error_for_invalid_task_file() {
             .unwrap_or_default()
             .contains("unsupported version")
     );
+}
+
+#[test]
+fn live_child_outbox_surfaces_through_engine_subagent_progress_event() {
+    let dir = temp_dir("outbox-progress");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+
+    let ev_bg = events.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        let task_name = subagent_task_file_name("term-prog", "bg-1").unwrap();
+        while !stop_bg.load(Ordering::Relaxed) {
+            let task_path = ev_bg.join(&task_name);
+            if task_path.exists()
+                && let Ok(task) = read_subagent_task_file(&task_path)
+            {
+                commit_subagent_admission(&ev_bg, "term-prog", "bg-1", task.created_at, Ok(()))
+                    .unwrap();
+                fs::write(
+                    ev_bg.join(subagent_live_file_name("term-prog", "bg-1").unwrap()),
+                    "live",
+                )
+                .unwrap();
+                append_subagent_outbox_message(&ev_bg, "term-prog", "bg-1", "checking module A")
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+                append_subagent_outbox_message(&ev_bg, "term-prog", "bg-1", "checking module B")
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+                let rf = SubagentResultFile {
+                    version: selt_shared::subagent_wire::SUBAGENT_TASK_VERSION,
+                    run_id: "bg-1".into(),
+                    outcome: SubagentOutcome::Settled,
+                    result: "all clear".into(),
+                    error: None,
+                    flags: Vec::new(),
+                    touched: Vec::new(),
+                    settled_at: 1,
+                };
+                write_subagent_result_file(&ev_bg, "term-prog", &rf).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "u1",
+                    "name": "spawn_subagent",
+                    "input": {"task": "Check modules", "read_only": true}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Waiting for child progress."})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "Synthesized child result."})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-prog".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-prog".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-prog".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(2_000),
+                fan_in_timeout_ms: Some(5_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+
+    let mut progress_events = Vec::new();
+    let sum = engine
+        .run_prompt("Check modules", None, &mut |ev| {
+            if let EngineEvent::SubagentProgress(line) = ev {
+                progress_events.push(line);
+            }
+        })
+        .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    worker.join().unwrap();
+
+    assert_eq!(sum.status, "success");
+    assert_eq!(sum.final_text, "Synthesized child result.");
+    assert!(
+        progress_events.contains(&"[bg-1] checking module A".to_string()),
+        "expected progress A in {progress_events:?}"
+    );
+    assert!(
+        progress_events.contains(&"[bg-1] checking module B".to_string()),
+        "expected progress B in {progress_events:?}"
+    );
+}
+
+#[test]
+fn plan_and_read_only_allow_sessions_list_and_refuse_sessions_send() {
+    for (label, plan_mode, read_only, expected_err) in [
+        (
+            "plan",
+            true,
+            false,
+            "/plan mode permits read-only tools only; 'sessions' send was refused",
+        ),
+        (
+            "readonly",
+            false,
+            true,
+            "read-only mode refuses 'sessions' send",
+        ),
+    ] {
+        let dir = temp_dir(&format!("sessions-gate-{label}"));
+        let proj = dir.join("proj");
+        let events = dir.join("events");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&events).unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: Mutex::new(VecDeque::from([
+                ModelResponse {
+                    blocks: vec![
+                        json!({
+                            "type": "tool_use",
+                            "id": "list_1",
+                            "name": "sessions",
+                            "input": {"action": "list"}
+                        }),
+                        json!({
+                            "type": "tool_use",
+                            "id": "send_1",
+                            "name": "sessions",
+                            "input": {"action": "send", "terminal_id": "term-2", "message": "hello"}
+                        }),
+                    ],
+                    stop_reason: StopReason::ToolUse,
+                    usage: ResponseUsage::default(),
+                },
+                ModelResponse {
+                    blocks: vec![json!({"type": "text", "text": "done"})],
+                    stop_reason: StopReason::EndTurn,
+                    usage: ResponseUsage::default(),
+                },
+            ])),
+            captured_prompts: Arc::clone(&captured),
+        };
+
+        let mut engine = AgentEngine::new(
+            AgentConfig {
+                provider: ProviderId::Anthropic,
+                model: "claude-sonnet-5-5".into(),
+                cwd: proj,
+                user_agents_path: None,
+                user_skill_dir: None,
+                session_id: format!("s-{label}"),
+                session_bundle: SessionBundle::new(dir.join("sess")),
+                sidecar: SidecarWriter::new(Some(events.clone()), Some("term-1".into()), 1),
+                effort: EffortLevel::Medium,
+                max_tokens: 1024,
+                context_window: None,
+                catalog_hints: Default::default(),
+                permission_mode: AgentPermissionMode::Always,
+                permission_rules: ProjectPermissionRules::default(),
+                plan_mode,
+                read_only,
+                worldline_candidate: false,
+                mcp_config_path: None,
+                mcp_auth_path: None,
+                allow_loopback_mcp: false,
+                subagent: SubagentRuntimeConfig {
+                    depth: 0,
+                    events_dir: Some(events),
+                    terminal_id: Some("term-1".into()),
+                    active_run_id: None,
+                    admission_timeout_ms: Some(1_000),
+                    fan_in_timeout_ms: Some(1_000),
+                },
+                approve_bash: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            transport,
+        );
+
+        let mut outcomes: BTreeMap<String, (bool, String)> = BTreeMap::new();
+        let sum = engine
+            .run_prompt("List and send", None, &mut |ev| {
+                if let EngineEvent::ToolEnd {
+                    call_id,
+                    ok,
+                    output,
+                    ..
+                } = ev
+                {
+                    outcomes.insert(call_id, (ok, output));
+                }
+            })
+            .unwrap();
+        assert_eq!(sum.status, "success");
+        let (list_ok, list_out) = outcomes.get("list_1").expect("list tool_end");
+        assert!(
+            *list_ok,
+            "{label}: expected sessions(list) to be allowed, got: {list_out}"
+        );
+        let (send_ok, send_out) = outcomes.get("send_1").expect("send tool_end");
+        assert!(
+            !send_ok,
+            "{label}: expected sessions(send) to be refused, got: {send_out}"
+        );
+        assert!(
+            send_out.contains(expected_err),
+            "{label}: expected '{expected_err}' in '{send_out}'"
+        );
+    }
+}
+
+#[test]
+fn stale_mailbox_injected_once_until_updated() {
+    let dir = temp_dir("mailbox-dedup");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+    let mailbox_path = events.join("mailbox-term-mb.txt");
+    fs::write(&mailbox_path, "note-one").unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "turn 1"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "turn 2"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "turn 3"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-mb".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-mb".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-mb".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(1_000),
+                fan_in_timeout_ms: Some(1_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+
+    engine.run_prompt("first", None, &mut |_| {}).unwrap();
+    engine.run_prompt("second", None, &mut |_| {}).unwrap();
+    fs::write(&mailbox_path, "note-one\nnote-two").unwrap();
+    engine.run_prompt("third", None, &mut |_| {}).unwrap();
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].matches("<mailbox>").count(), 1);
+    assert!(reqs[0].contains("note-one"));
+    assert_eq!(
+        reqs[1].matches("<mailbox>").count(),
+        1,
+        "unchanged mailbox must not be re-injected on turn 2"
+    );
+    assert_eq!(
+        reqs[2].matches("<mailbox>").count(),
+        2,
+        "updated mailbox must be re-injected on turn 3"
+    );
+    assert!(reqs[2].contains("note-two"));
 }

@@ -11,6 +11,7 @@ pub mod preferences;
 pub mod preview_shm;
 pub mod project_keys;
 pub mod review_hunk;
+pub mod session_inbox;
 pub mod session_meta;
 pub mod subagent_approval;
 pub mod subagent_wire;

@@ -39,7 +39,8 @@ use workers::{
     BgSender, BgWorkerMsg, EngineActorHandle, LoopEvent, cleanup_on_exit, poll_pending_host_images,
     spawn_bang_bg, spawn_file_index_scan, spawn_mcp_auth_bg, spawn_mcp_connect_bg,
     spawn_oauth_login_bg, spawn_provider_catalog_fetch, spawn_rate_catalog_fetch,
-    submit_or_steer_prompt, submit_turn_to_actor,
+    spawn_session_inbox_watcher, submit_inbox_turn_to_actor, submit_or_steer_prompt,
+    submit_turn_to_actor,
 };
 
 pub use crate::tui::auth_flow::{
@@ -216,6 +217,15 @@ fn run_tui_loop(
     });
 
     let bg_tx = BgSender::new(loop_tx);
+    let inbox_stop = Arc::new(AtomicBool::new(false));
+    if let (Some(events_dir), Some(tid)) = (&opts.sidecar_events_dir, &opts.terminal_id) {
+        spawn_session_inbox_watcher(
+            events_dir.clone(),
+            tid.clone(),
+            bg_tx.clone(),
+            Arc::clone(&inbox_stop),
+        );
+    }
     let mut engine_actor =
         EngineActorHandle::spawn(auth_store.clone(), opts.clone(), bg_tx.clone());
     sidecar.emit_session_ready(&opts.session_id, &app.model);
@@ -263,6 +273,7 @@ fn run_tui_loop(
     let mut decoder = KeyDecoder::default();
     let mut active_cancel: Option<Arc<AtomicBool>> = None;
     let mut pending_bash_replies: BTreeMap<String, mpsc::Sender<bool>> = BTreeMap::new();
+    let mut pending_inbox: Vec<selt_shared::session_inbox::SessionInboxMessage> = Vec::new();
     let mut needs_redraw = true;
     let mut last_size = terminal_size();
     let mut last_resize_check = Instant::now();
@@ -338,6 +349,7 @@ fn run_tui_loop(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                inbox_stop.store(true, Ordering::Relaxed);
                 cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
                 engine_actor.shutdown();
                 return Ok(());
@@ -349,6 +361,7 @@ fn run_tui_loop(
         for ev in pending_events {
             match ev {
                 LoopEvent::StdinEof => {
+                    inbox_stop.store(true, Ordering::Relaxed);
                     cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
                     engine_actor.shutdown();
                     return Ok(());
@@ -374,6 +387,9 @@ fn run_tui_loop(
                     needs_redraw = true;
                     match msg {
                         BgWorkerMsg::EngineEvent(ev) => app.apply_engine_event(&ev),
+                        BgWorkerMsg::InboxMessages(msgs) => {
+                            pending_inbox.extend(msgs);
+                        }
                         BgWorkerMsg::FileIndexLoaded(files) => {
                             app.set_file_index(files);
                         }
@@ -723,6 +739,7 @@ fn run_tui_loop(
                     let _ = stdout.flush();
                 }
                 TuiAction::Exit => {
+                    inbox_stop.store(true, Ordering::Relaxed);
                     cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
                     engine_actor.shutdown();
                     return Ok(());
@@ -864,6 +881,7 @@ fn run_tui_loop(
                             }
                         }
                         SlashOutcome::Quit => {
+                            inbox_stop.store(true, Ordering::Relaxed);
                             cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
                             engine_actor.shutdown();
                             return Ok(());
@@ -1095,6 +1113,19 @@ fn run_tui_loop(
                 None,
                 Some(app.permission_mode.as_str()),
             );
+        }
+
+        if !pending_inbox.is_empty()
+            && !app.busy
+            && app.choice.is_none()
+            && app.secret_prompt_for.is_none()
+            && app.provider.is_some()
+            && !app.has_queued_prompts()
+        {
+            let batch = std::mem::take(&mut pending_inbox);
+            submit_inbox_turn_to_actor(app, batch, &engine_actor, &mut active_cancel);
+            app.scroll_to_bottom();
+            needs_redraw = true;
         }
     }
 }

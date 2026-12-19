@@ -69,6 +69,30 @@ fn find_context_file(events_dir: &Path, kind: &str, terminal_id: &str) -> Option
 
 /// Read up to `HOST_CONTEXT_BYTES` across host context files with per-file digests.
 pub fn read_context_files(events_dir: &Path, terminal_id: &str) -> ContextFilesResult {
+    read_context_files_inner(events_dir, terminal_id, None)
+}
+
+/// Read host context files while omitting `<mailbox>` when its content hash matches
+/// `last_mailbox_hash`. Updates `*last_mailbox_hash` to the current mailbox digest hash.
+pub fn read_context_files_dedup_mailbox(
+    events_dir: &Path,
+    terminal_id: &str,
+    last_mailbox_hash: &mut Option<String>,
+) -> ContextFilesResult {
+    let result = read_context_files_inner(events_dir, terminal_id, last_mailbox_hash.as_deref());
+    *last_mailbox_hash = result
+        .digests
+        .iter()
+        .find(|d| d.kind == "mailbox")
+        .and_then(|d| d.content_hash.clone());
+    result
+}
+
+fn read_context_files_inner(
+    events_dir: &Path,
+    terminal_id: &str,
+    skip_mailbox_hash: Option<&str>,
+) -> ContextFilesResult {
     if terminal_id.trim().is_empty() || !events_dir.is_dir() {
         return ContextFilesResult::default();
     }
@@ -120,6 +144,16 @@ pub fn read_context_files(events_dir: &Path, terminal_id: &str) -> ContextFilesR
             continue;
         }
         let hash = sha256_hex(text.as_bytes());
+        if kind == "mailbox" && skip_mailbox_hash == Some(hash.as_str()) {
+            digests.push(ContextFileDigest {
+                kind: kind.to_string(),
+                present: true,
+                size: Some(size),
+                consumed_bytes: 0,
+                content_hash: Some(hash),
+            });
+            continue;
+        }
         let consumed = text.len().min(remaining);
         remaining = remaining.saturating_sub(consumed);
         sections.push(format!("<{kind}>\n{text}\n</{kind}>"));
@@ -329,4 +363,50 @@ pub fn admit_host_mutation(
     }
     let _ = fs::remove_file(&req_path);
     Err("error: timed out awaiting host mutation preflight".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_mailbox_omits_unchanged_and_reincludes_updated() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-host-mailbox-dedup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tid = "term-1";
+        let mailbox_path = dir.join(format!("mailbox-{tid}.txt"));
+        fs::write(&mailbox_path, "first note").unwrap();
+
+        let mut last_hash = None;
+        let first = read_context_files_dedup_mailbox(&dir, tid, &mut last_hash);
+        assert!(first.text.contains("<mailbox>\nfirst note\n</mailbox>"));
+        assert!(last_hash.is_some());
+        let first_hash = last_hash.clone();
+
+        let second = read_context_files_dedup_mailbox(&dir, tid, &mut last_hash);
+        assert!(!second.text.contains("<mailbox>"));
+        assert_eq!(last_hash, first_hash);
+        let mb_digest = second
+            .digests
+            .iter()
+            .find(|d| d.kind == "mailbox")
+            .expect("mailbox digest present");
+        assert!(mb_digest.present);
+        assert_eq!(mb_digest.consumed_bytes, 0);
+        assert_eq!(mb_digest.content_hash, first_hash);
+
+        fs::write(&mailbox_path, "first note\nsecond note").unwrap();
+        let third = read_context_files_dedup_mailbox(&dir, tid, &mut last_hash);
+        assert!(
+            third
+                .text
+                .contains("<mailbox>\nfirst note\nsecond note\n</mailbox>")
+        );
+        assert_ne!(last_hash, first_hash);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

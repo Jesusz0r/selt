@@ -22,7 +22,8 @@ use crate::engine_subagents::{
     execute_message_subagent, execute_spawn_subagent_batch, prepare_mcp_tool_call,
 };
 use crate::host::{
-    admit_host_mutation, read_context_files, read_protected_paths, visible_assistant_text,
+    admit_host_mutation, read_context_files_dedup_mailbox, read_protected_paths,
+    visible_assistant_text,
 };
 use crate::models::{EffortLevel, clamp_effort, fallback_context_window, supported_effort_levels};
 use crate::projection::{DEFAULT_OVERLAY_BYTES, WireMessage};
@@ -277,7 +278,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
             .events_dir
             .as_deref()
             .zip(self.config.subagent.terminal_id.as_deref())
-            .map(|(dir, tid)| read_context_files(dir, tid).text)
+            .map(|(dir, tid)| {
+                read_context_files_dedup_mailbox(dir, tid, &mut self.last_mailbox_hash).text
+            })
             .filter(|t| !t.is_empty());
         let merged_ctx: Option<String> = match (host_context, disk_host_ctx) {
             (Some(a), Some(b)) if !a.trim().is_empty() => Some(format!("{a}\n\n{b}")),
@@ -539,6 +542,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             let mut runnable_mcp = Vec::new();
             let mut runnable_spawns = Vec::new();
             let mut runnable_messages = Vec::new();
+            let mut runnable_session_sends: Vec<(usize, Value)> = Vec::new();
             let mut deferred_reuses: Vec<(usize, usize)> = Vec::new();
             for entry in wave {
                 let (_, name, raw_input) = &tool_uses[entry.index];
@@ -642,6 +646,40 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     exec_results[entry.index] = Some(ToolExecResult::refused(err));
                     continue;
                 }
+                if name == "sessions"
+                    && input_obj
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some("send")
+                {
+                    if self.config.plan_mode {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(
+                            "error: /plan mode permits read-only tools only; 'sessions' send was refused",
+                        ));
+                        continue;
+                    }
+                    if self.config.read_only {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(
+                            "error: read-only mode refuses 'sessions' send",
+                        ));
+                        continue;
+                    }
+                    if self.config.worldline_candidate {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(
+                            "error: sessions send is disabled in worldline candidates",
+                        ));
+                        continue;
+                    }
+                    if self.config.subagent.depth >= crate::subagents::MAX_SUBAGENT_DEPTH {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(
+                            "error: sessions send is not available in background subagents",
+                        ));
+                        continue;
+                    }
+                    runnable_session_sends.push((entry.index, input_obj));
+                    continue;
+                }
                 if matches!(
                     name.as_str(),
                     "edit" | "write_file" | "edit_file" | "delete_file" | "rename_file"
@@ -697,6 +735,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     path: None,
                 });
             }
+            for (idx, _) in &runnable_session_sends {
+                let call_id = tool_uses[*idx].0.clone();
+                self.config.sidecar.emit_tool_start("sessions", None);
+                on_event(EngineEvent::ToolStart {
+                    call_id,
+                    name: "sessions".to_string(),
+                    path: None,
+                });
+            }
 
             if runnable_builtins.len() > 1 {
                 let batch = run_builtin_batch(&tool_ctx, &runnable_builtins);
@@ -743,6 +790,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 on_event(EngineEvent::SubagentCount(
                     self.subagent_registry.active_runs().len(),
                 ));
+                exec_results[idx] = Some(res);
+            }
+
+            for (idx, inp) in runnable_session_sends {
+                let res = crate::tools::sessions::run_sessions_with_hop(
+                    &tool_ctx,
+                    &inp,
+                    self.session_message_hop,
+                );
                 exec_results[idx] = Some(res);
             }
 

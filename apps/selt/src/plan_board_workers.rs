@@ -206,8 +206,9 @@ impl AppState {
             }
             SidecarEventKind::AgentSettled { outcome, .. } => {
                 self.release_agent_lease(&ev.terminal_id);
-                let clean = outcome.as_deref().unwrap_or("success") == "success";
-                let interrupted = outcome.as_deref() == Some("interrupted");
+                let outcome_str = outcome.as_deref().unwrap_or("success");
+                let clean = outcome_str == "success";
+                let interrupted = outcome_str == "interrupted";
                 let matching: Vec<String> = self
                     .plan_board_ui
                     .workers
@@ -218,6 +219,7 @@ impl AppState {
                 for wid in matching {
                     self.settle_dispatched_worker(&wid, clean, interrupted);
                 }
+                self.notify_handoff_parent_if_armed(&ev.terminal_id, outcome_str);
             }
             SidecarEventKind::AgentSettings {
                 model,
@@ -281,7 +283,7 @@ impl AppState {
             .plan_board_ui
             .subagent_host
             .drain_settled_notifications();
-        for (_parent_tid, res) in settled {
+        for (parent_tid, res) in settled {
             let (tone, sound_event) = match res.outcome {
                 SubagentOutcome::Settled => (
                     ToastTone::Info,
@@ -297,6 +299,11 @@ impl AppState {
                 tone,
                 format!("Subagent {} {}", res.run_id, res.outcome.as_str()),
             );
+            self.plan_board_ui.pending_async_subagent_wakeups.push((
+                parent_tid,
+                res,
+                Instant::now(),
+            ));
             changed = true;
         }
 
@@ -372,6 +379,7 @@ impl AppState {
         if self.poll_companion_server() {
             changed = true;
         }
+        self.poll_pending_async_subagent_wakeups();
 
         changed
     }

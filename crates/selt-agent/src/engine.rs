@@ -48,6 +48,7 @@ use crate::session::{
 };
 use crate::sidecar::SidecarWriter;
 use crate::stall::{StallMonitor, StallVerdict, ToolTurnCall};
+use crate::subagents::protocol::take_subagent_outbox_lines;
 use crate::subagents::{
     MAX_SUBAGENT_DEPTH, SubagentRegistry, reconcile_subagent_runs, subagent_tool_schemas,
     visible_subagent_tools,
@@ -80,6 +81,7 @@ pub enum EngineEvent {
     Meter(String),
     StallRecovery(String),
     SubagentCount(usize),
+    SubagentProgress(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +157,9 @@ pub struct AgentEngine<T: ProviderTransport> {
     builtin_defs: Vec<BuiltinToolDef>,
     pub(crate) mcp_session: McpSession,
     pub(crate) subagent_registry: SubagentRegistry,
+    subagent_outbox_seen: BTreeMap<String, u64>,
+    last_mailbox_hash: Option<String>,
+    pub(crate) session_message_hop: u8,
     child_inbox_seq: u64,
     pub(crate) history: Vec<ReplayMessage>,
     pub(crate) overlays: RequestOverlays,
@@ -225,6 +230,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
             builtin_defs,
             mcp_session: McpSession::new(),
             subagent_registry: SubagentRegistry::new(),
+            subagent_outbox_seen: BTreeMap::new(),
+            last_mailbox_hash: None,
+            session_message_hop: 0,
             child_inbox_seq: 0,
             history: Vec::new(),
             overlays: RequestOverlays::default(),
@@ -269,6 +277,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
             self.config.permission_rules =
                 crate::tui::load_project_permission_rules(&self.config.cwd);
         }
+    }
+
+    pub fn set_session_message_hop(&mut self, hop: u8) {
+        self.session_message_hop = hop;
     }
 
     pub fn system_prompt(&self) -> &str {
@@ -517,6 +529,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     on_event(EngineEvent::SubagentCount(
                         self.subagent_registry.active_runs().len(),
                     ));
+                }
+                for line in
+                    take_subagent_outbox_lines(events_dir, tid, &mut self.subagent_outbox_seen)
+                {
+                    on_event(EngineEvent::SubagentProgress(line));
                 }
             }
             let _ = drain_child_inbox_turns(
@@ -877,6 +894,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     &self.steering,
                     &mut self.next_seq,
                     &mut self.history,
+                    &mut self.subagent_outbox_seen,
+                    &mut |line| on_event(EngineEvent::SubagentProgress(line)),
                 )? {
                     on_event(EngineEvent::SubagentCount(
                         self.subagent_registry.active_runs().len(),
@@ -926,6 +945,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 );
             }
             self.persist_message(asst_msg, false)?;
+            if self.config.subagent.active_run_id.is_some() && !final_text.trim().is_empty() {
+                record_child_outbox_turn(
+                    &self.config,
+                    &selt_shared::truncate_utf8(final_text.trim(), 600),
+                );
+            }
 
             pause_tracker.record_client_tool_turn();
             let truncated_turn = matches!(response.stop_reason, StopReason::MaxTokens);

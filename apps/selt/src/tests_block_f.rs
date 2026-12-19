@@ -655,3 +655,508 @@ fn subagent_spawn_works_in_general_workspace_without_open_project() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn handoff_child_settle_notifies_parent_once_with_summary_and_sibling_count() {
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+
+    let data_dir = temp_dir("handoff-settle-data");
+    let proj_dir = temp_dir("handoff-settle-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let parent_tid = state.terminals.seed_demo_tab("agent", b"parent\r\n");
+    let child1_tid = state.terminals.seed_demo_tab("agent", b"child1\r\n");
+    let child2_tid = state.terminals.seed_demo_tab("agent", b"child2\r\n");
+
+    let child1_session_file = data_dir.join("child1-bundle/current/session.jsonl");
+    fs::create_dir_all(child1_session_file.parent().unwrap()).unwrap();
+    fs::write(
+        &child1_session_file,
+        "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Finished child 1 summary.\"}]}}\n",
+    )
+    .unwrap();
+    let child2_session_file = data_dir.join("child2-bundle/current/session.jsonl");
+    fs::create_dir_all(child2_session_file.parent().unwrap()).unwrap();
+    fs::write(
+        &child2_session_file,
+        "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Finished child 2 summary.\"}]}}\n",
+    )
+    .unwrap();
+
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == parent_tid) {
+        tab.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-parent".into()),
+            session_file: None,
+        };
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == child1_tid) {
+        tab.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-child-1".into()),
+            session_file: Some(child1_session_file),
+        };
+        tab.title = "Child One".into();
+        tab.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: parent_tid.clone(),
+            session_id: Some("sess-parent".into()),
+            notify_on_settle: true,
+        });
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == child2_tid) {
+        tab.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-child-2".into()),
+            session_file: Some(child2_session_file),
+        };
+        tab.title = "Child Two".into();
+        tab.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: parent_tid.clone(),
+            session_id: Some("sess-parent".into()),
+            notify_on_settle: true,
+        });
+    }
+
+    // Child 1 settles: 1 sibling remains.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: child1_tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    let msgs1 = drain_session_inbox(&events_dir, &parent_tid, "test");
+    assert_eq!(msgs1.len(), 1);
+    assert_eq!(msgs1[0].kind, SessionInboxKind::HandoffCompleted);
+    assert_eq!(
+        msgs1[0].from_terminal_id.as_deref(),
+        Some(child1_tid.as_str())
+    );
+    assert_eq!(msgs1[0].from_session_id.as_deref(), Some("sess-child-1"));
+    assert_eq!(msgs1[0].outcome.as_deref(), Some("success"));
+    assert_eq!(msgs1[0].remaining_siblings, Some(1));
+    assert_eq!(msgs1[0].body, "Finished child 1 summary.");
+
+    // Second AgentSettled on child 1 must NOT notify again (one-shot disarm).
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: child1_tid,
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    assert!(drain_session_inbox(&events_dir, &parent_tid, "test").is_empty());
+
+    // Child 2 settles: 0 siblings remain.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: child2_tid,
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    let msgs2 = drain_session_inbox(&events_dir, &parent_tid, "test");
+    assert_eq!(msgs2.len(), 1);
+    assert_eq!(msgs2[0].remaining_siblings, Some(0));
+    assert_eq!(msgs2[0].body, "Finished child 2 summary.");
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn handoff_child_unexpected_exit_notifies_parent_via_poll_exited() {
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+
+    let data_dir = temp_dir("handoff-exit-data");
+    let proj_dir = temp_dir("handoff-exit-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let parent_tid = state.terminals.seed_demo_tab("agent", b"parent\r\n");
+    let child_tid = state.terminals.seed_demo_tab("agent", b"child\r\n");
+
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == parent_tid) {
+        tab.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-parent".into()),
+            session_file: None,
+        };
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == child_tid) {
+        tab.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-child".into()),
+            session_file: None,
+        };
+        tab.exited_code = Some(1);
+        tab.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: parent_tid.clone(),
+            session_id: Some("sess-parent".into()),
+            notify_on_settle: true,
+        });
+    }
+
+    state.poll_exited_handoff_children();
+    let msgs = drain_session_inbox(&events_dir, &parent_tid, "test");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].kind, SessionInboxKind::HandoffCompleted);
+    assert_eq!(msgs[0].outcome.as_deref(), Some("exited (code 1)"));
+    assert_eq!(msgs[0].remaining_siblings, Some(0));
+
+    // Disarmed after first notification.
+    state.poll_exited_handoff_children();
+    assert!(drain_session_inbox(&events_dir, &parent_tid, "test").is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn cli_session_send_enforces_guards_and_arms_notify_on_done() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-send-data");
+    let proj_dir = temp_dir("session-send-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let sender_tid = state.terminals.seed_demo_tab("agent", b"sender\r\n");
+    let target_tid = state.terminals.seed_demo_tab("agent", b"target\r\n");
+    let exited_tid = state.terminals.seed_demo_tab("agent", b"exited\r\n");
+    let other_proj_tid = state.terminals.seed_demo_tab("agent", b"other\r\n");
+    let shell_tid = state.terminals.seed_demo_tab("shell", b"shell\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == sender_tid) {
+        t.project_key = proj_key.clone();
+        t.title = "Sender Tab".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-sender".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == target_tid) {
+        t.project_key = proj_key.clone();
+        t.title = "Target Tab".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-target".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == exited_tid) {
+        t.project_key = proj_key.clone();
+        t.exited_code = Some(0);
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-exited".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state
+        .terminals
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == other_proj_tid)
+    {
+        t.project_key = "other-project-key".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-other".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == shell_tid) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Shell {
+            program: "/bin/sh".into(),
+        };
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // Cross-project rejected.
+    assert!(
+        !send_cmd(
+            &mut state,
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": sender_tid,
+                "sourceSessionId": "sess-sender",
+                "targetTerminalId": other_proj_tid,
+                "message": "hi"
+            })
+        )
+        .ok
+    );
+    // Self-send rejected.
+    assert!(
+        !send_cmd(
+            &mut state,
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": sender_tid,
+                "sourceSessionId": "sess-sender",
+                "targetSessionId": "sess-sender",
+                "message": "hi"
+            })
+        )
+        .ok
+    );
+    // Exited rejected.
+    assert!(
+        !send_cmd(
+            &mut state,
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": sender_tid,
+                "targetTerminalId": exited_tid,
+                "message": "hi"
+            })
+        )
+        .ok
+    );
+    // Non-agent rejected.
+    assert!(
+        !send_cmd(
+            &mut state,
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": sender_tid,
+                "targetTerminalId": shell_tid,
+                "message": "hi"
+            })
+        )
+        .ok
+    );
+    // hop > 6 rejected.
+    assert!(
+        !send_cmd(
+            &mut state,
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": sender_tid,
+                "targetTerminalId": target_tid,
+                "message": "hi",
+                "hop": 7
+            })
+        )
+        .ok
+    );
+
+    // Valid send with notifyOnDone: true delivers message and arms handoff_parent.
+    let resp = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": sender_tid,
+            "sourceSessionId": "sess-sender",
+            "targetSessionId": "sess-target",
+            "message": "Please check tests.",
+            "hop": 2,
+            "notifyOnDone": true
+        }),
+    );
+    assert!(resp.ok, "expected ok, got: {:?}", resp.error);
+    let delivered = drain_session_inbox(&events_dir, &target_tid, "test");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].kind, SessionInboxKind::SessionMessage);
+    assert_eq!(delivered[0].body, "Please check tests.");
+    assert_eq!(delivered[0].hop, 2);
+    assert_eq!(delivered[0].from_title.as_deref(), Some("Sender Tab"));
+
+    let target_tab = state
+        .terminals
+        .tabs
+        .iter()
+        .find(|t| t.id == target_tid)
+        .unwrap();
+    let hp = target_tab.handoff_parent.as_ref().unwrap();
+    assert_eq!(hp.terminal_id, sender_tid);
+    assert_eq!(hp.session_id.as_deref(), Some("sess-sender"));
+    assert!(hp.notify_on_settle);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn cli_session_list_live_filters_by_project_and_reports_busy_exited_parent() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-list-live-data");
+    let proj_dir = temp_dir("session-list-live-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_agent = state.terminals.seed_demo_tab("agent", b"a\r\n");
+    let t_child = state.terminals.seed_demo_tab("agent", b"c\r\n");
+    let t_other = state.terminals.seed_demo_tab("agent", b"o\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_agent) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-a".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_child) {
+        t.project_key = proj_key.clone();
+        t.exited_code = Some(0);
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-c".into()),
+            session_file: None,
+        };
+        t.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_agent.clone(),
+            session_id: Some("sess-a".into()),
+            notify_on_settle: true,
+        });
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_other) {
+        t.project_key = "different-proj".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-other".into()),
+            session_file: None,
+        };
+    }
+
+    // Mark t_agent busy via sidecar event.
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: t_agent.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentStart {
+            run_id: Some("work".into()),
+        },
+    });
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_list_live",
+            "terminalId": t_agent,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok);
+    let data = resp.data.unwrap();
+    let sessions = data["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+
+    let a_row = sessions
+        .iter()
+        .find(|s| s["terminalId"] == t_agent)
+        .unwrap();
+    assert_eq!(a_row["busy"], true);
+    assert_eq!(a_row["exited"], false);
+    assert!(a_row["parentTerminalId"].is_null());
+
+    let c_row = sessions
+        .iter()
+        .find(|s| s["terminalId"] == t_child)
+        .unwrap();
+    assert_eq!(c_row["busy"], false);
+    assert_eq!(c_row["exited"], true);
+    assert_eq!(c_row["parentTerminalId"], t_agent);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn async_subagent_wakeup_delivers_when_result_file_exists_and_skips_when_consumed() {
+    use std::time::Instant;
+
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_shared::subagent_wire::{
+        SUBAGENT_RESULT_VERSION, SubagentOutcome, SubagentResultFile, subagent_result_file_name,
+        write_subagent_result_file,
+    };
+    use selt_terminal::state::TerminalTabKind;
+
+    let data_dir = temp_dir("async-subagent-wakeup-data");
+    let proj_dir = temp_dir("async-subagent-wakeup-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let parent_tid = state.terminals.seed_demo_tab("agent", b"parent\r\n");
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == parent_tid) {
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-parent".into()),
+            session_file: None,
+        };
+    }
+
+    // Case 1: result.json still exists -> wakeup delivers SubagentCompleted and cleans result.json.
+    let res1 = SubagentResultFile {
+        version: SUBAGENT_RESULT_VERSION,
+        run_id: "bg-1".into(),
+        outcome: SubagentOutcome::Settled,
+        result: "Checked all modules.".into(),
+        error: None,
+        flags: Vec::new(),
+        touched: vec!["src/lib.rs".into()],
+        settled_at: 100,
+    };
+    write_subagent_result_file(&events_dir, &parent_tid, &res1).unwrap();
+    state.plan_board_ui.pending_async_subagent_wakeups.push((
+        parent_tid.clone(),
+        res1,
+        Instant::now(),
+    ));
+
+    state.poll_pending_async_subagent_wakeups();
+    let msgs = drain_session_inbox(&events_dir, &parent_tid, "test");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].kind, SessionInboxKind::SubagentCompleted);
+    assert_eq!(msgs[0].from_session_id.as_deref(), Some("bg-1"));
+    assert_eq!(msgs[0].outcome.as_deref(), Some("settled"));
+    assert!(msgs[0].body.contains("Checked all modules."));
+    assert!(msgs[0].body.contains("Touched: src/lib.rs"));
+    let res1_name = subagent_result_file_name(&parent_tid, "bg-1").unwrap();
+    assert!(!events_dir.join(res1_name).exists());
+
+    // Case 2: result.json already removed by synchronous fan-in -> wakeup skips cleanly.
+    let res2 = SubagentResultFile {
+        version: SUBAGENT_RESULT_VERSION,
+        run_id: "bg-2".into(),
+        outcome: SubagentOutcome::Settled,
+        result: "Already delivered.".into(),
+        error: None,
+        flags: Vec::new(),
+        touched: Vec::new(),
+        settled_at: 200,
+    };
+    state.plan_board_ui.pending_async_subagent_wakeups.push((
+        parent_tid.clone(),
+        res2,
+        Instant::now(),
+    ));
+
+    state.poll_pending_async_subagent_wakeups();
+    assert!(drain_session_inbox(&events_dir, &parent_tid, "test").is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

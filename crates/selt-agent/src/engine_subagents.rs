@@ -18,7 +18,7 @@ use crate::session::{MessageRole, ReplayContent, ReplayMessage, StoredSessionRec
 use crate::subagents::claims::subagent_unconfined_tool_block;
 use crate::subagents::protocol::{
     append_subagent_inbox_message, append_subagent_outbox_message, read_subagent_inbox,
-    rewind_subagent_inbox_message,
+    rewind_subagent_inbox_message, take_subagent_outbox_lines,
 };
 use crate::subagents::{
     SubagentDecisionRead, SubagentOutcome, SubagentParent, SubagentRegistry, SubagentRunState,
@@ -32,6 +32,7 @@ use crate::tool_dispatch::decode_tool_call_arguments;
 use crate::tools::ToolExecResult;
 
 const DEFAULT_ADMISSION_TIMEOUT_MS: u64 = 25_000;
+pub const DEFAULT_FAN_IN_TIMEOUT_MS: u64 = 600_000;
 
 pub(crate) fn connect_prompt_mcp_servers(
     config: &AgentConfig,
@@ -469,6 +470,8 @@ pub(crate) fn wait_and_fan_in_subagents(
     steering: &SteeringQueue,
     next_seq: &mut u64,
     history: &mut Vec<ReplayMessage>,
+    outbox_seen: &mut BTreeMap<String, u64>,
+    on_progress: &mut dyn FnMut(String),
 ) -> Result<bool, String> {
     let (Some(dir), Some(tid)) = (
         config.subagent.events_dir.as_deref(),
@@ -487,10 +490,19 @@ pub(crate) fn wait_and_fan_in_subagents(
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
         })
-        .unwrap_or(120_000);
+        .unwrap_or(DEFAULT_FAN_IN_TIMEOUT_MS);
+    let mut last_progress: BTreeMap<String, String> = BTreeMap::new();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while !registry.active_runs().is_empty() && Instant::now() < deadline {
         reconcile_subagent_runs(dir, tid, registry);
+        for line in take_subagent_outbox_lines(dir, tid, outbox_seen) {
+            if let Some(rest) = line.strip_prefix('[')
+                && let Some((rid, note)) = rest.split_once("] ")
+            {
+                last_progress.insert(rid.to_string(), note.to_string());
+            }
+            on_progress(line);
+        }
         if registry.active_runs().is_empty()
             || config.cancel.load(Ordering::Relaxed)
             || !steering.is_empty()
@@ -500,6 +512,14 @@ pub(crate) fn wait_and_fan_in_subagents(
         std::thread::sleep(Duration::from_millis(35));
     }
     reconcile_subagent_runs(dir, tid, registry);
+    for line in take_subagent_outbox_lines(dir, tid, outbox_seen) {
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some((rid, note)) = rest.split_once("] ")
+        {
+            last_progress.insert(rid.to_string(), note.to_string());
+        }
+        on_progress(line);
+    }
 
     if config.cancel.load(Ordering::Relaxed) {
         let remaining: Vec<String> = registry
@@ -531,12 +551,13 @@ pub(crate) fn wait_and_fan_in_subagents(
         for run_id in remaining {
             let _ = write_subagent_marker(dir, subagent_cancel_file_name(tid, &run_id).as_deref());
             config.sidecar.emit_subagent_cancel(&run_id);
-            let _ = registry.settle_run(
-                &run_id,
-                "timed out waiting for subagent",
-                SubagentOutcome::Failed,
-                Some("timed out waiting for subagent"),
-            );
+            let err_msg = match last_progress.get(&run_id) {
+                Some(last_note) => {
+                    format!("timed out waiting for subagent\nLast progress: {last_note}")
+                }
+                None => "timed out waiting for subagent".to_string(),
+            };
+            let _ = registry.settle_run(&run_id, &err_msg, SubagentOutcome::Failed, Some(&err_msg));
             timed_out_ids.insert(run_id);
         }
     }
@@ -549,6 +570,7 @@ pub(crate) fn wait_and_fan_in_subagents(
     for run in pending {
         if !timed_out_ids.contains(&run.id) {
             consume_subagent_result_file(dir, tid, &run.id);
+            outbox_seen.remove(&run.id);
         }
         let state = run.state.as_str();
         let body = if run.state == SubagentRunState::Settled {
@@ -748,6 +770,7 @@ mod tests {
         let steering = SteeringQueue::default();
         let mut next_seq = 1u64;
         let mut history = Vec::new();
+        let mut outbox_seen = BTreeMap::new();
 
         // 1) Cancelled before host handoff.
         {
@@ -759,9 +782,16 @@ mod tests {
             assert_eq!(res.len(), 1);
             assert!(res[0].1.is_error);
             assert!(!reg.has_undelivered_results());
-            let fanned =
-                wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
-                    .unwrap();
+            let fanned = wait_and_fan_in_subagents(
+                &cfg,
+                &mut reg,
+                &steering,
+                &mut next_seq,
+                &mut history,
+                &mut outbox_seen,
+                &mut |_| {},
+            )
+            .unwrap();
             assert!(!fanned);
             assert!(history.is_empty());
         }
@@ -778,9 +808,16 @@ mod tests {
             assert_eq!(res.len(), 1);
             assert!(res[0].1.is_error);
             assert!(!reg.has_undelivered_results());
-            let fanned =
-                wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
-                    .unwrap();
+            let fanned = wait_and_fan_in_subagents(
+                &cfg,
+                &mut reg,
+                &steering,
+                &mut next_seq,
+                &mut history,
+                &mut outbox_seen,
+                &mut |_| {},
+            )
+            .unwrap();
             assert!(!fanned);
             assert!(history.is_empty());
         }
@@ -811,9 +848,16 @@ mod tests {
             assert!(res[0].1.is_error);
             assert!(res[0].1.content.contains("host rejected"));
             assert!(!reg.has_undelivered_results());
-            let fanned =
-                wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
-                    .unwrap();
+            let fanned = wait_and_fan_in_subagents(
+                &cfg,
+                &mut reg,
+                &steering,
+                &mut next_seq,
+                &mut history,
+                &mut outbox_seen,
+                &mut |_| {},
+            )
+            .unwrap();
             assert!(!fanned);
             assert!(history.is_empty());
         }
@@ -836,9 +880,16 @@ mod tests {
                 to_events.join(&cancel_marker).exists(),
                 "admission timeout must write .cancel marker"
             );
-            let fanned =
-                wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
-                    .unwrap();
+            let fanned = wait_and_fan_in_subagents(
+                &cfg,
+                &mut reg,
+                &steering,
+                &mut next_seq,
+                &mut history,
+                &mut outbox_seen,
+                &mut |_| {},
+            )
+            .unwrap();
             assert!(!fanned);
             assert!(history.is_empty());
             assert!(
@@ -897,9 +948,17 @@ mod tests {
         let steering = SteeringQueue::default();
         let mut next_seq = 1u64;
         let mut history = Vec::new();
-        let fanned =
-            wait_and_fan_in_subagents(&cfg, &mut reg, &steering, &mut next_seq, &mut history)
-                .unwrap();
+        let mut outbox_seen = BTreeMap::new();
+        let fanned = wait_and_fan_in_subagents(
+            &cfg,
+            &mut reg,
+            &steering,
+            &mut next_seq,
+            &mut history,
+            &mut outbox_seen,
+            &mut |_| {},
+        )
+        .unwrap();
         handle.join().unwrap();
 
         assert!(!fanned, "cancel during fan-in must return Ok(false)");
@@ -919,6 +978,79 @@ mod tests {
             sidecar_log.contains("subagent_cancel") && sidecar_log.contains(&run.id),
             "expected subagent_cancel in sidecar log: {sidecar_log}"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_fan_in_timeout_is_ten_minutes() {
+        assert_eq!(DEFAULT_FAN_IN_TIMEOUT_MS, 600_000);
+    }
+
+    #[test]
+    fn fan_in_streams_outbox_progress_and_includes_last_note_on_timeout() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-subagent-outbox-fanin-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let events_dir = root.join("events");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        let tid = "term-1";
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cfg = test_config(&root, events_dir.clone(), tid, cancel, Some(50), Some(80));
+        let mut reg = SubagentRegistry::new();
+        let parent = SubagentParent {
+            provider: cfg.provider,
+            model: cfg.model.clone(),
+            protocol: crate::providers::ProviderProtocol::AnthropicMessages,
+            effort: cfg.effort,
+            permission_mode: cfg.permission_mode,
+            depth: 0,
+        };
+        let run = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    task: "slow child with progress".to_string(),
+                    ..Default::default()
+                },
+                &parent,
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        append_subagent_outbox_message(&events_dir, tid, &run.id, "step 1: scanned files").unwrap();
+        append_subagent_outbox_message(&events_dir, tid, &run.id, "step 2: waiting on check")
+            .unwrap();
+
+        let steering = SteeringQueue::default();
+        let mut next_seq = 1u64;
+        let mut history = Vec::new();
+        let mut outbox_seen = BTreeMap::new();
+        let mut progress = Vec::new();
+        let fanned = wait_and_fan_in_subagents(
+            &cfg,
+            &mut reg,
+            &steering,
+            &mut next_seq,
+            &mut history,
+            &mut outbox_seen,
+            &mut |line| progress.push(line),
+        )
+        .unwrap();
+
+        assert!(fanned);
+        assert_eq!(
+            progress,
+            vec![
+                format!("[{}] step 1: scanned files", run.id),
+                format!("[{}] step 2: waiting on check", run.id),
+            ]
+        );
+        let settled = reg.get(&run.id).unwrap();
+        assert_eq!(settled.state, SubagentRunState::Failed);
+        let err = settled.error.as_deref().unwrap_or("");
+        assert!(err.contains("timed out waiting for subagent"));
+        assert!(err.contains("Last progress: step 2: waiting on check"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

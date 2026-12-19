@@ -915,6 +915,19 @@ impl AppState {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
+                let source_session_id = pending
+                    .command
+                    .get("sourceSessionId")
+                    .or_else(|| pending.command.get("source_session_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let notify_parent = pending
+                    .command
+                    .get("notifyParent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let explicit_project = pending
                     .command
                     .get("projectKey")
@@ -969,6 +982,8 @@ impl AppState {
                             cwd_override: Some(cwd),
                             project_key_override: Some(target_project.clone()),
                             source_terminal_id: source_tid,
+                            source_session_id,
+                            notify_parent,
                             provider_override: provider.clone(),
                             model_override: model.clone(),
                             effort_override: effort.clone(),
@@ -993,6 +1008,7 @@ impl AppState {
                                     "effort": effort,
                                     "title": tab_title,
                                     "focused": effective_focus,
+                                    "notifyParent": notify_parent,
                                 })),
                             ));
                         }
@@ -1007,6 +1023,9 @@ impl AppState {
                         crate::terminal_chooser::ExternalCliHandoff {
                             cwd,
                             project_key_override: Some(target_project.clone()),
+                            source_terminal_id: source_tid,
+                            source_session_id,
+                            notify_parent,
                             cli,
                             prompt,
                             model: model.as_deref(),
@@ -1029,6 +1048,7 @@ impl AppState {
                                     "effort": effort,
                                     "title": title,
                                     "focused": effective_focus,
+                                    "notifyParent": notify_parent,
                                 })),
                             ));
                         }
@@ -1048,6 +1068,12 @@ impl AppState {
             }
             "secret" => {
                 self.handle_cli_secret_command(pending);
+            }
+            "session_send" => {
+                self.handle_cli_session_send(pending);
+            }
+            "session_list_live" => {
+                self.handle_cli_session_list_live(pending);
             }
             other => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(format!(

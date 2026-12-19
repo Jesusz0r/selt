@@ -362,6 +362,10 @@ impl TuiApp {
         self.queued_prompts.pop_front()
     }
 
+    pub fn has_queued_prompts(&self) -> bool {
+        !self.queued_prompts.is_empty()
+    }
+
     pub fn effort_picker_rows(&self) -> Vec<SlashPickerItem> {
         effort_picker_rows(self.provider, &self.model, &self.catalogs)
     }
@@ -513,6 +517,9 @@ impl TuiApp {
             }
             EngineEvent::SubagentCount(n) => {
                 self.active_subagents = *n;
+            }
+            EngineEvent::SubagentProgress(line) => {
+                self.push_system(format!("↳ {line}"), false);
             }
         }
         self.cap_transcript();
@@ -1064,5 +1071,42 @@ impl TuiApp {
             }
         }
         (!sections.is_empty()).then(|| sections.join("\n\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front_matter::InstructionLoad;
+
+    #[test]
+    fn subagent_progress_event_pushes_system_transcript_entry() {
+        let mut app = TuiApp::new(TuiSessionConfig {
+            provider: Some(ProviderId::Anthropic),
+            model: "claude-sonnet-4-20250514".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            effort: EffortLevel::Medium,
+            context_window: 128_000,
+            permission_mode: AgentPermissionMode::Default,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: InstructionLoad::NotLoaded,
+                project_instructions: InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        });
+
+        app.apply_engine_event(&EngineEvent::SubagentProgress(
+            "worker-1 running tests".to_string(),
+        ));
+
+        assert!(matches!(
+            app.entries.last(),
+            Some(TranscriptEntry::System { text, is_error: false })
+                if text.contains("worker-1 running tests")
+        ));
     }
 }
