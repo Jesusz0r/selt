@@ -33,6 +33,7 @@ const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
 const CYAN: &str = "\x1b[36m";
 const THINK_STYLE: &str = "\x1b[3;90m";
+const USER_BG: &str = "\x1b[48;5;16m";
 const TOOL_BG_OK: &str = "\x1b[48;5;17m";
 const TOOL_BG_ERR: &str = "\x1b[48;5;52m";
 const BASH_BOX_STYLE: &str = "\x1b[1;38;5;229;48;5;58m";
@@ -49,6 +50,7 @@ struct EntryCacheKey {
     hash_b: u64,
     flag_a: bool,
     flag_b: bool,
+    leading_gap: bool,
 }
 
 struct CachedEntryLines {
@@ -92,11 +94,15 @@ impl TranscriptRenderCache {
             self.entries.truncate(entries.len());
         }
         let mut total = 0usize;
+        let mut prev_visible_kind: Option<u8> = None;
         for (idx, entry) in entries.iter().enumerate() {
-            let key = entry_cache_key(entry);
+            let kind = entry_kind_code(entry);
+            let visible = entry_is_visible(entry, thinking_visible);
+            let leading_gap = visible && needs_leading_gap(prev_visible_kind, kind);
+            let key = entry_cache_key(entry, leading_gap);
             let hit = self.entries.get(idx).is_some_and(|c| c.key == key);
             if !hit {
-                let rendered = render_single_entry(entry, width, thinking_visible);
+                let rendered = render_single_entry(entry, width, thinking_visible, leading_gap);
                 let item = CachedEntryLines {
                     key,
                     lines: rendered,
@@ -106,6 +112,9 @@ impl TranscriptRenderCache {
                 } else {
                     self.entries.push(item);
                 }
+            }
+            if visible {
+                prev_visible_kind = Some(kind);
             }
             total += self.entries[idx].lines.len();
         }
@@ -165,7 +174,35 @@ fn full_str_hashes(s: &str) -> (u64, u64) {
     (h1.finish(), h2)
 }
 
-fn entry_cache_key(entry: &TranscriptEntry) -> EntryCacheKey {
+fn entry_kind_code(entry: &TranscriptEntry) -> u8 {
+    match entry {
+        TranscriptEntry::User { .. } => 0,
+        TranscriptEntry::Thinking { .. } => 1,
+        TranscriptEntry::Tool { .. } => 2,
+        TranscriptEntry::Assistant { .. } => 3,
+        TranscriptEntry::System { .. } => 4,
+    }
+}
+
+fn entry_is_visible(entry: &TranscriptEntry, thinking_visible: bool) -> bool {
+    match entry {
+        TranscriptEntry::Thinking { .. } => thinking_visible,
+        TranscriptEntry::Assistant { text } => !text.is_empty(),
+        _ => true,
+    }
+}
+
+fn needs_leading_gap(prev_kind: Option<u8>, curr_kind: u8) -> bool {
+    let Some(prev) = prev_kind else {
+        return false;
+    };
+    matches!(
+        (prev, curr_kind),
+        (_, 0) | (0, _) | (1 | 2, 3) | (3, 1 | 2 | 4)
+    )
+}
+
+fn entry_cache_key(entry: &TranscriptEntry, leading_gap: bool) -> EntryCacheKey {
     match entry {
         TranscriptEntry::User { text } => {
             let (hash_a, hash_b) = full_str_hashes(text);
@@ -177,6 +214,7 @@ fn entry_cache_key(entry: &TranscriptEntry) -> EntryCacheKey {
                 hash_b,
                 flag_a: false,
                 flag_b: false,
+                leading_gap,
             }
         }
         TranscriptEntry::Thinking {
@@ -194,6 +232,7 @@ fn entry_cache_key(entry: &TranscriptEntry) -> EntryCacheKey {
                 hash_b,
                 flag_a: *expanded,
                 flag_b: false,
+                leading_gap,
             }
         }
         TranscriptEntry::Tool {
@@ -229,6 +268,7 @@ fn entry_cache_key(entry: &TranscriptEntry) -> EntryCacheKey {
                 hash_b: h2,
                 flag_a: *expanded,
                 flag_b: *ok,
+                leading_gap,
             }
         }
         TranscriptEntry::Assistant { text } => {
@@ -241,6 +281,7 @@ fn entry_cache_key(entry: &TranscriptEntry) -> EntryCacheKey {
                 hash_b,
                 flag_a: false,
                 flag_b: false,
+                leading_gap,
             }
         }
         TranscriptEntry::System { text, is_error } => {
@@ -253,6 +294,7 @@ fn entry_cache_key(entry: &TranscriptEntry) -> EntryCacheKey {
                 hash_b,
                 flag_a: *is_error,
                 flag_b: false,
+                leading_gap,
             }
         }
     }
@@ -703,18 +745,27 @@ fn render_single_entry(
     entry: &TranscriptEntry,
     width: usize,
     thinking_visible: bool,
+    leading_gap: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     let wrap_w = width.saturating_sub(4).max(16);
     match entry {
         TranscriptEntry::User { text } => {
+            if leading_gap {
+                lines.push(String::new());
+            }
+            let card_w = width.max(20);
+            let body_w = card_w.saturating_sub(3).max(16);
+            let header_pad = " ".repeat(card_w.saturating_sub(2 + visible_width("You")));
+            lines.push(format!(
+                "{USER_BG}{BLUE_BOLD}▎ You{RESET}{USER_BG}{header_pad}{RESET}"
+            ));
             let clean = sanitize_terminal_text(text);
-            for (i, line) in wrap_plain_cols(&clean, wrap_w).into_iter().enumerate() {
-                if i == 0 {
-                    lines.push(format!("{BLUE_BOLD}you>{RESET} {line}"));
-                } else {
-                    lines.push(format!("     {line}"));
-                }
+            for line in wrap_plain_cols(&clean, body_w) {
+                let pad = " ".repeat(card_w.saturating_sub(2 + visible_width(&line)));
+                lines.push(format!(
+                    "{USER_BG}{BLUE_BOLD}▎{RESET}{USER_BG} {line}{pad}{RESET}"
+                ));
             }
         }
         TranscriptEntry::Thinking {
@@ -725,6 +776,9 @@ fn render_single_entry(
         } => {
             if !thinking_visible {
                 return lines;
+            }
+            if leading_gap {
+                lines.push(String::new());
             }
             let glyph = if *expanded { "▾" } else { "▸" };
             let chars = text.chars().count();
@@ -748,6 +802,9 @@ fn render_single_entry(
             expanded,
             ..
         } => {
+            if leading_gap {
+                lines.push(String::new());
+            }
             let glyph = if *expanded { "▾" } else { "▸" };
             let color = if *ok { GREEN } else { RED };
             let bg = if *ok { TOOL_BG_OK } else { TOOL_BG_ERR };
@@ -768,9 +825,18 @@ fn render_single_entry(
             }
         }
         TranscriptEntry::Assistant { text } => {
+            if text.is_empty() {
+                return lines;
+            }
+            if leading_gap {
+                lines.push(String::new());
+            }
             lines.extend(render_markdown_lines(text, width.saturating_sub(2).max(16)));
         }
         TranscriptEntry::System { text, is_error } => {
+            if leading_gap {
+                lines.push(String::new());
+            }
             let col = if *is_error { RED } else { CYAN };
             let clean = sanitize_terminal_text(text);
             for line in wrap_plain_cols(&clean, wrap_w) {
@@ -838,5 +904,95 @@ mod tests {
         );
         assert!(after.contains("BBBB"));
         assert!(after.contains("YYYY"));
+    }
+
+    #[test]
+    fn user_turns_render_as_distinct_cards_with_turn_spacing() {
+        let mut app = TuiApp::new(TuiSessionConfig {
+            provider: None,
+            model: "test-model".to_string(),
+            cwd: PathBuf::from("."),
+            effort: EffortLevel::Medium,
+            context_window: 100_000,
+            permission_mode: AgentPermissionMode::Ask,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: InstructionLoad::NotLoaded,
+                project_instructions: InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        });
+        app.thinking_visible = false;
+        app.entries.push(TranscriptEntry::User {
+            text: "First prompt".to_string(),
+        });
+        app.entries.push(TranscriptEntry::Thinking {
+            entry_id: 1,
+            text: "hidden thought".to_string(),
+            expanded: false,
+            manual_override: false,
+            streaming: false,
+        });
+        app.entries.push(TranscriptEntry::Assistant {
+            text: "First reply".to_string(),
+        });
+        app.entries.push(TranscriptEntry::User {
+            text: "Second prompt".to_string(),
+        });
+        app.entries.push(TranscriptEntry::Tool {
+            entry_id: 2,
+            call_id: None,
+            name: "read_file".to_string(),
+            path: Some("src/main.rs".to_string()),
+            output: "ok".to_string(),
+            ok: true,
+            expanded: false,
+        });
+        app.entries.push(TranscriptEntry::Tool {
+            entry_id: 3,
+            call_id: None,
+            name: "grep".to_string(),
+            path: Some("src".to_string()),
+            output: "ok".to_string(),
+            ok: true,
+            expanded: false,
+        });
+        app.entries.push(TranscriptEntry::Assistant {
+            text: "Done".to_string(),
+        });
+
+        let width = 40;
+        let lines = build_transcript_lines(&app, width);
+        let plain: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
+
+        // First user card has no leading blank line, uses USER_BG, and pads to full width.
+        assert!(lines[0].contains(USER_BG));
+        assert!(plain[0].starts_with("▎ You"));
+        assert_eq!(visible_width(&plain[0]), width);
+        assert!(lines[1].contains(USER_BG));
+        assert!(plain[1].starts_with("▎ First prompt"));
+        assert_eq!(visible_width(&plain[1]), width);
+
+        // Hidden thinking between User and Assistant still leaves exactly 1 blank separator line.
+        assert_eq!(plain[2], "");
+        assert_eq!(plain[3], "First reply");
+
+        // Second user card gets 1 blank separator line above it.
+        assert_eq!(plain[4], "");
+        assert!(lines[5].contains(USER_BG));
+        assert!(plain[5].starts_with("▎ You"));
+        assert!(plain[6].starts_with("▎ Second prompt"));
+
+        // Blank line between User card and Tool stack; consecutive Tools stay stacked tightly.
+        assert_eq!(plain[7], "");
+        assert!(plain[8].contains("read_file"));
+        assert!(plain[9].contains("grep"));
+
+        // Blank line between Tool stack and Assistant reply.
+        assert_eq!(plain[10], "");
+        assert_eq!(plain[11], "Done");
     }
 }
