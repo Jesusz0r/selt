@@ -982,7 +982,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             effort: EffortLevel::Medium,
             context_window: 128_000,
-            permission_mode: AgentPermissionMode::Default,
+            permission_mode: AgentPermissionMode::Ask,
             plan_mode: false,
             diagnostics: FrontMatterDiagnostics {
                 skills_discovered: 0,
@@ -1017,7 +1017,7 @@ mod tests {
             cmd_tx,
             steering: SteeringQueue::default(),
             turn_active: Arc::new(AtomicBool::new(false)),
-            live_permissions: LivePermissionSync::new(AgentPermissionMode::Default),
+            live_permissions: LivePermissionSync::new(AgentPermissionMode::Ask),
             handle: None,
         };
         let mut app = test_app();

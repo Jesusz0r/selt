@@ -1087,7 +1087,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             effort: EffortLevel::Medium,
             context_window: 128_000,
-            permission_mode: AgentPermissionMode::Default,
+            permission_mode: AgentPermissionMode::Ask,
             plan_mode: false,
             diagnostics: FrontMatterDiagnostics {
                 skills_discovered: 0,

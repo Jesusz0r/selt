@@ -158,7 +158,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub(crate) mcp_session: McpSession,
     pub(crate) subagent_registry: SubagentRegistry,
     subagent_outbox_seen: BTreeMap<String, u64>,
-    last_mailbox_hash: Option<String>,
+    pub(crate) last_mailbox_hash: Option<String>,
     pub(crate) session_message_hop: u8,
     child_inbox_seq: u64,
     pub(crate) history: Vec<ReplayMessage>,
@@ -945,11 +945,14 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 );
             }
             self.persist_message(asst_msg, false)?;
-            if self.config.subagent.active_run_id.is_some() && !final_text.trim().is_empty() {
-                record_child_outbox_turn(
-                    &self.config,
-                    &selt_shared::truncate_utf8(final_text.trim(), 600),
-                );
+            if self.config.subagent.active_run_id.is_some() {
+                let progress_text = visible_assistant_text(&response.blocks);
+                if !progress_text.trim().is_empty() {
+                    record_child_outbox_turn(
+                        &self.config,
+                        &selt_shared::truncate_utf8(progress_text.trim(), 600),
+                    );
+                }
             }
 
             pause_tracker.record_client_tool_turn();
