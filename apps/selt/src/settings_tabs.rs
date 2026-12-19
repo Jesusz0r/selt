@@ -4,6 +4,7 @@ use rune::tok::{TextStyle, radius, type_};
 use rune::{Align, El, Tx, col, el, row, spacer, text, text_input};
 use selt_editor::kit::{SeltPalette, code_font_family};
 use selt_runtime::app_update::AppUpdateState;
+use selt_runtime::os_notify::{OsNotificationPermission, os_notification_status};
 use selt_shared::commands::{COMMAND_DEFINITIONS, CommandCategory};
 use selt_shared::permissions::{AgentPermissionMode, PermissionRuleKind};
 use selt_shared::preferences::{CODE_FONT_FAMILIES, ThemeId};
@@ -480,6 +481,125 @@ pub(crate) fn editor_terminal_tab(state: &AppState, p: SeltPalette) -> El {
         )
 }
 
+fn os_notification_status_card(p: SeltPalette) -> El {
+    let status = os_notification_status();
+    let (dot_color, headline, default_detail) = match status.permission {
+        OsNotificationPermission::Authorized => (
+            p.green,
+            "System notifications enabled",
+            "Selt can deliver native system banners.",
+        ),
+        OsNotificationPermission::NotDetermined => (
+            p.yellow,
+            "System notifications not enabled",
+            "Grant permission so Selt can show native banners.",
+        ),
+        OsNotificationPermission::Denied => (
+            p.red,
+            "System notifications blocked",
+            "Enable Selt in System Settings -> Notifications.",
+        ),
+        OsNotificationPermission::Unbundled => (
+            p.text_dim,
+            "System notifications unavailable",
+            "Only available when running from the packaged Selt.app bundle.",
+        ),
+        OsNotificationPermission::Unknown => (
+            p.text_dim,
+            "Checking system notifications...",
+            "Querying OS notification permission status.",
+        ),
+    };
+
+    let (detail_text, detail_color) = if let Some(err) = status.last_error.as_deref() {
+        (err.to_string(), p.red)
+    } else {
+        (default_detail.to_string(), p.text_dim)
+    };
+
+    let mut actions = row().center_y().gap(6.0).shrink_by(0.0);
+    if status.permission == OsNotificationPermission::NotDetermined {
+        actions = actions.child(choice_pill(
+            "settings-notify-enable".to_string(),
+            "Enable",
+            TextStyle::new(11.0, 500.0),
+            true,
+            p,
+            |_, _| {
+                selt_runtime::os_notify::request_os_notification_permission();
+            },
+        ));
+    }
+    if status.permission == OsNotificationPermission::Denied || status.last_error.is_some() {
+        actions = actions.child(choice_pill(
+            "settings-notify-open-os".to_string(),
+            "System Settings",
+            TextStyle::new(11.0, 500.0),
+            false,
+            p,
+            |_, _| {
+                selt_runtime::os_notify::open_os_notification_settings();
+            },
+        ));
+    }
+    if status.permission != OsNotificationPermission::Unbundled {
+        actions = actions.child(choice_pill(
+            "settings-notify-test".to_string(),
+            "Test",
+            TextStyle::new(11.0, 500.0),
+            false,
+            p,
+            |_, _| {
+                selt_runtime::os_notify::send_os_notification(
+                    "Selt",
+                    "System notifications are working.",
+                    None,
+                );
+            },
+        ));
+    }
+
+    row()
+        .key("settings-notify-status-card")
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .center_y()
+        .gap(10.0)
+        .radius(radius::MD)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .child(
+            el().w(8.0)
+                .h(8.0)
+                .radius(4.0)
+                .shrink_by(0.0)
+                .fill(dot_color),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink_by(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(headline)
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(p.text),
+                )
+                .child(
+                    text(detail_text)
+                        .key("settings-notify-status-detail")
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(detail_color),
+                ),
+        )
+        .child(actions)
+}
+
 pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
     let perm_pills = [
         (AgentPermissionMode::Ask, "settings-perm-ask", "Ask"),
@@ -742,6 +862,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(group_label("NOTIFICATIONS", p))
+                .child(os_notification_status_card(p))
                 .child(switch_row(
                     "settings-toggle-notify-blocked",
                     "Notify when blocked",

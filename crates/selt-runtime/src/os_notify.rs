@@ -15,6 +15,140 @@ type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 static WAKER: Mutex<Option<WakeFn>> = Mutex::new(None);
 static CLICKED_TERMINALS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(target_os = "macos")]
+static AUTH_STATUS: Mutex<OsNotificationStatus> = Mutex::new(OsNotificationStatus {
+    permission: OsNotificationPermission::Unknown,
+    last_error: None,
+});
+
+/// Authorization state of native OS desktop notifications.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OsNotificationPermission {
+    #[default]
+    Unknown,
+    NotDetermined,
+    Authorized,
+    Denied,
+    Unbundled,
+}
+
+/// Snapshot of native OS notification permission and the most recent delivery/auth error.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OsNotificationStatus {
+    pub permission: OsNotificationPermission,
+    pub last_error: Option<String>,
+}
+
+fn wake_ui() {
+    if let Ok(guard) = WAKER.lock()
+        && let Some(wake) = guard.as_ref()
+    {
+        wake();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn update_auth_status(permission: OsNotificationPermission, last_error: Option<String>) {
+    let changed = if let Ok(mut guard) = AUTH_STATUS.lock() {
+        let next = OsNotificationStatus {
+            permission,
+            last_error,
+        };
+        if *guard != next {
+            *guard = next;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        wake_ui();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn update_auth_permission_preserving_error(permission: OsNotificationPermission) {
+    let changed = if let Ok(mut guard) = AUTH_STATUS.lock() {
+        if guard.permission != permission {
+            guard.permission = permission;
+            if permission == OsNotificationPermission::Authorized {
+                guard.last_error = None;
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        wake_ui();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_last_error(last_error: Option<String>) {
+    let changed = if let Ok(mut guard) = AUTH_STATUS.lock() {
+        if guard.last_error != last_error {
+            guard.last_error = last_error;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        wake_ui();
+    }
+}
+
+/// Read the latest cached OS notification permission status and error.
+pub fn os_notification_status() -> OsNotificationStatus {
+    #[cfg(target_os = "macos")]
+    {
+        if !has_app_bundle() {
+            return OsNotificationStatus {
+                permission: OsNotificationPermission::Unbundled,
+                last_error: None,
+            };
+        }
+        AUTH_STATUS.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        OsNotificationStatus {
+            permission: OsNotificationPermission::Authorized,
+            last_error: None,
+        }
+    }
+}
+
+/// Asynchronously refresh OS notification authorization status without prompting.
+pub fn refresh_os_notification_status() {
+    #[cfg(target_os = "macos")]
+    macos::refresh_authorization_status(false);
+}
+
+/// Explicitly ask the OS for notification permission (when not yet determined).
+pub fn request_os_notification_permission() {
+    #[cfg(target_os = "macos")]
+    macos::request_authorization_only();
+}
+
+/// Open the OS notification settings pane for Selt on a background thread.
+pub fn open_os_notification_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::spawn(|| {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+                .status();
+        });
+    }
+}
 
 /// Register the UI event-loop waker and install the native notification delegate
 /// (when running inside a macOS `.app` bundle). Safe to call multiple times.
@@ -23,7 +157,10 @@ pub fn init_os_notifications(waker: WakeFn) {
         *guard = Some(waker);
     }
     #[cfg(target_os = "macos")]
-    macos::install_delegate_if_bundled();
+    {
+        macos::install_delegate_if_bundled();
+        macos::refresh_authorization_status(true);
+    }
 }
 
 /// Record a clicked notification's `terminal_id` and wake the UI loop.
@@ -34,11 +171,7 @@ pub fn record_clicked_terminal(terminal_id: String) {
     if let Ok(mut queue) = CLICKED_TERMINALS.lock() {
         queue.push(terminal_id);
     }
-    if let Ok(guard) = WAKER.lock()
-        && let Some(wake) = guard.as_ref()
-    {
-        wake();
-    }
+    wake_ui();
 }
 
 /// Drain any `terminal_id` values whose OS notification was clicked by the user.
@@ -98,7 +231,10 @@ mod macos {
     use objc2_app_kit::{NSApplication, NSRequestUserAttentionType};
     use objc2_foundation::{NSBundle, NSDictionary, NSObject, NSObjectProtocol, NSString};
 
-    use super::record_clicked_terminal;
+    use super::{
+        OsNotificationPermission, record_clicked_terminal, set_last_error,
+        update_auth_permission_preserving_error, update_auth_status,
+    };
 
     #[link(name = "UserNotifications", kind = "framework")]
     unsafe extern "C" {}
@@ -244,6 +380,96 @@ mod macos {
         }
     }
 
+    fn permission_from_un_status(status: isize) -> OsNotificationPermission {
+        match status {
+            0 => OsNotificationPermission::NotDetermined,
+            1 => OsNotificationPermission::Denied,
+            2 | 3 | 4 => OsNotificationPermission::Authorized,
+            _ => OsNotificationPermission::Unknown,
+        }
+    }
+
+    unsafe fn describe_ns_error(err: *mut AnyObject) -> Option<String> {
+        if err.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `err` is either null (checked above) or a valid `NSError`.
+        let err_ref = unsafe { &*err };
+        let desc: Option<Retained<NSString>> = unsafe { msg_send![err_ref, localizedDescription] };
+        let domain: Option<Retained<NSString>> = unsafe { msg_send![err_ref, domain] };
+        let code: isize = unsafe { msg_send![err_ref, code] };
+        let desc_text = desc
+            .as_deref()
+            .map(ToString::to_string)
+            .filter(|s| !s.is_empty());
+        match (desc_text, domain.as_deref().map(ToString::to_string)) {
+            (Some(msg), Some(dom)) if !dom.is_empty() => Some(format!("{msg} ({dom} {code})")),
+            (Some(msg), _) => Some(msg),
+            (None, Some(dom)) if !dom.is_empty() => Some(format!("{dom} error {code}")),
+            _ => Some(format!("Notification error {code}")),
+        }
+    }
+
+    pub(super) fn refresh_authorization_status(request_if_not_determined: bool) {
+        if !has_app_bundle() {
+            return;
+        }
+        let Some(center) = current_center() else {
+            return;
+        };
+
+        let block = RcBlock::new(move |settings: *mut AnyObject| {
+            if settings.is_null() {
+                return;
+            }
+            // SAFETY: Checked non-null; `UNNotificationSettings.authorizationStatus` returns `NSInteger`.
+            let raw_status: isize = unsafe { msg_send![&*settings, authorizationStatus] };
+            let permission = permission_from_un_status(raw_status);
+            update_auth_permission_preserving_error(permission);
+            if request_if_not_determined && permission == OsNotificationPermission::NotDetermined {
+                request_authorization_only();
+            }
+        });
+
+        // SAFETY: `getNotificationSettingsWithCompletionHandler:` is async and copies `block`.
+        unsafe {
+            let _: () = msg_send![
+                &*center,
+                getNotificationSettingsWithCompletionHandler: &*block
+            ];
+        }
+    }
+
+    pub(super) fn request_authorization_only() {
+        if !has_app_bundle() {
+            return;
+        }
+        install_delegate_if_bundled();
+        let Some(center) = current_center() else {
+            return;
+        };
+
+        let block = RcBlock::new(move |granted: Bool, err: *mut AnyObject| {
+            // SAFETY: `err` is either null or a valid `NSError` for the duration of the callback.
+            let err_msg = unsafe { describe_ns_error(err) };
+            let permission = if granted.as_bool() {
+                OsNotificationPermission::Authorized
+            } else {
+                OsNotificationPermission::Denied
+            };
+            update_auth_status(permission, err_msg);
+        });
+
+        // SAFETY: `requestAuthorizationWithOptions:completionHandler:` is async and copies `block`.
+        unsafe {
+            let _: () = msg_send![
+                &*center,
+                requestAuthorizationWithOptions: UN_AUTH_OPTIONS,
+                completionHandler: &*block
+            ];
+        }
+    }
+
     pub(super) fn send_notification(title: &str, body: &str, terminal_id: Option<&str>) {
         if !has_app_bundle() {
             // Bare binary (e.g. `./target/release/selt`): never spawn `osascript`
@@ -264,23 +490,63 @@ mod macos {
         let body_owned = body.to_string();
         let tid_owned = terminal_id.map(ToOwned::to_owned);
 
-        let block = RcBlock::new(move |granted: Bool, _err: *mut AnyObject| {
-            if !granted.as_bool() {
+        let block = RcBlock::new(move |settings: *mut AnyObject| {
+            if settings.is_null() {
                 return;
             }
-            // SAFETY: Creates `UNMutableNotificationContent` + `UNNotificationRequest` and
-            // schedules immediate delivery on the shared `UNUserNotificationCenter`.
-            unsafe {
-                enqueue_un_request(&title_owned, &body_owned, tid_owned.as_deref());
+            // SAFETY: Checked non-null; `UNNotificationSettings.authorizationStatus` returns `NSInteger`.
+            let raw_status: isize = unsafe { msg_send![&*settings, authorizationStatus] };
+            let permission = permission_from_un_status(raw_status);
+            update_auth_permission_preserving_error(permission);
+
+            match permission {
+                OsNotificationPermission::Authorized => {
+                    // SAFETY: Creates `UNMutableNotificationContent` + `UNNotificationRequest` and
+                    // schedules immediate delivery on the shared `UNUserNotificationCenter`.
+                    unsafe {
+                        enqueue_un_request(&title_owned, &body_owned, tid_owned.as_deref());
+                    }
+                }
+                OsNotificationPermission::Denied | OsNotificationPermission::Unbundled => {
+                    // Do not spam `requestAuthorization` once denied.
+                }
+                OsNotificationPermission::NotDetermined | OsNotificationPermission::Unknown => {
+                    let Some(center) = current_center() else {
+                        return;
+                    };
+                    let title_req = title_owned.clone();
+                    let body_req = body_owned.clone();
+                    let tid_req = tid_owned.clone();
+                    let auth_block = RcBlock::new(move |granted: Bool, err: *mut AnyObject| {
+                        // SAFETY: `err` is either null or a valid `NSError` for the duration of the callback.
+                        let err_msg = unsafe { describe_ns_error(err) };
+                        if !granted.as_bool() {
+                            update_auth_status(OsNotificationPermission::Denied, err_msg);
+                            return;
+                        }
+                        update_auth_status(OsNotificationPermission::Authorized, None);
+                        // SAFETY: Authorized above; enqueue immediate delivery.
+                        unsafe {
+                            enqueue_un_request(&title_req, &body_req, tid_req.as_deref());
+                        }
+                    });
+                    // SAFETY: `requestAuthorizationWithOptions:completionHandler:` is async and copies `auth_block`.
+                    unsafe {
+                        let _: () = msg_send![
+                            &*center,
+                            requestAuthorizationWithOptions: UN_AUTH_OPTIONS,
+                            completionHandler: &*auth_block
+                        ];
+                    }
+                }
             }
         });
 
-        // SAFETY: `requestAuthorizationWithOptions:completionHandler:` is async and copies `block`.
+        // SAFETY: `getNotificationSettingsWithCompletionHandler:` is async and copies `block`.
         unsafe {
             let _: () = msg_send![
                 &*center,
-                requestAuthorizationWithOptions: UN_AUTH_OPTIONS,
-                completionHandler: &*block
+                getNotificationSettingsWithCompletionHandler: &*block
             ];
         }
     }
@@ -331,12 +597,16 @@ mod macos {
             ]
         };
         if let Some(request) = request {
-            let nil_handler: *const AnyObject = std::ptr::null();
+            let handler = RcBlock::new(move |err: *mut AnyObject| {
+                // SAFETY: `err` is either null or a valid `NSError` for the duration of the callback.
+                let err_msg = unsafe { describe_ns_error(err) };
+                set_last_error(err_msg);
+            });
             unsafe {
                 let _: () = msg_send![
                     &*center,
                     addNotificationRequest: &*request,
-                    withCompletionHandler: nil_handler
+                    withCompletionHandler: &*handler
                 ];
             }
         }
@@ -373,6 +643,14 @@ mod tests {
     #[test]
     fn unbundled_test_process_never_panics_on_send() {
         assert!(!has_app_bundle());
+        refresh_os_notification_status();
+        request_os_notification_permission();
+        let expected = if cfg!(target_os = "macos") {
+            OsNotificationPermission::Unbundled
+        } else {
+            OsNotificationPermission::Authorized
+        };
+        assert_eq!(os_notification_status().permission, expected);
         send_os_notification("Selt · Test", "Ready", Some("term-1"));
     }
 }

@@ -1603,6 +1603,7 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
     rt.frame(1.0 / 60.0);
     assert!(rt.find("settings-tab-agent").is_some());
     rt.click("settings-tab-agent");
+    assert!(rt.presented("settings-notify-status-card").is_some());
     assert!(rt.presented("settings-sound-events").is_some());
 
     rt.update(|_, tx| {

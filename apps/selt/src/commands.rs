@@ -285,6 +285,9 @@ impl AppState {
         self.refresh_mcp_inventory();
         self.refresh_project_permissions();
         self.refresh_companion_status();
+        if !cfg!(test) {
+            selt_runtime::os_notify::refresh_os_notification_status();
+        }
     }
 
     pub(crate) fn close_terminal_tab_by_index(&mut self, idx: usize) {
