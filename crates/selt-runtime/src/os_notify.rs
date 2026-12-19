@@ -384,7 +384,7 @@ mod macos {
         match status {
             0 => OsNotificationPermission::NotDetermined,
             1 => OsNotificationPermission::Denied,
-            2 | 3 | 4 => OsNotificationPermission::Authorized,
+            2..=4 => OsNotificationPermission::Authorized,
             _ => OsNotificationPermission::Unknown,
         }
     }
