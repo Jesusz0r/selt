@@ -723,7 +723,9 @@ impl AppState {
         let Some(child_idx) = self.terminals.tabs.iter().position(|t| t.id == child_tid) else {
             return;
         };
-        if let Some(events_dir) = self.terminals.events_dir()
+        if outcome != "closed"
+            && self.terminals.tabs[child_idx].exited_code.is_none()
+            && let Some(events_dir) = self.terminals.events_dir()
             && has_pending_session_inbox(events_dir, child_tid)
         {
             return;

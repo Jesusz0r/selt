@@ -1266,7 +1266,9 @@ fn multi_waiter_notify_on_done_delivers_to_parent_and_peer() {
         assert_eq!(child.settle_waiters[0].terminal_id, peer_tid);
     }
 
-    // Child B settles -> BOTH Parent A and Peer C receive HandoffCompleted.
+    // Child B consumes Peer C's message before settling -> BOTH Parent A and Peer C receive HandoffCompleted.
+    let child_msgs = drain_session_inbox(&events_dir, &child_tid, "test-b");
+    assert_eq!(child_msgs.len(), 1);
     state.handle_sidecar_workflow_event(&SidecarEvent {
         terminal_id: child_tid.clone(),
         generation: 1,
