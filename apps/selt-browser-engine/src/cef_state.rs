@@ -968,7 +968,7 @@ impl SharedState {
     }
 }
 
-pub(crate) fn build_shared_request_context(root_cache_dir: &Path) -> RequestContext {
+pub(crate) fn build_shared_request_context(root_cache_dir: &Path) -> Option<RequestContext> {
     let mut settings = RequestContextSettings::default();
     let shared_dir = root_cache_dir.join("shared");
     let _ = ensure_private_dir(&shared_dir);
@@ -976,17 +976,26 @@ pub(crate) fn build_shared_request_context(root_cache_dir: &Path) -> RequestCont
     settings.persist_session_cookies = 1;
     let mut handler = crate::cef_requests::create_request_context_handler();
     // Never fall back to the global context so Worker/SW SSRF policy fails closed.
-    cef::request_context_create_context(Some(&settings), Some(&mut handler))
-        .expect("Failed to create CEF shared RequestContext")
+    let ctx = cef::request_context_create_context(Some(&settings), Some(&mut handler));
+    if ctx.is_none() {
+        eprintln!(
+            "Failed to create CEF shared RequestContext for {}",
+            shared_dir.display()
+        );
+    }
+    ctx
 }
 
-pub(crate) fn build_private_request_context() -> RequestContext {
+pub(crate) fn build_private_request_context() -> Option<RequestContext> {
     // Empty `cache_path` creates an isolated in-memory (incognito) RequestContext.
     // Never fall back to the global context so private tabs fail closed.
     let settings = RequestContextSettings::default();
     let mut handler = crate::cef_requests::create_request_context_handler();
-    cef::request_context_create_context(Some(&settings), Some(&mut handler))
-        .expect("Failed to create CEF private RequestContext")
+    let ctx = cef::request_context_create_context(Some(&settings), Some(&mut handler));
+    if ctx.is_none() {
+        eprintln!("Failed to create CEF private RequestContext");
+    }
+    ctx
 }
 
 /// Returns or creates the `RequestContext` without ever creating or dropping a CEF
@@ -996,7 +1005,7 @@ pub(crate) fn get_or_create_context(
     private: bool,
 ) -> Option<RequestContext> {
     if private {
-        return Some(build_private_request_context());
+        return build_private_request_context();
     }
     let root_cache_dir = {
         let s = shared.lock().ok()?;
@@ -1005,7 +1014,7 @@ pub(crate) fn get_or_create_context(
         }
         s.root_cache_dir.clone()
     };
-    let created = build_shared_request_context(&root_cache_dir);
+    let created = build_shared_request_context(&root_cache_dir)?;
     let mut extra: Option<RequestContext> = None;
     let chosen = {
         let Ok(mut s) = shared.lock() else {

@@ -1,6 +1,6 @@
 //! Lazy out-of-process `selt-browser-engine` process wrapper with clean teardown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,6 +15,9 @@ use selt_shared::web_preview::{BrowserEngineCommand, BrowserEngineEvent};
 use crate::terminal::{WakeCallback, sanitize_child_env};
 
 const SIDECAR_STDIN_QUEUE_CAP: usize = 256;
+const SIDECAR_STDERR_TAIL_LINES: usize = 8;
+const SIDECAR_STDERR_LINE_MAX_CHARS: usize = 240;
+const SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS: usize = 260;
 
 type ShutdownSignal = Arc<(Mutex<bool>, Condvar)>;
 
@@ -154,7 +157,7 @@ pub(crate) fn wait_for_profile_shutdown(cache_dir: Option<&Path>) {
     if sigs.is_empty() {
         return;
     }
-    let deadline = Instant::now() + Duration::from_millis(2000);
+    let deadline = Instant::now() + Duration::from_millis(4000);
     for sig in sigs {
         let (lock, cv) = &*sig;
         let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -210,6 +213,8 @@ pub(crate) struct BrowserEngineProcess {
     writer_thread: Option<JoinHandle<()>>,
     rx: Receiver<BrowserEngineEvent>,
     reader_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
     dead: Arc<AtomicBool>,
     reaped: bool,
     backend_name: String,
@@ -225,7 +230,7 @@ impl BrowserEngineProcess {
         let mut cmd = Command::new(&bin);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
@@ -259,6 +264,38 @@ impl BrowserEngineProcess {
             .stdout
             .take()
             .ok_or_else(|| "Missing sidecar stdout pipe".to_string())?;
+        let stderr = child.stderr.take();
+
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(
+            SIDECAR_STDERR_TAIL_LINES,
+        )));
+        let stderr_thread = stderr.and_then(|err_pipe| {
+            let tail = Arc::clone(&stderr_tail);
+            thread::Builder::new()
+                .name("selt-browser-engine-stderr".to_string())
+                .spawn(move || {
+                    let reader = BufReader::new(err_pipe);
+                    for line in reader.lines() {
+                        let Ok(line) = line else {
+                            break;
+                        };
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let bounded: String = trimmed
+                            .chars()
+                            .take(SIDECAR_STDERR_LINE_MAX_CHARS)
+                            .collect();
+                        let mut buf = tail.lock().unwrap_or_else(|e| e.into_inner());
+                        if buf.len() >= SIDECAR_STDERR_TAIL_LINES {
+                            buf.pop_front();
+                        }
+                        buf.push_back(bounded);
+                    }
+                })
+                .ok()
+        });
 
         let dead = Arc::new(AtomicBool::new(false));
         let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Vec<u8>>(SIDECAR_STDIN_QUEUE_CAP);
@@ -314,6 +351,8 @@ impl BrowserEngineProcess {
             writer_thread: Some(writer_thread),
             rx,
             reader_thread: Some(reader_thread),
+            stderr_thread,
+            stderr_tail,
             dead,
             reaped: false,
             backend_name: "local-http".to_string(),
@@ -414,6 +453,35 @@ impl BrowserEngineProcess {
     pub(crate) fn backend_name(&self) -> &str {
         &self.backend_name
     }
+
+    pub(crate) fn crash_diagnostic(&self) -> String {
+        let lines: Vec<String> = self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .take(2)
+            .cloned()
+            .collect();
+        if lines.is_empty() {
+            return "Web Preview browser engine exited unexpectedly".to_string();
+        }
+        let mut joined = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
+        if joined.chars().count() > SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS {
+            let mut cut = 0usize;
+            for (idx, _) in joined
+                .char_indices()
+                .take(SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS)
+            {
+                cut = idx;
+            }
+            if cut > 0 {
+                joined.truncate(cut);
+            }
+        }
+        format!("Web Preview browser engine exited unexpectedly ({joined})")
+    }
 }
 
 impl Drop for BrowserEngineProcess {
@@ -429,6 +497,7 @@ impl Drop for BrowserEngineProcess {
         };
         let writer = self.writer_thread.take();
         let reader = self.reader_thread.take();
+        let stderr_reader = self.stderr_thread.take();
         let mut reaped = self.reaped;
         let child_pid = child.id();
         let already_exited = if reaped {
@@ -451,7 +520,7 @@ impl Drop for BrowserEngineProcess {
             }
         };
 
-        if already_exited && writer.is_none() && reader.is_none() {
+        if already_exited && writer.is_none() && reader.is_none() && stderr_reader.is_none() {
             if !reaped {
                 let _ = selt_shared::kill_process_group(child_pid, true);
                 let _ = child.try_wait();
@@ -526,7 +595,7 @@ impl Drop for BrowserEngineProcess {
                     }
                 };
                 if !exited {
-                    let graceful_deadline = Instant::now() + Duration::from_millis(1200);
+                    let graceful_deadline = Instant::now() + Duration::from_millis(2500);
                     while Instant::now() < graceful_deadline {
                         if probe_exited(&mut child, &mut reaped) {
                             exited = true;
@@ -537,7 +606,7 @@ impl Drop for BrowserEngineProcess {
                 }
                 if !exited && !reaped {
                     let _ = selt_shared::kill_process_group(child_pid, false);
-                    let term_deadline = Instant::now() + Duration::from_millis(300);
+                    let term_deadline = Instant::now() + Duration::from_millis(400);
                     while Instant::now() < term_deadline {
                         if probe_exited(&mut child, &mut reaped) {
                             exited = true;
@@ -559,6 +628,9 @@ impl Drop for BrowserEngineProcess {
                     let _ = h.join();
                 }
                 if let Some(h) = reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_reader {
                     let _ = h.join();
                 }
                 finish_signal(dir_for_thread, sig_for_thread);

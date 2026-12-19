@@ -439,7 +439,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
             scale_millis,
         } => {
             let can_create = {
-                let guard = shared.lock().unwrap();
+                let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if !guard.sessions.contains_key(&preview_id)
                     && guard.sessions.len() >= MAX_OPEN_PREVIEWS
                 {
@@ -456,10 +456,17 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                 return false;
             }
             let Some(ctx) = get_or_create_context(shared, private) else {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .emit(BrowserEngineEvent::Fault {
+                        preview_id: Some(preview_id),
+                        message: "Failed to create browser RequestContext".to_string(),
+                    });
                 return false;
             };
             let (browser_gen, main_local, old_sess, drained_clears) = {
-                let mut guard = shared.lock().unwrap();
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let mut old_sess = guard.sessions.remove(&preview_id);
                 let mut drained = Vec::new();
                 if let Some(ref mut old) = old_sess {
@@ -1104,7 +1111,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                 Some(sess.private)
             });
             let prebuilt_private_ctx = if is_private_opt == Some(true) {
-                Some(build_private_request_context())
+                build_private_request_context()
             } else {
                 None
             };
@@ -1391,7 +1398,10 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                         s.private_contexts
                             .insert(preview_id.clone(), new_ctx.clone());
                     }
-                    let sess = s.sessions.get_mut(&preview_id).unwrap();
+                    let Some(sess) = s.sessions.get_mut(&preview_id) else {
+                        unused_ctx = Some(new_ctx);
+                        return (None, false);
+                    };
                     sess.private = private;
                     sess.browser_gen += 1;
                     let next_gen = sess.browser_gen;
@@ -1528,30 +1538,32 @@ fn handle_dom_action(
         } else {
             format!("Unsupported or disallowed key: {key}")
         };
-        shared
-            .lock()
-            .unwrap()
-            .emit(BrowserEngineEvent::DomActionResult {
+        shared.lock().unwrap_or_else(|e| e.into_inner()).emit(
+            BrowserEngineEvent::DomActionResult {
                 request_id,
                 preview_id,
                 ok: false,
                 data: None,
                 error: Some(err),
-            });
+            },
+        );
         return;
     }
 
     let Some(browser) = browser_for(shared, &preview_id) else {
-        shared
-            .lock()
-            .unwrap()
-            .emit(BrowserEngineEvent::DomActionResult {
-                request_id,
-                preview_id,
-                ok: false,
-                data: None,
-                error: Some("Preview session not found".to_string()),
-            });
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let err = if guard.sessions.contains_key(&preview_id) {
+            "Preview session is still initializing; retry after page loads"
+        } else {
+            "Preview session not found"
+        };
+        guard.emit(BrowserEngineEvent::DomActionResult {
+            request_id,
+            preview_id,
+            ok: false,
+            data: None,
+            error: Some(err.to_string()),
+        });
         return;
     };
 
@@ -1569,43 +1581,45 @@ fn handle_dom_action(
         if !has_condition {
             if let Some(delay) = ms.or(*timeout_ms) {
                 let deadline = Instant::now() + Duration::from_millis(delay.min(20_000));
-                shared.lock().unwrap().pending_waits.push(PendingWait {
-                    request_id,
-                    preview_id,
-                    js: None,
-                    deadline,
-                    next_probe: deadline,
-                    probe_id: None,
-                    probe_sent_at: None,
-                    last_error: None,
-                });
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_waits
+                    .push(PendingWait {
+                        request_id,
+                        preview_id,
+                        js: None,
+                        deadline,
+                        next_probe: deadline,
+                        probe_id: None,
+                        probe_sent_at: None,
+                        last_error: None,
+                    });
                 return;
             }
-            shared
-                .lock()
-                .unwrap()
-                .emit(BrowserEngineEvent::DomActionResult {
+            shared.lock().unwrap_or_else(|e| e.into_inner()).emit(
+                BrowserEngineEvent::DomActionResult {
                     request_id,
                     preview_id,
                     ok: true,
                     data: Some(serde_json::json!({ "waited": true })),
                     error: None,
-                });
+                },
+            );
             return;
         }
         let js = match build_dom_action_js(&action, expected_origin.as_deref()) {
             Ok(j) => j,
             Err(err) => {
-                shared
-                    .lock()
-                    .unwrap()
-                    .emit(BrowserEngineEvent::DomActionResult {
+                shared.lock().unwrap_or_else(|e| e.into_inner()).emit(
+                    BrowserEngineEvent::DomActionResult {
                         request_id,
                         preview_id,
                         ok: false,
                         data: None,
                         error: Some(err),
-                    });
+                    },
+                );
                 return;
             }
         };
@@ -1614,16 +1628,20 @@ fn handle_dom_action(
             .map(|m| Duration::from_millis(m.min(60_000)))
             .unwrap_or(WAIT_TIMEOUT);
         let now = Instant::now();
-        shared.lock().unwrap().pending_waits.push(PendingWait {
-            request_id,
-            preview_id,
-            js: Some(js),
-            deadline: now + timeout,
-            next_probe: now,
-            probe_id: None,
-            probe_sent_at: None,
-            last_error: None,
-        });
+        shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_waits
+            .push(PendingWait {
+                request_id,
+                preview_id,
+                js: Some(js),
+                deadline: now + timeout,
+                next_probe: now,
+                probe_id: None,
+                probe_sent_at: None,
+                last_error: None,
+            });
         return;
     }
 
@@ -1642,22 +1660,21 @@ fn handle_dom_action(
     let js = match build_dom_action_js(&action, expected_origin.as_deref()) {
         Ok(j) => j,
         Err(err) => {
-            shared
-                .lock()
-                .unwrap()
-                .emit(BrowserEngineEvent::DomActionResult {
+            shared.lock().unwrap_or_else(|e| e.into_inner()).emit(
+                BrowserEngineEvent::DomActionResult {
                     request_id,
                     preview_id,
                     ok: false,
                     data: None,
                     error: Some(err),
-                });
+                },
+            );
             return;
         }
     };
 
     {
-        let mut guard = shared.lock().unwrap();
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.pending_dom.insert(
             request_id.clone(),
             PendingDomEntry {
@@ -1673,7 +1690,7 @@ fn handle_dom_action(
         );
     }
     if !send_frame_message(&browser, DOM_MSG_NAME, &request_id, &js) {
-        let mut guard = shared.lock().unwrap();
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.pending_dom.remove(&request_id);
         guard.emit(BrowserEngineEvent::DomActionResult {
             request_id,
@@ -1756,6 +1773,10 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
         std::ptr::null_mut(),
     ) == 0
     {
+        eprintln!(
+            "cef::initialize failed for cache dir {} (profile may be locked by another Selt instance)",
+            root_cache_dir.display()
+        );
         return Err(io::Error::other("cef::initialize returned 0"));
     }
 
@@ -1786,7 +1807,11 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
     }));
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<BrowserEngineCommand>();
-    let cmd_emitter = shared.lock().unwrap().emitter.clone();
+    let cmd_emitter = shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .emitter
+        .clone();
     thread::Builder::new()
         .name("selt-cef-stdin".to_string())
         .spawn(move || {
@@ -1818,9 +1843,12 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
         })
         .map_err(io::Error::other)?;
 
-    shared.lock().unwrap().emit(BrowserEngineEvent::Ready {
-        backend: "cef-osr".to_string(),
-    });
+    shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .emit(BrowserEngineEvent::Ready {
+            backend: "cef-osr".to_string(),
+        });
 
     pump_until_shutdown(&shared, &cmd_rx);
 

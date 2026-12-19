@@ -40,6 +40,8 @@ use crate::terminal::WakeCallback;
 const MAX_TEMP_IMAGES: usize = 64;
 const MAX_PENDING_DOM_ENTRIES: usize = 64;
 const MAX_ACCUMULATED_DIRTY_RECTS: usize = 64;
+const MAX_AUTO_RESTARTS_IN_WINDOW: usize = 2;
+const CRASH_WINDOW: Duration = Duration::from_secs(30);
 static NEXT_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_RPC_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -120,6 +122,8 @@ pub struct WebPreviewManager {
     mapped_paths_by_session: HashMap<String, Vec<String>>,
     sidecar_crashed: bool,
     sidecar_crash_message: Option<String>,
+    recent_crashes: VecDeque<Instant>,
+    auto_restart_blocked: bool,
     pending_rpcs: Vec<PendingAgentRpc>,
     completed_rpcs: Vec<(AsyncPreviewRpcId, PreviewAgentResponse)>,
     deadline_waker: DeadlineWaker,
@@ -176,6 +180,8 @@ impl WebPreviewManager {
             mapped_paths_by_session: HashMap::new(),
             sidecar_crashed: false,
             sidecar_crash_message: None,
+            recent_crashes: VecDeque::new(),
+            auto_restart_blocked: false,
             pending_rpcs: Vec::new(),
             completed_rpcs: Vec::new(),
             deadline_waker: DeadlineWaker::default(),
@@ -434,6 +440,8 @@ impl WebPreviewManager {
         let prev_crash_msg = self.sidecar_crash_message.clone();
         self.fail_all_pending_rpcs("Web Preview browser engine restarted");
         self.reset_dead_sidecar();
+        self.recent_crashes.clear();
+        self.auto_restart_blocked = false;
         if let Err(err) = self.ensure_sidecar_and_recreate_sessions() {
             if was_crashed || !self.sessions.is_empty() {
                 self.sidecar_crashed = true;
@@ -596,6 +604,9 @@ impl WebPreviewManager {
             ));
         }
         let validated = normalize_preview_url(raw_url)?;
+        if self.is_crash_loop_blocked() {
+            return Err(self.crash_loop_error());
+        }
         let id_num = NEXT_PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
         let preview_id = format!("preview-{id_num}");
         self.ensure_sidecar()?;
@@ -1248,11 +1259,55 @@ impl WebPreviewManager {
         self.last_hover = None;
     }
 
+    fn sidecar_crash_diagnostic(&self) -> String {
+        self.process
+            .as_ref()
+            .map(BrowserEngineProcess::crash_diagnostic)
+            .unwrap_or_else(|| "Web Preview browser engine exited unexpectedly".to_string())
+    }
+
+    fn is_crash_loop_blocked(&mut self) -> bool {
+        let now = Instant::now();
+        while self
+            .recent_crashes
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > CRASH_WINDOW)
+        {
+            self.recent_crashes.pop_front();
+        }
+        if self.recent_crashes.len() < MAX_AUTO_RESTARTS_IN_WINDOW {
+            self.auto_restart_blocked = false;
+        }
+        self.auto_restart_blocked
+    }
+
+    fn crash_loop_error(&self) -> String {
+        let detail = self
+            .sidecar_crash_message
+            .as_deref()
+            .unwrap_or("Web Preview browser engine exited unexpectedly");
+        format!(
+            "Web Preview engine is stopped after repeated crashes ({detail}). Do not retry preview; ask the user to click 'Restart Preview Engine' or check for another Selt instance."
+        )
+    }
+
     fn mark_sidecar_crashed(&mut self, message: impl Into<String>) {
         let msg = message.into();
         let has_sessions = !self.sessions.is_empty();
         self.reset_dead_sidecar();
         if has_sessions {
+            let now = Instant::now();
+            while self
+                .recent_crashes
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) > CRASH_WINDOW)
+            {
+                self.recent_crashes.pop_front();
+            }
+            self.recent_crashes.push_back(now);
+            if self.recent_crashes.len() >= MAX_AUTO_RESTARTS_IN_WINDOW {
+                self.auto_restart_blocked = true;
+            }
             self.sidecar_crashed = true;
             self.sidecar_crash_message = Some(msg.clone());
             for s in &mut self.sessions {
@@ -1479,7 +1534,8 @@ impl WebPreviewManager {
             }
         }
         if disconnected {
-            self.mark_sidecar_crashed("Web Preview browser engine exited unexpectedly");
+            let diag = self.sidecar_crash_diagnostic();
+            self.mark_sidecar_crashed(diag);
             outcome.state_changed = true;
         }
         outcome
@@ -1500,6 +1556,16 @@ impl WebPreviewManager {
         expected_origin: Option<String>,
     ) -> Result<(String, Duration), String> {
         self.ensure_session_exists(preview_id)?;
+        if self.sidecar_crashed {
+            if self.is_crash_loop_blocked() {
+                return Err(self.crash_loop_error());
+            }
+            self.ensure_sidecar_if_crashed()?;
+            return Err(
+                "Web Preview engine restarted after a crash and is reloading the page; call action='status' or 'open' once ready instead of retrying stale DOM refs"
+                    .to_string(),
+            );
+        }
         let timeout = derive_dom_timeout(&action);
         let req_id = format!("req-{}", NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed));
         self.send_cmd(&BrowserEngineCommand::DomAction {
@@ -1732,13 +1798,20 @@ impl WebPreviewManager {
                     .unwrap_or(&self.active_project_key)
                     .to_string();
                 let open_tabs = self.open_tabs_json_filtered(&target_project, terminal_id, None);
+                let mut data = serde_json::json!({
+                    "projectId": target_project,
+                    "openTabs": open_tabs,
+                    "sidecarCrashed": self.sidecar_crashed,
+                });
+                if self.sidecar_crashed
+                    && let Some(msg) = &self.sidecar_crash_message
+                {
+                    data["sidecarCrashMessage"] = serde_json::json!(msg);
+                }
                 PreviewAgentResponse {
                     ok: true,
                     preview_id: None,
-                    data: Some(serde_json::json!({
-                        "projectId": target_project,
-                        "openTabs": open_tabs,
-                    })),
+                    data: Some(data),
                     error: None,
                 }
             }
@@ -2764,6 +2837,9 @@ impl WebPreviewManager {
 
     fn ensure_sidecar_if_crashed(&mut self) -> Result<(), String> {
         if self.process.is_none() && self.sidecar_crashed && !self.sessions.is_empty() {
+            if self.is_crash_loop_blocked() {
+                return Err(self.crash_loop_error());
+            }
             self.ensure_sidecar_and_recreate_sessions()?;
         }
         Ok(())
@@ -2868,7 +2944,8 @@ impl WebPreviewManager {
         };
         let res = proc.send(cmd);
         if res.is_err() && !proc.is_alive() {
-            self.mark_sidecar_crashed("Web Preview browser engine exited unexpectedly");
+            let diag = self.sidecar_crash_diagnostic();
+            self.mark_sidecar_crashed(diag);
         }
         res
     }
@@ -2916,7 +2993,8 @@ impl WebPreviewManager {
             self.apply_event(ev);
         }
         if disconnected {
-            self.mark_sidecar_crashed("Web Preview browser engine exited unexpectedly");
+            let diag = self.sidecar_crash_diagnostic();
+            self.mark_sidecar_crashed(diag);
             return false;
         }
         true
@@ -3136,25 +3214,29 @@ impl WebPreviewManager {
             .map_or_else(|| s.state.viewport.dimensions(), |f| (f.width, f.height));
         let open_tabs =
             self.open_tabs_json_filtered(&s.state.project_id, terminal_id, targeted_preview_id);
-        PreviewAgentResponse::ok(
-            preview_id,
-            serde_json::json!({
-                "previewId": s.state.preview_id,
-                "projectId": s.state.project_id,
-                "url": sanitize_preview_url_for_prompt(&s.state.url),
-                "title": sanitize_preview_text(&s.state.title, 200),
-                "loading": s.state.loading,
-                "canGoBack": s.state.can_go_back,
-                "canGoForward": s.state.can_go_forward,
-                "viewport": s.state.viewport,
-                "private": s.state.private,
-                "ownerTerminalId": s.state.owner_terminal_id,
-                "ownedByYou": terminal_id.is_some() && s.state.owner_terminal_id.as_deref() == terminal_id,
-                "bounds": { "width": w, "height": h },
-                "errors": s.errors,
-                "openTabs": open_tabs,
-            }),
-        )
+        let mut data = serde_json::json!({
+            "previewId": s.state.preview_id,
+            "projectId": s.state.project_id,
+            "url": sanitize_preview_url_for_prompt(&s.state.url),
+            "title": sanitize_preview_text(&s.state.title, 200),
+            "loading": s.state.loading,
+            "canGoBack": s.state.can_go_back,
+            "canGoForward": s.state.can_go_forward,
+            "viewport": s.state.viewport,
+            "private": s.state.private,
+            "ownerTerminalId": s.state.owner_terminal_id,
+            "ownedByYou": terminal_id.is_some() && s.state.owner_terminal_id.as_deref() == terminal_id,
+            "bounds": { "width": w, "height": h },
+            "errors": s.errors,
+            "openTabs": open_tabs,
+            "sidecarCrashed": self.sidecar_crashed,
+        });
+        if self.sidecar_crashed
+            && let Some(msg) = &self.sidecar_crash_message
+        {
+            data["sidecarCrashMessage"] = serde_json::json!(msg);
+        }
+        PreviewAgentResponse::ok(preview_id, data)
     }
 
     fn apply_event(&mut self, ev: BrowserEngineEvent) {
@@ -4789,6 +4871,39 @@ mod unit_tests {
             }),
             Duration::from_secs(23)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_circuit_breaker_blocks_auto_respawn_and_exposes_status_until_restart() {
+        let dir = std::env::temp_dir().join(format!("selt-mgr-cb-{}", uuid::Uuid::new_v4()));
+        let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+        let pid = mgr.seed_demo_preview("proj-cb", "http://127.0.0.1:3000/", "Demo");
+        assert!(!mgr.sidecar_crashed());
+
+        mgr.mark_sidecar_crashed("cef::initialize returned 0");
+        assert!(mgr.sidecar_crashed());
+        assert!(!mgr.is_crash_loop_blocked());
+
+        let status = mgr.handle_agent_status(Some(&pid), false, Some("proj-cb"), None);
+        assert!(status.ok);
+        let data = status.data.expect("status data");
+        assert_eq!(data["sidecarCrashed"], true);
+        assert_eq!(data["sidecarCrashMessage"], "cef::initialize returned 0");
+
+        mgr.mark_sidecar_crashed("cef::initialize returned 0");
+        assert!(mgr.is_crash_loop_blocked());
+        let err = mgr.ensure_sidecar_if_crashed().unwrap_err();
+        assert!(
+            err.contains("stopped after repeated crashes"),
+            "unexpected error: {err}"
+        );
+
+        // Manual restart clears the circuit breaker state.
+        mgr.recent_crashes.clear();
+        mgr.auto_restart_blocked = false;
+        assert!(!mgr.is_crash_loop_blocked());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -763,6 +763,30 @@ fn attach_preview_runtime_context(obj: &mut Map<String, Value>, cwd: &std::path:
     }
 }
 
+fn extract_sidecar_crash_error(resp: &CliResponseEnvelope) -> Option<String> {
+    let parsed_msg;
+    let data = if let Some(d) = resp.data.as_ref() {
+        Some(d)
+    } else {
+        parsed_msg = resp
+            .message
+            .as_deref()
+            .and_then(|m| serde_json::from_str::<Value>(m).ok());
+        parsed_msg.as_ref()
+    }?;
+    if data.get("sidecarCrashed").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let detail = data
+        .get("sidecarCrashMessage")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Web Preview browser engine exited unexpectedly");
+    Some(format!(
+        "error: Web Preview engine is stopped ({detail}). Do not retry preview until the user restarts the Preview Engine."
+    ))
+}
+
 fn extract_status_origin(resp: &CliResponseEnvelope) -> Option<(String, bool)> {
     let data_url = resp
         .data
@@ -982,6 +1006,11 @@ fn run_preview_inner(
                 Ok((resp, origin_info)) => {
                     if !resp.ok {
                         return format_preview_error_response(resp);
+                    }
+                    if action != "status"
+                        && let Some(err) = extract_sidecar_crash_error(&resp)
+                    {
+                        return ToolExecResult::err(err);
                     }
                     let gate = if let Some((origin, is_localhost)) = origin_info {
                         if !origin.is_empty()
@@ -1917,6 +1946,84 @@ mod tests {
 
         server.join().unwrap();
         clear_session_approved_origins(Some(&sid));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_preview_fails_fast_before_approval_when_sidecar_crashed() {
+        use std::collections::BTreeSet;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from("/tmp").join(format!("selt-sc-{short}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("c.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&mut s).read_line(&mut line);
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "data": {
+                    "previewId": "preview-1",
+                    "url": "https://ext.example.com/app",
+                    "openTabs": [],
+                    "sidecarCrashed": true,
+                    "sidecarCrashMessage": "cef::initialize returned 0"
+                }
+            });
+            writeln!(s, "{resp}").unwrap();
+        });
+
+        let target = CliDiscoveryTarget {
+            socket_path: sock,
+            token: "tok".into(),
+        };
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let prompts_ref = Arc::clone(&prompts);
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Ask,
+            permission_rules: Default::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: Some(Arc::new(move |_, _| {
+                prompts_ref.fetch_add(1, Ordering::Relaxed);
+                true
+            })),
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+        };
+
+        let res = run_preview_with_target(
+            &ctx,
+            &json!({"action": "click", "selector": "#btn"}),
+            Some(target),
+        );
+        assert!(res.is_error, "expected error, got: {}", res.content);
+        assert!(
+            res.content.contains("Web Preview engine is stopped"),
+            "unexpected content: {}",
+            res.content
+        );
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            0,
+            "approve_bash must not be called when the preview engine is stopped"
+        );
+
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -87,11 +87,24 @@ impl StallMonitor {
                 self.failure_repeats = 1;
             }
         } else if !calls.iter().any(|c| c.is_error || is_no_matches_call(c)) {
-            // Note: mixed-result turns preserve failure streak unless no call failed, matching v0.1.80.
-            // If ALL calls succeeded cleanly and are non-empty, keep previous failure streak ONLY
-            // when mixed; pure all-success turn with zero errors clears failure key.
-            self.failure_key = None;
-            self.failure_repeats = 0;
+            let only_preview_status_or_close = calls.iter().all(|c| {
+                c.name == "preview"
+                    && matches!(
+                        c.input.get("action").and_then(Value::as_str),
+                        Some("status" | "close")
+                    )
+            });
+            if self.failure_key.as_deref() == Some("preview:engine_stopped")
+                && only_preview_status_or_close
+            {
+                // Preserve the stopped-engine failure streak across benign status/close probes.
+            } else {
+                // Note: mixed-result turns preserve failure streak unless no call failed, matching v0.1.80.
+                // If ALL calls succeeded cleanly and are non-empty, keep previous failure streak ONLY
+                // when mixed; pure all-success turn with zero errors clears failure key.
+                self.failure_key = None;
+                self.failure_repeats = 0;
+            }
         }
 
         let same_loop = exact_fp.is_some() && exact_fp == prev_exact
@@ -248,6 +261,27 @@ fn stall_outcome_kind(text: &str, is_error: bool) -> Option<&'static str> {
     }
 }
 
+fn first_meaningful_line(text: &str) -> &str {
+    let trimmed = text.trim();
+    let body = trimmed
+        .strip_prefix(crate::tools::preview::PREVIEW_OUTPUT_HEADER)
+        .unwrap_or(trimmed);
+    body.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
+fn is_preview_engine_stopped_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("browser engine exited unexpectedly")
+        || lower.contains("engine is stopped")
+        || lower.contains("browser engine is not running")
+        || lower.contains("sidecar exited")
+        || lower.contains("sidecar disconnected")
+        || lower.contains("\"sidecarcrashed\":true")
+}
+
 fn stall_failure_key(call: &ToolTurnCall) -> Option<String> {
     let text = stall_result_text(&call.result);
     if call.is_error
@@ -255,13 +289,15 @@ fn stall_failure_key(call: &ToolTurnCall) -> Option<String> {
     {
         return Some(format!("{}:contract:{contract}", call.name));
     }
+    if call.name == "preview"
+        && (call.is_error || text.contains("\"sidecarCrashed\":true"))
+        && is_preview_engine_stopped_text(&text)
+    {
+        return Some("preview:engine_stopped".to_string());
+    }
     let kind = stall_outcome_kind(&text, call.is_error)?;
     let target = stall_failure_target(&call.name, &call.input);
-    let prefix: String = text
-        .trim()
-        .lines()
-        .next()
-        .unwrap_or("")
+    let prefix: String = first_meaningful_line(&text)
         .chars()
         .take(80)
         .map(|c| {
@@ -380,7 +416,100 @@ fn recovery_guidance(calls: &[ToolTurnCall]) -> String {
             "{prefix}You already have this {joined} result. Do not call {joined} again with the same arguments. If you intended to create or change a file, call write_file or edit now.{suffix}"
         );
     }
+    if calls.iter().any(|c| {
+        c.name == "preview" && is_preview_engine_stopped_text(&stall_result_text(&c.result))
+    }) {
+        return format!(
+            "{prefix}The Web Preview browser engine is stopped or crashing. Do not call `preview` again; stop retrying and report the preview engine failure to the user so they can restart it."
+        );
+    }
     format!(
         "{prefix}Inspect the last tool's inputs, then change approach using the tool's recovery steps.{suffix}"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview_call(action: &str, text: &str, is_error: bool) -> ToolTurnCall {
+        ToolTurnCall {
+            name: "preview".to_string(),
+            input: json!({ "action": action }),
+            result: json!({
+                "type": "tool_result",
+                "is_error": is_error,
+                "content": format!(
+                    "{}\n{text}\n{}",
+                    crate::tools::preview::PREVIEW_OUTPUT_HEADER,
+                    crate::tools::preview::PREVIEW_OUTPUT_FOOTER
+                ),
+            }),
+            is_error,
+        }
+    }
+
+    #[test]
+    fn preview_engine_stopped_triggers_guidance_and_stop_across_actions() {
+        let mut monitor = StallMonitor::new();
+        let err =
+            "error: Web Preview browser engine exited unexpectedly (cef::initialize returned 0)";
+
+        assert_eq!(
+            monitor.record_turn(&[preview_call("open", err, true)]),
+            StallVerdict::Continue
+        );
+        assert_eq!(
+            monitor.record_turn(&[preview_call("snapshot", err, true)]),
+            StallVerdict::Continue
+        );
+        match monitor.record_turn(&[preview_call("reload", err, true)]) {
+            StallVerdict::InjectGuidance(msg) => {
+                assert!(
+                    msg.contains("Web Preview browser engine is stopped"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected InjectGuidance, got {other:?}"),
+        }
+
+        // Two more engine-stopped turns -> Stop.
+        assert_eq!(
+            monitor.record_turn(&[preview_call("open", err, true)]),
+            StallVerdict::Continue
+        );
+        assert!(matches!(
+            monitor.record_turn(&[preview_call("snapshot", err, true)]),
+            StallVerdict::Stop(_)
+        ));
+    }
+
+    #[test]
+    fn preview_status_and_close_do_not_reset_engine_stopped_streak() {
+        let mut monitor = StallMonitor::new();
+        let err = "error: Web Preview engine is stopped";
+        let status_crashed = r#"{"openTabs":[],"sidecarCrashed":true}"#;
+
+        assert_eq!(
+            monitor.record_turn(&[preview_call("open", err, true)]),
+            StallVerdict::Continue
+        );
+        assert_eq!(
+            monitor.record_turn(&[preview_call("status", status_crashed, false)]),
+            StallVerdict::Continue
+        );
+        assert_eq!(
+            monitor.record_turn(&[preview_call("close", r#"{"closed":true}"#, false)]),
+            StallVerdict::Continue
+        );
+        match monitor.record_turn(&[preview_call("reload", err, true)]) {
+            StallVerdict::InjectGuidance(msg) => {
+                assert!(
+                    msg.contains("Web Preview browser engine is stopped"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected InjectGuidance, got {other:?}"),
+        }
+    }
 }
