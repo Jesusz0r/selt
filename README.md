@@ -63,6 +63,8 @@ Across 9 isolated coding and instruction-adherence tasks using the exact same mo
 
 ![Selt vs OpenCode vs Pi — 9-task agent harness benchmark results](docs/assets/benchmark-results.png)
 
+> *\*Cached input & cache hit rate: larger static prompts and tool schemas send more cached tokens per turn and mechanically inflate hit %, while still consuming far more total and uncached tokens.*
+
 ## Install
 
 Packaged releases support **macOS (Apple Silicon)** and **Linux x64**.
