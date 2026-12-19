@@ -694,12 +694,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &response.usage,
             );
             self.last_turn_cost_usd = turn_cost.usd;
-            let status_usage = self.usage_tracker.format_status_usage(
-                total_in.unwrap_or(0),
-                usable_window,
-                turn_cost.usd,
-                &self.flip_tally,
-            );
+            let status_usage = self.usage_tracker.format_status_usage(&self.flip_tally);
             self.sync_live_permission_mode();
             let full_model = format!("{}/{}", self.config.provider.as_str(), self.config.model);
             self.config.sidecar.emit_agent_settings(

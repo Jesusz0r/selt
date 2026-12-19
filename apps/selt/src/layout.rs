@@ -341,8 +341,7 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
         .filter(|t| matches!(t.kind, TerminalTabKind::Agent { .. }))
         .and_then(|t| state.terminals.activity.activity_for(&t.id))
         .and_then(|a| a.usage.as_deref())
-        .filter(|u| !u.trim().is_empty())
-        .map(ToString::to_string);
+        .and_then(format_footer_usage);
 
     let mut bar = row()
         .key("status-bar")
@@ -425,4 +424,36 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
         .on_press(|s: &mut AppState, tx: &mut Tx| s.run_command("attention", tx))
         .child(text(activity_label).font(mono).color(activity_color));
     bar.child(state_el)
+}
+
+fn format_footer_usage(raw: &str) -> Option<String> {
+    let kept: Vec<&str> = raw
+        .split(" · ")
+        .map(str::trim)
+        .filter(|part| {
+            !part.is_empty() && !part.starts_with("context ") && !part.starts_with("last $")
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(" · "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_footer_usage;
+
+    #[test]
+    fn format_footer_usage_strips_context_and_last_cost() {
+        let raw = "tokens 761.7k in/1.6k out · cache last 99% · recent10 79% · session 79% · context ~156.6k/272.0k 58% · last $0.0827 · flips 0/5";
+        assert_eq!(
+            format_footer_usage(raw).as_deref(),
+            Some(
+                "tokens 761.7k in/1.6k out · cache last 99% · recent10 79% · session 79% · flips 0/5"
+            )
+        );
+        assert_eq!(
+            format_footer_usage("context ~10k/100k 10% · last $0.0100"),
+            None
+        );
+        assert_eq!(format_footer_usage("   "), None);
+    }
 }

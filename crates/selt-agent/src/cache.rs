@@ -728,15 +728,9 @@ impl CacheUsageTracker {
         Some((self.session_known_cached as f64 / self.session_known_input as f64).min(1.0))
     }
 
-    /// Formats the live status-bar usage/cache summary line matching
-    /// `v0.1.80:agent-core/main/usage-indicators.ts::UsageIndicators.format`.
-    pub fn format_status_usage(
-        &self,
-        context_tokens: u64,
-        max_context: u64,
-        last_usd: Option<f64>,
-        flips: &CacheFlipTally,
-    ) -> String {
+    /// Formats the live status-bar usage/cache summary line (context % and last turn
+    /// cost are rendered inside the agent terminal status bar instead).
+    pub fn format_status_usage(&self, flips: &CacheFlipTally) -> String {
         fn compact_tokens(n: u64) -> String {
             if n >= 1_000_000 {
                 format!("{:.1}M", n as f64 / 1_000_000.0)
@@ -773,20 +767,12 @@ impl CacheUsageTracker {
             ));
         }
 
-        let limit = max_context.max(1);
-        let ctx_pct = ((context_tokens as f64 / limit as f64) * 100.0).round() as u64;
         let mut line = format!(
-            "tokens {} in/{} out · {} · context ~{}/{} {}%",
+            "tokens {} in/{} out · {}",
             compact_tokens(total_in),
             compact_tokens(total_out),
             cache_label,
-            compact_tokens(context_tokens),
-            compact_tokens(limit),
-            ctx_pct,
         );
-        if let Some(usd) = last_usd.filter(|u| u.is_finite() && *u >= 0.0) {
-            line.push_str(&format!(" · last ${usd:.4}"));
-        }
         let flip_evals = flips.expected_hits.saturating_add(flips.unexpected_flips);
         if flip_evals > 0 {
             line.push_str(&format!(" · flips {}/{flip_evals}", flips.unexpected_flips));
@@ -887,5 +873,21 @@ mod tests {
         assert!(!stripped.to_string().contains("prompt_cache_breakpoint"));
         assert!(stripped["input"][0]["output"].is_array());
         assert_eq!(stripped["input"][0]["output"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn format_status_usage_omits_context_and_last_cost() {
+        let mut tracker = CacheUsageTracker::default();
+        tracker.record_main("gpt-5.4", Some(12_400), 1_800, Some(11_000));
+        let flips = CacheFlipTally {
+            expected_hits: 4,
+            unexpected_flips: 1,
+        };
+        let line = tracker.format_status_usage(&flips);
+        assert!(line.contains("tokens 12.4k in/1.8k out"), "got: {line}");
+        assert!(line.contains("cache last "), "got: {line}");
+        assert!(line.contains("flips 1/5"), "got: {line}");
+        assert!(!line.contains("context"), "unexpected context in: {line}");
+        assert!(!line.contains("last $"), "unexpected last $ in: {line}");
     }
 }
