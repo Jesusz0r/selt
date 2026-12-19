@@ -321,6 +321,7 @@ fn persist_agent_session_meta(
 
 pub(crate) fn restore_active_roster(state: &mut AppState) {
     let key = active_roster_key(state);
+    state.ensure_board_notes_loaded_for_project(&key);
     state.terminals.set_active_project(key.clone());
     state.terminals.mark_project_restored(&key);
     let prev_active_id = state
@@ -705,10 +706,30 @@ pub(crate) fn spawn_external_cli_handoff(
         && let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == term_id)
     {
         tab.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
-            terminal_id: parent_tid,
+            terminal_id: parent_tid.clone(),
             session_id: source_session_id,
             notify_on_settle: true,
         });
+        let entry_title = tab.title.clone();
+        let entry_project = tab.project_key.clone();
+        state
+            .plan_board_ui
+            .board_sessions
+            .retain(|s| s.terminal_id != term_id);
+        state
+            .plan_board_ui
+            .board_sessions
+            .push(selt_runtime::plan_board::BoardSessionEntry {
+                terminal_id: term_id.clone(),
+                project_key: entry_project,
+                session_id: None,
+                title: entry_title,
+                parent_terminal_id: Some(parent_tid),
+                task_text: None,
+                paths: Vec::new(),
+                status: selt_runtime::plan_board::BoardSessionStatus::Working,
+                messageable: false,
+            });
     }
     Ok(term_id)
 }
@@ -746,8 +767,16 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         && let TerminalTabKind::ExternalCli { session_id, .. } = &mut tab.kind
         && session_id.as_deref() != Some(sess_id.as_str())
     {
-        *session_id = Some(sess_id);
+        *session_id = Some(sess_id.clone());
         let tab_proj_key = tab.project_key.clone();
+        if let Some(entry) = state
+            .plan_board_ui
+            .board_sessions
+            .iter_mut()
+            .find(|s| s.terminal_id == msg.terminal_id)
+        {
+            entry.session_id = Some(sess_id);
+        }
         save_roster_for_project(state, &tab_proj_key);
         changed = true;
     }
@@ -1169,11 +1198,20 @@ impl AppState {
         if let Some((idx, new_name)) = self.terminals.commit_tab_rename()
             && let Some(tab) = self.terminals.tabs.get(idx)
         {
+            let tab_id = tab.id.clone();
             let proj_key = tab.project_key.clone();
             let session_file = match &tab.kind {
                 TerminalTabKind::Agent { session_file, .. } => session_file.clone(),
                 _ => None,
             };
+            if let Some(entry) = self
+                .plan_board_ui
+                .board_sessions
+                .iter_mut()
+                .find(|s| s.terminal_id == tab_id)
+            {
+                entry.title = new_name.clone();
+            }
             save_roster_for_project(self, &proj_key);
             persist_agent_session_meta(
                 self.bg_wake.is_some(),
@@ -1220,6 +1258,24 @@ impl AppState {
         let source_tid_for_parent = opts.source_terminal_id.clone();
         let source_sid_for_parent = opts.source_session_id;
         let notify_parent = opts.notify_parent;
+        let target_proj = opts
+            .project_key_override
+            .clone()
+            .unwrap_or_else(|| self.active_project_key());
+        let mut initial_prompt = opts.initial_prompt;
+        self.ensure_board_notes_loaded_for_project(&target_proj);
+        let effective_sessions = self.effective_board_sessions_for_project(&target_proj);
+        let plan_tasks = self.load_plan_tasks_for_project(&target_proj);
+        if let Some(ctx) = selt_runtime::plan_board::format_board_peers_context(
+            &effective_sessions,
+            &self.plan_board_ui.board_notes,
+            &plan_tasks,
+            &target_proj,
+            None,
+        ) {
+            initial_prompt.push_str("\n\n");
+            initial_prompt.push_str(&ctx);
+        }
         let (term_id, session_id) = self.spawn_core_agent_configured(
             opts.cwd_override,
             opts.project_key_override,
@@ -1229,21 +1285,42 @@ impl AppState {
             opts.provider_override,
             opts.model_override,
             opts.effort_override,
-            Some(opts.initial_prompt),
+            Some(initial_prompt),
             opts.title_override,
             opts.focus,
             true,
         )?;
-        if notify_parent
-            && let Some(parent_tid) = source_tid_for_parent
-            && parent_tid != term_id
-            && let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == term_id)
-        {
-            tab.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
-                terminal_id: parent_tid,
-                session_id: source_sid_for_parent,
-                notify_on_settle: true,
-            });
+        if notify_parent {
+            let mut tab_meta: Option<(String, String)> = None;
+            let parent_tid_opt = source_tid_for_parent.filter(|p| p != &term_id);
+            if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == term_id) {
+                if let Some(parent_tid) = parent_tid_opt.clone() {
+                    tab.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
+                        terminal_id: parent_tid,
+                        session_id: source_sid_for_parent,
+                        notify_on_settle: true,
+                    });
+                }
+                tab_meta = Some((tab.title.clone(), tab.project_key.clone()));
+            }
+            if let Some((entry_title, entry_project)) = tab_meta {
+                self.plan_board_ui
+                    .board_sessions
+                    .retain(|s| s.terminal_id != term_id);
+                self.plan_board_ui.board_sessions.push(
+                    selt_runtime::plan_board::BoardSessionEntry {
+                        terminal_id: term_id.clone(),
+                        project_key: entry_project,
+                        session_id: Some(session_id.clone()),
+                        title: entry_title,
+                        parent_terminal_id: parent_tid_opt,
+                        task_text: None,
+                        paths: Vec::new(),
+                        status: selt_runtime::plan_board::BoardSessionStatus::Working,
+                        messageable: true,
+                    },
+                );
+            }
         }
         Ok((term_id, session_id))
     }

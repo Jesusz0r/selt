@@ -428,6 +428,30 @@ fn is_recovery_nudge_user_msg(msg: &WireMessage) -> bool {
             .is_some_and(|s| s.starts_with(crate::engine_compaction::RECOVERY_NUDGE_PREFIX))
 }
 
+fn is_inbox_user_msg(msg: &WireMessage) -> bool {
+    msg.role == MessageRole::User
+        && msg
+            .content
+            .as_str()
+            .is_some_and(selt_shared::session_inbox::is_session_inbox_prompt_text)
+}
+
+fn is_mid_turn_inbox_user_msg(messages: &[WireMessage], idx: usize) -> bool {
+    if !is_inbox_user_msg(&messages[idx]) {
+        return false;
+    }
+    let mut prev = idx;
+    while prev > 0 {
+        prev -= 1;
+        let msg = &messages[prev];
+        if is_recovery_nudge_user_msg(msg) || is_inbox_user_msg(msg) {
+            continue;
+        }
+        return is_tool_result_user_msg(msg);
+    }
+    false
+}
+
 fn completions_accepts_reasoning_content(provider: ProviderId, model: &str) -> bool {
     if !matches!(
         provider,
@@ -449,8 +473,11 @@ fn completions_accepts_reasoning_content(provider: ProviderId, model: &str) -> b
 fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
     let allow_reasoning_content =
         completions_accepts_reasoning_content(params.provider, params.model);
-    let latest_user_prompt_idx = params.messages.iter().rposition(|m| {
-        m.role == MessageRole::User && !is_tool_result_user_msg(m) && !is_recovery_nudge_user_msg(m)
+    let latest_user_prompt_idx = params.messages.iter().enumerate().rposition(|(idx, m)| {
+        m.role == MessageRole::User
+            && !is_tool_result_user_msg(m)
+            && !is_recovery_nudge_user_msg(m)
+            && !is_mid_turn_inbox_user_msg(params.messages, idx)
     });
     let mut messages = vec![json!({ "role": "system", "content": params.system })];
     for (msg_idx, m) in params.messages.iter().enumerate() {
@@ -1482,5 +1509,107 @@ mod tests {
         let next_user = build(&next_user_msgs);
         let next_arr = next_user["messages"].as_array().unwrap();
         assert!(next_arr[2].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn completions_mid_turn_inbox_preserves_tool_chain_reasoning_and_clears_after_text_turn() {
+        let base_msgs = vec![
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("Fix bug"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "Step-by-step analysis" },
+                    { "type": "tool_use", "id": "call_1", "name": "edit", "input": { "path": "a.rs" } }
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!([
+                    { "type": "tool_result", "tool_use_id": "call_1", "content": "ok" },
+                    { "type": "text", "text": "[meter] turn 1" }
+                ]),
+            },
+        ];
+        let build = |messages: &[WireMessage]| {
+            build_request_body(&TurnRequestParams {
+                provider: ProviderId::OpenCodeGo,
+                protocol: ProviderProtocol::OpenAiCompletions,
+                model: "deepseek-v4.1-flash",
+                system: "sys",
+                messages,
+                tools: &[],
+                max_tokens: 1024,
+                effort: EffortLevel::Medium,
+                effort_control: EffortControl::ProviderDefault,
+                session_id: "s1",
+                include_anthropic_web_search: false,
+                read_only: false,
+                cache_identity: None,
+                anthropic_cache_markers: false,
+                prompt_cache_key: false,
+                prompt_cache_options: false,
+                prompt_cache_breakpoints: false,
+            })
+        };
+
+        let before = build(&base_msgs);
+        let before_arr = before["messages"].as_array().unwrap();
+
+        let mut with_board_note = base_msgs.clone();
+        with_board_note.push(WireMessage {
+            role: MessageRole::User,
+            content: json!("[Plan Board note: \"api\" | from=\"term-2\" | session=s2 | terminal=term-2]\nUse camelCase"),
+        });
+        let board_arr = build(&with_board_note)["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(&board_arr[..before_arr.len()], before_arr.as_slice());
+        assert_eq!(board_arr[2]["reasoning_content"], "Step-by-step analysis");
+
+        let mut chained = base_msgs;
+        chained.push(WireMessage {
+            role: MessageRole::User,
+            content: Value::String(format!(
+                "{}Run tests.",
+                crate::engine_compaction::RECOVERY_NUDGE_PREFIX
+            )),
+        });
+        chained.push(WireMessage {
+            role: MessageRole::User,
+            content: json!(
+                "[Message from session \"Peer\" | session=s2 | terminal=term-2]\nSchema updated"
+            ),
+        });
+        let chained_arr = build(&chained)["messages"].as_array().unwrap().clone();
+        assert_eq!(chained_arr[2]["reasoning_content"], "Step-by-step analysis");
+
+        let after_text_turn = vec![
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("Fix bug"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "Previous turn thought" },
+                    { "type": "text", "text": "Done" }
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!(
+                    "[Message from session \"Peer\" | session=s2 | terminal=term-2]\nNew request"
+                ),
+            },
+        ];
+        let text_arr = build(&after_text_turn)["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(text_arr[2].get("reasoning_content").is_none());
     }
 }

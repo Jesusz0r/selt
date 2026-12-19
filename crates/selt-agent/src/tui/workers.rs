@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use selt_shared::session_inbox::{
-    SessionInboxKind, SessionInboxMessage, drain_session_inbox, format_inbox_messages_for_prompt,
-    format_inbox_system_notice, has_unread_session_inbox, sweep_stale_session_inbox_claims,
+    SessionInboxMessage, apply_inbox_batch_hop, drain_session_inbox,
+    format_inbox_messages_for_prompt, format_inbox_system_notice, has_unread_session_inbox,
+    sweep_stale_session_inbox_claims,
 };
 use serde_json::Value;
 
@@ -22,7 +23,8 @@ use crate::auth::AuthStore;
 use crate::cache_policy::{CacheCapabilityGate, CacheRole, cache_identity_for, cache_session_seed};
 use crate::catalog::{CatalogRouteHints, ModelInfo, find_catalog_model, load_provider_models};
 use crate::engine::{
-    AgentConfig, AgentEngine, EngineEvent, RunSummary, SteeringQueue, SubagentRuntimeConfig,
+    AgentConfig, AgentEngine, EngineEvent, MidTurnInboxQueue, RunSummary, SteeringQueue,
+    SubagentRuntimeConfig,
 };
 use crate::engine_runtime::{CompactOutcome, TurnConfigUpdate};
 use crate::mcp::client::{McpServerReport, McpSession};
@@ -108,7 +110,7 @@ pub(super) enum BgWorkerMsg {
 struct RunPromptJob {
     prompt: String,
     images: Vec<Value>,
-    session_message_hop: u8,
+    no_progress_hops: u8,
     provider: ProviderId,
     model: String,
     effort: EffortLevel,
@@ -163,6 +165,7 @@ impl LivePermissionSync {
 pub(super) struct EngineActorHandle {
     cmd_tx: mpsc::Sender<EngineCmd>,
     pub(super) steering: SteeringQueue,
+    pub(super) mid_turn_inbox: MidTurnInboxQueue,
     pub(super) turn_active: Arc<AtomicBool>,
     live_permissions: LivePermissionSync,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -177,6 +180,8 @@ impl EngineActorHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
         let steering = SteeringQueue::default();
         let steering_bg = steering.clone();
+        let mid_turn_inbox = MidTurnInboxQueue::default();
+        let mid_turn_inbox_bg = mid_turn_inbox.clone();
         let turn_active = Arc::new(AtomicBool::new(false));
         let turn_active_bg = Arc::clone(&turn_active);
         let live_permissions = LivePermissionSync::new(opts.permission_mode);
@@ -189,6 +194,7 @@ impl EngineActorHandle {
                 opts,
                 bg_tx,
                 steering_bg,
+                mid_turn_inbox_bg,
                 turn_active_bg,
                 live_permissions_bg,
             );
@@ -196,6 +202,7 @@ impl EngineActorHandle {
         Self {
             cmd_tx,
             steering,
+            mid_turn_inbox,
             turn_active,
             live_permissions,
             handle: Some(handle),
@@ -287,11 +294,13 @@ struct EngineBuildParams {
     cancel: Arc<AtomicBool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_engine_for_route(
     auth_store: &AuthStore,
     opts: &InteractiveLaunchOpts,
     bg_tx: &BgSender,
     steering: &SteeringQueue,
+    mid_turn_inbox: &MidTurnInboxQueue,
     rate_catalog: Option<&Arc<RateCatalog>>,
     cache_gate: &Arc<CacheCapabilityGate>,
     p: EngineBuildParams,
@@ -405,6 +414,7 @@ fn build_engine_for_route(
         client,
     );
     engine.steering = steering.clone();
+    engine.mid_turn_inbox = mid_turn_inbox.clone();
     engine.set_live_permission_sync(live_permissions.mode, live_permissions.rules_dirty);
     if let Some(cat) = rate_catalog {
         engine.set_rate_catalog(Arc::clone(cat));
@@ -413,12 +423,14 @@ fn build_engine_for_route(
     Ok((engine, route_key))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_engine_actor(
     cmd_rx: mpsc::Receiver<EngineCmd>,
     auth_store: AuthStore,
     opts: InteractiveLaunchOpts,
     bg_tx: BgSender,
     steering: SteeringQueue,
+    mid_turn_inbox: MidTurnInboxQueue,
     turn_active: Arc<AtomicBool>,
     live_permissions: LivePermissionSync,
 ) {
@@ -462,6 +474,7 @@ fn run_engine_actor(
                         &opts,
                         &bg_tx,
                         &steering,
+                        &mid_turn_inbox,
                         rate_catalog.as_ref(),
                         &cache_gate,
                         EngineBuildParams {
@@ -520,7 +533,7 @@ fn run_engine_actor(
                 let _ = bg_tx.send(BgWorkerMsg::CompactFinished(res));
             }
             EngineCmd::RunPrompt(job) => {
-                turn_active.store(true, Ordering::Relaxed);
+                turn_active.store(true, Ordering::Release);
                 let want_proto = job.catalog_hints.resolve_protocol(job.provider, &job.model);
                 let base_matches = auth_store
                     .resolve_credential(job.provider, |k| std::env::var(k).ok())
@@ -537,6 +550,7 @@ fn run_engine_actor(
                         &opts,
                         &bg_tx,
                         &steering,
+                        &mid_turn_inbox,
                         rate_catalog.as_ref(),
                         &cache_gate,
                         EngineBuildParams {
@@ -558,7 +572,7 @@ fn run_engine_actor(
                             active_route = Some(rk);
                         }
                         Err(e) => {
-                            turn_active.store(false, Ordering::Relaxed);
+                            turn_active.store(false, Ordering::Release);
                             let _ = bg_tx.send(BgWorkerMsg::Finished(Err(e)));
                             continue;
                         }
@@ -584,7 +598,7 @@ fn run_engine_actor(
                 let res = if let Some(ref mut eng) = engine {
                     match eng.sync_bundle_if_newer() {
                         Ok(()) => {
-                            eng.set_session_message_hop(job.session_message_hop);
+                            eng.set_no_progress_hops(job.no_progress_hops);
                             eng.run_prompt_with_images(&job.prompt, &job.images, None, &mut |ev| {
                                 let _ = bg_tx.send(BgWorkerMsg::EngineEvent(ev));
                             })
@@ -594,7 +608,7 @@ fn run_engine_actor(
                 } else {
                     Err("engine unavailable".to_string())
                 };
-                turn_active.store(false, Ordering::Relaxed);
+                turn_active.store(false, Ordering::Release);
                 let _ = bg_tx.send(BgWorkerMsg::Finished(res));
             }
         }
@@ -654,7 +668,7 @@ pub(super) fn submit_turn_to_actor(
         .send(EngineCmd::RunPrompt(Box::new(RunPromptJob {
             prompt: effective_prompt,
             images: image_blocks,
-            session_message_hop: 0,
+            no_progress_hops: 0,
             provider,
             model: app.model.clone(),
             effort: app.effort,
@@ -669,11 +683,7 @@ pub(super) fn submit_turn_to_actor(
 }
 
 pub(super) fn max_inbox_batch_hop(msgs: &[SessionInboxMessage]) -> u8 {
-    msgs.iter()
-        .filter(|m| m.kind == SessionInboxKind::SessionMessage)
-        .map(|m| m.hop)
-        .max()
-        .unwrap_or(0)
+    apply_inbox_batch_hop(0, msgs)
 }
 
 pub(super) fn spawn_session_inbox_watcher(
@@ -706,7 +716,7 @@ pub(super) fn spawn_session_inbox_watcher(
 
 pub(super) fn submit_inbox_turn_to_actor(
     app: &mut TuiApp,
-    msgs: Vec<SessionInboxMessage>,
+    msgs: Vec<(SessionInboxMessage, bool)>,
     actor: &EngineActorHandle,
     active_cancel: &mut Option<Arc<AtomicBool>>,
 ) {
@@ -715,11 +725,14 @@ pub(super) fn submit_inbox_turn_to_actor(
         return;
     };
 
-    for msg in &msgs {
-        app.push_system(format_inbox_system_notice(msg), false);
+    for (msg, notice_printed) in &msgs {
+        if !*notice_printed {
+            app.push_system(format_inbox_system_notice(msg), false);
+        }
     }
-    let prompt = format_inbox_messages_for_prompt(&msgs);
-    let session_message_hop = max_inbox_batch_hop(&msgs);
+    let raw_msgs: Vec<SessionInboxMessage> = msgs.into_iter().map(|(m, _)| m).collect();
+    let prompt = format_inbox_messages_for_prompt(&raw_msgs);
+    let no_progress_hops = max_inbox_batch_hop(&raw_msgs);
 
     app.busy = true;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -741,7 +754,7 @@ pub(super) fn submit_inbox_turn_to_actor(
         .send(EngineCmd::RunPrompt(Box::new(RunPromptJob {
             prompt,
             images: Vec::new(),
-            session_message_hop,
+            no_progress_hops,
             provider,
             model: app.model.clone(),
             effort: app.effort,
@@ -764,7 +777,7 @@ pub(super) fn submit_or_steer_prompt(
     active_cancel: &mut Option<Arc<AtomicBool>>,
 ) {
     if app.busy {
-        if actor.turn_active.load(Ordering::Relaxed) && app.attached_images.is_empty() {
+        if actor.turn_active.load(Ordering::Acquire) && app.attached_images.is_empty() {
             match actor.steering.push_shared(prompt.clone()) {
                 Ok(()) => {
                     app.push_user(&prompt);
@@ -973,7 +986,8 @@ mod tests {
     use super::*;
     use crate::front_matter::{FrontMatterDiagnostics, InstructionLoad};
     use crate::host_images::AttachedImage;
-    use crate::tui::state::TuiSessionConfig;
+    use crate::tui::state::{TranscriptEntry, TuiSessionConfig};
+    use selt_shared::session_inbox::SessionInboxKind;
 
     fn test_app() -> TuiApp {
         TuiApp::new(TuiSessionConfig {
@@ -1016,6 +1030,7 @@ mod tests {
         let actor = EngineActorHandle {
             cmd_tx,
             steering: SteeringQueue::default(),
+            mid_turn_inbox: MidTurnInboxQueue::default(),
             turn_active: Arc::new(AtomicBool::new(false)),
             live_permissions: LivePermissionSync::new(AgentPermissionMode::Ask),
             handle: None,
@@ -1038,7 +1053,12 @@ mod tests {
         let expected_prompt = format_inbox_messages_for_prompt(&[msg1.clone(), msg2.clone()]);
         let mut active_cancel = None;
 
-        submit_inbox_turn_to_actor(&mut app, vec![msg1, msg2], &actor, &mut active_cancel);
+        submit_inbox_turn_to_actor(
+            &mut app,
+            vec![(msg1, false), (msg2, false)],
+            &actor,
+            &mut active_cancel,
+        );
 
         assert!(app.busy);
         assert!(active_cancel.is_some());
@@ -1050,7 +1070,53 @@ mod tests {
             EngineCmd::RunPrompt(job) => {
                 assert_eq!(job.prompt, expected_prompt);
                 assert!(job.images.is_empty());
-                assert_eq!(job.session_message_hop, 2);
+                assert_eq!(job.no_progress_hops, 2);
+            }
+            _ => panic!("expected EngineCmd::RunPrompt"),
+        }
+    }
+
+    #[test]
+    fn submit_inbox_turn_skips_system_notice_when_already_printed() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let actor = EngineActorHandle {
+            cmd_tx,
+            steering: SteeringQueue::default(),
+            mid_turn_inbox: MidTurnInboxQueue::default(),
+            turn_active: Arc::new(AtomicBool::new(false)),
+            live_permissions: LivePermissionSync::new(AgentPermissionMode::Ask),
+            handle: None,
+        };
+        let mut app = test_app();
+
+        let msg_printed =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "already shown");
+        let msg_new = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "show me");
+        let expected_notice = format_inbox_system_notice(&msg_new);
+        let expected_prompt =
+            format_inbox_messages_for_prompt(&[msg_printed.clone(), msg_new.clone()]);
+        let mut active_cancel = None;
+
+        submit_inbox_turn_to_actor(
+            &mut app,
+            vec![(msg_printed, true), (msg_new, false)],
+            &actor,
+            &mut active_cancel,
+        );
+
+        let system_notices: Vec<&str> = app
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::System { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(system_notices, vec![expected_notice.as_str()]);
+
+        match cmd_rx.try_recv().expect("expected RunPrompt command") {
+            EngineCmd::RunPrompt(job) => {
+                assert_eq!(job.prompt, expected_prompt);
             }
             _ => panic!("expected EngineCmd::RunPrompt"),
         }

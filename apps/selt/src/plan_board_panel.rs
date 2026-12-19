@@ -5,21 +5,24 @@
 //! via `mark_plan_progress`, lets users add/toggle tasks, and dispatches tasks
 //! directly to the active agent terminal. Zero FS I/O inside `view()`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::mpsc;
 use std::time::Instant;
 
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Align, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use selt_runtime::activity::ActivityStatus;
 use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::plan_board::{
-    PlanTask, PlanTaskState, is_review_task, mark_plan_progress, parse_plan_tasks,
+    BoardNote, BoardNotesStore, BoardSessionEntry, BoardSessionStatus, PlanTask, PlanTaskState,
+    is_review_task, mark_plan_progress, parse_human_board_note_input, parse_plan_tasks,
     parse_schedule_marker,
 };
 use selt_runtime::scheduler::{ScheduleRunner, format_schedule_badge};
 use selt_runtime::subagent_host::SubagentHost;
 use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::subagent_approval::SubagentApprovalRequest;
+use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActivePane, AppState, RightPane};
 use crate::plan_board_workers::{DispatchedWorker, default_subagent_host};
@@ -109,15 +112,32 @@ fn update_plan_markdown_preserving_prose(existing: &str, tasks: &[PlanTask]) -> 
     out
 }
 
+pub(crate) struct BgSessionSendOutcome {
+    pub(crate) ok: bool,
+    pub(crate) target_tid: String,
+    pub(crate) dedupe_key: Option<(String, String, u64)>,
+    pub(crate) rollback_waiter_tid: Option<String>,
+    pub(crate) disarm_parent_tid: Option<String>,
+}
+
 pub(crate) struct PlanBoardUiState {
     pub(crate) source_file: Option<String>,
     pub(crate) tasks: Vec<PlanTask>,
     pub(crate) new_task_input: TextEdit,
+    pub(crate) board_sessions: Vec<BoardSessionEntry>,
+    pub(crate) board_notes: Vec<BoardNote>,
+    pub(crate) board_notes_store: Option<BoardNotesStore>,
+    pub(crate) loaded_note_projects: HashSet<String>,
+    pub(crate) expanded_note_ids: HashSet<String>,
+    pub(crate) new_note_input: TextEdit,
     pub(crate) subagent_host: SubagentHost,
     pub(crate) scheduler: ScheduleRunner,
     pub(crate) workers: BTreeMap<String, DispatchedWorker>,
     pub(crate) agent_leases: BTreeMap<String, WriteLeaseId>,
     pub(crate) terminal_tool_outcomes: BTreeMap<String, BTreeMap<String, bool>>,
+    pub(crate) recent_session_sends: VecDeque<(String, String, u64, Instant)>,
+    pub(crate) bg_session_send_tx: mpsc::Sender<BgSessionSendOutcome>,
+    pub(crate) bg_session_send_rx: mpsc::Receiver<BgSessionSendOutcome>,
     pub(crate) pending_approvals: Vec<SubagentApprovalRequest>,
     pub(crate) selected_approval_request_id: Option<String>,
     pub(crate) bg_approvals_rx: Option<mpsc::Receiver<Vec<SubagentApprovalRequest>>>,
@@ -134,15 +154,25 @@ pub(crate) struct PlanBoardUiState {
 
 impl Default for PlanBoardUiState {
     fn default() -> Self {
+        let (bg_session_send_tx, bg_session_send_rx) = mpsc::channel();
         Self {
             source_file: None,
             tasks: Vec::new(),
             new_task_input: TextEdit::new(""),
+            board_sessions: Vec::new(),
+            board_notes: Vec::new(),
+            board_notes_store: None,
+            loaded_note_projects: HashSet::new(),
+            expanded_note_ids: HashSet::new(),
+            new_note_input: TextEdit::new(""),
             subagent_host: default_subagent_host(),
             scheduler: ScheduleRunner::new(),
             workers: BTreeMap::new(),
             agent_leases: BTreeMap::new(),
             terminal_tool_outcomes: BTreeMap::new(),
+            recent_session_sends: VecDeque::new(),
+            bg_session_send_tx,
+            bg_session_send_rx,
             pending_approvals: Vec::new(),
             selected_approval_request_id: None,
             bg_approvals_rx: None,
@@ -276,6 +306,205 @@ impl AppState {
     pub(crate) fn mark_plan_progress_for_path(&mut self, rel_path: &str) {
         if !self.plan_board_ui.tasks.is_empty() {
             let _ = mark_plan_progress(&mut self.plan_board_ui.tasks, rel_path);
+        }
+    }
+
+    pub(crate) fn ensure_board_notes_loaded_for_project(&mut self, project_key: &str) {
+        if self
+            .plan_board_ui
+            .loaded_note_projects
+            .contains(project_key)
+        {
+            return;
+        }
+        self.plan_board_ui
+            .loaded_note_projects
+            .insert(project_key.to_string());
+        let Some(store) = &self.plan_board_ui.board_notes_store else {
+            return;
+        };
+        let loaded = store.load(project_key);
+        for note in loaded {
+            if !self
+                .plan_board_ui
+                .board_notes
+                .iter()
+                .any(|existing| existing.id == note.id)
+            {
+                self.plan_board_ui.board_notes.push(note);
+            }
+        }
+    }
+
+    pub(crate) fn persist_board_notes_for_project(&self, project_key: &str) {
+        let Some(store) = &self.plan_board_ui.board_notes_store else {
+            return;
+        };
+        let project_notes: Vec<BoardNote> = self
+            .plan_board_ui
+            .board_notes
+            .iter()
+            .filter(|n| n.project_key == project_key)
+            .cloned()
+            .collect();
+        if self.bg_wake.is_some() {
+            let Some(path) = store.notes_path(project_key) else {
+                return;
+            };
+            let Ok(bytes) = serde_json::to_vec_pretty(&project_notes) else {
+                return;
+            };
+            let _ = std::thread::Builder::new()
+                .name("selt-board-notes-save".to_string())
+                .spawn(move || {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = selt_shared::durable_write::durable_atomic_write(&path, &bytes);
+                });
+        } else {
+            let _ = store.save(project_key, &project_notes);
+        }
+    }
+
+    pub(crate) fn effective_board_sessions_for_project(
+        &self,
+        project_key: &str,
+    ) -> Vec<BoardSessionEntry> {
+        let mut out = Vec::new();
+        for tab in &self.terminals.tabs {
+            if tab.project_key != project_key || tab.exited_code.is_some() {
+                continue;
+            }
+            let (messageable, tab_session_id) = match &tab.kind {
+                TerminalTabKind::Agent { session_id, .. } => (true, session_id.clone()),
+                TerminalTabKind::ExternalCli { session_id, .. } => (false, session_id.clone()),
+                TerminalTabKind::Shell { .. } => continue,
+            };
+            let meta = self
+                .plan_board_ui
+                .board_sessions
+                .iter()
+                .find(|s| s.project_key == project_key && s.terminal_id == tab.id);
+            let status = if let Some(entry) = meta {
+                entry.status
+            } else if self
+                .terminals
+                .activity
+                .activity_for(&tab.id)
+                .is_some_and(|a| {
+                    a.run_active
+                        || matches!(a.status, ActivityStatus::Working | ActivityStatus::Blocked)
+                })
+            {
+                BoardSessionStatus::Working
+            } else {
+                BoardSessionStatus::Done
+            };
+            out.push(BoardSessionEntry {
+                terminal_id: tab.id.clone(),
+                project_key: tab.project_key.clone(),
+                session_id: tab_session_id.or_else(|| meta.and_then(|m| m.session_id.clone())),
+                title: tab.title.clone(),
+                parent_terminal_id: meta
+                    .and_then(|m| m.parent_terminal_id.clone())
+                    .or_else(|| tab.handoff_parent.as_ref().map(|p| p.terminal_id.clone())),
+                task_text: meta.and_then(|m| m.task_text.clone()),
+                paths: meta.map(|m| m.paths.clone()).unwrap_or_default(),
+                status,
+                messageable,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn load_plan_tasks_for_project(&self, project_key: &str) -> Vec<PlanTask> {
+        if project_key == self.active_project_key() && !self.plan_board_ui.tasks.is_empty() {
+            return self.plan_board_ui.tasks.clone();
+        }
+        let Some(root) = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| p.storage_key == project_key)
+            .map(|p| p.root.clone())
+        else {
+            return Vec::new();
+        };
+        for rel in PLAN_CANDIDATE_FILES {
+            if let Ok(content) = WorkspaceManager::read_text_file(&root, rel) {
+                let mut parsed = parse_plan_tasks(&content, Some(&root));
+                if parsed.is_empty() {
+                    let wrapped = format!("## Plan\n{content}");
+                    parsed = parse_plan_tasks(&wrapped, Some(&root));
+                }
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn focus_terminal_tab_by_id(&mut self, terminal_id: &str) {
+        let active_proj = self.active_project_key();
+        let belongs_to_active = self
+            .terminals
+            .tabs
+            .iter()
+            .any(|t| t.id == terminal_id && t.project_key == active_proj);
+        if belongs_to_active && self.terminals.activate_by_id(terminal_id) {
+            self.show_terminal = true;
+            self.active_pane = ActivePane::Terminal;
+            self.pending_focus_terminal = true;
+        }
+    }
+
+    pub(crate) fn clear_finished_board_sessions(&mut self) {
+        let proj = self.active_project_key();
+        self.plan_board_ui
+            .board_sessions
+            .retain(|s| s.project_key != proj || s.status == BoardSessionStatus::Working);
+    }
+
+    pub(crate) fn remove_board_note(&mut self, note_id: &str) {
+        let project_key = self
+            .plan_board_ui
+            .board_notes
+            .iter()
+            .find(|n| n.id == note_id)
+            .map(|n| n.project_key.clone());
+        self.plan_board_ui.board_notes.retain(|n| n.id != note_id);
+        self.plan_board_ui.expanded_note_ids.remove(note_id);
+        if let Some(proj) = project_key {
+            self.persist_board_notes_for_project(&proj);
+        }
+    }
+
+    pub(crate) fn submit_human_board_note(&mut self) {
+        let raw = self.plan_board_ui.new_note_input.text.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let (topic, body) = parse_human_board_note_input(&raw);
+        let proj = self.active_project_key();
+        match self.post_plan_board_note_for_project(
+            &proj,
+            topic,
+            body,
+            None,
+            None,
+            Some("You"),
+            0,
+            true,
+            true,
+        ) {
+            Ok(_) => {
+                self.plan_board_ui.new_note_input = TextEdit::new("");
+            }
+            Err(err) => {
+                self.push_toast(crate::notifications::ToastTone::Warning, err);
+            }
         }
     }
 }
@@ -619,6 +848,312 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
             }
             body = body.child(card);
         }
+    }
+
+    let active_proj = state.active_project_key();
+    let project_sessions = state.effective_board_sessions_for_project(&active_proj);
+    let project_notes: Vec<&BoardNote> = state
+        .plan_board_ui
+        .board_notes
+        .iter()
+        .filter(|n| n.project_key == active_proj)
+        .collect();
+
+    if !project_sessions.is_empty() {
+        let has_finished = project_sessions
+            .iter()
+            .any(|s| s.status != BoardSessionStatus::Working);
+        let mut sessions_header = row()
+            .key("plan-sessions-header")
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(
+                text(format!("Sessions ({})", project_sessions.len()))
+                    .font(TextStyle::new(11.5, 600.0))
+                    .color(p.text_dim),
+            )
+            .child(spacer());
+        if has_finished {
+            sessions_header = sessions_header.child(action_pill(
+                "plan-sessions-clear-done",
+                "Clear done",
+                ButtonStyle::Ghost,
+                p,
+                |s| s.clear_finished_board_sessions(),
+            ));
+        }
+        body = body.child(sessions_header);
+
+        for (idx, sess) in project_sessions.iter().enumerate() {
+            let (dot_color, status_word) = match sess.status {
+                BoardSessionStatus::Working => (p.accent, "Working"),
+                BoardSessionStatus::Done => (p.green, "Done"),
+                BoardSessionStatus::Failed => (p.red, "Failed"),
+            };
+            let tid_for_click = sess.terminal_id.clone();
+            let mut header_row = row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .shrink_by(0.0)
+                        .fill(dot_color)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(sess.title.clone())
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(status_word)
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(dot_color)
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                );
+            if !sess.messageable {
+                header_row = header_row.child(
+                    el().px(5.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .shrink_by(0.0)
+                        .fill(p.bg_raised)
+                        .border(1.0, p.border)
+                        .child(
+                            text("CLI")
+                                .font(TextStyle::new(10.0, 600.0).mono())
+                                .color(p.text_dim)
+                                .a11y_hidden(),
+                        ),
+                );
+            }
+            header_row = header_row.child(
+                text(sess.terminal_id.clone())
+                    .font(mono)
+                    .color(p.text_dim)
+                    .shrink_by(0.0)
+                    .a11y_hidden(),
+            );
+            let mut card = col()
+                .key(format!("plan-session-{idx}"))
+                .role("button")
+                .label(format!("Focus session {} ({status_word})", sess.title))
+                .focusable(true)
+                .w_full()
+                .padding(space::S2)
+                .gap(3.0)
+                .radius(radius::MD)
+                .cursor(Cursor::Pointer)
+                .fill(p.bg_panel)
+                .hover(p.bg_hover)
+                .border(1.0, p.border)
+                .on_press(move |s: &mut AppState| s.focus_terminal_tab_by_id(&tid_for_click))
+                .child(header_row);
+            if let Some(task_text) = sess
+                .task_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                card = card.child(
+                    text(task_text.to_string())
+                        .font(type_::BODY)
+                        .color(p.text_dim)
+                        .truncate()
+                        .a11y_hidden(),
+                );
+            }
+            if !sess.paths.is_empty() {
+                card = card.child(
+                    text(sess.paths.join(", "))
+                        .font(mono)
+                        .color(p.text_dim)
+                        .truncate()
+                        .a11y_hidden(),
+                );
+            }
+            body = body.child(card);
+        }
+    }
+
+    let notes_header = row()
+        .key("plan-notes-header")
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(
+            text(format!("Shared Notes ({})", project_notes.len()))
+                .font(TextStyle::new(11.5, 600.0))
+                .color(p.text_dim),
+        );
+    let note_add_row = row()
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(
+            text_input(&state.plan_board_ui.new_note_input, mono)
+                .key("plan-note-input")
+                .label("Share note or contract")
+                .single_line()
+                .align_y(Align::Center)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(28.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(p.bg_panel)
+                .border(1.0, p.border)
+                .color(p.text)
+                .placeholder("Share note or contract (topic: body)…", p.text_dim)
+                .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_note_input)
+                .on_submit(|s: &mut AppState, _| s.submit_human_board_note()),
+        )
+        .child(action_pill_sized(
+            "plan-note-post-btn",
+            "Post",
+            28.0,
+            ButtonStyle::Secondary,
+            p,
+            |s| s.submit_human_board_note(),
+        ));
+    body = body.child(notes_header).child(note_add_row);
+
+    for (idx, note) in project_notes.iter().enumerate() {
+        let note_id_dismiss = note.id.clone();
+        let author = note
+            .author_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                note.author_terminal_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                note.author_session_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("unknown");
+        let cleaned_body: String = note
+            .body
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\t' {
+                    c
+                } else if c.is_control() {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let is_expanded = state.plan_board_ui.expanded_note_ids.contains(&note.id);
+        let (preview, is_truncated) = if is_expanded {
+            (cleaned_body, false)
+        } else {
+            let lines: Vec<&str> = cleaned_body.lines().collect();
+            let limited_lines = if lines.len() > 4 {
+                lines[..4].join("\n")
+            } else {
+                cleaned_body
+            };
+            if limited_lines.chars().count() > 240 {
+                let mut truncated: String = limited_lines.chars().take(239).collect();
+                truncated.push('…');
+                (truncated, true)
+            } else if lines.len() > 4 {
+                let mut truncated = limited_lines;
+                truncated.push('…');
+                (truncated, true)
+            } else {
+                (limited_lines, false)
+            }
+        };
+        let note_id_toggle = note.id.clone();
+        let mut body_el = el()
+            .key(format!("plan-note-body-{idx}"))
+            .w_full()
+            .child(text(preview).font(type_::BODY).color(p.text));
+        if is_truncated || is_expanded {
+            body_el = body_el
+                .role("button")
+                .label(if is_expanded {
+                    "Collapse note"
+                } else {
+                    "Expand note"
+                })
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| {
+                    if !s.plan_board_ui.expanded_note_ids.remove(&note_id_toggle) {
+                        s.plan_board_ui
+                            .expanded_note_ids
+                            .insert(note_id_toggle.clone());
+                    }
+                });
+        }
+        let dismiss_btn = el()
+            .key(format!("plan-note-dismiss-{idx}"))
+            .role("button")
+            .label("Dismiss note")
+            .focusable(true)
+            .size(20.0, 20.0)
+            .shrink_by(0.0)
+            .center()
+            .radius(5.0)
+            .cursor(Cursor::Pointer)
+            .hover(p.bg_hover)
+            .on_press(move |s: &mut AppState| s.remove_board_note(&note_id_dismiss))
+            .child(
+                text("×")
+                    .font(TextStyle::new(12.5, 500.0))
+                    .color(p.text_dim)
+                    .a11y_hidden(),
+            );
+        body = body.child(
+            col()
+                .key(format!("plan-note-{idx}"))
+                .w_full()
+                .padding(space::S2)
+                .gap(3.0)
+                .radius(radius::MD)
+                .fill(p.bg_panel)
+                .border(1.0, p.border)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(note.topic.clone())
+                                .font(TextStyle::new(11.5, 600.0).mono())
+                                .color(p.accent)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(author.to_string())
+                                .font(mono)
+                                .color(p.text_dim)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(dismiss_btn),
+                )
+                .child(body_el),
+        );
     }
 
     col()

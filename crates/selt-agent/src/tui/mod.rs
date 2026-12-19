@@ -273,7 +273,9 @@ fn run_tui_loop(
     let mut decoder = KeyDecoder::default();
     let mut active_cancel: Option<Arc<AtomicBool>> = None;
     let mut pending_bash_replies: BTreeMap<String, mpsc::Sender<bool>> = BTreeMap::new();
-    let mut pending_inbox: Vec<selt_shared::session_inbox::SessionInboxMessage> = Vec::new();
+    let mut pending_inbox: Vec<(selt_shared::session_inbox::SessionInboxMessage, bool)> =
+        Vec::new();
+    let mut pending_mid_turn_notices: Vec<String> = Vec::new();
     let mut needs_redraw = true;
     let mut last_size = terminal_size();
     let mut last_resize_check = Instant::now();
@@ -386,9 +388,35 @@ fn run_tui_loop(
                 LoopEvent::Bg(msg) => {
                     needs_redraw = true;
                     match msg {
-                        BgWorkerMsg::EngineEvent(ev) => app.apply_engine_event(&ev),
+                        BgWorkerMsg::EngineEvent(ev) => {
+                            if matches!(ev, EngineEvent::ToolStart { .. } | EngineEvent::Meter(_))
+                                && !pending_mid_turn_notices.is_empty()
+                            {
+                                for notice in pending_mid_turn_notices.drain(..) {
+                                    app.push_system(notice, false);
+                                }
+                                app.scroll_to_bottom();
+                            }
+                            app.apply_engine_event(&ev);
+                        }
                         BgWorkerMsg::InboxMessages(msgs) => {
-                            pending_inbox.extend(msgs);
+                            if app.busy && engine_actor.turn_active.load(Ordering::Acquire) {
+                                let notices: Vec<String> = msgs
+                                    .iter()
+                                    .map(selt_shared::session_inbox::format_inbox_system_notice)
+                                    .collect();
+                                let overflow = engine_actor.mid_turn_inbox.push_batch(msgs);
+                                let accepted_len = notices.len().saturating_sub(overflow.len());
+                                pending_mid_turn_notices
+                                    .extend(notices.into_iter().take(accepted_len));
+                                for msg in overflow {
+                                    pending_inbox.push((msg, false));
+                                }
+                            } else {
+                                for msg in msgs {
+                                    pending_inbox.push((msg, false));
+                                }
+                            }
                         }
                         BgWorkerMsg::FileIndexLoaded(files) => {
                             app.set_file_index(files);
@@ -493,6 +521,22 @@ fn run_tui_loop(
                         }
                         BgWorkerMsg::Finished(res) => {
                             app.busy = false;
+                            if !pending_mid_turn_notices.is_empty() {
+                                for notice in pending_mid_turn_notices.drain(..) {
+                                    app.push_system(notice, false);
+                                }
+                                app.scroll_to_bottom();
+                            }
+                            let leftovers = engine_actor.mid_turn_inbox.drain_all();
+                            if !leftovers.is_empty() {
+                                let mut reordered =
+                                    Vec::with_capacity(leftovers.len() + pending_inbox.len());
+                                for leftover in leftovers {
+                                    reordered.push((leftover, true));
+                                }
+                                reordered.append(&mut pending_inbox);
+                                pending_inbox = reordered;
+                            }
                             active_cancel = None;
                             app.collapse_streaming_thinking();
                             if app.single_turn_plan {
@@ -1113,6 +1157,14 @@ fn run_tui_loop(
                 None,
                 Some(app.permission_mode.as_str()),
             );
+        }
+
+        if !pending_mid_turn_notices.is_empty() && !app.busy {
+            for notice in pending_mid_turn_notices.drain(..) {
+                app.push_system(notice, false);
+            }
+            app.scroll_to_bottom();
+            needs_redraw = true;
         }
 
         if !pending_inbox.is_empty()

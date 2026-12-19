@@ -347,14 +347,15 @@ pub fn plan_tool_waves_with_read_only(
 
     for (index, call) in calls.iter().enumerate() {
         let key = format!("{}:{}", call.name, stable_json(&call.input));
-        let is_sessions_send = call.name == "sessions"
-            && call
-                .input
-                .get("action")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                == Some("send");
-        let is_read = (!is_sessions_send && READ_TOOLS.contains(&call.name.as_str()))
+        let is_sessions_mutating = call.name == "sessions"
+            && matches!(
+                call.input
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim),
+                Some("send" | "board_post")
+            );
+        let is_read = (!is_sessions_mutating && READ_TOOLS.contains(&call.name.as_str()))
             || extra_read_only.contains(call.name.as_str());
         if is_read {
             flush_writes(&mut writes, &mut write_targets, &mut waves);
@@ -561,6 +562,54 @@ mod tests {
                 id: "4".to_string(),
                 name: "sessions".to_string(),
                 input: json!({ "action": "send", "session_id": "s1", "message": "hi" }),
+            },
+        ];
+
+        let waves = plan_tool_waves(&calls).unwrap();
+        assert_eq!(waves.len(), 3);
+        assert_eq!(waves[0].len(), 2);
+        assert_eq!(waves[0][0].index, 0);
+        assert_eq!(waves[0][1].index, 1);
+        assert_eq!(
+            waves[1],
+            vec![ToolExecutionEntry {
+                index: 2,
+                duplicate_of: None,
+                reuse_result: false,
+            }]
+        );
+        assert_eq!(
+            waves[2],
+            vec![ToolExecutionEntry {
+                index: 3,
+                duplicate_of: Some(2),
+                reuse_result: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn sessions_board_read_batches_as_read_but_board_post_is_barrier() {
+        let calls = vec![
+            ToolDispatchCall {
+                id: "1".to_string(),
+                name: "sessions".to_string(),
+                input: json!({ "action": "board_read" }),
+            },
+            ToolDispatchCall {
+                id: "2".to_string(),
+                name: "sessions".to_string(),
+                input: json!({ "action": "list" }),
+            },
+            ToolDispatchCall {
+                id: "3".to_string(),
+                name: "sessions".to_string(),
+                input: json!({ "action": "board_post", "message": "contract v1" }),
+            },
+            ToolDispatchCall {
+                id: "4".to_string(),
+                name: "sessions".to_string(),
+                input: json!({ "action": "board_post", "message": "contract v1" }),
             },
         ];
 

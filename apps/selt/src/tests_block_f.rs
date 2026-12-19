@@ -958,7 +958,8 @@ fn cli_session_send_enforces_guards_and_arms_notify_on_done() {
         .ok
     );
 
-    // Valid send with notifyOnDone: true delivers message and arms handoff_parent.
+    // Valid send with notifyOnDone: true delivers message and arms settle_waiters
+    // without hijacking handoff_parent.
     let resp = send_cmd(
         &mut state,
         json!({
@@ -985,10 +986,17 @@ fn cli_session_send_enforces_guards_and_arms_notify_on_done() {
         .iter()
         .find(|t| t.id == target_tid)
         .unwrap();
-    let hp = target_tab.handoff_parent.as_ref().unwrap();
-    assert_eq!(hp.terminal_id, sender_tid);
-    assert_eq!(hp.session_id.as_deref(), Some("sess-sender"));
-    assert!(hp.notify_on_settle);
+    assert!(
+        target_tab.handoff_parent.is_none(),
+        "peer notify_on_done must not hijack handoff_parent"
+    );
+    assert_eq!(target_tab.settle_waiters.len(), 1);
+    assert_eq!(target_tab.settle_waiters[0].terminal_id, sender_tid);
+    assert_eq!(
+        target_tab.settle_waiters[0].session_id.as_deref(),
+        Some("sess-sender")
+    );
+    assert!(target_tab.settle_waiters[0].notify_on_settle);
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
@@ -1156,6 +1164,1211 @@ fn async_subagent_wakeup_delivers_when_result_file_exists_and_skips_when_consume
 
     state.poll_pending_async_subagent_wakeups();
     assert!(drain_session_inbox(&events_dir, &parent_tid, "test").is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn multi_waiter_notify_on_done_delivers_to_parent_and_peer() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+
+    let data_dir = temp_dir("multi-waiter-data");
+    let proj_dir = temp_dir("multi-waiter-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let parent_tid = state.terminals.seed_demo_tab("agent", b"parent\r\n");
+    let child_tid = state.terminals.seed_demo_tab("agent", b"child\r\n");
+    let peer_tid = state.terminals.seed_demo_tab("agent", b"peer\r\n");
+
+    let child_session_file = data_dir.join("multi-child-bundle/current/session.jsonl");
+    fs::create_dir_all(child_session_file.parent().unwrap()).unwrap();
+    fs::write(
+        &child_session_file,
+        "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Shared child finished.\"}]}}\n",
+    )
+    .unwrap();
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == parent_tid) {
+        t.project_key = proj_key.clone();
+        t.title = "Parent A".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-parent-a".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == child_tid) {
+        t.project_key = proj_key.clone();
+        t.title = "Child B".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-child-b".into()),
+            session_file: Some(child_session_file),
+        };
+        t.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: parent_tid.clone(),
+            session_id: Some("sess-parent-a".into()),
+            notify_on_settle: true,
+        });
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == peer_tid) {
+        t.project_key = proj_key;
+        t.title = "Peer C".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-peer-c".into()),
+            session_file: None,
+        };
+    }
+
+    // Peer C sends session_send to Child B with notifyOnDone: true.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_send",
+            "sourceTerminalId": peer_tid,
+            "sourceSessionId": "sess-peer-c",
+            "targetTerminalId": child_tid,
+            "message": "Ping me when done",
+            "notifyOnDone": true
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "expected ok, got: {:?}", resp.error);
+    assert_eq!(
+        resp.data.as_ref().and_then(|d| d["notifyOnDone"].as_bool()),
+        Some(true)
+    );
+
+    // Primary handoff_parent A must NOT be overwritten; Peer C lives in settle_waiters.
+    {
+        let child = state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == child_tid)
+            .unwrap();
+        assert_eq!(
+            child
+                .handoff_parent
+                .as_ref()
+                .map(|p| p.terminal_id.as_str()),
+            Some(parent_tid.as_str())
+        );
+        assert_eq!(child.settle_waiters.len(), 1);
+        assert_eq!(child.settle_waiters[0].terminal_id, peer_tid);
+    }
+
+    // Child B settles -> BOTH Parent A and Peer C receive HandoffCompleted.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: child_tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+
+    let parent_msgs = drain_session_inbox(&events_dir, &parent_tid, "test-a");
+    assert_eq!(parent_msgs.len(), 1);
+    assert_eq!(parent_msgs[0].kind, SessionInboxKind::HandoffCompleted);
+    assert_eq!(parent_msgs[0].remaining_siblings, Some(0));
+    assert_eq!(parent_msgs[0].body, "Shared child finished.");
+
+    let peer_msgs = drain_session_inbox(&events_dir, &peer_tid, "test-c");
+    assert_eq!(peer_msgs.len(), 1);
+    assert_eq!(peer_msgs[0].kind, SessionInboxKind::HandoffCompleted);
+    assert_eq!(peer_msgs[0].remaining_siblings, None);
+    assert_eq!(peer_msgs[0].body, "Shared child finished.");
+
+    // Second settle delivers nothing.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: child_tid,
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    assert!(drain_session_inbox(&events_dir, &parent_tid, "test-a").is_empty());
+    assert!(drain_session_inbox(&events_dir, &peer_tid, "test-c").is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn plan_board_post_and_read_upsert_isolate_broadcast_and_render() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("board-ipc-data");
+    let proj_dir = temp_dir("board-ipc-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let author_tid = state.terminals.seed_demo_tab("agent", b"author\r\n");
+    let peer_tid = state.terminals.seed_demo_tab("agent", b"peer\r\n");
+    let other_proj_tid = state.terminals.seed_demo_tab("agent", b"other\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == author_tid) {
+        t.project_key = proj_key.clone();
+        t.title = "Backend".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-author".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == peer_tid) {
+        t.project_key = proj_key.clone();
+        t.title = "Frontend".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-peer".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state
+        .terminals
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == other_proj_tid)
+    {
+        t.project_key = "other-proj".into();
+        t.title = "Other".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-other".into()),
+            session_file: None,
+        };
+    }
+
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: peer_tid.clone(),
+        project_key: proj_key.clone(),
+        session_id: Some("sess-peer".into()),
+        title: "Frontend".into(),
+        parent_terminal_id: Some(author_tid.clone()),
+        task_text: Some("Build signup form".into()),
+        paths: vec!["src/signup.tsx".into()],
+        status: BoardSessionStatus::Working,
+        messageable: true,
+    });
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: other_proj_tid.clone(),
+        project_key: "other-proj".into(),
+        session_id: Some("sess-other".into()),
+        title: "Other".into(),
+        parent_terminal_id: None,
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::Working,
+        messageable: true,
+    });
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // hop > 4 rejected.
+    assert!(
+        !send_cmd(
+            &mut state,
+            json!({
+                "type": "plan_board_post",
+                "terminalId": author_tid,
+                "topic": "contract:POST /api/signup",
+                "message": "bad hop",
+                "hop": 5
+            })
+        )
+        .ok
+    );
+
+    // Post initial contract -> broadcasts to peer only (excludes sender and other project).
+    let post1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "sourceSessionId": "sess-author",
+            "topic": "contract:POST /api/signup",
+            "message": "Returns { userId: string }",
+            "hop": 2
+        }),
+    );
+    assert!(post1.ok, "post1 failed: {:?}", post1.error);
+    let note_id_1 = post1.data.as_ref().unwrap()["noteId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let peer_msgs = drain_session_inbox(&events_dir, &peer_tid, "test-peer");
+    assert_eq!(peer_msgs.len(), 1);
+    assert_eq!(peer_msgs[0].kind, SessionInboxKind::BoardNote);
+    assert_eq!(
+        peer_msgs[0].topic.as_deref(),
+        Some("contract:POST /api/signup")
+    );
+    assert_eq!(peer_msgs[0].hop, 2);
+    assert!(drain_session_inbox(&events_dir, &author_tid, "test-author").is_empty());
+    assert!(drain_session_inbox(&events_dir, &other_proj_tid, "test-other").is_empty());
+
+    // Posting same named topic upserts in place.
+    let post2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "topic": "contract:POST /api/signup",
+            "message": "Returns { userId: string, token: string }",
+            "broadcast": false
+        }),
+    );
+    assert!(post2.ok);
+    assert_eq!(
+        post2.data.as_ref().unwrap()["noteId"].as_str(),
+        Some(note_id_1.as_str())
+    );
+
+    // plan_board_read isolates by project.
+    let read_main = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_read",
+            "terminalId": peer_tid
+        }),
+    );
+    assert!(read_main.ok);
+    let main_data = read_main.data.unwrap();
+    assert_eq!(main_data["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(main_data["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        main_data["notes"][0]["body"].as_str(),
+        Some("Returns { userId: string, token: string }")
+    );
+
+    let read_other = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_read",
+            "terminalId": other_proj_tid
+        }),
+    );
+    assert!(read_other.ok);
+    let other_data = read_other.data.unwrap();
+    assert_eq!(other_data["sessions"].as_array().unwrap().len(), 1);
+    assert!(other_data["notes"].as_array().unwrap().is_empty());
+
+    // Render Plan Board pane with active sessions and shared notes.
+    let mut rt = test_runtime_with(state);
+    rt.state.open_plan_board_panel();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("plan-sessions-header").is_some());
+    assert!(rt.presented("plan-session-0").is_some());
+    assert!(rt.presented("plan-notes-header").is_some());
+    assert!(rt.presented("plan-note-0").is_some());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn submit_human_board_note_parses_topic_and_broadcasts_hop_zero() {
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::TerminalTabKind;
+
+    let data_dir = temp_dir("human-note-data");
+    let proj_dir = temp_dir("human-note-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let agent_tid = state.terminals.seed_demo_tab("agent", b"agent\r\n");
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == agent_tid) {
+        t.project_key = proj_key;
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-agent".into()),
+            session_file: None,
+        };
+    }
+
+    state.plan_board_ui.new_note_input.text = "auth: use RS256 tokens".into();
+    state.submit_human_board_note();
+
+    assert!(state.plan_board_ui.new_note_input.text.is_empty());
+    assert_eq!(state.plan_board_ui.board_notes.len(), 1);
+    assert_eq!(state.plan_board_ui.board_notes[0].topic, "auth");
+    assert_eq!(state.plan_board_ui.board_notes[0].body, "use RS256 tokens");
+    assert_eq!(
+        state.plan_board_ui.board_notes[0].author_title.as_deref(),
+        Some("You")
+    );
+
+    let msgs = drain_session_inbox(&events_dir, &agent_tid, "test-agent");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].kind, SessionInboxKind::BoardNote);
+    assert_eq!(msgs[0].topic.as_deref(), Some("auth"));
+    assert_eq!(msgs[0].hop, 0);
+    assert_eq!(msgs[0].body, "use RS256 tokens");
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+
+    let data_dir = temp_dir("board-session-track-data");
+    let proj_dir = temp_dir("board-session-track-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let tid = state.terminals.seed_demo_tab("agent", b"worker\r\n");
+
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: tid.clone(),
+        project_key: proj_key,
+        session_id: Some("sess-w".into()),
+        title: "Worker".into(),
+        parent_terminal_id: None,
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::Working,
+        messageable: true,
+    });
+
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "edit_file".into(),
+            ok: true,
+            path: Some("src/api.rs".into()),
+        },
+    });
+    // Duplicate path should not be recorded twice.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "write_file".into(),
+            ok: true,
+            path: Some("src/api.rs".into()),
+        },
+    });
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+
+    let entry = state
+        .plan_board_ui
+        .board_sessions
+        .iter()
+        .find(|s| s.terminal_id == tid)
+        .unwrap();
+    assert_eq!(entry.paths, vec!["src/api.rs".to_string()]);
+    assert_eq!(entry.status, BoardSessionStatus::Done);
+
+    state.clear_finished_board_sessions();
+    assert!(state.plan_board_ui.board_sessions.is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn cli_session_send_suppresses_duplicates_and_resets_after_file_edit() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::session_inbox::drain_session_inbox;
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-dedupe-data");
+    let proj_dir = temp_dir("session-dedupe-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let sender_tid = state.terminals.seed_demo_tab("agent", b"sender\r\n");
+    let target_tid = state.terminals.seed_demo_tab("agent", b"target\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == sender_tid) {
+        t.project_key = proj_key.clone();
+        t.title = "Sender".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-sender".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == target_tid) {
+        t.project_key = proj_key;
+        t.title = "Target".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-target".into()),
+            session_file: None,
+        };
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // First send delivers.
+    let first = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": sender_tid,
+            "targetTerminalId": target_tid,
+            "message": "Check   the API\nschema"
+        }),
+    );
+    assert!(first.ok);
+    assert_eq!(
+        drain_session_inbox(&events_dir, &target_tid, "test").len(),
+        1
+    );
+
+    // Same normalized text (case + whitespace) is suppressed.
+    let dup = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": sender_tid,
+            "targetTerminalId": target_tid,
+            "message": "check the api schema"
+        }),
+    );
+    assert!(dup.ok);
+    assert_eq!(
+        dup.data.as_ref().and_then(|d| d["deduplicated"].as_bool()),
+        Some(true)
+    );
+    assert!(drain_session_inbox(&events_dir, &target_tid, "test").is_empty());
+
+    // A successful file-edit ToolEnd clears duplicate tracking for sender.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: sender_tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "edit_file".into(),
+            ok: true,
+            path: Some("src/schema.rs".into()),
+        },
+    });
+    let after_edit = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": sender_tid,
+            "targetTerminalId": target_tid,
+            "message": "check the api schema"
+        }),
+    );
+    assert!(after_edit.ok);
+    assert_eq!(
+        after_edit
+            .data
+            .as_ref()
+            .and_then(|d| d["deduplicated"].as_bool()),
+        None
+    );
+    assert_eq!(
+        drain_session_inbox(&events_dir, &target_tid, "test").len(),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn plan_board_post_skips_unchanged_broadcast_and_targets_working_peers() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+    use selt_shared::session_inbox::drain_session_inbox;
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("board-smart-bcast-data");
+    let proj_dir = temp_dir("board-smart-bcast-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let author_tid = state.terminals.seed_demo_tab("agent", b"author\r\n");
+    let working_tid = state.terminals.seed_demo_tab("agent", b"working\r\n");
+    let done_tid = state.terminals.seed_demo_tab("agent", b"done\r\n");
+    let idle_tid = state.terminals.seed_demo_tab("agent", b"idle\r\n");
+
+    for (tid, sid, title) in [
+        (&author_tid, "sess-author", "Author"),
+        (&working_tid, "sess-working", "Working"),
+        (&done_tid, "sess-done", "Done"),
+        (&idle_tid, "sess-idle", "Idle"),
+    ] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.title = title.into();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: working_tid.clone(),
+        project_key: proj_key.clone(),
+        session_id: Some("sess-working".into()),
+        title: "Working".into(),
+        parent_terminal_id: None,
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::Working,
+        messageable: true,
+    });
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: done_tid.clone(),
+        project_key: proj_key.clone(),
+        session_id: Some("sess-done".into()),
+        title: "Done".into(),
+        parent_terminal_id: None,
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::Done,
+        messageable: true,
+    });
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // Agent post reaches only working peers (skips author, done, and idle).
+    let post1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "topic": "contract:auth",
+            "message": "Use bearer tokens"
+        }),
+    );
+    assert!(post1.ok);
+    assert_eq!(
+        drain_session_inbox(&events_dir, &working_tid, "test").len(),
+        1
+    );
+    assert!(drain_session_inbox(&events_dir, &done_tid, "test").is_empty());
+    assert!(drain_session_inbox(&events_dir, &idle_tid, "test").is_empty());
+    assert!(drain_session_inbox(&events_dir, &author_tid, "test").is_empty());
+
+    // Reposting identical body skips broadcast completely.
+    let post_same = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "topic": "contract:auth",
+            "message": "Use bearer tokens"
+        }),
+    );
+    assert!(post_same.ok);
+    assert!(
+        post_same.data.as_ref().unwrap()["notifiedTerminals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(drain_session_inbox(&events_dir, &working_tid, "test").is_empty());
+
+    // Human UI post (author_terminal_id: None) broadcasts to all live project Agent tabs.
+    state.plan_board_ui.new_note_input.text = "guidance: freeze API".into();
+    state.submit_human_board_note();
+    for tid in [&author_tid, &working_tid, &done_tid, &idle_tid] {
+        assert_eq!(
+            drain_session_inbox(&events_dir, tid, "test").len(),
+            1,
+            "expected human note broadcast to reach {tid}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn new_note_input_focus_edit_command_and_blur_on_pane_switch() {
+    use crate::app::RightPane;
+
+    let data_dir = temp_dir("note-focus-data");
+    let proj_dir = temp_dir("note-focus-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    state.open_plan_board_panel();
+    state.plan_board_ui.new_note_input.text = "contract: v2".into();
+    state.plan_board_ui.new_note_input.focused = true;
+
+    assert!(state.has_focused_text_input());
+
+    let mut rt = test_runtime_with(state);
+    rt.update(|s, tx| {
+        s.dispatch_edit_command("select-all", tx);
+    });
+    assert_eq!(
+        rt.state.plan_board_ui.new_note_input.selection_range(),
+        (0, "contract: v2".len())
+    );
+
+    rt.state.set_right_pane(RightPane::Editor);
+    assert!(!rt.state.plan_board_ui.new_note_input.focused);
+    assert!(!rt.state.has_focused_text_input());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn close_terminal_tab_cleans_board_state_and_resets_active_tasks() {
+    use std::time::Instant;
+
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+
+    let data_dir = temp_dir("close-tab-clean-data");
+    let proj_dir = temp_dir("close-tab-clean-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let tid = state.terminals.seed_demo_tab("agent", b"worker\r\n");
+    let other_tid = state.terminals.seed_demo_tab("agent", b"other\r\n");
+
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: tid.clone(),
+        project_key: proj_key,
+        session_id: Some("sess-w".into()),
+        title: "Worker".into(),
+        parent_terminal_id: None,
+        task_text: Some("Build feature".into()),
+        paths: Vec::new(),
+        status: BoardSessionStatus::Working,
+        messageable: true,
+    });
+    state.plan_board_ui.tasks.push(PlanTask {
+        text: "Build feature".into(),
+        paths: vec!["src/lib.rs".into()],
+        state: PlanTaskState::Active,
+        model: None,
+        worker_id: Some(format!("{tid}:w1")),
+        claimed: Some(vec!["src/lib.rs".into()]),
+        candidate: None,
+        source: None,
+        dispatch_result: None,
+    });
+    state.plan_board_ui.workers.insert(
+        format!("{tid}:w1"),
+        crate::plan_board_workers::DispatchedWorker {
+            paths: vec!["src/lib.rs".into()],
+            tool_outcomes: std::collections::BTreeMap::new(),
+        },
+    );
+    state.plan_board_ui.recent_session_sends.push_back((
+        tid.clone(),
+        other_tid.clone(),
+        42,
+        Instant::now(),
+    ));
+    state.plan_board_ui.recent_session_sends.push_back((
+        other_tid.clone(),
+        tid.clone(),
+        43,
+        Instant::now(),
+    ));
+
+    let idx = state
+        .terminals
+        .tabs
+        .iter()
+        .position(|t| t.id == tid)
+        .unwrap();
+    state.close_terminal_tab_by_index(idx);
+
+    assert!(
+        !state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .any(|s| s.terminal_id == tid)
+    );
+    assert!(
+        !state
+            .plan_board_ui
+            .workers
+            .keys()
+            .any(|wid| wid.starts_with(&format!("{tid}:")))
+    );
+    assert!(state.plan_board_ui.recent_session_sends.is_empty());
+    assert_eq!(state.plan_board_ui.tasks[0].state, PlanTaskState::Pending);
+    assert!(state.plan_board_ui.tasks[0].worker_id.is_none());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn agent_start_transitions_done_board_session_back_to_working() {
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+
+    let data_dir = temp_dir("agent-start-reopen-data");
+    let proj_dir = temp_dir("agent-start-reopen-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let tid = state.terminals.seed_demo_tab("agent", b"worker\r\n");
+
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: tid.clone(),
+        project_key: proj_key,
+        session_id: Some("sess-w".into()),
+        title: "Worker".into(),
+        parent_terminal_id: None,
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::Done,
+        messageable: true,
+    });
+
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentStart {
+            run_id: Some("run-2".into()),
+        },
+    });
+
+    let entry = state
+        .plan_board_ui
+        .board_sessions
+        .iter()
+        .find(|s| s.terminal_id == tid)
+        .unwrap();
+    assert_eq!(entry.status, BoardSessionStatus::Working);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn notify_on_done_waiter_defers_while_target_inbox_has_pending_message() {
+    use selt_shared::session_inbox::{
+        SessionInboxKind, SessionInboxMessage, append_session_inbox_message, drain_session_inbox,
+    };
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+
+    let data_dir = temp_dir("waiter-defer-data");
+    let proj_dir = temp_dir("waiter-defer-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let parent_tid = state.terminals.seed_demo_tab("agent", b"parent\r\n");
+    let child_tid = state.terminals.seed_demo_tab("agent", b"child\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == parent_tid) {
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-parent".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == child_tid) {
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-child".into()),
+            session_file: None,
+        };
+        t.settle_waiters.push(TerminalHandoffParent {
+            terminal_id: parent_tid.clone(),
+            session_id: Some("sess-parent".into()),
+            notify_on_settle: true,
+        });
+    }
+
+    // Pending unread inbox message in child means the old turn settling must defer waiter drain.
+    let pending = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "follow up");
+    append_session_inbox_message(&events_dir, &child_tid, &pending).unwrap();
+
+    state.notify_handoff_parent_if_armed(&child_tid, "success");
+    assert!(drain_session_inbox(&events_dir, &parent_tid, "test").is_empty());
+    assert_eq!(
+        state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == child_tid)
+            .unwrap()
+            .settle_waiters
+            .len(),
+        1
+    );
+
+    // Once child drains its inbox, the next settle delivers to the waiter.
+    let _ = drain_session_inbox(&events_dir, &child_tid, "child");
+    state.notify_handoff_parent_if_armed(&child_tid, "success");
+    let delivered = drain_session_inbox(&events_dir, &parent_tid, "test");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].kind, SessionInboxKind::HandoffCompleted);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn peer_notify_on_done_does_not_hijack_handoff_parent_when_none() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("no-hijack-data");
+    let proj_dir = temp_dir("no-hijack-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let peer_tid = state.terminals.seed_demo_tab("agent", b"peer\r\n");
+    let target_tid = state.terminals.seed_demo_tab("agent", b"target\r\n");
+    for (tid, sid) in [(&peer_tid, "sess-peer"), (&target_tid, "sess-target")] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_send",
+            "sourceTerminalId": peer_tid,
+            "sourceSessionId": "sess-peer",
+            "targetTerminalId": target_tid,
+            "message": "ping me when finished",
+            "notifyOnDone": true
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+
+    let target = state
+        .terminals
+        .tabs
+        .iter()
+        .find(|t| t.id == target_tid)
+        .unwrap();
+    assert!(target.handoff_parent.is_none());
+    assert_eq!(target.settle_waiters.len(), 1);
+    assert_eq!(target.settle_waiters[0].terminal_id, peer_tid);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn smart_broadcast_reaches_waiting_sibling_and_idle_parent_skips_unrelated_idle() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::session_inbox::drain_session_inbox;
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+
+    let data_dir = temp_dir("smart-bcast-rel-data");
+    let proj_dir = temp_dir("smart-bcast-rel-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let parent_tid = state.terminals.seed_demo_tab("agent", b"parent\r\n");
+    let author_tid = state.terminals.seed_demo_tab("agent", b"author\r\n");
+    let sibling_tid = state.terminals.seed_demo_tab("agent", b"sibling\r\n");
+    let unrelated_tid = state.terminals.seed_demo_tab("agent", b"unrelated\r\n");
+
+    for (tid, sid) in [
+        (&parent_tid, "sess-parent"),
+        (&author_tid, "sess-author"),
+        (&sibling_tid, "sess-sibling"),
+        (&unrelated_tid, "sess-unrelated"),
+    ] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+    for tid in [&author_tid, &sibling_tid] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.handoff_parent = Some(TerminalHandoffParent {
+                terminal_id: parent_tid.clone(),
+                session_id: Some("sess-parent".into()),
+                notify_on_settle: true,
+            });
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "topic": "contract:sync",
+            "message": "Ready for integration"
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+
+    assert_eq!(
+        drain_session_inbox(&events_dir, &parent_tid, "test").len(),
+        1
+    );
+    assert_eq!(
+        drain_session_inbox(&events_dir, &sibling_tid, "test").len(),
+        1
+    );
+    assert!(drain_session_inbox(&events_dir, &unrelated_tid, "test").is_empty());
+    assert!(drain_session_inbox(&events_dir, &author_tid, "test").is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn board_post_without_broadcast_succeeds_at_hop_zero_and_above_cap() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use serde_json::json;
+
+    let data_dir = temp_dir("board-hop-nobcast-data");
+    let proj_dir = temp_dir("board-hop-nobcast-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let tid = state.terminals.seed_demo_tab("agent", b"a\r\n");
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    let hop0 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": tid,
+            "topic": "notes:zero",
+            "message": "Stored at hop 0",
+            "hop": 0,
+            "broadcast": false
+        }),
+    );
+    assert!(hop0.ok, "expected hop 0 non-broadcast ok: {:?}", hop0.error);
+
+    let hop9 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": tid,
+            "topic": "notes:high",
+            "message": "Stored above cap",
+            "hop": 9,
+            "broadcast": false
+        }),
+    );
+    assert!(hop9.ok, "expected hop 9 non-broadcast ok: {:?}", hop9.error);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn board_read_lazily_loads_plan_md_and_returns_manual_tabs() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("board-lazy-read-data");
+    let proj_dir = temp_dir("board-lazy-read-proj");
+    fs::write(proj_dir.join("PLAN.md"), "## Plan\n- Ship feature A\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let manual_tid = state.terminals.seed_demo_tab("agent", b"manual\r\n");
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == manual_tid) {
+        t.project_key = proj_key;
+        t.title = "Manual Agent".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-manual".into()),
+            session_file: None,
+        };
+    }
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "plan_board_read",
+            "terminalId": manual_tid
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    let data = resp.data.unwrap();
+    let sessions = data["sessions"].as_array().unwrap();
+    assert!(
+        sessions.iter().any(|s| s["terminalId"] == manual_tid),
+        "expected manual tab in sessions: {sessions:?}"
+    );
+    let tasks = data["tasks"].as_array().unwrap();
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t["text"].as_str().unwrap_or("").contains("Ship feature A")),
+        "expected lazy-loaded PLAN.md task in tasks: {tasks:?}"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn tool_end_cross_project_isolation_does_not_mark_active_project_task() {
+    let data_dir = temp_dir("tool-end-iso-data");
+    let proj_dir = temp_dir("tool-end-iso-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+
+    let bg_tid = state.terminals.seed_demo_tab("agent", b"bg\r\n");
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == bg_tid) {
+        t.project_key = "other-project-key".into();
+    }
+    state.plan_board_ui.tasks.push(PlanTask {
+        text: "Update `src/shared.rs`".into(),
+        paths: vec!["src/shared.rs".into()],
+        state: PlanTaskState::Pending,
+        model: None,
+        worker_id: None,
+        claimed: None,
+        candidate: None,
+        source: None,
+        dispatch_result: None,
+    });
+
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: bg_tid,
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "edit_file".into(),
+            ok: true,
+            path: Some("src/shared.rs".into()),
+        },
+    });
+
+    assert_eq!(state.plan_board_ui.tasks[0].state, PlanTaskState::Pending);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn board_notes_persistence_round_trips_across_app_state_instances() {
+    let data_dir = temp_dir("board-notes-persist-data");
+    let proj_dir = temp_dir("board-notes-persist-proj");
+
+    let proj_key = {
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.open_project_dir(&proj_dir).unwrap();
+        let proj_key = state.active_project_key();
+        let _ = state
+            .post_plan_board_note_for_project(
+                &proj_key,
+                Some("schema"),
+                "use uuid v4",
+                None,
+                None,
+                Some("You"),
+                0,
+                false,
+                true,
+            )
+            .unwrap();
+        proj_key
+    };
+
+    let mut reloaded = AppState::with_data_dir(data_dir.clone());
+    reloaded.ensure_board_notes_loaded_for_project(&proj_key);
+    assert!(
+        reloaded
+            .plan_board_ui
+            .board_notes
+            .iter()
+            .any(|n| n.project_key == proj_key && n.topic == "schema" && n.body == "use uuid v4"),
+        "expected persisted note after reload"
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

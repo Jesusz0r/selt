@@ -182,7 +182,8 @@ impl AppState {
                 && self.checks_ui.custom_command.focused)
             || (right_open
                 && self.right_pane == RightPane::PlanBoard
-                && self.plan_board_ui.new_task_input.focused)
+                && (self.plan_board_ui.new_task_input.focused
+                    || self.plan_board_ui.new_note_input.focused))
             || self
                 .schedules_ui
                 .has_focused_input(right_open && self.right_pane == RightPane::Schedules)
@@ -242,6 +243,7 @@ impl AppState {
 
     pub(crate) fn swap_editor_for_active_project(&mut self) {
         let next_key = self.active_editor_key();
+        self.ensure_board_notes_loaded_for_project(&next_key);
         if self.editor_project_key == next_key {
             self.set_preview_active_project(next_key);
             return;
@@ -824,6 +826,33 @@ impl AppState {
             for rel in self.dirty_paths_for_project_key(&key) {
                 self.clear_draft_ordered(&key, &rel);
             }
+            let closed_tids: HashSet<String> = self
+                .terminals
+                .tabs
+                .iter()
+                .filter(|t| t.project_key == key)
+                .map(|t| t.id.clone())
+                .collect();
+            self.plan_board_ui
+                .board_sessions
+                .retain(|s| s.project_key != key);
+            self.plan_board_ui
+                .board_notes
+                .retain(|n| n.project_key != key);
+            self.plan_board_ui.loaded_note_projects.remove(&key);
+            self.plan_board_ui.workers.retain(|wid, _| {
+                !closed_tids
+                    .iter()
+                    .any(|tid| wid.starts_with(&format!("{tid}:")))
+            });
+            self.plan_board_ui
+                .recent_session_sends
+                .retain(|(src, dst, _, _)| {
+                    !closed_tids.contains(src) && !closed_tids.contains(dst)
+                });
+            self.plan_board_ui
+                .terminal_tool_outcomes
+                .retain(|tid, _| !closed_tids.contains(tid));
             self.terminals.close_project_tabs(&key);
             let closed_preview_ids: Vec<String> = self
                 .previews

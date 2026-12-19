@@ -20,7 +20,10 @@ pub const SESSION_INBOX_VERSION: u32 = 1;
 pub const MAX_SESSION_INBOX_MSGS: usize = 64;
 pub const MAX_SESSION_INBOX_BODY_CHARS: usize = 12_000;
 pub const MAX_SESSION_INBOX_FILE_BYTES: usize = 32 * 1024;
-pub const MAX_SESSION_MSG_HOPS: u8 = 6;
+/// Maximum consecutive inter-session messages without a local file edit or human input.
+/// `SessionInboxMessage::hop` tracks this no-progress counter and resets to 0 on a
+/// successful local file edit or human input.
+pub const MAX_NO_PROGRESS_HOPS: u8 = 4;
 
 const NOTICE_PREVIEW_MAX_CHARS: usize = 90;
 
@@ -33,6 +36,7 @@ pub enum SessionInboxKind {
     SessionMessage,
     HandoffCompleted,
     SubagentCompleted,
+    BoardNote,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +51,8 @@ pub struct SessionInboxMessage {
     pub from_terminal_id: Option<String>,
     #[serde(default)]
     pub from_title: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
     #[serde(default)]
     pub outcome: Option<String>,
     #[serde(default)]
@@ -69,6 +75,7 @@ impl SessionInboxMessage {
             from_session_id: None,
             from_terminal_id: None,
             from_title: None,
+            topic: None,
             outcome: None,
             remaining_siblings: None,
             body: body.into(),
@@ -153,9 +160,9 @@ fn validate_inbox_message(msg: &SessionInboxMessage) -> Result<(), String> {
     if msg.id.trim().is_empty() {
         return Err("session inbox message id must not be empty".to_string());
     }
-    if msg.hop > MAX_SESSION_MSG_HOPS {
+    if msg.hop > MAX_NO_PROGRESS_HOPS {
         return Err(format!(
-            "session message hop limit exceeded ({}/{MAX_SESSION_MSG_HOPS})",
+            "no-progress inter-session hop limit exceeded ({}/{MAX_NO_PROGRESS_HOPS})",
             msg.hop
         ));
     }
@@ -237,6 +244,11 @@ pub fn has_unread_session_inbox(events_dir: &Path, terminal_id: &str) -> bool {
         };
         is_valid_inbox_json_file(&entry.path(), name_str)
     })
+}
+
+/// Non-mutating check for at least one pending unread non-symlink `.json` message.
+pub fn has_pending_session_inbox(events_dir: &Path, terminal_id: &str) -> bool {
+    has_unread_session_inbox(events_dir, terminal_id)
 }
 
 /// Atomically claim, read, remove, and validate all unread messages in FIFO order.
@@ -367,6 +379,40 @@ fn collapsed_preview(raw: &str, max_chars: usize) -> String {
     out
 }
 
+fn normalized_topic(msg: &SessionInboxMessage) -> Option<&str> {
+    msg.topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
+/// Apply an ordered batch of inbox messages to the caller's no-progress hop counter.
+///
+/// - Human `BoardNote` (`hop == 0`, `from_terminal_id.is_none()`) resets hops to `0`.
+/// - `SessionMessage` takes `hops.max(msg.hop)`, capped at `MAX_NO_PROGRESS_HOPS`.
+/// - Agent `BoardNote` (`from_terminal_id.is_some()`) increments hops by 1, capped at `MAX_NO_PROGRESS_HOPS`.
+/// - `HandoffCompleted` and `SubagentCompleted` leave hops unchanged.
+pub fn apply_inbox_batch_hop(current_hops: u8, msgs: &[SessionInboxMessage]) -> u8 {
+    let mut hops = current_hops;
+    for msg in msgs {
+        match msg.kind {
+            SessionInboxKind::BoardNote if msg.hop == 0 && msg.from_terminal_id.is_none() => {
+                hops = 0;
+            }
+            SessionInboxKind::SessionMessage => {
+                hops = hops.max(msg.hop).min(MAX_NO_PROGRESS_HOPS);
+            }
+            SessionInboxKind::BoardNote if msg.from_terminal_id.is_some() => {
+                hops = hops.saturating_add(1).min(MAX_NO_PROGRESS_HOPS);
+            }
+            SessionInboxKind::BoardNote
+            | SessionInboxKind::HandoffCompleted
+            | SessionInboxKind::SubagentCompleted => {}
+        }
+    }
+    hops
+}
+
 /// Concise 1-line TUI banner describing a single delivered inbox message.
 pub fn format_inbox_system_notice(msg: &SessionInboxMessage) -> String {
     match msg.kind {
@@ -396,7 +442,24 @@ pub fn format_inbox_system_notice(msg: &SessionInboxMessage) -> String {
             let outcome = msg.outcome.as_deref().unwrap_or("done");
             format!("← Subagent {id} {outcome}")
         }
+        SessionInboxKind::BoardNote => {
+            let label = sender_label(msg);
+            let preview = collapsed_preview(&msg.body, NOTICE_PREVIEW_MAX_CHARS);
+            match normalized_topic(msg).filter(|t| !t.eq_ignore_ascii_case("general")) {
+                Some(topic) => format!("← Plan Board [{topic}] from {label}: {preview}"),
+                None => format!("← Plan Board from {label}: {preview}"),
+            }
+        }
     }
+}
+
+/// Return `true` if `text` begins with one of the canonical headers emitted by
+/// [`format_inbox_messages_for_prompt`].
+pub fn is_session_inbox_prompt_text(text: &str) -> bool {
+    text.starts_with("[Handoff completed: ")
+        || text.starts_with("[Message from session ")
+        || text.starts_with("[Subagent result (async): ")
+        || text.starts_with("[Plan Board note: ")
 }
 
 /// Format one or more inbox messages into a single user-role prompt string.
@@ -422,13 +485,21 @@ pub fn format_inbox_messages_for_prompt(msgs: &[SessionInboxMessage]) -> String 
             }
             SessionInboxKind::SessionMessage => {
                 format!(
-                    "[Message from session \"{title}\" | session={sid} | terminal={tid} | hop={}/{MAX_SESSION_MSG_HOPS}]\n{}\nReply with sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") only if a response is needed.",
-                    msg.hop, msg.body
+                    "[Message from session \"{title}\" | session={sid} | terminal={tid}]\n{}\nReply with sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") only if you have new substantive information or a concrete question—do NOT send pure acknowledgments or thank-you replies.",
+                    msg.body
                 )
             }
             SessionInboxKind::SubagentCompleted => {
                 format!(
                     "[Subagent result (async): {sid} | outcome={outcome}]\n{}",
+                    msg.body
+                )
+            }
+            SessionInboxKind::BoardNote => {
+                let topic = normalized_topic(msg).unwrap_or("general");
+                let sender = sender_label(msg);
+                format!(
+                    "[Plan Board note: \"{topic}\" | from=\"{sender}\" | session={sid} | terminal={tid}]\n{}\nThis is an informational update; do NOT post an acknowledgment back. Use sessions(action=\"board_read\") to view all shared notes/contracts or sessions(action=\"board_post\", ...) only to publish new substantive updates.",
                     msg.body
                 )
             }
@@ -533,8 +604,15 @@ mod tests {
 
         // Hop cap
         let mut too_many_hops = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "ping");
-        too_many_hops.hop = MAX_SESSION_MSG_HOPS + 1;
-        assert!(append_session_inbox_message(&events, "term-1", &too_many_hops).is_err());
+        too_many_hops.hop = MAX_NO_PROGRESS_HOPS + 1;
+        let hop_err = append_session_inbox_message(&events, "term-1", &too_many_hops).unwrap_err();
+        assert_eq!(
+            hop_err,
+            format!(
+                "no-progress inter-session hop limit exceeded ({}/{MAX_NO_PROGRESS_HOPS})",
+                MAX_NO_PROGRESS_HOPS + 1
+            )
+        );
 
         // Inbox cap (64)
         for i in 0..MAX_SESSION_INBOX_MSGS {
@@ -635,8 +713,12 @@ mod tests {
             "← Message from Reviewer: line 1 line 2"
         );
         let dm_prompt = format_inbox_messages_for_prompt(&[dm]);
-        assert!(dm_prompt.contains("hop=2/6"));
+        assert!(!dm_prompt.contains("| hop="));
+        assert!(dm_prompt.contains(
+            "[Message from session \"Reviewer\" | session=sess-3 | terminal=term-3]\nline 1\nline 2"
+        ));
         assert!(dm_prompt.contains("Reply with sessions(action=\"send\", session_id=\"sess-3\""));
+        assert!(dm_prompt.contains("do NOT send pure acknowledgments or thank-you replies"));
 
         let mut sub = SessionInboxMessage::new(SessionInboxKind::SubagentCompleted, "Done.");
         sub.from_session_id = Some("bg-1".to_string());
@@ -646,5 +728,152 @@ mod tests {
             format_inbox_messages_for_prompt(&[sub])
                 .contains("[Subagent result (async): bg-1 | outcome=settled]\nDone.")
         );
+
+        let mut board =
+            SessionInboxMessage::new(SessionInboxKind::BoardNote, "API schema\nfrozen at v2.");
+        board.topic = Some("api-contract".to_string());
+        board.from_title = Some("Backend".to_string());
+        board.from_session_id = Some("sess-4".to_string());
+        board.from_terminal_id = Some("term-4".to_string());
+        board.hop = 3;
+        assert_eq!(
+            format_inbox_system_notice(&board),
+            "← Plan Board [api-contract] from Backend: API schema frozen at v2."
+        );
+        let board_prompt = format_inbox_messages_for_prompt(&[board]);
+        assert!(!board_prompt.contains("| hop="));
+        assert!(board_prompt.contains(
+            "[Plan Board note: \"api-contract\" | from=\"Backend\" | session=sess-4 | terminal=term-4]\nAPI schema\nfrozen at v2.\nThis is an informational update; do NOT post an acknowledgment back. Use sessions(action=\"board_read\") to view all shared notes/contracts or sessions(action=\"board_post\", ...) only to publish new substantive updates."
+        ));
+
+        let mut board_general = SessionInboxMessage::new(SessionInboxKind::BoardNote, "Sync done.");
+        board_general.topic = Some("General".to_string());
+        board_general.from_title = Some("Lead".to_string());
+        assert_eq!(
+            format_inbox_system_notice(&board_general),
+            "← Plan Board from Lead: Sync done."
+        );
+
+        let mut board_blank = SessionInboxMessage::new(SessionInboxKind::BoardNote, "Ready.");
+        board_blank.topic = Some("   ".to_string());
+        assert_eq!(
+            format_inbox_system_notice(&board_blank),
+            "← Plan Board from unknown: Ready."
+        );
+        let board_blank_prompt = format_inbox_messages_for_prompt(&[board_blank]);
+        assert!(!board_blank_prompt.contains("| hop="));
+        assert!(board_blank_prompt.contains(
+            "[Plan Board note: \"general\" | from=\"unknown\" | session=unknown | terminal=unknown]\nReady."
+        ));
+    }
+
+    #[test]
+    fn board_note_serde_round_trip_and_topic_default() {
+        let mut with_topic =
+            SessionInboxMessage::new(SessionInboxKind::BoardNote, "Contract updated.");
+        with_topic.topic = Some("contracts".to_string());
+        let json = serde_json::to_string(&with_topic).unwrap();
+        let decoded: SessionInboxMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, with_topic);
+
+        let without_topic = SessionInboxMessage::new(SessionInboxKind::BoardNote, "Heads up.");
+        let mut value = serde_json::to_value(&without_topic).unwrap();
+        value.as_object_mut().unwrap().remove("topic");
+        let decoded_missing: SessionInboxMessage = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded_missing.kind, SessionInboxKind::BoardNote);
+        assert_eq!(decoded_missing.topic, None);
+    }
+
+    #[test]
+    fn has_pending_session_inbox_tracks_message_lifecycle() {
+        let events = temp_events_dir("pending");
+        assert!(!has_pending_session_inbox(&events, "term-1"));
+
+        let inbox = session_inbox_dir(&events, "term-1").unwrap();
+        fs::create_dir_all(&inbox).unwrap();
+        assert!(!has_pending_session_inbox(&events, "term-1"));
+
+        // Hidden/temp files and subdirectories do not count as pending messages.
+        fs::write(inbox.join(".claimed-a-1.json"), b"{}").unwrap();
+        fs::write(inbox.join("123.json.tmp"), b"{}").unwrap();
+        fs::create_dir(inbox.join("nested.json")).unwrap();
+        assert!(!has_pending_session_inbox(&events, "term-1"));
+
+        let msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "hello");
+        append_session_inbox_message(&events, "term-1", &msg).unwrap();
+        assert!(has_pending_session_inbox(&events, "term-1"));
+
+        let drained = drain_session_inbox(&events, "term-1", "agent-a");
+        assert_eq!(drained.len(), 1);
+        assert!(!has_pending_session_inbox(&events, "term-1"));
+
+        let _ = fs::remove_dir_all(&events);
+    }
+
+    #[test]
+    fn apply_inbox_batch_hop_handles_all_kinds_and_order() {
+        assert_eq!(apply_inbox_batch_hop(2, &[]), 2);
+
+        // Non-loop kinds leave hops unchanged regardless of their hop field.
+        let mut handoff = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "h");
+        handoff.hop = 5;
+        let mut sub = SessionInboxMessage::new(SessionInboxKind::SubagentCompleted, "s");
+        sub.hop = 6;
+        assert_eq!(apply_inbox_batch_hop(2, &[handoff, sub]), 2);
+
+        // Agent BoardNote increments by 1 (not poisoned by msg.hop) and caps at MAX_NO_PROGRESS_HOPS.
+        let mut agent_board = SessionInboxMessage::new(SessionInboxKind::BoardNote, "agent note");
+        agent_board.from_terminal_id = Some("term-2".to_string());
+        agent_board.hop = MAX_NO_PROGRESS_HOPS;
+        assert_eq!(apply_inbox_batch_hop(0, &[agent_board.clone()]), 1);
+        assert_eq!(
+            apply_inbox_batch_hop(MAX_NO_PROGRESS_HOPS, &[agent_board.clone()]),
+            MAX_NO_PROGRESS_HOPS
+        );
+
+        // Human BoardNote (hop == 0, from_terminal_id == None) resets hops to 0.
+        let human_board = SessionInboxMessage::new(SessionInboxKind::BoardNote, "human note");
+        assert_eq!(apply_inbox_batch_hop(3, &[human_board.clone()]), 0);
+
+        // SessionMessage takes max capped at MAX_NO_PROGRESS_HOPS.
+        let mut dm_low = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "m-low");
+        dm_low.hop = 1;
+        let mut dm_high = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "m-high");
+        dm_high.hop = MAX_NO_PROGRESS_HOPS + 2;
+        assert_eq!(apply_inbox_batch_hop(2, &[dm_low.clone()]), 2);
+        assert_eq!(apply_inbox_batch_hop(2, &[dm_high]), MAX_NO_PROGRESS_HOPS);
+
+        // Ordering within a batch is preserved.
+        assert_eq!(
+            apply_inbox_batch_hop(3, &[human_board.clone(), agent_board.clone()]),
+            1
+        );
+        assert_eq!(apply_inbox_batch_hop(3, &[agent_board, human_board]), 0);
+        let mut dm_2 = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "m-2");
+        dm_2.hop = 2;
+        let mut agent_board_2 =
+            SessionInboxMessage::new(SessionInboxKind::BoardNote, "agent note 2");
+        agent_board_2.from_terminal_id = Some("term-3".to_string());
+        assert_eq!(apply_inbox_batch_hop(0, &[dm_2, agent_board_2]), 3);
+    }
+
+    #[test]
+    fn is_session_inbox_prompt_text_matches_all_formatted_kinds() {
+        let kinds = [
+            SessionInboxKind::HandoffCompleted,
+            SessionInboxKind::SessionMessage,
+            SessionInboxKind::SubagentCompleted,
+            SessionInboxKind::BoardNote,
+        ];
+        for kind in kinds {
+            let msg = SessionInboxMessage::new(kind, "payload");
+            let formatted = format_inbox_messages_for_prompt(&[msg]);
+            assert!(
+                is_session_inbox_prompt_text(&formatted),
+                "expected match for: {formatted}"
+            );
+        }
+        assert!(!is_session_inbox_prompt_text("Fix the failing test"));
+        assert!(!is_session_inbox_prompt_text("[Recovery] Run cargo test."));
     }
 }

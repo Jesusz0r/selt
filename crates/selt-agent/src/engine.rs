@@ -3,11 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+use selt_shared::session_inbox::{
+    MAX_SESSION_INBOX_MSGS, SessionInboxMessage, apply_inbox_batch_hop,
+    format_inbox_messages_for_prompt,
+};
 use serde_json::{Value, json};
 
 use crate::cache::{
@@ -61,6 +65,43 @@ use crate::tools::{BashApprovalHook, BuiltinToolDef, ToolExecResult, builtin_too
 use crate::trace::{DEFAULT_TRACE_RETENTION_CAP, TraceToolOutcome, TraceWriter};
 
 pub use crate::engine_subagents::{MAX_STEERING_QUEUE, SteeringQueue};
+
+#[derive(Clone, Default)]
+pub struct MidTurnInboxQueue {
+    inner: Arc<Mutex<Vec<SessionInboxMessage>>>,
+}
+
+const MAX_MID_TURN_INBOX_TEXT_BYTES: usize = 256 * 1024;
+const INBOX_BATCH_TRUNCATED_SUFFIX: &str = "\n\n[truncated inbox batch]";
+
+impl MidTurnInboxQueue {
+    pub fn push_batch(&self, msgs: Vec<SessionInboxMessage>) -> Vec<SessionInboxMessage> {
+        if msgs.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut queue) = self.inner.lock() else {
+            return msgs;
+        };
+        let remaining = MAX_SESSION_INBOX_MSGS.saturating_sub(queue.len());
+        if remaining == 0 {
+            return msgs;
+        }
+        let mut iter = msgs.into_iter();
+        queue.extend(iter.by_ref().take(remaining));
+        iter.collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().map(|q| q.is_empty()).unwrap_or(true)
+    }
+
+    pub fn drain_all(&self) -> Vec<SessionInboxMessage> {
+        self.inner
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
@@ -159,7 +200,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub(crate) subagent_registry: SubagentRegistry,
     subagent_outbox_seen: BTreeMap<String, u64>,
     pub(crate) last_mailbox_hash: Option<String>,
-    pub(crate) session_message_hop: u8,
+    pub(crate) no_progress_hops: u8,
     child_inbox_seq: u64,
     pub(crate) history: Vec<ReplayMessage>,
     pub(crate) overlays: RequestOverlays,
@@ -178,6 +219,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     last_cache_fingerprint: Option<CacheTurnFingerprint>,
     pub(crate) consecutive_low_cache_share: u8,
     pub steering: SteeringQueue,
+    pub mid_turn_inbox: MidTurnInboxQueue,
     live_permission_mode: Option<Arc<std::sync::atomic::AtomicU8>>,
     permission_rules_dirty: Option<Arc<AtomicBool>>,
     open_preview_tabs: Vec<String>,
@@ -232,7 +274,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             subagent_registry: SubagentRegistry::new(),
             subagent_outbox_seen: BTreeMap::new(),
             last_mailbox_hash: None,
-            session_message_hop: 0,
+            no_progress_hops: 0,
             child_inbox_seq: 0,
             history: Vec::new(),
             overlays: RequestOverlays::default(),
@@ -251,6 +293,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             last_cache_fingerprint: None,
             consecutive_low_cache_share: 0,
             steering: SteeringQueue::default(),
+            mid_turn_inbox: MidTurnInboxQueue::default(),
             live_permission_mode: None,
             permission_rules_dirty: None,
             open_preview_tabs: Vec::new(),
@@ -279,8 +322,39 @@ impl<T: ProviderTransport> AgentEngine<T> {
         }
     }
 
-    pub fn set_session_message_hop(&mut self, hop: u8) {
-        self.session_message_hop = hop;
+    pub fn set_no_progress_hops(&mut self, hops: u8) {
+        self.no_progress_hops = hops;
+    }
+
+    pub fn no_progress_hops(&self) -> u8 {
+        self.no_progress_hops
+    }
+
+    fn drain_mid_turn_inbox(&mut self) -> Result<bool, String> {
+        let msgs = self.mid_turn_inbox.drain_all();
+        if msgs.is_empty() {
+            return Ok(false);
+        }
+        self.no_progress_hops = apply_inbox_batch_hop(self.no_progress_hops, &msgs);
+        let mut text = format_inbox_messages_for_prompt(&msgs);
+        if text.len() > MAX_MID_TURN_INBOX_TEXT_BYTES {
+            let mut cut = MAX_MID_TURN_INBOX_TEXT_BYTES
+                .saturating_sub(INBOX_BATCH_TRUNCATED_SUFFIX.len())
+                .min(text.len());
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            text.push_str(INBOX_BATCH_TRUNCATED_SUFFIX);
+        }
+        let replay_msg = ReplayMessage {
+            role: MessageRole::User,
+            content: ReplayContent::Text(text),
+            sseq: 0,
+            tokens: None,
+        };
+        self.persist_message(replay_msg, false)?;
+        Ok(true)
     }
 
     pub fn system_prompt(&self) -> &str {
@@ -358,6 +432,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         connect_prompt_mcp_servers(&self.config, &mut self.mcp_session, &expanded);
         let overlay = format_steering_overlay(*steer_count, original_task);
         self.append_user_prompt(&expanded, Some(&overlay))?;
+        self.no_progress_hops = 0;
         Ok(true)
     }
 
@@ -542,6 +617,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &mut self.next_seq,
                 &mut self.history,
             )?;
+            if !history_has_pending_server_tools(&self.history)
+                && retry_recovery_at.is_none()
+                && !self.config.plan_mode
+            {
+                let _ = self.drain_mid_turn_inbox()?;
+            }
 
             let cur_fingerprint = CacheTurnFingerprint {
                 model: self.config.model.clone(),
@@ -738,8 +819,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 } else {
                     MAX_EMPTY_RETRIES
                 };
-                let superseded =
-                    !self.steering.is_empty() || self.config.cancel.load(Ordering::Relaxed);
+                let superseded = !self.steering.is_empty()
+                    || (!self.config.plan_mode && !self.mid_turn_inbox.is_empty())
+                    || self.config.cancel.load(Ordering::Relaxed);
                 let exhausted = !superseded
                     && (consecutive_incomplete_retries >= limit
                         || total_incomplete_retries >= MAX_RUN_INCOMPLETE_RETRIES);
@@ -826,6 +908,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 }
                 let final_text = visible_assistant_text(&response.blocks);
                 let settling_now = !self.steering.has_non_empty()
+                    && self.mid_turn_inbox.is_empty()
                     && !has_pending_child_inbox(&self.config, self.child_inbox_seq)
                     && self.subagent_registry.active_runs().is_empty()
                     && !self.subagent_registry.has_undelivered_results()
@@ -885,6 +968,23 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     &mut self.next_seq,
                     &mut self.history,
                 )? {
+                    continue;
+                }
+                if !self.config.plan_mode
+                    && !self.config.read_only
+                    && !history_has_pending_server_tools(&self.history)
+                    && self.drain_mid_turn_inbox()?
+                {
+                    self.record_turn_trace(
+                        false,
+                        "mid_turn_inbox",
+                        Some(format!("{:?}", response.stop_reason)),
+                        prompt,
+                        &final_text,
+                        &response.usage,
+                        Some(turn_cost),
+                        Vec::new(),
+                    );
                     continue;
                 }
                 let had_active_subagents = !self.subagent_registry.active_runs().is_empty();
@@ -1030,6 +1130,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         || has_observed_check(std::slice::from_ref(&record))
                     {
                         bash_refused_since_last_edit = false;
+                    }
+                    if !res.is_error && matches!(name.as_str(), "edit" | "edit_file" | "write_file")
+                    {
+                        self.no_progress_hops = 0;
                     }
                     outcomes.push(record);
                 } else if name == "bash"
@@ -1241,7 +1345,6 @@ fn tool_result_text_preview(content: &Value) -> &str {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::Mutex;
 
     use crate::protocol::wire::{ModelResponse, ResponseUsage, StreamDelta, TurnRequestParams};
     use crate::subagents::{

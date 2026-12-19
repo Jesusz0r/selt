@@ -128,6 +128,7 @@ impl AppState {
                 }
                 RightPane::PlanBoard => {
                     self.plan_board_ui.new_task_input.focused = false;
+                    self.plan_board_ui.new_note_input.focused = false;
                 }
                 RightPane::Worldlines => {
                     self.worldlines_ui.challenge_input.focused = false;
@@ -310,6 +311,40 @@ impl AppState {
             if let Some(srv) = &self.hook_server {
                 srv.revoke(&tid);
             }
+            self.notify_handoff_parent_if_armed(&tid, "closed");
+            self.plan_board_ui
+                .board_sessions
+                .retain(|s| s.terminal_id != tid);
+            let worker_prefix = format!("{tid}:");
+            let removed_wids: Vec<String> = self
+                .plan_board_ui
+                .workers
+                .keys()
+                .filter(|wid| wid.starts_with(&worker_prefix))
+                .cloned()
+                .collect();
+            for wid in &removed_wids {
+                self.plan_board_ui.workers.remove(wid);
+            }
+            if !removed_wids.is_empty() {
+                for task in &mut self.plan_board_ui.tasks {
+                    if task
+                        .worker_id
+                        .as_deref()
+                        .is_some_and(|wid| removed_wids.iter().any(|r| r == wid))
+                    {
+                        task.worker_id = None;
+                        task.claimed = None;
+                        if task.state == selt_runtime::plan_board::PlanTaskState::Active {
+                            task.state = selt_runtime::plan_board::PlanTaskState::Pending;
+                        }
+                    }
+                }
+            }
+            self.plan_board_ui
+                .recent_session_sends
+                .retain(|(src, dst, _, _)| src != &tid && dst != &tid);
+            self.plan_board_ui.terminal_tool_outcomes.remove(&tid);
             self.plan_board_ui
                 .subagent_host
                 .kill_owner_runs(&tid, "parent terminal closed");
@@ -840,6 +875,10 @@ impl AppState {
             (
                 right_open && self.right_pane == RightPane::PlanBoard,
                 &mut self.plan_board_ui.new_task_input,
+            ),
+            (
+                right_open && self.right_pane == RightPane::PlanBoard,
+                &mut self.plan_board_ui.new_note_input,
             ),
             (
                 right_open && self.right_pane == RightPane::Worldlines,

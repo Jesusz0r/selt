@@ -179,6 +179,8 @@ impl TerminalTabRenameState {
     }
 }
 
+pub const MAX_SETTLE_WAITERS_PER_TAB: usize = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalHandoffParent {
     pub terminal_id: String,
@@ -201,6 +203,55 @@ pub struct TerminalTab {
     pub rows: u16,
     pub agent_selection_active: bool,
     pub handoff_parent: Option<TerminalHandoffParent>,
+    pub settle_waiters: Vec<TerminalHandoffParent>,
+}
+
+impl TerminalTab {
+    pub fn add_settle_waiter(&mut self, waiter: TerminalHandoffParent) -> bool {
+        if !waiter.notify_on_settle {
+            return false;
+        }
+        if self
+            .handoff_parent
+            .as_ref()
+            .is_some_and(|p| p.terminal_id == waiter.terminal_id && p.notify_on_settle)
+        {
+            return true;
+        }
+        if let Some(existing) = self
+            .settle_waiters
+            .iter_mut()
+            .find(|w| w.terminal_id == waiter.terminal_id)
+        {
+            existing.notify_on_settle = true;
+            if existing.session_id.is_none() {
+                existing.session_id = waiter.session_id;
+            }
+            return true;
+        }
+        if self.settle_waiters.len() >= MAX_SETTLE_WAITERS_PER_TAB {
+            return false;
+        }
+        self.settle_waiters.push(waiter);
+        true
+    }
+
+    pub fn rearm_or_add_settle_waiter(&mut self, waiter: TerminalHandoffParent) -> (bool, bool) {
+        if !waiter.notify_on_settle {
+            return (false, false);
+        }
+        if let Some(hp) = self.handoff_parent.as_mut()
+            && hp.terminal_id == waiter.terminal_id
+        {
+            hp.notify_on_settle = true;
+            if hp.session_id.is_none() {
+                hp.session_id = waiter.session_id;
+            }
+            return (true, true);
+        }
+        let added = self.add_settle_waiter(waiter);
+        (added, false)
+    }
 }
 
 pub struct TerminalManager {
@@ -384,6 +435,7 @@ impl TerminalManager {
             rows,
             agent_selection_active: false,
             handoff_parent: None,
+            settle_waiters: Vec::new(),
         });
         self.active = Some(self.tabs.len() - 1);
         Ok(id)
@@ -676,6 +728,7 @@ impl TerminalManager {
             rows: 24,
             agent_selection_active: false,
             handoff_parent: None,
+            settle_waiters: Vec::new(),
         });
         self.active = Some(self.tabs.len() - 1);
         id
@@ -1195,5 +1248,161 @@ mod tests {
             0
         );
         assert_eq!(mgr.remaining_handoff_siblings("parent-c", &self_id), 0);
+    }
+
+    #[test]
+    fn add_settle_waiter_deduplicates_rearms_backfills_and_caps() {
+        let mut mgr = TerminalManager::new(None);
+        mgr.seed_demo_tab("worker", b"");
+        let tab = &mut mgr.tabs[0];
+
+        let parent = TerminalHandoffParent {
+            terminal_id: "term-parent".to_string(),
+            session_id: Some("sess-parent".to_string()),
+            notify_on_settle: true,
+        };
+        tab.handoff_parent = Some(parent.clone());
+
+        // Deduplicates against armed handoff_parent without modifying it or pushing.
+        assert!(tab.add_settle_waiter(TerminalHandoffParent {
+            terminal_id: "term-parent".to_string(),
+            session_id: Some("sess-other".to_string()),
+            notify_on_settle: true,
+        }));
+        assert!(tab.settle_waiters.is_empty());
+        assert_eq!(tab.handoff_parent.as_ref(), Some(&parent));
+
+        // Rejects notify_on_settle: false without consuming a slot or mutating handoff_parent.
+        let disarmed_parent = TerminalHandoffParent {
+            terminal_id: "term-parent".to_string(),
+            session_id: Some("sess-parent".to_string()),
+            notify_on_settle: false,
+        };
+        tab.handoff_parent = Some(disarmed_parent.clone());
+        assert!(!tab.add_settle_waiter(TerminalHandoffParent {
+            terminal_id: "term-unarmed".to_string(),
+            session_id: Some("sess-unarmed".to_string()),
+            notify_on_settle: false,
+        }));
+        assert!(tab.settle_waiters.is_empty());
+        assert_eq!(tab.handoff_parent.as_ref(), Some(&disarmed_parent));
+
+        // Disarmed handoff_parent is not clobbered; armed waiter is tracked in settle_waiters.
+        tab.settle_waiters.push(TerminalHandoffParent {
+            terminal_id: "term-parent".to_string(),
+            session_id: None,
+            notify_on_settle: false,
+        });
+        assert!(tab.add_settle_waiter(TerminalHandoffParent {
+            terminal_id: "term-parent".to_string(),
+            session_id: Some("sess-backfilled".to_string()),
+            notify_on_settle: true,
+        }));
+        assert_eq!(tab.handoff_parent.as_ref(), Some(&disarmed_parent));
+        assert_eq!(tab.settle_waiters.len(), 1);
+        assert!(tab.settle_waiters[0].notify_on_settle);
+        assert_eq!(
+            tab.settle_waiters[0].session_id.as_deref(),
+            Some("sess-backfilled")
+        );
+
+        // Existing session_id is preserved when subsequent waiter carries a different one.
+        assert!(tab.add_settle_waiter(TerminalHandoffParent {
+            terminal_id: "term-parent".to_string(),
+            session_id: Some("sess-ignored".to_string()),
+            notify_on_settle: true,
+        }));
+        assert_eq!(
+            tab.settle_waiters[0].session_id.as_deref(),
+            Some("sess-backfilled")
+        );
+
+        // Cap enforced at MAX_SETTLE_WAITERS_PER_TAB.
+        for i in 1..MAX_SETTLE_WAITERS_PER_TAB {
+            assert!(tab.add_settle_waiter(TerminalHandoffParent {
+                terminal_id: format!("term-waiter-{i}"),
+                session_id: None,
+                notify_on_settle: true,
+            }));
+        }
+        assert_eq!(tab.settle_waiters.len(), MAX_SETTLE_WAITERS_PER_TAB);
+        assert!(!tab.add_settle_waiter(TerminalHandoffParent {
+            terminal_id: "term-overflow".to_string(),
+            session_id: None,
+            notify_on_settle: true,
+        }));
+        assert_eq!(tab.settle_waiters.len(), MAX_SETTLE_WAITERS_PER_TAB);
+        assert_eq!(tab.handoff_parent.as_ref(), Some(&disarmed_parent));
+    }
+
+    #[test]
+    fn rearm_or_add_settle_waiter_rearms_primary_and_preserves_for_peers() {
+        let mut mgr = TerminalManager::new(None);
+        mgr.seed_demo_tab("worker", b"");
+        let tab = &mut mgr.tabs[0];
+
+        // When handoff_parent is None, a non-matching peer goes to settle_waiters.
+        assert_eq!(
+            tab.rearm_or_add_settle_waiter(TerminalHandoffParent {
+                terminal_id: "term-peer-1".to_string(),
+                session_id: Some("sess-peer-1".to_string()),
+                notify_on_settle: true,
+            }),
+            (true, false)
+        );
+        assert!(tab.handoff_parent.is_none());
+        assert_eq!(tab.settle_waiters.len(), 1);
+        assert_eq!(tab.settle_waiters[0].terminal_id, "term-peer-1");
+
+        // Rejects notify_on_settle: false without mutating primary or waiters.
+        let primary = TerminalHandoffParent {
+            terminal_id: "term-primary".to_string(),
+            session_id: None,
+            notify_on_settle: false,
+        };
+        tab.handoff_parent = Some(primary.clone());
+        assert_eq!(
+            tab.rearm_or_add_settle_waiter(TerminalHandoffParent {
+                terminal_id: "term-primary".to_string(),
+                session_id: Some("sess-ignored".to_string()),
+                notify_on_settle: false,
+            }),
+            (false, false)
+        );
+        assert_eq!(tab.handoff_parent.as_ref(), Some(&primary));
+        assert_eq!(tab.settle_waiters.len(), 1);
+
+        // Matching handoff_parent is re-armed and backfills missing session_id.
+        assert_eq!(
+            tab.rearm_or_add_settle_waiter(TerminalHandoffParent {
+                terminal_id: "term-primary".to_string(),
+                session_id: Some("sess-primary".to_string()),
+                notify_on_settle: true,
+            }),
+            (true, true)
+        );
+        assert_eq!(
+            tab.handoff_parent.as_ref(),
+            Some(&TerminalHandoffParent {
+                terminal_id: "term-primary".to_string(),
+                session_id: Some("sess-primary".to_string()),
+                notify_on_settle: true,
+            })
+        );
+        assert_eq!(tab.settle_waiters.len(), 1);
+
+        // When handoff_parent is Some(other), peer goes to settle_waiters without overwriting.
+        let expected_primary = tab.handoff_parent.clone();
+        assert_eq!(
+            tab.rearm_or_add_settle_waiter(TerminalHandoffParent {
+                terminal_id: "term-peer-2".to_string(),
+                session_id: Some("sess-peer-2".to_string()),
+                notify_on_settle: true,
+            }),
+            (true, false)
+        );
+        assert_eq!(tab.handoff_parent, expected_primary);
+        assert_eq!(tab.settle_waiters.len(), 2);
+        assert_eq!(tab.settle_waiters[1].terminal_id, "term-peer-2");
     }
 }

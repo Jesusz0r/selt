@@ -8,16 +8,23 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selt_runtime::plan_board::{
-    MAX_DISPATCH_WORKERS, MAX_PLAN_TASKS, PlanTask, PlanTaskState, SCHEDULE_TICK_MS,
-    dispatch_worker_model, finalize_plan_tasks, format_dispatch_briefing,
-    merge_plan_with_external_tasks, parse_plan_tasks, pick_dispatch_tasks, settle_dispatch_task,
+    BoardSessionStatus, MAX_BOARD_SESSION_PATHS, MAX_DISPATCH_WORKERS, MAX_PLAN_TASKS, PlanTask,
+    PlanTaskState, SCHEDULE_TICK_MS, dispatch_worker_model, finalize_plan_tasks,
+    format_dispatch_briefing, merge_plan_with_external_tasks, parse_plan_tasks,
+    pick_dispatch_tasks, settle_dispatch_task,
 };
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 use selt_runtime::subagent_host::{SubagentHost, SubagentHostConfig};
 use selt_runtime::verify::VerifyState;
 use selt_shared::permissions::AgentPermissionMode;
+use selt_shared::session_inbox::{
+    SessionInboxKind, SessionInboxMessage, append_session_inbox_message,
+};
 use selt_shared::subagent_approval::{list_pending_approvals, write_approval_response};
 use selt_shared::subagent_wire::SubagentOutcome;
+
+const MAX_RECENT_SESSION_SENDS: usize = 32;
+const SESSION_SEND_DEDUPE_TTL: Duration = Duration::from_secs(60);
 
 use crate::app::{ActivePane, AppState};
 use crate::notifications::ToastTone;
@@ -94,6 +101,14 @@ impl AppState {
                             .agent_leases
                             .insert(ev.terminal_id.clone(), lease);
                     }
+                }
+                if let Some(entry) = self
+                    .plan_board_ui
+                    .board_sessions
+                    .iter_mut()
+                    .find(|s| s.terminal_id == ev.terminal_id)
+                {
+                    entry.status = BoardSessionStatus::Working;
                 }
             }
             SidecarEventKind::Plan { text } => {
@@ -182,25 +197,67 @@ impl AppState {
                 if matches!(
                     name.as_str(),
                     "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
-                ) && let Some(raw_p) = path.as_deref()
-                {
-                    let rel = self.normalize_plan_rel_path(raw_p);
-                    self.plan_board_ui
-                        .terminal_tool_outcomes
-                        .entry(ev.terminal_id.clone())
-                        .or_default()
-                        .insert(rel.clone(), *ok);
-                    for worker in self.plan_board_ui.workers.values_mut() {
-                        if worker
-                            .paths
-                            .iter()
-                            .any(|p| rel == *p || rel.ends_with(&format!("/{p}")))
-                        {
-                            worker.tool_outcomes.insert(rel.clone(), *ok);
-                        }
-                    }
+                ) {
                     if *ok {
-                        self.mark_plan_progress_for_path(&rel);
+                        self.plan_board_ui
+                            .recent_session_sends
+                            .retain(|(src, _, _, _)| src != &ev.terminal_id);
+                    }
+                    if let Some(raw_p) = path.as_deref() {
+                        let (tab_proj, tab_root) = self
+                            .terminals
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == ev.terminal_id)
+                            .map(|t| {
+                                let proj = t.project_key.clone();
+                                let root = self
+                                    .workspace
+                                    .projects()
+                                    .iter()
+                                    .find(|p| p.storage_key == proj)
+                                    .map(|p| p.root.clone())
+                                    .or_else(|| {
+                                        (!t.cwd.as_os_str().is_empty()).then(|| t.cwd.clone())
+                                    });
+                                (Some(proj), root)
+                            })
+                            .unwrap_or((None, None));
+                        let rel =
+                            Self::normalize_plan_rel_path_for_root(raw_p, tab_root.as_deref());
+                        self.plan_board_ui
+                            .terminal_tool_outcomes
+                            .entry(ev.terminal_id.clone())
+                            .or_default()
+                            .insert(rel.clone(), *ok);
+                        let worker_prefix = format!("{}:", ev.terminal_id);
+                        for (wid, worker) in self.plan_board_ui.workers.iter_mut() {
+                            if !wid.starts_with(&worker_prefix) {
+                                continue;
+                            }
+                            if worker
+                                .paths
+                                .iter()
+                                .any(|p| rel == *p || rel.ends_with(&format!("/{p}")))
+                            {
+                                worker.tool_outcomes.insert(rel.clone(), *ok);
+                            }
+                        }
+                        if *ok {
+                            if let Some(entry) = self
+                                .plan_board_ui
+                                .board_sessions
+                                .iter_mut()
+                                .find(|s| s.terminal_id == ev.terminal_id)
+                                && !entry.paths.iter().any(|p| p == &rel)
+                                && entry.paths.len() < MAX_BOARD_SESSION_PATHS
+                            {
+                                entry.paths.push(rel.clone());
+                            }
+                            if tab_proj.as_deref() == Some(self.active_project_key().as_str()) {
+                                self.mark_plan_progress_for_path(&rel);
+                            }
+                        }
                     }
                 }
             }
@@ -379,6 +436,42 @@ impl AppState {
         if self.poll_companion_server() {
             changed = true;
         }
+        while let Ok(outcome) = self.plan_board_ui.bg_session_send_rx.try_recv() {
+            if outcome.ok {
+                if let Some(key) = outcome.dedupe_key {
+                    let now = Instant::now();
+                    self.plan_board_ui
+                        .recent_session_sends
+                        .retain(|(_, _, _, ts)| {
+                            now.saturating_duration_since(*ts) < SESSION_SEND_DEDUPE_TTL
+                        });
+                    while self.plan_board_ui.recent_session_sends.len() >= MAX_RECENT_SESSION_SENDS
+                    {
+                        self.plan_board_ui.recent_session_sends.pop_front();
+                    }
+                    self.plan_board_ui
+                        .recent_session_sends
+                        .push_back((key.0, key.1, key.2, now));
+                }
+            } else if let Some(target) = self
+                .terminals
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == outcome.target_tid)
+            {
+                if let Some(tid) = outcome.disarm_parent_tid
+                    && let Some(ref mut hp) = target.handoff_parent
+                    && hp.terminal_id == tid
+                {
+                    hp.notify_on_settle = false;
+                }
+                if let Some(rtid) = outcome.rollback_waiter_tid {
+                    target.settle_waiters.retain(|w| w.terminal_id != rtid);
+                }
+            }
+            changed = true;
+        }
+
         self.poll_pending_async_subagent_wakeups();
 
         changed
@@ -474,6 +567,7 @@ impl AppState {
             .unwrap_or_default();
         if finalize_plan_tasks(&mut self.plan_board_ui.tasks, &outcomes, true, None) {
             self.sync_plan_scheduler();
+            self.persist_plan_file();
             self.push_toast(
                 ToastTone::Info,
                 "Verified plan tasks marked Done".to_string(),
@@ -555,11 +649,20 @@ impl AppState {
         if chosen.is_empty() {
             return;
         }
-        let Some(parent_tid) = self
+        let Some((parent_tid, parent_sid)) = self
             .terminals
             .active_tab()
             .filter(|t| t.exited_code.is_none())
-            .map(|t| t.id.clone())
+            .map(|t| {
+                let sid = match &t.kind {
+                    selt_terminal::state::TerminalTabKind::Agent { session_id, .. }
+                    | selt_terminal::state::TerminalTabKind::ExternalCli { session_id, .. } => {
+                        session_id.clone()
+                    }
+                    selt_terminal::state::TerminalTabKind::Shell { .. } => None,
+                };
+                (t.id.clone(), sid)
+            })
         else {
             self.push_toast(
                 crate::notifications::ToastTone::Warning,
@@ -567,17 +670,168 @@ impl AppState {
             );
             return;
         };
+
+        let tasks_to_paste = if self.bg_wake.is_some() {
+            let active_proj = self.active_project_key();
+            let mut preview_jobs: Vec<(String, PlanTask)> = chosen
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (format!("preview:{i}"), t.clone()))
+                .collect();
+            for (i, t) in self.plan_board_ui.tasks.iter().enumerate() {
+                if t.state != PlanTaskState::Done && !chosen.iter().any(|c| c.text == t.text) {
+                    preview_jobs.push((format!("plan:{i}"), t.clone()));
+                }
+            }
+            let mut fallback = Vec::new();
+            let mut spawned_children: Vec<(String, Option<String>, String)> = Vec::new();
+            let mut last_brief: Option<String> = None;
+
+            for (idx, task) in chosen.into_iter().enumerate() {
+                let preview_wid = format!("preview:{idx}");
+                let model = dispatch_worker_model(&task, None);
+                // `spawn_core_agent_handoff` appends active peers & shared Plan Board notes once.
+                let mut brief = format_dispatch_briefing(&preview_wid, &task, &preview_jobs);
+                if let Some(m) = &model {
+                    brief.push_str(&format!("\n\nPreferred model: `{m}`"));
+                }
+                let (provider_override, model_override) = model
+                    .as_deref()
+                    .and_then(|raw| raw.split_once('/'))
+                    .map(|(p, m)| (Some(p.trim().to_string()), Some(m.trim().to_string())))
+                    .unwrap_or((None, None));
+                let collapsed_title: String = task
+                    .text
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let short_title = if collapsed_title.chars().count() > 48 {
+                    let mut s: String = collapsed_title.chars().take(47).collect();
+                    s.push('…');
+                    s
+                } else {
+                    collapsed_title
+                };
+                match self.spawn_core_agent_handoff(crate::terminal_chooser::CoreAgentHandoffOpts {
+                    cwd_override: self.active_root(),
+                    project_key_override: Some(active_proj.clone()),
+                    source_terminal_id: Some(parent_tid.clone()),
+                    source_session_id: parent_sid.clone(),
+                    notify_parent: true,
+                    provider_override,
+                    model_override,
+                    effort_override: None,
+                    initial_prompt: brief.clone(),
+                    title_override: (!short_title.is_empty()).then(|| short_title.clone()),
+                    focus: false,
+                }) {
+                    Ok((child_tid, child_sid)) => {
+                        self.plan_board_ui.next_worker_seq += 1;
+                        let wid = format!("{child_tid}:w{}", self.plan_board_ui.next_worker_seq);
+                        if let Some(slot) = self
+                            .plan_board_ui
+                            .tasks
+                            .iter_mut()
+                            .find(|t| t.text == task.text && t.state == PlanTaskState::Pending)
+                        {
+                            slot.state = PlanTaskState::Active;
+                            slot.worker_id = Some(wid.clone());
+                            slot.claimed = (!task.paths.is_empty()).then(|| task.paths.clone());
+                        }
+                        self.plan_board_ui.workers.insert(
+                            wid,
+                            DispatchedWorker {
+                                paths: task.paths.clone(),
+                                tool_outcomes: BTreeMap::new(),
+                            },
+                        );
+                        if let Some(entry) = self
+                            .plan_board_ui
+                            .board_sessions
+                            .iter_mut()
+                            .find(|s| s.terminal_id == child_tid)
+                        {
+                            entry.task_text = Some(task.text.clone());
+                            entry.paths = task.paths.clone();
+                        }
+                        spawned_children.push((
+                            child_tid,
+                            (!child_sid.is_empty()).then_some(child_sid),
+                            short_title,
+                        ));
+                        last_brief = Some(brief);
+                    }
+                    Err(_) => {
+                        fallback.push(task);
+                    }
+                }
+            }
+            if spawned_children.len() > 1
+                && let Some(events_dir) = self.terminals.events_dir().cloned()
+            {
+                let mut lines = vec!["Dispatched sibling workers in this batch:".to_string()];
+                for (tid, sid, title) in &spawned_children {
+                    let sid_part = sid
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(", session=`{s}`"))
+                        .unwrap_or_default();
+                    lines.push(format!("- **{title}** (terminal=`{tid}`{sid_part})"));
+                }
+                let body = lines.join("\n");
+                let targets: Vec<String> = spawned_children[..spawned_children.len() - 1]
+                    .iter()
+                    .map(|(tid, _, _)| tid.clone())
+                    .collect();
+                let deliver = move || {
+                    let mut msg = SessionInboxMessage::new(SessionInboxKind::BoardNote, body);
+                    msg.topic = Some("dispatch-roster".to_string());
+                    msg.hop = 0;
+                    msg.from_terminal_id = None;
+                    for tid in targets {
+                        let _ = append_session_inbox_message(&events_dir, &tid, &msg);
+                    }
+                };
+                if self.bg_wake.is_some() {
+                    let _ = std::thread::Builder::new()
+                        .name("selt-dispatch-roster".into())
+                        .spawn(deliver);
+                } else {
+                    deliver();
+                }
+            }
+            if let Some(brief) = last_brief {
+                self.last_preview_draft = Some(brief);
+            }
+            if fallback.is_empty() {
+                return;
+            }
+            fallback
+        } else {
+            chosen
+        };
+
         let mut jobs: Vec<(String, PlanTask)> = Vec::new();
-        for task in chosen {
+        for task in tasks_to_paste {
             self.plan_board_ui.next_worker_seq += 1;
             let wid = format!("{parent_tid}:w{}", self.plan_board_ui.next_worker_seq);
             jobs.push((wid, task));
         }
 
+        let mut briefing_jobs = jobs.clone();
+        for (i, t) in self.plan_board_ui.tasks.iter().enumerate() {
+            if t.state != PlanTaskState::Done && !jobs.iter().any(|(_, j)| j.text == t.text) {
+                briefing_jobs.push((format!("plan:{i}"), t.clone()));
+            }
+        }
+
         let mut briefings = Vec::new();
         for (wid, task) in &jobs {
             let model = dispatch_worker_model(task, None);
-            let mut brief = format_dispatch_briefing(wid, task, &jobs);
+            let mut brief = format_dispatch_briefing(wid, task, &briefing_jobs);
             if let Some(m) = &model {
                 brief.push_str(&format!("\n\nPreferred model: `{m}`"));
             }
@@ -608,11 +862,11 @@ impl AppState {
         self.active_pane = ActivePane::Terminal;
     }
 
-    fn normalize_plan_rel_path(&self, raw: &str) -> String {
+    fn normalize_plan_rel_path_for_root(raw: &str, root: Option<&std::path::Path>) -> String {
         let p = PathBuf::from(raw.trim());
         if p.is_absolute()
-            && let Some(root) = self.active_root()
-            && let Ok(rel) = p.strip_prefix(&root)
+            && let Some(root) = root
+            && let Ok(rel) = p.strip_prefix(root)
         {
             return rel.to_string_lossy().replace('\\', "/");
         }

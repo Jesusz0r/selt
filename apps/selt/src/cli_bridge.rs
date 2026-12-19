@@ -1075,6 +1075,12 @@ impl AppState {
             "session_list_live" => {
                 self.handle_cli_session_list_live(pending);
             }
+            "plan_board_read" => {
+                self.handle_cli_plan_board_read(pending);
+            }
+            "plan_board_post" => {
+                self.handle_cli_plan_board_post(pending);
+            }
             other => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(format!(
                     "Unknown CLI command: {other}"

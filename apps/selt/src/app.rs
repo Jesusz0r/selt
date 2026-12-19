@@ -284,6 +284,10 @@ impl AppState {
             data_dir.clone(),
         ));
         let app_update_state = app_updater.state();
+        let mut plan_board_ui = PlanBoardUiState::default();
+        plan_board_ui.board_notes_store = Some(selt_runtime::plan_board::BoardNotesStore::new(
+            data_dir.clone(),
+        ));
         let mut state = Self {
             prefs,
             workspace,
@@ -307,7 +311,7 @@ impl AppState {
             checks_ui: ChecksUiState::default(),
             worldlines: WorldlineManager::new(data_dir.clone()),
             worldlines_ui: WorldlinesUiState::default(),
-            plan_board_ui: PlanBoardUiState::default(),
+            plan_board_ui,
             schedules_ui: SchedulesUiState::default(),
             active_branch: None,
             cached_tree: Vec::new(),
@@ -1210,6 +1214,19 @@ impl AppState {
                         custom,
                     )
                 {
+                    if let Some(new_title) = self
+                        .terminals
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == ev.terminal_id)
+                        .map(|t| t.title.clone())
+                        && let Some(sess) =
+                            self.plan_board_ui.board_sessions.iter_mut().find(|s| {
+                                s.terminal_id == ev.terminal_id && s.project_key == proj_key
+                            })
+                    {
+                        sess.title = new_title;
+                    }
                     dirty_rosters.insert(proj_key);
                 }
                 if matches!(

@@ -34,6 +34,7 @@ use selt_agent::subagents::{
 };
 use selt_agent::tools::{ToolContext, execute_builtin_tool};
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+use selt_shared::session_inbox::{SessionInboxKind, SessionInboxMessage};
 use selt_shared::subagent_approval::{
     SubagentApprovalRequest, list_pending_approvals, poll_approval_response,
     write_approval_request, write_approval_response,
@@ -1237,4 +1238,745 @@ fn stale_mailbox_injected_once_until_updated() {
         "updated mailbox must be re-injected on turn 3"
     );
     assert!(reqs[2].contains("note-two"));
+}
+
+#[test]
+fn mid_turn_inbox_delivers_after_tool_wave_without_aborting_and_updates_hop() {
+    let dir = temp_dir("mid-turn-inbox");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+    fs::write(proj.join("a.txt"), "alpha\n").unwrap();
+    fs::write(proj.join("b.txt"), "beta\n").unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                blocks: vec![
+                    json!({
+                        "type": "tool_use",
+                        "id": "r1",
+                        "name": "read_file",
+                        "input": {"path": "a.txt"}
+                    }),
+                    json!({
+                        "type": "tool_use",
+                        "id": "r2",
+                        "name": "read_file",
+                        "input": {"path": "b.txt"}
+                    }),
+                ],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "acknowledged"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-mid-turn".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-mid".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-mid".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(1_000),
+                fan_in_timeout_ms: Some(1_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+
+    let mid_turn_inbox = engine.mid_turn_inbox.clone();
+    let mut injected = false;
+    let mut tool_outcomes: BTreeMap<String, (bool, String)> = BTreeMap::new();
+    let sum = engine
+        .run_prompt("Read both files", None, &mut |ev| match ev {
+            EngineEvent::ToolStart { .. } if !injected => {
+                injected = true;
+                let mut msg = SessionInboxMessage::new(
+                    SessionInboxKind::SessionMessage,
+                    "Check token rotation",
+                );
+                msg.topic = Some("auth".into());
+                msg.from_title = Some("Sibling".into());
+                msg.hop = 3;
+                mid_turn_inbox.push_batch(vec![msg]);
+            }
+            EngineEvent::ToolEnd {
+                call_id,
+                ok,
+                output,
+                ..
+            } => {
+                tool_outcomes.insert(call_id, (ok, output));
+            }
+            _ => {}
+        })
+        .unwrap();
+
+    assert_eq!(sum.status, "success");
+    assert_eq!(sum.final_text, "acknowledged");
+    assert!(injected, "expected ToolStart to trigger mid-turn injection");
+    let (r1_ok, r1_out) = tool_outcomes.get("r1").expect("r1 tool_end");
+    let (r2_ok, r2_out) = tool_outcomes.get("r2").expect("r2 tool_end");
+    assert!(
+        *r1_ok && r1_out.contains("alpha"),
+        "expected r1 to finish normally, got ok={r1_ok}: {r1_out}"
+    );
+    assert!(
+        *r2_ok && r2_out.contains("beta"),
+        "expected r2 to finish normally, got ok={r2_ok}: {r2_out}"
+    );
+    assert_eq!(engine.no_progress_hops(), 3);
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[1].contains("Check token rotation"),
+        "expected mid-turn inbox message in next prompt, got: {}",
+        reqs[1]
+    );
+}
+
+#[test]
+fn plan_and_read_only_allow_sessions_board_read_and_refuse_sessions_board_post() {
+    for (label, plan_mode, read_only, expected_err) in [
+        (
+            "plan",
+            true,
+            false,
+            "/plan mode permits read-only tools only; 'sessions' board_post was refused",
+        ),
+        (
+            "readonly",
+            false,
+            true,
+            "read-only mode refuses 'sessions' board_post",
+        ),
+    ] {
+        let dir = temp_dir(&format!("sessions-board-gate-{label}"));
+        let proj = dir.join("proj");
+        let events = dir.join("events");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&events).unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: Mutex::new(VecDeque::from([
+                ModelResponse {
+                    blocks: vec![
+                        json!({
+                            "type": "tool_use",
+                            "id": "bread_1",
+                            "name": "sessions",
+                            "input": {"action": "board_read"}
+                        }),
+                        json!({
+                            "type": "tool_use",
+                            "id": "bpost_1",
+                            "name": "sessions",
+                            "input": {"action": "board_post", "topic": "auth", "message": "sync note"}
+                        }),
+                    ],
+                    stop_reason: StopReason::ToolUse,
+                    usage: ResponseUsage::default(),
+                },
+                ModelResponse {
+                    blocks: vec![json!({"type": "text", "text": "done"})],
+                    stop_reason: StopReason::EndTurn,
+                    usage: ResponseUsage::default(),
+                },
+            ])),
+            captured_prompts: Arc::clone(&captured),
+        };
+
+        let mut engine = AgentEngine::new(
+            AgentConfig {
+                provider: ProviderId::Anthropic,
+                model: "claude-sonnet-5-5".into(),
+                cwd: proj,
+                user_agents_path: None,
+                user_skill_dir: None,
+                session_id: format!("s-board-{label}"),
+                session_bundle: SessionBundle::new(dir.join("sess")),
+                sidecar: SidecarWriter::new(Some(events.clone()), Some("term-1".into()), 1),
+                effort: EffortLevel::Medium,
+                max_tokens: 1024,
+                context_window: None,
+                catalog_hints: Default::default(),
+                permission_mode: AgentPermissionMode::Always,
+                permission_rules: ProjectPermissionRules::default(),
+                plan_mode,
+                read_only,
+                worldline_candidate: false,
+                mcp_config_path: None,
+                mcp_auth_path: None,
+                allow_loopback_mcp: false,
+                subagent: SubagentRuntimeConfig {
+                    depth: 0,
+                    events_dir: Some(events),
+                    terminal_id: Some("term-1".into()),
+                    active_run_id: None,
+                    admission_timeout_ms: Some(1_000),
+                    fan_in_timeout_ms: Some(1_000),
+                },
+                approve_bash: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            transport,
+        );
+
+        let mut outcomes: BTreeMap<String, (bool, String)> = BTreeMap::new();
+        let sum = engine
+            .run_prompt("Read and post board", None, &mut |ev| {
+                if let EngineEvent::ToolEnd {
+                    call_id,
+                    ok,
+                    output,
+                    ..
+                } = ev
+                {
+                    outcomes.insert(call_id, (ok, output));
+                }
+            })
+            .unwrap();
+        assert_eq!(sum.status, "success");
+        let (read_ok, read_out) = outcomes.get("bread_1").expect("board_read tool_end");
+        assert!(
+            !read_out.contains("/plan mode permits read-only tools only")
+                && !read_out.contains("read-only mode refuses")
+                && (*read_ok || read_out.contains("SELT_CLI_SOCK is unavailable")),
+            "{label}: expected sessions(board_read) to bypass mode gate, got ok={read_ok}: {read_out}"
+        );
+        let (post_ok, post_out) = outcomes.get("bpost_1").expect("board_post tool_end");
+        assert!(
+            !post_ok,
+            "{label}: expected sessions(board_post) to be refused, got: {post_out}"
+        );
+        assert!(
+            post_out.contains(expected_err),
+            "{label}: expected '{expected_err}' in '{post_out}'"
+        );
+    }
+}
+
+#[test]
+fn write_file_execution_resets_no_progress_hops_to_zero() {
+    let dir = temp_dir("hop-reset");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "w1",
+                    "name": "write_file",
+                    "input": {"path": "progress.txt", "content": "updated\n"}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "done"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj.clone(),
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-hop-reset".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-hop".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-hop".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(1_000),
+                fan_in_timeout_ms: Some(1_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+
+    engine.set_no_progress_hops(3);
+    assert_eq!(engine.no_progress_hops(), 3);
+
+    let mut outcomes: BTreeMap<String, (bool, String)> = BTreeMap::new();
+    let sum = engine
+        .run_prompt("Write progress file", None, &mut |ev| {
+            if let EngineEvent::ToolEnd {
+                call_id,
+                ok,
+                output,
+                ..
+            } = ev
+            {
+                outcomes.insert(call_id, (ok, output));
+            }
+        })
+        .unwrap();
+
+    assert_eq!(sum.status, "success");
+    let (w_ok, w_out) = outcomes.get("w1").expect("w1 tool_end");
+    assert!(*w_ok, "expected write_file to succeed, got: {w_out}");
+    assert_eq!(
+        fs::read_to_string(proj.join("progress.txt")).unwrap(),
+        "updated\n"
+    );
+    assert_eq!(engine.no_progress_hops(), 0);
+}
+
+#[test]
+fn same_turn_write_file_and_sessions_send_resets_hops_before_wave_two() {
+    let dir = temp_dir("same-turn-hop-reset");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                blocks: vec![
+                    json!({
+                        "type": "tool_use",
+                        "id": "w1",
+                        "name": "write_file",
+                        "input": {"path": "progress.txt", "content": "updated\n"}
+                    }),
+                    json!({
+                        "type": "tool_use",
+                        "id": "s1",
+                        "name": "sessions",
+                        "input": {
+                            "action": "send",
+                            "terminal_id": "term-2",
+                            "message": "updated progress"
+                        }
+                    }),
+                ],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "done"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj.clone(),
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-same-turn-hop".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-hop2".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-hop2".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(1_000),
+                fan_in_timeout_ms: Some(1_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+
+    engine.set_no_progress_hops(4);
+    assert_eq!(engine.no_progress_hops(), 4);
+
+    let mut outcomes: BTreeMap<String, (bool, String)> = BTreeMap::new();
+    let sum = engine
+        .run_prompt("Edit and notify sibling", None, &mut |ev| {
+            if let EngineEvent::ToolEnd {
+                call_id,
+                ok,
+                output,
+                ..
+            } = ev
+            {
+                outcomes.insert(call_id, (ok, output));
+            }
+        })
+        .unwrap();
+
+    assert_eq!(sum.status, "success");
+    let (w_ok, w_out) = outcomes.get("w1").expect("w1 tool_end");
+    assert!(*w_ok, "expected write_file to succeed, got: {w_out}");
+    assert_eq!(
+        fs::read_to_string(proj.join("progress.txt")).unwrap(),
+        "updated\n"
+    );
+    let (_s_ok, s_out) = outcomes.get("s1").expect("s1 tool_end");
+    assert!(
+        !s_out.contains("Loop guard:"),
+        "expected wave 1 write_file to reset no_progress_hops before wave 2 sessions(send), got: {s_out}"
+    );
+    assert_eq!(engine.no_progress_hops(), 0);
+}
+
+#[test]
+fn plan_mode_settle_is_not_corrupted_by_queued_mid_turn_inbox() {
+    let dir = temp_dir("plan-mid-turn-settle");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "draft plan"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "plan settled cleanly"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-plan-mid".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-plan-mid".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: true,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-plan-mid".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(1_000),
+                fan_in_timeout_ms: Some(1_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+
+    let mid_turn_inbox = engine.mid_turn_inbox.clone();
+    let mut injected = false;
+    let sum = engine
+        .run_prompt("Draft a plan", None, &mut |ev| {
+            if matches!(ev, EngineEvent::TextDelta(_)) && !injected {
+                injected = true;
+                let msg =
+                    SessionInboxMessage::new(SessionInboxKind::SessionMessage, "extra constraint");
+                assert!(mid_turn_inbox.push_batch(vec![msg]).is_empty());
+            }
+        })
+        .unwrap();
+
+    assert!(injected);
+    assert_eq!(sum.status, "success");
+    assert_eq!(sum.final_text, "draft plan");
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        !mid_turn_inbox.is_empty(),
+        "expected mid-turn inbox message to stay queued during plan_mode settle"
+    );
+}
+
+#[test]
+fn no_quiet_wins_recovery_is_not_cancelled_by_mid_turn_inbox() {
+    let dir = temp_dir("nqw-mid-turn");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "w1",
+                    "name": "write_file",
+                    "input": {"path": "out.txt", "content": "hello\n"}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "done without checking"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "b1",
+                    "name": "bash",
+                    "input": {"command": "test -f out.txt"}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "verified"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-nqw-mid".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-nqw-mid".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-nqw-mid".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(1_000),
+                fan_in_timeout_ms: Some(1_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+
+    let mid_turn_inbox = engine.mid_turn_inbox.clone();
+    let mut saw_nqw_recovery = false;
+    let sum = engine
+        .run_prompt("Write out.txt", None, &mut |ev| {
+            if let EngineEvent::StallRecovery(msg) = ev
+                && msg.contains("Unverified file edits")
+                && !saw_nqw_recovery
+            {
+                saw_nqw_recovery = true;
+                let note = SessionInboxMessage::new(SessionInboxKind::BoardNote, "also check auth");
+                assert!(mid_turn_inbox.push_batch(vec![note]).is_empty());
+            }
+        })
+        .unwrap();
+
+    assert!(saw_nqw_recovery, "expected NoQuietWins recovery trigger");
+    assert_eq!(sum.status, "success");
+    assert_eq!(sum.final_text, "verified");
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert!(
+        reqs.iter().any(|r| r.contains("also check auth")),
+        "expected mid-turn inbox message to be delivered without cancelling recovery"
+    );
+}
+
+#[test]
+fn human_steering_resets_no_progress_hops_to_zero() {
+    let dir = temp_dir("steer-hop-reset");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+    fs::write(proj.join("a.txt"), "alpha\n").unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "r1",
+                    "name": "read_file",
+                    "input": {"path": "a.txt"}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({"type": "text", "text": "steered"})],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            },
+        ])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-steer-hop".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-steer-hop".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-steer-hop".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(1_000),
+                fan_in_timeout_ms: Some(1_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+
+    engine.set_no_progress_hops(3);
+    assert_eq!(engine.no_progress_hops(), 3);
+
+    let steering = engine.steering.clone();
+    let mut steered = false;
+    let sum = engine
+        .run_prompt("Read a.txt", None, &mut |ev| {
+            if matches!(ev, EngineEvent::ToolStart { .. }) && !steered {
+                steered = true;
+                steering.push_shared("change direction".into()).unwrap();
+            }
+        })
+        .unwrap();
+
+    assert!(steered);
+    assert_eq!(sum.status, "success");
+    assert_eq!(sum.final_text, "steered");
+    assert_eq!(engine.no_progress_hops(), 0);
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[1].contains("change direction"),
+        "expected human steering prompt in next turn, got: {}",
+        reqs[1]
+    );
 }

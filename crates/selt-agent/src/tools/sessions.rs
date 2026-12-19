@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
-use selt_shared::session_inbox::{MAX_SESSION_INBOX_BODY_CHARS, MAX_SESSION_MSG_HOPS};
+use selt_shared::session_inbox::{MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS};
 use selt_shared::session_meta::{
     derive_session_name_from_prompt, read_first_user_prompt_from_bundle, read_session_meta,
 };
@@ -109,12 +109,26 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    props.insert(
+        "topic".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "broadcast".to_string(),
+        ToolSchema {
+            kind: SchemaType::Boolean,
+            ..Default::default()
+        },
+    );
 
     BuiltinToolDef {
         name: SESSIONS_TOOL_NAME,
         wire_definition: json!({
             "name": SESSIONS_TOOL_NAME,
-            "description": "List, search, read, or message live Selt sessions in this project (list/search/read are /plan-safe; send messages another live session in this project).",
+            "description": "List, search, read, message live Selt sessions, or read/post shared Plan Board notes/contracts in this project (list/search/read/board_read are /plan-safe; send/board_post coordinate live sessions; board_post upserts named topics case-insensitively and appends 'general').",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -122,7 +136,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "search", "read", "send"]
+                        "enum": ["list", "search", "read", "send", "board_read", "board_post"]
                     },
                     "session_id": {
                         "type": "string",
@@ -137,7 +151,15 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                     "message": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Message text to deliver to the target live session (send)."
+                        "description": "Message text to deliver to the target live session (send) or note body for board_post."
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "Optional short contract/note key for board_post (e.g. 'contract:POST /api/signup'; default 'general'). Named topics upsert case-insensitively; 'general' appends."
+                    },
+                    "broadcast": {
+                        "type": "boolean",
+                        "description": "Broadcast board_post note to active sibling sessions in this project (default true)."
                     },
                     "notify_on_done": {
                         "type": "boolean",
@@ -638,6 +660,10 @@ fn load_messages_fallback(segments: &[PathBuf]) -> Vec<ReplayMessage> {
 
 const LIVE_LIST_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const PLAN_BOARD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const PLAN_BOARD_POST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_BOARD_POST_CHARS: usize = 4_000;
+const MAX_BOARD_TOPIC_CHARS: usize = 80;
 
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
@@ -693,14 +719,32 @@ fn run_sessions_with_options(
         .unwrap_or("")
         .trim();
 
-    if action == "send" {
-        return run_sessions_send(
-            ctx,
-            input,
-            cli_target,
-            current_hop,
-            non_empty_env("SELT_TERMINAL_ID").as_deref(),
-        );
+    match action {
+        "send" => {
+            return run_sessions_send(
+                ctx,
+                input,
+                cli_target,
+                current_hop,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        "board_read" => {
+            return run_sessions_board_read(
+                cli_target,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        "board_post" => {
+            return run_sessions_board_post(
+                ctx,
+                input,
+                cli_target,
+                current_hop,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        _ => {}
     }
 
     let Some(root) = ctx.sessions_root.as_deref() else {
@@ -763,7 +807,10 @@ fn run_sessions_with_options(
                     "live": true,
                     "terminal_id": entry.get("terminalId").and_then(Value::as_str),
                     "busy": entry.get("busy").and_then(Value::as_bool),
-                    "handoff_parent_terminal_id": entry.get("handoffParentTerminalId").and_then(Value::as_str),
+                    "handoff_parent_terminal_id": entry
+                        .get("parentTerminalId")
+                        .or_else(|| entry.get("handoffParentTerminalId"))
+                        .and_then(Value::as_str),
                 });
                 if let Some(obj) = item.as_object_mut()
                     && let Some(m) = entry.get("model").and_then(Value::as_str)
@@ -804,8 +851,10 @@ fn run_sessions_with_options(
                     if let Some(busy) = live.get("busy").and_then(Value::as_bool) {
                         obj.insert("busy".into(), json!(busy));
                     }
-                    if let Some(parent_tid) =
-                        live.get("handoffParentTerminalId").and_then(Value::as_str)
+                    if let Some(parent_tid) = live
+                        .get("parentTerminalId")
+                        .or_else(|| live.get("handoffParentTerminalId"))
+                        .and_then(Value::as_str)
                     {
                         obj.insert("handoff_parent_terminal_id".into(), json!(parent_tid));
                     }
@@ -1017,7 +1066,7 @@ fn run_sessions_with_options(
             ToolExecResult::ok(bound_utf8(&body, MAX_OUTPUT_BYTES))
         }
         other => ToolExecResult::refused(format!(
-            "error: unsupported sessions action '{other}' (expected list, search, read, or send)"
+            "error: unsupported sessions action '{other}' (expected list, search, read, send, board_read, or board_post)"
         )),
     }
 }
@@ -1096,9 +1145,9 @@ fn run_sessions_send(
     }
 
     let next_hop = current_hop.saturating_add(1);
-    if next_hop > MAX_SESSION_MSG_HOPS {
+    if next_hop > MAX_NO_PROGRESS_HOPS {
         return ToolExecResult::refused(format!(
-            "error: inter-session message hop limit ({MAX_SESSION_MSG_HOPS}) reached; wait for user input"
+            "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits. Do not send pure acknowledgments; proceed with your own edits or summarize status for the user."
         ));
     }
 
@@ -1148,6 +1197,216 @@ fn run_sessions_send(
                 .error
                 .or(resp.message)
                 .unwrap_or_else(|| format!("sessions send failed (exit {})", resp.exit_code));
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn bound_board_read_json(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(raw) else {
+        return bound_utf8(raw, max_bytes);
+    };
+    let in_data = if val.get("notes").and_then(Value::as_array).is_some() {
+        false
+    } else if val
+        .get("data")
+        .and_then(|d| d.get("notes"))
+        .and_then(Value::as_array)
+        .is_some()
+    {
+        true
+    } else {
+        return bound_utf8(raw, max_bytes);
+    };
+
+    loop {
+        let serialized = serde_json::to_string(&val).unwrap_or_default();
+        if serialized.len() <= max_bytes {
+            return serialized;
+        }
+        let obj = if in_data {
+            val.get_mut("data").and_then(Value::as_object_mut)
+        } else {
+            val.as_object_mut()
+        };
+        let Some(obj) = obj else {
+            break;
+        };
+        let Some(notes) = obj.get_mut("notes").and_then(Value::as_array_mut) else {
+            break;
+        };
+        if notes.is_empty() {
+            break;
+        }
+        notes.remove(0);
+        obj.insert("truncatedNotes".into(), json!(true));
+    }
+
+    let final_str = serde_json::to_string(&val).unwrap_or_default();
+    if final_str.len() <= max_bytes {
+        final_str
+    } else {
+        bound_utf8(&final_str, max_bytes)
+    }
+}
+
+fn run_sessions_board_read(
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions board_read requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+
+    let mut cmd = json!({ "type": "plan_board_read" });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(tid) = env_tid {
+            obj.insert("terminalId".into(), json!(tid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+
+    match send_cli_request(&target, &cmd, PLAN_BOARD_READ_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let body = resp
+                .data
+                .as_ref()
+                .map(|d| serde_json::to_string(d).unwrap_or_default())
+                .unwrap_or_else(|| "{}".to_string());
+            ToolExecResult::ok(bound_board_read_json(&body, MAX_OUTPUT_BYTES))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("sessions board_read failed (exit {})", resp.exit_code));
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn run_sessions_board_post(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    current_hop: u8,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions board_post is disabled in worldline candidates",
+        );
+    }
+
+    let message = input
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if message.is_empty() {
+        return ToolExecResult::refused("error: sessions board_post requires non-empty message");
+    }
+    if message.contains('\0') {
+        return ToolExecResult::refused(
+            "error: sessions board_post message must not contain NUL bytes",
+        );
+    }
+    if message.chars().count() > MAX_BOARD_POST_CHARS {
+        return ToolExecResult::refused(format!(
+            "error: sessions board_post message exceeds {MAX_BOARD_POST_CHARS} chars"
+        ));
+    }
+
+    let topic = match input.get("topic").and_then(Value::as_str) {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return ToolExecResult::refused(
+                    "error: sessions board_post topic must not contain NUL bytes",
+                );
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_BOARD_TOPIC_CHARS {
+                return ToolExecResult::refused(format!(
+                    "error: sessions board_post topic exceeds {MAX_BOARD_TOPIC_CHARS} chars"
+                ));
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+
+    let broadcast = input
+        .get("broadcast")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let hop_to_send = if broadcast {
+        let next_hop = current_hop.saturating_add(1);
+        if next_hop > MAX_NO_PROGRESS_HOPS {
+            return ToolExecResult::refused(format!(
+                "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits. Do not send pure acknowledgments; proceed with your own edits or summarize status for the user."
+            ));
+        }
+        next_hop
+    } else {
+        0
+    };
+
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions board_post requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+
+    let mut cmd = json!({
+        "type": "plan_board_post",
+        "message": message,
+        "broadcast": broadcast,
+        "hop": hop_to_send,
+    });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(t) = topic {
+            obj.insert("topic".into(), json!(t));
+        }
+        if let Some(src_tid) = env_tid {
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(src_sid) = &ctx.current_session_id {
+            obj.insert("sourceSessionId".into(), json!(src_sid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+
+    match send_cli_request(&target, &cmd, PLAN_BOARD_POST_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "Posted note to Plan Board".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("sessions board_post failed (exit {})", resp.exit_code));
             ToolExecResult::err(format!("error: {err}"))
         }
         Err(err) => ToolExecResult::err(format!("error: {err}")),
@@ -1445,11 +1704,11 @@ mod tests {
             &ctx,
             &json!({ "action": "send", "session_id": "core-other", "message": "ping" }),
             None,
-            MAX_SESSION_MSG_HOPS,
+            MAX_NO_PROGRESS_HOPS,
             Some("term-1"),
         );
         assert!(hop_cap.is_error && !hop_cap.executed);
-        assert!(hop_cap.content.contains("hop limit"));
+        assert!(hop_cap.content.contains("Loop guard:"));
 
         // Missing socket error (even when sessions_root is None)
         let no_sock = run_sessions_with_options(
@@ -1571,13 +1830,13 @@ mod tests {
                             "terminalId": "term-5",
                             "title": "Fresh tab",
                             "busy": true,
-                            "handoffParentTerminalId": "term-1"
+                            "parentTerminalId": "term-1"
                         },
                         {
                             "sessionId": "core-disk",
                             "terminalId": "term-2",
                             "busy": false,
-                            "handoffParentTerminalId": "term-1"
+                            "parentTerminalId": "term-1"
                         }
                     ]
                 }
@@ -1614,5 +1873,328 @@ mod tests {
         assert_eq!(arr[1]["handoff_parent_terminal_id"], "term-1");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sessions_board_validates_worldline_message_topic_hop_and_socket() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-board-val-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut ctx = test_ctx(root.clone(), Some("core-self"));
+        ctx.sessions_root = None;
+
+        // board_read requires desktop socket
+        let read_no_sock =
+            run_sessions_with_options(&ctx, &json!({ "action": "board_read" }), None, 0);
+        assert!(read_no_sock.is_error);
+        assert!(
+            read_no_sock
+                .content
+                .contains("SELT_CLI_SOCK is unavailable")
+        );
+
+        // board_post disabled in worldline candidates
+        let mut wl_ctx = ctx.clone();
+        wl_ctx.worldline_candidate = true;
+        let wl = run_sessions_board_post(
+            &wl_ctx,
+            &json!({ "action": "board_post", "message": "contract note" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(wl.is_error && !wl.executed);
+        assert!(wl.content.contains("worldline"));
+
+        // Empty, NUL, oversized message
+        let empty = run_sessions_board_post(
+            &ctx,
+            &json!({ "action": "board_post", "message": "   " }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(empty.is_error && !empty.executed);
+        assert!(empty.content.contains("non-empty message"));
+
+        let nul_msg = run_sessions_board_post(
+            &ctx,
+            &json!({ "action": "board_post", "message": "a\0b" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(nul_msg.is_error && !nul_msg.executed);
+        assert!(nul_msg.content.contains("NUL"));
+
+        let big_msg = run_sessions_board_post(
+            &ctx,
+            &json!({
+                "action": "board_post",
+                "message": "x".repeat(MAX_BOARD_POST_CHARS + 1)
+            }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(big_msg.is_error && !big_msg.executed);
+        assert!(big_msg.content.contains("exceeds"));
+
+        // NUL and oversized topic
+        let nul_topic = run_sessions_board_post(
+            &ctx,
+            &json!({ "action": "board_post", "message": "ok", "topic": "bad\0topic" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(nul_topic.is_error && !nul_topic.executed);
+        assert!(nul_topic.content.contains("NUL"));
+
+        let big_topic = run_sessions_board_post(
+            &ctx,
+            &json!({
+                "action": "board_post",
+                "message": "ok",
+                "topic": "t".repeat(MAX_BOARD_TOPIC_CHARS + 1)
+            }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(big_topic.is_error && !big_topic.executed);
+        assert!(big_topic.content.contains("exceeds"));
+
+        // Hop cap refusal
+        let hop_cap = run_sessions_board_post(
+            &ctx,
+            &json!({ "action": "board_post", "message": "ok" }),
+            None,
+            MAX_NO_PROGRESS_HOPS,
+            Some("term-1"),
+        );
+        assert!(hop_cap.is_error && !hop_cap.executed);
+        assert!(hop_cap.content.contains("Loop guard:"));
+
+        // Missing socket error (even when sessions_root is None)
+        let post_no_sock = run_sessions_with_options(
+            &ctx,
+            &json!({ "action": "board_post", "message": "ok" }),
+            None,
+            0,
+        );
+        assert!(post_no_sock.is_error);
+        assert!(
+            post_no_sock
+                .content
+                .contains("SELT_CLI_SOCK is unavailable")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_board_round_trips_over_unix_socket() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-board-ipc-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut ctx = test_ctx(root.clone(), Some("core-origin"));
+        ctx.sessions_root = None;
+
+        // 1. plan_board_read
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_read = std::path::PathBuf::from(format!("/tmp/selt-br-{short_id}.sock"));
+        let _ = std::fs::remove_file(&sock_read);
+        let listener_read = UnixListener::bind(&sock_read).unwrap();
+
+        let server_read = std::thread::spawn(move || {
+            let (mut stream, _) = listener_read.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "data": {
+                    "notes": [{ "topic": "contract:POST /api/signup", "message": "returns 201" }]
+                }
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let target_read = CliDiscoveryTarget {
+            socket_path: sock_read.clone(),
+            token: "tok-br-1".into(),
+        };
+        let res_read = run_sessions_board_read(Some(target_read), Some("term-3"));
+        assert!(
+            !res_read.is_error,
+            "board_read failed: {}",
+            res_read.content
+        );
+        let req_read = server_read.join().unwrap();
+        let _ = std::fs::remove_file(&sock_read);
+        assert_eq!(req_read["token"], "tok-br-1");
+        assert_eq!(req_read["command"]["type"], "plan_board_read");
+        assert_eq!(req_read["command"]["terminalId"], "term-3");
+        let parsed_read: Value = serde_json::from_str(&res_read.content).unwrap();
+        assert_eq!(
+            parsed_read["notes"][0]["topic"],
+            "contract:POST /api/signup"
+        );
+
+        // 2. plan_board_post
+        let short_id2 = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_post = std::path::PathBuf::from(format!("/tmp/selt-bp-{short_id2}.sock"));
+        let _ = std::fs::remove_file(&sock_post);
+        let listener_post = UnixListener::bind(&sock_post).unwrap();
+
+        let server_post = std::thread::spawn(move || {
+            let (mut stream, _) = listener_post.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "message": "Posted note to Plan Board",
+                "data": { "topic": "contract:POST /api/signup", "notified": 2 }
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let target_post = CliDiscoveryTarget {
+            socket_path: sock_post.clone(),
+            token: "tok-bp-1".into(),
+        };
+        let res_post = run_sessions_board_post(
+            &ctx,
+            &json!({
+                "action": "board_post",
+                "topic": "contract:POST /api/signup",
+                "message": "returns { id, email }",
+                "broadcast": false
+            }),
+            Some(target_post),
+            1,
+            Some("term-3"),
+        );
+        assert!(
+            !res_post.is_error,
+            "board_post failed: {}",
+            res_post.content
+        );
+        let req_post = server_post.join().unwrap();
+        let _ = std::fs::remove_file(&sock_post);
+        assert_eq!(req_post["token"], "tok-bp-1");
+        assert_eq!(req_post["command"]["type"], "plan_board_post");
+        assert_eq!(req_post["command"]["topic"], "contract:POST /api/signup");
+        assert_eq!(req_post["command"]["message"], "returns { id, email }");
+        assert_eq!(req_post["command"]["broadcast"], false);
+        assert_eq!(req_post["command"]["hop"], 0);
+        assert_eq!(req_post["command"]["sourceTerminalId"], "term-3");
+        assert_eq!(req_post["command"]["sourceSessionId"], "core-origin");
+        assert!(res_post.content.contains("Posted note to Plan Board"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_board_post_non_broadcast_skips_hop_guard_and_sends_zero() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-board-hop-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut ctx = test_ctx(root, Some("core-origin"));
+        ctx.sessions_root = None;
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_post = std::path::PathBuf::from(format!("/tmp/selt-bph-{short_id}.sock"));
+        let _ = std::fs::remove_file(&sock_post);
+        let listener_post = UnixListener::bind(&sock_post).unwrap();
+
+        let server_post = std::thread::spawn(move || {
+            let (mut stream, _) = listener_post.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "message": "Posted note to Plan Board",
+                "data": { "topic": "general", "notified": 0 }
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let target_post = CliDiscoveryTarget {
+            socket_path: sock_post.clone(),
+            token: "tok-bph-1".into(),
+        };
+        let res_post = run_sessions_board_post(
+            &ctx,
+            &json!({
+                "action": "board_post",
+                "topic": "",
+                "message": "record final note",
+                "broadcast": false
+            }),
+            Some(target_post),
+            MAX_NO_PROGRESS_HOPS,
+            Some("term-3"),
+        );
+        assert!(
+            !res_post.is_error,
+            "non-broadcast board_post failed: {}",
+            res_post.content
+        );
+        let req_post = server_post.join().unwrap();
+        let _ = std::fs::remove_file(&sock_post);
+        assert_eq!(req_post["command"]["type"], "plan_board_post");
+        assert_eq!(req_post["command"]["broadcast"], false);
+        assert_eq!(req_post["command"]["hop"], 0);
+        assert!(req_post["command"].get("topic").is_none());
+    }
+
+    #[test]
+    fn board_read_json_truncation_drops_oldest_and_preserves_newest() {
+        let notes: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({
+                    "topic": format!("topic-{i}"),
+                    "message": format!("note-{i}-{}", "x".repeat(3_000)),
+                })
+            })
+            .collect();
+        let payload = json!({ "notes": notes });
+        let raw = serde_json::to_string(&payload).unwrap();
+        assert!(raw.len() > MAX_OUTPUT_BYTES);
+
+        let bounded = bound_board_read_json(&raw, MAX_OUTPUT_BYTES);
+        assert!(bounded.len() <= MAX_OUTPUT_BYTES);
+        let parsed: Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(parsed["truncatedNotes"], true);
+        let kept = parsed["notes"].as_array().unwrap();
+        assert!(!kept.is_empty());
+        assert_eq!(kept.last().unwrap()["topic"], "topic-11");
+        assert_ne!(kept.first().unwrap()["topic"], "topic-0");
     }
 }

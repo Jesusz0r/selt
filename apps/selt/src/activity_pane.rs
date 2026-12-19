@@ -6,6 +6,7 @@ use rune::{Color, Cursor, El, ScrollSpec, col, el, row, text};
 use selt_runtime::plan_board::PlanTaskState;
 use selt_runtime::timeline::ReviewFileStatus;
 use selt_runtime::verify::VerifyState;
+use selt_terminal::state::TerminalTabKind;
 
 use crate::app::AppState;
 use crate::review_panel::{ButtonStyle, action_pill};
@@ -210,6 +211,31 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
     let mod_count = files.len();
     let verify_info = state.verify.info_for(&tid);
     let has_verify = verify_info.state != VerifyState::Untested;
+    let active_proj = state.active_project_key();
+    let project_notes = state
+        .plan_board_ui
+        .board_notes
+        .iter()
+        .filter(|n| n.project_key == active_proj)
+        .count();
+    let live_sessions = state
+        .terminals
+        .tabs
+        .iter()
+        .filter(|t| {
+            t.project_key == active_proj
+                && t.exited_code.is_none()
+                && matches!(
+                    t.kind,
+                    TerminalTabKind::Agent { .. } | TerminalTabKind::ExternalCli { .. }
+                )
+        })
+        .count();
+    let has_board_sessions = state
+        .plan_board_ui
+        .board_sessions
+        .iter()
+        .any(|s| s.project_key == active_proj);
     let plan_total = state.plan_board_ui.tasks.len();
     let plan_done = state
         .plan_board_ui
@@ -233,7 +259,10 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         || has_verify
         || plan_total > 0
         || wl_count > 0
-        || pending_approvals > 0;
+        || pending_approvals > 0
+        || project_notes > 0
+        || live_sessions > 1
+        || has_board_sessions;
     let body_open = state.activity_ui.expanded.unwrap_or(has_activity);
 
     let active = state.activity_ui.tab;
@@ -242,10 +271,56 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
     } else {
         "Checks".to_string()
     };
-    let plan_label = if plan_total > 0 {
-        format!("Plan ({plan_done}/{plan_total})")
-    } else {
-        "Plan".to_string()
+    let plan_label = {
+        let mut parts = Vec::new();
+        if plan_total > 0 {
+            parts.push(format!("({plan_done}/{plan_total})"));
+        }
+        if live_sessions > 1 {
+            parts.push(format!("{live_sessions} live"));
+        }
+        if project_notes > 0 {
+            parts.push(format!(
+                "{project_notes} note{}",
+                if project_notes == 1 { "" } else { "s" }
+            ));
+        }
+        if parts.is_empty() {
+            "Plan".to_string()
+        } else if plan_total > 0 {
+            if parts.len() > 1 {
+                format!("Plan {} · {}", parts[0], parts[1..].join(" · "))
+            } else {
+                format!("Plan {}", parts[0])
+            }
+        } else {
+            format!("Plan · {}", parts.join(" · "))
+        }
+    };
+    let plan_summary = {
+        let mut parts = Vec::new();
+        if plan_total > 0 {
+            parts.push(format!("tasks: {plan_done}/{plan_total} done"));
+        }
+        if live_sessions > 0 || has_board_sessions {
+            parts.push(format!(
+                "{live_sessions} session{}",
+                if live_sessions == 1 { "" } else { "s" }
+            ));
+        }
+        if project_notes > 0 {
+            parts.push(format!(
+                "{project_notes} note{}",
+                if project_notes == 1 { "" } else { "s" }
+            ));
+        }
+        if parts.is_empty() {
+            "Plan tasks: 0/0 done".to_string()
+        } else if plan_total > 0 {
+            format!("Plan {}", parts.join(" · "))
+        } else {
+            format!("Plan · {}", parts.join(" · "))
+        }
     };
     let wl_label = if wl_count > 0 {
         format!("Worldlines ({wl_count})")
@@ -402,7 +477,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             .fill(p.bg_panel)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
             .child(
-                text(format!("Plan tasks: {plan_done}/{plan_total} done"))
+                text(plan_summary)
                     .font(TextStyle::new(11.5, 500.0).mono())
                     .color(p.text_dim)
                     .grow(1.0)

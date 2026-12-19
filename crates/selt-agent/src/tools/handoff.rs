@@ -96,7 +96,7 @@ pub fn handoff_tool_definition() -> BuiltinToolDef {
         name: HANDOFF_TOOL_NAME,
         wire_definition: json!({
             "name": HANDOFF_TOOL_NAME,
-            "description": "Open a new interactive Selt terminal tab and hand off work to a fresh native Selt agent or external CLI (claude, codex, grok, gemini/agy, muse). By default (notify_parent=true), the child notifies this session automatically with its summary on completion. Pass focus=false when opening multiple parallel tabs, and use sessions(action=\"send\") to message live tabs. Use spawn_subagent for silent background subtasks.",
+            "description": "Open a new interactive Selt terminal tab and hand off work to a fresh native Selt agent or external CLI (claude, codex, grok, gemini/agy, muse). By default (notify_parent=true), the child notifies this session automatically with its summary on completion. Pass focus=false when opening multiple parallel tabs, use sessions(action=\"send\") to message live tabs, and use sessions(action=\"board_read\"|\"board_post\") to share contracts/notes on the Plan Board. Use spawn_subagent for silent background subtasks.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -389,12 +389,12 @@ fn run_handoff_with_target(
     {
         if req.notify_parent {
             format!(
-                "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\", session_id=\"{sid}\") for earlier context or sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") to message the parent. Your final response will automatically be reported back to session {sid} when you finish.]",
+                "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\"|\"send\", session_id=\"{sid}\") to coordinate with the parent, or sessions(action=\"board_read\"|\"board_post\") to share contracts/notes with sibling sessions on the Plan Board. Your final response will automatically be reported back to session {sid} when you finish.]",
                 req.prompt
             )
         } else {
             format!(
-                "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\", session_id=\"{sid}\") for earlier context or sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") to message it.]",
+                "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\", session_id=\"{sid}\") for earlier context, sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") to message it, or sessions(action=\"board_read\"|\"board_post\") to share contracts/notes with sibling sessions on the Plan Board.]",
                 req.prompt
             )
         }
@@ -672,8 +672,11 @@ mod tests {
         let sent_prompt = received["command"]["prompt"].as_str().unwrap();
         assert!(sent_prompt.contains("Finish writing unit tests for auth.rs"));
         assert!(sent_prompt.contains("core-origin-42"));
-        assert!(sent_prompt.contains("sessions(action=\"read\""));
-        assert!(sent_prompt.contains("sessions(action=\"send\""));
+        assert!(
+            sent_prompt
+                .contains("sessions(action=\"read\"|\"send\", session_id=\"core-origin-42\")")
+        );
+        assert!(sent_prompt.contains("sessions(action=\"board_read\"|\"board_post\")"));
         assert!(sent_prompt.contains("automatically be reported back to session core-origin-42"));
         assert!(
             res.content

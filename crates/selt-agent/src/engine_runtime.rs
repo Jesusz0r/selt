@@ -646,35 +646,38 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     exec_results[entry.index] = Some(ToolExecResult::refused(err));
                     continue;
                 }
-                if name == "sessions"
-                    && input_obj
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        == Some("send")
-                {
+                let sessions_mut_action = (name == "sessions")
+                    .then(|| {
+                        input_obj
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                    })
+                    .flatten()
+                    .filter(|act| matches!(*act, "send" | "board_post"));
+                if let Some(act) = sessions_mut_action {
                     if self.config.plan_mode {
-                        exec_results[entry.index] = Some(ToolExecResult::refused(
-                            "error: /plan mode permits read-only tools only; 'sessions' send was refused",
-                        ));
+                        exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                            "error: /plan mode permits read-only tools only; 'sessions' {act} was refused"
+                        )));
                         continue;
                     }
                     if self.config.read_only {
-                        exec_results[entry.index] = Some(ToolExecResult::refused(
-                            "error: read-only mode refuses 'sessions' send",
-                        ));
+                        exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                            "error: read-only mode refuses 'sessions' {act}"
+                        )));
                         continue;
                     }
                     if self.config.worldline_candidate {
-                        exec_results[entry.index] = Some(ToolExecResult::refused(
-                            "error: sessions send is disabled in worldline candidates",
-                        ));
+                        exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                            "error: sessions {act} is disabled in worldline candidates"
+                        )));
                         continue;
                     }
                     if self.config.subagent.depth >= crate::subagents::MAX_SUBAGENT_DEPTH {
-                        exec_results[entry.index] = Some(ToolExecResult::refused(
-                            "error: sessions send is not available in background subagents",
-                        ));
+                        exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                            "error: sessions {act} is not available in background subagents"
+                        )));
                         continue;
                     }
                     runnable_session_sends.push((entry.index, input_obj));
@@ -745,6 +748,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 });
             }
 
+            let edit_indices: Vec<usize> = runnable_builtins
+                .iter()
+                .filter(|(_, name, _)| matches!(name.as_str(), "edit" | "edit_file" | "write_file"))
+                .map(|(idx, _, _)| *idx)
+                .collect();
             if runnable_builtins.len() > 1 {
                 let batch = run_builtin_batch(&tool_ctx, &runnable_builtins);
                 for (idx, res) in batch {
@@ -756,6 +764,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     ui_halted = true;
                 }
                 exec_results[idx] = Some(res);
+            }
+            if edit_indices.iter().any(|&idx| {
+                exec_results[idx]
+                    .as_ref()
+                    .is_some_and(|r| r.executed && !r.is_error)
+            }) {
+                self.no_progress_hops = 0;
             }
 
             for (idx, name, inp) in runnable_mcp {
@@ -797,8 +812,25 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 let res = crate::tools::sessions::run_sessions_with_hop(
                     &tool_ctx,
                     &inp,
-                    self.session_message_hop,
+                    self.no_progress_hops,
                 );
+                if !res.is_error {
+                    let action = inp.get("action").and_then(Value::as_str).map(str::trim);
+                    let counts_hop = match action {
+                        Some("send") => true,
+                        Some("board_post") => inp
+                            .get("broadcast")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        _ => false,
+                    };
+                    if counts_hop {
+                        self.no_progress_hops = self
+                            .no_progress_hops
+                            .saturating_add(1)
+                            .min(selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS);
+                    }
+                }
                 exec_results[idx] = Some(res);
             }
 
