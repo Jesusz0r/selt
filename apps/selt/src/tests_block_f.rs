@@ -1857,8 +1857,8 @@ fn new_note_input_focus_edit_command_and_blur_on_pane_switch() {
         s.dispatch_edit_command("select-all", tx);
     });
     assert_eq!(
-        rt.state.plan_board_ui.new_note_input.selection_range(),
-        (0, "contract: v2".len())
+        rt.state.plan_board_ui.new_note_input.selected(),
+        "contract: v2"
     );
 
     rt.state.set_right_pane(RightPane::Editor);

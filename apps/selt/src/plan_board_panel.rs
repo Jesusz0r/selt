@@ -1062,17 +1062,21 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         let (preview, is_truncated) = if is_expanded {
             (cleaned_body, false)
         } else {
-            let lines: Vec<&str> = cleaned_body.lines().collect();
-            let limited_lines = if lines.len() > 4 {
-                lines[..4].join("\n")
-            } else {
-                cleaned_body
+            let (line_count, limited_lines) = {
+                let lines: Vec<&str> = cleaned_body.lines().collect();
+                let count = lines.len();
+                let joined = if count > 4 {
+                    Some(lines[..4].join("\n"))
+                } else {
+                    None
+                };
+                (count, joined.unwrap_or(cleaned_body))
             };
             if limited_lines.chars().count() > 240 {
                 let mut truncated: String = limited_lines.chars().take(239).collect();
                 truncated.push('…');
                 (truncated, true)
-            } else if lines.len() > 4 {
+            } else if line_count > 4 {
                 let mut truncated = limited_lines;
                 truncated.push('…');
                 (truncated, true)

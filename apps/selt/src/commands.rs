@@ -801,7 +801,7 @@ impl AppState {
         let settings_tab = self.settings_tab;
         let mcp_sub = self.mcp_ui.sub_tab;
         let mcp_stdio = self.mcp_ui.custom_stdio;
-        let modal_inputs: [(bool, &mut TextEdit); 25] = [
+        let modal_inputs: [(bool, &mut TextEdit); 26] = [
             (self.palette.open, &mut self.palette.query),
             (explorer_open, &mut self.explorer_filter),
             (
