@@ -284,10 +284,12 @@ impl AppState {
             data_dir.clone(),
         ));
         let app_update_state = app_updater.state();
-        let mut plan_board_ui = PlanBoardUiState::default();
-        plan_board_ui.board_notes_store = Some(selt_runtime::plan_board::BoardNotesStore::new(
-            data_dir.clone(),
-        ));
+        let plan_board_ui = PlanBoardUiState {
+            board_notes_store: Some(selt_runtime::plan_board::BoardNotesStore::new(
+                data_dir.clone(),
+            )),
+            ..Default::default()
+        };
         let mut state = Self {
             prefs,
             workspace,
