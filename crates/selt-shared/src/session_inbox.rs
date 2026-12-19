@@ -825,22 +825,28 @@ mod tests {
         let mut agent_board = SessionInboxMessage::new(SessionInboxKind::BoardNote, "agent note");
         agent_board.from_terminal_id = Some("term-2".to_string());
         agent_board.hop = MAX_NO_PROGRESS_HOPS;
-        assert_eq!(apply_inbox_batch_hop(0, &[agent_board.clone()]), 1);
         assert_eq!(
-            apply_inbox_batch_hop(MAX_NO_PROGRESS_HOPS, &[agent_board.clone()]),
+            apply_inbox_batch_hop(0, std::slice::from_ref(&agent_board)),
+            1
+        );
+        assert_eq!(
+            apply_inbox_batch_hop(MAX_NO_PROGRESS_HOPS, std::slice::from_ref(&agent_board)),
             MAX_NO_PROGRESS_HOPS
         );
 
         // Human BoardNote (hop == 0, from_terminal_id == None) resets hops to 0.
         let human_board = SessionInboxMessage::new(SessionInboxKind::BoardNote, "human note");
-        assert_eq!(apply_inbox_batch_hop(3, &[human_board.clone()]), 0);
+        assert_eq!(
+            apply_inbox_batch_hop(3, std::slice::from_ref(&human_board)),
+            0
+        );
 
         // SessionMessage takes max capped at MAX_NO_PROGRESS_HOPS.
         let mut dm_low = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "m-low");
         dm_low.hop = 1;
         let mut dm_high = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "m-high");
         dm_high.hop = MAX_NO_PROGRESS_HOPS + 2;
-        assert_eq!(apply_inbox_batch_hop(2, &[dm_low.clone()]), 2);
+        assert_eq!(apply_inbox_batch_hop(2, std::slice::from_ref(&dm_low)), 2);
         assert_eq!(apply_inbox_batch_hop(2, &[dm_high]), MAX_NO_PROGRESS_HOPS);
 
         // Ordering within a batch is preserved.

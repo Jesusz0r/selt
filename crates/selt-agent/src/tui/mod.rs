@@ -29,6 +29,7 @@ use crate::auth::{AuthStore, default_auth_path};
 use crate::catalog::{
     format_model_banner, load_authenticated_catalogs, load_provider_models, parse_model_switch,
 };
+use crate::engine::EngineEvent;
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
 use crate::models::{EffortLevel, fallback_context_window};
 use crate::permissions::{PermissionDecision, bash_command_prefix, evaluate_bash_permission};
