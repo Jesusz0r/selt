@@ -468,17 +468,11 @@ impl BrowserEngineProcess {
             return "Web Preview browser engine exited unexpectedly".to_string();
         }
         let mut joined = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
-        if joined.chars().count() > SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS {
-            let mut cut = 0usize;
-            for (idx, _) in joined
-                .char_indices()
-                .take(SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS)
-            {
-                cut = idx;
-            }
-            if cut > 0 {
-                joined.truncate(cut);
-            }
+        if let Some((cut, _)) = joined
+            .char_indices()
+            .nth(SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS)
+        {
+            joined.truncate(cut);
         }
         format!("Web Preview browser engine exited unexpectedly ({joined})")
     }

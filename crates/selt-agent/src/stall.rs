@@ -94,11 +94,10 @@ impl StallMonitor {
                         Some("status" | "close")
                     )
             });
-            if self.failure_key.as_deref() == Some("preview:engine_stopped")
-                && only_preview_status_or_close
-            {
-                // Preserve the stopped-engine failure streak across benign status/close probes.
-            } else {
+            let preserve_preview_stopped = self.failure_key.as_deref()
+                == Some("preview:engine_stopped")
+                && only_preview_status_or_close;
+            if !preserve_preview_stopped {
                 // Note: mixed-result turns preserve failure streak unless no call failed, matching v0.1.80.
                 // If ALL calls succeeded cleanly and are non-empty, keep previous failure streak ONLY
                 // when mixed; pure all-success turn with zero errors clears failure key.
@@ -272,6 +271,10 @@ fn first_meaningful_line(text: &str) -> &str {
         .unwrap_or("")
 }
 
+fn has_sidecar_crashed_flag(lower: &str) -> bool {
+    lower.contains("\"sidecarcrashed\":true") || lower.contains("\"sidecarcrashed\": true")
+}
+
 fn is_preview_engine_stopped_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("browser engine exited unexpectedly")
@@ -279,7 +282,7 @@ fn is_preview_engine_stopped_text(text: &str) -> bool {
         || lower.contains("browser engine is not running")
         || lower.contains("sidecar exited")
         || lower.contains("sidecar disconnected")
-        || lower.contains("\"sidecarcrashed\":true")
+        || has_sidecar_crashed_flag(&lower)
 }
 
 fn stall_failure_key(call: &ToolTurnCall) -> Option<String> {
@@ -290,7 +293,7 @@ fn stall_failure_key(call: &ToolTurnCall) -> Option<String> {
         return Some(format!("{}:contract:{contract}", call.name));
     }
     if call.name == "preview"
-        && (call.is_error || text.contains("\"sidecarCrashed\":true"))
+        && (call.is_error || has_sidecar_crashed_flag(&text.to_ascii_lowercase()))
         && is_preview_engine_stopped_text(&text)
     {
         return Some("preview:engine_stopped".to_string());

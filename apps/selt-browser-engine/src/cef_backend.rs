@@ -1364,6 +1364,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                 return false;
             };
             let mut unused_ctx: Option<RequestContext> = None;
+            let mut leftover_clears = Vec::new();
             let (switch, ack_idle) = if let Ok(mut s) = shared.lock() {
                 let target_url = if let Some(sess) = s.sessions.get(&preview_id) {
                     if sess.private == private {
@@ -1394,32 +1395,34 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                     } else {
                         None
                     };
-                    if private {
-                        s.private_contexts
-                            .insert(preview_id.clone(), new_ctx.clone());
-                    }
-                    let Some(sess) = s.sessions.get_mut(&preview_id) else {
+                    if let Some(sess) = s.sessions.get_mut(&preview_id) {
+                        sess.private = private;
+                        sess.browser_gen += 1;
+                        let next_gen = sess.browser_gen;
+                        let old_browser = sess.browser.take();
+                        sess.context = Some(new_ctx.clone());
+                        sess.reset_for_context_swap(target_url);
+                        let main_local = Arc::clone(&sess.main_is_localhost);
+                        if private {
+                            s.private_contexts
+                                .insert(preview_id.clone(), new_ctx.clone());
+                        }
+                        (
+                            Some((
+                                next_gen,
+                                main_local,
+                                new_ctx,
+                                old_browser,
+                                flush_ctx,
+                                drained_clears,
+                            )),
+                            false,
+                        )
+                    } else {
+                        leftover_clears = drained_clears;
                         unused_ctx = Some(new_ctx);
-                        return (None, false);
-                    };
-                    sess.private = private;
-                    sess.browser_gen += 1;
-                    let next_gen = sess.browser_gen;
-                    let old_browser = sess.browser.take();
-                    sess.context = Some(new_ctx.clone());
-                    sess.reset_for_context_swap(target_url);
-                    let main_local = Arc::clone(&sess.main_is_localhost);
-                    (
-                        Some((
-                            next_gen,
-                            main_local,
-                            new_ctx,
-                            old_browser,
-                            flush_ctx,
-                            drained_clears,
-                        )),
-                        false,
-                    )
+                        (None, false)
+                    }
                 } else {
                     unused_ctx = Some(new_ctx);
                     (None, s.sessions.contains_key(&preview_id))
@@ -1428,6 +1431,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                 unused_ctx = Some(new_ctx);
                 (None, false)
             };
+            drop(leftover_clears);
             drop(unused_ctx);
             if let Some((next_gen, main_local, new_ctx, old_browser, flush_ctx, drained_clears)) =
                 switch
@@ -1551,7 +1555,7 @@ fn handle_dom_action(
     }
 
     let Some(browser) = browser_for(shared, &preview_id) else {
-        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         let err = if guard.sessions.contains_key(&preview_id) {
             "Preview session is still initializing; retry after page loads"
         } else {
