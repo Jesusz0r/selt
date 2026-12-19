@@ -42,7 +42,7 @@ pub fn subagent_tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "spawn_subagent",
-            "description": "Spawn a background subagent for one independent subtask. Set read_only for research: only local reads and search are allowed; edits, bash, browsing, MCP, and nested spawn are refused. Resume preserves this restriction. One child is enough; spawn more in the same turn only when the work is actually parallel. The brief must be complete (goal, file paths, decisions, done-criteria): children start context-fresh. Returns a run id only after the host admits the child; a rejection is an error, not a run id. At most 4 runs at once; this tool cannot raise that cap. This run stays open while children are active. Use message_subagent to redirect a live run. Intermediate tool traces are not injected. When the child settles, the result is delivered into this session. Summarize that result and never poll the finished run. Siblings never share a subtask; pass paths to reserve them. Writes to a sibling claim are refused. Pass resume with a settled sibling run id to continue it: the child replays that run's session and treats the brief as a follow-up.",
+            "description": "Spawn a context-fresh background subagent for an independent subtask (max 4 concurrent; spawn multiple in one turn only for parallel work). Set read_only=true for local read/search only (preserved on resume). Pass a complete brief (goal, paths, decisions, done-criteria) and paths to reserve exclusive write claims (sibling writes refused). Returns run_id only if admitted; results auto-deliver when settled (never poll). Pass resume=<settled run_id> to continue it with a follow-up brief; use message_subagent to redirect a live run.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -59,7 +59,7 @@ pub fn subagent_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "message_subagent",
-            "description": "Push text into a live subagent (answers, redirects, cancellation reason). Success means the message was committed to a live run. Unknown, not-yet-admitted, or finished run ids are errors, not silent drops.",
+            "description": "Send a message (answer, redirect, cancel reason) to a live subagent run_id. Errors on unknown, unadmitted, or finished runs.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,

@@ -103,7 +103,7 @@ pub fn secret_tool_definition() -> BuiltinToolDef {
         name: SECRET_TOOL_NAME,
         wire_definition: json!({
             "name": SECRET_TOOL_NAME,
-            "description": "Blindly capture, store in Selt's RAM-only vault, and use ANY secret (API keys, auth tokens, passwords, webhook signing secrets, database URLs, PEM/private keys, OAuth client secrets, etc.) from ANY website, clipboard, or .env file WITHOUT ever reading its raw value into conversation context. Workflow: (1) Capture blindly with action='capture_preview' (from any Web Preview DOM selector), action='capture_clipboard' (immediately after clicking any page's Copy button — stores in RAM and clears the OS clipboard), or action='capture_env' (reads a variable from a project .env file directly into RAM). Do NOT call `preview get`, `read_file`, or screenshot a revealed secret. (2) Use the returned opaque handle ('sec_xxxxxxxx' or '{{secret:sec_xxxxxxxx}}') anywhere: action='fill_preview' (or `preview fill`/`type` with '{{secret:sec_...}}'), action='set_env' (upsert into any .env file, mode 0600), action='write_file' (write any file such as .npmrc, config.json, *.pem, *.toml with '{{secret:sec_...}}' tokens, mode 0600), action='replace_in_file' (replace a placeholder in any file with '{{secret:sec_...}}'), action='exec' (run any CLI/command with secrets injected as env vars and stdout/stderr scrubbed), action='save_provider_key' (save into Selt's auth.json), or action='copy_to_clipboard'.",
+            "description": "Blind RAM-only secret vault: capture and use secrets (API keys, tokens, passwords, DB URLs, PEMs) without reading raw values into context. Capture via capture_preview (DOM selector), capture_clipboard (after clicking Copy; clears clipboard), or capture_env (.env var)—never use preview get, read_file, or screenshot on revealed secrets. Use returned handle ('sec_xxxxxxxx' or '{{secret:sec_xxxxxxxx}}') with fill_preview (or preview fill/type), set_env (mode 0600), write_file/replace_in_file (mode 0600), exec (env-injected, scrubbed output), save_provider_key, or copy_to_clipboard.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -125,97 +125,96 @@ pub fn secret_tool_definition() -> BuiltinToolDef {
                             "copy_to_clipboard",
                             "delete",
                             "clear"
-                        ],
-                        "description": "Blind secret operation to perform."
+                        ]
                     },
                     "handle": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Opaque secret handle ('sec_xxxxxxxx' or '{{secret:sec_xxxxxxxx}}')."
+                        "description": "Opaque handle ('sec_...' or '{{secret:sec_...}}')."
                     },
                     "label": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Human-readable label for captured secret (e.g. 'API key', 'Database URL', 'Signing secret')."
+                        "description": "Short secret label."
                     },
                     "selector": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "CSS selector or snapshot @ref for capture_preview or fill_preview."
+                        "description": "CSS selector or @ref (capture/fill_preview)."
                     },
                     "property": {
                         "type": "string",
                         "enum": ["value", "text"],
-                        "description": "For capture_preview: DOM property to read (omit to auto-try input value then text)."
+                        "description": "DOM property for capture_preview (auto if omitted)."
                     },
                     "preview_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Optional Web Preview tab ID."
+                        "description": "Preview tab ID."
                     },
                     "expected_origin": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Optional origin check for preview operations."
+                        "description": "Origin guard for preview ops."
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["fill", "type"],
-                        "description": "For fill_preview: 'fill' (default) or 'type'."
+                        "description": "fill_preview mode (default 'fill')."
                     },
                     "clear_clipboard": {
                         "type": "boolean",
-                        "description": "For capture_clipboard: clear the system clipboard immediately after capturing (default true)."
+                        "description": "Clear clipboard after capture_clipboard (default true)."
                     },
                     "file": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Project-relative file path for set_env/capture_env (default '.env'), write_file, or replace_in_file."
+                        "description": "Project-relative path (default '.env' for *_env)."
                     },
                     "key": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For set_env / capture_env: environment variable name."
+                        "description": "Env var name (set_env/capture_env)."
                     },
                     "content": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For write_file: full file template containing one or more '{{secret:sec_xxxxxxxx}}' tokens."
+                        "description": "Full template with '{{secret:sec_...}}' tokens (write_file)."
                     },
                     "target": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For replace_in_file: exact placeholder string to replace inside 'file'."
+                        "description": "Exact placeholder to replace (replace_in_file)."
                     },
                     "replacement": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For replace_in_file: replacement text containing one or more '{{secret:sec_xxxxxxxx}}' tokens."
+                        "description": "Replacement with '{{secret:sec_...}}' tokens (replace_in_file)."
                     },
                     "replace_all": {
                         "type": "boolean",
-                        "description": "For replace_in_file: replace every occurrence of target (default false; fails if target matches more than once)."
+                        "description": "Replace all occurrences (default false; unique required)."
                     },
                     "provider": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For save_provider_key: Selt LLM provider id."
+                        "description": "Selt LLM provider id (save_provider_key)."
                     },
                     "command": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For exec: shell command to run with secrets injected as environment variables (reference them as $VAR_NAME)."
+                        "description": "Shell command referencing injected $VAR_NAME (exec)."
                     },
                     "env": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "For exec: map of ENV_VAR_NAME -> secret handle (e.g. {\"API_TOKEN\": \"sec_7f9a2b4c\"})."
+                        "description": "Map of ENV_VAR -> secret handle (exec)."
                     },
                     "timeout_s": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 300,
-                        "description": "For exec: command timeout in seconds (default 60, max 300)."
+                        "description": "Exec timeout seconds (default 60, max 300)."
                     }
                 }
             }

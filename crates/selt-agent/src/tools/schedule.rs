@@ -66,7 +66,7 @@ pub fn schedule_tool_definition() -> BuiltinToolDef {
         name: SCHEDULE_TOOL_NAME,
         wire_definition: json!({
             "name": SCHEDULE_TOOL_NAME,
-            "description": "Create, list, pause, resume, run now, or delete persistent scheduled tasks in Selt. Each scheduled task automatically opens a fresh background Selt agent tab in the project when its date/time or recurrence arrives and sends a notification. Supports one-shot date/time ('once' via run_at 'YYYY-MM-DD HH:MM' local time or in_minutes), repeating intervals ('interval' via every_minutes or '30m'/'2h'/'1d'), daily ('daily' via time 'HH:MM'), and weekday recurrences ('weekly' via weekdays 'mon,wed,fri'/'weekdays' + time 'HH:MM'). Call action='list' first if you need the exact current local date/time ('localNow') or existing task IDs.",
+            "description": "Manage persistent scheduled Selt tasks (opens a background agent tab + notifies on fire). Cadences for create: 'once' (run_at 'YYYY-MM-DD HH:MM'/'HH:MM' or in_minutes), 'interval' (every_minutes or '30m'/'2h'/'1d'), 'daily' (time 'HH:MM'), 'weekly' (weekdays + time). Call list first for localNow or existing IDs.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -74,74 +74,72 @@ pub fn schedule_tool_definition() -> BuiltinToolDef {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "create", "pause", "resume", "run_now", "delete"],
-                        "description": "Operation to perform."
+                        "enum": ["list", "create", "pause", "resume", "run_now", "delete"]
                     },
                     "id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Task ID (required for pause, resume, run_now, delete)."
+                        "description": "Task ID (pause/resume/run_now/delete)."
                     },
                     "title": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Short task title for create (optional, max 80 chars)."
+                        "description": "Optional short title (max 80 chars)."
                     },
                     "prompt": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Self-contained prompt the scheduled agent session will execute (required for create)."
+                        "description": "Self-contained task prompt (create)."
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["once", "interval", "daily", "weekly"],
-                        "description": "Schedule cadence for create."
+                        "enum": ["once", "interval", "daily", "weekly"]
                     },
                     "run_at": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For kind='once': local date/time 'YYYY-MM-DD HH:MM' or 'HH:MM'."
+                        "description": "Local time 'YYYY-MM-DD HH:MM' or 'HH:MM' (once)."
                     },
                     "in_minutes": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 525600,
-                        "description": "For kind='once': fire this many minutes from now."
+                        "description": "Delay minutes from now (once)."
                     },
                     "every_minutes": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 43200,
-                        "description": "For kind='interval': repeat every N minutes (1..43200)."
+                        "description": "Repeat interval minutes (interval)."
                     },
                     "interval": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For kind='interval': shorthand duration like '15m', '2h', or '1d'."
+                        "description": "Shorthand e.g. '15m', '2h', '1d' (interval)."
                     },
                     "time": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For kind='daily' or 'weekly': local 24h time 'HH:MM'."
+                        "description": "Local 24h 'HH:MM' (daily/weekly)."
                     },
                     "weekdays": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "For kind='weekly': comma-separated days like 'mon,wed,fri', 'weekdays', 'weekends', or Spanish day names."
+                        "description": "Days e.g. 'mon,wed,fri', 'weekdays', 'weekends' (weekly)."
                     },
                     "model": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Optional 'provider/model' override for the scheduled agent."
+                        "description": "Optional 'provider/model' override."
                     },
                     "effort": {
                         "type": "string",
                         "enum": ["off", "low", "medium", "high", "max"],
-                        "description": "Optional reasoning effort level."
+                        "description": "Optional reasoning effort."
                     },
                     "all": {
                         "type": "boolean",
-                        "description": "For action='list': list tasks across all projects (default false)."
+                        "description": "List tasks across all projects (default false)."
                     }
                 }
             }

@@ -88,7 +88,7 @@ pub fn handoff_tool_definition() -> BuiltinToolDef {
         name: HANDOFF_TOOL_NAME,
         wire_definition: json!({
             "name": HANDOFF_TOOL_NAME,
-            "description": "Create a new interactive terminal session in the current Selt project and hand off work to it — either a fresh native Selt agent session (optionally with a different provider/model or effort) or an installed external CLI agent (claude, codex, grok, gemini/agy, muse). Opens a new tab, focuses it by default, and starts automatically with your handoff prompt. Use this when the user asks to start a fresh session, switch to another agent/model for the next phase, or split a separate interactive workstream (use spawn_subagent instead for silent background subtasks that should report back here).",
+            "description": "Open a new interactive Selt terminal tab and hand off work to a fresh native Selt agent or external CLI (claude, codex, grok, gemini/agy, muse). Use for fresh sessions, model switches, or separate interactive streams (use spawn_subagent for silent background subtasks).",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -97,31 +97,31 @@ pub fn handoff_tool_definition() -> BuiltinToolDef {
                     "prompt": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Self-contained handoff brief (goal, current status, key file paths, decisions made, and exact next steps)."
+                        "description": "Self-contained handoff brief (goal, status, files, next steps)."
                     },
                     "target": {
                         "type": "string",
                         "enum": ["agent", "claude", "codex", "grok", "gemini", "agy", "muse"],
-                        "description": "Destination agent (default 'agent' for a native Selt agent session)."
+                        "description": "Destination agent (default 'agent')."
                     },
                     "model": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Optional model override. For target='agent', use 'provider/model' (e.g. 'anthropic/claude-opus-4-6', 'openai/gpt-5.4') or a bare model id on the current provider. For external CLIs, pass the CLI's model identifier."
+                        "description": "Model override ('provider/model' or bare id for agent; CLI id for external)."
                     },
                     "effort": {
                         "type": "string",
                         "enum": ["off", "low", "medium", "high", "max"],
-                        "description": "Optional reasoning effort level for target='agent' or 'gemini'/'agy'."
+                        "description": "Optional effort (agent/gemini/agy)."
                     },
                     "title": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Optional short tab title (max 60 chars)."
+                        "description": "Optional tab title (max 60 chars)."
                     },
                     "focus": {
                         "type": "boolean",
-                        "description": "Focus the newly created terminal tab immediately (default true)."
+                        "description": "Focus new tab immediately (default true)."
                     }
                 }
             }

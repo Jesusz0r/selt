@@ -88,7 +88,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
         name: SESSIONS_TOOL_NAME,
         wire_definition: json!({
             "name": SESSIONS_TOOL_NAME,
-            "description": "List, search, or read saved Selt agent sessions in the current project. Use action='list' to see recent sessions, action='search' with query to find past decisions/discussions across sessions, or action='read' with session_id (defaults to the most recent messages; pass offset to paginate and include_tool_results=true to inspect tool outputs). Read-only and safe in /plan mode.",
+            "description": "List, search, or read saved Selt sessions in this project (read-only, /plan-safe). read returns latest messages unless offset is set.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -101,27 +101,27 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                     "session_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Target session_id returned by list/search or a handoff notice (required for action='read')."
+                        "description": "Session ID from list/search/handoff (read)."
                     },
                     "query": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Space-separated search terms (required for action='search')."
+                        "description": "Space-separated terms (search)."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 50,
-                        "description": "Max sessions, search hits, or messages to return (default 20)."
+                        "description": "Max results/messages (default 20)."
                     },
                     "offset": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "0-based message index for action='read'. Omit to read the latest messages."
+                        "description": "0-based message index for read (omit for latest)."
                     },
                     "include_tool_results": {
                         "type": "boolean",
-                        "description": "For action='read', include truncated tool result bodies (default false)."
+                        "description": "Include truncated tool outputs in read (default false)."
                     }
                 }
             }

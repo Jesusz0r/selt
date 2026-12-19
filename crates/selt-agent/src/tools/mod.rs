@@ -153,7 +153,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "read_file",
             wire_definition: json!({
                 "name": "read_file",
-                "description": "Read a file or list a directory (project-relative or external path; sensitive credential paths outside the project are blocked) with optional start_line/end_line or byte offset.",
+                "description": "Read a file or list a directory (sensitive paths outside project blocked); optional start_line/end_line or byte offset.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -180,7 +180,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "read_files",
             wire_definition: json!({
                 "name": "read_files",
-                "description": "Read 1-10 whole files or list directories in one parallel batch call (prefer over repeated read_file or shell cat/ls).",
+                "description": "Read 1-10 files or list dirs in one parallel call (prefer over repeated read_file or shell cat/ls).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -281,7 +281,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "write_file",
             wire_definition: json!({
                 "name": "write_file",
-                "description": "Write full content to a project file, creating parent directories if needed.",
+                "description": "Write full file content, creating parent dirs if needed.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -301,7 +301,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "grep",
             wire_definition: json!({
                 "name": "grep",
-                "description": "Search regex pattern across project files respecting .gitignore.",
+                "description": "Search regex across project files (.gitignore respected).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -326,7 +326,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "glob",
             wire_definition: json!({
                 "name": "glob",
-                "description": "Find project files matching a glob pattern (*, **, ?).",
+                "description": "Find project files matching glob (*, **, ?).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -346,7 +346,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "bash",
             wire_definition: json!({
                 "name": "bash",
-                "description": "Execute a shell command inside the project working directory. Prefer dedicated read_file/read_files, grep, glob, edit, and write_file tools over cat/sed/grep/find in bash; reserve bash for builds, tests, git, and CLI commands.",
+                "description": "Run a shell command in the project dir. Prefer read_file/read_files, grep, glob, edit, write_file over cat/sed/grep/find; use bash for builds, tests, git, and CLIs.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -369,7 +369,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "fetch",
             wire_definition: json!({
                 "name": "fetch",
-                "description": "Fetch bounded text content from an HTTP/HTTPS URL.",
+                "description": "Fetch bounded text from an http(s) URL.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -385,7 +385,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: preview::PREVIEW_TOOL_NAME,
             wire_definition: json!({
                 "name": preview::PREVIEW_TOOL_NAME,
-                "description": "Inspect and interact with Selt's isolated Web Preview pane (open, reload, status, screenshot, viewport, snapshot, click, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, handoff, close). `action: \"open\"` reuses an existing open preview tab in this project by default (navigating it to `url`) so you do not accumulate extra tabs; pass `new_tab: true` only when you genuinely need to keep the currently open tab(s) alive (e.g., comparing two pages or keeping a reference/auth tab open). `open`, `status`, and `close` return `openTabs` for this project, and `[meter]` lists remaining `open_previews`. Before finishing, close every preview tab you no longer need (`action: \"close\"` with `preview_id`, or `all: true` to close all non-handoff tabs in this project at once), leaving a tab open only when it is useful for the user (e.g., to review a visual change, test the page, or complete a handoff). For API keys or secrets displayed on a page, use the `secret` tool (`capture_preview` or `capture_clipboard`) instead of `get` or `screenshot`, and pass `{{secret:sec_...}}` handles to `fill`/`type` so raw secrets never enter context.",
+                "description": "Control Selt's isolated Web Preview pane. action='open' reuses an open project tab by default (pass new_tab=true only to keep existing tabs). open/status/close return openTabs; [meter] shows open_previews. Close unneeded tabs before finishing (action='close' with preview_id or all=true for non-handoff tabs), leaving a tab open only when useful to the user. For page secrets, use the secret tool (capture_preview/capture_clipboard) instead of get/screenshot, and pass '{{secret:sec_...}}' to fill/type.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -414,128 +414,122 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                                 "forward",
                                 "logs",
                                 "handoff"
-                            ],
-                            "description": "Web Preview action to execute."
+                            ]
                         },
                         "url": {
                             "type": "string",
-                            "description": "Target http(s) URL for action=open."
+                            "description": "Target http(s) URL (open)."
                         },
                         "viewport": {
                             "type": "string",
-                            "enum": ["desktop", "tablet", "mobile"],
-                            "description": "Viewport preset for action=viewport."
+                            "enum": ["desktop", "tablet", "mobile"]
                         },
                         "selector": {
                             "type": "string",
-                            "description": "CSS selector or snapshot @ref targeting a DOM element."
+                            "description": "CSS selector or snapshot @ref."
                         },
                         "text": {
                             "type": "string",
-                            "description": "Text to set/type (for fill/type; empty string clears on fill; whitespace, newlines, and tabs are preserved) or text to wait for (for wait)."
+                            "description": "Text for fill/type ('' clears fill) or wait."
                         },
                         "key": {
                             "type": "string",
-                            "description": "Keyboard key name or chord for action=press (clipboard paste chords are blocked)."
+                            "description": "Key name/chord for press (paste blocked)."
                         },
                         "value": {
                             "type": "string",
-                            "description": "Option value attribute to select for action=select_option."
+                            "description": "Option value (select_option)."
                         },
                         "label": {
                             "type": "string",
-                            "description": "Visible option label text to select for action=select_option."
+                            "description": "Option visible label (select_option)."
                         },
                         "property": {
                             "type": "string",
-                            "enum": ["text", "html", "value", "title", "url"],
-                            "description": "Page or element property to read for action=get."
+                            "enum": ["text", "html", "value", "title", "url"]
                         },
                         "direction": {
                             "type": "string",
                             "enum": ["up", "down", "left", "right", "top", "bottom"],
-                            "description": "Scroll direction for action=scroll. Omitting direction when selector is provided scrolls that element into view."
+                            "description": "Scroll direction; omit with selector to scroll into view."
                         },
                         "kind": {
                             "type": "string",
-                            "enum": ["all", "console", "network", "errors"],
-                            "description": "Log stream filter for action=logs (default: all)."
+                            "enum": ["all", "console", "network", "errors"]
                         },
                         "format": {
                             "type": "string",
-                            "enum": ["jpeg", "png"],
-                            "description": "Image encoding format for action=screenshot."
+                            "enum": ["jpeg", "png"]
                         },
                         "state": {
                             "type": "string",
-                            "enum": ["visible", "hidden", "detached"],
-                            "description": "Expected element visibility/DOM state for action=wait (requires selector)."
+                            "enum": ["visible", "hidden", "detached"]
                         },
                         "url_contains": {
                             "type": "string",
-                            "description": "Substring that the page URL must contain for action=wait."
+                            "description": "URL substring (wait)."
                         },
                         "reason": {
                             "type": "string",
-                            "description": "Short explanation shown to the user for action=handoff."
+                            "description": "Short handoff reason shown to user."
                         },
                         "preview_id": {
                             "type": "string",
-                            "description": "Target Web Preview tab ID (e.g. preview-1); omit to use the active project tab."
+                            "description": "Tab ID (e.g. preview-1); omit for active tab."
                         },
                         "expected_origin": {
                             "type": "string",
-                            "description": "Expected http(s) origin guard checked by the host before executing the action."
+                            "description": "Origin guard checked before action."
                         },
                         "ms": {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 20000,
-                            "description": "Fixed delay duration in milliseconds for action=wait (1-20000)."
+                            "description": "Fixed wait ms (1-20000)."
                         },
                         "timeout_ms": {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 20000,
-                            "description": "Maximum wait timeout in milliseconds for condition-based action=wait (1-20000)."
+                            "description": "Condition wait timeout ms (1-20000)."
                         },
                         "amount": {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 10000,
-                            "description": "Scroll distance in pixels for directional action=scroll (1-10000)."
+                            "description": "Scroll px (1-10000)."
                         },
                         "interactive": {
                             "type": "boolean",
-                            "description": "For action=snapshot: include interactive elements and assign @refs (default: true)."
+                            "description": "Snapshot interactive elements + @refs (default true)."
                         },
                         "compact": {
                             "type": "boolean",
-                            "description": "For action=snapshot: omit empty structural wrappers for concise output (default: true)."
+                            "description": "Omit empty wrappers in snapshot (default true)."
                         },
                         "urls": {
                             "type": "boolean",
-                            "description": "For action=snapshot: include link/media URLs in snapshot lines (default: false)."
+                            "description": "Include link/media URLs in snapshot (default false)."
                         },
                         "full_scale": {
                             "type": "boolean",
-                            "description": "For action=screenshot: capture at full native resolution instead of downscaling (default: false)."
+                            "description": "Native-res screenshot (default false)."
                         },
                         "clear": {
                             "type": "boolean",
-                            "description": "For action=logs: clear buffered logs after reading (default: false)."
+                            "description": "Clear buffered logs after read (default false)."
                         },
                         "clear_errors": {
                             "type": "boolean",
-                            "description": "For open/reload/status: clear buffered page errors after executing."
+                            "description": "Clear page errors (open/reload/status)."
                         },
                         "new_tab": {
                             "type": "boolean",
-                            "description": "For action=open: open in a new tab instead of reusing an existing project tab (default: false)."
+                            "description": "Open in new tab instead of reusing (default false)."
                         },
                         "all": {
                             "type": "boolean",
-                            "description": "For action=close: close all non-handoff preview tabs in this project (default: false)."
+                            "description": "Close all non-handoff project tabs (default false)."
                         }
                     }
                 }
