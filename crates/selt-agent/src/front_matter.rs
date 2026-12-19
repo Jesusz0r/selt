@@ -18,6 +18,7 @@ pub const INSTRUCTION_FILE_CAP_BYTES: usize = 256 * 1024;
 pub const USER_AGENTS_CAP: usize = 8_192;
 pub const PROJECT_AGENTS_CAP: usize = 24_576;
 const LISTING_CAP: usize = 128;
+const LISTING_SUBDIR_CAP: usize = 32;
 
 /// Verbatim Zone 1 identity preserved across migrations (`v0.1.80:agent-core/main/front-matter.ts`).
 pub const FROZEN_IDENTITY: &str = concat!(
@@ -151,7 +152,7 @@ fn days_to_ymd(days_since_epoch: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-/// Deterministic environment block describing `cwd`, platform, date, top-level listing, and manifests.
+/// Deterministic environment block describing `cwd`, platform, date, bounded depth-2 listing, and manifests.
 pub fn format_environment(
     cwd: &Path,
     date_override: Option<&str>,
@@ -191,7 +192,7 @@ pub fn format_environment(
     let gitignore = gi_builder.build().ok();
 
     if let Ok(entries) = fs::read_dir(&root) {
-        let mut names: Vec<String> = entries
+        let mut top: Vec<(String, bool)> = entries
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -204,13 +205,69 @@ pub fn format_environment(
                 {
                     return None;
                 }
-                Some(name)
+                Some((name, is_dir))
             })
             .collect();
-        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        names.truncate(LISTING_CAP);
-        if !names.is_empty() {
-            let formatted = names
+        top.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        top.truncate(LISTING_CAP);
+
+        let mut listed: Vec<String> = Vec::new();
+        for (name, is_dir) in top {
+            if listed.len() >= LISTING_CAP {
+                break;
+            }
+            if !is_dir {
+                listed.push(name);
+                continue;
+            }
+            if name.starts_with('.') {
+                listed.push(format!("{name}/"));
+                continue;
+            }
+            let Ok(sub_entries) = fs::read_dir(root.join(&name)) else {
+                listed.push(format!("{name}/"));
+                continue;
+            };
+            let mut children: Vec<(String, bool)> = sub_entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let child = entry.file_name().to_string_lossy().to_string();
+                    if child == "." || child == ".." || IGNORED_SEGMENTS.contains(&child.as_str()) {
+                        return None;
+                    }
+                    let child_is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    let rel = format!("{name}/{child}");
+                    if let Some(gi) = &gitignore
+                        && gi.matched(&rel, child_is_dir).is_ignore()
+                    {
+                        return None;
+                    }
+                    Some((child, child_is_dir))
+                })
+                .collect();
+            children.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            if children.is_empty() {
+                listed.push(format!("{name}/"));
+                continue;
+            }
+            let total_children = children.len();
+            for (child, child_is_dir) in children.into_iter().take(LISTING_SUBDIR_CAP) {
+                if listed.len() >= LISTING_CAP {
+                    break;
+                }
+                if child_is_dir {
+                    listed.push(format!("{name}/{child}/"));
+                } else {
+                    listed.push(format!("{name}/{child}"));
+                }
+            }
+            if total_children > LISTING_SUBDIR_CAP && listed.len() < LISTING_CAP {
+                listed.push(format!("{name}/..."));
+            }
+        }
+
+        if !listed.is_empty() {
+            let formatted = listed
                 .iter()
                 .filter_map(|n| serde_json::to_string(n).ok())
                 .collect::<Vec<_>>()

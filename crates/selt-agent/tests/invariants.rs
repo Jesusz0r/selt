@@ -20,7 +20,7 @@ use selt_agent::compaction::{IMAGE_TOKEN_ESTIMATE, estimate_message_tokens};
 use selt_agent::engine::{AgentConfig, AgentEngine, SubagentRuntimeConfig};
 use selt_agent::front_matter::{
     FROZEN_IDENTITY, FrontMatterOpts, InstructionLoad, PROJECT_AGENTS_CAP, USER_AGENTS_CAP,
-    build_frozen_system,
+    build_frozen_system, format_environment,
 };
 use selt_agent::models::{
     ANTHROPIC_DEFAULT_CONTEXT_WINDOW, ANTHROPIC_HAIKU_CONTEXT_WINDOW, EffortControl, EffortLevel,
@@ -970,4 +970,61 @@ fn engine_persists_large_user_image_and_recovers_mid_history_orphan_session() {
     }));
     // And session.jsonl remained compact (< 8 KiB) with image externalized to images/.
     assert!(fs::read(bundle.active_file()).unwrap().len() < 8 * 1024);
+}
+
+#[test]
+fn format_environment_lists_depth_two_bounded_and_respects_gitignore() {
+    let dir = TempDir::new("env-depth2");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("src/nested")).unwrap();
+    fs::create_dir_all(root.join("test")).unwrap();
+    fs::create_dir_all(root.join(".hidden")).unwrap();
+    fs::create_dir_all(root.join("empty_dir")).unwrap();
+    fs::create_dir_all(root.join("big")).unwrap();
+
+    fs::write(root.join("README.md"), "# demo\n").unwrap();
+    fs::write(root.join("src/math.mjs"), "export const x = 1;\n").unwrap();
+    fs::write(root.join("src/nested/deep.mjs"), "export const y = 2;\n").unwrap();
+    fs::write(root.join("src/ignored.mjs"), "ignored\n").unwrap();
+    fs::write(root.join("test/math.test.mjs"), "// test\n").unwrap();
+    fs::write(root.join(".hidden/secret.txt"), "secret\n").unwrap();
+    fs::write(root.join("ignored.txt"), "ignored\n").unwrap();
+    fs::write(root.join(".gitignore"), "ignored.txt\nsrc/ignored.mjs\n").unwrap();
+
+    for i in 0..35 {
+        fs::write(root.join(format!("big/f{i:02}.txt")), "x\n").unwrap();
+    }
+
+    let a = format_environment(root, Some("2026-12-14"), false);
+    let b = format_environment(root, Some("2026-12-14"), false);
+    assert_eq!(a, b);
+
+    for expected in [
+        "\"README.md\"",
+        "\"src/math.mjs\"",
+        "\"src/nested/\"",
+        "\"test/math.test.mjs\"",
+        "\".hidden/\"",
+        "\"empty_dir/\"",
+        "\"big/...\"",
+    ] {
+        assert!(
+            a.contains(expected),
+            "expected listing to contain {expected}, got:\n{a}"
+        );
+    }
+
+    for forbidden in [
+        "\".hidden/secret.txt\"",
+        "\"ignored.txt\"",
+        "\"src/ignored.mjs\"",
+        "\"src/nested/deep.mjs\"",
+        "\"big/f34.txt\"",
+    ] {
+        assert!(
+            !a.contains(forbidden),
+            "expected listing NOT to contain {forbidden}, got:\n{a}"
+        );
+    }
 }
