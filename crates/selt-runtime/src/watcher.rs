@@ -51,6 +51,14 @@ fn is_ignored_watch_component(comp: &std::ffi::OsStr) -> bool {
                 | ".vercel"
                 | ".vite"
                 | ".turbo"
+                | ".wrangler"
+                | ".open-next"
+                | ".cloudflare"
+                | ".playwright"
+                | ".parcel-cache"
+                | ".pnpm-store"
+                | ".expo"
+                | ".gradle"
                 | "__pycache__"
                 | ".pytest_cache"
                 | ".mypy_cache"
@@ -73,7 +81,19 @@ fn is_ignored_watch_path(rel_path: &Path) -> bool {
     rel_path
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".tmp"))
+        .is_some_and(|n| {
+            n == ".eslintcache"
+                || n.ends_with(".tmp")
+                || n.ends_with(".sqlite-wal")
+                || n.ends_with(".sqlite-shm")
+                || n.ends_with(".db-wal")
+                || n.ends_with(".db-shm")
+                || n.ends_with(".pyc")
+                || n.ends_with(".pyo")
+                || n.ends_with(".tsbuildinfo")
+                || n.ends_with(".swp")
+                || n.ends_with(".swo")
+        })
 }
 
 fn is_ignored_watch_rel_path(rel_path: &Path, full_path: &Path, kind: FsEventKind) -> bool {
@@ -632,5 +652,15 @@ mod tests {
 
         assert!(saw_entry, "expected watcher event for pkg/sub/entry.rs");
         let _ = fs::remove_dir_all(&canonical);
+    }
+
+    #[test]
+    fn watcher_ignores_noisy_build_cache_dirs_and_ephemeral_files() {
+        assert!(is_ignored_watch_path(Path::new(".wrangler/state/v3/cache")));
+        assert!(is_ignored_watch_path(Path::new(".playwright/trace.zip")));
+        assert!(is_ignored_watch_path(Path::new("data/app.sqlite-wal")));
+        assert!(is_ignored_watch_path(Path::new("tsconfig.tsbuildinfo")));
+        assert!(is_ignored_watch_path(Path::new(".eslintcache")));
+        assert!(!is_ignored_watch_path(Path::new("src/main.rs")));
     }
 }

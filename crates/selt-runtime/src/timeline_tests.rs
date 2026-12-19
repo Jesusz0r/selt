@@ -374,3 +374,145 @@ fn last_snapshot_cache_is_bounded_and_cleared_on_accept_all() {
     assert!(st.last_snapshot_by_path.is_empty());
     assert_eq!(st.last_snapshot_bytes, 0);
 }
+
+#[test]
+fn timeline_coalesces_inflight_watcher_races_failed_edits_same_file_edits_and_empty_runs() {
+    let root = temp_root("coalesce");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "v0\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+
+    // 1. In-flight watcher race: ToolStart -> write -> premature DiskChange -> ToolEnd = 1 Tool dot.
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolStart {
+                name: "edit_file".into(),
+                path: Some("src/a.rs".into()),
+            },
+        },
+    );
+    fs::write(root.join("src/a.rs"), "v1\n").unwrap();
+    store.record_disk_change("term-1", &root, "src/a.rs");
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/a.rs".into()),
+            },
+        },
+    );
+    let evs = store.events_for("term-1");
+    assert_eq!(evs.len(), 1);
+    assert!(matches!(
+        &evs[0].kind,
+        TimelineEventKind::Tool {
+            rel_path: Some(p),
+            ok: true,
+            ..
+        } if p == "src/a.rs"
+    ));
+    assert_eq!(evs[0].snapshot_content.as_deref(), Some("v1\n"));
+
+    // 2. Failed edit with unchanged disk produces 0 extra dots.
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolStart {
+                name: "edit_file".into(),
+                path: Some("src/a.rs".into()),
+            },
+        },
+    );
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: false,
+                path: Some("src/a.rs".into()),
+            },
+        },
+    );
+    assert_eq!(store.events_for("term-1").len(), 1);
+
+    // 3. Consecutive edits to the same file coalesce into 1 Tool dot holding the latest snapshot.
+    for content in ["v2\n", "v3\n"] {
+        store.record_sidecar_event(
+            Some(&root),
+            &SidecarEvent {
+                terminal_id: "term-1".into(),
+                generation: 1,
+                kind: SidecarEventKind::ToolStart {
+                    name: "edit_file".into(),
+                    path: Some("src/a.rs".into()),
+                },
+            },
+        );
+        fs::write(root.join("src/a.rs"), content).unwrap();
+        store.record_sidecar_event(
+            Some(&root),
+            &SidecarEvent {
+                terminal_id: "term-1".into(),
+                generation: 1,
+                kind: SidecarEventKind::ToolEnd {
+                    name: "edit_file".into(),
+                    ok: true,
+                    path: Some("src/a.rs".into()),
+                },
+            },
+        );
+    }
+    let evs = store.events_for("term-1");
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].snapshot_content.as_deref(), Some("v3\n"));
+
+    // 4. Empty read-only run (AgentStart -> AgentSettled) collapses to 1 AgentSettled dot.
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::AgentStart {
+                run_id: Some("run-ro".into()),
+            },
+        },
+    );
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::AgentSettled {
+                outcome: Some("success".into()),
+                critical_class: None,
+            },
+        },
+    );
+    let evs = store.events_for("term-1");
+    assert_eq!(evs.len(), 2);
+    assert!(matches!(
+        &evs[1].kind,
+        TimelineEventKind::AgentSettled {
+            outcome: Some(o),
+        } if o == "success"
+    ));
+
+    // 5. Un-restorable binary/non-UTF-8 disk change produces 0 extra dots.
+    fs::write(root.join("src/blob.bin"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+    store.record_disk_change("term-1", &root, "src/blob.bin");
+    assert_eq!(store.events_for("term-1").len(), 2);
+
+    let _ = fs::remove_dir_all(&root);
+}

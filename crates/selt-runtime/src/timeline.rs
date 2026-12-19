@@ -23,7 +23,7 @@ use crate::workspace::validate_rel_path;
 pub const MAX_TIMELINE_EVENTS: usize = 400;
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 const TOOL_CHANGE_DEDUP_MS: u64 = 1500;
-const CHANGE_BURST_MS: u64 = 2000;
+const CHANGE_BURST_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineEventKind {
@@ -112,6 +112,8 @@ struct TerminalTimelineState {
     modified: BTreeMap<String, ReviewedFile>,
     /// Timestamp of the last mutating tool call per `rel_path` (`TOOL_CHANGE_DEDUP_MS`).
     last_tool_at: BTreeMap<String, u64>,
+    /// Active mutating tool refcount per normalized `rel_path` while executing.
+    in_flight_mutating: BTreeMap<String, usize>,
     /// Last recorded snapshot content per `rel_path` to suppress duplicate/no-op watcher echoes.
     last_snapshot_by_path: BTreeMap<String, Option<String>>,
     /// Insertion order for bounded FIFO eviction of `last_snapshot_by_path`.
@@ -336,6 +338,7 @@ impl TimelineReviewStore {
                     .by_terminal
                     .entry(event.terminal_id.clone())
                     .or_default();
+                st.in_flight_mutating.clear();
                 st.push_event(TimelineEvent {
                     seq: 0,
                     timestamp_ms: now,
@@ -352,6 +355,13 @@ impl TimelineReviewStore {
                     && let (Some(root), Some(raw_path)) = (project_root, path.as_deref())
                 {
                     self.capture_baseline_if_missing(&event.terminal_id, root, raw_path);
+                    if let Some(norm) = normalize_project_rel(root, raw_path) {
+                        let st = self
+                            .by_terminal
+                            .entry(event.terminal_id.clone())
+                            .or_default();
+                        *st.in_flight_mutating.entry(norm).or_insert(0) += 1;
+                    }
                 }
             }
             SidecarEventKind::ToolEnd { name, ok, path } => {
@@ -369,6 +379,21 @@ impl TimelineReviewStore {
                     .by_terminal
                     .entry(event.terminal_id.clone())
                     .or_default();
+                if let Some(rel) = rel_path.as_deref()
+                    && let Some(count) = st.in_flight_mutating.get_mut(rel)
+                {
+                    if *count <= 1 {
+                        st.in_flight_mutating.remove(rel);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+                let prev_snapshot = rel_path.as_deref().and_then(|rel| {
+                    st.last_snapshot_by_path
+                        .get(rel)
+                        .cloned()
+                        .or_else(|| st.baselines.get(rel).cloned())
+                });
                 if let Some(rel) = rel_path.as_deref() {
                     st.last_tool_at.insert(rel.to_string(), now);
                     st.record_last_snapshot(rel.to_string(), snapshot.clone());
@@ -394,6 +419,41 @@ impl TimelineReviewStore {
                         );
                     }
                 }
+                // Suppress noise dots when disk content did not change on a tracked project.
+                if project_root.is_some() {
+                    if !*ok && (rel_path.is_none() || prev_snapshot.as_ref() == Some(&snapshot)) {
+                        return;
+                    }
+                    if *ok && rel_path.is_some() && prev_snapshot.as_ref() == Some(&snapshot) {
+                        return;
+                    }
+                }
+                // Fold watcher-before-ToolEnd duplicates or consecutive edits to the same file.
+                if let Some(rel) = rel_path.as_deref()
+                    && let Some(last) = st.events.back_mut()
+                {
+                    let watcher_dup = matches!(
+                        &last.kind,
+                        TimelineEventKind::DiskChange { rel_path: p } if p == rel
+                    ) && (last.snapshot_content == snapshot
+                        || now.saturating_sub(last.timestamp_ms) < TOOL_CHANGE_DEDUP_MS);
+                    let same_file_tool = *ok
+                        && matches!(
+                            &last.kind,
+                            TimelineEventKind::Tool { rel_path: Some(p), ok: true, .. } if p == rel
+                        );
+                    if watcher_dup || same_file_tool {
+                        last.timestamp_ms = now;
+                        last.kind = TimelineEventKind::Tool {
+                            name: name.clone(),
+                            rel_path: Some(rel.to_string()),
+                            ok: *ok,
+                        };
+                        last.snapshot_content = snapshot;
+                        last.state_id = Some(compute_event_state_id(last));
+                        return;
+                    }
+                }
                 st.push_event(TimelineEvent {
                     seq: 0,
                     timestamp_ms: now,
@@ -412,6 +472,17 @@ impl TimelineReviewStore {
                     .by_terminal
                     .entry(event.terminal_id.clone())
                     .or_default();
+                st.in_flight_mutating.clear();
+                if let Some(last) = st.events.back_mut()
+                    && matches!(last.kind, TimelineEventKind::AgentStart { .. })
+                {
+                    last.timestamp_ms = now;
+                    last.kind = TimelineEventKind::AgentSettled {
+                        outcome: outcome.clone(),
+                    };
+                    last.state_id = Some(compute_event_state_id(last));
+                    return;
+                }
                 st.push_event(TimelineEvent {
                     seq: 0,
                     timestamp_ms: now,
@@ -459,9 +530,20 @@ impl TimelineReviewStore {
                 );
             }
         }
+        // Defer watcher updates while a mutating tool is in flight on this path;
+        // `ToolEnd` will record the authoritative timeline dot.
+        if st.in_flight_mutating.get(&norm).copied().unwrap_or(0) > 0 {
+            return;
+        }
         // Ignore duplicate/no-op watcher echoes (e.g. FSEvents firing after a tool edit with
         // identical content, or metadata-only notifications).
         if st.last_snapshot_by_path.get(&norm) == Some(&snapshot) {
+            return;
+        }
+        let was_tracked_text = matches!(st.baselines.get(&norm), Some(Some(_)))
+            || matches!(st.last_snapshot_by_path.get(&norm), Some(Some(_)));
+        if snapshot.is_none() && !was_tracked_text {
+            st.record_last_snapshot(norm, None);
             return;
         }
         // Attribute watcher arrival to a recent mutating tool call when its snapshot was pending.
@@ -488,8 +570,9 @@ impl TimelineReviewStore {
         // Burst coalescing (`v0.1.80:CHANGE_BURST_MS`): a build or install writing many files
         // refreshes the latest disk-change dot instead of spraying hundreds of timeline items.
         if let Some(last) = st.events.back_mut()
-            && matches!(last.kind, TimelineEventKind::DiskChange { .. })
-            && now.saturating_sub(last.timestamp_ms) < CHANGE_BURST_MS
+            && (matches!(last.kind, TimelineEventKind::DiskChange { .. })
+                && now.saturating_sub(last.timestamp_ms) < CHANGE_BURST_MS
+                || matches!(&last.kind, TimelineEventKind::DiskChange { rel_path: prev } if prev == &norm))
         {
             last.timestamp_ms = now;
             last.kind = TimelineEventKind::DiskChange { rel_path: norm };
