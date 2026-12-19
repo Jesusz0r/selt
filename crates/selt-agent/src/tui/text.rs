@@ -8,6 +8,8 @@ use std::path::Path;
 
 use ignore::WalkBuilder;
 
+use crate::tui::selection::{LineWrapKind, RenderedTranscriptLine};
+
 pub const EMPTY_STATE_LINES: [&str; 2] = [
     "⌖  Type a task and press Enter — the agent runs in this terminal.",
     "   @ file  ·  / command  ·  /help lists keys  ·  /login  /models",
@@ -942,17 +944,17 @@ fn reopen_active_styles(line: &mut String, active_sgr: &[String], active_osc8: &
 
 /// Word-wrap an already ANSI/OSC8-styled single line to `max_w` visible columns,
 /// closing and reopening active SGR and OSC 8 spans across wrapped lines.
-pub fn wrap_ansi_cols(styled: &str, max_w: usize) -> Vec<String> {
+pub fn wrap_ansi_cols_with_meta(styled: &str, max_w: usize) -> Vec<(String, LineWrapKind)> {
     let limit = max_w.max(8);
     if styled.is_empty() {
-        return vec![String::new()];
+        return vec![(String::new(), LineWrapKind::Hard)];
     }
     if visible_width(styled) <= limit {
-        return vec![styled.to_string()];
+        return vec![(styled.to_string(), LineWrapKind::Hard)];
     }
 
     let tokens = tokenize_ansi(styled);
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines: Vec<(String, LineWrapKind)> = Vec::new();
     let mut cur = String::new();
     let mut cols = 0usize;
     let mut active_sgr: Vec<String> = Vec::new();
@@ -1001,7 +1003,7 @@ pub fn wrap_ansi_cols(styled: &str, max_w: usize) -> Vec<String> {
                     i += 1;
                 } else {
                     close_active_styles(&mut cur, &active_sgr, &active_osc8);
-                    lines.push(std::mem::take(&mut cur));
+                    lines.push((std::mem::take(&mut cur), LineWrapKind::SoftSpace));
                     cols = 0;
                     reopen_active_styles(&mut cur, &active_sgr, &active_osc8);
                     i += 1;
@@ -1027,7 +1029,7 @@ pub fn wrap_ansi_cols(styled: &str, max_w: usize) -> Vec<String> {
                 // If the word fits on a fresh line but not the remainder of this line, wrap first.
                 if cols > 0 && cols + word_cols > limit && word_cols <= limit {
                     close_active_styles(&mut cur, &active_sgr, &active_osc8);
-                    lines.push(std::mem::take(&mut cur));
+                    lines.push((std::mem::take(&mut cur), LineWrapKind::SoftSpace));
                     cols = 0;
                     reopen_active_styles(&mut cur, &active_sgr, &active_osc8);
                 }
@@ -1057,7 +1059,7 @@ pub fn wrap_ansi_cols(styled: &str, max_w: usize) -> Vec<String> {
                         StyledToken::Char(c, w) => {
                             if cols + *w > limit && cols > 0 {
                                 close_active_styles(&mut cur, &active_sgr, &active_osc8);
-                                lines.push(std::mem::take(&mut cur));
+                                lines.push((std::mem::take(&mut cur), LineWrapKind::SoftDirect));
                                 cols = 0;
                                 reopen_active_styles(&mut cur, &active_sgr, &active_osc8);
                             }
@@ -1073,9 +1075,18 @@ pub fn wrap_ansi_cols(styled: &str, max_w: usize) -> Vec<String> {
 
     if cols > 0 || lines.is_empty() {
         close_active_styles(&mut cur, &active_sgr, &active_osc8);
-        lines.push(cur);
+        lines.push((cur, LineWrapKind::Hard));
+    } else if let Some((_, last_wrap)) = lines.last_mut() {
+        *last_wrap = LineWrapKind::Hard;
     }
     lines
+}
+
+pub fn wrap_ansi_cols(styled: &str, max_w: usize) -> Vec<String> {
+    wrap_ansi_cols_with_meta(styled, max_w)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1093,26 +1104,32 @@ impl MathBlockDelim {
     }
 }
 
-fn push_display_math_lines(lines: &mut Vec<String>, raw_math: &str, limit: usize) {
+fn push_display_math_lines(lines: &mut Vec<RenderedTranscriptLine>, raw_math: &str, limit: usize) {
     let formatted = super::math::format_latex_math(raw_math);
     for mline in formatted.split('\n') {
         if mline.trim().is_empty() {
             continue;
         }
         for wrapped in wrap_plain_cols(mline, limit.saturating_sub(2)) {
-            lines.push(format!("  {CYAN}{wrapped}{RESET}"));
+            lines.push(RenderedTranscriptLine::hard(format!(
+                "  {CYAN}{wrapped}{RESET}"
+            )));
         }
     }
 }
 
-fn push_trailing_prose(lines: &mut Vec<String>, trailing: &str, limit: usize) {
+fn push_trailing_prose(lines: &mut Vec<RenderedTranscriptLine>, trailing: &str, limit: usize) {
     let t = trailing.trim();
     if t.is_empty() {
         return;
     }
     let styled = format_inline_md(t);
-    for wrapped in wrap_ansi_cols(&styled, limit) {
-        lines.push(wrapped);
+    for (wrapped, wrap_kind) in wrap_ansi_cols_with_meta(&styled, limit) {
+        lines.push(RenderedTranscriptLine {
+            text: wrapped,
+            wrap_kind,
+            continuation_prefix_cols: 0,
+        });
     }
 }
 
@@ -1201,11 +1218,11 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3
 }
 
-/// Render sanitized assistant markdown into wrapped, styled terminal lines.
-pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
+/// Render sanitized assistant markdown into wrapped, styled terminal lines with wrap metadata.
+pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedTranscriptLine> {
     let clean = sanitize_terminal_text(raw);
     let limit = max_w.max(12);
-    let mut lines = Vec::new();
+    let mut lines: Vec<RenderedTranscriptLine> = Vec::new();
     let mut in_fence = false;
     let mut in_math: Option<MathBlockDelim> = None;
     let mut math_buf: Vec<String> = Vec::new();
@@ -1215,7 +1232,7 @@ pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
         if in_math.is_some() && trimmed.starts_with("```") {
             for buf_line in math_buf.drain(..) {
                 for wrapped in wrap_plain_cols(&buf_line, limit) {
-                    lines.push(wrapped);
+                    lines.push(RenderedTranscriptLine::hard(wrapped));
                 }
             }
             in_math = None;
@@ -1231,15 +1248,25 @@ pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
                 } else {
                     format!("─── {tag} ───")
                 };
-                lines.push(format!("{DIM}{label}{RESET}"));
+                lines.push(RenderedTranscriptLine::hard(format!("{DIM}{label}{RESET}")));
             } else {
-                lines.push(format!("{DIM}───{RESET}"));
+                lines.push(RenderedTranscriptLine::hard(format!("{DIM}───{RESET}")));
             }
             continue;
         }
         if in_fence {
-            for wrapped in wrap_plain_cols(raw_line, limit.saturating_sub(2)) {
-                lines.push(format!("  {CYAN}{wrapped}{RESET}"));
+            let wrapped = wrap_plain_cols(raw_line, limit.saturating_sub(2));
+            let last_idx = wrapped.len().saturating_sub(1);
+            for (idx, part) in wrapped.into_iter().enumerate() {
+                lines.push(RenderedTranscriptLine {
+                    text: format!("  {CYAN}{part}{RESET}"),
+                    wrap_kind: if idx < last_idx {
+                        LineWrapKind::SoftDirect
+                    } else {
+                        LineWrapKind::Hard
+                    },
+                    continuation_prefix_cols: if idx > 0 { 2 } else { 0 },
+                });
             }
             continue;
         }
@@ -1296,26 +1323,42 @@ pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
             }
         }
         if trimmed_both.is_empty() {
-            lines.push(String::new());
+            lines.push(RenderedTranscriptLine::hard(String::new()));
             continue;
         }
         if is_horizontal_rule(trimmed_both) {
-            lines.push(format!("{DIM}────────────{RESET}"));
+            lines.push(RenderedTranscriptLine::hard(format!(
+                "{DIM}────────────{RESET}"
+            )));
             continue;
         }
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
             let rest = &trimmed[hashes + 1..];
             let styled = format_inline_md(rest).replace(RESET, &format!("{RESET}{AMBER_BOLD}"));
-            for wrapped in wrap_ansi_cols(&format!("{AMBER_BOLD}{styled}{RESET}"), limit) {
-                lines.push(wrapped);
+            for (wrapped, wrap_kind) in
+                wrap_ansi_cols_with_meta(&format!("{AMBER_BOLD}{styled}{RESET}"), limit)
+            {
+                lines.push(RenderedTranscriptLine {
+                    text: wrapped,
+                    wrap_kind,
+                    continuation_prefix_cols: 0,
+                });
             }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("> ") {
             let styled = format_inline_md(rest);
-            for wrapped in wrap_ansi_cols(&styled, limit.saturating_sub(2)) {
-                lines.push(format!("{DIM}│ {RESET}{wrapped}"));
+            for (idx, (wrapped, wrap_kind)) in
+                wrap_ansi_cols_with_meta(&styled, limit.saturating_sub(2))
+                    .into_iter()
+                    .enumerate()
+            {
+                lines.push(RenderedTranscriptLine {
+                    text: format!("{DIM}│ {RESET}{wrapped}"),
+                    wrap_kind,
+                    continuation_prefix_cols: if idx > 0 { 2 } else { 0 },
+                });
             }
             continue;
         }
@@ -1326,27 +1369,44 @@ pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
             let indent_len = raw_line.len() - trimmed.len();
             let indent = " ".repeat(indent_len.min(6));
             let styled = format_inline_md(rest);
-            for (idx, wrapped) in wrap_ansi_cols(&styled, limit.saturating_sub(indent.len() + 2))
-                .into_iter()
-                .enumerate()
+            for (idx, (wrapped, wrap_kind)) in
+                wrap_ansi_cols_with_meta(&styled, limit.saturating_sub(indent.len() + 2))
+                    .into_iter()
+                    .enumerate()
             {
                 let bullet = if idx == 0 { "• " } else { "  " };
-                lines.push(format!("{indent}{bullet}{wrapped}"));
+                lines.push(RenderedTranscriptLine {
+                    text: format!("{indent}{bullet}{wrapped}"),
+                    wrap_kind,
+                    continuation_prefix_cols: if idx > 0 { indent.len() + 2 } else { 0 },
+                });
             }
             continue;
         }
         let styled = format_inline_md(raw_line);
-        for wrapped in wrap_ansi_cols(&styled, limit) {
-            lines.push(wrapped);
+        for (wrapped, wrap_kind) in wrap_ansi_cols_with_meta(&styled, limit) {
+            lines.push(RenderedTranscriptLine {
+                text: wrapped,
+                wrap_kind,
+                continuation_prefix_cols: 0,
+            });
         }
     }
     if in_math.is_some() && !math_buf.is_empty() {
         push_display_math_lines(&mut lines, &math_buf.join("\n"), limit);
     }
     if lines.is_empty() {
-        lines.push(String::new());
+        lines.push(RenderedTranscriptLine::hard(String::new()));
     }
     lines
+}
+
+/// Render sanitized assistant markdown into wrapped, styled terminal lines.
+pub fn render_markdown_lines(raw: &str, max_w: usize) -> Vec<String> {
+    render_markdown_lines_with_meta(raw, max_w)
+        .into_iter()
+        .map(|l| l.text)
+        .collect()
 }
 
 /// Detect active `@file` mention immediately preceding `cursor_chars`.

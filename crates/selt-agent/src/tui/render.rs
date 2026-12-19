@@ -13,12 +13,13 @@ use std::hash::{Hash as _, Hasher as _};
 
 use crate::tui::composer::wrap_composer_with_cursor;
 use crate::tui::selection::{
-    TranscriptViewportMeta, highlight_ansi_range, selection_range_on_line, strip_ansi,
+    RenderedTranscriptLine, TranscriptViewportMeta, highlight_ansi_range, selection_range_on_line,
+    strip_ansi,
 };
 use crate::tui::state::{TranscriptEntry, TuiApp};
 use crate::tui::text::{
-    EMPTY_STATE_LINES, render_markdown_lines, sanitize_terminal_text, truncate_ansi_line,
-    truncate_middle, visible_width, wrap_plain_cols,
+    EMPTY_STATE_LINES, render_markdown_lines_with_meta, sanitize_terminal_text, truncate_ansi_line,
+    truncate_middle, visible_width, wrap_ansi_cols_with_meta, wrap_plain_cols,
 };
 
 const SYNC_BEGIN: &str = "\x1b[?2026h\x1b[?25l";
@@ -55,7 +56,7 @@ struct EntryCacheKey {
 
 struct CachedEntryLines {
     key: EntryCacheKey,
-    lines: Vec<String>,
+    lines: Vec<RenderedTranscriptLine>,
 }
 
 /// Per-entry wrapped line cache avoiding full transcript re-rendering on streaming deltas,
@@ -139,13 +140,17 @@ impl TranscriptRenderCache {
             }
             let local_start = start.saturating_sub(offset);
             let local_end = end.saturating_sub(offset).min(len);
-            out.extend_from_slice(&cached.lines[local_start..local_end]);
+            out.extend(
+                cached.lines[local_start..local_end]
+                    .iter()
+                    .map(|l| l.text.clone()),
+            );
             offset = entry_end;
         }
         out
     }
 
-    fn collect_all(&self) -> Vec<String> {
+    fn collect_all_with_meta(&self) -> Vec<RenderedTranscriptLine> {
         let total: usize = self.entries.iter().map(|c| c.lines.len()).sum();
         let mut out = Vec::with_capacity(total);
         for cached in &self.entries {
@@ -746,26 +751,33 @@ fn render_single_entry(
     width: usize,
     thinking_visible: bool,
     leading_gap: bool,
-) -> Vec<String> {
-    let mut lines = Vec::new();
+) -> Vec<RenderedTranscriptLine> {
+    let mut lines: Vec<RenderedTranscriptLine> = Vec::new();
     let wrap_w = width.saturating_sub(4).max(16);
     match entry {
         TranscriptEntry::User { text } => {
             if leading_gap {
-                lines.push(String::new());
+                lines.push(RenderedTranscriptLine::hard(String::new()));
             }
             let card_w = width.max(20);
             let body_w = card_w.saturating_sub(3).max(16);
             let header_pad = " ".repeat(card_w.saturating_sub(2 + visible_width("You")));
-            lines.push(format!(
+            lines.push(RenderedTranscriptLine::hard(format!(
                 "{USER_BG}{BLUE_BOLD}▎ You{RESET}{USER_BG}{header_pad}{RESET}"
-            ));
+            )));
             let clean = sanitize_terminal_text(text);
-            for line in wrap_plain_cols(&clean, body_w) {
-                let pad = " ".repeat(card_w.saturating_sub(2 + visible_width(&line)));
-                lines.push(format!(
-                    "{USER_BG}{BLUE_BOLD}▎{RESET}{USER_BG} {line}{pad}{RESET}"
-                ));
+            for raw_line in clean.split('\n') {
+                for (idx, (line, wrap_kind)) in wrap_ansi_cols_with_meta(raw_line, body_w)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let pad = " ".repeat(card_w.saturating_sub(2 + visible_width(&line)));
+                    lines.push(RenderedTranscriptLine {
+                        text: format!("{USER_BG}{BLUE_BOLD}▎{RESET}{USER_BG} {line}{pad}{RESET}"),
+                        wrap_kind,
+                        continuation_prefix_cols: if idx > 0 { 2 } else { 0 },
+                    });
+                }
             }
         }
         TranscriptEntry::Thinking {
@@ -778,18 +790,20 @@ fn render_single_entry(
                 return lines;
             }
             if leading_gap {
-                lines.push(String::new());
+                lines.push(RenderedTranscriptLine::hard(String::new()));
             }
             let glyph = if *expanded { "▾" } else { "▸" };
             let chars = text.chars().count();
             let header = format!("{glyph} thinking ({chars} chars)");
-            lines.push(format!(
+            lines.push(RenderedTranscriptLine::hard(format!(
                 "{THINK_STYLE}\x1b]8;;selt-transcript://{entry_id}\x07{header}\x1b]8;;\x07{RESET}"
-            ));
+            )));
             if *expanded {
                 let clean = sanitize_terminal_text(text);
                 for line in wrap_plain_cols(&clean, wrap_w) {
-                    lines.push(format!("  {THINK_STYLE}{line}{RESET}"));
+                    lines.push(RenderedTranscriptLine::hard(format!(
+                        "  {THINK_STYLE}{line}{RESET}"
+                    )));
                 }
             }
         }
@@ -803,7 +817,7 @@ fn render_single_entry(
             ..
         } => {
             if leading_gap {
-                lines.push(String::new());
+                lines.push(RenderedTranscriptLine::hard(String::new()));
             }
             let glyph = if *expanded { "▾" } else { "▸" };
             let color = if *ok { GREEN } else { RED };
@@ -814,13 +828,15 @@ fn render_single_entry(
                 .unwrap_or_default();
             let preview = truncate_middle(&sanitize_terminal_text(output).replace('\n', " "), 44);
             let title = format!("{glyph} ◆ {name}{path_part}");
-            lines.push(format!(
+            lines.push(RenderedTranscriptLine::hard(format!(
                 "{bg}{color}\x1b]8;;selt-transcript://{entry_id}\x07{title}\x1b]8;;\x07{RESET}{bg} {DIM}({preview}){RESET}"
-            ));
+            )));
             if *expanded {
                 let clean = sanitize_terminal_text(output);
                 for line in wrap_plain_cols(&clean, wrap_w) {
-                    lines.push(format!("  {DIM}{line}{RESET}"));
+                    lines.push(RenderedTranscriptLine::hard(format!(
+                        "  {DIM}{line}{RESET}"
+                    )));
                 }
             }
         }
@@ -829,28 +845,41 @@ fn render_single_entry(
                 return lines;
             }
             if leading_gap {
-                lines.push(String::new());
+                lines.push(RenderedTranscriptLine::hard(String::new()));
             }
-            lines.extend(render_markdown_lines(text, width.saturating_sub(2).max(16)));
+            lines.extend(render_markdown_lines_with_meta(
+                text,
+                width.saturating_sub(2).max(16),
+            ));
         }
         TranscriptEntry::System { text, is_error } => {
             if leading_gap {
-                lines.push(String::new());
+                lines.push(RenderedTranscriptLine::hard(String::new()));
             }
             let col = if *is_error { RED } else { CYAN };
             let clean = sanitize_terminal_text(text);
             for line in wrap_plain_cols(&clean, wrap_w) {
-                lines.push(format!("{col}{line}{RESET}"));
+                lines.push(RenderedTranscriptLine::hard(format!("{col}{line}{RESET}")));
             }
         }
     }
     lines
 }
 
-pub(crate) fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
+pub(crate) fn build_transcript_lines_with_meta(
+    app: &TuiApp,
+    width: usize,
+) -> Vec<RenderedTranscriptLine> {
     let mut cache = app.render_cache.borrow_mut();
     cache.sync(&app.entries, width, app.thinking_visible);
-    cache.collect_all()
+    cache.collect_all_with_meta()
+}
+
+pub(crate) fn build_transcript_lines(app: &TuiApp, width: usize) -> Vec<String> {
+    build_transcript_lines_with_meta(app, width)
+        .into_iter()
+        .map(|l| l.text)
+        .collect()
 }
 
 #[cfg(test)]
@@ -994,5 +1023,73 @@ mod tests {
         // Blank line between Tool stack and Assistant reply.
         assert_eq!(plain[10], "");
         assert_eq!(plain[11], "Done");
+    }
+
+    #[test]
+    fn copying_wrapped_user_and_assistant_paragraphs_preserves_paragraphs() {
+        use crate::tui::selection::{
+            TranscriptPos, TranscriptSelection, TranscriptSelectionMode,
+            extract_selected_text_with_wraps,
+        };
+
+        let mut app = TuiApp::new(TuiSessionConfig {
+            provider: None,
+            model: "test-model".to_string(),
+            cwd: PathBuf::from("."),
+            effort: EffortLevel::Medium,
+            context_window: 100_000,
+            permission_mode: AgentPermissionMode::Ask,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: InstructionLoad::NotLoaded,
+                project_instructions: InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        });
+        app.entries.push(TranscriptEntry::User {
+            text: "This is a user prompt that wraps onto two lines".to_string(),
+        });
+        app.entries.push(TranscriptEntry::Assistant {
+            text: "This is an assistant reply that wraps nicely.\n\nSecond paragraph here."
+                .to_string(),
+        });
+
+        let width = 32;
+        let lines = build_transcript_lines_with_meta(&app, width);
+        // Select user body lines (skip header row 0) through end of assistant reply.
+        let sel_user = TranscriptSelection {
+            anchor: TranscriptPos { line: 1, col: 2 },
+            focus: TranscriptPos { line: 2, col: 32 },
+            mode: TranscriptSelectionMode::Char,
+            width,
+        };
+        assert_eq!(
+            extract_selected_text_with_wraps(&lines, &sel_user).as_deref(),
+            Some("This is a user prompt that wraps onto two lines")
+        );
+
+        let asst_start = lines
+            .iter()
+            .position(|l| l.text.contains("This is an assistant"))
+            .unwrap();
+        let sel_asst = TranscriptSelection {
+            anchor: TranscriptPos {
+                line: asst_start,
+                col: 0,
+            },
+            focus: TranscriptPos {
+                line: lines.len() - 1,
+                col: width,
+            },
+            mode: TranscriptSelectionMode::Char,
+            width,
+        };
+        assert_eq!(
+            extract_selected_text_with_wraps(&lines, &sel_asst).as_deref(),
+            Some("This is an assistant reply that wraps nicely.\n\nSecond paragraph here.")
+        );
     }
 }

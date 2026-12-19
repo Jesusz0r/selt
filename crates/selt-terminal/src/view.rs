@@ -649,6 +649,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
         std::mem::discriminant(&term_theme.theme_id).hash(&mut h);
         term_theme.is_core_agent.hash(&mut h);
         line_h.to_bits().hash(&mut h);
+        cell_w.to_bits().hash(&mut h);
         tab.id.hash(&mut h);
         effective_fg.r.to_bits().hash(&mut h);
         effective_fg.g.to_bits().hash(&mut h);
@@ -676,7 +677,16 @@ pub fn terminal_pane_with_footer<S: 'static>(
             if !line.decorations.is_empty() {
                 t = t.text_decorations(line.decorations.iter().copied());
             }
-            el().w_full().h(line_h).child(t)
+            let mut row_el = el().w_full().h(line_h);
+            for &(col_start, col_end, bg_c) in line.bg_runs.iter() {
+                row_el = row_el.child(
+                    el().absolute((col_start as f32) * cell_w, 0.0)
+                        .size(((col_end - col_start) as f32) * cell_w, line_h)
+                        .fill(bg_c)
+                        .a11y_hidden(),
+                );
+            }
+            row_el.child(t)
         });
         rows_col = rows_col.child(row_el);
     }

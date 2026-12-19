@@ -158,6 +158,7 @@ impl Dimensions for GridSize {
 pub struct RenderedLine {
     pub text: Rc<str>,
     pub spans: Rc<[Span]>,
+    pub bg_runs: Rc<[(usize, usize, Color)]>,
     pub strikes: Rc<[(usize, usize, Option<Color>)]>,
     pub decorations: Rc<[TextDecoration]>,
     pub content_hash: u64,
@@ -1004,6 +1005,7 @@ fn build_rendered_row(
 
     let mut text_str = String::with_capacity(cols);
     let mut runs: Vec<(usize, usize, CellStyle)> = Vec::new();
+    let mut bg_runs: Vec<(usize, usize, Color)> = Vec::new();
     let mut trim_len = 0usize;
     let mut trim_col = 0usize;
 
@@ -1119,6 +1121,17 @@ fn build_rendered_row(
             col + 1
         };
 
+        if let Some(bg_c) = bg {
+            if let Some((_, prev_end, prev_c)) = bg_runs.last_mut()
+                && *prev_end == col
+                && *prev_c == bg_c
+            {
+                *prev_end = col_end;
+            } else {
+                bg_runs.push((col, col_end, bg_c));
+            }
+        }
+
         let is_non_blank_or_styled =
             ch != ' ' || bg.is_some() || ul_kind != UnderlineKind::None || strikeout;
         if is_non_blank_or_styled {
@@ -1187,11 +1200,7 @@ fn build_rendered_row(
         let single_ul = (st.ul_kind == UnderlineKind::Single)
             .then_some(st.ul_color)
             .flatten();
-        let is_default = st.fg == effective_fg
-            && st.bg.is_none()
-            && !st.bold
-            && !st.italic
-            && single_ul.is_none();
+        let is_default = st.fg == effective_fg && !st.bold && !st.italic && single_ul.is_none();
         if is_default {
             continue;
         }
@@ -1202,20 +1211,18 @@ fn build_rendered_row(
         if st.italic {
             span = span.italic();
         }
-        if let Some(bg_c) = st.bg {
-            span = span.bg(bg_c, 0.0);
-        }
         if let Some(ul_c) = single_ul {
             span.underline = Some(ul_c);
         }
         spans.push(span);
     }
 
-    let content_hash = hash_rendered_line(&text_str, &spans, &strikes, &decorations);
+    let content_hash = hash_rendered_line(&text_str, &spans, &bg_runs, &strikes, &decorations);
 
     RenderedLine {
         text: Rc::from(text_str),
         spans: Rc::from(spans),
+        bg_runs: Rc::from(bg_runs),
         strikes: Rc::from(strikes),
         decorations: Rc::from(decorations),
         content_hash,
@@ -1233,6 +1240,7 @@ fn hash_color(c: Color, h: &mut DefaultHasher) {
 fn hash_rendered_line(
     text: &str,
     spans: &[Span],
+    bg_runs: &[(usize, usize, Color)],
     strikes: &[(usize, usize, Option<Color>)],
     decorations: &[TextDecoration],
 ) -> u64 {
@@ -1262,6 +1270,12 @@ fn hash_rendered_line(
         } else {
             0u8.hash(&mut h);
         }
+    }
+    bg_runs.len().hash(&mut h);
+    for &(s, e, c) in bg_runs {
+        s.hash(&mut h);
+        e.hash(&mut h);
+        hash_color(c, &mut h);
     }
     strikes.len().hash(&mut h);
     for &(s, e, c) in strikes {
@@ -1467,7 +1481,11 @@ mod tests {
         let snap = emu.snapshot(&theme, None);
         let first_span = &snap.lines[0].spans[0];
         assert_eq!(first_span.color, Some(theme.bg));
-        assert_eq!(first_span.bg, Some(theme.red.alpha(0.65)));
+        assert_eq!(first_span.bg, None);
+        assert_eq!(
+            snap.lines[0].bg_runs.first().copied(),
+            Some((0, 1, theme.red.alpha(0.65)))
+        );
         assert_eq!(snap.lines[0].decorations.len(), 1);
         assert_eq!(snap.lines[0].strikes.len(), 1);
 
@@ -1491,6 +1509,18 @@ mod tests {
         );
         let snap_osc = emu.snapshot(&theme, None);
         assert_eq!(snap_osc.bg_override, Some(Color::srgb_u8(0x11, 0x22, 0x33)));
+    }
+
+    #[test]
+    fn adjacent_bg_cells_merge_into_bg_runs_without_inline_span_bg() {
+        let mut emu = TerminalEmulator::new(20, 2);
+        let theme = terminal_theme(ThemeId::Dark, true);
+        emu.feed_bytes(b"\x1b[48;5;16mABCD\x1b[0m");
+        let snap = emu.snapshot(&theme, None);
+        let line = &snap.lines[0];
+        let expected = theme.extended_ansi.unwrap()[0];
+        assert_eq!(line.bg_runs.as_ref(), &[(0, 4, expected)]);
+        assert!(line.spans.iter().all(|s| s.bg.is_none()));
     }
 
     #[test]

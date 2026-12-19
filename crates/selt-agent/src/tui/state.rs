@@ -26,7 +26,7 @@ use crate::tui::pickers::{
 use crate::tui::render::TranscriptRenderCache;
 use crate::tui::selection::{
     TranscriptPos, TranscriptSelection, TranscriptSelectionMode, TranscriptViewportMeta,
-    extract_selected_text,
+    extract_selected_text_with_wraps,
 };
 use crate::tui::term::TuiKey;
 use crate::tui::text::{
@@ -1036,8 +1036,8 @@ impl TuiApp {
             return None;
         }
         let width = sel.width.max(24);
-        let lines = crate::tui::render::build_transcript_lines(self, width);
-        extract_selected_text(&lines, &sel)
+        let lines = crate::tui::render::build_transcript_lines_with_meta(self, width);
+        extract_selected_text_with_wraps(&lines, &sel)
     }
 
     pub fn last_assistant_reply_text(&self) -> Option<String> {

@@ -320,28 +320,95 @@ pub fn highlight_ansi_range(ansi_line: &str, start_col: usize, end_col_excl: usi
     out
 }
 
-/// Extract clean plain text across all transcript lines covered by `sel`.
-pub fn extract_selected_text(ansi_lines: &[String], sel: &TranscriptSelection) -> Option<String> {
-    if sel.is_empty() || ansi_lines.is_empty() {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineWrapKind {
+    #[default]
+    Hard,
+    SoftSpace,
+    SoftDirect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedTranscriptLine {
+    pub text: String,
+    pub wrap_kind: LineWrapKind,
+    pub continuation_prefix_cols: usize,
+}
+
+impl RenderedTranscriptLine {
+    pub fn hard(text: String) -> Self {
+        Self {
+            text,
+            wrap_kind: LineWrapKind::Hard,
+            continuation_prefix_cols: 0,
+        }
+    }
+}
+
+/// Extract clean plain text across all transcript lines covered by `sel`, rejoining
+/// soft-wrapped lines into logical paragraphs and stripping continuation prefixes.
+pub fn extract_selected_text_with_wraps(
+    lines: &[RenderedTranscriptLine],
+    sel: &TranscriptSelection,
+) -> Option<String> {
+    if sel.is_empty() || lines.is_empty() {
         return None;
     }
     let (start, end) = sel.ordered();
-    let last_idx = ansi_lines.len() - 1;
+    let last_idx = lines.len() - 1;
     let from = start.line.min(last_idx);
     let to = end.line.min(last_idx);
-    let mut extracted = Vec::with_capacity(to - from + 1);
-    for (idx, raw) in ansi_lines.iter().enumerate().take(to + 1).skip(from) {
-        let plain = strip_ansi(raw);
-        let piece = if let Some((sc, ec)) = selection_range_on_line(sel, idx, &plain) {
-            slice_by_display_cols(&plain, sc, ec).trim_end().to_string()
+    let mut out = String::new();
+    let mut pending_wrap: Option<LineWrapKind> = None;
+
+    for (idx, line) in lines.iter().enumerate().take(to + 1).skip(from) {
+        let plain = strip_ansi(&line.text);
+        let line_w = display_width(&plain);
+        let mut piece_owned = String::new();
+        let mut reached_eol = false;
+        if let Some((mut sc, ec)) = selection_range_on_line(sel, idx, &plain) {
+            if pending_wrap.is_some_and(|w| w != LineWrapKind::Hard)
+                && sc == 0
+                && line.continuation_prefix_cols > 0
+            {
+                sc = line.continuation_prefix_cols.min(ec);
+            }
+            piece_owned = slice_by_display_cols(&plain, sc, ec).trim_end().to_string();
+            reached_eol = ec >= line_w;
+        }
+        match pending_wrap {
+            None => {}
+            Some(LineWrapKind::Hard) => out.push('\n'),
+            Some(LineWrapKind::SoftSpace) => {
+                if !piece_owned.is_empty() && !out.is_empty() && !out.ends_with([' ', '\n']) {
+                    out.push(' ');
+                }
+            }
+            Some(LineWrapKind::SoftDirect) => {}
+        }
+        out.push_str(&piece_owned);
+        pending_wrap = if idx < to {
+            Some(if reached_eol {
+                line.wrap_kind
+            } else {
+                LineWrapKind::Hard
+            })
         } else {
-            String::new()
+            None
         };
-        extracted.push(piece);
     }
-    let joined = extracted.join("\n");
-    let trimmed = joined.trim_end_matches('\n');
+    let trimmed = out.trim_end_matches('\n');
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Extract clean plain text across all transcript lines covered by `sel`.
+pub fn extract_selected_text(ansi_lines: &[String], sel: &TranscriptSelection) -> Option<String> {
+    let wrapped: Vec<RenderedTranscriptLine> = ansi_lines
+        .iter()
+        .cloned()
+        .map(RenderedTranscriptLine::hard)
+        .collect();
+    extract_selected_text_with_wraps(&wrapped, sel)
 }
 
 /// Encode `text` into an OSC 52 clipboard write escape sequence (`\x1b]52;c;<base64>\x07`).
@@ -420,5 +487,42 @@ mod tests {
         let weird = "\x1béok";
         assert_eq!(strip_ansi(weird), "ok");
         assert_eq!(strip_ansi(&highlight_ansi_range(weird, 0, 2)), "ok");
+    }
+
+    #[test]
+    fn extract_selected_text_with_wraps_rejoins_paragraphs_and_urls() {
+        let lines = vec![
+            RenderedTranscriptLine {
+                text: "First line of".to_string(),
+                wrap_kind: LineWrapKind::SoftSpace,
+                continuation_prefix_cols: 0,
+            },
+            RenderedTranscriptLine {
+                text: "  a wrapped paragraph.".to_string(),
+                wrap_kind: LineWrapKind::Hard,
+                continuation_prefix_cols: 2,
+            },
+            RenderedTranscriptLine::hard(String::new()),
+            RenderedTranscriptLine {
+                text: "https://example.com/".to_string(),
+                wrap_kind: LineWrapKind::SoftDirect,
+                continuation_prefix_cols: 0,
+            },
+            RenderedTranscriptLine {
+                text: "very-long-path".to_string(),
+                wrap_kind: LineWrapKind::Hard,
+                continuation_prefix_cols: 0,
+            },
+        ];
+        let sel = TranscriptSelection {
+            anchor: TranscriptPos { line: 0, col: 0 },
+            focus: TranscriptPos { line: 4, col: 14 },
+            mode: TranscriptSelectionMode::Char,
+            width: 40,
+        };
+        assert_eq!(
+            extract_selected_text_with_wraps(&lines, &sel).as_deref(),
+            Some("First line of a wrapped paragraph.\n\nhttps://example.com/very-long-path")
+        );
     }
 }
