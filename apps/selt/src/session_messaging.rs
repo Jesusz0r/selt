@@ -23,7 +23,7 @@ use crate::app::AppState;
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 4_000;
 const ASYNC_SUBAGENT_BUSY_GRACE: Duration = Duration::from_secs(2);
 
-fn non_empty_trimmed<'a>(val: Option<&'a Value>) -> Option<&'a str> {
+fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
