@@ -264,3 +264,80 @@ fn terminal_tab_inline_rename_context_menu_sidecar_title_and_roster_persistence(
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn agent_settings_persists_per_tab_roster_model() {
+    let data_dir = temp_dir("sess-model-roster-data");
+    let proj_dir = temp_dir("sess-model-roster-proj");
+    fs::write(proj_dir.join("README.md"), "# Demo\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let tid_a = state
+        .terminals
+        .spawn_shell_path(proj_dir.clone(), "/bin/sh".to_string())
+        .unwrap();
+    let tid_b = state
+        .terminals
+        .spawn_shell_path(proj_dir.clone(), "/bin/sh".to_string())
+        .unwrap();
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == tid_a) {
+        tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+            session_id: Some("sess-deepseek".to_string()),
+            session_file: None,
+        };
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == tid_b) {
+        tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+            session_id: Some("sess-openai".to_string()),
+            session_file: None,
+        };
+    }
+
+    let ev_a = selt_runtime::sidecar::SidecarEvent {
+        terminal_id: tid_a.clone(),
+        generation: 1,
+        kind: selt_runtime::sidecar::SidecarEventKind::AgentSettings {
+            model: Some("opencode-go/deepseek-v3.2".to_string()),
+            thinking_level: None,
+            usage: None,
+            permissions: None,
+        },
+    };
+    state.terminals.activity.apply_sidecar_event(&ev_a);
+    state.handle_sidecar_workflow_event(&ev_a);
+
+    let ev_b = selt_runtime::sidecar::SidecarEvent {
+        terminal_id: tid_b.clone(),
+        generation: 1,
+        kind: selt_runtime::sidecar::SidecarEventKind::AgentSettings {
+            model: Some("openai/gpt-5.4".to_string()),
+            thinking_level: None,
+            usage: None,
+            permissions: None,
+        },
+    };
+    state.terminals.activity.apply_sidecar_event(&ev_b);
+    state.handle_sidecar_workflow_event(&ev_b);
+
+    let reopened = AppState::with_data_dir(data_dir.clone());
+    let loaded = reopened.roster.load(&proj_key);
+    assert_eq!(loaded.entries.len(), 2);
+    let entry_a = loaded
+        .entries
+        .iter()
+        .find(|e| e.session_id.as_deref() == Some("sess-deepseek"))
+        .expect("sess-deepseek entry");
+    let entry_b = loaded
+        .entries
+        .iter()
+        .find(|e| e.session_id.as_deref() == Some("sess-openai"))
+        .expect("sess-openai entry");
+    assert_eq!(entry_a.model.as_deref(), Some("opencode-go/deepseek-v3.2"));
+    assert_eq!(entry_b.model.as_deref(), Some("openai/gpt-5.4"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

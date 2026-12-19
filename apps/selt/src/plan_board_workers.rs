@@ -314,6 +314,16 @@ impl AppState {
                 if prefs_dirty {
                     let _ = self.workspace.save_preferences(&self.prefs);
                 }
+                if model.is_some()
+                    && let Some(tab_proj_key) = self
+                        .terminals
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == ev.terminal_id)
+                        .map(|t| t.project_key.clone())
+                {
+                    crate::terminal_chooser::save_roster_for_project(self, &tab_proj_key);
+                }
             }
             _ => {}
         }

@@ -647,6 +647,7 @@ pub(super) fn submit_turn_to_actor(
     };
 
     ops::maybe_auto_title_session(app, bundle, sidecar, &effective_prompt);
+    let _ = ops::ensure_route_settings_persisted(bundle, app.provider, &app.model, app.effort);
     app.push_user(&display_prompt);
     app.busy = true;
     let cancel = Arc::new(AtomicBool::new(false));

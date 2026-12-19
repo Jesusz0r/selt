@@ -356,14 +356,21 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
                 let explicit_title = entry.custom_title.then(|| entry.title.clone()).flatten();
                 let fallback_roster_title =
                     (!entry.custom_title).then(|| entry.title.clone()).flatten();
+                let (roster_provider, roster_model) = entry
+                    .model
+                    .as_deref()
+                    .and_then(|raw| raw.split_once('/'))
+                    .filter(|(p, m)| !p.trim().is_empty() && !m.trim().is_empty())
+                    .map(|(p, m)| (p.trim().to_string(), m.trim().to_string()))
+                    .unzip();
                 if let Ok((term_id, _)) = state.spawn_core_agent_configured(
                     Some(cwd),
                     None,
                     None,
                     entry.session_id,
                     entry.session_file.map(PathBuf::from),
-                    None,
-                    None,
+                    roster_provider,
+                    roster_model,
                     None,
                     None,
                     explicit_title,
@@ -1438,9 +1445,10 @@ impl AppState {
                 extra_env.push(("SELT_CORE_RESUME".to_string(), "1".to_string()));
             }
         }
-        // Fresh sessions honor explicit handoff overrides first, then reuse the source/active
-        // agent tab's model/effort (`copiedCoreModel`), falling back to `prefs`.
-        if !resuming {
+        // Always forward explicit overrides (including when resuming, so older session files
+        // without a `Settings` record still restore their roster model). Fall back to the
+        // source/active agent tab's model/effort and `prefs` strictly for fresh sessions.
+        let (resolved_provider, resolved_model, resolved_effort) = if !resuming {
             let active_agent_act = source_terminal_id
                 .as_deref()
                 .and_then(|tid| self.terminals.activity.activity_for(tid))
@@ -1465,22 +1473,24 @@ impl AppState {
                         .first()
                         .map(|r| (r.provider.clone(), r.model.clone()))
                 });
-            let resolved_provider =
-                provider_override.or_else(|| inherited_model.as_ref().map(|(p, _)| p.clone()));
-            let resolved_model =
-                model_override.or_else(|| inherited_model.as_ref().map(|(_, m)| m.clone()));
-            if let Some(prov) = resolved_provider {
-                extra_env.push(("SELT_CORE_PROVIDER".to_string(), prov));
-            }
-            if let Some(model) = resolved_model {
-                extra_env.push(("SELT_CORE_MODEL".to_string(), model));
-            }
-            let resolved_effort = effort_override
-                .or_else(|| active_agent_act.and_then(|a| a.thinking_level.clone()))
-                .or_else(|| self.prefs.default_effort.clone());
-            if let Some(eff) = resolved_effort {
-                extra_env.push(("SELT_CORE_EFFORT".to_string(), eff));
-            }
+            (
+                provider_override.or_else(|| inherited_model.as_ref().map(|(p, _)| p.clone())),
+                model_override.or_else(|| inherited_model.as_ref().map(|(_, m)| m.clone())),
+                effort_override
+                    .or_else(|| active_agent_act.and_then(|a| a.thinking_level.clone()))
+                    .or_else(|| self.prefs.default_effort.clone()),
+            )
+        } else {
+            (provider_override, model_override, effort_override)
+        };
+        if let Some(prov) = resolved_provider {
+            extra_env.push(("SELT_CORE_PROVIDER".to_string(), prov));
+        }
+        if let Some(model) = resolved_model {
+            extra_env.push(("SELT_CORE_MODEL".to_string(), model));
+        }
+        if let Some(eff) = resolved_effort {
+            extra_env.push(("SELT_CORE_EFFORT".to_string(), eff));
         }
 
         let mut args = vec![

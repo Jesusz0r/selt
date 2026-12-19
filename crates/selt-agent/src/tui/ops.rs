@@ -182,6 +182,33 @@ pub fn persist_route_settings(
     })
 }
 
+/// Ensure the session bundle records the active `provider/model` and `effort`.
+///
+/// Idempotent: skips appending when the replayed session already matches both
+/// values, or when no provider is configured.
+pub fn ensure_route_settings_persisted(
+    bundle: &SessionBundle,
+    provider: Option<ProviderId>,
+    model: &str,
+    effort: EffortLevel,
+) -> Result<(), String> {
+    let Some(provider) = provider else {
+        return Ok(());
+    };
+    let expected_model_ref = format!("{}/{model}", provider.as_str());
+    let replayed = bundle.replay(None).unwrap_or_default();
+    if replayed.model.as_deref() == Some(expected_model_ref.as_str())
+        && replayed.effort.as_deref() == Some(effort.as_str())
+    {
+        return Ok(());
+    }
+    bundle.append_record(&StoredSessionRecord::Settings {
+        storage_seq: replayed.last_seq + 1,
+        effort: effort.as_str().to_string(),
+        model: Some(expected_model_ref),
+    })
+}
+
 /// Load a persisted session title from an explicit startup env override or
 /// `<bundle_dir>/meta.json`, or derive one from the first replayed user message
 /// for legacy sessions lacking `meta.json`.
@@ -1051,6 +1078,75 @@ mod tests {
 
         let third = run_read_file(&ctx, &serde_json::json!({ "path": "src/lib.rs" }));
         assert!(third.content.contains("COMPACT_RULE_BODY"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_route_settings_persisted_is_idempotent_and_resumes_model() {
+        use crate::tui::state::TuiSessionConfig;
+
+        let root = temp_dir("ensure-route-settings");
+        let bundle = SessionBundle::new(root.join("sess"));
+
+        ensure_route_settings_persisted(
+            &bundle,
+            Some(ProviderId::OpenAi),
+            "gpt-6.2-sol",
+            EffortLevel::High,
+        )
+        .unwrap();
+        let after_first = bundle.replay(None).unwrap();
+        assert_eq!(after_first.model.as_deref(), Some("openai/gpt-6.2-sol"));
+        assert_eq!(after_first.effort.as_deref(), Some("high"));
+        assert_eq!(after_first.last_seq, 1);
+
+        ensure_route_settings_persisted(
+            &bundle,
+            Some(ProviderId::OpenAi),
+            "gpt-6.2-sol",
+            EffortLevel::High,
+        )
+        .unwrap();
+        let after_repeat = bundle.replay(None).unwrap();
+        assert_eq!(after_repeat.last_seq, 1);
+
+        ensure_route_settings_persisted(
+            &bundle,
+            Some(ProviderId::Anthropic),
+            "claude-sonnet-4-6",
+            EffortLevel::Low,
+        )
+        .unwrap();
+        let after_switch = bundle.replay(None).unwrap();
+        assert_eq!(
+            after_switch.model.as_deref(),
+            Some("anthropic/claude-sonnet-4-6")
+        );
+        assert_eq!(after_switch.effort.as_deref(), Some("low"));
+        assert_eq!(after_switch.last_seq, 2);
+
+        let mut resumed = TuiApp::new(TuiSessionConfig {
+            provider: Some(ProviderId::OpenAi),
+            model: "default-other-model".to_string(),
+            cwd: root.clone(),
+            effort: EffortLevel::Medium,
+            context_window: 100_000,
+            permission_mode: AgentPermissionMode::Always,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: crate::front_matter::InstructionLoad::NotLoaded,
+                project_instructions: crate::front_matter::InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        });
+        apply_resume_session(&mut resumed, &bundle, 42);
+        assert_eq!(resumed.provider, Some(ProviderId::Anthropic));
+        assert_eq!(resumed.model, "claude-sonnet-4-6");
+        assert_eq!(resumed.effort, EffortLevel::Low);
 
         let _ = fs::remove_dir_all(&root);
     }

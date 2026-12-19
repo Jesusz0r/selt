@@ -1130,23 +1130,27 @@ fn run_tui_loop(
             }
         }
 
-        if (
-            app.provider,
-            app.model.as_str(),
-            app.effort,
-            app.permission_mode,
-        ) != (
-            last_emitted_route.0,
-            last_emitted_route.1.as_str(),
-            last_emitted_route.2,
-            last_emitted_route.3,
-        ) {
+        let route_changed = (app.provider, app.model.as_str(), app.effort)
+            != (
+                last_emitted_route.0,
+                last_emitted_route.1.as_str(),
+                last_emitted_route.2,
+            );
+        if route_changed || app.permission_mode != last_emitted_route.3 {
             last_emitted_route = (
                 app.provider,
                 app.model.clone(),
                 app.effort,
                 app.permission_mode,
             );
+            if route_changed && app.provider.is_some() {
+                let _ = ops::ensure_route_settings_persisted(
+                    bundle,
+                    app.provider,
+                    &app.model,
+                    app.effort,
+                );
+            }
             engine_actor.set_permission_mode(app.permission_mode);
             let full = app
                 .provider
@@ -1175,6 +1179,8 @@ fn run_tui_loop(
             && !app.has_queued_prompts()
         {
             let batch = std::mem::take(&mut pending_inbox);
+            let _ =
+                ops::ensure_route_settings_persisted(bundle, app.provider, &app.model, app.effort);
             submit_inbox_turn_to_actor(app, batch, &engine_actor, &mut active_cancel);
             app.scroll_to_bottom();
             needs_redraw = true;
