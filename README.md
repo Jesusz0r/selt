@@ -57,6 +57,12 @@ New to Selt? Read **[`docs/reference/USER-GUIDE.md`](docs/reference/USER-GUIDE.m
 | Worldlines | fork runs into isolated A/B candidates via `selt-core`, compare diffs, export patches, three-way merge with durable journaling, or discard |
 | Themes & shortcuts | Dark / Light / High contrast / Atom themes, editor & terminal font settings, remappable shortcuts, session retention pruning, and CLI PATH installer |
 
+## Agent benchmark
+
+Across 9 isolated coding and instruction-adherence tasks using the exact same model (`deepseek-v4.1-flash`, `effort: medium`), `selt-agent` matches OpenCode and Pi at a 100% pass rate while using **65.5% fewer total tokens than OpenCode** and **44.0% fewer than Pi**.
+
+![Selt vs OpenCode vs Pi — 9-task agent harness benchmark results](docs/assets/benchmark-results.png)
+
 ## Install
 
 Packaged releases support **macOS (Apple Silicon)** and **Linux x64**.
