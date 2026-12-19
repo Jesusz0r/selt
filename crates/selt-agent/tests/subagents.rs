@@ -1512,6 +1512,16 @@ fn write_file_execution_resets_no_progress_hops_to_zero() {
                 usage: ResponseUsage::default(),
             },
             ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "b1",
+                    "name": "bash",
+                    "input": {"command": "test -f progress.txt"}
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
                 blocks: vec![json!({"type": "text", "text": "done"})],
                 stop_reason: StopReason::EndTurn,
                 usage: ResponseUsage::default(),
@@ -1614,6 +1624,16 @@ fn same_turn_write_file_and_sessions_send_resets_hops_before_wave_two() {
                         }
                     }),
                 ],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            },
+            ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "b1",
+                    "name": "bash",
+                    "input": {"command": "test -f progress.txt"}
+                })],
                 stop_reason: StopReason::ToolUse,
                 usage: ResponseUsage::default(),
             },
