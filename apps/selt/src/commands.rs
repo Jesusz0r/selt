@@ -288,6 +288,7 @@ impl AppState {
     }
 
     pub(crate) fn close_terminal_tab_by_index(&mut self, idx: usize) {
+        let closed_proj_key = self.terminals.tabs.get(idx).map(|t| t.project_key.clone());
         if let Some(tab) = self.terminals.tabs.get(idx) {
             let tid = tab.id.clone();
             let claim_info = match &tab.kind {
@@ -317,7 +318,11 @@ impl AppState {
             }
         }
         self.terminals.close_tab(idx);
-        crate::terminal_chooser::save_active_roster(self);
+        if let Some(proj_key) = closed_proj_key {
+            crate::terminal_chooser::save_roster_for_project(self, &proj_key);
+        } else {
+            crate::terminal_chooser::save_active_roster(self);
+        }
         self.sync_attention_and_notifications();
     }
 

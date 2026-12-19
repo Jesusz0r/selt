@@ -596,3 +596,144 @@ fn cli_secret_broker_keeps_secrets_blind_across_env_auth_and_exec() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn background_handoff_persists_to_target_roster_and_merges_with_unrestored_tabs() {
+    use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let data_dir = temp_dir("bg-handoff-roster-data");
+    let proj_a = data_dir.join("proj-a");
+    let proj_b = data_dir.join("proj-b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+
+    let mock_agent = data_dir.join("mock-agent.sh");
+    fs::write(&mock_agent, "#!/bin/sh\nsleep 1\n").unwrap();
+    let mut perms = fs::metadata(&mock_agent).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_agent, perms).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_a).unwrap();
+    let proj_a_key = state.active_project_key();
+    state.open_project_dir(&proj_b).unwrap();
+    let proj_b_key = state.active_project_key();
+    assert_ne!(proj_a_key, proj_b_key);
+
+    // Seed an existing saved roster entry for `proj_a` (not restored into memory yet).
+    let existing_entry = TerminalRosterEntry {
+        id: "term-1".into(),
+        kind: RosterTerminalType::Shell,
+        engine: None,
+        shell: Some("/bin/sh".into()),
+        cli: None,
+        cwd: Some(proj_a.to_string_lossy().into_owned()),
+        session_id: None,
+        cli_session: None,
+        model: None,
+        session_file: None,
+        title: Some("Existing Shell".into()),
+        custom_title: true,
+    };
+    state
+        .roster
+        .save(&proj_a_key, std::slice::from_ref(&existing_entry))
+        .unwrap();
+
+    // Seed a saved roster entry for General Workspace (`__general__`).
+    let general_entry = TerminalRosterEntry {
+        id: "term-1".into(),
+        kind: RosterTerminalType::Shell,
+        engine: None,
+        shell: Some("/bin/sh".into()),
+        cli: None,
+        cwd: Some(data_dir.to_string_lossy().into_owned()),
+        session_id: None,
+        cli_session: None,
+        model: None,
+        session_file: None,
+        title: Some("General Shell".into()),
+        custom_title: true,
+    };
+    state
+        .roster
+        .save(
+            crate::unsaved::GENERAL_WORKSPACE_KEY,
+            std::slice::from_ref(&general_entry),
+        )
+        .unwrap();
+
+    // Spawn a background-project agent handoff into `proj_a` while `proj_b` is active,
+    // using an isolated `session_file` under `data_dir` (never host `~/.selt`).
+    let isolated_session_file = data_dir
+        .join("agent-sessions")
+        .join(&proj_a_key)
+        .join("bg-sess-1")
+        .join("current")
+        .join("session.jsonl");
+    let (bg_tid, bg_sid) = state
+        .spawn_core_agent_with_bin(
+            mock_agent,
+            Some(proj_a.clone()),
+            Some(proj_a_key.clone()),
+            None,
+            Some("bg-sess-1".into()),
+            Some(isolated_session_file),
+            Some("openai".into()),
+            Some("gpt-5.4".into()),
+            Some("medium".into()),
+            Some("Work on proj_a".into()),
+            Some("BG Handoff".into()),
+            true,
+            true,
+        )
+        .expect("background handoff spawn");
+    assert_eq!(bg_sid, "bg-sess-1");
+
+    // Both the pre-existing unrestored entry and the new handoff entry must be persisted
+    // with distinct `term-N` IDs so `parse_terminal_roster` keeps both.
+    let saved = state.roster.load(&proj_a_key).entries;
+    assert_eq!(saved.len(), 2, "expected merged roster, got: {saved:?}");
+    assert_ne!(saved[0].id, saved[1].id);
+    assert!(
+        saved
+            .iter()
+            .any(|e| e.title.as_deref() == Some("Existing Shell"))
+    );
+    assert!(
+        saved
+            .iter()
+            .any(|e| e.session_id.as_deref() == Some("bg-sess-1")
+                && e.title.as_deref() == Some("BG Handoff"))
+    );
+
+    // Switching to `proj_a` restores `Existing Shell` alongside the live handoff tab
+    // without duplicating the live handoff tab.
+    state.select_project_index(0);
+    let proj_a_tabs: Vec<_> = state
+        .terminals
+        .tabs
+        .iter()
+        .filter(|t| t.project_key == proj_a_key)
+        .collect();
+    assert_eq!(proj_a_tabs.len(), 2);
+    assert_eq!(
+        proj_a_tabs.iter().filter(|t| t.id == bg_tid).count(),
+        1,
+        "live handoff tab must not be duplicated on restore"
+    );
+    assert!(
+        proj_a_tabs.iter().any(|t| t.title == "Existing Shell"),
+        "existing saved tab must still restore when a background handoff tab is already live"
+    );
+
+    // Switching to General Workspace restores `__general__`'s saved roster.
+    state.select_general_workspace();
+    assert!(state.terminals.tabs.iter().any(|t| {
+        t.project_key == crate::unsaved::GENERAL_WORKSPACE_KEY && t.title == "General Shell"
+    }));
+
+    let _ = fs::remove_dir_all(&data_dir);
+}

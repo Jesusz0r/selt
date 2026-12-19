@@ -119,7 +119,7 @@ impl AppState {
         self.show_explorer = false;
         self.active_branch = None;
         self.cached_tree.clear();
-        self.terminals.set_active_project(GENERAL_WORKSPACE_KEY);
+        crate::terminal_chooser::sync_terminals_for_active_project(self);
         self.persist_preferences_if_healthy();
     }
 

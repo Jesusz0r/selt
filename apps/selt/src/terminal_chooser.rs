@@ -3,6 +3,7 @@
 //! Lists Selt's native `Agent (core)` (`selt-agent`), detected external CLIs
 //! (`codex`, `claude`, `grok`, `agy`/Gemini, `muse`), and available interactive shells.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use selt_runtime::external_cli::server::{HookMessage, HookServer, hook_socket_pa
 use selt_runtime::external_cli::session::{
     external_cli_handoff_args, external_cli_resume_args, hook_session_id,
 };
-use selt_runtime::roster::RosterTerminalType;
+use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
 use selt_runtime::terminal::{
     ExternalCliOption, available_shells, default_shell, external_cli_options, resolve_external_cli,
 };
@@ -182,9 +183,114 @@ pub(crate) fn active_roster_key(state: &AppState) -> String {
         .unwrap_or_else(|| crate::unsaved::GENERAL_WORKSPACE_KEY.to_string())
 }
 
+fn roster_entry_matches(a: &TerminalRosterEntry, b: &TerminalRosterEntry) -> bool {
+    match (&a.kind, &b.kind) {
+        (RosterTerminalType::Agent, RosterTerminalType::Agent) => {
+            (a.session_id.is_some() && a.session_id == b.session_id)
+                || (a.session_file.is_some() && a.session_file == b.session_file)
+        }
+        (RosterTerminalType::Shell, RosterTerminalType::Shell) if a.cli.is_some() => {
+            if a.cli != b.cli {
+                return false;
+            }
+            let a_sess = a
+                .cli_session
+                .as_deref()
+                .or(a.session_id.as_deref())
+                .filter(|s| !s.is_empty());
+            let b_sess = b
+                .cli_session
+                .as_deref()
+                .or(b.session_id.as_deref())
+                .filter(|s| !s.is_empty());
+            a_sess.is_some() && a_sess == b_sess
+        }
+        _ => false,
+    }
+}
+
+fn live_tab_matches_roster_entry(
+    tab: &selt_terminal::state::TerminalTab,
+    entry: &TerminalRosterEntry,
+) -> bool {
+    match (&tab.kind, &entry.kind) {
+        (
+            TerminalTabKind::Agent {
+                session_id,
+                session_file,
+            },
+            RosterTerminalType::Agent,
+        ) => {
+            (session_id.is_some() && session_id == &entry.session_id)
+                || (session_file.as_ref().is_some_and(|p| {
+                    entry.session_file.as_deref() == Some(p.to_string_lossy().as_ref())
+                }))
+        }
+        (
+            TerminalTabKind::ExternalCli {
+                id: cli_id,
+                session_id,
+                ..
+            },
+            RosterTerminalType::Shell,
+        ) => {
+            if entry.cli.as_deref() != Some(cli_id.as_str()) {
+                return false;
+            }
+            let live_sess = session_id.as_deref().filter(|s| !s.is_empty());
+            let entry_sess = entry
+                .cli_session
+                .as_deref()
+                .or(entry.session_id.as_deref())
+                .filter(|s| !s.is_empty());
+            live_sess.is_some() && live_sess == entry_sess
+        }
+        _ => false,
+    }
+}
+
+fn merge_unrestored_roster_entries(
+    existing: Vec<TerminalRosterEntry>,
+    live: Vec<TerminalRosterEntry>,
+) -> Vec<TerminalRosterEntry> {
+    let mut merged = existing;
+    let mut used_ids: HashSet<String> = merged.iter().map(|e| e.id.clone()).collect();
+    for mut entry in live {
+        if let Some(slot) = merged
+            .iter_mut()
+            .find(|slot| roster_entry_matches(slot, &entry))
+        {
+            let kept_id = slot.id.clone();
+            entry.id = kept_id;
+            *slot = entry;
+            continue;
+        }
+        if used_ids.contains(&entry.id) {
+            let mut n = 1usize;
+            let unique_id = loop {
+                let candidate = format!("term-{n}");
+                if !used_ids.contains(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+            };
+            entry.id = unique_id;
+        }
+        used_ids.insert(entry.id.clone());
+        merged.push(entry);
+    }
+    merged
+}
+
 pub(crate) fn save_roster_for_project(state: &AppState, project_key: &str) {
-    let entries = state.terminals.to_roster_entries_for_project(project_key);
-    let _ = state.roster.save(project_key, &entries);
+    let live = state.terminals.to_roster_entries_for_project(project_key);
+    if project_key == active_roster_key(state) || state.terminals.is_project_restored(project_key) {
+        let _ = state.roster.save(project_key, &live);
+    } else {
+        let existing = state.roster.load(project_key).entries;
+        let merged = merge_unrestored_roster_entries(existing, live);
+        let _ = state.roster.save(project_key, &merged);
+    }
 }
 
 pub(crate) fn save_active_roster(state: &AppState) {
@@ -217,6 +323,11 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
     let key = active_roster_key(state);
     state.terminals.set_active_project(key.clone());
     state.terminals.mark_project_restored(&key);
+    let prev_active_id = state
+        .terminals
+        .active_tab()
+        .filter(|t| t.project_key == key)
+        .map(|t| t.id.clone());
     let loaded = state.roster.load(&key);
     if loaded.entries.is_empty() {
         return;
@@ -225,6 +336,14 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
     let cli_catalog = external_cli_options();
     let fallback_cwd = state.default_terminal_cwd();
     for entry in loaded.entries {
+        if state
+            .terminals
+            .tabs
+            .iter()
+            .any(|t| t.project_key == key && live_tab_matches_roster_entry(t, &entry))
+        {
+            continue;
+        }
         let cwd = entry
             .cwd
             .as_deref()
@@ -302,14 +421,21 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
             }
         }
     }
+    if let Some(id) = prev_active_id
+        && let Some(idx) = state
+            .terminals
+            .tabs
+            .iter()
+            .position(|t| t.id == id && t.project_key == key)
+    {
+        state.terminals.active = Some(idx);
+    }
 }
 
 pub(crate) fn sync_terminals_for_active_project(state: &mut AppState) {
     let key = active_roster_key(state);
     state.terminals.set_active_project(key.clone());
-    if state.terminals.mark_project_restored(&key)
-        && state.terminals.visible_tab_indices().is_empty()
-    {
+    if state.terminals.mark_project_restored(&key) {
         restore_active_roster(state);
     }
 }
@@ -451,7 +577,7 @@ fn spawn_external_cli_tab_with_args(
     {
         Ok(term_id) => {
             if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == term_id) {
-                tab.project_key = target_proj_key;
+                tab.project_key = target_proj_key.clone();
                 if let Some(title) = title_override.filter(|t| !t.trim().is_empty()) {
                     tab.title = title.trim().to_string();
                     tab.custom_title = true;
@@ -468,9 +594,8 @@ fn spawn_external_cli_tab_with_args(
                     state.active_pane = ActivePane::Terminal;
                     state.set_terminal_fullscreen(false);
                 }
-                if is_active_project {
-                    save_active_roster(state);
-                } else {
+                save_roster_for_project(state, &target_proj_key);
+                if !is_active_project {
                     state.push_toast(
                         crate::notifications::ToastTone::Info,
                         format!("Handed off to {label} in background project"),
@@ -602,7 +727,8 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         && session_id.as_deref() != Some(sess_id.as_str())
     {
         *session_id = Some(sess_id);
-        save_active_roster(state);
+        let tab_proj_key = tab.project_key.clone();
+        save_roster_for_project(state, &tab_proj_key);
         changed = true;
     }
 
@@ -1318,21 +1444,21 @@ impl AppState {
                     )
                 };
                 if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == term_id) {
-                    tab.project_key = proj_key;
+                    tab.project_key = proj_key.clone();
                     tab.title = resolved_title;
                     tab.custom_title = resolved_custom;
                 }
                 if !effective_focus && (!is_active_project || prev_active.is_some()) {
                     self.terminals.active = prev_active;
                 }
+                if persist_roster {
+                    save_roster_for_project(self, &proj_key);
+                }
                 if is_active_project {
                     self.show_terminal = true;
                     if effective_focus {
                         self.active_pane = ActivePane::Terminal;
                         self.set_terminal_fullscreen(false);
-                    }
-                    if persist_roster {
-                        save_active_roster(self);
                     }
                 } else if !title_override
                     .as_deref()

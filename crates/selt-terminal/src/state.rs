@@ -520,6 +520,10 @@ impl TerminalManager {
         self.restored_projects.insert(key.to_string())
     }
 
+    pub fn is_project_restored(&self, key: &str) -> bool {
+        self.restored_projects.contains(key)
+    }
+
     fn unregister_tab(&mut self, id: &str) {
         self.sidecar.unregister_terminal(id);
         self.activity.remove_terminal(id);

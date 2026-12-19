@@ -817,6 +817,7 @@ impl AppState {
                 if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == terminal_id) {
                     tab.project_key = new_key;
                 }
+                crate::terminal_chooser::sync_terminals_for_active_project(self);
             } else {
                 if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == terminal_id) {
                     tab.project_key = GENERAL_WORKSPACE_KEY.to_string();

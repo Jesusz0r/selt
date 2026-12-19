@@ -509,6 +509,7 @@ impl AppState {
                 if target.is_dir() {
                     match self.open_project_dir(&target) {
                         Ok(()) => {
+                            crate::terminal_chooser::sync_terminals_for_active_project(self);
                             let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                                 format!("Opened project {}", target.display()),
                                 None,
@@ -531,7 +532,9 @@ impl AppState {
                             None,
                         ));
                     } else if let Some(parent) = target.parent() {
-                        let _ = self.open_project_dir(parent);
+                        if self.open_project_dir(parent).is_ok() {
+                            crate::terminal_chooser::sync_terminals_for_active_project(self);
+                        }
                         if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
                             self.open_file_with_focus(name, false, !no_focus);
                             if let Some(l) = line {
