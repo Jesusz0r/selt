@@ -19,8 +19,8 @@ use crate::catalog::CatalogRouteHints;
 use crate::compaction::FileInventory;
 use crate::engine_compaction::{
     CompactionCtx, IncompleteRetryKind, StreamTurnCtx, blocks_have_pending_server_tools,
-    format_turn_meter_full, history_has_pending_server_tools, pre_request_compact_with_summarizer,
-    stream_turn_with_overflow_recovery,
+    format_model_turn_meter, format_turn_meter_full, history_has_pending_server_tools,
+    pre_request_compact_with_summarizer, stream_turn_with_overflow_recovery,
 };
 use crate::engine_runtime::{compute_main_turn_cost, summarize_evicted_with_transport};
 use crate::engine_subagents::{
@@ -1041,14 +1041,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     is_error: res.is_error,
                 });
             }
-            let model_meter = if self.open_preview_tabs.is_empty() {
-                meter
-            } else {
-                format!(
-                    "{meter} · open_previews={} (close unneeded tabs when done)",
-                    self.open_preview_tabs.join(",")
-                )
-            };
+            let model_meter = format_model_turn_meter(
+                turns,
+                response.usage.total_input_tokens().unwrap_or(0),
+                usable_window,
+                &self.open_preview_tabs,
+            );
             result_blocks.push(json!({ "type": "text", "text": model_meter }));
 
             let stall_verdict = if !steered_now.is_empty() {

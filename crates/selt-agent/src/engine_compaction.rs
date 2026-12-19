@@ -481,6 +481,32 @@ pub fn format_turn_meter_full(
     line
 }
 
+/// Format minimal `[meter] ` line persisted into tool-result history for the model
+/// (~18 bytes vs ~81 bytes for the UI meter) while preserving the `[meter] ` filter
+/// prefix and `open_previews=` tracking without mutating cached history.
+pub fn format_model_turn_meter(
+    turns: usize,
+    total_in: u64,
+    usable_window: u64,
+    open_preview_tabs: &[String],
+) -> String {
+    let ctx_pct = if usable_window > 0 {
+        ((total_in as f64 / usable_window as f64) * 100.0).round() as u64
+    } else {
+        0
+    };
+    if open_preview_tabs.is_empty() {
+        format!("[meter] t{turns} ctx={ctx_pct}%")
+    } else {
+        format!(
+            "[meter] t{turns} ctx={ctx_pct}% open_previews={}",
+            open_preview_tabs.join(",")
+        )
+    }
+}
+
+pub const RECOVERY_NUDGE_PREFIX: &str = "[Recovery] ";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncompleteRetryKind {
     EmptyResponse,
@@ -1168,5 +1194,31 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_model_turn_meter_is_compact_and_preserves_prefix_and_previews() {
+        let full = format_turn_meter_full(
+            3,
+            4_238,
+            200,
+            100_000,
+            Some(0.85),
+            Some(0.0005),
+            Some(2_100),
+            Some(0.59),
+            0,
+        );
+        let compact = format_model_turn_meter(3, 4_238, 100_000, &[]);
+        assert!(compact.starts_with("[meter] "));
+        assert_eq!(compact, "[meter] t3 ctx=4%");
+        assert!(compact.len() < full.len());
+
+        let tabs = vec!["preview-1".to_string(), "preview-2".to_string()];
+        let with_tabs = format_model_turn_meter(3, 4_238, 100_000, &tabs);
+        assert_eq!(
+            with_tabs,
+            "[meter] t3 ctx=4% open_previews=preview-1,preview-2"
+        );
     }
 }

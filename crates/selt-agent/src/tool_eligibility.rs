@@ -25,16 +25,29 @@ pub fn session_omits_tool(name: &str, scope: SessionToolScope) -> bool {
         && matches!(name, "spawn_subagent" | "handoff" | "schedule" | "secret")
 }
 
-/// True when the host environment exposes the backing runtime/binary for `name`.
-pub fn is_host_tool_available(name: &str) -> bool {
+/// Pure helper evaluating host tool visibility without reading process environment.
+pub fn is_host_tool_available_with(
+    name: &str,
+    preview_available: bool,
+    browser_available: bool,
+    desktop_available: bool,
+) -> bool {
     match name {
-        "preview" | "handoff" | "schedule" | "secret" => {
-            crate::tools::preview::is_preview_available()
-        }
-        "browser" => crate::tools::browser::is_browser_available(),
-        "desktop" => crate::tools::desktop::is_desktop_available(),
+        "preview" | "handoff" | "schedule" | "secret" => preview_available,
+        "browser" => !preview_available && browser_available,
+        "desktop" => desktop_available,
         _ => true,
     }
+}
+
+/// True when the host environment exposes the backing runtime/binary for `name`.
+pub fn is_host_tool_available(name: &str) -> bool {
+    is_host_tool_available_with(
+        name,
+        crate::tools::preview::is_preview_available(),
+        crate::tools::browser::is_browser_available(),
+        crate::tools::desktop::is_desktop_available(),
+    )
 }
 
 /// Process-stable omissions including `read_only` subagent schema filtering (omits refused
@@ -58,4 +71,31 @@ pub fn read_only_rejects_tool(name: &str) -> bool {
 /// Discovery tools stay declared when at least one configured or connected MCP server exists.
 pub fn mcp_discovery_declared(catalog_size: usize, configured_servers: usize) -> bool {
     catalog_size > 0 || configured_servers > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_is_hidden_when_preview_is_available() {
+        assert!(is_host_tool_available_with("preview", true, true, false));
+        assert!(!is_host_tool_available_with("browser", true, true, false));
+
+        assert!(!is_host_tool_available_with("preview", false, true, false));
+        assert!(is_host_tool_available_with("browser", false, true, false));
+
+        assert!(!is_host_tool_available_with("preview", false, false, false));
+        assert!(!is_host_tool_available_with("browser", false, false, false));
+
+        assert!(is_host_tool_available_with("desktop", true, true, true));
+        assert!(!is_host_tool_available_with("desktop", false, true, false));
+        assert!(is_host_tool_available_with(
+            "read_file",
+            false,
+            false,
+            false
+        ));
+        assert!(is_host_tool_available_with("bash", true, true, true));
+    }
 }

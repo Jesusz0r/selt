@@ -420,6 +420,14 @@ fn is_tool_result_user_msg(msg: &WireMessage) -> bool {
         })
 }
 
+fn is_recovery_nudge_user_msg(msg: &WireMessage) -> bool {
+    msg.role == MessageRole::User
+        && msg
+            .content
+            .as_str()
+            .is_some_and(|s| s.starts_with(crate::engine_compaction::RECOVERY_NUDGE_PREFIX))
+}
+
 fn completions_accepts_reasoning_content(provider: ProviderId, model: &str) -> bool {
     if !matches!(
         provider,
@@ -441,10 +449,9 @@ fn completions_accepts_reasoning_content(provider: ProviderId, model: &str) -> b
 fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
     let allow_reasoning_content =
         completions_accepts_reasoning_content(params.provider, params.model);
-    let latest_user_prompt_idx = params
-        .messages
-        .iter()
-        .rposition(|m| m.role == MessageRole::User && !is_tool_result_user_msg(m));
+    let latest_user_prompt_idx = params.messages.iter().rposition(|m| {
+        m.role == MessageRole::User && !is_tool_result_user_msg(m) && !is_recovery_nudge_user_msg(m)
+    });
     let mut messages = vec![json!({ "role": "system", "content": params.system })];
     for (msg_idx, m) in params.messages.iter().enumerate() {
         let role = match m.role {
@@ -1402,5 +1409,78 @@ mod tests {
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["role"], "user");
         assert_eq!(arr[1]["role"], "user");
+    }
+
+    #[test]
+    fn completions_recovery_nudge_preserves_prior_reasoning_content_and_prefix() {
+        let base_msgs = vec![
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("Fix bug"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "Step-by-step analysis" },
+                    { "type": "tool_use", "id": "call_1", "name": "edit", "input": { "path": "a.rs" } }
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!([
+                    { "type": "tool_result", "tool_use_id": "call_1", "content": "ok" },
+                    { "type": "text", "text": "[meter] turn 1" }
+                ]),
+            },
+        ];
+        let build = |messages: &[WireMessage]| {
+            build_request_body(&TurnRequestParams {
+                provider: ProviderId::OpenCodeGo,
+                protocol: ProviderProtocol::OpenAiCompletions,
+                model: "deepseek-v4.1-flash",
+                system: "sys",
+                messages,
+                tools: &[],
+                max_tokens: 1024,
+                effort: EffortLevel::Medium,
+                effort_control: EffortControl::ProviderDefault,
+                session_id: "s1",
+                include_anthropic_web_search: false,
+                read_only: false,
+                cache_identity: None,
+                anthropic_cache_markers: false,
+                prompt_cache_key: false,
+                prompt_cache_options: false,
+                prompt_cache_breakpoints: false,
+            })
+        };
+
+        let before = build(&base_msgs);
+        let before_arr = before["messages"].as_array().unwrap();
+
+        let mut with_recovery_msgs = base_msgs.clone();
+        with_recovery_msgs.push(WireMessage {
+            role: MessageRole::User,
+            content: Value::String(format!(
+                "{}File edits require a passing bash check.",
+                crate::engine_compaction::RECOVERY_NUDGE_PREFIX
+            )),
+        });
+        let with_recovery = build(&with_recovery_msgs);
+        let recovery_arr = with_recovery["messages"].as_array().unwrap();
+        assert_eq!(&recovery_arr[..before_arr.len()], before_arr.as_slice());
+        assert_eq!(
+            recovery_arr[2]["reasoning_content"],
+            "Step-by-step analysis"
+        );
+
+        let mut next_user_msgs = base_msgs;
+        next_user_msgs.push(WireMessage {
+            role: MessageRole::User,
+            content: json!("Now do step 2"),
+        });
+        let next_user = build(&next_user_msgs);
+        let next_arr = next_user["messages"].as_array().unwrap();
+        assert!(next_arr[2].get("reasoning_content").is_none());
     }
 }
