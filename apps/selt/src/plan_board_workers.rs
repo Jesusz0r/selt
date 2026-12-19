@@ -282,10 +282,17 @@ impl AppState {
             .subagent_host
             .drain_settled_notifications();
         for (_parent_tid, res) in settled {
-            let tone = match res.outcome {
-                SubagentOutcome::Settled => ToastTone::Info,
-                SubagentOutcome::Failed | SubagentOutcome::Killed => ToastTone::Warning,
+            let (tone, sound_event) = match res.outcome {
+                SubagentOutcome::Settled => (
+                    ToastTone::Info,
+                    selt_shared::preferences::SoundEvent::TaskDone,
+                ),
+                SubagentOutcome::Failed | SubagentOutcome::Killed => (
+                    ToastTone::Warning,
+                    selt_shared::preferences::SoundEvent::RunFailed,
+                ),
             };
+            self.dispatch_sound_alert(sound_event);
             self.push_toast(
                 tone,
                 format!("Subagent {} {}", res.run_id, res.outcome.as_str()),

@@ -105,8 +105,9 @@ mod macos {
 
     // UNAuthorizationOptionBadge (1<<0) | Sound (1<<1) | Alert (1<<2)
     const UN_AUTH_OPTIONS: usize = (1 << 0) | (1 << 1) | (1 << 2);
-    // UNNotificationPresentationOptionSound (1<<1) | List (1<<3) | Banner (1<<4)
-    const UN_PRESENT_OPTIONS: usize = (1 << 1) | (1 << 3) | (1 << 4);
+    // UNNotificationPresentationOptionList (1<<3) | Banner (1<<4).
+    // Alert sounds are owned solely by `selt_runtime::sound`.
+    const UN_PRESENT_OPTIONS: usize = (1 << 3) | (1 << 4);
     const DISMISS_ACTION_ID: &str = "com.apple.UNNotificationDismissActionIdentifier";
     const TERMINAL_ID_KEY: &str = "terminalId";
 
@@ -305,15 +306,6 @@ mod macos {
         unsafe {
             let _: () = msg_send![&*content, setTitle: &*ns_title];
             let _: () = msg_send![&*content, setBody: &*ns_body];
-        }
-
-        if let Some(sound_cls) = AnyClass::get(c"UNNotificationSound") {
-            let sound: Option<Retained<AnyObject>> = unsafe { msg_send![sound_cls, defaultSound] };
-            if let Some(sound) = sound {
-                unsafe {
-                    let _: () = msg_send![&*content, setSound: &*sound];
-                }
-            }
         }
 
         if let Some(tid) = terminal_id.filter(|t| !t.is_empty()) {

@@ -170,6 +170,7 @@ impl AppState {
         self.mcp_ui.custom_token_input.set_focused(false);
         self.mcp_ui.token_input.set_focused(false);
         self.mcp_ui.companion.port_input.focused = false;
+        self.expanded_sound_event = None;
     }
 
     pub(crate) fn handle_settings_escape(&mut self) {
@@ -187,6 +188,10 @@ impl AppState {
             self.confirm_clear_browser_data = false;
         } else if self.settings_tab == SettingsTab::Mcp && self.mcp_ui.bg_oauth_for.is_some() {
             self.cancel_mcp_oauth();
+        } else if self.settings_tab == SettingsTab::AgentAlerts
+            && self.expanded_sound_event.is_some()
+        {
+            self.expanded_sound_event = None;
         } else if self.settings_search.focused && !self.settings_search.text.is_empty() {
             self.settings_search.replace_text(String::new());
         } else if self.settings_tab == SettingsTab::Mcp

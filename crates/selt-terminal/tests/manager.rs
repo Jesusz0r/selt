@@ -765,3 +765,30 @@ fn ime_clearing_preedit_keeps_pending_commit_active_until_commit_or_cancel() {
     rt.frame(0.0);
     assert_eq!(rt.state.focus_hits, 1);
 }
+
+#[test]
+fn bell_event_from_pty_is_queued_and_drained_cleanly() {
+    let mut mgr = TerminalManager::new(None);
+    let tid = mgr
+        .spawn_command(
+            "bell".into(),
+            "/bin/sh".into(),
+            vec!["-c".into(), "printf '\\007'; sleep 0.05".into()],
+            std::env::temp_dir(),
+        )
+        .expect("spawn bell command");
+
+    let mut bells = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        mgr.poll();
+        bells.extend(mgr.take_bell_terminals());
+        if !bells.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    assert_eq!(bells, vec![tid]);
+    assert!(mgr.take_bell_terminals().is_empty());
+}

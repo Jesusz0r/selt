@@ -1435,3 +1435,222 @@ fn terminal_ime_and_focus_retention_across_fullscreen_explorer_and_bg_opens() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
 }
+
+#[test]
+fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_settings() {
+    use selt_runtime::workspace::WorkspaceManager;
+    use selt_shared::preferences::{AlertSound, SoundAlertsConfig, SoundEvent};
+    use selt_shared::subagent_approval::SubagentApprovalRequest;
+
+    let data_dir = temp_dir("sound-alerts-data");
+    let proj = temp_dir("sound-alerts-proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    let tid = state.terminals.seed_demo_tab("agent-1", b"ready\r\n");
+    state.terminals.activate_tab(0);
+    state.window_focused = true;
+    state.show_terminal = true;
+
+    // 1. Blocked sound plays even when the active terminal is focused (while toast stays hidden).
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::PermissionRequest {
+            reason: "Approve bash".into(),
+        },
+    });
+    state.sync_attention_and_notifications();
+    assert!(state.toast_notice.is_none());
+    assert_eq!(
+        state.dispatched_sounds,
+        vec![(SoundEvent::Blocked, AlertSound::Ping)]
+    );
+
+    // Subagent approval shares Blocked event and is coalesced within cooldown.
+    state
+        .plan_board_ui
+        .pending_approvals
+        .push(SubagentApprovalRequest {
+            request_id: "req-sound".into(),
+            parent_terminal_id: tid.clone(),
+            run_id: "bg-1".into(),
+            command: "cargo check".into(),
+            reason: "needs approval".into(),
+            created_at: 1,
+        });
+    state.sync_attention_and_notifications();
+    assert_eq!(state.dispatched_sounds.len(), 1);
+
+    // 2. TaskDone (Working -> Idle clean turn completion).
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentStart { run_id: None },
+    });
+    state.sync_attention_and_notifications();
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    state.sync_attention_and_notifications();
+    assert_eq!(
+        state.dispatched_sounds.last().copied(),
+        Some((SoundEvent::TaskDone, AlertSound::Glass))
+    );
+
+    // 3. RunFailed.
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("failure".into()),
+            critical_class: Some("no-quiet-wins".into()),
+        },
+    });
+    state.sync_attention_and_notifications();
+    assert_eq!(
+        state.dispatched_sounds.last().copied(),
+        Some((SoundEvent::RunFailed, AlertSound::Basso))
+    );
+
+    // 4. VerifyPassed & VerifyFailed + Scheduled + TerminalBell direct checks.
+    state
+        .verify
+        .start_verify(&tid, 1, proj.clone(), Some("echo ok"), false)
+        .expect("start verify");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if state.verify.poll()
+            && state.verify.info_for(&tid).state == selt_runtime::verify::VerifyState::Pass
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert_eq!(
+        state.verify.info_for(&tid).state,
+        selt_runtime::verify::VerifyState::Pass
+    );
+    state.notify_verify_finished(&tid);
+    state.notify_verify_finished(&tid); // deduped by seen_verify_pass_keys
+    assert_eq!(
+        state
+            .dispatched_sounds
+            .iter()
+            .filter(|(e, _)| *e == SoundEvent::VerifyPassed)
+            .count(),
+        1
+    );
+    state.dispatch_sound_alert(SoundEvent::VerifyFailed);
+    state.dispatch_sound_alert(SoundEvent::VerifyFailed); // cooldown
+    state.dispatch_sound_alert(SoundEvent::Scheduled);
+    state.dispatch_sound_alert(SoundEvent::TerminalBell);
+    assert_eq!(
+        state.dispatched_sounds.to_vec(),
+        vec![
+            (SoundEvent::Blocked, AlertSound::Ping),
+            (SoundEvent::TaskDone, AlertSound::Glass),
+            (SoundEvent::RunFailed, AlertSound::Basso),
+            (SoundEvent::VerifyPassed, AlertSound::Hero),
+            (SoundEvent::VerifyFailed, AlertSound::Sosumi),
+            (SoundEvent::Scheduled, AlertSound::Pop),
+            (SoundEvent::TerminalBell, AlertSound::Tink),
+        ]
+    );
+
+    // 5. Respect only_when_unfocused, Off per event, and master disabled switch.
+    state.sound_cooldowns.clear();
+    state.dispatched_sounds.clear();
+    state.prefs.sound_alerts.only_when_unfocused = true;
+    state.window_focused = true;
+    state.dispatch_sound_alert(SoundEvent::Blocked);
+    assert!(state.dispatched_sounds.is_empty());
+    state.window_focused = false;
+    state.dispatch_sound_alert(SoundEvent::Blocked);
+    assert_eq!(
+        state.dispatched_sounds,
+        vec![(SoundEvent::Blocked, AlertSound::Ping)]
+    );
+
+    state.sound_cooldowns.clear();
+    state.dispatched_sounds.clear();
+    state.prefs.sound_alerts.blocked = AlertSound::Off;
+    state.dispatch_sound_alert(SoundEvent::Blocked);
+    state.dispatch_sound_alert(SoundEvent::TaskDone);
+    assert_eq!(
+        state.dispatched_sounds,
+        vec![(SoundEvent::TaskDone, AlertSound::Glass)]
+    );
+
+    state.sound_cooldowns.clear();
+    state.dispatched_sounds.clear();
+    state.prefs.sound_alerts.enabled = false;
+    state.dispatch_sound_alert(SoundEvent::TaskDone);
+    assert!(state.dispatched_sounds.is_empty());
+
+    // 6. Settings UI: search "sound", open Agent & Alerts, pick & preview sound, persist, mute, reset.
+    state.prefs.sound_alerts = SoundAlertsConfig::default();
+    let mut rt = test_runtime_with(state);
+    rt.click("topbar-settings");
+    assert!(rt.presented("settings-modal").is_some());
+    rt.update(|s, _| s.settings_search.text = "sound".into());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-tab-agent").is_some());
+    rt.click("settings-tab-agent");
+    assert!(rt.presented("settings-sound-events").is_some());
+
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in("settings-body", "settings-sound-event-blocked");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-sound-event-blocked");
+    assert_eq!(rt.state.expanded_sound_event, Some(SoundEvent::Blocked));
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.active_modal,
+        crate::app::ActiveModal::Settings,
+        "Esc must collapse sound picker without closing Settings"
+    );
+    assert!(rt.state.expanded_sound_event.is_none());
+
+    rt.click("settings-sound-event-blocked");
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in("settings-body", "settings-sound-pick-blocked-hero");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-sound-pick-blocked-hero");
+    assert_eq!(rt.state.prefs.sound_alerts.blocked, AlertSound::Hero);
+    assert_eq!(rt.state.previewed_sounds, vec![AlertSound::Hero]);
+
+    let loaded = WorkspaceManager::new(data_dir.clone()).load_preferences();
+    assert_eq!(loaded.sound_alerts.blocked, AlertSound::Hero);
+
+    rt.click("settings-sound-preview-blocked");
+    assert_eq!(
+        rt.state.previewed_sounds,
+        vec![AlertSound::Hero, AlertSound::Hero]
+    );
+
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in("settings-body", "settings-toggle-sound-enabled");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-toggle-sound-enabled");
+    assert!(!rt.state.prefs.sound_alerts.enabled);
+    assert!(rt.state.expanded_sound_event.is_none());
+    assert!(rt.find("settings-sound-events").is_none());
+    assert!(rt.presented("settings-sound-muted-note").is_some());
+
+    rt.click("settings-reset-defaults");
+    assert_eq!(rt.state.prefs.sound_alerts, SoundAlertsConfig::default());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}

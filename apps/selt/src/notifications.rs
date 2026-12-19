@@ -9,7 +9,7 @@ use rune::{Color, Cursor, El, Icon, Shadow, Tx, col, el, icon, row, text};
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::plan_board::PlanTaskState;
 use selt_runtime::verify::VerifyState;
-use selt_shared::preferences::ThemeId;
+use selt_shared::preferences::{AlertSound, SoundEvent, ThemeId};
 use selt_shared::project_keys::canonicalize_project_key;
 
 use crate::app::{ActiveModal, ActivePane, AppState, RightPane, ToastNotice};
@@ -17,6 +17,7 @@ use crate::theme::SeltPalette;
 use crate::unsaved::GENERAL_WORKSPACE_KEY;
 
 const OS_NOTIFY_COOLDOWN: Duration = Duration::from_secs(15);
+const SOUND_EVENT_COOLDOWN: Duration = Duration::from_millis(1500);
 const MAX_STACKED_TOASTS: usize = 4;
 
 static TOAST_INFO_ICON: Icon = Icon {
@@ -342,6 +343,41 @@ pub(crate) fn dispatch_os_notification(
 }
 
 impl AppState {
+    pub(crate) fn dispatch_sound_alert(&mut self, event: SoundEvent) {
+        let Some(sound) = selt_runtime::sound::resolve_alert_sound(
+            &self.prefs.sound_alerts,
+            event,
+            self.window_focused,
+        ) else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .sound_cooldowns
+            .get(&event)
+            .is_some_and(|last| now.duration_since(*last) < SOUND_EVENT_COOLDOWN)
+        {
+            return;
+        }
+        self.sound_cooldowns.insert(event, now);
+        #[cfg(test)]
+        self.dispatched_sounds.push((event, sound));
+        if !cfg!(test) && !std::env::args().any(|a| a == "--snap" || a == "--scene") {
+            selt_runtime::sound::play_alert_sound(sound);
+        }
+    }
+
+    pub(crate) fn preview_alert_sound(&mut self, sound: AlertSound) {
+        if sound == AlertSound::Off {
+            return;
+        }
+        #[cfg(test)]
+        self.previewed_sounds.push(sound);
+        if !cfg!(test) && !std::env::args().any(|a| a == "--snap" || a == "--scene") {
+            selt_runtime::sound::play_alert_sound(sound);
+        }
+    }
+
     /// True when the user is currently viewing and focused on `terminal_id`.
     pub(crate) fn is_terminal_focused(&self, terminal_id: &str) -> bool {
         self.window_focused
@@ -365,6 +401,17 @@ impl AppState {
         for entry in &entries {
             live_keys.insert(entry.key.clone());
             if self.seen_attention_keys.insert(entry.key.clone()) {
+                let sound_event = match entry.kind {
+                    AttentionKind::Blocked
+                    | AttentionKind::SubagentApproval
+                    | AttentionKind::PreviewHandoff => SoundEvent::Blocked,
+                    AttentionKind::RunFailed => SoundEvent::RunFailed,
+                    AttentionKind::VerifyFailed | AttentionKind::PlanAttention => {
+                        SoundEvent::VerifyFailed
+                    }
+                    AttentionKind::MissedSchedule => SoundEvent::Scheduled,
+                };
+                self.dispatch_sound_alert(sound_event);
                 let allow = match entry.kind {
                     AttentionKind::Blocked
                     | AttentionKind::RunFailed
@@ -441,6 +488,7 @@ impl AppState {
             .active_tab()
             .filter(|t| self.is_terminal_focused(&t.id))
             .map(|t| t.id.clone());
+        let mut task_done_sound = false;
         for tab in &self.terminals.tabs {
             if let Some(act) = self.terminals.activity.activity_for(&tab.id) {
                 if act.status == ActivityStatus::Working {
@@ -448,28 +496,34 @@ impl AppState {
                 } else if act.status == ActivityStatus::Idle
                     && act.last_failure.is_none()
                     && self.previously_working_terminals.contains(&tab.id)
-                    && self.prefs.notify_on_task_done
-                    && active_focused_id.as_deref() != Some(tab.id.as_str())
                 {
-                    let key = format!("done::{}", tab.id);
-                    let summary = format!("{} finished its turn", tab.title);
-                    newest_toast = Some(ToastNotice::new(
-                        tab.id.clone(),
-                        summary.clone(),
-                        ToastTone::Success,
-                        "Turn finished",
-                    ));
-                    dispatch_os_notification(
-                        &mut self.os_notify_cooldowns,
-                        &key,
-                        "Selt · Task Done",
-                        &summary,
-                        Some(&tab.id),
-                        self.prefs.notify_only_when_unfocused,
-                        self.window_focused,
-                    );
+                    task_done_sound = true;
+                    if self.prefs.notify_on_task_done
+                        && active_focused_id.as_deref() != Some(tab.id.as_str())
+                    {
+                        let key = format!("done::{}", tab.id);
+                        let summary = format!("{} finished its turn", tab.title);
+                        newest_toast = Some(ToastNotice::new(
+                            tab.id.clone(),
+                            summary.clone(),
+                            ToastTone::Success,
+                            "Turn finished",
+                        ));
+                        dispatch_os_notification(
+                            &mut self.os_notify_cooldowns,
+                            &key,
+                            "Selt · Task Done",
+                            &summary,
+                            Some(&tab.id),
+                            self.prefs.notify_only_when_unfocused,
+                            self.window_focused,
+                        );
+                    }
                 }
             }
+        }
+        if task_done_sound {
+            self.dispatch_sound_alert(SoundEvent::TaskDone);
         }
         self.previously_working_terminals = currently_working;
 
@@ -503,33 +557,38 @@ impl AppState {
     }
 
     pub(crate) fn notify_verify_finished(&mut self, terminal_id: &str) {
+        let info = self.verify.info_for(terminal_id);
+        if info.state != VerifyState::Pass {
+            return;
+        }
+        let key = format!("verify-pass::{terminal_id}::{:?}", info.run_id);
+        if self.seen_verify_pass_keys.len() > 256 {
+            self.seen_verify_pass_keys.clear();
+        }
+        if !self.seen_verify_pass_keys.insert(key.clone()) {
+            return;
+        }
+        self.dispatch_sound_alert(SoundEvent::VerifyPassed);
         if !self.prefs.notify_on_verify || self.is_terminal_focused(terminal_id) {
             return;
         }
-        let info = self.verify.info_for(terminal_id);
-        if info.state == VerifyState::Pass {
-            let key = format!("verify-pass::{terminal_id}::{:?}", info.run_id);
-            if self.os_notify_cooldowns.contains_key(&key) {
-                return;
-            }
-            let cmd = info.command.as_deref().unwrap_or("verify");
-            let summary = format!("Verify passed: {cmd}");
-            dispatch_os_notification(
-                &mut self.os_notify_cooldowns,
-                &key,
-                "Selt · Verify Passed",
-                &summary,
-                Some(terminal_id),
-                self.prefs.notify_only_when_unfocused,
-                self.window_focused,
-            );
-            self.toast_notice = Some(ToastNotice::new(
-                terminal_id.to_string(),
-                summary,
-                ToastTone::Success,
-                "Verify passed",
-            ));
-        }
+        let cmd = info.command.as_deref().unwrap_or("verify");
+        let summary = format!("Verify passed: {cmd}");
+        dispatch_os_notification(
+            &mut self.os_notify_cooldowns,
+            &key,
+            "Selt · Verify Passed",
+            &summary,
+            Some(terminal_id),
+            self.prefs.notify_only_when_unfocused,
+            self.window_focused,
+        );
+        self.toast_notice = Some(ToastNotice::new(
+            terminal_id.to_string(),
+            summary,
+            ToastTone::Success,
+            "Verify passed",
+        ));
     }
 
     fn push_toast_inner(

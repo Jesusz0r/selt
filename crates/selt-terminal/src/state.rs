@@ -215,6 +215,7 @@ pub struct TerminalManager {
     restored_projects: HashSet<String>,
     pending_edited_paths: Vec<(String, PathBuf)>,
     pending_sidecar_events: Vec<SidecarEvent>,
+    pending_bell_terminals: Vec<String>,
     pending_clipboard_copy: Option<String>,
     pub(crate) active_drag: Option<ActiveSelectionDrag>,
     pub(crate) last_autoscroll_at: Option<Instant>,
@@ -259,6 +260,7 @@ impl TerminalManager {
             restored_projects: HashSet::new(),
             pending_edited_paths: Vec::new(),
             pending_sidecar_events: Vec::new(),
+            pending_bell_terminals: Vec::new(),
             pending_clipboard_copy: None,
             active_drag: None,
             last_autoscroll_at: None,
@@ -407,6 +409,10 @@ impl TerminalManager {
 
     pub fn take_edited_paths(&mut self) -> Vec<(String, PathBuf)> {
         std::mem::take(&mut self.pending_edited_paths)
+    }
+
+    pub fn take_bell_terminals(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_bell_terminals)
     }
 
     pub fn queue_edited_path(&mut self, path: PathBuf) {
@@ -1049,7 +1055,13 @@ impl TerminalManager {
                                 changed = true;
                             }
                         }
-                        EmulatorEvent::Bell | EmulatorEvent::Exit | EmulatorEvent::Title(_) => {}
+                        EmulatorEvent::Bell => {
+                            if !self.pending_bell_terminals.contains(&tab.id) {
+                                self.pending_bell_terminals.push(tab.id.clone());
+                            }
+                            changed = true;
+                        }
+                        EmulatorEvent::Exit | EmulatorEvent::Title(_) => {}
                     }
                 }
             }

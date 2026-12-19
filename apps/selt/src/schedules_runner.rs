@@ -375,6 +375,7 @@ impl AppState {
                         ToastTone::Info,
                         "Scheduled task",
                     ));
+                    self.dispatch_sound_alert(selt_shared::preferences::SoundEvent::Scheduled);
                     dispatch_os_notification(
                         &mut self.os_notify_cooldowns,
                         &format!("sched-start::{}::{}", task.id, now_ms / 60_000),
@@ -388,6 +389,7 @@ impl AppState {
                 }
                 Err(err) => {
                     self.schedules_ui.store.revert_failed_run(&task.id);
+                    self.dispatch_sound_alert(selt_shared::preferences::SoundEvent::RunFailed);
                     self.push_toast(
                         ToastTone::Error,
                         format!("Scheduled task '{}' failed to launch: {err}", task.title),

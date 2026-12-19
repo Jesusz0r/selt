@@ -37,6 +37,7 @@ mod settings;
 mod settings_companion;
 mod settings_mcp;
 mod settings_mcp_ops;
+mod settings_sounds;
 mod settings_tabs;
 mod shortcuts;
 mod terminal_chooser;

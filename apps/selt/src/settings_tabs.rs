@@ -697,7 +697,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
         .gap(16.0)
         .child(section_heading(
             "Agent & Alerts",
-            "Default permission mode, per-project allow rules, and notification triggers.",
+            "Default permission mode, per-project allow rules, notification triggers, and alert sounds.",
             p,
         ))
         .child(
@@ -787,6 +787,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                     },
                 )),
         )
+        .child(crate::settings_sounds::sound_alerts_section(state, p))
 }
 
 pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {

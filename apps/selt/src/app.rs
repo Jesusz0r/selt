@@ -27,7 +27,9 @@ use selt_runtime::workspace::{TreeNode, WorkspaceManager, scan_tree, validate_re
 use selt_runtime::workspace_layout::{LayoutState, load_layout_state, save_layout_state};
 use selt_runtime::worldlines::WorldlineManager;
 use selt_shared::permissions::{PermissionRuleKind, ProjectPermissionRules};
-use selt_shared::preferences::{AppPreferences, default_app_preferences};
+#[cfg(test)]
+use selt_shared::preferences::AlertSound;
+use selt_shared::preferences::{AppPreferences, SoundEvent, default_app_preferences};
 use selt_terminal::state::{TerminalLayout, TerminalManager};
 
 use crate::activity_pane::ActivityUiState;
@@ -229,6 +231,13 @@ pub(crate) struct AppState {
     pub(crate) seen_attention_keys: HashSet<String>,
     pub(crate) previously_working_terminals: HashSet<String>,
     pub(crate) os_notify_cooldowns: HashMap<String, Instant>,
+    pub(crate) sound_cooldowns: HashMap<SoundEvent, Instant>,
+    pub(crate) seen_verify_pass_keys: HashSet<String>,
+    pub(crate) expanded_sound_event: Option<SoundEvent>,
+    #[cfg(test)]
+    pub(crate) dispatched_sounds: Vec<(SoundEvent, AlertSound)>,
+    #[cfg(test)]
+    pub(crate) previewed_sounds: Vec<AlertSound>,
     pub(crate) bg_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) bg_draft_writer: Option<BgDraftWriter>,
     pub(crate) hook_server: Option<HookServer>,
@@ -366,6 +375,13 @@ impl AppState {
             seen_attention_keys: HashSet::new(),
             previously_working_terminals: HashSet::new(),
             os_notify_cooldowns: HashMap::new(),
+            sound_cooldowns: HashMap::new(),
+            seen_verify_pass_keys: HashSet::new(),
+            expanded_sound_event: None,
+            #[cfg(test)]
+            dispatched_sounds: Vec::new(),
+            #[cfg(test)]
+            previewed_sounds: Vec::new(),
             bg_wake: None,
             bg_draft_writer: None,
             hook_server: None,
@@ -655,6 +671,7 @@ impl AppState {
         self.prefs.open_projects = open_projects;
         self.prefs.active_project = active_project;
         self.prefs_load_error = None;
+        self.expanded_sound_event = None;
         self.shortcut_recorder = ShortcutRecorderState::default();
         self.explorer_width = 236.0;
         self.split_ratio = 0.5;
@@ -1233,6 +1250,9 @@ impl AppState {
                     .invalidate_all("Agent edited files after the last verify run.");
             }
             self.apply_agent_edited_paths();
+            for _tid in self.terminals.take_bell_terminals() {
+                self.dispatch_sound_alert(SoundEvent::TerminalBell);
+            }
             if mutated || !sidecar_events.is_empty() {
                 self.refresh_review_hunks();
             }

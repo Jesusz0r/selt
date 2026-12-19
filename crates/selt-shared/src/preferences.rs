@@ -94,6 +94,226 @@ pub enum CompanionBindMode {
     Tailscale,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AlertSound {
+    #[default]
+    Off,
+    Ping,
+    Glass,
+    Hero,
+    Pop,
+    Tink,
+    Submarine,
+    Purr,
+    Funk,
+    Sosumi,
+    Basso,
+}
+
+impl AlertSound {
+    pub const ALL: [AlertSound; 11] = [
+        AlertSound::Off,
+        AlertSound::Ping,
+        AlertSound::Glass,
+        AlertSound::Hero,
+        AlertSound::Pop,
+        AlertSound::Tink,
+        AlertSound::Submarine,
+        AlertSound::Purr,
+        AlertSound::Funk,
+        AlertSound::Sosumi,
+        AlertSound::Basso,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AlertSound::Off => "off",
+            AlertSound::Ping => "ping",
+            AlertSound::Glass => "glass",
+            AlertSound::Hero => "hero",
+            AlertSound::Pop => "pop",
+            AlertSound::Tink => "tink",
+            AlertSound::Submarine => "submarine",
+            AlertSound::Purr => "purr",
+            AlertSound::Funk => "funk",
+            AlertSound::Sosumi => "sosumi",
+            AlertSound::Basso => "basso",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            AlertSound::Off => "Off",
+            AlertSound::Ping => "Ping",
+            AlertSound::Glass => "Glass",
+            AlertSound::Hero => "Hero",
+            AlertSound::Pop => "Pop",
+            AlertSound::Tink => "Tink",
+            AlertSound::Submarine => "Submarine",
+            AlertSound::Purr => "Purr",
+            AlertSound::Funk => "Funk",
+            AlertSound::Sosumi => "Sosumi",
+            AlertSound::Basso => "Basso",
+        }
+    }
+
+    pub const fn macos_system_sound_name(self) -> Option<&'static str> {
+        match self {
+            AlertSound::Off => None,
+            AlertSound::Ping => Some("Ping"),
+            AlertSound::Glass => Some("Glass"),
+            AlertSound::Hero => Some("Hero"),
+            AlertSound::Pop => Some("Pop"),
+            AlertSound::Tink => Some("Tink"),
+            AlertSound::Submarine => Some("Submarine"),
+            AlertSound::Purr => Some("Purr"),
+            AlertSound::Funk => Some("Funk"),
+            AlertSound::Sosumi => Some("Sosumi"),
+            AlertSound::Basso => Some("Basso"),
+        }
+    }
+}
+
+impl std::str::FromStr for AlertSound {
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(AlertSound::Off),
+            "ping" => Ok(AlertSound::Ping),
+            "glass" => Ok(AlertSound::Glass),
+            "hero" => Ok(AlertSound::Hero),
+            "pop" => Ok(AlertSound::Pop),
+            "tink" => Ok(AlertSound::Tink),
+            "submarine" => Ok(AlertSound::Submarine),
+            "purr" => Ok(AlertSound::Purr),
+            "funk" => Ok(AlertSound::Funk),
+            "sosumi" => Ok(AlertSound::Sosumi),
+            "basso" => Ok(AlertSound::Basso),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SoundEvent {
+    Blocked,
+    TaskDone,
+    RunFailed,
+    VerifyPassed,
+    VerifyFailed,
+    Scheduled,
+    TerminalBell,
+}
+
+impl SoundEvent {
+    pub const ALL: [SoundEvent; 7] = [
+        SoundEvent::Blocked,
+        SoundEvent::TaskDone,
+        SoundEvent::RunFailed,
+        SoundEvent::VerifyPassed,
+        SoundEvent::VerifyFailed,
+        SoundEvent::Scheduled,
+        SoundEvent::TerminalBell,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            SoundEvent::Blocked => "blocked",
+            SoundEvent::TaskDone => "task-done",
+            SoundEvent::RunFailed => "run-failed",
+            SoundEvent::VerifyPassed => "verify-passed",
+            SoundEvent::VerifyFailed => "verify-failed",
+            SoundEvent::Scheduled => "scheduled",
+            SoundEvent::TerminalBell => "terminal-bell",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SoundEvent::Blocked => "Blocked / Approval",
+            SoundEvent::TaskDone => "Turn finished",
+            SoundEvent::RunFailed => "Run failed",
+            SoundEvent::VerifyPassed => "Verify passed",
+            SoundEvent::VerifyFailed => "Verify failed",
+            SoundEvent::Scheduled => "Scheduled task",
+            SoundEvent::TerminalBell => "Terminal bell",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            SoundEvent::Blocked => {
+                "Agent waits on permission, subagent approval, or Web Preview handoff"
+            }
+            SoundEvent::TaskDone => "Agent turn finishes cleanly",
+            SoundEvent::RunFailed => "Agent run fails or settles with an error",
+            SoundEvent::VerifyPassed => "Background verify or checks command passes",
+            SoundEvent::VerifyFailed => "Background verify fails, times out, or blocks a Plan task",
+            SoundEvent::Scheduled => "Scheduled task launches automatically or was missed",
+            SoundEvent::TerminalBell => "Shell or CLI emits a terminal bell (BEL)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundAlertsConfig {
+    pub enabled: bool,
+    pub only_when_unfocused: bool,
+    pub blocked: AlertSound,
+    pub task_done: AlertSound,
+    pub run_failed: AlertSound,
+    pub verify_passed: AlertSound,
+    pub verify_failed: AlertSound,
+    pub scheduled: AlertSound,
+    pub terminal_bell: AlertSound,
+}
+
+impl Default for SoundAlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            only_when_unfocused: false,
+            blocked: AlertSound::Ping,
+            task_done: AlertSound::Glass,
+            run_failed: AlertSound::Basso,
+            verify_passed: AlertSound::Hero,
+            verify_failed: AlertSound::Sosumi,
+            scheduled: AlertSound::Pop,
+            terminal_bell: AlertSound::Tink,
+        }
+    }
+}
+
+impl SoundAlertsConfig {
+    pub const fn sound_for(&self, event: SoundEvent) -> AlertSound {
+        match event {
+            SoundEvent::Blocked => self.blocked,
+            SoundEvent::TaskDone => self.task_done,
+            SoundEvent::RunFailed => self.run_failed,
+            SoundEvent::VerifyPassed => self.verify_passed,
+            SoundEvent::VerifyFailed => self.verify_failed,
+            SoundEvent::Scheduled => self.scheduled,
+            SoundEvent::TerminalBell => self.terminal_bell,
+        }
+    }
+
+    pub fn set_sound(&mut self, event: SoundEvent, sound: AlertSound) {
+        match event {
+            SoundEvent::Blocked => self.blocked = sound,
+            SoundEvent::TaskDone => self.task_done = sound,
+            SoundEvent::RunFailed => self.run_failed = sound,
+            SoundEvent::VerifyPassed => self.verify_passed = sound,
+            SoundEvent::VerifyFailed => self.verify_failed = sound,
+            SoundEvent::Scheduled => self.scheduled = sound,
+            SoundEvent::TerminalBell => self.terminal_bell = sound,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentModel {
@@ -130,6 +350,7 @@ pub struct AppPreferences {
     pub notify_on_verify: bool,
     pub notify_on_task_done: bool,
     pub notify_only_when_unfocused: bool,
+    pub sound_alerts: SoundAlertsConfig,
     pub companion_enabled: bool,
     pub companion_bind_mode: CompanionBindMode,
     pub companion_port: u16,
@@ -162,6 +383,7 @@ pub fn default_app_preferences() -> AppPreferences {
         notify_on_verify: true,
         notify_on_task_done: false,
         notify_only_when_unfocused: true,
+        sound_alerts: SoundAlertsConfig::default(),
         companion_enabled: false,
         companion_bind_mode: CompanionBindMode::Loopback,
         companion_port: 0,
@@ -404,6 +626,35 @@ fn sanitize_default_effort(raw: Option<&Value>) -> Option<String> {
     }
 }
 
+fn sanitize_sound_field(raw: Option<&Value>, fallback: AlertSound) -> AlertSound {
+    raw.and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<AlertSound>().ok())
+        .unwrap_or(fallback)
+}
+
+fn sanitize_sound_alerts(raw: Option<&Value>, defaults: &SoundAlertsConfig) -> SoundAlertsConfig {
+    let Some(obj) = raw.and_then(|v| v.as_object()) else {
+        return defaults.clone();
+    };
+    SoundAlertsConfig {
+        enabled: obj
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.enabled),
+        only_when_unfocused: obj
+            .get("onlyWhenUnfocused")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.only_when_unfocused),
+        blocked: sanitize_sound_field(obj.get("blocked"), defaults.blocked),
+        task_done: sanitize_sound_field(obj.get("taskDone"), defaults.task_done),
+        run_failed: sanitize_sound_field(obj.get("runFailed"), defaults.run_failed),
+        verify_passed: sanitize_sound_field(obj.get("verifyPassed"), defaults.verify_passed),
+        verify_failed: sanitize_sound_field(obj.get("verifyFailed"), defaults.verify_failed),
+        scheduled: sanitize_sound_field(obj.get("scheduled"), defaults.scheduled),
+        terminal_bell: sanitize_sound_field(obj.get("terminalBell"), defaults.terminal_bell),
+    }
+}
+
 fn sanitize_companion_port(raw: Option<&Value>, fallback: u16) -> u16 {
     let Some(num) = raw.and_then(|v| v.as_u64()) else {
         return fallback;
@@ -487,6 +738,7 @@ pub fn normalize_app_preferences(raw: &Value) -> AppPreferences {
             .get("notifyOnlyWhenUnfocused")
             .and_then(|v| v.as_bool())
             .unwrap_or(defaults.notify_only_when_unfocused),
+        sound_alerts: sanitize_sound_alerts(input.get("soundAlerts"), &defaults.sound_alerts),
         companion_enabled: input
             .get("companionEnabled")
             .and_then(|v| v.as_bool())
@@ -574,5 +826,42 @@ mod tests {
         assert_eq!(json_out["theme"], "atom");
         assert_eq!(json_out["editorFontSize"], 20);
         assert_eq!(json_out["companionBindMode"], "tailscale");
+        assert_eq!(json_out["soundAlerts"]["enabled"], true);
+        assert_eq!(json_out["soundAlerts"]["blocked"], "ping");
+    }
+
+    #[test]
+    fn normalizes_sound_alerts_with_per_field_fallback_and_round_trip() {
+        // Missing soundAlerts falls back cleanly to defaults.
+        let missing = normalize_app_preferences(&json!({ "theme": "dark" }));
+        assert_eq!(missing.sound_alerts, SoundAlertsConfig::default());
+
+        // Invalid sound names fall back per field while valid entries survive.
+        let partial = normalize_app_preferences(&json!({
+            "soundAlerts": {
+                "enabled": false,
+                "onlyWhenUnfocused": true,
+                "blocked": "hero",
+                "taskDone": "off",
+                "runFailed": "not-a-sound",
+                "verifyPassed": "GLASS",
+                "verifyFailed": 123,
+                "scheduled": "submarine",
+                "terminalBell": "basso"
+            }
+        }));
+        assert!(!partial.sound_alerts.enabled);
+        assert!(partial.sound_alerts.only_when_unfocused);
+        assert_eq!(partial.sound_alerts.blocked, AlertSound::Hero);
+        assert_eq!(partial.sound_alerts.task_done, AlertSound::Off);
+        assert_eq!(partial.sound_alerts.run_failed, AlertSound::Basso);
+        assert_eq!(partial.sound_alerts.verify_passed, AlertSound::Glass);
+        assert_eq!(partial.sound_alerts.verify_failed, AlertSound::Sosumi);
+        assert_eq!(partial.sound_alerts.scheduled, AlertSound::Submarine);
+        assert_eq!(partial.sound_alerts.terminal_bell, AlertSound::Basso);
+
+        let serialized = serde_json::to_value(&partial).unwrap();
+        let reparsed = normalize_app_preferences(&serialized);
+        assert_eq!(reparsed.sound_alerts, partial.sound_alerts);
     }
 }

@@ -55,7 +55,7 @@ impl SettingsTab {
                     Self::AgentAlerts,
                     "settings-tab-agent",
                     "Agent & Alerts",
-                    "permissions allow rules thinking auto open notifications alerts",
+                    "permissions allow rules thinking auto open notifications alerts sound sounds audio chime ping bell mute",
                 ),
                 (
                     Self::Mcp,
