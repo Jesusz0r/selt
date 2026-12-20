@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ignore::gitignore::GitignoreBuilder;
 
@@ -17,6 +17,8 @@ use crate::skills::{
 pub const INSTRUCTION_FILE_CAP_BYTES: usize = 256 * 1024;
 pub const USER_AGENTS_CAP: usize = 8_192;
 pub const PROJECT_AGENTS_CAP: usize = 24_576;
+pub const NESTED_AGENTS_FILE_CAP_BYTES: usize = 8_192;
+pub const NESTED_AGENTS_CALL_CAP_BYTES: usize = 16_384;
 const LISTING_CAP: usize = 128;
 const LISTING_SUBDIR_CAP: usize = 32;
 
@@ -88,7 +90,7 @@ pub struct FrozenSystem {
     pub diagnostics: FrontMatterDiagnostics,
 }
 
-fn read_bounded_instruction(
+pub(crate) fn read_bounded_instruction(
     path: &Path,
     max_display_bytes: usize,
 ) -> Option<(String, InstructionLoad)> {
@@ -370,4 +372,73 @@ pub fn build_frozen_system(opts: &FrontMatterOpts) -> FrozenSystem {
         skills: scanned.skills,
         section_bytes,
     }
+}
+
+/// Discover canonical `AGENTS.md` files strictly below `project_root` along the path to `target`,
+/// ordered top-down from shallowest ancestor directory to deepest.
+///
+/// Excludes root `<cwd>/AGENTS.md` (already loaded in Zone 1), `target` itself (to avoid echoing
+/// an `AGENTS.md` back onto itself), symlink escapes outside `project_root`, and blocked internal
+/// Selt paths.
+pub fn discover_nested_agents_files(project_root: &Path, target: &Path) -> Vec<PathBuf> {
+    let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let Ok(canon_target) = fs::canonicalize(target) else {
+        return Vec::new();
+    };
+    if !is_under_root(&canon_target, &canon_root) {
+        return Vec::new();
+    }
+    let target_dir = if canon_target.is_dir() {
+        canon_target.as_path()
+    } else {
+        let Some(parent) = canon_target.parent() else {
+            return Vec::new();
+        };
+        parent
+    };
+    let Ok(rel_dir) = target_dir.strip_prefix(&canon_root) else {
+        return Vec::new();
+    };
+    if rel_dir.as_os_str().is_empty() {
+        return Vec::new();
+    }
+
+    let root_agents_canon = fs::canonicalize(canon_root.join("AGENTS.md")).ok();
+    let mut cur = canon_root.clone();
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+
+    for comp in rel_dir.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        cur.push(seg);
+        let candidate = cur.join("AGENTS.md");
+        let Ok(canon_agents) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !is_under_root(&canon_agents, &canon_root) {
+            continue;
+        }
+        if crate::permissions::is_blocked_selt_internal_path(&canon_agents) {
+            continue;
+        }
+        if root_agents_canon.as_ref() == Some(&canon_agents) {
+            continue;
+        }
+        if canon_agents == canon_target {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon_agents) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if seen.insert(canon_agents.clone()) {
+            found.push(canon_agents);
+        }
+    }
+
+    found
 }

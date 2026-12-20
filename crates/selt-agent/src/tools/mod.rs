@@ -5,6 +5,7 @@ pub mod bash;
 pub mod browser;
 pub mod desktop;
 pub mod fs_edit;
+pub(crate) mod fs_instructions;
 pub mod fs_tools;
 pub mod handoff;
 pub mod net;
@@ -14,8 +15,8 @@ pub mod secret;
 pub mod sessions;
 
 pub use fs_tools::{
-    FILE_TAG_ATTACH_CAP, FILE_TAG_TOTAL_CAP_BYTES, expand_file_tags, expand_file_tags_scoped,
-    parse_file_tags,
+    FILE_TAG_ATTACH_CAP, FILE_TAG_TOTAL_CAP_BYTES, expand_file_tags, expand_file_tags_for_session,
+    expand_file_tags_scoped, parse_file_tags,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

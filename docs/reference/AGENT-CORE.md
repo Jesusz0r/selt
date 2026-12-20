@@ -18,6 +18,12 @@ index, prefix `cache_control` on tools and system (`{ type: "ephemeral" }` with 
 traces, provider auth, live model list, full-screen TUI, Selt sidecar host contract, core worldline session slice,
 selectable bash approval policies, `/permissions`, `/skills`, /clear /compact, -p print, token/cache/context status, stdio MCP). Zone 1 is identity, environment,
 user-global `~/.agents/AGENTS.md`, the skill index, then cwd `AGENTS.md`.
+Subdirectory `AGENTS.md` files strictly below `<cwd>` are resolved
+hierarchically (top-down from `<cwd>` to the active directory) and injected
+lazily into the transcript tail as `<directory_instructions path="...">` on
+file access (`read_file`, `edit`, `write_file`, `@path` prompt tags),
+deduplicated per session with freshness stamps and cleared on
+compaction/prune/clear so Zone 1 stays frozen for prompt caching.
 Skill bodies load with `read_file`. Skills come from `~/.agents/skills`
 then `<cwd>/.agents/skills` (no ancestor walk). Truncated instructions
 are overflow-recoverable. The kernel does not call the snapshot store.

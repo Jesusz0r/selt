@@ -1080,6 +1080,7 @@ mod tests {
             "---\nname: rust-rule\npaths: [\"src/**/*.rs\"]\n---\nRULE_REINJECT_SENTINEL\n",
         )
         .unwrap();
+        std::fs::write(dir.join("src/AGENTS.md"), "DIR_REINJECT_SENTINEL\n").unwrap();
         std::fs::write(dir.join("src/lib.rs"), "pub fn demo() {}\n").unwrap();
 
         let skills = crate::skills::scan_skills(&[dir.join(".agents/skills")]).skills;
@@ -1108,12 +1109,17 @@ mod tests {
             &json!({ "path": "src/lib.rs" }),
         );
         assert!(r1.content.contains("<path_rule "));
+        assert!(
+            r1.content
+                .contains("<directory_instructions path=\"src/AGENTS.md\">")
+        );
         let r2 = crate::tools::execute_builtin_tool(
             &tool_ctx,
             "read_file",
             &json!({ "path": "src/lib.rs" }),
         );
         assert!(!r2.content.contains("<path_rule "));
+        assert!(!r2.content.contains("<directory_instructions "));
 
         // Build bulky history and run pre_request_compact_with_summarizer (Prune).
         let bundle = SessionBundle::new(dir.join("bundle"));
@@ -1157,12 +1163,18 @@ mod tests {
             r3.content.contains("<path_rule "),
             "pre_request_compact must clear injected_path_rules"
         );
+        assert!(
+            r3.content
+                .contains("<directory_instructions path=\"src/AGENTS.md\">"),
+            "pre_request_compact must clear injected directory_instructions"
+        );
         let r4 = crate::tools::execute_builtin_tool(
             &tool_ctx,
             "read_file",
             &json!({ "path": "src/lib.rs" }),
         );
         assert!(!r4.content.contains("<path_rule "));
+        assert!(!r4.content.contains("<directory_instructions "));
 
         // Trigger recover_from_context_overflow and verify <path_rule> is cleared again.
         let shrunk = recover_from_context_overflow(&mut CompactionCtx {
@@ -1192,6 +1204,11 @@ mod tests {
         assert!(
             r5.content.contains("<path_rule "),
             "recover_from_context_overflow must clear injected_path_rules"
+        );
+        assert!(
+            r5.content
+                .contains("<directory_instructions path=\"src/AGENTS.md\">"),
+            "recover_from_context_overflow must clear injected directory_instructions"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

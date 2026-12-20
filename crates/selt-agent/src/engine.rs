@@ -424,10 +424,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
         }
         *steer_count += 1;
         let combined = cleaned.join("\n\n");
-        let expanded = crate::tools::expand_file_tags_scoped(
+        let expanded = crate::tools::expand_file_tags_for_session(
             &self.config.cwd,
             &combined,
             !self.config.worldline_candidate,
+            Some(&self.config.session_id),
         );
         connect_prompt_mcp_servers(&self.config, &mut self.mcp_session, &expanded);
         let overlay = format_steering_overlay(*steer_count, original_task);
@@ -531,10 +532,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
         run_started: Instant,
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> Result<RunSummary, String> {
-        let expanded = crate::tools::expand_file_tags_scoped(
+        let expanded = crate::tools::expand_file_tags_for_session(
             &self.config.cwd,
             prompt,
             !self.config.worldline_candidate,
+            Some(&self.config.session_id),
         );
         self.append_user_prompt_blocks(&expanded, images, host_context)?;
         connect_prompt_mcp_servers(&self.config, &mut self.mcp_session, &expanded);

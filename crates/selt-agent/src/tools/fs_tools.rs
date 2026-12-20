@@ -2,12 +2,10 @@
 //! Writes, edits, `grep`, `glob`, and Worldline candidates are strictly confined to `cwd`;
 //! non-Worldline reads may access external files/directories except hard-blocked sensitive paths.
 
-use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use globset::GlobBuilder;
@@ -20,14 +18,14 @@ use crate::permissions::{
     is_blocked_external_read_path, is_blocked_selt_internal_path, is_secret_credential_read_path,
     is_sensitive_path,
 };
-use crate::skills::{
-    ATTACHED_RULES_CAP_BYTES, FileStamp, file_freshness_stamp, is_under_root, is_valid_path_rule,
-    match_path_rules,
-};
+use crate::skills::{is_under_root, is_valid_path_rule};
 use crate::stall::GREP_NO_MATCHES_PREFIX;
+use crate::tools::fs_instructions::{attach_nested_agents_for_files, mark_instruction_file_seen};
 use crate::tools::{ToolContext, ToolExecResult};
 
 pub use crate::tools::fs_edit::{apply_atomic_edits, run_edit, run_write_file};
+pub(super) use crate::tools::fs_instructions::attach_rule_bodies;
+pub use crate::tools::fs_instructions::clear_injected_path_rules;
 
 pub const READ_CAP_BYTES: usize = 40 * 1024;
 pub const GREP_CAP_BYTES: usize = 64 * 1024;
@@ -173,124 +171,6 @@ pub(super) fn confine_write_path(
         }
     }
     Ok((root, norm))
-}
-
-type InjectedRulesKey = (Option<String>, PathBuf);
-type InjectedRulesMap = HashMap<InjectedRulesKey, HashMap<PathBuf, Option<FileStamp>>>;
-
-const MAX_TRACKED_RULE_SESSIONS: usize = 64;
-
-fn injected_path_rules() -> &'static Mutex<InjectedRulesMap> {
-    static MAP: OnceLock<Mutex<InjectedRulesMap>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Clear tracked per-session/per-root injected `<path_rule>` records (e.g. on `/clear` or new session).
-pub fn clear_injected_path_rules(session_id: Option<&str>, project_root: Option<&Path>) {
-    let Ok(mut guard) = injected_path_rules().lock() else {
-        return;
-    };
-    match (session_id, project_root) {
-        (None, None) => guard.clear(),
-        (sid, root) => {
-            let canon_root = root.map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
-            guard.retain(|(k_sid, k_root), _| {
-                let sid_matches = sid.is_none_or(|s| k_sid.as_deref() == Some(s));
-                let root_matches = canon_root.as_ref().is_none_or(|r| k_root == r);
-                !(sid_matches && root_matches)
-            });
-        }
-    }
-}
-
-pub(super) fn attach_rule_bodies(
-    ctx: &ToolContext,
-    root: &Path,
-    canon: &Path,
-    output: &mut String,
-) {
-    attach_rule_bodies_for_files(ctx, root, &[canon], output);
-}
-
-fn attach_rule_bodies_for_files(
-    ctx: &ToolContext,
-    root: &Path,
-    canon_files: &[&Path],
-    output: &mut String,
-) {
-    if ctx.skills.is_empty() || canon_files.is_empty() {
-        return;
-    }
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let dedup_key = (ctx.current_session_id.clone(), canon_root);
-
-    let mut seen_in_call: HashSet<PathBuf> = HashSet::new();
-    let mut used_bytes = 0usize;
-    let mut truncated = false;
-    let mut omitted_paths: Vec<PathBuf> = Vec::new();
-    let mut matched_batches = Vec::with_capacity(canon_files.len());
-    for &canon in canon_files {
-        matched_batches.push(match_path_rules(&ctx.skills, root, canon));
-    }
-
-    let Ok(mut guard) = injected_path_rules().lock() else {
-        return;
-    };
-    if guard.len() >= MAX_TRACKED_RULE_SESSIONS && !guard.contains_key(&dedup_key) {
-        guard.clear();
-    }
-    let entry = guard.entry(dedup_key).or_default();
-
-    for matched in matched_batches {
-        for rule in matched.rules {
-            if !seen_in_call.insert(rule.abs_path.clone()) {
-                continue;
-            }
-            let stamp = file_freshness_stamp(&rule.abs_path);
-            if entry.get(&rule.abs_path).copied() == Some(stamp) {
-                continue;
-            }
-            if used_bytes + rule.content.len() > ATTACHED_RULES_CAP_BYTES {
-                truncated = true;
-                if !omitted_paths.contains(&rule.abs_path) {
-                    omitted_paths.push(rule.abs_path);
-                }
-                continue;
-            }
-            used_bytes += rule.content.len();
-            output.push_str(&format!(
-                "\n\n<path_rule name=\"{}\" path=\"{}\">\n{}\n</path_rule>",
-                rule.name,
-                rule.abs_path.display(),
-                rule.content.trim()
-            ));
-            entry.insert(rule.abs_path, stamp);
-        }
-        if matched.truncated {
-            for p in matched.omitted_paths {
-                let stamp = file_freshness_stamp(&p);
-                if entry.get(&p).copied() == Some(stamp) {
-                    continue;
-                }
-                truncated = true;
-                if !omitted_paths.contains(&p) {
-                    omitted_paths.push(p);
-                }
-            }
-        }
-    }
-    drop(guard);
-
-    if truncated && !omitted_paths.is_empty() {
-        let paths: Vec<String> = omitted_paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        output.push_str(&format!(
-            "\n[path rules truncated at 8 KiB — read_file: {}]",
-            paths.join(", ")
-        ));
-    }
 }
 
 fn read_bounded_text(
@@ -458,6 +338,13 @@ pub fn run_read_file(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Err(e) => return ToolExecResult::err(e),
     };
     attach_rule_bodies(ctx, &root, &canon, &mut text);
+    if start_line.is_none()
+        && end_line.is_none()
+        && offset.is_none()
+        && !text.contains("...[truncated at")
+    {
+        mark_instruction_file_seen(ctx.current_session_id.as_deref(), &root, &canon);
+    }
     let mut res = ToolExecResult::ok(text);
     res.touched_path = Some(canon.display().to_string());
     res.repro = Some(format!("read_file {path}"));
@@ -807,7 +694,7 @@ pub fn parse_file_tags(prompt: &str) -> Vec<String> {
     found
 }
 
-fn xml_escape(raw: &str) -> String {
+pub(super) fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -853,12 +740,33 @@ pub fn expand_file_tags(cwd: &Path, prompt: &str) -> String {
 
 /// Scoped variant of `expand_file_tags`: Worldline candidates pass `allow_external = false`.
 pub fn expand_file_tags_scoped(cwd: &Path, prompt: &str, allow_external: bool) -> String {
+    expand_file_tags_inner(cwd, prompt, allow_external, None)
+}
+
+/// Session-aware variant of `expand_file_tags_scoped` that also attaches unseen hierarchical
+/// `<directory_instructions>` (`AGENTS.md`) for tagged paths inside `cwd`.
+pub fn expand_file_tags_for_session(
+    cwd: &Path,
+    prompt: &str,
+    allow_external: bool,
+    session_id: Option<&str>,
+) -> String {
+    expand_file_tags_inner(cwd, prompt, allow_external, Some(session_id))
+}
+
+fn expand_file_tags_inner(
+    cwd: &Path,
+    prompt: &str,
+    allow_external: bool,
+    attach_instructions_for_session: Option<Option<&str>>,
+) -> String {
     let tags = parse_file_tags(prompt);
     if tags.is_empty() {
         return prompt.to_string();
     }
     let root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut chunks = Vec::new();
+    let mut attached_canons: Vec<(PathBuf, bool)> = Vec::new();
     let mut total_bytes = 0usize;
     let mut omitted_count = 0usize;
     let mut hit_byte_cap = false;
@@ -874,6 +782,7 @@ pub fn expand_file_tags_scoped(cwd: &Path, prompt: &str, allow_external: bool) -
         let Ok(body) = read_bounded_text(tag, &canon, None, None, Some(0)) else {
             continue;
         };
+        let was_truncated = body.contains("...[truncated at");
         let elem = if canon.is_dir() { "directory" } else { "file" };
         let chunk = format!(
             "<{elem} path=\"{}\">\n{}\n</{elem}>",
@@ -887,6 +796,7 @@ pub fn expand_file_tags_scoped(cwd: &Path, prompt: &str, allow_external: bool) -
         }
         total_bytes += chunk.len() + 1;
         chunks.push(chunk);
+        attached_canons.push((canon, was_truncated));
     }
 
     if chunks.is_empty() {
@@ -906,10 +816,20 @@ pub fn expand_file_tags_scoped(cwd: &Path, prompt: &str, allow_external: bool) -
     } else {
         String::new()
     };
-    format!(
+    let mut out = format!(
         "{prompt}\n\n<tagged-files>\n{}{omission}\n</tagged-files>",
         chunks.join("\n")
-    )
+    );
+    if let Some(sid) = attach_instructions_for_session {
+        let refs: Vec<&Path> = attached_canons.iter().map(|(p, _)| p.as_path()).collect();
+        attach_nested_agents_for_files(sid, &root, &refs, &mut out);
+        for (canon, was_truncated) in &attached_canons {
+            if !*was_truncated {
+                mark_instruction_file_seen(sid, &root, canon);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
