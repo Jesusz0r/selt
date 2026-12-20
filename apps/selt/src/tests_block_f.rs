@@ -3634,12 +3634,15 @@ fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
     state.plan_board_ui.tasks[0].state = PlanTaskState::Review;
     state.plan_board_ui.tasks[0].owner_terminal_id = Some(t1.clone());
     let mut rt = test_runtime_with(state);
-    rt.state.open_plan_board_panel();
-    rt.state.activity_ui.tab = crate::activity_pane::ActivityTab::Plan;
-    rt.state.activity_ui.expanded = Some(true);
-    rt.state.terminals.activate_by_id(&t2);
+    rt.update(|s, _| {
+        s.open_plan_board_panel();
+        s.activity_ui.tab = crate::activity_pane::ActivityTab::Plan;
+        s.activity_ui.expanded = Some(true);
+        s.terminals.activate_by_id(&t2);
+    });
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("plan-notes-header").is_some());
+    assert!(rt.find("plan-notes-header").is_some());
+    assert!(rt.find("plan-notes-clear-all").is_some());
     assert!(rt.presented("plan-task-owner-0").is_some());
     assert!(rt.presented("activity-peer-exchange-0").is_some());
     rt.click("plan-task-owner-0");
@@ -3650,7 +3653,8 @@ fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
     );
     rt.click("plan-notes-clear-all");
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("plan-notes-header").is_none());
+    assert!(rt.state.plan_board_ui.board_notes.is_empty());
+    assert!(rt.find("plan-notes-header").is_none());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
