@@ -4,6 +4,7 @@ set -euo pipefail
 PROFILE="debug"
 COPY_FRAMEWORK=0
 SKIP_BUILD=0
+SKIP_SIGN=0
 OFFLINE_FLAG=""
 for arg in "$@"; do
     case "$arg" in
@@ -16,11 +17,14 @@ for arg in "$@"; do
         --skip-build)
             SKIP_BUILD=1
             ;;
+        --skip-sign)
+            SKIP_SIGN=1
+            ;;
         --offline)
             OFFLINE_FLAG="--offline"
             ;;
         *)
-            echo "Usage: $0 [debug|release] [--copy-framework] [--skip-build] [--offline]" >&2
+            echo "Usage: $0 [debug|release] [--copy-framework] [--skip-build] [--skip-sign] [--offline]" >&2
             exit 2
             ;;
     esac
@@ -86,8 +90,16 @@ mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR"
 cp "$BIN_SRC" "$MACOS_DIR/selt-browser-engine"
 chmod +x "$MACOS_DIR/selt-browser-engine"
 
+copy_tree() {
+    local flags="$1" src="$2" dst="$3"
+    if ! cp -c"$flags" "$src" "$dst" 2>/dev/null; then
+        rm -rf "$dst"
+        cp -"$flags" "$src" "$dst"
+    fi
+}
+
 if [[ "$COPY_FRAMEWORK" -eq 1 ]]; then
-    cp -RL "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
+    copy_tree RL "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
 else
     # Symlink the large CEF framework for fast local builds without duplicating ~200 MB.
     ln -sfn "$CEF_PATH/$FRAMEWORK_NAME" "$FRAMEWORKS_DIR/$FRAMEWORK_NAME"
@@ -154,7 +166,9 @@ create_helper() {
         "$helper_name" \
         "$helper_name" \
         "com.selt.browser-engine.${id_suffix}"
-    codesign --force --sign - "$helper_app" >/dev/null 2>&1 || true
+    if [[ "$SKIP_SIGN" -eq 0 ]]; then
+        codesign --force --sign - "$helper_app" >/dev/null 2>&1 || true
+    fi
 }
 
 create_helper "Helper" "helper"
@@ -163,7 +177,9 @@ create_helper "Helper (Renderer)" "helper.renderer"
 create_helper "Helper (Plugin)" "helper.plugin"
 create_helper "Helper (Alerts)" "helper.alerts"
 
-codesign --force --sign - "$MACOS_DIR/selt-browser-engine" >/dev/null 2>&1 || true
-codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
+if [[ "$SKIP_SIGN" -eq 0 ]]; then
+    codesign --force --sign - "$MACOS_DIR/selt-browser-engine" >/dev/null 2>&1 || true
+    codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
+fi
 
 echo "Bundled $APP_DIR"

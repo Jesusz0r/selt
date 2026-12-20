@@ -144,7 +144,11 @@ printf '%s\n' "$VERSION" > "$BUNDLE_DIR/.selt-bundle"
 
 TARBALL="$RELEASE_DIR/${BUNDLE_NAME}.tar.gz"
 rm -f "$TARBALL"
-tar -C "$STAGING_DIR" -czf "$TARBALL" "$BUNDLE_NAME"
+if command -v pigz >/dev/null 2>&1; then
+    tar -C "$STAGING_DIR" -I pigz -cf "$TARBALL" "$BUNDLE_NAME"
+else
+    tar -C "$STAGING_DIR" -czf "$TARBALL" "$BUNDLE_NAME"
+fi
 
 cp "$TARGET_DIR/selt-core" "$RELEASE_DIR/selt-core-linux-${ARCH_TAG}"
 cp "$TARGET_DIR/selt-agent" "$RELEASE_DIR/selt-agent-linux-${ARCH_TAG}"

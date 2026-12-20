@@ -90,13 +90,21 @@ elif [[ "$REQUIRE_CEF" -eq 1 ]]; then
     exit 1
 fi
 
+copy_tree() {
+    local flags="$1" src="$2" dst="$3"
+    if ! cp -c"$flags" "$src" "$dst" 2>/dev/null; then
+        rm -rf "$dst"
+        cp -"$flags" "$src" "$dst"
+    fi
+}
+
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     build_args=(build)
     [[ -n "$OFFLINE_FLAG" ]] && build_args+=("$OFFLINE_FLAG")
     [[ -n "$CARGO_PROFILE_FLAG" ]] && build_args+=("$CARGO_PROFILE_FLAG")
     if [[ "$HAS_CEF" -eq 1 ]]; then
         CEF_PATH="$CEF_PATH" cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine --features selt-browser-engine/cef
-        CEF_PATH="$CEF_PATH" bash scripts/bundle-browser-engine.sh "$PROFILE" --copy-framework --skip-build
+        CEF_PATH="$CEF_PATH" bash scripts/bundle-browser-engine.sh "$PROFILE" --copy-framework --skip-build --skip-sign
     else
         cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine
     fi
@@ -127,14 +135,14 @@ cp "$TARGET_DIR/selt-core" "$MACOS_DIR/selt-core"
 chmod +x "$MACOS_DIR/selt" "$MACOS_DIR/selt-agent" "$MACOS_DIR/selt-core"
 
 if [[ -d "$TARGET_DIR/SeltBrowserEngine.app" ]]; then
-    cp -R "$TARGET_DIR/SeltBrowserEngine.app" "$FRAMEWORKS_DIR/SeltBrowserEngine.app"
+    copy_tree R "$TARGET_DIR/SeltBrowserEngine.app" "$FRAMEWORKS_DIR/SeltBrowserEngine.app"
     EMBEDDED_CEF="$FRAMEWORKS_DIR/SeltBrowserEngine.app/Contents/Frameworks/$CEF_FRAMEWORK_NAME"
     # Never ship a symlinked CEF framework inside a distributable .app/.dmg
     # (e.g. when packaging with --skip-build after a fast local dev bundle).
     if [[ -L "$EMBEDDED_CEF" ]]; then
         rm -f "$EMBEDDED_CEF"
         if [[ "$HAS_CEF" -eq 1 ]]; then
-            cp -RL "$CEF_PATH/$CEF_FRAMEWORK_NAME" "$EMBEDDED_CEF"
+            copy_tree RL "$CEF_PATH/$CEF_FRAMEWORK_NAME" "$EMBEDDED_CEF"
         else
             echo "SeltBrowserEngine.app references a symlinked CEF framework, but CEF_PATH=$CEF_PATH is unavailable" >&2
             exit 1
@@ -251,12 +259,12 @@ if [[ "$NO_DMG" -eq 0 ]]; then
 
     STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/selt-dmg.XXXXXX")"
     trap 'rm -rf "$STAGING_DIR"' EXIT
-    cp -R "$APP_DIR" "$STAGING_DIR/Selt.app"
+    copy_tree R "$APP_DIR" "$STAGING_DIR/Selt.app"
     ln -s /Applications "$STAGING_DIR/Applications"
     dmg_ok=0
     for attempt in 1 2 3 4 5; do
         rm -f "$DMG_PATH"
-        if hdiutil create -volname "Selt" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null; then
+        if hdiutil create -volname "Selt" -srcfolder "$STAGING_DIR" -ov -format ULFO "$DMG_PATH" >/dev/null; then
             dmg_ok=1
             break
         fi
