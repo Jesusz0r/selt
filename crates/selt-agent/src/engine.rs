@@ -515,6 +515,22 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let run_started = Instant::now();
         let run_id = format!("run-{}", self.next_seq);
         self.config.sidecar.emit_agent_start(&run_id);
+        let res =
+            self.run_prompt_with_images_inner(prompt, images, host_context, run_started, on_event);
+        if res.is_err() {
+            self.config.sidecar.emit_agent_settled("failure", None);
+        }
+        res
+    }
+
+    fn run_prompt_with_images_inner(
+        &mut self,
+        prompt: &str,
+        images: &[Value],
+        host_context: Option<&str>,
+        run_started: Instant,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<RunSummary, String> {
         let expanded = crate::tools::expand_file_tags_scoped(
             &self.config.cwd,
             prompt,
@@ -1576,6 +1592,44 @@ mod tests {
                 }
             }
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_prompt_emits_agent_settled_failure_on_transport_error() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-engine-err-settle-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let events_dir = root.join("events");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut engine = make_engine(
+            &root,
+            Some(events_dir.clone()),
+            Some("term-err".to_string()),
+            cancel,
+            ScriptedTransport::new(vec![]),
+        );
+
+        let res = engine.run_prompt("hi", None, &mut |_| {});
+        assert!(res.is_err());
+
+        let log = std::fs::read_to_string(events_dir.join("term-err.jsonl")).unwrap();
+        let starts = log
+            .lines()
+            .filter(|l| l.contains("\"agent_start\""))
+            .count();
+        let settled_fail = log
+            .lines()
+            .filter(|l| l.contains("\"agent_settled\"") && l.contains("\"outcome\":\"failure\""))
+            .count();
+        assert_eq!(starts, 1, "expected 1 agent_start event, got:\n{log}");
+        assert_eq!(
+            settled_fail, 1,
+            "expected 1 failure agent_settled event, got:\n{log}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -226,6 +226,64 @@ fn external_cli_three_consecutive_tool_failures_trigger_blocked_attention() {
 }
 
 #[test]
+fn late_external_hook_after_tab_close_does_not_resurrect_working_count() {
+    let data_dir = temp_dir("ext-late-hook");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let closed_tid = state.terminals.seed_demo_tab("claude", b"c\r\n");
+    state.close_terminal_tab_by_index(0);
+
+    let late_msg = HookMessage {
+        terminal_id: closed_tid.clone(),
+        generation: 1,
+        token: "tok-late".to_string(),
+        cli: Some(ExternalCli::Claude),
+        payload: Some(
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"u1"}"#.to_string(),
+        ),
+        head: None,
+        tail: None,
+    };
+    assert!(!crate::terminal_chooser::apply_external_hook_message(
+        &mut state, &late_msg
+    ));
+    assert!(state.terminals.activity.activity_for(&closed_tid).is_none());
+    assert_eq!(state.terminals.activity.working_count(), 0);
+
+    // Exited tab also rejects late PreToolUse and does not increment project_work_counts.
+    let exited_tid = state.terminals.seed_demo_tab("claude", b"e\r\n");
+    let proj_key = state.active_project_key();
+    let generation = if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == exited_tid)
+    {
+        tab.project_key = proj_key.clone();
+        tab.exited_code = Some(0);
+        tab.generation
+    } else {
+        panic!("exited tab missing");
+    };
+    let exited_msg = HookMessage {
+        terminal_id: exited_tid,
+        generation,
+        token: "tok-exited".to_string(),
+        cli: Some(ExternalCli::Claude),
+        payload: Some(
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"u2"}"#.to_string(),
+        ),
+        head: None,
+        tail: None,
+    };
+    assert!(!crate::terminal_chooser::apply_external_hook_message(
+        &mut state,
+        &exited_msg
+    ));
+    assert_eq!(
+        crate::notifications::project_work_counts(&state, &proj_key, &[]).0,
+        0
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
 fn cli_handoff_validates_payload_and_dispatches_targets() {
     use selt_runtime::cli_server::PendingCliCommand;
     use serde_json::json;

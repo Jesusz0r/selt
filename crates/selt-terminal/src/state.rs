@@ -1184,6 +1184,17 @@ impl TerminalManager {
         if !sidecar_events.is_empty() {
             changed = true;
             for ev in sidecar_events {
+                let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == ev.terminal_id && t.generation == ev.generation)
+                else {
+                    continue;
+                };
+                let exited = tab.exited_code.is_some();
+                if exited && !matches!(ev.kind, SidecarEventKind::AgentSettled { .. }) {
+                    continue;
+                }
                 if let SidecarEventKind::ToolEnd {
                     ref name,
                     ok: true,

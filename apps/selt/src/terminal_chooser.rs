@@ -742,16 +742,28 @@ pub(crate) fn spawn_external_cli_handoff(
 }
 
 pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessage) -> bool {
+    let tab_match = state
+        .terminals
+        .tabs
+        .iter()
+        .find(|t| t.id == msg.terminal_id);
+    if let Some(tab) = tab_match {
+        if tab.generation != msg.generation || tab.exited_code.is_some() {
+            return false;
+        }
+    } else if state
+        .terminals
+        .activity
+        .activity_for(&msg.terminal_id)
+        .is_none()
+    {
+        return false;
+    }
     let cli = msg.cli.or_else(|| {
-        state
-            .terminals
-            .tabs
-            .iter()
-            .find(|t| t.id == msg.terminal_id)
-            .and_then(|t| match &t.kind {
-                TerminalTabKind::ExternalCli { id, .. } => ExternalCli::from_id(id),
-                _ => None,
-            })
+        tab_match.and_then(|t| match &t.kind {
+            TerminalTabKind::ExternalCli { id, .. } => ExternalCli::from_id(id),
+            _ => None,
+        })
     });
     let Some(cli) = cli else {
         return false;

@@ -208,7 +208,7 @@ impl ActivityReducer {
         }
     }
 
-    pub fn on_process_exit(&mut self, terminal_id: &str, _exit_code: Option<i32>) {
+    pub fn on_process_exit(&mut self, terminal_id: &str, exit_code: Option<i32>) {
         let Some(entry) = self.by_terminal.get_mut(terminal_id) else {
             return;
         };
@@ -217,6 +217,14 @@ impl ActivityReducer {
             entry.active_tool = None;
             entry.status = ActivityStatus::Blocked;
             entry.blocked_reason = Some("Process exited during active run".to_string());
+        } else if entry.status == ActivityStatus::Working {
+            entry.active_tool = None;
+            if exit_code.unwrap_or(0) == 0 {
+                entry.status = ActivityStatus::Idle;
+            } else {
+                entry.status = ActivityStatus::Blocked;
+                entry.blocked_reason = Some("Process exited during active tool".to_string());
+            }
         }
     }
 
@@ -387,5 +395,38 @@ mod tests {
         );
         r.apply_sidecar_event(&ev("term-1", SidecarEventKind::AgentStart { run_id: None }));
         assert!(r.activity_for("term-1").unwrap().last_failure.is_none());
+    }
+
+    #[test]
+    fn on_process_exit_clears_working_status_from_tool_start_without_run_active() {
+        let mut r = ActivityReducer::new();
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::ToolStart {
+                name: "bash".to_string(),
+                path: None,
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Working);
+        assert_eq!(r.working_count(), 1);
+        r.on_process_exit("term-1", Some(0));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Idle);
+        assert_eq!(r.working_count(), 0);
+
+        r.apply_sidecar_event(&ev(
+            "term-2",
+            SidecarEventKind::ToolStart {
+                name: "edit".to_string(),
+                path: None,
+            },
+        ));
+        assert_eq!(r.working_count(), 1);
+        r.on_process_exit("term-2", Some(1));
+        assert_eq!(r.status_for("term-2"), ActivityStatus::Blocked);
+        assert_eq!(
+            r.activity_for("term-2").unwrap().blocked_reason.as_deref(),
+            Some("Process exited during active tool")
+        );
+        assert_eq!(r.working_count(), 0);
     }
 }

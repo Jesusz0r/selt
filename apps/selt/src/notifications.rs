@@ -299,7 +299,8 @@ pub(crate) fn project_work_counts(
     let canonical = canonicalize_project_key(project_key);
     let mut working = 0usize;
     for tab in &state.terminals.tabs {
-        if canonicalize_project_key(&tab.project_key) == canonical
+        if tab.exited_code.is_none()
+            && canonicalize_project_key(&tab.project_key) == canonical
             && state
                 .terminals
                 .activity
@@ -491,7 +492,7 @@ impl AppState {
         let mut task_done_sound = false;
         for tab in &self.terminals.tabs {
             if let Some(act) = self.terminals.activity.activity_for(&tab.id) {
-                if act.status == ActivityStatus::Working {
+                if tab.exited_code.is_none() && act.status == ActivityStatus::Working {
                     currently_working.insert(tab.id.clone());
                 } else if act.status == ActivityStatus::Idle
                     && act.last_failure.is_none()

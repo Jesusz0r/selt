@@ -2,6 +2,7 @@
 
 use rune::tok::{TextStyle, space, type_};
 use rune::{Cursor, El, Phase, Tx, el, row, text};
+use selt_runtime::activity::ActivityStatus;
 use selt_runtime::app_update::{AppUpdateErrorPhase, AppUpdateState};
 use selt_runtime::verify::VerifyState;
 use selt_terminal::state::TerminalTabKind;
@@ -252,7 +253,19 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
         );
     }
 
-    let working = state.terminals.activity.working_count();
+    let working = state
+        .terminals
+        .tabs
+        .iter()
+        .filter(|t| {
+            t.exited_code.is_none()
+                && state
+                    .terminals
+                    .activity
+                    .activity_for(&t.id)
+                    .is_some_and(|a| a.status == ActivityStatus::Working)
+        })
+        .count();
     let activity_label = if attention > 0 {
         format!("{attention} attention")
     } else if working > 0 {
