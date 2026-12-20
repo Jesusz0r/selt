@@ -179,12 +179,15 @@ pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
     }
 
     let mut stdout = io::stdout();
-    let _ = write!(stdout, "\x1b[?1049h\x1b[?2004h\x1b[?7l\x1b[?25l");
+    let _ = write!(stdout, "\x1b[?1049h\x1b[?2004h\x1b[?7l\x1b[?25l\x1b[4 q");
     let _ = stdout.flush();
 
     let res = run_tui_loop(&mut app, &auth_store, &bundle, &sidecar, &opts, &mut stdout);
 
-    let _ = write!(stdout, "\x1b[?2026l\x1b[?7h\x1b[?2004l\x1b[?25h\x1b[?1049l");
+    let _ = write!(
+        stdout,
+        "\x1b[0 q\x1b[?2026l\x1b[?7h\x1b[?2004l\x1b[?25h\x1b[?1049l"
+    );
     let _ = stdout.flush();
     res
 }
