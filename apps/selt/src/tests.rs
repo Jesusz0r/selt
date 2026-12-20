@@ -577,11 +577,12 @@ fn terminal_context_menu_select_all_clear_and_escape_dismiss() {
     let mut rt = test_runtime_with(state);
 
     let (rect, _) = rt.presented("terminal-viewport").unwrap();
-    let (tx, ty) = (rect[0] + 16.0, rect[1] + 20.0);
-    // Drag across top text row selects text; a plain click clears selection.
+    let (tx, ty) = (rect[0] + 13.0, rect[1] + 20.0);
+    // Drag from column 0 left-half across the top rows to select text regardless of reflow width;
+    // a plain click clears selection.
     rt.pointer_down(tx, ty);
-    rt.pointer_move(tx + 120.0, ty);
-    rt.pointer_up(tx + 120.0, ty);
+    rt.pointer_move(tx + 120.0, ty + 24.0);
+    rt.pointer_up(tx + 120.0, ty + 24.0);
     rt.frame(1.0 / 60.0);
     assert!(
         rt.state.terminals.selected_text().is_some(),
