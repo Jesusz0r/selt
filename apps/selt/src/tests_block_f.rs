@@ -2776,6 +2776,7 @@ fn cli_session_close_succeeds_for_idle_session_and_cleans_board_sessions() {
 #[test]
 fn cli_session_close_refuses_idle_tab_with_pending_subagent_approval_or_wakeup_without_force() {
     use std::sync::mpsc;
+    use std::time::Instant;
 
     use selt_runtime::cli_server::PendingCliCommand;
     use selt_shared::subagent_approval::SubagentApprovalRequest;
