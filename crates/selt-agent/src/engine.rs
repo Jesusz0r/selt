@@ -1305,7 +1305,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 });
                 if name == "sessions"
                     && ok
-                    && let Some((header, body)) = format_outgoing_session_message(input, &raw_out)
+                    && let Some((header, body)) = format_outgoing_session_message(input, raw_out)
                 {
                     on_event(EngineEvent::SessionMessageSent {
                         call_id: call_id.clone(),
