@@ -1537,6 +1537,58 @@ fn submit_human_board_note_parses_topic_and_broadcasts_hop_zero() {
 }
 
 #[test]
+fn plan_board_shared_note_wraps_inside_card_without_horizontal_overflow() {
+    let data_dir = temp_dir("note-wrap-data");
+    let proj_dir = temp_dir("note-wrap-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+
+    state.plan_board_ui.new_note_input.text =
+        "ordenes: Para quienes siguen revisando, prioricen escribir informes por secciones y usen su copia exclusiva .rwy-orders.NbZI40/N/docs/audit/technical-foundations-overflow-check.md antes del cierre final."
+            .into();
+    state.submit_human_board_note();
+
+    let mut rt = test_runtime_with(state);
+    rt.state.open_plan_board_panel();
+    rt.frame(1.0 / 60.0);
+
+    let (card_rect, _) = rt.presented("plan-note-0").expect("note card presented");
+    let (body_rect, _) = rt
+        .presented("plan-note-body-0")
+        .expect("note body presented");
+    let (text_rect, _) = rt
+        .presented("plan-note-body-text-0")
+        .expect("note body text presented");
+
+    assert!(
+        text_rect[0] >= card_rect[0],
+        "note text x {} should be inside card x {}",
+        text_rect[0],
+        card_rect[0]
+    );
+    assert!(
+        text_rect[0] + text_rect[2] <= card_rect[0] + card_rect[2] + 0.5,
+        "note text right {} exceeds card right {}",
+        text_rect[0] + text_rect[2],
+        card_rect[0] + card_rect[2]
+    );
+    assert!(
+        body_rect[0] + body_rect[2] <= card_rect[0] + card_rect[2] + 0.5,
+        "note body right {} exceeds card right {}",
+        body_rect[0] + body_rect[2],
+        card_rect[0] + card_rect[2]
+    );
+    assert!(
+        text_rect[3] > 24.0,
+        "expected wrapped multi-line note height > 24.0, got {}",
+        text_rect[3]
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
 fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
 

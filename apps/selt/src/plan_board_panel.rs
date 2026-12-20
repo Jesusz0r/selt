@@ -672,6 +672,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
     let mut body = col()
         .w_full()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
         .padding(space::S3)
         .gap(8.0)
@@ -724,7 +725,10 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         body = body.child(
             text("No tasks found in PLAN.md / TODO.md. Add a task above to start tracking.")
                 .font(type_::BODY)
-                .color(p.text_dim),
+                .color(p.text_dim)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
         );
     } else {
         for (idx, task) in state.plan_board_ui.tasks.iter().enumerate() {
@@ -776,6 +780,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
             let mut card = col()
                 .key(format!("plan-task-{idx}"))
                 .w_full()
+                .min_w(0.0)
                 .padding(space::S2)
                 .gap(4.0)
                 .radius(radius::MD)
@@ -791,6 +796,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .center_y()
                         .gap(8.0)
                         .child(task_checkbox)
@@ -803,7 +809,8 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                                     p.text
                                 })
                                 .grow(1.0)
-                                .min_w(0.0),
+                                .min_w(0.0)
+                                .wrap_anywhere(),
                         )
                         .child(if task.state == PlanTaskState::Pending {
                             action_pill(
@@ -894,6 +901,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
             let tid_for_click = sess.terminal_id.clone();
             let mut header_row = row()
                 .w_full()
+                .min_w(0.0)
                 .center_y()
                 .gap(6.0)
                 .child(
@@ -948,6 +956,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .label(format!("Focus session {} ({status_word})", sess.title))
                 .focusable(true)
                 .w_full()
+                .min_w(0.0)
                 .padding(space::S2)
                 .gap(3.0)
                 .radius(radius::MD)
@@ -1085,10 +1094,19 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
             }
         };
         let note_id_toggle = note.id.clone();
-        let mut body_el = el()
+        let mut body_el = col()
             .key(format!("plan-note-body-{idx}"))
             .w_full()
-            .child(text(preview).font(type_::BODY).color(p.text));
+            .min_w(0.0)
+            .child(
+                text(preview)
+                    .key(format!("plan-note-body-text-{idx}"))
+                    .font(type_::BODY)
+                    .color(p.text)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            );
         if is_truncated || is_expanded {
             body_el = body_el
                 .role("button")
@@ -1129,6 +1147,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
             col()
                 .key(format!("plan-note-{idx}"))
                 .w_full()
+                .min_w(0.0)
                 .padding(space::S2)
                 .gap(3.0)
                 .radius(radius::MD)
@@ -1137,6 +1156,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .center_y()
                         .gap(6.0)
                         .child(
