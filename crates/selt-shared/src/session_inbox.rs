@@ -452,10 +452,20 @@ pub fn format_inbox_card_header(msg: &SessionInboxMessage) -> String {
 }
 
 fn is_inbox_section_header_line(line: &str) -> bool {
-    line.starts_with("[Handoff completed: ")
+    if !line.ends_with(']') {
+        return false;
+    }
+    ((line.starts_with("[Handoff completed: ")
         || line.starts_with("[Message from session ")
-        || line.starts_with("[Subagent result (async): ")
-        || line.starts_with("[Plan Board note: ")
+        || line.starts_with("[Plan Board note: "))
+        && line.contains(" | session="))
+        || (line.starts_with("[Subagent result (async): ") && line.contains(" | outcome="))
+}
+
+fn strip_outer_quotes(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(s)
 }
 
 fn parse_inbox_section_header(line: &str) -> String {
@@ -464,18 +474,13 @@ fn parse_inbox_section_header(line: &str) -> String {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(line);
     if let Some(rest) = inner.strip_prefix("Message from session ") {
-        let title = rest
-            .split(" | ")
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"');
+        let title = strip_outer_quotes(rest.split(" | ").next().unwrap_or("").trim());
         let label = if title.is_empty() { "unknown" } else { title };
         return format!("Message from {label}");
     }
     if let Some(rest) = inner.strip_prefix("Handoff completed: ") {
         let mut parts = rest.split(" | ");
-        let title = parts.next().unwrap_or("").trim().trim_matches('"');
+        let title = strip_outer_quotes(parts.next().unwrap_or("").trim());
         let label = if title.is_empty() { "unknown" } else { title };
         let mut outcome = "done";
         let mut siblings: Option<&str> = None;
@@ -507,12 +512,12 @@ fn parse_inbox_section_header(line: &str) -> String {
     }
     if let Some(rest) = inner.strip_prefix("Plan Board note: ") {
         let mut parts = rest.split(" | ");
-        let topic = parts.next().unwrap_or("").trim().trim_matches('"');
+        let topic = strip_outer_quotes(parts.next().unwrap_or("").trim());
         let from = parts
             .find_map(|p| {
                 p.trim()
                     .strip_prefix("from=")
-                    .map(|v| v.trim().trim_matches('"'))
+                    .map(|v| strip_outer_quotes(v.trim()))
             })
             .filter(|s| !s.is_empty())
             .unwrap_or("unknown");
@@ -533,23 +538,25 @@ fn is_inbox_instruction_footer(line: &str) -> bool {
 /// Parse persisted [`format_inbox_messages_for_prompt`] output back into `(header, body)` pairs
 /// for rendering expandable incoming session-message cards on `/resume`.
 pub fn parse_inbox_prompt_sections(text: &str) -> Vec<(String, String)> {
-    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut sections: Vec<(String, bool, Vec<&str>)> = Vec::new();
     for line in text.lines() {
         if is_inbox_section_header_line(line) {
-            sections.push((parse_inbox_section_header(line), Vec::new()));
-        } else if let Some((_, body_lines)) = sections.last_mut() {
+            let expects_footer = !line.starts_with("[Subagent result (async): ");
+            sections.push((parse_inbox_section_header(line), expects_footer, Vec::new()));
+        } else if let Some((_, _, body_lines)) = sections.last_mut() {
             body_lines.push(line);
         }
     }
     sections
         .into_iter()
-        .map(|(header, mut body_lines)| {
+        .map(|(header, expects_footer, mut body_lines)| {
             while body_lines.last().is_some_and(|l| l.trim().is_empty()) {
                 body_lines.pop();
             }
-            if body_lines
-                .last()
-                .is_some_and(|l| is_inbox_instruction_footer(l.trim()))
+            if expects_footer
+                && body_lines
+                    .last()
+                    .is_some_and(|l| is_inbox_instruction_footer(l.trim()))
             {
                 body_lines.pop();
             }
@@ -1065,5 +1072,33 @@ mod tests {
             .map(|m| (format_inbox_card_header(m), m.body.clone()))
             .collect();
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn parse_inbox_prompt_sections_preserves_quotes_quoted_prefixes_and_subagent_body() {
+        let mut dm = SessionInboxMessage::new(
+            SessionInboxKind::SessionMessage,
+            "Check this line:\n[Message from session quoted text without bracket",
+        );
+        dm.from_title = Some("Fix \"foo\"".to_string());
+        dm.from_session_id = Some("sess-q".to_string());
+        dm.from_terminal_id = Some("term-2".to_string());
+
+        let mut sub = SessionInboxMessage::new(
+            SessionInboxKind::SubagentCompleted,
+            "Summary line\nUse sessions(action=\"read\", session_id=\"s1\") to inspect.",
+        );
+        sub.from_session_id = Some("bg-2".to_string());
+        sub.outcome = Some("settled".to_string());
+
+        let prompt = format_inbox_messages_for_prompt(&[dm.clone(), sub.clone()]);
+        let parsed = parse_inbox_prompt_sections(&prompt);
+        assert_eq!(
+            parsed,
+            vec![
+                (format_inbox_card_header(&dm), dm.body),
+                (format_inbox_card_header(&sub), sub.body),
+            ]
+        );
     }
 }

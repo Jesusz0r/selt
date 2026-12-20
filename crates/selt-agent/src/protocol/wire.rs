@@ -388,39 +388,79 @@ impl StreamAccumulator {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .filter_map(|p| {
+                        p.get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
                     .collect::<Vec<_>>()
-                    .join("\n")
+                    .join("\n\n")
             })
             .unwrap_or_default();
         if encrypted.is_none() && summary.is_empty() {
             return;
         }
-        if let Some(PartialBlock::Thinking {
-            text,
-            signature,
-            reasoning_id,
-        }) = self.blocks.last_mut()
-            && signature.is_none()
+        let existing_idx = if let Some(ref target_id) = id {
+            self.blocks.iter().position(|b| {
+                matches!(
+                    b,
+                    PartialBlock::Thinking {
+                        reasoning_id: Some(rid),
+                        ..
+                    } if rid == target_id
+                )
+            })
+        } else {
+            None
+        }
+        .or_else(|| {
+            if matches!(
+                self.blocks.last(),
+                Some(PartialBlock::Thinking {
+                    signature: None,
+                    reasoning_id: None,
+                    ..
+                })
+            ) {
+                Some(self.blocks.len() - 1)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if !summary.is_empty() {
+                let summary_trim = summary.trim();
+                self.blocks.iter().position(|b| {
+                    matches!(
+                        b,
+                        PartialBlock::Thinking { text, .. }
+                            if text == &summary || (!summary_trim.is_empty() && text.trim() == summary_trim)
+                    )
+                })
+            } else {
+                None
+            }
+        });
+        if let Some(idx) = existing_idx
+            && let PartialBlock::Thinking {
+                text,
+                signature,
+                reasoning_id,
+            } = &mut self.blocks[idx]
         {
             if text.is_empty() && !summary.is_empty() {
                 *text = summary.clone();
                 on_delta(StreamDelta::Thinking(summary));
             }
-            if encrypted.is_some() {
+            if signature.is_none() && encrypted.is_some() {
                 *signature = encrypted;
             }
-            if id.is_some() {
+            if reasoning_id.is_none() && id.is_some() {
                 *reasoning_id = id;
             }
             return;
         }
-        let already_present = !summary.is_empty()
-            && self
-                .blocks
-                .iter()
-                .any(|b| matches!(b, PartialBlock::Thinking { text, .. } if text == &summary));
-        if !summary.is_empty() && !already_present {
+        if !summary.is_empty() {
             on_delta(StreamDelta::Thinking(summary.clone()));
         }
         self.blocks.push(PartialBlock::Thinking {
@@ -681,17 +721,7 @@ impl StreamAccumulator {
                             Some("function_call") => {
                                 self.capture_responses_function_call(item, true, on_delta)
                             }
-                            Some("reasoning")
-                                if !self.blocks.iter().any(|b| {
-                                    matches!(
-                                        b,
-                                        PartialBlock::Thinking {
-                                            signature: Some(_),
-                                            ..
-                                        }
-                                    )
-                                }) =>
-                            {
+                            Some("reasoning") => {
                                 self.capture_responses_reasoning_item(item, on_delta);
                             }
                             _ => {}
@@ -1188,5 +1218,47 @@ mod tests {
         assert_eq!(resp.blocks.len(), 1);
         assert_eq!(resp.blocks[0]["type"], "thinking");
         assert_eq!(resp.blocks[0]["thinking"], "part1 part2");
+    }
+
+    #[test]
+    fn responses_without_encrypted_content_does_not_duplicate_thinking_on_completed() {
+        let mut acc = StreamAccumulator::new(ProviderProtocol::OpenAiResponses);
+        let mut deltas = Vec::new();
+        for data in [
+            r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_no_enc"}}"#,
+            r#"{"type":"response.reasoning_summary_part.added","summary_index":0,"part":{"type":"summary_text","text":""}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"Part 1."}"#,
+            r#"{"type":"response.reasoning_summary_part.done","summary_index":0,"part":{"type":"summary_text","text":"Part 1."}}"#,
+            r#"{"type":"response.reasoning_summary_part.added","summary_index":1,"part":{"type":"summary_text","text":""}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","summary_index":1,"delta":"Part 2."}"#,
+            r#"{"type":"response.reasoning_summary_part.done","summary_index":1,"part":{"type":"summary_text","text":"Part 2."}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_no_enc","summary":[{"type":"summary_text","text":"Part 1."},{"type":"summary_text","text":"Part 2."}]}}"#,
+            r#"{"type":"response.output_text.delta","delta":"Final answer."}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"reasoning","id":"rs_no_enc","summary":[{"type":"summary_text","text":"Part 1."},{"type":"summary_text","text":"Part 2."}]},{"type":"message","content":[{"type":"output_text","text":"Final answer."}]}],"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        ] {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: data.to_string(),
+                },
+                &mut |d| deltas.push(d),
+            )
+            .unwrap();
+        }
+        let streamed_thinking: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Thinking(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed_thinking, "Part 1.\n\nPart 2.");
+        let resp = acc.finish_checked(false).unwrap();
+        assert_eq!(resp.blocks.len(), 2);
+        assert_eq!(resp.blocks[0]["type"], "thinking");
+        assert_eq!(resp.blocks[0]["thinking"], "Part 1.\n\nPart 2.");
+        assert_eq!(resp.blocks[0]["reasoning_id"], "rs_no_enc");
+        assert_eq!(resp.blocks[1]["type"], "text");
+        assert_eq!(resp.blocks[1]["text"], "Final answer.");
     }
 }

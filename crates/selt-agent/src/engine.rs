@@ -147,6 +147,7 @@ pub(crate) fn format_outgoing_session_message(
             let target = first_line
                 .strip_prefix("Sent message to ")
                 .or_else(|| first_line.strip_prefix("Delivered message to "))
+                .or_else(|| first_line.strip_prefix("Skipped duplicate message to "))
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .or_else(|| {
@@ -1712,5 +1713,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_outgoing_session_message_preserves_target_title_on_skipped_duplicate() {
+        let input = json!({
+            "action": "send",
+            "terminal_id": "term-2",
+            "message": "ping schema",
+        });
+        let parsed = format_outgoing_session_message(
+            &input,
+            "Skipped duplicate message to Backend (term-2)\n{\"skipped\":true}",
+        )
+        .unwrap();
+        assert_eq!(parsed.0, "Message to Backend (term-2) (skipped)");
+        assert_eq!(parsed.1, "ping schema");
     }
 }

@@ -66,13 +66,17 @@ impl TuiApp {
     fn toggle_fold_at_index(&mut self, target_idx: usize) -> bool {
         let mut vp = self.transcript_viewport.get();
         let was_following = self.follow.get();
-        let old_start = vp.start;
-        let old_header_line = if vp.width > 0 && vp.height > 0 {
+        let (old_start, old_header_line) = if vp.width > 0 && vp.height > 0 {
             let mut cache = self.render_cache.borrow_mut();
-            cache.sync(&self.entries, vp.width, self.thinking_visible);
-            cache.entry_line_span(target_idx).map(|(_, h, _)| h)
+            let old_total = cache.sync(&self.entries, vp.width, self.thinking_visible);
+            let start = if was_following {
+                old_total.saturating_sub(vp.height)
+            } else {
+                vp.start
+            };
+            (start, cache.entry_line_span(target_idx).map(|(_, h, _)| h))
         } else {
-            None
+            (vp.start, None)
         };
 
         let now_expanded = match self.entries.get_mut(target_idx) {
@@ -143,7 +147,7 @@ impl TuiApp {
     /// Fold/unfold the most recent thinking or tool entry in the transcript.
     pub fn toggle_latest_foldable(&mut self) -> bool {
         let target_idx = self.entries.iter().rposition(|entry| match entry {
-            TranscriptEntry::Thinking { text, .. } => !text.is_empty(),
+            TranscriptEntry::Thinking { text, .. } => self.thinking_visible && !text.is_empty(),
             TranscriptEntry::Tool { .. } | TranscriptEntry::SessionMessage { .. } => true,
             _ => false,
         });

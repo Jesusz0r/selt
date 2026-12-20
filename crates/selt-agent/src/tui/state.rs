@@ -557,7 +557,20 @@ impl TuiApp {
                     })
                 } else {
                     None
-                };
+                }
+                .or_else(|| {
+                    self.entries.iter().rposition(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::Tool {
+                                call_id: None,
+                                name,
+                                ok: true,
+                                ..
+                            } if name == "sessions"
+                        )
+                    })
+                });
                 if let Some(i) = idx
                     && let TranscriptEntry::Tool { entry_id, .. } = &self.entries[i]
                 {

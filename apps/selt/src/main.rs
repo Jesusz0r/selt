@@ -798,6 +798,12 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     if let Some(delay) = state.next_draft_flush_delay() {
         tx.wake_after_key(rune::WakeKey::new(5), delay);
     }
+    if let Some(delay) = state.next_collab_grace_delay() {
+        state.collab_grace_wake_armed = true;
+        tx.wake_after_key(rune::WakeKey::new(6), delay);
+    } else if std::mem::take(&mut state.collab_grace_wake_armed) {
+        tx.cancel_wake(rune::WakeKey::new(6));
+    }
     changed
 }
 

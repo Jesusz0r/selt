@@ -608,13 +608,17 @@ impl AppState {
         }
 
         if matches!(target.kind, TerminalTabKind::ExternalCli { .. }) {
-            let board_finished = self.plan_board_ui.board_sessions.iter().any(|s| {
-                s.terminal_id == *target_tid
-                    && matches!(
-                        s.status,
-                        BoardSessionStatus::Done | BoardSessionStatus::Failed
-                    )
-            });
+            let board_finished = self
+                .plan_board_ui
+                .dismissed_board_session_ids
+                .contains(target_tid)
+                || self.plan_board_ui.board_sessions.iter().any(|s| {
+                    s.terminal_id == *target_tid
+                        && matches!(
+                            s.status,
+                            BoardSessionStatus::Done | BoardSessionStatus::Failed
+                        )
+                });
             let activity_unknown = self
                 .terminals
                 .activity
@@ -1551,6 +1555,7 @@ impl AppState {
                 let _ = append_session_inbox_message(&events_dir, &rtid, &msg);
             };
             if self.bg_wake.is_some() {
+                self.arm_collab_grace(&source_project);
                 let _ = std::thread::Builder::new()
                     .name("selt-plan-review-notify".into())
                     .spawn(deliver);
@@ -1684,7 +1689,7 @@ impl AppState {
                     msg.from_title = Some(source_title.clone());
                     msg.hop = hop;
                     self.record_peer_exchange(PeerExchangeEvent::new(
-                        source_project,
+                        source_project.clone(),
                         Some(source_tid),
                         source_title,
                         owner_tid_owned.clone(),
@@ -1695,6 +1700,7 @@ impl AppState {
                         let _ = append_session_inbox_message(&events_dir, &owner_tid_owned, &msg);
                     };
                     if self.bg_wake.is_some() {
+                        self.arm_collab_grace(&source_project);
                         let _ = std::thread::Builder::new()
                             .name("selt-plan-reopen-notify".into())
                             .spawn(deliver);
@@ -1914,16 +1920,22 @@ impl AppState {
                 .board_sessions
                 .iter_mut()
                 .find(|s| s.terminal_id == tid)
-                && !matches!(
+            {
+                if !matches!(
                     entry.status,
                     BoardSessionStatus::Done | BoardSessionStatus::Failed
-                )
-            {
-                entry.status = if code == 0 {
-                    BoardSessionStatus::Done
-                } else {
-                    BoardSessionStatus::Failed
-                };
+                ) {
+                    entry.status = if code == 0 {
+                        BoardSessionStatus::Done
+                    } else {
+                        BoardSessionStatus::Failed
+                    };
+                    affected_projects.insert(proj_key);
+                }
+            } else if self.plan_board_ui.board_notes.iter().any(|n| {
+                n.project_key == proj_key
+                    && (n.author_terminal_id.is_some() || n.author_session_id.is_some())
+            }) {
                 affected_projects.insert(proj_key);
             }
         }

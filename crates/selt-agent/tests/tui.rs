@@ -1628,4 +1628,28 @@ fn session_messages_show_directional_icons_expand_and_resume_cleanly() {
             ..
         } if header == "Plan Board [api]" && body == "schema v2"
     ));
+
+    // When thinking is hidden, toggle_latest_foldable skips the hidden thinking entry
+    // and toggles the latest visible Tool/SessionMessage instead.
+    let mut fold_app = demo_app(dir.path().to_path_buf());
+    fold_app.apply_engine_event(&EngineEvent::ToolStart {
+        call_id: "t-vis".into(),
+        name: "read_file".into(),
+        path: Some("lib.rs".into()),
+    });
+    fold_app.apply_engine_event(&EngineEvent::ThinkingDelta("hidden thought".into()));
+    fold_app.collapse_streaming_thinking();
+    fold_app.thinking_visible = false;
+    assert!(fold_app.toggle_latest_foldable());
+    assert!(matches!(
+        &fold_app.entries[0],
+        TranscriptEntry::Tool { expanded: true, .. }
+    ));
+    assert!(matches!(
+        &fold_app.entries[1],
+        TranscriptEntry::Thinking {
+            expanded: false,
+            ..
+        }
+    ));
 }

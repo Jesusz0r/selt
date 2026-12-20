@@ -4079,24 +4079,162 @@ fn clear_done_button_hides_finished_sessions_without_closing_tabs_and_reappears_
     );
     assert!(rt.find("plan-sessions-header").is_none());
 
-    // Starting t_done1 again makes it reappear in the Plan Board Sessions list.
+    // Starting t_done1 again makes it reappear in the Plan Board Sessions list as Working.
     rt.update(|s, _| {
-        s.handle_sidecar_workflow_event(&SidecarEvent {
+        let ev = SidecarEvent {
             terminal_id: t_done1.clone(),
             generation: 1,
             kind: SidecarEventKind::AgentStart {
                 run_id: Some("r-resume".into()),
             },
-        });
+        };
+        s.terminals.activity.apply_sidecar_event(&ev);
+        s.handle_sidecar_workflow_event(&ev);
     });
     rt.frame(1.0 / 60.0);
     assert!(
         rt.state
             .visible_plan_board_sessions_for_project(&proj_key)
             .iter()
-            .any(|s| s.terminal_id == t_done1)
+            .any(|s| s.terminal_id == t_done1 && s.status == BoardSessionStatus::Working)
     );
     assert!(rt.find("plan-sessions-header").is_some());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn collab_grace_wake_explicit_claims_corrupt_guard_and_exit_close_cleanup() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let data_dir = temp_dir("collab-audit-data");
+    let proj_dir = temp_dir("collab-audit-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.bg_wake = Some(Arc::new(|| {}));
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t1 = state.terminals.seed_demo_tab("Coord", b"c\r\n");
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t1) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-c".into()),
+            session_file: None,
+        };
+    }
+
+    // Explicit file claim + agent-authored note.
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "claims_acquire",
+            "terminalId": t1,
+            "paths": ["src/explicit.rs"],
+        }),
+        reply_tx: tx,
+    });
+    assert!(rx.recv().unwrap().ok);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t1,
+            "sourceSessionId": "sess-c",
+            "topic": "audit",
+            "message": "temp agent note",
+            "broadcast": false,
+        }),
+        reply_tx: tx,
+    });
+    assert!(rx.recv().unwrap().ok);
+    assert_eq!(state.plan_board_ui.board_notes.len(), 1);
+
+    // 1. Grace window blocks cleanup and exposes a wake delay; expiring it triggers cleanup
+    //    while preserving the explicit file claim.
+    state.arm_collab_grace(&proj_key);
+    assert!(state.next_collab_grace_delay().is_some());
+    assert!(!state.maybe_cleanup_finished_project_collaboration(&proj_key));
+    assert_eq!(state.plan_board_ui.board_notes.len(), 1);
+
+    state.plan_board_ui.collab_grace_until.insert(
+        proj_key.clone(),
+        std::time::Instant::now() - std::time::Duration::from_millis(10),
+    );
+    assert!(state.poll_block_f_workflows());
+    assert!(state.next_collab_grace_delay().is_none());
+    assert!(state.plan_board_ui.board_notes.is_empty());
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .active_claim_owner_for_path(&proj_key, "src/explicit.rs")
+            .is_some()
+    );
+
+    // 2. Corrupt notes guard blocks auto-cleanup.
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t1,
+            "sourceSessionId": "sess-c",
+            "topic": "keep-on-corrupt",
+            "message": "do not wipe",
+            "broadcast": false,
+        }),
+        reply_tx: tx,
+    });
+    assert!(rx.recv().unwrap().ok);
+    state
+        .plan_board_ui
+        .board_notes_load_errors
+        .insert(proj_key.clone(), "corrupt".into());
+    assert!(!state.maybe_cleanup_finished_project_collaboration(&proj_key));
+    assert_eq!(state.plan_board_ui.board_notes.len(), 1);
+    state
+        .plan_board_ui
+        .board_notes_load_errors
+        .remove(&proj_key);
+
+    // 3. Non-handoff tab exit triggers agent-note auto-cleanup even without a board_sessions entry.
+    state.poll_exited_handoff_children();
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t1) {
+        t.exited_code = Some(0);
+    }
+    state.poll_exited_handoff_children();
+    assert!(state.plan_board_ui.board_notes.is_empty());
+
+    // 4. Closing project cleans dismissed_board_session_ids and collab_grace_until.
+    state
+        .plan_board_ui
+        .dismissed_board_session_ids
+        .insert(t1.clone());
+    state.arm_collab_grace(&proj_key);
+    if let Some(idx) = state
+        .workspace
+        .projects()
+        .iter()
+        .position(|p| p.storage_key == proj_key)
+    {
+        state.close_project_confirmed(idx);
+    }
+    assert!(
+        !state
+            .plan_board_ui
+            .dismissed_board_session_ids
+            .contains(&t1)
+    );
+    assert!(
+        !state
+            .plan_board_ui
+            .collab_grace_until
+            .contains_key(&proj_key)
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

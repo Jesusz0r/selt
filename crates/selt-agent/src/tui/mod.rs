@@ -1022,6 +1022,7 @@ fn run_tui_loop(
                                     e,
                                     TranscriptEntry::User { .. }
                                         | TranscriptEntry::Assistant { .. }
+                                        | TranscriptEntry::SessionMessage { .. }
                                 )
                             }) {
                                 app.push_system(

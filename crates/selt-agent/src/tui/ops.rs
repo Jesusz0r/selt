@@ -352,7 +352,19 @@ fn push_replay_message_entries(
                         if let Some(t) = b.get("text").and_then(Value::as_str)
                             && !t.trim_start().starts_with("[meter] ")
                         {
-                            text_parts.push(t.to_string());
+                            if selt_shared::session_inbox::is_session_inbox_prompt_text(t.trim()) {
+                                if !text_parts.is_empty() {
+                                    push_replay_text(
+                                        app,
+                                        &MessageRole::User,
+                                        &text_parts.join("\n"),
+                                    );
+                                    text_parts.clear();
+                                }
+                                push_replay_text(app, &MessageRole::User, t);
+                            } else {
+                                text_parts.push(t.to_string());
+                            }
                         }
                     }
                     Some("tool_result") => {

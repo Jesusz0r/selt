@@ -920,9 +920,6 @@ impl AppState {
                                 tool_outcomes: BTreeMap::new(),
                             },
                         );
-                        self.plan_board_ui
-                            .dismissed_board_session_ids
-                            .remove(&child_tid);
                         if let Some(entry) = self
                             .plan_board_ui
                             .board_sessions
@@ -1031,6 +1028,9 @@ impl AppState {
         }
 
         let combined = briefings.join("\n\n---\n\n");
+        self.plan_board_ui
+            .dismissed_board_session_ids
+            .remove(&parent_tid);
         self.terminals.send_paste(&combined);
         self.last_preview_draft = Some(combined);
         self.show_terminal = true;

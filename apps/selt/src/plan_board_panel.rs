@@ -660,6 +660,19 @@ impl AppState {
         }
     }
 
+    pub(crate) fn next_collab_grace_delay(&self) -> Option<std::time::Duration> {
+        let now = Instant::now();
+        self.plan_board_ui
+            .collab_grace_until
+            .values()
+            .map(|until| {
+                until
+                    .saturating_duration_since(now)
+                    .max(std::time::Duration::from_millis(16))
+            })
+            .min()
+    }
+
     pub(crate) fn visible_plan_board_sessions_for_project(
         &self,
         project_key: &str,
