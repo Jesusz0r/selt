@@ -482,6 +482,11 @@ impl AppState {
             changed = true;
         }
 
+        while let Ok(check) = self.plan_board_ui.bg_session_close_rx.try_recv() {
+            self.complete_bg_session_close_check(check);
+            changed = true;
+        }
+
         self.poll_pending_async_subagent_wakeups();
 
         changed

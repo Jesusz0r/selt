@@ -2772,3 +2772,355 @@ fn cli_session_close_succeeds_for_idle_session_and_cleans_board_sessions() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn cli_session_close_refuses_idle_tab_with_pending_subagent_approval_or_wakeup_without_force() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::subagent_approval::SubagentApprovalRequest;
+    use selt_shared::subagent_wire::{
+        SUBAGENT_RESULT_VERSION, SubagentOutcome, SubagentResultFile,
+    };
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-close-subagents-data");
+    let proj_dir = temp_dir("session-close-subagents-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_parent = state.terminals.seed_demo_tab("agent", b"p\r\n");
+    let t_child = state.terminals.seed_demo_tab("agent", b"c\r\n");
+
+    for (tid, sid) in [(&t_parent, "sess-parent"), (&t_child, "sess-child")] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    // Pending subagent approval blocks close without force.
+    state
+        .plan_board_ui
+        .pending_approvals
+        .push(SubagentApprovalRequest {
+            request_id: "req-close".into(),
+            parent_terminal_id: t_child.clone(),
+            run_id: "run-1".into(),
+            command: "rm -rf /tmp/x".into(),
+            reason: "test".into(),
+            created_at: 1,
+        });
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_child,
+            "force": false,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert!(
+        resp.error
+            .as_deref()
+            .is_some_and(|e| e.contains("background subagents") && e.contains("force=true"))
+    );
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_child));
+
+    // Pending async subagent wakeup also blocks close without force.
+    state.plan_board_ui.pending_approvals.clear();
+    state.plan_board_ui.pending_async_subagent_wakeups.push((
+        t_child.clone(),
+        SubagentResultFile {
+            version: SUBAGENT_RESULT_VERSION,
+            run_id: "bg-1".into(),
+            outcome: SubagentOutcome::Settled,
+            result: "done".into(),
+            error: None,
+            flags: Vec::new(),
+            touched: Vec::new(),
+            settled_at: 100,
+        },
+        Instant::now(),
+    ));
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_child,
+            "force": false,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert!(
+        resp.error
+            .as_deref()
+            .is_some_and(|e| e.contains("background subagents") && e.contains("force=true"))
+    );
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_child));
+
+    // Allowed with force=true.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_child,
+            "force": true,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == t_child));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn cli_session_close_guards_live_external_cli_with_unknown_activity() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-close-ext-data");
+    let proj_dir = temp_dir("session-close-ext-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_parent = state.terminals.seed_demo_tab("agent", b"p\r\n");
+    let t_ext_unknown = state.terminals.seed_demo_tab("claude", b"c\r\n");
+    let t_ext_done = state.terminals.seed_demo_tab("claude", b"d\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_parent) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-parent".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state
+        .terminals
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == t_ext_unknown)
+    {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::ExternalCli {
+            id: "claude".into(),
+            label: "Claude".into(),
+            program: "claude".into(),
+            session_id: Some("ext-1".into()),
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_ext_done) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::ExternalCli {
+            id: "claude".into(),
+            label: "Claude".into(),
+            program: "claude".into(),
+            session_id: Some("ext-2".into()),
+        };
+    }
+
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: t_ext_done.clone(),
+        project_key: proj_key.clone(),
+        session_id: Some("ext-2".into()),
+        title: "Claude Done".into(),
+        parent_terminal_id: Some(t_parent.clone()),
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::Done,
+        messageable: false,
+    });
+
+    // Live ExternalCli with Unknown activity and no finished board entry is refused without force.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_ext_unknown,
+            "force": false,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert!(
+        resp.error
+            .as_deref()
+            .is_some_and(|e| e.contains("external CLI") && e.contains("force=true"))
+    );
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_ext_unknown));
+
+    // Allowed with force=true.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_ext_unknown,
+            "force": true,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == t_ext_unknown));
+
+    // Live ExternalCli marked Done in board_sessions is allowed without force.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_ext_done,
+            "force": false,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == t_ext_done));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn cli_session_close_refuses_unread_inbox_without_force_and_allows_with_force() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::session_inbox::{
+        SessionInboxKind, SessionInboxMessage, append_session_inbox_message,
+    };
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    use crate::plan_board_panel::BgSessionCloseCheck;
+
+    let data_dir = temp_dir("session-close-inbox-data");
+    let proj_dir = temp_dir("session-close-inbox-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let t_parent = state.terminals.seed_demo_tab("agent", b"p\r\n");
+    let t_child = state.terminals.seed_demo_tab("agent", b"c\r\n");
+
+    for (tid, sid) in [(&t_parent, "sess-parent"), (&t_child, "sess-child")] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    let msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "follow up");
+    append_session_inbox_message(&events_dir, &t_child, &msg).unwrap();
+
+    // Synchronous path refuses unread inbox without force.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_child,
+            "force": false,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert!(
+        resp.error
+            .as_deref()
+            .is_some_and(|e| e.contains("unread inbox") && e.contains("force=true"))
+    );
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_child));
+
+    // Background completion helper refuses when has_pending_inbox == true.
+    let (tx, rx) = mpsc::channel();
+    state.complete_bg_session_close_check(BgSessionCloseCheck {
+        target_tid: t_child.clone(),
+        source_project: proj_key.clone(),
+        source_tid: Some(t_parent.clone()),
+        source_sid: Some("sess-parent".into()),
+        has_pending_inbox: true,
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert!(
+        resp.error
+            .as_deref()
+            .is_some_and(|e| e.contains("unread inbox") && e.contains("force=true"))
+    );
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_child));
+
+    // Background completion helper closes when has_pending_inbox == false.
+    let (tx, rx) = mpsc::channel();
+    state.complete_bg_session_close_check(BgSessionCloseCheck {
+        target_tid: t_child.clone(),
+        source_project: proj_key.clone(),
+        source_tid: Some(t_parent.clone()),
+        source_sid: Some("sess-parent".into()),
+        has_pending_inbox: false,
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == t_child));
+
+    // Force close bypasses unread inbox check as well.
+    let t_forced = state.terminals.seed_demo_tab("agent", b"f\r\n");
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_forced) {
+        t.project_key = proj_key;
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-forced".into()),
+            session_file: None,
+        };
+    }
+    append_session_inbox_message(&events_dir, &t_forced, &msg).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_forced,
+            "force": true,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == t_forced));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

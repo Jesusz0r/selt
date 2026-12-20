@@ -2,6 +2,7 @@
 //! late-subagent wakeup delivery into `<events_dir>/inbox-<terminal_id>/`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use selt_runtime::activity::ActivityStatus;
@@ -24,7 +25,7 @@ use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 use serde_json::{Value, json};
 
 use crate::app::AppState;
-use crate::plan_board_panel::BgSessionSendOutcome;
+use crate::plan_board_panel::{BgSessionCloseCheck, BgSessionSendOutcome};
 
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 4_000;
 const ASYNC_SUBAGENT_BUSY_GRACE: Duration = Duration::from_secs(2);
@@ -464,7 +465,7 @@ impl AppState {
             return;
         };
 
-        let (target_tid, target_sid, target_title, target_exited) = {
+        let (target_tid, target_sid, target_title, target_exited, target_is_agent) = {
             let target = &self.terminals.tabs[target_idx];
             if matches!(target.kind, TerminalTabKind::Shell { .. }) {
                 let _ = pending.reply_tx.send(CliControlResponse::err(
@@ -472,16 +473,17 @@ impl AppState {
                 ));
                 return;
             }
-            let target_sid = match &target.kind {
-                TerminalTabKind::Agent { session_id, .. } => session_id.clone(),
-                TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
-                TerminalTabKind::Shell { .. } => None,
+            let (target_sid, target_is_agent) = match &target.kind {
+                TerminalTabKind::Agent { session_id, .. } => (session_id.clone(), true),
+                TerminalTabKind::ExternalCli { session_id, .. } => (session_id.clone(), false),
+                TerminalTabKind::Shell { .. } => (None, false),
             };
             (
                 target.id.clone(),
                 target_sid,
                 target.title.clone(),
                 target.exited_code.is_some(),
+                target_is_agent,
             )
         };
 
@@ -494,25 +496,197 @@ impl AppState {
             return;
         }
 
-        let is_running = !target_exited
-            && (self.is_terminal_busy(&target_tid)
+        if !force {
+            if let Some(reason) = self.session_close_active_reason(target_idx) {
+                let _ = pending.reply_tx.send(CliControlResponse::err(reason));
+                return;
+            }
+            if !target_exited
+                && target_is_agent
+                && let Some(events_dir) = self.terminals.events_dir().cloned()
+            {
+                if let Some(wake) = self.bg_wake.clone() {
+                    let check_tx = self.plan_board_ui.bg_session_close_tx.clone();
+                    let target_tid_bg = target_tid.clone();
+                    let reply_tx = pending.reply_tx;
+                    let _ = std::thread::Builder::new()
+                        .name("selt-session-close-check".into())
+                        .spawn(move || {
+                            let has_pending_inbox =
+                                has_pending_session_inbox(&events_dir, &target_tid_bg);
+                            let _ = check_tx.send(BgSessionCloseCheck {
+                                target_tid: target_tid_bg,
+                                source_project,
+                                source_tid,
+                                source_sid,
+                                has_pending_inbox,
+                                reply_tx,
+                            });
+                            wake();
+                        });
+                    return;
+                }
+                if has_pending_session_inbox(&events_dir, &target_tid) {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "Target session '{target_title}' ({target_tid}) has unread inbox messages; wait for it to process them or pass force=true to close it"
+                    )));
+                    return;
+                }
+            }
+        }
+
+        self.finish_cli_session_close(
+            target_idx,
+            source_tid.as_deref(),
+            source_sid.as_deref(),
+            force,
+            pending.reply_tx,
+        );
+    }
+
+    fn session_close_active_reason(&self, target_idx: usize) -> Option<String> {
+        let target = &self.terminals.tabs[target_idx];
+        if target.exited_code.is_some() {
+            return None;
+        }
+        let target_tid = &target.id;
+        let target_title = &target.title;
+        let is_running =
+            self.is_terminal_busy(target_tid)
                 || self.plan_board_ui.board_sessions.iter().any(|s| {
-                    s.terminal_id == target_tid && s.status == BoardSessionStatus::Working
-                }));
-        if is_running && !force {
-            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                    s.terminal_id == *target_tid && s.status == BoardSessionStatus::Working
+                });
+        if is_running {
+            return Some(format!(
                 "Target session '{target_title}' ({target_tid}) is still running; wait for it to finish or pass force=true to close it"
+            ));
+        }
+
+        let has_active_subagents = !self
+            .plan_board_ui
+            .subagent_host
+            .active_runs_for(target_tid)
+            .is_empty()
+            || self
+                .plan_board_ui
+                .pending_approvals
+                .iter()
+                .any(|req| req.parent_terminal_id == *target_tid)
+            || self
+                .plan_board_ui
+                .pending_async_subagent_wakeups
+                .iter()
+                .any(|(ptid, _, _)| ptid == target_tid);
+        if has_active_subagents {
+            return Some(format!(
+                "Target session '{target_title}' ({target_tid}) still has active background subagents or pending approvals; wait for them to finish or pass force=true to close it"
+            ));
+        }
+
+        if matches!(target.kind, TerminalTabKind::ExternalCli { .. }) {
+            let board_finished = self.plan_board_ui.board_sessions.iter().any(|s| {
+                s.terminal_id == *target_tid
+                    && matches!(
+                        s.status,
+                        BoardSessionStatus::Done | BoardSessionStatus::Failed
+                    )
+            });
+            let activity_unknown = self
+                .terminals
+                .activity
+                .activity_for(target_tid)
+                .is_none_or(|a| a.status == ActivityStatus::Unknown);
+            if !board_finished && activity_unknown {
+                return Some(format!(
+                    "Target external CLI session '{target_title}' ({target_tid}) is still open and its idle state cannot be verified; pass force=true to close it"
+                ));
+            }
+        }
+
+        None
+    }
+
+    pub(crate) fn complete_bg_session_close_check(&mut self, check: BgSessionCloseCheck) {
+        let Some(target_idx) = self
+            .terminals
+            .tabs
+            .iter()
+            .position(|t| t.id == check.target_tid && t.project_key == check.source_project)
+        else {
+            let _ = check
+                .reply_tx
+                .send(CliControlResponse::err("Target session is not open"));
+            return;
+        };
+
+        let target_sid = match &self.terminals.tabs[target_idx].kind {
+            TerminalTabKind::Agent { session_id, .. } => session_id.clone(),
+            TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+            TerminalTabKind::Shell { .. } => {
+                let _ = check.reply_tx.send(CliControlResponse::err(
+                    "Target terminal is a shell tab; only agent/CLI session tabs can be closed",
+                ));
+                return;
+            }
+        };
+
+        if check.source_tid.as_deref() == Some(check.target_tid.as_str())
+            || (check.source_sid.is_some() && check.source_sid == target_sid)
+        {
+            let _ = check
+                .reply_tx
+                .send(CliControlResponse::err("Cannot close your own session tab"));
+            return;
+        }
+
+        if let Some(reason) = self.session_close_active_reason(target_idx) {
+            let _ = check.reply_tx.send(CliControlResponse::err(reason));
+            return;
+        }
+
+        if check.has_pending_inbox && self.terminals.tabs[target_idx].exited_code.is_none() {
+            let target = &self.terminals.tabs[target_idx];
+            let _ = check.reply_tx.send(CliControlResponse::err(format!(
+                "Target session '{}' ({}) has unread inbox messages; wait for it to process them or pass force=true to close it",
+                target.title, target.id
             )));
             return;
         }
 
+        self.finish_cli_session_close(
+            target_idx,
+            check.source_tid.as_deref(),
+            check.source_sid.as_deref(),
+            false,
+            check.reply_tx,
+        );
+    }
+
+    fn finish_cli_session_close(
+        &mut self,
+        target_idx: usize,
+        source_tid: Option<&str>,
+        source_sid: Option<&str>,
+        force: bool,
+        reply_tx: mpsc::Sender<CliControlResponse>,
+    ) {
+        let (target_tid, target_sid, target_title) = {
+            let target = &self.terminals.tabs[target_idx];
+            let target_sid = match &target.kind {
+                TerminalTabKind::Agent { session_id, .. } => session_id.clone(),
+                TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+                TerminalTabKind::Shell { .. } => None,
+            };
+            (target.id.clone(), target_sid, target.title.clone())
+        };
+
         if source_tid.is_some() || source_sid.is_some() {
             let target = &mut self.terminals.tabs[target_idx];
             let matches_caller = |hp: &TerminalHandoffParent| {
-                if let Some(ref stid) = source_tid {
-                    hp.terminal_id == *stid
+                if let Some(stid) = source_tid {
+                    hp.terminal_id == stid
                 } else {
-                    source_sid.is_some() && hp.session_id == source_sid
+                    source_sid.is_some() && hp.session_id.as_deref() == source_sid
                 }
             };
             if let Some(ref mut hp) = target.handoff_parent
@@ -525,7 +699,7 @@ impl AppState {
 
         self.close_terminal_tab_by_index(target_idx);
 
-        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+        let _ = reply_tx.send(CliControlResponse::ok_msg(
             format!("Closed session {target_title} ({target_tid})"),
             Some(json!({
                 "closedTerminalId": target_tid,

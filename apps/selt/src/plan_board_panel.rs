@@ -12,6 +12,7 @@ use std::time::Instant;
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{Align, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
 use selt_runtime::activity::ActivityStatus;
+use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::plan_board::{
     BoardNote, BoardNotesStore, BoardSessionEntry, BoardSessionStatus, PlanTask, PlanTaskState,
@@ -120,6 +121,15 @@ pub(crate) struct BgSessionSendOutcome {
     pub(crate) disarm_parent_tid: Option<String>,
 }
 
+pub(crate) struct BgSessionCloseCheck {
+    pub(crate) target_tid: String,
+    pub(crate) source_project: String,
+    pub(crate) source_tid: Option<String>,
+    pub(crate) source_sid: Option<String>,
+    pub(crate) has_pending_inbox: bool,
+    pub(crate) reply_tx: mpsc::Sender<CliControlResponse>,
+}
+
 pub(crate) struct PlanBoardUiState {
     pub(crate) source_file: Option<String>,
     pub(crate) tasks: Vec<PlanTask>,
@@ -138,6 +148,8 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) recent_session_sends: VecDeque<(String, String, u64, Instant)>,
     pub(crate) bg_session_send_tx: mpsc::Sender<BgSessionSendOutcome>,
     pub(crate) bg_session_send_rx: mpsc::Receiver<BgSessionSendOutcome>,
+    pub(crate) bg_session_close_tx: mpsc::Sender<BgSessionCloseCheck>,
+    pub(crate) bg_session_close_rx: mpsc::Receiver<BgSessionCloseCheck>,
     pub(crate) pending_approvals: Vec<SubagentApprovalRequest>,
     pub(crate) selected_approval_request_id: Option<String>,
     pub(crate) bg_approvals_rx: Option<mpsc::Receiver<Vec<SubagentApprovalRequest>>>,
@@ -155,6 +167,7 @@ pub(crate) struct PlanBoardUiState {
 impl Default for PlanBoardUiState {
     fn default() -> Self {
         let (bg_session_send_tx, bg_session_send_rx) = mpsc::channel();
+        let (bg_session_close_tx, bg_session_close_rx) = mpsc::channel();
         Self {
             source_file: None,
             tasks: Vec::new(),
@@ -173,6 +186,8 @@ impl Default for PlanBoardUiState {
             recent_session_sends: VecDeque::new(),
             bg_session_send_tx,
             bg_session_send_rx,
+            bg_session_close_tx,
+            bg_session_close_rx,
             pending_approvals: Vec::new(),
             selected_approval_request_id: None,
             bg_approvals_rx: None,
