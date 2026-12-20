@@ -444,21 +444,29 @@ impl AppState {
             {
                 self.sync_subagent_project_claims(&parent_tid, &proj_key);
             }
-            let (tone, sound_event) = match res.outcome {
-                SubagentOutcome::Settled => (
-                    ToastTone::Info,
-                    selt_shared::preferences::SoundEvent::TaskDone,
-                ),
-                SubagentOutcome::Failed | SubagentOutcome::Killed => (
-                    ToastTone::Warning,
-                    selt_shared::preferences::SoundEvent::RunFailed,
-                ),
-            };
-            self.dispatch_sound_alert(sound_event);
-            self.push_toast(
-                tone,
-                format!("Subagent {} {}", res.run_id, res.outcome.as_str()),
-            );
+            if res.outcome == SubagentOutcome::Failed {
+                let detail = res.error.as_deref().unwrap_or("Subagent exited with error");
+                let msg = format!("Subagent {} failed: {detail}", res.run_id);
+                let dedup_key = format!("subagent-failed::{}", res.run_id);
+                if !self.is_terminal_focused(&parent_tid) {
+                    self.dispatch_sound_alert(selt_shared::preferences::SoundEvent::RunFailed);
+                }
+                self.push_actionable_toast(
+                    ToastTone::Error,
+                    "Subagent failed",
+                    msg.clone(),
+                    Some(dedup_key.clone()),
+                    Some(crate::notifications::ToastAction::Terminal(
+                        parent_tid.clone(),
+                    )),
+                );
+                self.dispatch_os_notification(
+                    &dedup_key,
+                    "Selt · Subagent failed",
+                    &msg,
+                    Some(&parent_tid),
+                );
+            }
             self.plan_board_ui.pending_async_subagent_wakeups.push((
                 parent_tid,
                 res,

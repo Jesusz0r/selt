@@ -88,7 +88,6 @@ impl AppState {
             self.prefs.companion_enabled = false;
             self.persist_preferences_if_healthy();
             self.refresh_companion_status();
-            self.push_info_toast("Remote Companion stopped");
             return;
         }
         let mode = self.mcp_ui.companion.bind_mode;
@@ -166,17 +165,15 @@ impl AppState {
             self.toggle_companion_server();
         }
         if let Some(srv) = &self.mcp_ui.companion.server {
-            let info = srv.generate_pairing_code();
+            let _info = srv.generate_pairing_code();
             self.refresh_companion_status();
-            self.push_info_toast(format!("Pairing code generated: {}", info.code));
         }
     }
 
     pub(crate) fn revoke_companion_sessions(&mut self) {
         if let Some(srv) = &self.mcp_ui.companion.server {
-            let count = srv.revoke_all_sessions();
+            let _count = srv.revoke_all_sessions();
             self.refresh_companion_status();
-            self.push_info_toast(format!("Revoked {count} paired companion session(s)"));
         }
     }
 
@@ -311,7 +308,6 @@ impl AppState {
                     let _ = pty.write_bytes(b"\r");
                 }
                 self.last_preview_draft = Some(text);
-                self.push_info_toast(format!("Received remote prompt for {terminal_id}"));
                 true
             }
             CompanionCommand::ResolveApproval {
@@ -463,9 +459,8 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
             TextStyle::new(11.5, 500.0),
             false,
             p,
-            move |s, tx| {
+            move |_s, tx| {
                 tx.copy(u.clone());
-                s.push_info_toast("Copied Remote Companion URL");
             },
         ));
     }

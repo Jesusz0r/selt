@@ -1838,10 +1838,6 @@ impl AppState {
             return false;
         };
 
-        let has_primary = live_recipients
-            .iter()
-            .any(|(_, remaining)| remaining.is_some());
-        let recipient_count = live_recipients.len();
         let child_tid_owned = child_tid.to_string();
         let child_title_for_msg = child_title.clone();
         let outcome_owned = outcome.to_string();
@@ -1874,14 +1870,6 @@ impl AppState {
         } else {
             deliver();
         }
-        let toast = if recipient_count == 1 && has_primary {
-            format!("Handoff '{child_title}' finished → notified parent")
-        } else if recipient_count == 1 {
-            format!("Handoff '{child_title}' finished → notified waiter")
-        } else {
-            format!("Handoff '{child_title}' finished → notified {recipient_count} sessions")
-        };
-        self.push_info_toast(toast);
         true
     }
 

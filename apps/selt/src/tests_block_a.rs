@@ -550,7 +550,7 @@ fn notifications_suppress_focused_terminal_and_auto_clear_on_focus() {
     let tid_2 = state.terminals.seed_demo_tab("agent-2", b"ready\r\n");
     state.terminals.activate_tab(0);
 
-    // Focused active terminal (tid_1) must NOT raise toast_notice.
+    // Focused active terminal (tid_1) must NOT raise a toast or play a sound.
     assert!(state.is_terminal_focused(&tid_1));
     state.terminals.activity.apply_sidecar_event(&SidecarEvent {
         terminal_id: tid_1.clone(),
@@ -560,9 +560,10 @@ fn notifications_suppress_focused_terminal_and_auto_clear_on_focus() {
         },
     });
     state.sync_attention_and_notifications();
-    assert!(state.toast_notice.is_none());
+    assert!(state.stacked_toasts.is_empty());
+    assert!(state.dispatched_sounds.is_empty());
 
-    // Background terminal (tid_2) DOES raise toast_notice.
+    // Background terminal (tid_2) DOES raise a bottom-right actionable toast.
     assert!(!state.is_terminal_focused(&tid_2));
     state.terminals.activity.apply_sidecar_event(&SidecarEvent {
         terminal_id: tid_2.clone(),
@@ -572,15 +573,16 @@ fn notifications_suppress_focused_terminal_and_auto_clear_on_focus() {
         },
     });
     state.sync_attention_and_notifications();
+    assert_eq!(state.stacked_toasts.len(), 1);
     assert_eq!(
-        state.toast_notice.as_ref().map(|t| t.terminal_id.as_str()),
-        Some(tid_2.as_str())
+        state.stacked_toasts[0].action,
+        Some(crate::notifications::ToastAction::Terminal(tid_2.clone()))
     );
 
     // Focusing tid_2 auto-clears the toast.
     state.terminals.activate_tab(1);
     state.sync_attention_and_notifications();
-    assert!(state.toast_notice.is_none());
+    assert!(state.stacked_toasts.is_empty());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
@@ -1454,7 +1456,8 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
     state.window_focused = true;
     state.show_terminal = true;
 
-    // 1. Blocked sound plays even when the active terminal is focused (while toast stays hidden).
+    // 1. Quiet defaults: focused terminal suppresses both toast and sound.
+    assert!(state.prefs.sound_alerts.only_when_unfocused);
     state.terminals.activity.apply_sidecar_event(&SidecarEvent {
         terminal_id: tid.clone(),
         generation: 1,
@@ -1463,11 +1466,32 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
         },
     });
     state.sync_attention_and_notifications();
-    assert!(state.toast_notice.is_none());
+    assert!(state.stacked_toasts.is_empty());
+    assert!(state.dispatched_sounds.is_empty());
+
+    // Enable all sounds and allow focused playback to exercise every event + cooldowns.
+    state.prefs.sound_alerts = SoundAlertsConfig {
+        enabled: true,
+        only_when_unfocused: false,
+        blocked: AlertSound::Ping,
+        task_done: AlertSound::Glass,
+        run_failed: AlertSound::Basso,
+        verify_passed: AlertSound::Hero,
+        verify_failed: AlertSound::Sosumi,
+        scheduled: AlertSound::Pop,
+        terminal_bell: AlertSound::Tink,
+    };
+    state.window_focused = false;
+    state.seen_attention_keys.clear();
+    state.sync_attention_and_notifications();
     assert_eq!(
         state.dispatched_sounds,
         vec![(SoundEvent::Blocked, AlertSound::Ping)]
     );
+
+    // Global cooldown suppresses another distinct sound immediately afterwards.
+    state.dispatch_sound_alert(SoundEvent::VerifyFailed);
+    assert_eq!(state.dispatched_sounds.len(), 1);
 
     // Subagent approval shares Blocked event and is coalesced within cooldown.
     state
@@ -1484,7 +1508,11 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
     state.sync_attention_and_notifications();
     assert_eq!(state.dispatched_sounds.len(), 1);
 
-    // 2. TaskDone (Working -> Idle clean turn completion).
+    // Reset cooldowns to verify remaining events dispatch cleanly.
+    state.last_sound_at = None;
+    state.sound_cooldowns.clear();
+
+    // 2. TaskDone (Working -> Idle clean turn completion on unfocused terminal).
     state.terminals.activity.apply_sidecar_event(&SidecarEvent {
         terminal_id: tid.clone(),
         generation: 1,
@@ -1506,6 +1534,8 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
     );
 
     // 3. RunFailed.
+    state.last_sound_at = None;
+    state.sound_cooldowns.clear();
     state.terminals.activity.apply_sidecar_event(&SidecarEvent {
         terminal_id: tid.clone(),
         generation: 1,
@@ -1521,6 +1551,8 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
     );
 
     // 4. VerifyPassed & VerifyFailed + Scheduled + TerminalBell direct checks.
+    state.last_sound_at = None;
+    state.sound_cooldowns.clear();
     state
         .verify
         .start_verify(&tid, 1, proj.clone(), Some("echo ok"), false)
@@ -1548,9 +1580,13 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
             .count(),
         1
     );
+    state.last_sound_at = None;
+    state.sound_cooldowns.clear();
     state.dispatch_sound_alert(SoundEvent::VerifyFailed);
     state.dispatch_sound_alert(SoundEvent::VerifyFailed); // cooldown
+    state.last_sound_at = None;
     state.dispatch_sound_alert(SoundEvent::Scheduled);
+    state.last_sound_at = None;
     state.dispatch_sound_alert(SoundEvent::TerminalBell);
     assert_eq!(
         state.dispatched_sounds.to_vec(),
@@ -1566,6 +1602,7 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
     );
 
     // 5. Respect only_when_unfocused, Off per event, and master disabled switch.
+    state.last_sound_at = None;
     state.sound_cooldowns.clear();
     state.dispatched_sounds.clear();
     state.prefs.sound_alerts.only_when_unfocused = true;
@@ -1579,6 +1616,7 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
         vec![(SoundEvent::Blocked, AlertSound::Ping)]
     );
 
+    state.last_sound_at = None;
     state.sound_cooldowns.clear();
     state.dispatched_sounds.clear();
     state.prefs.sound_alerts.blocked = AlertSound::Off;
@@ -1589,6 +1627,7 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
         vec![(SoundEvent::TaskDone, AlertSound::Glass)]
     );
 
+    state.last_sound_at = None;
     state.sound_cooldowns.clear();
     state.dispatched_sounds.clear();
     state.prefs.sound_alerts.enabled = false;

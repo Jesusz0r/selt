@@ -11,8 +11,8 @@ use selt_runtime::scheduler::{
 };
 use serde_json::{Value, json};
 
-use crate::app::{AppState, RightPane, ToastNotice};
-use crate::notifications::{ToastTone, dispatch_os_notification};
+use crate::app::{AppState, RightPane};
+use crate::notifications::ToastTone;
 use crate::terminal_chooser::CoreAgentHandoffOpts;
 
 pub(crate) fn now_epoch_ms() -> u64 {
@@ -345,12 +345,7 @@ impl AppState {
             .missed_count()
             .saturating_sub(prev_missed);
         if newly_missed > 0 {
-            self.push_toast(
-                ToastTone::Warning,
-                format!(
-                    "{newly_missed} scheduled task(s) missed while system was asleep — open Scheduled Tasks to run or dismiss"
-                ),
-            );
+            self.sync_attention_and_notifications();
         }
         if due.is_empty() {
             if newly_missed > 0 {
@@ -367,32 +362,27 @@ impl AppState {
                 Ok(term_id) => {
                     self.schedules_ui
                         .store
-                        .set_last_run_terminal_id(&task.id, term_id.clone());
-                    let summary = format!("Scheduled task started: {}", task.title);
-                    self.toast_notice = Some(ToastNotice::new(
-                        term_id.clone(),
-                        summary.clone(),
-                        ToastTone::Info,
-                        "Scheduled task",
-                    ));
+                        .set_last_run_terminal_id(&task.id, term_id);
                     self.dispatch_sound_alert(selt_shared::preferences::SoundEvent::Scheduled);
-                    dispatch_os_notification(
-                        &mut self.os_notify_cooldowns,
-                        &format!("sched-start::{}::{}", task.id, now_ms / 60_000),
-                        "Selt · Scheduled Task",
-                        &summary,
-                        Some(&term_id),
-                        self.prefs.notify_only_when_unfocused,
-                        self.window_focused,
-                    );
                     launched += 1;
                 }
                 Err(err) => {
                     self.schedules_ui.store.revert_failed_run(&task.id);
+                    let msg = format!("Scheduled task '{}' failed to launch: {err}", task.title);
+                    let dedup_key = format!("schedule-failed::{}", task.id);
                     self.dispatch_sound_alert(selt_shared::preferences::SoundEvent::RunFailed);
-                    self.push_toast(
+                    self.push_actionable_toast(
                         ToastTone::Error,
-                        format!("Scheduled task '{}' failed to launch: {err}", task.title),
+                        "Schedule failed",
+                        msg.clone(),
+                        Some(dedup_key.clone()),
+                        Some(crate::notifications::ToastAction::Schedule(task.id.clone())),
+                    );
+                    self.dispatch_os_notification(
+                        &dedup_key,
+                        "Selt · Schedule failed",
+                        &msg,
+                        Some(&format!("schedule:{}", task.id)),
                     );
                 }
             }
@@ -421,17 +411,6 @@ impl AppState {
             .record_run(id, now, Some(term_id.clone()), advance_schedule);
         if let Err(err) = self.schedules_ui.store.save() {
             self.push_toast(ToastTone::Error, err);
-        }
-        let summary = format!("Scheduled task started: {}", task.title);
-        if !focus {
-            self.toast_notice = Some(ToastNotice::new(
-                term_id.clone(),
-                summary,
-                ToastTone::Info,
-                "Scheduled task",
-            ));
-        } else {
-            self.push_toast(ToastTone::Info, summary);
         }
         Ok(term_id)
     }

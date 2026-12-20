@@ -73,16 +73,13 @@ fn session_search_palette_lists_filters_and_resumes_past_core_sessions() {
     assert!(rt.find("palette-session-0").is_some());
     assert!(rt.find("palette-session-1").is_none());
 
-    // Clicking the hit closes the palette and shows the derived title in the toast.
+    // Clicking the hit closes the palette and focuses the terminal pane without chatter toasts.
     rt.click("palette-session-0");
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.palette.open);
-    assert!(
-        rt.state
-            .stacked_toasts
-            .iter()
-            .any(|t| t.message == "Resuming session Fix OAuth PKCE refresh")
-    );
+    assert!(rt.state.show_terminal);
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Terminal);
+    assert!(rt.state.stacked_toasts.is_empty());
 
     // Searching by custom session name matches even though "billing" isn't in message text.
     rt.update(|s, tx| {
@@ -99,12 +96,10 @@ fn session_search_palette_lists_filters_and_resumes_past_core_sessions() {
     );
     rt.click("palette-session-0");
     rt.frame(1.0 / 60.0);
-    assert!(
-        rt.state
-            .stacked_toasts
-            .iter()
-            .any(|t| t.message == "Resuming session Stripe Billing Audit")
-    );
+    assert!(!rt.state.palette.open);
+    assert!(rt.state.show_terminal);
+    assert_eq!(rt.state.active_pane, crate::app::ActivePane::Terminal);
+    assert!(rt.state.stacked_toasts.is_empty());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

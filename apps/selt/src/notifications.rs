@@ -1,7 +1,7 @@
 //! Cross-project Attention aggregation, real per-project work counters, and
 //! non-blocking native OS desktop notifications (`v0.1.80:electron/attention-notifier.ts`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use rune::tok::{TextStyle, radius};
@@ -12,13 +12,14 @@ use selt_runtime::verify::VerifyState;
 use selt_shared::preferences::{AlertSound, SoundEvent, ThemeId};
 use selt_shared::project_keys::canonicalize_project_key;
 
-use crate::app::{ActiveModal, ActivePane, AppState, RightPane, ToastNotice};
+use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::theme::SeltPalette;
 use crate::unsaved::GENERAL_WORKSPACE_KEY;
 
 const OS_NOTIFY_COOLDOWN: Duration = Duration::from_secs(15);
-const SOUND_EVENT_COOLDOWN: Duration = Duration::from_millis(1500);
-const MAX_STACKED_TOASTS: usize = 4;
+const SOUND_EVENT_COOLDOWN: Duration = Duration::from_secs(5);
+const GLOBAL_SOUND_COOLDOWN: Duration = Duration::from_secs(3);
+const MAX_STACKED_TOASTS: usize = 3;
 
 static TOAST_CLOSE_ICON: Icon = Icon {
     name: "toast-close",
@@ -37,20 +38,29 @@ pub(crate) enum ToastTone {
 impl ToastTone {
     pub(crate) const fn auto_dismiss(self) -> Duration {
         match self {
-            Self::Info | Self::Success => Duration::from_millis(4500),
-            Self::Warning => Duration::from_secs(7),
-            Self::Error => Duration::from_secs(10),
+            Self::Info | Self::Success => Duration::from_millis(3500),
+            Self::Warning => Duration::from_millis(5500),
+            Self::Error => Duration::from_secs(8),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ToastAction {
+    Terminal(String),
+    PreviewHandoff(String),
+    Schedule(String),
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct StackedToast {
     pub(crate) id: u64,
     pub(crate) tone: ToastTone,
+    pub(crate) title: Option<&'static str>,
     pub(crate) message: String,
     pub(crate) created_at: Instant,
-    pub(crate) preview_handoff_id: Option<String>,
+    pub(crate) dedup_key: Option<String>,
+    pub(crate) action: Option<ToastAction>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +118,7 @@ pub(crate) fn collect_attention_entries(state: &AppState) -> Vec<AttentionEntry>
         let project_key = terminal_project_key(&item.terminal_id);
         entries.push(AttentionEntry {
             kind: AttentionKind::Blocked,
-            key: format!("blocked::{}::{}", item.terminal_id, item.summary),
+            key: format!("blocked::{}", item.terminal_id),
             project_name: project_name_for(&project_key),
             project_key,
             terminal_id: item.terminal_id,
@@ -127,7 +137,7 @@ pub(crate) fn collect_attention_entries(state: &AppState) -> Vec<AttentionEntry>
             let project_key = canonicalize_project_key(&tab.project_key);
             entries.push(AttentionEntry {
                 kind: AttentionKind::RunFailed,
-                key: format!("run-failed::{}::{reason}", tab.id),
+                key: format!("run-failed::{}", tab.id),
                 project_name: project_name_for(&project_key),
                 project_key,
                 terminal_id: tab.id.clone(),
@@ -149,8 +159,8 @@ pub(crate) fn collect_attention_entries(state: &AppState) -> Vec<AttentionEntry>
         entries.push(AttentionEntry {
             kind: AttentionKind::SubagentApproval,
             key: format!(
-                "subagent-approval::{}::{}::{}",
-                req.parent_terminal_id, req.run_id, req.request_id
+                "subagent-approval::{}::{}",
+                req.parent_terminal_id, req.request_id
             ),
             project_name: project_name_for(&project_key),
             project_key,
@@ -205,7 +215,7 @@ pub(crate) fn collect_attention_entries(state: &AppState) -> Vec<AttentionEntry>
             let project_key = canonicalize_project_key(&tab.project_key);
             entries.push(AttentionEntry {
                 kind: AttentionKind::VerifyFailed,
-                key: format!("verify::{}::{:?}::{:?}", tab.id, info.state, info.run_id),
+                key: format!("verify::{}::{:?}", tab.id, info.run_id),
                 project_name: project_name_for(&project_key),
                 project_key,
                 terminal_id: tab.id.clone(),
@@ -313,33 +323,49 @@ pub(crate) fn project_work_counts(
     (working, attention)
 }
 
-pub(crate) fn dispatch_os_notification(
-    cooldowns: &mut HashMap<String, Instant>,
-    dedup_key: &str,
-    title: &str,
-    body: &str,
-    terminal_id: Option<&str>,
-    only_when_unfocused: bool,
-    window_focused: bool,
-) {
-    if cfg!(test) || std::env::args().any(|a| a == "--snap" || a == "--scene") {
-        return;
-    }
-    if only_when_unfocused && window_focused {
-        return;
-    }
-    let now = Instant::now();
-    if cooldowns
-        .get(dedup_key)
-        .is_some_and(|last| now.duration_since(*last) < OS_NOTIFY_COOLDOWN)
-    {
-        return;
-    }
-    cooldowns.insert(dedup_key.to_string(), now);
-    selt_runtime::os_notify::send_os_notification(title, body, terminal_id);
+fn is_attention_dedup_key(key: &str) -> bool {
+    key.starts_with("blocked::")
+        || key.starts_with("run-failed::")
+        || key.starts_with("subagent-approval::")
+        || key.starts_with("preview-handoff::")
+        || key.starts_with("verify::")
+        || key.starts_with("plan-blocked::")
+        || key.starts_with("plan::")
+        || key.starts_with("missed-schedule::")
 }
 
 impl AppState {
+    pub(crate) fn dispatch_os_notification(
+        &mut self,
+        dedup_key: &str,
+        title: &str,
+        body: &str,
+        target: Option<&str>,
+    ) {
+        if self.prefs.notify_only_when_unfocused && self.window_focused {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .os_notify_cooldowns
+            .get(dedup_key)
+            .is_some_and(|last| now.duration_since(*last) < OS_NOTIFY_COOLDOWN)
+        {
+            return;
+        }
+        self.os_notify_cooldowns.insert(dedup_key.to_string(), now);
+        #[cfg(test)]
+        self.dispatched_os_notifications.push((
+            dedup_key.to_string(),
+            title.to_string(),
+            body.to_string(),
+            target.map(ToOwned::to_owned),
+        ));
+        if !cfg!(test) && !std::env::args().any(|a| a == "--snap" || a == "--scene") {
+            selt_runtime::os_notify::send_os_notification(title, body, target, Some(dedup_key));
+        }
+    }
+
     pub(crate) fn dispatch_sound_alert(&mut self, event: SoundEvent) {
         let Some(sound) = selt_runtime::sound::resolve_alert_sound(
             &self.prefs.sound_alerts,
@@ -350,12 +376,19 @@ impl AppState {
         };
         let now = Instant::now();
         if self
+            .last_sound_at
+            .is_some_and(|last| now.duration_since(last) < GLOBAL_SOUND_COOLDOWN)
+        {
+            return;
+        }
+        if self
             .sound_cooldowns
             .get(&event)
             .is_some_and(|last| now.duration_since(*last) < SOUND_EVENT_COOLDOWN)
         {
             return;
         }
+        self.last_sound_at = Some(now);
         self.sound_cooldowns.insert(event, now);
         #[cfg(test)]
         self.dispatched_sounds.push((event, sound));
@@ -390,88 +423,184 @@ impl AppState {
                 .is_some_and(|t| t.id == terminal_id && t.project_key == self.active_project_key())
     }
 
+    pub(crate) fn is_preview_tab_focused(&self, preview_id: &str) -> bool {
+        self.window_focused
+            && !self.terminal_fullscreen
+            && self.right_pane == RightPane::Preview
+            && self.active_preview_id().as_deref() == Some(preview_id)
+    }
+
+    pub(crate) fn is_schedules_pane_focused(&self) -> bool {
+        self.window_focused && !self.terminal_fullscreen && self.right_pane == RightPane::Schedules
+    }
+
+    fn retain_toasts_and_clear_os(&mut self, mut keep: impl FnMut(&StackedToast) -> bool) -> bool {
+        let mut removed_keys = Vec::new();
+        let before = self.stacked_toasts.len();
+        self.stacked_toasts.retain(|t| {
+            if keep(t) {
+                true
+            } else {
+                if let Some(key) = &t.dedup_key {
+                    removed_keys.push(key.clone());
+                }
+                false
+            }
+        });
+        if !cfg!(test) && !removed_keys.is_empty() {
+            selt_runtime::os_notify::remove_delivered_os_notifications(&removed_keys);
+        }
+        self.stacked_toasts.len() != before
+    }
+
+    pub(crate) fn clear_toasts_for_terminal(&mut self, terminal_id: &str) -> bool {
+        self.retain_toasts_and_clear_os(
+            |t| !matches!(&t.action, Some(ToastAction::Terminal(tid)) if tid == terminal_id),
+        )
+    }
+
+    pub(crate) fn clear_toasts_for_preview(&mut self, preview_id: &str) -> bool {
+        self.retain_toasts_and_clear_os(
+            |t| !matches!(&t.action, Some(ToastAction::PreviewHandoff(pid)) if pid == preview_id),
+        )
+    }
+
+    pub(crate) fn clear_toasts_for_schedule(&mut self, schedule_id: &str) -> bool {
+        self.retain_toasts_and_clear_os(
+            |t| !matches!(&t.action, Some(ToastAction::Schedule(sid)) if sid == schedule_id),
+        )
+    }
+
+    pub(crate) fn clear_focused_toasts(&mut self) -> bool {
+        let mut cleared = false;
+        if let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone())
+            && self.is_terminal_focused(&tid)
+        {
+            cleared |= self.clear_toasts_for_terminal(&tid);
+        }
+        if let Some(pid) = self.active_preview_id()
+            && self.is_preview_tab_focused(&pid)
+        {
+            cleared |= self.clear_toasts_for_preview(&pid);
+        }
+        if self.is_schedules_pane_focused() {
+            cleared |= self.retain_toasts_and_clear_os(|t| {
+                !matches!(&t.action, Some(ToastAction::Schedule(_)))
+            });
+        }
+        cleared
+    }
+
     pub(crate) fn sync_attention_and_notifications(&mut self) {
         let entries = collect_attention_entries(self);
+        let verify_failed_terminals: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.kind == AttentionKind::VerifyFailed && !e.terminal_id.is_empty())
+            .map(|e| e.terminal_id.clone())
+            .collect();
         let mut live_keys = HashSet::new();
-        let mut newest_toast: Option<ToastNotice> = None;
 
         for entry in &entries {
             live_keys.insert(entry.key.clone());
             if self.seen_attention_keys.insert(entry.key.clone()) {
-                let sound_event = match entry.kind {
-                    AttentionKind::Blocked
-                    | AttentionKind::SubagentApproval
-                    | AttentionKind::PreviewHandoff => SoundEvent::Blocked,
-                    AttentionKind::RunFailed => SoundEvent::RunFailed,
-                    AttentionKind::VerifyFailed | AttentionKind::PlanAttention => {
-                        SoundEvent::VerifyFailed
-                    }
-                    AttentionKind::MissedSchedule => SoundEvent::Scheduled,
-                };
-                self.dispatch_sound_alert(sound_event);
+                if entry.kind == AttentionKind::PlanAttention
+                    && !entry.terminal_id.is_empty()
+                    && verify_failed_terminals.contains(&entry.terminal_id)
+                {
+                    continue;
+                }
                 let allow = match entry.kind {
                     AttentionKind::Blocked
                     | AttentionKind::RunFailed
                     | AttentionKind::SubagentApproval
-                    | AttentionKind::PreviewHandoff => self.prefs.notify_on_blocked,
+                    | AttentionKind::PreviewHandoff
+                    | AttentionKind::PlanAttention
+                    | AttentionKind::MissedSchedule => self.prefs.notify_on_blocked,
                     AttentionKind::VerifyFailed => self.prefs.notify_on_verify,
-                    AttentionKind::PlanAttention | AttentionKind::MissedSchedule => {
-                        self.prefs.notify_on_task_done
-                    }
                 };
                 let has_terminal = !entry.terminal_id.is_empty();
                 let is_handoff = entry.kind == AttentionKind::PreviewHandoff;
                 let viewing_handoff_tab = is_handoff
-                    && entry.target_id.as_deref().is_some_and(|pid| {
-                        self.window_focused
-                            && !self.terminal_fullscreen
-                            && self.right_pane == RightPane::Preview
-                            && self.active_preview_id().as_deref() == Some(pid)
-                    });
+                    && entry
+                        .target_id
+                        .as_deref()
+                        .is_some_and(|pid| self.is_preview_tab_focused(pid));
+                let viewing_schedules =
+                    entry.kind == AttentionKind::MissedSchedule && self.is_schedules_pane_focused();
                 let should_notify = allow
                     && !viewing_handoff_tab
+                    && !viewing_schedules
                     && (!has_terminal || !self.is_terminal_focused(&entry.terminal_id));
                 if should_notify {
-                    if has_terminal {
-                        let (tone, title) = match entry.kind {
-                            AttentionKind::RunFailed => (ToastTone::Error, "Run failed"),
-                            AttentionKind::VerifyFailed => (ToastTone::Error, "Verify failed"),
-                            AttentionKind::SubagentApproval => {
-                                (ToastTone::Warning, "Approval needed")
-                            }
-                            AttentionKind::PreviewHandoff => {
-                                (ToastTone::Warning, "Preview handoff")
-                            }
-                            AttentionKind::MissedSchedule => {
-                                (ToastTone::Warning, "Missed schedule")
-                            }
-                            AttentionKind::Blocked => (ToastTone::Warning, "Needs attention"),
-                            AttentionKind::PlanAttention => {
-                                (ToastTone::Warning, "Plan needs attention")
-                            }
-                        };
-                        newest_toast = Some(ToastNotice::new(
-                            entry.terminal_id.clone(),
-                            format!("{}: {}", entry.title, entry.summary),
-                            tone,
-                            title,
-                        ));
-                    } else if is_handoff && let Some(pid) = entry.target_id.as_ref() {
-                        newest_toast = Some(ToastNotice::new(
-                            pid.clone(),
-                            format!("{}: {}", entry.title, entry.summary),
+                    let sound_event = match entry.kind {
+                        AttentionKind::Blocked
+                        | AttentionKind::SubagentApproval
+                        | AttentionKind::PreviewHandoff => SoundEvent::Blocked,
+                        AttentionKind::RunFailed => SoundEvent::RunFailed,
+                        AttentionKind::VerifyFailed | AttentionKind::PlanAttention => {
+                            SoundEvent::VerifyFailed
+                        }
+                        AttentionKind::MissedSchedule => SoundEvent::Scheduled,
+                    };
+                    self.dispatch_sound_alert(sound_event);
+
+                    let (tone, toast_title, action, os_target) = match entry.kind {
+                        AttentionKind::RunFailed => (
+                            ToastTone::Error,
+                            "Run failed",
+                            Some(ToastAction::Terminal(entry.terminal_id.clone())),
+                            Some(entry.terminal_id.clone()),
+                        ),
+                        AttentionKind::VerifyFailed => (
+                            ToastTone::Error,
+                            "Verify failed",
+                            Some(ToastAction::Terminal(entry.terminal_id.clone())),
+                            Some(entry.terminal_id.clone()),
+                        ),
+                        AttentionKind::SubagentApproval => (
+                            ToastTone::Warning,
+                            "Approval needed",
+                            Some(ToastAction::Terminal(entry.terminal_id.clone())),
+                            Some(entry.terminal_id.clone()),
+                        ),
+                        AttentionKind::Blocked => (
+                            ToastTone::Warning,
+                            "Needs attention",
+                            Some(ToastAction::Terminal(entry.terminal_id.clone())),
+                            Some(entry.terminal_id.clone()),
+                        ),
+                        AttentionKind::PlanAttention => (
+                            ToastTone::Warning,
+                            "Plan needs attention",
+                            has_terminal.then(|| ToastAction::Terminal(entry.terminal_id.clone())),
+                            has_terminal.then(|| entry.terminal_id.clone()),
+                        ),
+                        AttentionKind::PreviewHandoff => (
                             ToastTone::Warning,
                             "Preview handoff",
-                        ));
-                    }
-                    dispatch_os_notification(
-                        &mut self.os_notify_cooldowns,
+                            entry.target_id.clone().map(ToastAction::PreviewHandoff),
+                            entry.target_id.as_deref().map(|p| format!("preview:{p}")),
+                        ),
+                        AttentionKind::MissedSchedule => (
+                            ToastTone::Warning,
+                            "Missed schedule",
+                            entry.target_id.clone().map(ToastAction::Schedule),
+                            entry.target_id.as_deref().map(|s| format!("schedule:{s}")),
+                        ),
+                    };
+                    let body = format!("{}: {}", entry.title, entry.summary);
+                    self.push_actionable_toast(
+                        tone,
+                        toast_title,
+                        body.clone(),
+                        Some(entry.key.clone()),
+                        action,
+                    );
+                    self.dispatch_os_notification(
                         &entry.key,
                         &format!("Selt · {}", entry.project_name),
-                        &format!("{}: {}", entry.title, entry.summary),
-                        has_terminal.then_some(entry.terminal_id.as_str()),
-                        self.prefs.notify_only_when_unfocused,
-                        self.window_focused,
+                        &body,
+                        os_target.as_deref(),
                     );
                 }
             }
@@ -485,7 +614,7 @@ impl AppState {
             .active_tab()
             .filter(|t| self.is_terminal_focused(&t.id))
             .map(|t| t.id.clone());
-        let mut task_done_sound = false;
+        let mut completed_tabs: Vec<(String, String)> = Vec::new();
         for tab in &self.terminals.tabs {
             if let Some(act) = self.terminals.activity.activity_for(&tab.id) {
                 if tab.exited_code.is_none() && act.status == ActivityStatus::Working {
@@ -493,64 +622,72 @@ impl AppState {
                 } else if act.status == ActivityStatus::Idle
                     && act.last_failure.is_none()
                     && self.previously_working_terminals.contains(&tab.id)
+                    && tab.handoff_parent.is_none()
+                    && active_focused_id.as_deref() != Some(tab.id.as_str())
                 {
-                    task_done_sound = true;
-                    if self.prefs.notify_on_task_done
-                        && active_focused_id.as_deref() != Some(tab.id.as_str())
-                    {
-                        let key = format!("done::{}", tab.id);
-                        let summary = format!("{} finished its turn", tab.title);
-                        newest_toast = Some(ToastNotice::new(
-                            tab.id.clone(),
-                            summary.clone(),
-                            ToastTone::Success,
-                            "Turn finished",
-                        ));
-                        dispatch_os_notification(
-                            &mut self.os_notify_cooldowns,
-                            &key,
-                            "Selt · Task Done",
-                            &summary,
-                            Some(&tab.id),
-                            self.prefs.notify_only_when_unfocused,
-                            self.window_focused,
-                        );
-                    }
+                    completed_tabs.push((tab.id.clone(), tab.title.clone()));
                 }
             }
         }
-        if task_done_sound {
+        if !completed_tabs.is_empty() {
             self.dispatch_sound_alert(SoundEvent::TaskDone);
+            if self.prefs.notify_on_task_done {
+                for (tab_id, tab_title) in completed_tabs {
+                    let key = format!("done::{tab_id}");
+                    let summary = format!("{tab_title} finished its turn");
+                    self.push_actionable_toast(
+                        ToastTone::Success,
+                        "Turn finished",
+                        summary.clone(),
+                        Some(key.clone()),
+                        Some(ToastAction::Terminal(tab_id.clone())),
+                    );
+                    self.dispatch_os_notification(
+                        &key,
+                        "Selt · Task Done",
+                        &summary,
+                        Some(&tab_id),
+                    );
+                }
+            }
         }
         self.previously_working_terminals = currently_working;
 
-        if let Some(notice) = newest_toast {
-            self.toast_notice = Some(notice);
-        } else if let Some(cur) = &self.toast_notice {
-            if cur.title == "Preview handoff" {
-                let viewing = self.window_focused
-                    && !self.terminal_fullscreen
-                    && self.right_pane == RightPane::Preview
-                    && self.active_preview_id().as_deref() == Some(cur.terminal_id.as_str());
-                let still_pending = entries.iter().any(|e| {
-                    e.kind == AttentionKind::PreviewHandoff
-                        && e.target_id.as_deref() == Some(cur.terminal_id.as_str())
-                });
-                if viewing || !still_pending {
-                    self.toast_notice = None;
+        // Auto-clear resolved or newly-focused actionable toasts from the stack + OS center.
+        let focused_tid = self
+            .terminals
+            .active_tab()
+            .filter(|t| self.is_terminal_focused(&t.id))
+            .map(|t| t.id.clone());
+        let focused_preview_id = (self.window_focused
+            && !self.terminal_fullscreen
+            && self.right_pane == RightPane::Preview)
+            .then(|| self.active_preview_id())
+            .flatten();
+        let schedules_focused = self.is_schedules_pane_focused();
+        self.retain_toasts_and_clear_os(|toast| {
+            let should_clear = match &toast.action {
+                Some(ToastAction::Terminal(tid))
+                    if focused_tid.as_deref() == Some(tid.as_str()) =>
+                {
+                    true
                 }
-            } else if self.is_terminal_focused(&cur.terminal_id) {
-                self.toast_notice = None;
-            } else if !entries
-                .iter()
-                .any(|e| e.terminal_id == cur.terminal_id && cur.summary.contains(&e.summary))
-                && !matches!(cur.tone, ToastTone::Success | ToastTone::Info)
-            {
-                // Keep task-done / verify-passed / scheduled toasts until auto-dismiss or manual
-                // dismissal; clear resolved blocked/verify-fail toasts immediately.
-                self.toast_notice = None;
-            }
-        }
+                Some(ToastAction::PreviewHandoff(pid))
+                    if focused_preview_id.as_deref() == Some(pid.as_str()) =>
+                {
+                    true
+                }
+                Some(ToastAction::Schedule(_)) if schedules_focused => true,
+                _ => {
+                    matches!(toast.tone, ToastTone::Warning | ToastTone::Error)
+                        && toast
+                            .dedup_key
+                            .as_deref()
+                            .is_some_and(|k| is_attention_dedup_key(k) && !live_keys.contains(k))
+                }
+            };
+            !should_clear
+        });
     }
 
     pub(crate) fn notify_verify_finished(&mut self, terminal_id: &str) {
@@ -562,65 +699,61 @@ impl AppState {
         if self.seen_verify_pass_keys.len() > 256 {
             self.seen_verify_pass_keys.clear();
         }
-        if !self.seen_verify_pass_keys.insert(key.clone()) {
+        if !self.seen_verify_pass_keys.insert(key) {
             return;
         }
-        self.dispatch_sound_alert(SoundEvent::VerifyPassed);
-        if !self.prefs.notify_on_verify || self.is_terminal_focused(terminal_id) {
-            return;
+        if self.prefs.notify_on_verify && !self.is_terminal_focused(terminal_id) {
+            self.dispatch_sound_alert(SoundEvent::VerifyPassed);
         }
-        let cmd = info.command.as_deref().unwrap_or("verify");
-        let summary = format!("Verify passed: {cmd}");
-        dispatch_os_notification(
-            &mut self.os_notify_cooldowns,
-            &key,
-            "Selt · Verify Passed",
-            &summary,
-            Some(terminal_id),
-            self.prefs.notify_only_when_unfocused,
-            self.window_focused,
-        );
-        self.toast_notice = Some(ToastNotice::new(
-            terminal_id.to_string(),
-            summary,
-            ToastTone::Success,
-            "Verify passed",
-        ));
     }
 
     fn push_toast_inner(
         &mut self,
         tone: ToastTone,
+        title: Option<&'static str>,
         message: String,
-        preview_handoff_id: Option<String>,
+        dedup_key: Option<String>,
+        action: Option<ToastAction>,
     ) {
-        // Coalesce identical visible toasts so repeated triggers refresh instead of stacking.
-        self.stacked_toasts.retain(|t| {
-            !(t.tone == tone && t.message == message && t.preview_handoff_id == preview_handoff_id)
-        });
+        // Coalesce by stable dedup_key when present, otherwise by identical visible content.
+        self.stacked_toasts
+            .retain(|t| match (&dedup_key, &t.dedup_key) {
+                (Some(a), Some(b)) => a != b,
+                _ => {
+                    !(t.tone == tone
+                        && t.title == title
+                        && t.message == message
+                        && t.action == action)
+                }
+            });
         self.toast_seq = self.toast_seq.wrapping_add(1);
         self.stacked_toasts.push(StackedToast {
             id: self.toast_seq,
             tone,
+            title,
             message,
             created_at: Instant::now(),
-            preview_handoff_id,
+            dedup_key,
+            action,
         });
         while self.stacked_toasts.len() > MAX_STACKED_TOASTS {
             self.stacked_toasts.remove(0);
         }
     }
 
-    pub(crate) fn push_toast(&mut self, tone: ToastTone, message: impl Into<String>) {
-        self.push_toast_inner(tone, message.into(), None);
+    pub(crate) fn push_actionable_toast(
+        &mut self,
+        tone: ToastTone,
+        title: &'static str,
+        message: impl Into<String>,
+        dedup_key: Option<String>,
+        action: Option<ToastAction>,
+    ) {
+        self.push_toast_inner(tone, Some(title), message.into(), dedup_key, action);
     }
 
-    pub(crate) fn push_preview_handoff_toast(
-        &mut self,
-        preview_id: impl Into<String>,
-        message: impl Into<String>,
-    ) {
-        self.push_toast_inner(ToastTone::Warning, message.into(), Some(preview_id.into()));
+    pub(crate) fn push_toast(&mut self, tone: ToastTone, message: impl Into<String>) {
+        self.push_toast_inner(tone, None, message.into(), None, None);
     }
 
     pub(crate) fn push_info_toast(&mut self, message: impl Into<String>) {
@@ -632,7 +765,7 @@ impl AppState {
     }
 
     pub(crate) fn dismiss_stacked_toast(&mut self, id: u64) {
-        self.stacked_toasts.retain(|t| t.id != id);
+        self.retain_toasts_and_clear_os(|t| t.id != id);
     }
 
     pub(crate) fn expire_old_toasts(&mut self) -> bool {
@@ -640,14 +773,7 @@ impl AppState {
         let before = self.stacked_toasts.len();
         self.stacked_toasts
             .retain(|t| now.saturating_duration_since(t.created_at) < t.tone.auto_dismiss());
-        let mut changed = self.stacked_toasts.len() != before;
-        if let Some(notice) = &self.toast_notice
-            && now.saturating_duration_since(notice.created_at) >= notice.tone.auto_dismiss()
-        {
-            self.toast_notice = None;
-            changed = true;
-        }
-        changed
+        self.stacked_toasts.len() != before
     }
 
     pub(crate) fn next_toast_expiry_delay(&self) -> Option<Duration> {
@@ -660,17 +786,51 @@ impl AppState {
                 .saturating_sub(now.saturating_duration_since(toast.created_at));
             min_remaining = Some(min_remaining.map_or(rem, |m| m.min(rem)));
         }
-        if let Some(notice) = &self.toast_notice {
-            let rem = notice
-                .tone
-                .auto_dismiss()
-                .saturating_sub(now.saturating_duration_since(notice.created_at));
-            min_remaining = Some(min_remaining.map_or(rem, |m| m.min(rem)));
-        }
         min_remaining.map(|rem| {
             rem.saturating_add(Duration::from_millis(15))
                 .max(Duration::from_millis(25))
         })
+    }
+
+    pub(crate) fn focus_toast_action(&mut self, action: &ToastAction, tx: &mut Tx) {
+        match action {
+            ToastAction::Terminal(term_id) => {
+                self.focus_attention_terminal(term_id);
+                self.focus_terminal_if_visible(tx);
+            }
+            ToastAction::PreviewHandoff(pid) => {
+                self.focus_preview_handoff_by_id(pid);
+                tx.focus("preview-canvas", false);
+            }
+            ToastAction::Schedule(sid) => {
+                if let Some(proj_key) = self
+                    .schedules_ui
+                    .store
+                    .tasks()
+                    .iter()
+                    .find(|t| t.id == *sid)
+                    .map(|t| t.project_key.clone())
+                {
+                    self.select_project_by_key(&proj_key);
+                }
+                self.open_schedules_panel();
+                self.close_active_modal();
+                self.palette.close();
+                self.terminal_chooser.close();
+                self.clear_toasts_for_schedule(sid);
+            }
+        }
+    }
+
+    pub(crate) fn focus_notification_target(&mut self, target: &str, tx: &mut Tx) {
+        let action = if let Some(pid) = target.strip_prefix("preview:") {
+            ToastAction::PreviewHandoff(pid.to_string())
+        } else if let Some(sid) = target.strip_prefix("schedule:") {
+            ToastAction::Schedule(sid.to_string())
+        } else {
+            ToastAction::Terminal(target.to_string())
+        };
+        self.focus_toast_action(&action, tx);
     }
 
     fn select_project_by_key(&mut self, proj_key: &str) {
@@ -758,37 +918,9 @@ impl AppState {
         self.close_active_modal();
         self.palette.close();
         self.terminal_chooser.close();
-        if self
-            .toast_notice
-            .as_ref()
-            .is_some_and(|n| n.title == "Preview handoff" && n.terminal_id == preview_id)
-        {
-            self.toast_notice = None;
-        }
+        self.clear_toasts_for_preview(preview_id);
         self.previews.sync_tab_visibility(true);
         let _ = self.sync_preview_pixels();
-    }
-
-    pub(crate) fn focus_first_pending_preview_handoff(&mut self) {
-        let active_key = self.active_project_key();
-        let pid = self
-            .previews
-            .any_pending_handoff_in_project(&active_key)
-            .or_else(|| {
-                self.previews
-                    .sessions()
-                    .iter()
-                    .find(|s| s.state.handoff.is_some())
-                    .map(|s| s.state.preview_id.clone())
-            });
-        if let Some(pid) = pid {
-            self.focus_preview_handoff_by_id(&pid);
-        } else {
-            self.set_terminal_fullscreen(false);
-            self.set_right_pane(RightPane::Preview);
-            self.active_pane = ActivePane::Preview;
-            self.previews.sync_tab_visibility(true);
-        }
     }
 
     pub(crate) fn focus_attention_terminal(&mut self, terminal_id: &str) {
@@ -829,7 +961,7 @@ impl AppState {
         self.close_active_modal();
         self.palette.close();
         self.terminal_chooser.close();
-        self.toast_notice = None;
+        self.clear_toasts_for_terminal(terminal_id);
         self.sync_attention_and_notifications();
     }
 }
@@ -906,138 +1038,6 @@ fn toast_close_button(
         )
 }
 
-pub(crate) fn notification_toast(
-    notice: &ToastNotice,
-    window_span: [f32; 2],
-    theme: ThemeId,
-    p: SeltPalette,
-) -> El {
-    let tid = notice.terminal_id.clone();
-    let is_preview_handoff = notice.title == "Preview handoff";
-    let width = (window_span[0] - 70.0).clamp(220.0, 340.0);
-    let is_light = theme == ThemeId::Light;
-    let tone = notice.tone;
-    let title = notice.title;
-    let body_style = TextStyle::new(12.0, 400.0).lh(17.0);
-    let card_tid = tid.clone();
-
-    let mut content = col()
-        .key("toast-content")
-        .grow(1.0)
-        .shrink_by(1.0)
-        .min_w(0.0)
-        .gap(4.0)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .center_y()
-                .gap(7.0)
-                .child(toast_status_dot(tone, p))
-                .child(
-                    text(title)
-                        .font(TextStyle::new(12.5, 600.0))
-                        .color(p.text)
-                        .shrink_by(0.0),
-                )
-                .child(
-                    text(notice.terminal_id.clone())
-                        .font(TextStyle::new(10.5, 400.0).mono())
-                        .color(p.text_dim.alpha(0.75))
-                        .grow(1.0)
-                        .shrink_by(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        )
-        .child(
-            text(notice.summary.clone())
-                .key("toast-summary")
-                .font(body_style)
-                .color(p.text.alpha(0.88))
-                .w_full()
-                .min_w(0.0)
-                .wrap_anywhere()
-                .max_lines(3),
-        );
-    if is_preview_handoff {
-        content = content
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut AppState| {
-                s.focus_preview_handoff_by_id(&card_tid);
-            });
-    }
-
-    let card = toast_card_style(
-        col()
-            .key("notification-toast")
-            .role("status")
-            .label(format!("{title} from {}", notice.terminal_id))
-            .pin(None, Some(50.0), Some(54.0), None),
-        width,
-        tone,
-        p,
-        is_light,
-    );
-
-    card.px(12.0)
-        .py(11.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_start()
-                .gap(8.0)
-                .child(content)
-                .child(toast_close_button(
-                    "toast-dismiss",
-                    "Dismiss notification",
-                    p,
-                    |s: &mut AppState| s.toast_notice = None,
-                )),
-        )
-        .child(
-            row().w_full().justify_end().child(
-                el().key("toast-jump")
-                    .role("button")
-                    .label(if is_preview_handoff {
-                        "Jump to preview"
-                    } else {
-                        "Jump to terminal"
-                    })
-                    .focusable(true)
-                    .h(24.0)
-                    .px(10.0)
-                    .center()
-                    .radius(6.0)
-                    .continuous_corners()
-                    .cursor(Cursor::Pointer)
-                    .fill(p.bg_raised)
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        if is_preview_handoff {
-                            s.focus_preview_handoff_by_id(&tid);
-                            tx.focus("preview-canvas", false);
-                        } else {
-                            s.focus_attention_terminal(&tid);
-                            s.focus_terminal_if_visible(tx);
-                        }
-                    })
-                    .child(
-                        text(if is_preview_handoff {
-                            "Open preview →"
-                        } else {
-                            "Open terminal →"
-                        })
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(p.text)
-                        .a11y_hidden(),
-                    ),
-            ),
-        )
-}
-
 pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
     if state.stacked_toasts.is_empty() {
         return None;
@@ -1053,61 +1053,161 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
         .pin(None, None, Some(54.0), Some(40.0));
     for toast in &state.stacked_toasts {
         let tid = toast.id;
-        let is_handoff_toast = toast.preview_handoff_id.is_some();
-        let mut content = row()
-            .key(format!("stacked-toast-content-{tid}"))
-            .grow(1.0)
-            .shrink_by(1.0)
-            .min_w(0.0)
-            .items_start()
-            .gap(8.0)
-            .child(toast_status_dot(toast.tone, p).mt(6.0))
+        if toast.title.is_some() || toast.action.is_some() {
+            let header_title = toast.title.unwrap_or(match toast.tone {
+                ToastTone::Error => "Error",
+                ToastTone::Warning => "Attention",
+                ToastTone::Success => "Done",
+                ToastTone::Info => "Notice",
+            });
+            let target_badge = match &toast.action {
+                Some(ToastAction::Terminal(term_id)) => Some(term_id.clone()),
+                _ => None,
+            };
+            let mut header_row = row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(7.0)
+                .child(toast_status_dot(toast.tone, p))
+                .child(
+                    text(header_title)
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(p.text)
+                        .shrink_by(0.0),
+                );
+            if let Some(badge) = target_badge {
+                header_row = header_row.child(
+                    text(badge)
+                        .font(TextStyle::new(10.5, 400.0).mono())
+                        .color(p.text_dim.alpha(0.75))
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            } else {
+                header_row = header_row.child(el().grow(1.0));
+            }
+
+            let content = col()
+                .key(format!("stacked-toast-content-{tid}"))
+                .grow(1.0)
+                .shrink_by(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(header_row)
+                .child(
+                    text(toast.message.clone())
+                        .key(format!("stacked-toast-text-{tid}"))
+                        .font(body_style)
+                        .color(p.text.alpha(0.88))
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .max_lines(3),
+                );
+
+            let mut card = toast_card_style(
+                col().key(format!("stacked-toast-{tid}")).role("status"),
+                width,
+                toast.tone,
+                p,
+                is_light,
+            )
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
             .child(
-                text(toast.message.clone())
-                    .key(format!("stacked-toast-text-{tid}"))
-                    .font(body_style)
-                    .color(p.text.alpha(0.92))
-                    .grow(1.0)
-                    .shrink_by(1.0)
+                row()
+                    .w_full()
                     .min_w(0.0)
-                    .wrap_anywhere()
-                    .max_lines(3),
+                    .items_start()
+                    .gap(8.0)
+                    .child(content)
+                    .child(toast_close_button(
+                        format!("stacked-toast-dismiss-{tid}"),
+                        "Dismiss notification",
+                        p,
+                        move |s: &mut AppState| s.dismiss_stacked_toast(tid),
+                    )),
             );
-        if is_handoff_toast {
-            let handoff_preview_id = toast.preview_handoff_id.clone();
-            content = content
-                .cursor(Cursor::Pointer)
-                .help("Click to open Web Preview tab awaiting handoff")
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    if let Some(pid) = handoff_preview_id.as_deref() {
-                        s.focus_preview_handoff_by_id(pid);
-                    } else {
-                        s.focus_first_pending_preview_handoff();
-                    }
-                    s.dismiss_stacked_toast(tid);
-                    tx.focus("preview-canvas", false);
-                });
-        }
-        let card = toast_card_style(
-            row().key(format!("stacked-toast-{tid}")).role("status"),
-            width,
-            toast.tone,
-            p,
-            is_light,
-        );
-        stack = stack.child(
-            card.px(12.0)
-                .py(10.0)
+
+            if let Some(action) = toast.action.clone() {
+                let (a11y_label, button_label) = match &action {
+                    ToastAction::Terminal(_) => ("Jump to terminal", "Open terminal →"),
+                    ToastAction::PreviewHandoff(_) => ("Jump to preview", "Open preview →"),
+                    ToastAction::Schedule(_) => ("Jump to schedules", "Open schedules →"),
+                };
+                card = card.child(
+                    row().w_full().justify_end().child(
+                        el().key(format!("stacked-toast-action-{tid}"))
+                            .role("button")
+                            .label(a11y_label)
+                            .focusable(true)
+                            .h(24.0)
+                            .px(10.0)
+                            .center()
+                            .radius(6.0)
+                            .continuous_corners()
+                            .cursor(Cursor::Pointer)
+                            .fill(p.bg_raised)
+                            .hover(p.bg_hover)
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                s.focus_toast_action(&action, tx);
+                                s.dismiss_stacked_toast(tid);
+                            })
+                            .child(
+                                text(button_label)
+                                    .font(TextStyle::new(11.5, 500.0))
+                                    .color(p.text)
+                                    .a11y_hidden(),
+                            ),
+                    ),
+                );
+            }
+            stack = stack.child(card);
+        } else {
+            let content = row()
+                .key(format!("stacked-toast-content-{tid}"))
+                .grow(1.0)
+                .shrink_by(1.0)
+                .min_w(0.0)
                 .items_start()
                 .gap(8.0)
-                .child(content)
-                .child(toast_close_button(
-                    format!("stacked-toast-dismiss-{tid}"),
-                    "Dismiss notification",
-                    p,
-                    move |s: &mut AppState| s.dismiss_stacked_toast(tid),
-                )),
-        );
+                .child(toast_status_dot(toast.tone, p).mt(6.0))
+                .child(
+                    text(toast.message.clone())
+                        .key(format!("stacked-toast-text-{tid}"))
+                        .font(body_style)
+                        .color(p.text.alpha(0.92))
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .max_lines(3),
+                );
+            let card = toast_card_style(
+                row().key(format!("stacked-toast-{tid}")).role("status"),
+                width,
+                toast.tone,
+                p,
+                is_light,
+            );
+            stack = stack.child(
+                card.px(12.0)
+                    .py(10.0)
+                    .items_start()
+                    .gap(8.0)
+                    .child(content)
+                    .child(toast_close_button(
+                        format!("stacked-toast-dismiss-{tid}"),
+                        "Dismiss notification",
+                        p,
+                        move |s: &mut AppState| s.dismiss_stacked_toast(tid),
+                    )),
+            );
+        }
     }
     Some(stack)
 }

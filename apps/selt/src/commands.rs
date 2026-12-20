@@ -927,24 +927,12 @@ impl AppState {
     pub(crate) fn open_session_hit(&mut self, hit: SessionHit) {
         self.close_palette();
         let session_file = resolve_session_resume_file(&hit.session_dir);
-        let session_id = hit.session_id.clone();
         if self.bg_wake.is_some() {
-            self.spawn_core_agent_with_resume(
-                None,
-                Some(session_id.clone()),
-                Some(session_file),
-                true,
-            );
+            self.spawn_core_agent_with_resume(None, Some(hit.session_id), Some(session_file), true);
         } else {
             self.show_terminal = true;
             self.active_pane = ActivePane::Terminal;
         }
-        let label = hit
-            .title
-            .as_deref()
-            .filter(|t| !t.is_empty())
-            .unwrap_or(&session_id);
-        self.push_info_toast(format!("Resuming session {label}"));
     }
 
     pub(crate) fn open_content_search_hit(

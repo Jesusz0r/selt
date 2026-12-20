@@ -1492,9 +1492,8 @@ fn render_notes_tab(
                 .radius(4.0)
                 .cursor(Cursor::Pointer)
                 .hover(p.bg_hover)
-                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                .on_press(move |_s: &mut AppState, tx: &mut rune::Tx| {
                     tx.copy(note_body_copy.clone());
-                    s.push_success_toast("Note copied to clipboard");
                 })
                 .child(
                     text("Copy")

@@ -331,15 +331,11 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 s.shells.end_selection_drag();
             }
             let mut cleared_toast = false;
-            if focused
-                && let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone())
-                && s.is_terminal_focused(&tid)
-                && s.toast_notice
-                    .as_ref()
-                    .is_some_and(|n| n.terminal_id == tid)
-            {
-                s.toast_notice = None;
-                cleared_toast = true;
+            if focused {
+                if s.active_modal == ActiveModal::Settings {
+                    selt_runtime::os_notify::refresh_os_notification_status();
+                }
+                cleared_toast = s.clear_focused_toasts();
             }
             let mut focused_terminal = false;
             if focused && hooks::terminal_accepts_ime(s) && !s.has_focused_text_input() {
@@ -402,16 +398,6 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     root = root.child(modal_host);
-    if state.active_modal != ActiveModal::Attention
-        && let Some(notice) = &state.toast_notice
-    {
-        root = root.child(notifications::notification_toast(
-            notice,
-            state.window_span,
-            state.prefs.theme,
-            p,
-        ));
-    }
     if let Some(stack) = notifications::stacked_toasts_overlay(state, p) {
         root = root.child(stack);
     }
@@ -817,13 +803,12 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
         state.focus_terminal_if_visible(tx);
         changed = true;
     }
-    if let Some(tid) = selt_runtime::os_notify::drain_clicked_notification_terminals()
+    if let Some(target) = selt_runtime::os_notify::drain_clicked_notification_terminals()
         .into_iter()
         .last()
     {
         selt_runtime::os_notify::activate_app_window();
-        state.focus_attention_terminal(&tid);
-        state.focus_terminal_if_visible(tx);
+        state.focus_notification_target(&target, tx);
         changed = true;
     }
     if state.timeline_ui.replaying {
@@ -985,20 +970,18 @@ fn main() {
                     phase: selt_runtime::app_update::AppUpdateErrorPhase::Stage,
                     message: "Downloaded Selt.app failed signature verification.".into(),
                 };
-                s.toast_notice = Some(crate::app::ToastNotice::new(
-                    "term-2",
-                    "Verify passed: cargo test --workspace (142 passed)",
-                    notifications::ToastTone::Success,
-                    "Verify passed",
-                ));
-                s.push_toast(notifications::ToastTone::Info, "Checking for Selt updates…");
-                s.push_toast(
-                    notifications::ToastTone::Success,
-                    "Selt v0.3.3 is ready — click Update in the status bar to restart",
+                s.push_actionable_toast(
+                    notifications::ToastTone::Warning,
+                    "Preview handoff",
+                    "Web Preview handoff: Continue login flow in Preview",
+                    Some("preview-handoff::preview-1::1".into()),
+                    Some(notifications::ToastAction::PreviewHandoff(
+                        "preview-1".into(),
+                    )),
                 );
                 s.push_toast(
-                    notifications::ToastTone::Warning,
-                    "Web Preview awaits your handoff decision (Continue / Cancel)",
+                    notifications::ToastTone::Success,
+                    "Selt v0.3.18 is ready — click Update in the status bar to restart",
                 );
                 s.push_toast(
                     notifications::ToastTone::Error,

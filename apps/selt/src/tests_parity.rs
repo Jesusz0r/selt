@@ -9,7 +9,7 @@ use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::permissions::AgentPermissionMode;
 use selt_shared::preferences::ThemeId;
 
-use crate::app::{ActiveModal, ActivePane, AppState, RightPane, ToastNotice};
+use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::notifications::ToastTone;
 use crate::palette::{PaletteItem, PaletteMode};
 use crate::tests::{temp_dir, test_runtime_with};
@@ -184,13 +184,15 @@ fn attention_toast_and_clickable_attention_item_jump_to_terminal() {
     state.sync_attention_and_notifications();
 
     let mut rt = test_runtime_with(state);
-    assert!(rt.presented("notification-toast").is_some());
-
-    // Clicking toast jump focuses the blocked terminal and clears the toast
-    rt.click("toast-jump");
-    assert_eq!(rt.state.terminals.active, Some(1));
-    assert!(rt.state.toast_notice.is_none());
     assert!(rt.find("notification-toast").is_none());
+    let toast_id = rt.state.stacked_toasts[0].id;
+    assert!(rt.presented(&format!("stacked-toast-{toast_id}")).is_some());
+
+    // Clicking toast action button focuses the blocked terminal and clears the toast
+    rt.click(&format!("stacked-toast-action-{toast_id}"));
+    assert_eq!(rt.state.terminals.active, Some(1));
+    assert!(rt.state.stacked_toasts.is_empty());
+    assert!(rt.find("stacked-toasts").is_none());
 
     // Attention popover items are also clickable to focus that terminal
     rt.update(|s, _| s.terminals.activate_tab(0));
@@ -1028,25 +1030,26 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
         state.terminals.activate_tab(0);
 
         let long_title = "Nightly integration verification and release readiness audit for https://example.com/very/long/unbreakable_path_segment_without_any_spaces_abcdefghijklmnopqrstuvwxyz_0123456789_0123456789 and extra trailing words to exceed three wrapped lines comfortably";
-        let summary = format!("Scheduled task started: {long_title}");
-        state.toast_notice = Some(ToastNotice::new(
-            "term-scheduled-very-long-identifier-without-spaces-0123456789",
-            summary.clone(),
-            ToastTone::Info,
-            "Scheduled task",
-        ));
-        let tones = [
-            ToastTone::Info,
-            ToastTone::Success,
+        state.push_actionable_toast(
             ToastTone::Warning,
+            "Missed schedule",
+            format!("Missed scheduled task: {long_title}"),
+            Some("missed-schedule::sched-1::1".into()),
+            Some(crate::notifications::ToastAction::Schedule(
+                "sched-1".into(),
+            )),
+        );
+        state.push_toast(
             ToastTone::Error,
-        ];
-        for (i, tone) in tones.into_iter().enumerate() {
-            state.push_toast(tone, format!("Scheduled task #{i}: {long_title}"));
-        }
+            format!("Scheduled task error: {long_title}"),
+        );
+        state.push_toast(ToastTone::Success, format!("Update ready: {long_title}"));
         // Pushing an identical (tone, message) must coalesce instead of evicting other toasts.
-        state.push_toast(ToastTone::Info, format!("Scheduled task #0: {long_title}"));
-        assert_eq!(state.stacked_toasts.len(), 4);
+        state.push_toast(
+            ToastTone::Error,
+            format!("Scheduled task error: {long_title}"),
+        );
+        assert_eq!(state.stacked_toasts.len(), 3);
 
         state.right_pane = RightPane::Schedules;
         state.schedules_ui.store.load_error = Some(format!(
@@ -1067,54 +1070,16 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
         let [win_w, win_h] = rt.state.window_span;
         assert_eq!((win_w, win_h), (960.0, 600.0));
 
-        let notice_rect = rt
-            .presented("notification-toast")
-            .expect("notification-toast")
-            .0;
-        let summary_rect = rt.presented("toast-summary").expect("toast-summary").0;
-        let notice_dismiss = rt.presented("toast-dismiss").expect("toast-dismiss").0;
-        let jump_rect = rt.presented("toast-jump").expect("toast-jump").0;
-
-        assert!(notice_rect[0] >= 0.0, "notice left: {}", notice_rect[0]);
-        assert!(notice_rect[2] <= 340.5, "notice width: {}", notice_rect[2]);
-        assert!(
-            notice_rect[0] + notice_rect[2] <= win_w + 0.5,
-            "notice right {} > win_w {win_w}",
-            notice_rect[0] + notice_rect[2]
-        );
-        assert!(
-            summary_rect[0] + summary_rect[2] <= notice_rect[0] + notice_rect[2] + 0.5,
-            "summary right {} > notice right {}",
-            summary_rect[0] + summary_rect[2],
-            notice_rect[0] + notice_rect[2]
-        );
-        assert!(
-            summary_rect[3] > 28.0 && summary_rect[3] <= 58.0,
-            "summary height {} must wrap onto multiple lines and clamp to 3 lines",
-            summary_rect[3]
-        );
-        assert!(
-            notice_dismiss[2] >= 19.5
-                && notice_dismiss[0] + notice_dismiss[2] <= notice_rect[0] + notice_rect[2] + 0.5,
-            "notice dismiss rect out of bounds: {notice_dismiss:?}"
-        );
-        assert!(
-            jump_rect[0] + jump_rect[2] <= notice_rect[0] + notice_rect[2] + 0.5
-                && jump_rect[1] + jump_rect[3] <= notice_rect[1] + notice_rect[3] + 0.5,
-            "jump button rect out of bounds: {jump_rect:?}"
-        );
-
+        assert!(rt.find("notification-toast").is_none());
         let stack_rect = rt.presented("stacked-toasts").expect("stacked-toasts").0;
         assert!(
-            stack_rect[1] >= notice_rect[1] + notice_rect[3],
-            "stacked-toasts top {} overlaps notification-toast bottom {}",
-            stack_rect[1],
-            notice_rect[1] + notice_rect[3]
+            stack_rect[0] >= 0.0 && stack_rect[0] + stack_rect[2] <= win_w + 0.5,
+            "stack out of horizontal bounds: {stack_rect:?}"
         );
 
         let toast_ids: Vec<u64> = rt.state.stacked_toasts.iter().map(|t| t.id).collect();
-        assert_eq!(toast_ids.len(), 4);
-        for id in &toast_ids {
+        assert_eq!(toast_ids.len(), 3);
+        for (i, id) in toast_ids.iter().enumerate() {
             let row_rect = rt
                 .presented(&format!("stacked-toast-{id}"))
                 .expect("stacked-toast")
@@ -1146,21 +1111,28 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
                 text_rect[3]
             );
             assert!(
-                row_rect[3] > 44.0 && row_rect[3] <= 76.0,
-                "toast {id} row height {} should be bounded by max_lines(3)",
-                row_rect[3]
-            );
-            assert!(
                 dismiss_rect[2] >= 17.5
                     && dismiss_rect[0] + dismiss_rect[2] <= row_rect[0] + row_rect[2] + 0.5,
                 "toast {id} dismiss out of bounds: {dismiss_rect:?}"
             );
-            assert!(
-                text_rect[0] + text_rect[2] <= dismiss_rect[0] + 0.5,
-                "toast {id} text right {} overlaps dismiss left {}",
-                text_rect[0] + text_rect[2],
-                dismiss_rect[0]
-            );
+            if i == 0 {
+                let action_rect = rt
+                    .presented(&format!("stacked-toast-action-{id}"))
+                    .expect("stacked-toast-action")
+                    .0;
+                assert!(
+                    action_rect[0] + action_rect[2] <= row_rect[0] + row_rect[2] + 0.5
+                        && action_rect[1] + action_rect[3] <= row_rect[1] + row_rect[3] + 0.5,
+                    "action button out of bounds: {action_rect:?}"
+                );
+            } else {
+                assert!(
+                    text_rect[0] + text_rect[2] <= dismiss_rect[0] + 0.5,
+                    "toast {id} text right {} overlaps dismiss left {}",
+                    text_rect[0] + text_rect[2],
+                    dismiss_rect[0]
+                );
+            }
         }
 
         // Schedules panel banners/errors wrap cleanly inside the pane bounds.
@@ -1184,10 +1156,7 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
 
         rt.click(&format!("stacked-toast-dismiss-{}", toast_ids[0]));
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.stacked_toasts.len(), 3);
-        rt.click("toast-dismiss");
-        rt.frame(1.0 / 60.0);
-        assert!(rt.state.toast_notice.is_none());
+        assert_eq!(rt.state.stacked_toasts.len(), 2);
     }
 
     let _ = fs::remove_dir_all(&data_dir);
@@ -1199,35 +1168,37 @@ fn modal_scoped_toast_dismiss_does_not_close_settings_or_pierce_through() {
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.seed_workspace_scene();
     state.set_active_modal(ActiveModal::Settings);
-    state.push_toast(ToastTone::Info, "Background notice while settings open");
-    let toast_id = state.stacked_toasts[0].id;
-    state.toast_notice = Some(ToastNotice::new(
-        "term-1",
-        "Verify passed: cargo test",
-        ToastTone::Success,
-        "Verify passed",
-    ));
+    state.push_toast(ToastTone::Error, "Background error while settings open");
+    state.push_actionable_toast(
+        ToastTone::Warning,
+        "Needs attention",
+        "Agent blocked in background",
+        Some("blocked::term-1".into()),
+        Some(crate::notifications::ToastAction::Terminal("term-1".into())),
+    );
+    let simple_id = state.stacked_toasts[0].id;
+    let action_id = state.stacked_toasts[1].id;
 
     let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_modal, ActiveModal::Settings);
 
-    rt.click(&format!("stacked-toast-dismiss-{toast_id}"));
+    rt.click(&format!("stacked-toast-dismiss-{simple_id}"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.stacked_toasts.is_empty());
+    assert_eq!(rt.state.stacked_toasts.len(), 1);
     assert_eq!(
         rt.state.active_modal,
         ActiveModal::Settings,
         "dismissing a stacked toast must not dismiss Settings modal"
     );
 
-    rt.click("toast-dismiss");
+    rt.click(&format!("stacked-toast-dismiss-{action_id}"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.toast_notice.is_none());
+    assert!(rt.state.stacked_toasts.is_empty());
     assert_eq!(
         rt.state.active_modal,
         ActiveModal::Settings,
-        "dismissing notification toast must not dismiss Settings modal"
+        "dismissing actionable toast must not dismiss Settings modal"
     );
 
     let _ = fs::remove_dir_all(&data_dir);
@@ -1254,7 +1225,7 @@ fn toasts_and_notification_notices_arm_wake_and_auto_expire_without_reappearing(
         "no toast wake should be armed before any toast exists"
     );
 
-    // Raise both a Warning ToastNotice (blocked background terminal) and an Info StackedToast.
+    // Raise both a Warning actionable toast (blocked background terminal) and an Info toast.
     rt.update(|s, _| {
         s.terminals.activity.apply_sidecar_event(&SidecarEvent {
             terminal_id: tid_2.clone(),
@@ -1264,40 +1235,38 @@ fn toasts_and_notification_notices_arm_wake_and_auto_expire_without_reappearing(
             },
         });
         s.sync_attention_and_notifications();
-        s.push_info_toast("Saved file");
+        s.push_toast(ToastTone::Info, "Saved file");
     });
     rt.frame(1.0 / 60.0);
-    let stacked_id = rt.state.stacked_toasts[0].id;
-    assert!(rt.presented("notification-toast").is_some());
-    assert!(
-        rt.presented(&format!("stacked-toast-{stacked_id}"))
-            .is_some()
-    );
+    assert_eq!(rt.state.stacked_toasts.len(), 2);
+    let warn_id = rt.state.stacked_toasts[0].id;
+    let info_id = rt.state.stacked_toasts[1].id;
+    assert!(rt.presented(&format!("stacked-toast-{warn_id}")).is_some());
+    assert!(rt.presented(&format!("stacked-toast-{info_id}")).is_some());
     assert!(
         rt.wake_deadline().is_some(),
         "active toasts must arm WakeKey(4) in Rune runtime"
     );
 
-    // Expire the Info stacked toast (4.5s) while the Warning ToastNotice (7s) stays alive.
+    // Expire the Info toast (3.5s) while the Warning toast (5.5s) stays alive.
+    rt.state.stacked_toasts[1].created_at = Instant::now()
+        .checked_sub(Duration::from_secs(4))
+        .expect("backdate info toast");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.stacked_toasts.len(), 1);
+    assert!(rt.presented(&format!("stacked-toast-{warn_id}")).is_some());
+    assert!(
+        rt.wake_deadline().is_some(),
+        "wake must remain armed while warning toast has not expired"
+    );
+
+    // Expire the Warning toast (5.5s): disappears, wake is cancelled, and Attention stays intact.
     rt.state.stacked_toasts[0].created_at = Instant::now()
-        .checked_sub(Duration::from_secs(6))
-        .expect("backdate stacked toast");
+        .checked_sub(Duration::from_secs(7))
+        .expect("backdate warning toast");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.stacked_toasts.is_empty());
     assert!(rt.find("stacked-toasts").is_none());
-    assert!(rt.presented("notification-toast").is_some());
-    assert!(
-        rt.wake_deadline().is_some(),
-        "wake must remain armed while ToastNotice has not expired"
-    );
-
-    // Expire the Warning ToastNotice (7s): disappears, wake is cancelled, and Attention stays intact.
-    rt.state.toast_notice.as_mut().unwrap().created_at = Instant::now()
-        .checked_sub(Duration::from_secs(8))
-        .expect("backdate warning notice");
-    rt.frame(1.0 / 60.0);
-    assert!(rt.state.toast_notice.is_none());
-    assert!(rt.find("notification-toast").is_none());
     assert!(rt.state.next_toast_expiry_delay().is_none());
     assert!(!rt.state.toast_wake_armed);
     assert!(
@@ -1305,10 +1274,10 @@ fn toasts_and_notification_notices_arm_wake_and_auto_expire_without_reappearing(
         "wake must be cancelled once all toasts expire"
     );
 
-    // Subsequent sync_attention_and_notifications must not re-pop the expired notice while
+    // Subsequent sync_attention_and_notifications must not re-pop the expired toast while
     // keeping the unresolved entry in the persistent Attention list.
     rt.state.sync_attention_and_notifications();
-    assert!(rt.state.toast_notice.is_none());
+    assert!(rt.state.stacked_toasts.is_empty());
     assert!(
         crate::notifications::collect_attention_entries(&rt.state)
             .iter()
@@ -1316,60 +1285,42 @@ fn toasts_and_notification_notices_arm_wake_and_auto_expire_without_reappearing(
         "unresolved blocked terminal must remain in Attention after toast auto-dismisses"
     );
 
-    // Success "Turn finished" ToastNotice also arms the wake and auto-expires after 4.5s.
+    // Manual dismiss via `stacked-toast-dismiss-{id}` disarms WakeKey(4) in the same frame.
     rt.update(|s, _| {
-        s.toast_notice = Some(ToastNotice::new(
-            tid_2.clone(),
-            "Session 2 finished its turn",
+        s.push_actionable_toast(
             ToastTone::Success,
             "Turn finished",
-        ));
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.presented("notification-toast").is_some());
-    assert!(rt.wake_deadline().is_some());
-    rt.state.toast_notice.as_mut().unwrap().created_at = Instant::now()
-        .checked_sub(Duration::from_secs(6))
-        .expect("backdate success notice");
-    rt.frame(1.0 / 60.0);
-    assert!(rt.state.toast_notice.is_none());
-    assert!(rt.find("notification-toast").is_none());
-    assert!(!rt.state.toast_wake_armed);
-    assert!(rt.wake_deadline().is_none());
-
-    // Manual dismiss via `toast-dismiss` disarms WakeKey(4) in the same frame via follow-up poll.
-    rt.update(|s, _| {
-        s.toast_notice = Some(ToastNotice::new(
-            tid_2.clone(),
             "Session 2 finished its turn",
-            ToastTone::Success,
-            "Turn finished",
-        ));
+            Some(format!("done::{tid_2}")),
+            Some(crate::notifications::ToastAction::Terminal(tid_2.clone())),
+        );
     });
     rt.frame(1.0 / 60.0);
+    let manual_id = rt.state.stacked_toasts[0].id;
     assert!(rt.state.toast_wake_armed);
     assert!(rt.wake_deadline().is_some());
-    rt.click("toast-dismiss");
+    rt.click(&format!("stacked-toast-dismiss-{manual_id}"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.toast_notice.is_none());
+    assert!(rt.state.stacked_toasts.is_empty());
     assert!(!rt.state.toast_wake_armed);
     assert!(
         rt.wake_deadline().is_none(),
         "manual toast dismiss must cancel WakeKey(4) in the same frame"
     );
 
-    // Clicking directly onto the notifying terminal tab clears its ToastNotice and disarms wake.
+    // Clicking directly onto the notifying terminal tab clears its toast and disarms wake.
     rt.update(|s, _| {
         s.terminals.activate_tab(0);
-        s.toast_notice = Some(ToastNotice::new(
-            tid_2.clone(),
-            "Session 2 finished its turn",
+        s.push_actionable_toast(
             ToastTone::Success,
             "Turn finished",
-        ));
+            "Session 2 finished its turn",
+            Some(format!("done::{tid_2}")),
+            Some(crate::notifications::ToastAction::Terminal(tid_2.clone())),
+        );
     });
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("notification-toast").is_some());
+    assert_eq!(rt.state.stacked_toasts.len(), 1);
     assert!(rt.state.toast_wake_armed);
     let vis_idx = rt
         .state
@@ -1381,13 +1332,159 @@ fn toasts_and_notification_notices_arm_wake_and_auto_expire_without_reappearing(
     rt.click(&format!("terminal-tab-{vis_idx}"));
     rt.frame(1.0 / 60.0);
     assert!(
-        rt.state.toast_notice.is_none(),
-        "clicking the notifying terminal tab must immediately clear its ToastNotice"
+        rt.state.stacked_toasts.is_empty(),
+        "clicking the notifying terminal tab must immediately clear its toast"
     );
     assert!(!rt.state.toast_wake_armed);
     assert!(rt.wake_deadline().is_none());
 
     let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn unified_notifications_dedup_preview_handoff_schedule_and_dispatch_os_targets() {
+    use selt_runtime::plan_board::{PlanTask, PlanTaskState};
+    use selt_runtime::scheduler::{NewScheduledTask, TaskSchedule};
+    use selt_runtime::verify::VerifyState;
+
+    let data_dir = temp_dir("unified-notify-dedup");
+    let proj_dir = temp_dir("unified-notify-dedup-proj");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let _tid_active = state.terminals.seed_demo_tab("agent-1", b"ready\r\n");
+    let tid_bg = state.terminals.seed_demo_tab("agent-bg", b"ready\r\n");
+    state.terminals.activate_tab(0);
+    state.window_focused = false;
+
+    // 1. Preview Handoff produces ONE toast + ONE OS notification with target "preview:<pid>".
+    let preview_id =
+        state
+            .previews
+            .seed_demo_preview(&proj_key, "http://localhost:3000/login", "Login");
+    state.sync_attention_and_notifications();
+    assert_eq!(state.stacked_toasts.len(), 1);
+    assert_eq!(
+        state.stacked_toasts[0].action,
+        Some(crate::notifications::ToastAction::PreviewHandoff(
+            preview_id.clone()
+        ))
+    );
+    let expected_handoff_key = format!("preview-handoff::{preview_id}::1");
+    let expected_handoff_target = format!("preview:{preview_id}");
+    assert!(
+        state
+            .dispatched_os_notifications
+            .iter()
+            .any(|(k, _, _, t)| {
+                k == &expected_handoff_key && t.as_deref() == Some(expected_handoff_target.as_str())
+            })
+    );
+
+    // Clicking the OS notification target opens that preview and clears its toast.
+    let mut rt = test_runtime_with(state);
+    rt.update(|s, tx| {
+        s.focus_notification_target(&expected_handoff_target, tx);
+    });
+    assert_eq!(rt.state.right_pane, RightPane::Preview);
+    assert!(rt.state.stacked_toasts.is_empty());
+
+    // 2. Missed schedule produces ONE toast + ONE OS notification with target "schedule:<id>".
+    rt.state.dispatched_os_notifications.clear();
+    rt.state.window_focused = false;
+    let task = rt
+        .state
+        .schedules_ui
+        .store
+        .create(
+            NewScheduledTask {
+                title: "Nightly audit".into(),
+                prompt: "Run audit".into(),
+                project_key: proj_key.clone(),
+                cwd: proj_dir.to_string_lossy().into_owned(),
+                schedule: TaskSchedule::Interval { every_minutes: 60 },
+                model: None,
+                effort: None,
+            },
+            1_700_000_000_000,
+        )
+        .expect("create schedule");
+    let sched_id = task.id.clone();
+    let _ = rt.state.poll_scheduled_tasks_at(1_700_100_000_000);
+    assert_eq!(
+        rt.state
+            .stacked_toasts
+            .iter()
+            .filter(|t| {
+                t.action
+                    == Some(crate::notifications::ToastAction::Schedule(
+                        sched_id.clone(),
+                    ))
+            })
+            .count(),
+        1
+    );
+    let expected_sched_target = format!("schedule:{sched_id}");
+    assert!(
+        rt.state
+            .dispatched_os_notifications
+            .iter()
+            .any(|(_, _, _, t)| t.as_deref() == Some(expected_sched_target.as_str()))
+    );
+    rt.update(|s, tx| {
+        s.focus_notification_target(&expected_sched_target, tx);
+    });
+    assert_eq!(rt.state.right_pane, RightPane::Schedules);
+    assert!(rt.state.stacked_toasts.iter().all(|t| !matches!(
+        t.action,
+        Some(crate::notifications::ToastAction::Schedule(_))
+    )));
+
+    // 3. VerifyFailed + active Plan task on the same background terminal raises only ONE alert.
+    rt.state.stacked_toasts.clear();
+    rt.state.dispatched_os_notifications.clear();
+    rt.state.seen_attention_keys.clear();
+    rt.state.window_focused = false;
+    rt.state
+        .verify
+        .start_verify(&tid_bg, 1, proj_dir.clone(), Some("false"), false)
+        .expect("start failing verify");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if rt.state.verify.poll() && rt.state.verify.info_for(&tid_bg).state == VerifyState::Fail {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(rt.state.verify.info_for(&tid_bg).state, VerifyState::Fail);
+    rt.state.plan_board_ui.tasks.push(PlanTask {
+        text: "Fix failing check".into(),
+        state: PlanTaskState::Active,
+        owner_terminal_id: Some(tid_bg.clone()),
+        ..Default::default()
+    });
+    rt.state.sync_attention_and_notifications();
+    let verify_toasts: Vec<_> = rt
+        .state
+        .stacked_toasts
+        .iter()
+        .filter(|t| t.action == Some(crate::notifications::ToastAction::Terminal(tid_bg.clone())))
+        .collect();
+    assert_eq!(verify_toasts.len(), 1);
+    assert_eq!(verify_toasts[0].title, Some("Verify failed"));
+    assert_eq!(
+        rt.state
+            .dispatched_os_notifications
+            .iter()
+            .filter(|(_, _, _, t)| t.as_deref() == Some(tid_bg.as_str()))
+            .count(),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
 }
 
 #[test]

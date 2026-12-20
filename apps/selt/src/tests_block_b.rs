@@ -410,11 +410,9 @@ fn github_intake_modal_imports_checklist_to_plan_board_and_commit_modal_edits_an
         s.commit_modal.body_input.text = "Ensures errors surface cleanly.".into();
     });
     rt.frame(1.0 / 60.0);
-    let before_toasts = rt.state.stacked_toasts.len();
     rt.click("commit-modal-copy");
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("stacked-toasts").is_some());
-    assert_eq!(rt.state.stacked_toasts.len(), before_toasts + 1);
+    assert!(rt.state.stacked_toasts.is_empty());
 
     rt.click("commit-modal-send");
     rt.frame(1.0 / 60.0);

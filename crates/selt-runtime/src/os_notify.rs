@@ -188,22 +188,61 @@ pub fn activate_app_window() {
     macos::activate_app_windows();
 }
 
-/// Send a non-blocking native OS notification associated with an optional `terminal_id`.
-pub fn send_os_notification(title: &str, body: &str, terminal_id: Option<&str>) {
+/// Build a stable, sanitized `UNNotificationRequest` identifier for coalescing.
+#[cfg(any(target_os = "macos", test))]
+fn request_identifier(replace_id: Option<&str>, seq: u64) -> String {
+    if let Some(raw) = replace_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let sanitized: String = raw
+            .chars()
+            .take(120)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        return format!("selt-{sanitized}");
+    }
+    format!("selt-notify-{seq}")
+}
+
+/// Send a non-blocking native OS notification associated with an optional click `target`
+/// (such as `"term-2"`, `"preview:<id>"`, or `"schedule:<id>"`) and optional stable
+/// `replace_id` for coalescing in the OS notification center.
+pub fn send_os_notification(
+    title: &str,
+    body: &str,
+    target: Option<&str>,
+    replace_id: Option<&str>,
+) {
     #[cfg(target_os = "macos")]
     {
-        macos::send_notification(title, body, terminal_id);
+        macos::send_notification(title, body, target, replace_id);
     }
     #[cfg(not(target_os = "macos"))]
     {
         let title = title.to_string();
         let body = body.to_string();
-        let _ = terminal_id;
+        let _ = (target, replace_id);
         std::thread::spawn(move || {
             let _ = std::process::Command::new("notify-send")
                 .args(["--app-name=Selt", &title, &body])
                 .status();
         });
+    }
+}
+
+/// Remove delivered native OS notifications matching the given `replace_id` values.
+pub fn remove_delivered_os_notifications(replace_ids: &[String]) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::remove_delivered(replace_ids);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = replace_ids;
     }
 }
 
@@ -229,10 +268,10 @@ mod macos {
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::{ClassType, MainThreadMarker, define_class, msg_send};
     use objc2_app_kit::{NSApplication, NSRequestUserAttentionType};
-    use objc2_foundation::{NSBundle, NSDictionary, NSObject, NSObjectProtocol, NSString};
+    use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSObject, NSObjectProtocol, NSString};
 
     use super::{
-        OsNotificationPermission, record_clicked_terminal, set_last_error,
+        OsNotificationPermission, record_clicked_terminal, request_identifier, set_last_error,
         update_auth_permission_preserving_error, update_auth_status,
     };
 
@@ -470,7 +509,34 @@ mod macos {
         }
     }
 
-    pub(super) fn send_notification(title: &str, body: &str, terminal_id: Option<&str>) {
+    pub(super) fn remove_delivered(replace_ids: &[String]) {
+        if replace_ids.is_empty() || !has_app_bundle() {
+            return;
+        }
+        let Some(center) = current_center() else {
+            return;
+        };
+        let ns_ids: Vec<Retained<NSString>> = replace_ids
+            .iter()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| NSString::from_str(&request_identifier(Some(id), 0)))
+            .collect();
+        if ns_ids.is_empty() {
+            return;
+        }
+        let arr = NSArray::from_retained_slice(&ns_ids);
+        // SAFETY: `center` is a valid `UNUserNotificationCenter` and `arr` holds `NSString` identifiers.
+        unsafe {
+            let _: () = msg_send![&*center, removeDeliveredNotificationsWithIdentifiers: &*arr];
+        }
+    }
+
+    pub(super) fn send_notification(
+        title: &str,
+        body: &str,
+        target: Option<&str>,
+        replace_id: Option<&str>,
+    ) {
         if !has_app_bundle() {
             // Bare binary (e.g. `./target/release/selt`): never spawn `osascript`
             // (which shows as Script Editor and opens Script Editor on click).
@@ -488,7 +554,8 @@ mod macos {
 
         let title_owned = title.to_string();
         let body_owned = body.to_string();
-        let tid_owned = terminal_id.map(ToOwned::to_owned);
+        let target_owned = target.map(ToOwned::to_owned);
+        let replace_owned = replace_id.map(ToOwned::to_owned);
 
         let block = RcBlock::new(move |settings: *mut AnyObject| {
             if settings.is_null() {
@@ -504,7 +571,12 @@ mod macos {
                     // SAFETY: Creates `UNMutableNotificationContent` + `UNNotificationRequest` and
                     // schedules immediate delivery on the shared `UNUserNotificationCenter`.
                     unsafe {
-                        enqueue_un_request(&title_owned, &body_owned, tid_owned.as_deref());
+                        enqueue_un_request(
+                            &title_owned,
+                            &body_owned,
+                            target_owned.as_deref(),
+                            replace_owned.as_deref(),
+                        );
                     }
                 }
                 OsNotificationPermission::Denied | OsNotificationPermission::Unbundled => {
@@ -516,7 +588,8 @@ mod macos {
                     };
                     let title_req = title_owned.clone();
                     let body_req = body_owned.clone();
-                    let tid_req = tid_owned.clone();
+                    let target_req = target_owned.clone();
+                    let replace_req = replace_owned.clone();
                     let auth_block = RcBlock::new(move |granted: Bool, err: *mut AnyObject| {
                         // SAFETY: `err` is either null or a valid `NSError` for the duration of the callback.
                         let err_msg = unsafe { describe_ns_error(err) };
@@ -527,7 +600,12 @@ mod macos {
                         update_auth_status(OsNotificationPermission::Authorized, None);
                         // SAFETY: Authorized above; enqueue immediate delivery.
                         unsafe {
-                            enqueue_un_request(&title_req, &body_req, tid_req.as_deref());
+                            enqueue_un_request(
+                                &title_req,
+                                &body_req,
+                                target_req.as_deref(),
+                                replace_req.as_deref(),
+                            );
                         }
                     });
                     // SAFETY: `requestAuthorizationWithOptions:completionHandler:` is async and copies `auth_block`.
@@ -551,7 +629,12 @@ mod macos {
         }
     }
 
-    unsafe fn enqueue_un_request(title: &str, body: &str, terminal_id: Option<&str>) {
+    unsafe fn enqueue_un_request(
+        title: &str,
+        body: &str,
+        target: Option<&str>,
+        replace_id: Option<&str>,
+    ) {
         let Some(center) = current_center() else {
             return;
         };
@@ -574,7 +657,7 @@ mod macos {
             let _: () = msg_send![&*content, setBody: &*ns_body];
         }
 
-        if let Some(tid) = terminal_id.filter(|t| !t.is_empty()) {
+        if let Some(tid) = target.filter(|t| !t.is_empty()) {
             let key = NSString::from_str(TERMINAL_ID_KEY);
             let val = NSString::from_str(tid);
             let keys: [&NSString; 1] = [&*key];
@@ -586,7 +669,7 @@ mod macos {
         }
 
         let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
-        let id = NSString::from_str(&format!("selt-notify-{seq}"));
+        let id = NSString::from_str(&request_identifier(replace_id, seq));
         let nil_trigger: *const AnyObject = std::ptr::null();
         let request: Option<Retained<AnyObject>> = unsafe {
             msg_send![
@@ -641,6 +724,20 @@ mod tests {
     }
 
     #[test]
+    fn request_identifier_is_deterministic_and_sanitized() {
+        assert_eq!(
+            request_identifier(Some("blocked::term-1"), 7),
+            "selt-blocked::term-1"
+        );
+        assert_eq!(
+            request_identifier(Some("preview handoff/a b"), 7),
+            "selt-preview-handoff-a-b"
+        );
+        assert_eq!(request_identifier(Some("   "), 7), "selt-notify-7");
+        assert_eq!(request_identifier(None, 42), "selt-notify-42");
+    }
+
+    #[test]
     fn unbundled_test_process_never_panics_on_send() {
         assert!(!has_app_bundle());
         refresh_os_notification_status();
@@ -651,6 +748,8 @@ mod tests {
             OsNotificationPermission::Authorized
         };
         assert_eq!(os_notification_status().permission, expected);
-        send_os_notification("Selt · Test", "Ready", Some("term-1"));
+        send_os_notification("Selt · Test", "Ready", Some("term-1"), Some("test::1"));
+        remove_delivered_os_notifications(&[]);
+        remove_delivered_os_notifications(&["blocked::term-1".into()]);
     }
 }

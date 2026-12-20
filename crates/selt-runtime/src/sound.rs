@@ -146,50 +146,41 @@ mod tests {
     #[test]
     fn resolve_alert_sound_respects_enabled_focus_and_off() {
         let mut prefs = SoundAlertsConfig::default();
-        assert_eq!(
-            resolve_alert_sound(&prefs, SoundEvent::Blocked, true),
-            Some(AlertSound::Ping)
-        );
-        assert_eq!(
-            resolve_alert_sound(&prefs, SoundEvent::TaskDone, true),
-            Some(AlertSound::Glass)
-        );
-        assert_eq!(
-            resolve_alert_sound(&prefs, SoundEvent::RunFailed, true),
-            Some(AlertSound::Basso)
-        );
-        assert_eq!(
-            resolve_alert_sound(&prefs, SoundEvent::VerifyPassed, true),
-            Some(AlertSound::Hero)
-        );
-        assert_eq!(
-            resolve_alert_sound(&prefs, SoundEvent::VerifyFailed, true),
-            Some(AlertSound::Sosumi)
-        );
-        assert_eq!(
-            resolve_alert_sound(&prefs, SoundEvent::Scheduled, true),
-            Some(AlertSound::Pop)
-        );
-        assert_eq!(
-            resolve_alert_sound(&prefs, SoundEvent::TerminalBell, true),
-            Some(AlertSound::Tink)
-        );
-
-        prefs.only_when_unfocused = true;
+        // Default: only_when_unfocused = true, only Blocked and RunFailed enabled.
         assert_eq!(resolve_alert_sound(&prefs, SoundEvent::Blocked, true), None);
         assert_eq!(
             resolve_alert_sound(&prefs, SoundEvent::Blocked, false),
             Some(AlertSound::Ping)
+        );
+        assert_eq!(
+            resolve_alert_sound(&prefs, SoundEvent::RunFailed, false),
+            Some(AlertSound::Basso)
+        );
+        for event in [
+            SoundEvent::TaskDone,
+            SoundEvent::VerifyPassed,
+            SoundEvent::VerifyFailed,
+            SoundEvent::Scheduled,
+            SoundEvent::TerminalBell,
+        ] {
+            assert_eq!(resolve_alert_sound(&prefs, event, false), None);
+        }
+
+        prefs.only_when_unfocused = false;
+        assert_eq!(
+            resolve_alert_sound(&prefs, SoundEvent::Blocked, true),
+            Some(AlertSound::Ping)
+        );
+        prefs.set_sound(SoundEvent::TaskDone, AlertSound::Glass);
+        assert_eq!(
+            resolve_alert_sound(&prefs, SoundEvent::TaskDone, true),
+            Some(AlertSound::Glass)
         );
 
         prefs.set_sound(SoundEvent::Blocked, AlertSound::Off);
         assert_eq!(
             resolve_alert_sound(&prefs, SoundEvent::Blocked, false),
             None
-        );
-        assert_eq!(
-            resolve_alert_sound(&prefs, SoundEvent::TaskDone, false),
-            Some(AlertSound::Glass)
         );
 
         prefs.enabled = false;

@@ -112,7 +112,6 @@ impl AppState {
         self.active_pane = ActivePane::Terminal;
         self.close_github_modal();
         self.github_modal.note_input = TextEdit::new("");
-        self.push_info_toast(format!("Sent GitHub {} to terminal", res.reference_label));
     }
 
     pub(crate) fn import_github_modal_to_plan_board(&mut self) {
@@ -160,15 +159,10 @@ impl AppState {
         for task in &mut parsed {
             task.source = Some(src.clone());
         }
-        let added = parsed.len();
         self.close_github_modal();
         self.open_plan_board_panel();
         self.plan_board_ui.tasks.extend(parsed);
         self.persist_plan_file();
-        self.push_success_toast(format!(
-            "Imported {added} task(s) from {} to Plan Board",
-            res.reference_label
-        ));
     }
 }
 

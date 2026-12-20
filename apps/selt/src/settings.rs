@@ -775,7 +775,6 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                                         } else {
                                             ColorScheme::Dark
                                         });
-                                        s.push_success_toast("Reloaded preferences");
                                     }
                                     Err(e) => {
                                         s.push_toast(
@@ -1127,7 +1126,6 @@ impl AppState {
                 self.bg_wake.clone(),
             );
             self.worldlines_ui.bg_retention_rx = Some(rx);
-            self.push_info_toast("Pruning old sessions in background…");
         } else {
             let rep = selt_runtime::session_retention::prune_old_sessions(
                 &sessions_root,

@@ -586,6 +586,7 @@ fn os_notification_status_card(p: SeltPalette) -> El {
                     "Selt",
                     "System notifications are working.",
                     None,
+                    None,
                 );
             },
         ));
@@ -925,7 +926,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                         switch_row(
                             "settings-toggle-notify-blocked",
                             "Notify when blocked",
-                            "Raise attention alert when an agent waits on confirmation",
+                            "System & in-app alert when an agent is blocked, fails, or needs approval/handoff",
                             state.prefs.notify_on_blocked,
                             p,
                             |s, _| {
@@ -937,7 +938,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                         switch_row(
                             "settings-toggle-notify-verify",
                             "Notify on verify result",
-                            "Alert when background checks finish or fail",
+                            "System & in-app alert when background checks fail or time out",
                             state.prefs.notify_on_verify,
                             p,
                             |s, _| {
@@ -949,7 +950,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                         switch_row(
                             "settings-toggle-notify-done",
                             "Notify on task done",
-                            "Send alert when an agent turn settles cleanly",
+                            "System & in-app alert when a background agent turn finishes",
                             state.prefs.notify_on_task_done,
                             p,
                             |s, _| {
@@ -961,7 +962,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                         switch_row(
                             "settings-toggle-notify-unfocused",
                             "Only notify when unfocused",
-                            "Suppress OS notifications while Selt is active",
+                            "Suppress OS banners while Selt is focused (in-app alerts still show for background tabs)",
                             state.prefs.notify_only_when_unfocused,
                             p,
                             |s, _| {

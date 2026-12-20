@@ -102,7 +102,6 @@ impl AppState {
             format!("{}\n\n{}", draft.subject, draft.body)
         };
         tx.copy(msg);
-        self.push_success_toast("Commit message copied to clipboard");
     }
 
     pub(crate) fn close_commit_modal(&mut self) {

@@ -276,6 +276,22 @@ impl Default for SoundAlertsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            only_when_unfocused: true,
+            blocked: AlertSound::Ping,
+            task_done: AlertSound::Off,
+            run_failed: AlertSound::Basso,
+            verify_passed: AlertSound::Off,
+            verify_failed: AlertSound::Off,
+            scheduled: AlertSound::Off,
+            terminal_bell: AlertSound::Off,
+        }
+    }
+}
+
+impl SoundAlertsConfig {
+    const fn legacy_noisy_defaults() -> Self {
+        Self {
+            enabled: true,
             only_when_unfocused: false,
             blocked: AlertSound::Ping,
             task_done: AlertSound::Glass,
@@ -286,9 +302,7 @@ impl Default for SoundAlertsConfig {
             terminal_bell: AlertSound::Tink,
         }
     }
-}
 
-impl SoundAlertsConfig {
     pub const fn sound_for(&self, event: SoundEvent) -> AlertSound {
         match event {
             SoundEvent::Blocked => self.blocked,
@@ -661,7 +675,7 @@ fn sanitize_sound_alerts(raw: Option<&Value>, defaults: &SoundAlertsConfig) -> S
     let Some(obj) = raw.and_then(|v| v.as_object()) else {
         return defaults.clone();
     };
-    SoundAlertsConfig {
+    let parsed = SoundAlertsConfig {
         enabled: obj
             .get("enabled")
             .and_then(|v| v.as_bool())
@@ -677,7 +691,11 @@ fn sanitize_sound_alerts(raw: Option<&Value>, defaults: &SoundAlertsConfig) -> S
         verify_failed: sanitize_sound_field(obj.get("verifyFailed"), defaults.verify_failed),
         scheduled: sanitize_sound_field(obj.get("scheduled"), defaults.scheduled),
         terminal_bell: sanitize_sound_field(obj.get("terminalBell"), defaults.terminal_bell),
+    };
+    if parsed == SoundAlertsConfig::legacy_noisy_defaults() {
+        return defaults.clone();
     }
+    parsed
 }
 
 fn sanitize_companion_port(raw: Option<&Value>, fallback: u16) -> u16 {
@@ -860,9 +878,51 @@ mod tests {
 
     #[test]
     fn normalizes_sound_alerts_with_per_field_fallback_and_round_trip() {
-        // Missing soundAlerts falls back cleanly to defaults.
+        // Missing soundAlerts falls back cleanly to quiet defaults.
         let missing = normalize_app_preferences(&json!({ "theme": "dark" }));
         assert_eq!(missing.sound_alerts, SoundAlertsConfig::default());
+        assert!(missing.sound_alerts.only_when_unfocused);
+        assert_eq!(missing.sound_alerts.blocked, AlertSound::Ping);
+        assert_eq!(missing.sound_alerts.run_failed, AlertSound::Basso);
+        assert_eq!(missing.sound_alerts.task_done, AlertSound::Off);
+        assert_eq!(missing.sound_alerts.verify_passed, AlertSound::Off);
+        assert_eq!(missing.sound_alerts.verify_failed, AlertSound::Off);
+        assert_eq!(missing.sound_alerts.scheduled, AlertSound::Off);
+        assert_eq!(missing.sound_alerts.terminal_bell, AlertSound::Off);
+
+        // Exact legacy noisy defaults migrate to quiet defaults.
+        let legacy = normalize_app_preferences(&json!({
+            "soundAlerts": {
+                "enabled": true,
+                "onlyWhenUnfocused": false,
+                "blocked": "ping",
+                "taskDone": "glass",
+                "runFailed": "basso",
+                "verifyPassed": "hero",
+                "verifyFailed": "sosumi",
+                "scheduled": "pop",
+                "terminalBell": "tink"
+            }
+        }));
+        assert_eq!(legacy.sound_alerts, SoundAlertsConfig::default());
+
+        // Customized config differing from legacy noisy defaults is preserved.
+        let customized = normalize_app_preferences(&json!({
+            "soundAlerts": {
+                "enabled": true,
+                "onlyWhenUnfocused": false,
+                "blocked": "ping",
+                "taskDone": "hero",
+                "runFailed": "basso",
+                "verifyPassed": "hero",
+                "verifyFailed": "sosumi",
+                "scheduled": "pop",
+                "terminalBell": "off"
+            }
+        }));
+        assert!(!customized.sound_alerts.only_when_unfocused);
+        assert_eq!(customized.sound_alerts.task_done, AlertSound::Hero);
+        assert_eq!(customized.sound_alerts.terminal_bell, AlertSound::Off);
 
         // Invalid sound names fall back per field while valid entries survive.
         let partial = normalize_app_preferences(&json!({
@@ -884,7 +944,7 @@ mod tests {
         assert_eq!(partial.sound_alerts.task_done, AlertSound::Off);
         assert_eq!(partial.sound_alerts.run_failed, AlertSound::Basso);
         assert_eq!(partial.sound_alerts.verify_passed, AlertSound::Glass);
-        assert_eq!(partial.sound_alerts.verify_failed, AlertSound::Sosumi);
+        assert_eq!(partial.sound_alerts.verify_failed, AlertSound::Off);
         assert_eq!(partial.sound_alerts.scheduled, AlertSound::Submarine);
         assert_eq!(partial.sound_alerts.terminal_bell, AlertSound::Basso);
 

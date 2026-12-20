@@ -102,7 +102,6 @@ pub(crate) fn stage_clipboard_image(state: &mut AppState, png_bytes: &[u8]) {
         let _ = pty.write_bytes(b"\x1b[201~");
     }
     state.active_pane = ActivePane::Terminal;
-    state.push_info_toast("Attached clipboard image");
 }
 
 /// Stages a PNG exported from Web Preview into `terminal_id` when it is a live

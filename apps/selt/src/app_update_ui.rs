@@ -80,18 +80,9 @@ impl AppState {
             }
             AppUpdateState::Checking => {
                 self.manual_update_check_pending = true;
-                self.push_toast(ToastTone::Info, "Already checking for Selt updates…");
                 return;
             }
-            AppUpdateState::Available { version } => {
-                self.push_toast(ToastTone::Info, format!("Downloading Selt v{version}…"));
-                return;
-            }
-            AppUpdateState::Downloading { version, percent } => {
-                self.push_toast(
-                    ToastTone::Info,
-                    format!("Downloading Selt v{version} ({percent}%)…"),
-                );
+            AppUpdateState::Available { .. } | AppUpdateState::Downloading { .. } => {
                 return;
             }
             AppUpdateState::Disabled | AppUpdateState::Current | AppUpdateState::Error { .. } => {}
@@ -101,7 +92,6 @@ impl AppState {
             Ok(()) => {
                 self.manual_update_check_pending = true;
                 self.app_update_state = self.app_updater.state();
-                self.push_toast(ToastTone::Info, "Checking for Selt updates…".to_string());
             }
             Err(err) => {
                 self.manual_update_check_pending = false;
@@ -116,20 +106,11 @@ impl AppState {
             AppUpdateState::Ready { .. } => {
                 self.request_install_app_update(tx);
             }
-            AppUpdateState::Available { version } => {
-                self.push_toast(ToastTone::Info, format!("Downloading Selt v{version}…"));
-            }
-            AppUpdateState::Downloading { version, percent } => {
-                self.push_toast(
-                    ToastTone::Info,
-                    format!("Downloading Selt v{version} ({percent}%)…"),
-                );
-            }
+            AppUpdateState::Available { .. } | AppUpdateState::Downloading { .. } => {}
             AppUpdateState::Error { .. } => match self.app_updater.check_now() {
                 Ok(()) => {
                     self.manual_update_check_pending = true;
                     self.app_update_state = self.app_updater.state();
-                    self.push_toast(ToastTone::Info, "Retrying Selt update…");
                 }
                 Err(err) => {
                     self.manual_update_check_pending = false;
@@ -264,7 +245,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("status-app-update-pill").is_none());
 
-        // Visible during Downloading in the footer and clicking pushes a progress toast.
+        // Visible during Downloading in the footer and clicking does not spam a progress toast.
         rt.update(|s, _| {
             s.app_update_state = AppUpdateState::Downloading {
                 version: "0.3.1".into(),
@@ -275,12 +256,8 @@ mod tests {
         assert!(rt.find("topbar-app-update-pill").is_none());
         assert!(rt.find("status-app-update-pill").is_some());
         rt.click("status-app-update-pill");
-        assert!(
-            rt.state
-                .stacked_toasts
-                .iter()
-                .any(|t| t.message.contains("0.3.1") && t.message.contains("42%"))
-        );
+        assert!(rt.find("status-app-update-pill").is_some());
+        assert!(rt.state.stacked_toasts.is_empty());
 
         // Visible when Ready; clicking while an editor tab is dirty opens unsaved prompt.
         rt.update(|s, _| {

@@ -919,7 +919,6 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
         ContextAction::PreviewCopyUrl => {
             if let Some(url) = state.previews.active_session().map(|p| p.state.url.clone()) {
                 tx.copy(url);
-                state.push_info_toast("Copied preview URL");
             }
         }
         ContextAction::PreviewOpenExternal => {
@@ -958,8 +957,6 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
                 state.send_preview_errors_to_terminal();
             } else if let Err(err) = state.previews.set_inspect(&id, true) {
                 state.push_toast(crate::notifications::ToastTone::Error, err);
-            } else {
-                state.push_info_toast("Click an element or drag a region to send to agent");
             }
         }
         ContextAction::PreviewTabDuplicate(idx) => {

@@ -480,9 +480,6 @@ impl AppState {
         let proj = self.active_project_key();
         if !self.plan_board_ui.paused_collab_projects.remove(&proj) {
             self.plan_board_ui.paused_collab_projects.insert(proj);
-            self.push_info_toast("Agent collaboration paused for this project");
-        } else {
-            self.push_info_toast("Agent collaboration resumed for this project");
         }
     }
 

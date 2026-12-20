@@ -60,32 +60,6 @@ use crate::unsaved::{
 };
 use crate::worldlines_panel::WorldlinesUiState;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ToastNotice {
-    pub(crate) terminal_id: String,
-    pub(crate) summary: String,
-    pub(crate) tone: crate::notifications::ToastTone,
-    pub(crate) title: &'static str,
-    pub(crate) created_at: Instant,
-}
-
-impl ToastNotice {
-    pub(crate) fn new(
-        terminal_id: impl Into<String>,
-        summary: impl Into<String>,
-        tone: crate::notifications::ToastTone,
-        title: &'static str,
-    ) -> Self {
-        Self {
-            terminal_id: terminal_id.into(),
-            summary: summary.into(),
-            tone,
-            title,
-            created_at: Instant::now(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PreviewDrawerTab {
     #[default]
@@ -229,7 +203,6 @@ pub(crate) struct AppState {
     pub(crate) prefs_load_error: Option<String>,
     pub(crate) last_saved_layout: Option<LayoutState>,
     pub(crate) window_focused: bool,
-    pub(crate) toast_notice: Option<ToastNotice>,
     pub(crate) stacked_toasts: Vec<StackedToast>,
     pub(crate) toast_seq: u64,
     pub(crate) toast_wake_armed: bool,
@@ -238,6 +211,7 @@ pub(crate) struct AppState {
     pub(crate) previously_working_terminals: HashSet<String>,
     pub(crate) os_notify_cooldowns: HashMap<String, Instant>,
     pub(crate) sound_cooldowns: HashMap<SoundEvent, Instant>,
+    pub(crate) last_sound_at: Option<Instant>,
     pub(crate) seen_verify_pass_keys: HashSet<String>,
     pub(crate) expanded_sound_event: Option<SoundEvent>,
     pub(crate) agent_models_ui: crate::settings_models::AgentModelsSettingsUi,
@@ -245,6 +219,8 @@ pub(crate) struct AppState {
     pub(crate) dispatched_sounds: Vec<(SoundEvent, AlertSound)>,
     #[cfg(test)]
     pub(crate) previewed_sounds: Vec<AlertSound>,
+    #[cfg(test)]
+    pub(crate) dispatched_os_notifications: Vec<(String, String, String, Option<String>)>,
     pub(crate) bg_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) bg_draft_writer: Option<BgDraftWriter>,
     pub(crate) hook_server: Option<HookServer>,
@@ -384,7 +360,6 @@ impl AppState {
             prefs_load_error: None,
             last_saved_layout: None,
             window_focused: true,
-            toast_notice: None,
             stacked_toasts: Vec::new(),
             toast_seq: 0,
             toast_wake_armed: false,
@@ -393,6 +368,7 @@ impl AppState {
             previously_working_terminals: HashSet::new(),
             os_notify_cooldowns: HashMap::new(),
             sound_cooldowns: HashMap::new(),
+            last_sound_at: None,
             seen_verify_pass_keys: HashSet::new(),
             expanded_sound_event: None,
             agent_models_ui: crate::settings_models::AgentModelsSettingsUi::default(),
@@ -400,6 +376,8 @@ impl AppState {
             dispatched_sounds: Vec::new(),
             #[cfg(test)]
             previewed_sounds: Vec::new(),
+            #[cfg(test)]
+            dispatched_os_notifications: Vec::new(),
             bg_wake: None,
             bg_draft_writer: None,
             hook_server: None,
@@ -706,7 +684,6 @@ impl AppState {
         self.persist_preferences_if_healthy();
         self.save_layout_prefs();
         tx.set_color_scheme(ColorScheme::Dark);
-        self.push_info_toast("Settings reset to defaults");
     }
 
     pub(crate) fn default_terminal_cwd(&self) -> PathBuf {
@@ -1286,8 +1263,10 @@ impl AppState {
                     .invalidate_all("Agent edited files after the last verify run.");
             }
             self.apply_agent_edited_paths();
-            for _tid in self.terminals.take_bell_terminals() {
-                self.dispatch_sound_alert(SoundEvent::TerminalBell);
+            for tid in self.terminals.take_bell_terminals() {
+                if !self.is_terminal_focused(&tid) {
+                    self.dispatch_sound_alert(SoundEvent::TerminalBell);
+                }
             }
             if mutated || !sidecar_events.is_empty() {
                 self.refresh_review_hunks();
@@ -1336,7 +1315,6 @@ impl AppState {
                 self.set_terminal_fullscreen(false);
                 self.show_terminal = true;
                 self.active_pane = ActivePane::Terminal;
-                self.push_info_toast(format!("Sent GitHub {} to terminal", res.reference_label));
             }
             changed = true;
         }

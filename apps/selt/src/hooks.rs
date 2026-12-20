@@ -315,12 +315,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             s.terminals.activate_tab(idx);
             if let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone()) {
                 s.terminals.activity.clear_failure(&tid);
-                if s.toast_notice
-                    .as_ref()
-                    .is_some_and(|n| n.terminal_id == tid)
-                {
-                    s.toast_notice = None;
-                }
+                s.clear_toasts_for_terminal(&tid);
             }
             if !s.terminals.tab_rename.is_open() {
                 s.focus_terminal_if_visible(tx);
@@ -736,14 +731,6 @@ pub(crate) fn clear_active_preview_site(s: &mut AppState) {
         if !is_private && url != "about:blank" {
             let _ = s.previews.reload(&id);
         }
-        let msg = if is_private {
-            "Cleared cookies & storage for this private tab".to_string()
-        } else if let Ok(norm) = selt_shared::web_preview::normalize_preview_url(&url) {
-            format!("Cleared cookies & storage for {}", norm.host)
-        } else {
-            "Cleared site cookies & storage".to_string()
-        };
-        s.push_info_toast(msg);
     }
 }
 
@@ -850,7 +837,6 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                 s.push_toast(crate::notifications::ToastTone::Error, err);
             } else {
                 s.sync_preview_visibility();
-                s.push_info_toast("Preview engine restarted");
                 let _ = s.sync_preview_pixels();
             }
         }),
@@ -1114,7 +1100,6 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
         on_copy_log_line: Rc::new(|s, line, tx| {
             s.active_pane = ActivePane::Preview;
             tx.copy(line.to_string());
-            s.push_info_toast("Copied log line");
         }),
         on_copy_all_logs: Rc::new(|s, tx| {
             s.active_pane = ActivePane::Preview;
@@ -1135,7 +1120,6 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                 .join("\n");
             if !joined.is_empty() {
                 tx.copy(joined);
-                s.push_info_toast("Copied visible log lines");
             }
         }),
         get_errors_note_mut: Rc::new(|s| &mut s.preview_errors_note_input),

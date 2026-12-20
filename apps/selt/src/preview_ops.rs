@@ -344,18 +344,15 @@ impl AppState {
             return;
         };
         self.terminals.activate_tab(tab_idx);
-        let mut staged_image = false;
         match export.png_bytes {
-            Ok(Some(png)) => match crate::terminal_images::stage_preview_image(self, &tab_id, &png)
-            {
-                Ok(staged) => staged_image = staged,
-                Err(err) => {
+            Ok(Some(png)) => {
+                if let Err(err) = crate::terminal_images::stage_preview_image(self, &tab_id, &png) {
                     self.push_toast(
                         ToastTone::Warning,
                         format!("Preview image skipped ({err}); sent text draft"),
                     );
                 }
-            },
+            }
             Ok(None) => {}
             Err(err) => {
                 self.push_toast(
@@ -370,12 +367,6 @@ impl AppState {
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
         self.pending_focus_terminal = true;
-        let msg = if staged_image {
-            "Sent preview selection with image to agent terminal"
-        } else {
-            "Sent preview selection to agent terminal"
-        };
-        self.push_info_toast(msg);
     }
 
     pub(crate) fn send_preview_errors_to_terminal(&mut self) {
@@ -410,7 +401,6 @@ impl AppState {
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
         self.pending_focus_terminal = true;
-        self.push_info_toast("Sent preview errors to agent terminal");
     }
 
     pub(crate) fn poll_bg_preview_rpc(&mut self) -> bool {
@@ -588,13 +578,10 @@ impl AppState {
             let _ = self.sync_preview_pixels();
             if is_handoff && let Some(pid) = resp.preview_id.clone() {
                 self.pending_cli_handoffs
-                    .entry(pid.clone())
+                    .entry(pid)
                     .or_default()
                     .push((handoff_request_id, reply_tx));
-                self.push_preview_handoff_toast(
-                    pid,
-                    "Web Preview awaits your handoff decision (Continue / Cancel)",
-                );
+                self.sync_attention_and_notifications();
                 return;
             }
             let msg = resp
