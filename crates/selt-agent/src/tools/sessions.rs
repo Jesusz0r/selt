@@ -1576,6 +1576,21 @@ fn run_sessions_board_post(
         0
     };
 
+    let kind = match input
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(k) if matches!(k, "contract" | "decision" | "status" | "blocker") => Some(k),
+        Some(k) => {
+            return ToolExecResult::refused(format!(
+                "error: invalid kind '{k}' (expected contract, decision, status, or blocker)"
+            ));
+        }
+        None => None,
+    };
+
     let Some(target) = cli_target else {
         return ToolExecResult::err(
             "error: sessions board_post requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
@@ -1592,17 +1607,7 @@ fn run_sessions_board_post(
         if let Some(t) = topic {
             obj.insert("topic".into(), json!(t));
         }
-        if let Some(k) = input
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !matches!(k, "contract" | "decision" | "status" | "blocker") {
-                return ToolExecResult::refused(format!(
-                    "error: invalid kind '{k}' (expected contract, decision, status, or blocker)"
-                ));
-            }
+        if let Some(k) = kind {
             obj.insert("kind".into(), json!(k));
         }
         if let Some(rev) = input.get("expected_revision").and_then(Value::as_u64) {
