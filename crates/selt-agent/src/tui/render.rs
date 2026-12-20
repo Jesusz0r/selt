@@ -96,10 +96,12 @@ impl TranscriptRenderCache {
         }
         let mut total = 0usize;
         let mut prev_visible_kind: Option<u8> = None;
+        let mut prev_visible_expanded = false;
         for (idx, entry) in entries.iter().enumerate() {
             let kind = entry_kind_code(entry);
             let visible = entry_is_visible(entry, thinking_visible);
-            let leading_gap = visible && needs_leading_gap(prev_visible_kind, kind);
+            let leading_gap =
+                visible && needs_leading_gap(prev_visible_kind, prev_visible_expanded, kind);
             let key = entry_cache_key(entry, leading_gap);
             let hit = self.entries.get(idx).is_some_and(|c| c.key == key);
             if !hit {
@@ -116,10 +118,25 @@ impl TranscriptRenderCache {
             }
             if visible {
                 prev_visible_kind = Some(kind);
+                prev_visible_expanded = entry_is_expanded(entry);
             }
             total += self.entries[idx].lines.len();
         }
         total
+    }
+
+    pub(crate) fn entry_line_span(&self, entry_idx: usize) -> Option<(usize, usize, usize)> {
+        let cached = self.entries.get(entry_idx)?;
+        if cached.lines.is_empty() {
+            return None;
+        }
+        let start_line: usize = self.entries[..entry_idx]
+            .iter()
+            .map(|c| c.lines.len())
+            .sum();
+        let header_line = start_line + usize::from(cached.key.leading_gap);
+        let end_line = start_line + cached.lines.len();
+        Some((start_line, header_line, end_line))
     }
 
     fn collect_range(&self, start: usize, end: usize) -> Vec<String> {
@@ -191,16 +208,28 @@ fn entry_kind_code(entry: &TranscriptEntry) -> u8 {
 
 fn entry_is_visible(entry: &TranscriptEntry, thinking_visible: bool) -> bool {
     match entry {
-        TranscriptEntry::Thinking { .. } => thinking_visible,
+        TranscriptEntry::Thinking { text, .. } => thinking_visible && !text.is_empty(),
         TranscriptEntry::Assistant { text } => !text.is_empty(),
         _ => true,
     }
 }
 
-fn needs_leading_gap(prev_kind: Option<u8>, curr_kind: u8) -> bool {
+fn entry_is_expanded(entry: &TranscriptEntry) -> bool {
+    match entry {
+        TranscriptEntry::Thinking { expanded, .. } | TranscriptEntry::Tool { expanded, .. } => {
+            *expanded
+        }
+        _ => false,
+    }
+}
+
+fn needs_leading_gap(prev_kind: Option<u8>, prev_expanded: bool, curr_kind: u8) -> bool {
     let Some(prev) = prev_kind else {
         return false;
     };
+    if prev_expanded && matches!(prev, 1 | 2) {
+        return true;
+    }
     matches!(
         (prev, curr_kind),
         (_, 0) | (0, _) | (1 | 2, 3) | (3, 1 | 2 | 4)
@@ -786,7 +815,7 @@ fn render_single_entry(
             expanded,
             ..
         } => {
-            if !thinking_visible {
+            if !thinking_visible || text.is_empty() {
                 return lines;
             }
             if leading_gap {

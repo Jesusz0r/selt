@@ -430,7 +430,15 @@ impl TuiApp {
     pub fn apply_engine_event(&mut self, ev: &EngineEvent) {
         match ev {
             EngineEvent::ThinkingDelta(delta) => {
-                if let Some(TranscriptEntry::Thinking { text, .. }) = self.entries.last_mut() {
+                if delta.is_empty() {
+                    return;
+                }
+                if let Some(TranscriptEntry::Thinking {
+                    text,
+                    streaming: true,
+                    ..
+                }) = self.entries.last_mut()
+                {
                     text.push_str(delta);
                 } else {
                     let entry_id = self.alloc_entry_id();
@@ -444,6 +452,9 @@ impl TuiApp {
                 }
             }
             EngineEvent::TextDelta(delta) => {
+                if delta.is_empty() {
+                    return;
+                }
                 self.collapse_streaming_thinking();
                 if let Some(TranscriptEntry::Assistant { text }) = self.entries.last_mut() {
                     text.push_str(delta);

@@ -1261,3 +1261,168 @@ fn file_picker_quotes_special_paths_and_preserves_mid_line_cursor() {
     assert_eq!(app.composer, "(@'docs/foo@bar.txt' )");
     assert_eq!(app.cursor_chars, "(@'docs/foo@bar.txt' ".chars().count());
 }
+
+#[test]
+fn empty_deltas_do_not_fragment_thinking_and_collapsed_thinking_starts_new_block() {
+    let dir = TempDir::new("thinking-empty-deltas");
+    let mut app = demo_app(dir.path().to_path_buf());
+    app.apply_engine_event(&EngineEvent::ThinkingDelta(String::new()));
+    assert!(app.entries.is_empty());
+
+    app.apply_engine_event(&EngineEvent::ThinkingDelta("Let's ".into()));
+    app.apply_engine_event(&EngineEvent::TextDelta(String::new()));
+    app.apply_engine_event(&EngineEvent::ThinkingDelta("inspect.".into()));
+    assert_eq!(app.entries.len(), 1);
+    assert!(matches!(
+        &app.entries[0],
+        TranscriptEntry::Thinking {
+            text,
+            streaming: true,
+            expanded: true,
+            ..
+        } if text == "Let's inspect."
+    ));
+
+    // Once collapsed, a subsequent ThinkingDelta starts a fresh thinking block.
+    app.collapse_streaming_thinking();
+    app.apply_engine_event(&EngineEvent::ThinkingDelta("Next thought.".into()));
+    assert_eq!(app.entries.len(), 2);
+    assert!(matches!(
+        &app.entries[1],
+        TranscriptEntry::Thinking {
+            text,
+            streaming: true,
+            expanded: true,
+            ..
+        } if text == "Next thought."
+    ));
+}
+
+#[test]
+fn expanding_thinking_above_tools_keeps_header_visible_and_adds_separator_gap() {
+    let dir = TempDir::new("thinking-expand-anchor");
+    let mut app = demo_app(dir.path().to_path_buf());
+    let long_thought = (1..=12)
+        .map(|i| format!("Thought line {i}: inspecting module details carefully."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.push_user("Inspect repo");
+    app.apply_engine_event(&EngineEvent::ThinkingDelta(long_thought));
+    let thinking_id = match &app.entries[1] {
+        TranscriptEntry::Thinking { entry_id, .. } => *entry_id,
+        other => panic!("expected Thinking entry, got {other:?}"),
+    };
+    for i in 0..8 {
+        app.apply_engine_event(&EngineEvent::ToolStart {
+            call_id: format!("c{i}"),
+            name: "read_file".into(),
+            path: Some(format!("src/file_{i}.rs")),
+        });
+        app.apply_engine_event(&EngineEvent::ToolEnd {
+            call_id: format!("c{i}"),
+            name: "read_file".into(),
+            ok: true,
+            entry_id: i + 1,
+            output: "ok".into(),
+        });
+    }
+
+    // First render while following bottom establishes viewport dimensions.
+    let before = render_frame(&app, 80, 16);
+    assert!(before.contains("▸ thinking ("));
+    assert!(app.follow.get());
+
+    // Expand thinking above tool calls: header & body stay visible, follow detaches,
+    // and there is a blank separator line before the following tool card.
+    assert!(app.toggle_fold_by_id(&format!("selt-transcript://{thinking_id}")));
+    assert!(!app.follow.get());
+    let after = render_frame(&app, 80, 16);
+    let plain = selt_agent::tui::selection::strip_ansi(&after);
+    assert!(
+        plain.contains("▾ thinking ("),
+        "expanded thinking header scrolled off viewport: {plain:?}"
+    );
+    assert!(plain.contains("Thought line 1:"));
+
+    // Unknown numeric ID does not toggle an unrelated entry.
+    let before_expanded = app
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                TranscriptEntry::Thinking { expanded: true, .. }
+                    | TranscriptEntry::Tool { expanded: true, .. }
+            )
+        })
+        .count();
+    assert!(!app.toggle_fold_by_id("selt-transcript://999999"));
+    let after_expanded = app
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                TranscriptEntry::Thinking { expanded: true, .. }
+                    | TranscriptEntry::Tool { expanded: true, .. }
+            )
+        })
+        .count();
+    assert_eq!(before_expanded, after_expanded);
+
+    // Check rendered lines directly for a blank separator line between expanded thinking and first tool.
+    let full = render_frame(&app, 80, 40);
+    let lines: Vec<String> = full
+        .lines()
+        .map(selt_agent::tui::selection::strip_ansi)
+        .collect();
+    let last_thought_idx = lines
+        .iter()
+        .position(|l| l.contains("Thought line 12:"))
+        .expect("thought line 12 present");
+    let first_tool_idx = lines
+        .iter()
+        .position(|l| l.contains("read_file src/file_0.rs"))
+        .expect("first tool present");
+    assert_eq!(
+        first_tool_idx,
+        last_thought_idx + 2,
+        "expected blank separator line between expanded thinking and tool"
+    );
+    assert_eq!(lines[last_thought_idx + 1].trim(), "");
+}
+
+#[test]
+fn resume_skips_empty_thinking_and_coalesces_adjacent_fragmented_thinking_blocks() {
+    let dir = TempDir::new("thinking-resume-coalesce");
+    let bundle = SessionBundle::new(dir.path().join("sess"));
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 1,
+            message: ReplayMessage {
+                role: MessageRole::Assistant,
+                content: ReplayContent::Blocks(vec![
+                    serde_json::json!({ "type": "thinking", "thinking": "", "signature": "sig_only" }),
+                    serde_json::json!({ "type": "thinking", "thinking": "Let's " }),
+                    serde_json::json!({ "type": "thinking", "thinking": "check " }),
+                    serde_json::json!({ "type": "thinking", "thinking": "files." }),
+                    serde_json::json!({ "type": "text", "text": "All set." }),
+                ]),
+                sseq: 1,
+                tokens: None,
+            },
+        })
+        .unwrap();
+
+    let mut app = demo_app(dir.path().to_path_buf());
+    apply_resume_session(&mut app, &bundle, 0);
+    let thinking_entries: Vec<&str> = app
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            TranscriptEntry::Thinking { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinking_entries, vec!["Let's check files."]);
+}

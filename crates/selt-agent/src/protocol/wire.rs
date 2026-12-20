@@ -94,6 +94,7 @@ pub struct StreamAccumulator {
     pub(super) google_seen_calls: BTreeSet<String>,
     pub(super) google_last_thought: String,
     pub(super) google_candidates_tokens: Option<u64>,
+    pub(super) responses_saw_summary_delta: bool,
     pub(super) stop_reason: StopReason,
     pub(super) usage: ResponseUsage,
     pub(super) saw_terminal: bool,
@@ -108,6 +109,7 @@ impl StreamAccumulator {
             google_seen_calls: BTreeSet::new(),
             google_last_thought: String::new(),
             google_candidates_tokens: None,
+            responses_saw_summary_delta: false,
             stop_reason: StopReason::EndTurn,
             usage: ResponseUsage::default(),
             saw_terminal: false,
@@ -174,19 +176,25 @@ impl StreamAccumulator {
                     });
                 }
                 self.blocks[idx] = match cb_type {
-                    "thinking" => PartialBlock::Thinking {
-                        text: cb
+                    "thinking" => {
+                        let initial_thinking = cb
                             .get("thinking")
                             .and_then(Value::as_str)
                             .unwrap_or("")
-                            .to_string(),
-                        signature: cb
-                            .get("signature")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string),
-                        reasoning_id: None,
-                    },
+                            .to_string();
+                        if !initial_thinking.is_empty() {
+                            on_delta(StreamDelta::Thinking(initial_thinking.clone()));
+                        }
+                        PartialBlock::Thinking {
+                            text: initial_thinking,
+                            signature: cb
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                            reasoning_id: None,
+                        }
+                    }
                     "tool_use" => {
                         let id = cb
                             .get("id")
@@ -217,18 +225,24 @@ impl StreamAccumulator {
                             raw_input_json: String::new(),
                         }
                     }
-                    _ => PartialBlock::Text {
-                        text: cb
+                    _ => {
+                        let initial_text = cb
                             .get("text")
                             .and_then(Value::as_str)
                             .unwrap_or("")
-                            .to_string(),
-                        citations: cb
-                            .get("citations")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default(),
-                    },
+                            .to_string();
+                        if !initial_text.is_empty() {
+                            on_delta(StreamDelta::Text(initial_text.clone()));
+                        }
+                        PartialBlock::Text {
+                            text: initial_text,
+                            citations: cb
+                                .get("citations")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default(),
+                        }
+                    }
                 };
             }
             "content_block_delta" => {
@@ -238,7 +252,11 @@ impl StreamAccumulator {
                 if let Some(block) = self.blocks.get_mut(idx) {
                     match (block, d_type) {
                         (PartialBlock::Text { text, .. }, "text_delta") => {
-                            if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                            if let Some(t) = delta
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
                                 text.push_str(t);
                                 on_delta(StreamDelta::Text(t.to_string()));
                             }
@@ -249,7 +267,11 @@ impl StreamAccumulator {
                             }
                         }
                         (PartialBlock::Thinking { text, .. }, "thinking_delta") => {
-                            if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                            if let Some(t) = delta
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
                                 text.push_str(t);
                                 on_delta(StreamDelta::Thinking(t.to_string()));
                             }
@@ -346,7 +368,11 @@ impl StreamAccumulator {
         }
     }
 
-    fn capture_responses_reasoning_item(&mut self, item: &Value) {
+    fn capture_responses_reasoning_item(
+        &mut self,
+        item: &Value,
+        on_delta: &mut dyn FnMut(StreamDelta),
+    ) {
         let encrypted = item
             .get("encrypted_content")
             .and_then(Value::as_str)
@@ -378,7 +404,8 @@ impl StreamAccumulator {
             && signature.is_none()
         {
             if text.is_empty() && !summary.is_empty() {
-                *text = summary;
+                *text = summary.clone();
+                on_delta(StreamDelta::Thinking(summary));
             }
             if encrypted.is_some() {
                 *signature = encrypted;
@@ -387,6 +414,14 @@ impl StreamAccumulator {
                 *reasoning_id = id;
             }
             return;
+        }
+        let already_present = !summary.is_empty()
+            && self
+                .blocks
+                .iter()
+                .any(|b| matches!(b, PartialBlock::Thinking { text, .. } if text == &summary));
+        if !summary.is_empty() && !already_present {
+            on_delta(StreamDelta::Thinking(summary.clone()));
         }
         self.blocks.push(PartialBlock::Thinking {
             text: summary,
@@ -525,35 +560,65 @@ impl StreamAccumulator {
                 });
             }
             "response.output_text.delta" => {
-                if let Some(t) = payload.get("delta").and_then(Value::as_str) {
+                if let Some(t) = payload
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     self.append_text(t);
                     on_delta(StreamDelta::Text(t.to_string()));
                 }
             }
+            "response.reasoning_summary_part.added" => {
+                self.responses_saw_summary_delta = false;
+                if payload
+                    .get("summary_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+                    && matches!(
+                        self.blocks.last(),
+                        Some(PartialBlock::Thinking { text, .. })
+                            if !text.is_empty() && !text.ends_with('\n')
+                    )
+                {
+                    self.append_thinking("\n\n");
+                    on_delta(StreamDelta::Thinking("\n\n".to_string()));
+                }
+            }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(t) = payload.get("delta").and_then(Value::as_str) {
+                if let Some(t) = payload
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.responses_saw_summary_delta = true;
                     self.append_thinking(t);
                     on_delta(StreamDelta::Thinking(t.to_string()));
                 }
             }
             "response.reasoning_summary_part.done" => {
-                if let Some(t) = payload
-                    .pointer("/part/text")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    && !matches!(
-                        self.blocks.last(),
-                        Some(PartialBlock::Thinking { text, .. }) if !text.is_empty()
-                    )
+                if !self.responses_saw_summary_delta
+                    && let Some(t) = payload
+                        .pointer("/part/text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                 {
                     self.append_thinking(t);
                     on_delta(StreamDelta::Thinking(t.to_string()));
                 }
+                self.responses_saw_summary_delta = false;
             }
             "response.output_item.added" => {
                 let item = payload.get("item").unwrap_or(&Value::Null);
-                if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    self.capture_responses_function_call(item, false, on_delta);
+                match item.get("type").and_then(Value::as_str) {
+                    Some("function_call") => {
+                        self.capture_responses_function_call(item, false, on_delta);
+                    }
+                    Some("reasoning") => {
+                        self.responses_saw_summary_delta = false;
+                    }
+                    _ => {}
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -591,7 +656,7 @@ impl StreamAccumulator {
                     Some("function_call") => {
                         self.capture_responses_function_call(item, true, on_delta)
                     }
-                    Some("reasoning") => self.capture_responses_reasoning_item(item),
+                    Some("reasoning") => self.capture_responses_reasoning_item(item, on_delta),
                     _ => {}
                 }
             }
@@ -627,7 +692,7 @@ impl StreamAccumulator {
                                     )
                                 }) =>
                             {
-                                self.capture_responses_reasoning_item(item);
+                                self.capture_responses_reasoning_item(item, on_delta);
                             }
                             _ => {}
                         }
@@ -647,6 +712,9 @@ impl StreamAccumulator {
     }
 
     pub(super) fn append_text(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
         if let Some(PartialBlock::Text { text, .. }) = self.blocks.last_mut() {
             text.push_str(chunk);
         } else {
@@ -658,6 +726,27 @@ impl StreamAccumulator {
     }
 
     pub(super) fn append_thinking(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.protocol == ProviderProtocol::OpenAiCompletions
+            && let Some(PartialBlock::Thinking {
+                text,
+                signature: None,
+                ..
+            }) = self.blocks.iter_mut().rev().find(|b| {
+                !matches!(
+                    b,
+                    PartialBlock::ToolUse {
+                        completions_index: Some(_),
+                        ..
+                    }
+                )
+            })
+        {
+            text.push_str(chunk);
+            return;
+        }
         if let Some(PartialBlock::Thinking { text, .. }) = self.blocks.last_mut() {
             text.push_str(chunk);
         } else {
@@ -996,5 +1085,108 @@ mod tests {
         assert_eq!(goog.usage.total_input_tokens(), Some(1000));
         assert_eq!(goog.usage.reasoning_tokens, Some(50));
         assert_eq!(goog.usage.output_tokens, 80);
+    }
+
+    #[test]
+    fn completions_empty_content_and_reasoning_deltas_do_not_fragment_thinking() {
+        let mut acc = StreamAccumulator::new(ProviderProtocol::OpenAiCompletions);
+        let mut deltas = Vec::new();
+        for data in [
+            r#"{"choices":[{"delta":{"reasoning_content":"Let's ","content":""}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"check ","content":""}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"files.","content":""}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"","tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"","content":"Done"},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: data.to_string(),
+                },
+                &mut |d| deltas.push(d),
+            )
+            .unwrap();
+        }
+        assert!(
+            !deltas.iter().any(
+                |d| matches!(d, StreamDelta::Text(s) | StreamDelta::Thinking(s) if s.is_empty())
+            )
+        );
+        let resp = acc.finish_checked(false).unwrap();
+        assert_eq!(resp.blocks.len(), 3);
+        assert_eq!(resp.blocks[0]["type"], "thinking");
+        assert_eq!(resp.blocks[0]["thinking"], "Let's check files.");
+        assert_eq!(resp.blocks[1]["type"], "text");
+        assert_eq!(resp.blocks[1]["text"], "Done");
+        assert_eq!(resp.blocks[2]["type"], "tool_use");
+        assert_eq!(resp.blocks[2]["id"], "call_1");
+    }
+
+    #[test]
+    fn responses_multi_part_reasoning_summary_separates_parts_and_handles_done_only() {
+        let mut acc = StreamAccumulator::new(ProviderProtocol::OpenAiResponses);
+        let mut deltas = Vec::new();
+        for data in [
+            r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_1"}}"#,
+            r#"{"type":"response.reasoning_summary_part.added","summary_index":0,"part":{"type":"summary_text","text":""}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"First part."}"#,
+            r#"{"type":"response.reasoning_summary_part.done","summary_index":0,"part":{"type":"summary_text","text":"First part."}}"#,
+            r#"{"type":"response.reasoning_summary_part.added","summary_index":1,"part":{"type":"summary_text","text":""}}"#,
+            r#"{"type":"response.reasoning_summary_part.done","summary_index":1,"part":{"type":"summary_text","text":"Second part."}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","encrypted_content":"enc_1","summary":[{"type":"summary_text","text":"First part."},{"type":"summary_text","text":"Second part."}]}}"#,
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        ] {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: data.to_string(),
+                },
+                &mut |d| deltas.push(d),
+            )
+            .unwrap();
+        }
+        let streamed_thinking: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Thinking(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed_thinking, "First part.\n\nSecond part.");
+        let resp = acc.finish_checked(false).unwrap();
+        assert_eq!(resp.blocks.len(), 1);
+        assert_eq!(resp.blocks[0]["type"], "thinking");
+        assert_eq!(resp.blocks[0]["thinking"], "First part.\n\nSecond part.");
+        assert_eq!(resp.blocks[0]["signature"], "enc_1");
+        assert_eq!(resp.blocks[0]["reasoning_id"], "rs_1");
+    }
+
+    #[test]
+    fn google_empty_text_part_does_not_split_thinking() {
+        let mut acc = StreamAccumulator::new(ProviderProtocol::GoogleGenerate);
+        let mut deltas = Vec::new();
+        for data in [
+            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"part1"}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":""}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":" part2"}]},"finishReason":"STOP"}]}"#,
+        ] {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: data.to_string(),
+                },
+                &mut |d| deltas.push(d),
+            )
+            .unwrap();
+        }
+        assert!(
+            !deltas
+                .iter()
+                .any(|d| matches!(d, StreamDelta::Text(s) if s.is_empty()))
+        );
+        let resp = acc.finish_checked(false).unwrap();
+        assert_eq!(resp.blocks.len(), 1);
+        assert_eq!(resp.blocks[0]["type"], "thinking");
+        assert_eq!(resp.blocks[0]["thinking"], "part1 part2");
     }
 }

@@ -369,28 +369,49 @@ fn push_replay_message_entries(
         }
         (MessageRole::Assistant, ReplayContent::Blocks(blocks)) => {
             let mut text_parts = Vec::new();
+            let mut prev_block_was_thinking = false;
             for b in blocks {
                 match b.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         if let Some(t) = b.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
                             && !t.trim_start().starts_with("[meter] ")
                         {
                             text_parts.push(t.to_string());
+                            prev_block_was_thinking = false;
                         }
                     }
                     Some("thinking") => {
-                        if let Some(t) = b.get("thinking").and_then(Value::as_str) {
-                            let entry_id = app.alloc_entry_id();
-                            app.entries.push(TranscriptEntry::Thinking {
-                                entry_id,
-                                text: t.to_string(),
-                                expanded: false,
-                                manual_override: false,
-                                streaming: false,
-                            });
+                        if let Some(t) = b.get("thinking").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            let has_signature = b
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty());
+                            if prev_block_was_thinking
+                                && let Some(TranscriptEntry::Thinking { text, .. }) =
+                                    app.entries.last_mut()
+                            {
+                                if has_signature && !text.is_empty() && !text.ends_with('\n') {
+                                    text.push_str("\n\n");
+                                }
+                                text.push_str(t);
+                            } else {
+                                let entry_id = app.alloc_entry_id();
+                                app.entries.push(TranscriptEntry::Thinking {
+                                    entry_id,
+                                    text: t.to_string(),
+                                    expanded: false,
+                                    manual_override: false,
+                                    streaming: false,
+                                });
+                            }
+                            prev_block_was_thinking = true;
                         }
                     }
                     Some("tool_use") => {
+                        prev_block_was_thinking = false;
                         let call_id = b.get("id").and_then(Value::as_str).map(ToString::to_string);
                         let name = b
                             .get("name")

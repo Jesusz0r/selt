@@ -70,14 +70,29 @@ impl StreamAccumulator {
             if let Some(delta) = c0.get("delta") {
                 if let Some(r) = delta
                     .get("reasoning_content")
-                    .or_else(|| delta.get("reasoning"))
-                    .or_else(|| delta.get("reasoning_text"))
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        delta
+                            .get("reasoning")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        delta
+                            .get("reasoning_text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
                 {
                     self.append_thinking(r);
                     on_delta(StreamDelta::Thinking(r.to_string()));
                 }
-                if let Some(t) = delta.get("content").and_then(Value::as_str) {
+                if let Some(t) = delta
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     self.append_text(t);
                     on_delta(StreamDelta::Text(t.to_string()));
                 }
@@ -235,7 +250,11 @@ impl StreamAccumulator {
                             });
                         }
                     }
-                } else if let Some(t) = part.get("text").and_then(Value::as_str) {
+                } else if let Some(t) = part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     self.append_text(t);
                     on_delta(StreamDelta::Text(t.to_string()));
                 } else if let Some(fc) = part.get("functionCall") {

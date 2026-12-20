@@ -63,62 +63,107 @@ impl TuiApp {
         }
     }
 
+    fn toggle_fold_at_index(&mut self, target_idx: usize) -> bool {
+        let mut vp = self.transcript_viewport.get();
+        let was_following = self.follow.get();
+        let old_start = vp.start;
+        let old_header_line = if vp.width > 0 && vp.height > 0 {
+            let mut cache = self.render_cache.borrow_mut();
+            cache.sync(&self.entries, vp.width, self.thinking_visible);
+            cache.entry_line_span(target_idx).map(|(_, h, _)| h)
+        } else {
+            None
+        };
+
+        let now_expanded = match self.entries.get_mut(target_idx) {
+            Some(TranscriptEntry::Thinking {
+                expanded,
+                manual_override,
+                ..
+            }) => {
+                *expanded = !*expanded;
+                *manual_override = true;
+                *expanded
+            }
+            Some(TranscriptEntry::Tool { expanded, .. }) => {
+                *expanded = !*expanded;
+                *expanded
+            }
+            _ => return false,
+        };
+        self.transcript_selection = None;
+
+        if vp.width > 0 && vp.height > 0 {
+            let (new_total, new_span) = {
+                let mut cache = self.render_cache.borrow_mut();
+                let total = cache.sync(&self.entries, vp.width, self.thinking_visible);
+                (total, cache.entry_line_span(target_idx))
+            };
+            let new_max_top = new_total.saturating_sub(vp.height);
+            if now_expanded {
+                if let Some((_, header_line, end_line)) = new_span {
+                    if was_following && header_line >= new_max_top {
+                        self.follow.set(true);
+                        self.scroll_top.set(new_max_top);
+                        vp.start = new_max_top;
+                    } else {
+                        let rel_row = old_header_line.and_then(|h| h.checked_sub(old_start));
+                        let base_start = if was_following {
+                            header_line.saturating_sub(rel_row.unwrap_or(0))
+                        } else {
+                            old_start
+                        };
+                        let want_end = end_line.min(header_line.saturating_add(vp.height));
+                        let min_start_for_body = want_end.saturating_sub(vp.height);
+                        let desired = base_start
+                            .max(min_start_for_body)
+                            .min(header_line)
+                            .min(new_max_top);
+                        self.follow.set(desired >= new_max_top);
+                        self.scroll_top.set(desired);
+                        vp.start = desired;
+                    }
+                }
+            } else if was_following {
+                self.scroll_top.set(new_max_top);
+                vp.start = new_max_top;
+            } else {
+                let desired = old_start.min(new_max_top);
+                self.follow.set(desired >= new_max_top);
+                self.scroll_top.set(desired);
+                vp.start = desired;
+            }
+            vp.total = new_total;
+            self.transcript_viewport.set(vp);
+        }
+        true
+    }
+
     /// Fold/unfold the most recent thinking or tool entry in the transcript.
     pub fn toggle_latest_foldable(&mut self) -> bool {
-        for entry in self.entries.iter_mut().rev() {
-            match entry {
-                TranscriptEntry::Thinking {
-                    expanded,
-                    manual_override,
-                    ..
-                } => {
-                    *expanded = !*expanded;
-                    *manual_override = true;
-                    self.transcript_selection = None;
-                    return true;
-                }
-                TranscriptEntry::Tool { expanded, .. } => {
-                    *expanded = !*expanded;
-                    self.transcript_selection = None;
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        false
+        let target_idx = self.entries.iter().rposition(|entry| match entry {
+            TranscriptEntry::Thinking { text, .. } => !text.is_empty(),
+            TranscriptEntry::Tool { .. } => true,
+            _ => false,
+        });
+        target_idx.is_some_and(|idx| self.toggle_fold_at_index(idx))
     }
 
     /// Toggle the exact foldable thinking/tool entry identified by an OSC 8
-    /// `selt-transcript://<id>` link, falling back to the latest foldable entry.
+    /// `selt-transcript://<id>` link, falling back to the latest foldable entry
+    /// only when no numeric entry ID is provided.
     pub fn toggle_fold_by_id(&mut self, raw_id: &str) -> bool {
         let cleaned = raw_id
             .trim()
             .strip_prefix("selt-transcript://")
             .unwrap_or(raw_id.trim());
         if let Ok(target_id) = cleaned.parse::<u64>() {
-            for entry in self.entries.iter_mut().rev() {
-                match entry {
-                    TranscriptEntry::Thinking {
-                        entry_id,
-                        expanded,
-                        manual_override,
-                        ..
-                    } if *entry_id == target_id => {
-                        *expanded = !*expanded;
-                        *manual_override = true;
-                        self.transcript_selection = None;
-                        return true;
-                    }
-                    TranscriptEntry::Tool {
-                        entry_id, expanded, ..
-                    } if *entry_id == target_id => {
-                        *expanded = !*expanded;
-                        self.transcript_selection = None;
-                        return true;
-                    }
-                    _ => {}
-                }
-            }
+            let target_idx = self.entries.iter().rposition(|entry| match entry {
+                TranscriptEntry::Thinking { entry_id, .. }
+                | TranscriptEntry::Tool { entry_id, .. } => *entry_id == target_id,
+                _ => false,
+            });
+            return target_idx.is_some_and(|idx| self.toggle_fold_at_index(idx));
         }
         self.toggle_latest_foldable()
     }
