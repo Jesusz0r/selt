@@ -450,6 +450,15 @@ impl AppState {
         let mut notified_parent = false;
         if let Some(tab) = self.terminals.tabs.get(idx) {
             let tid = tab.id.clone();
+            let closed_sid = match &tab.kind {
+                selt_terminal::state::TerminalTabKind::Agent { session_id, .. } => {
+                    session_id.clone()
+                }
+                selt_terminal::state::TerminalTabKind::ExternalCli { session_id, .. } => {
+                    session_id.clone()
+                }
+                selt_terminal::state::TerminalTabKind::Shell { .. } => None,
+            };
             let claim_info = match &tab.kind {
                 selt_terminal::state::TerminalTabKind::Agent {
                     session_id: Some(sid),
@@ -467,10 +476,20 @@ impl AppState {
                 srv.revoke(&tid);
             }
             notified_parent = self.notify_handoff_parent_if_armed(&tid, "closed");
-            self.plan_board_ui.dismissed_board_session_ids.remove(&tid);
+            self.plan_board_ui.expanded_session_file_ids.remove(&tid);
             self.plan_board_ui
                 .board_sessions
                 .retain(|s| s.terminal_id != tid);
+            self.remove_session_peer_exchanges(&tid);
+            if let Some(ref proj_key) = closed_proj_key {
+                self.remove_session_board_notes(proj_key, &tid, closed_sid.as_deref());
+            }
+            self.plan_board_ui
+                .pending_approvals
+                .retain(|r| r.parent_terminal_id != tid);
+            self.plan_board_ui
+                .pending_async_subagent_wakeups
+                .retain(|(ptid, _, _)| ptid != &tid);
             let worker_prefix = format!("{tid}:");
             let removed_wids: Vec<String> = self
                 .plan_board_ui
@@ -499,13 +518,11 @@ impl AppState {
             }
             for task in &mut self.plan_board_ui.tasks {
                 if task.owner_terminal_id.as_deref() == Some(tid.as_str()) {
+                    task.owner_terminal_id = None;
+                    task.owner_session_id = None;
                     if task.state == selt_runtime::plan_board::PlanTaskState::Active {
                         task.state = selt_runtime::plan_board::PlanTaskState::Pending;
-                        task.owner_terminal_id = None;
-                        task.owner_session_id = None;
                         task.blocked_reason = None;
-                    } else if task.state == selt_runtime::plan_board::PlanTaskState::Review {
-                        task.owner_terminal_id = None;
                     }
                 }
                 if task.reviewer_terminal_id.as_deref() == Some(tid.as_str()) {
@@ -531,6 +548,21 @@ impl AppState {
             self.verify.remove_terminal(&tid);
             if self.review_ui.terminal_id.as_deref() == Some(tid.as_str()) {
                 self.close_review_pane();
+            }
+            if let Some(inbox_dir) = self
+                .terminals
+                .events_dir()
+                .and_then(|dir| selt_shared::session_inbox::session_inbox_dir(dir, &tid))
+            {
+                if self.bg_wake.is_some() {
+                    let _ = std::thread::Builder::new()
+                        .name("selt-inbox-cleanup".to_string())
+                        .spawn(move || {
+                            let _ = std::fs::remove_dir_all(inbox_dir);
+                        });
+                } else {
+                    let _ = std::fs::remove_dir_all(inbox_dir);
+                }
             }
         }
         self.terminals.close_tab(idx);
@@ -1004,7 +1036,7 @@ impl AppState {
         let settings_tab = self.settings_tab;
         let mcp_sub = self.mcp_ui.sub_tab;
         let mcp_stdio = self.mcp_ui.custom_stdio;
-        let modal_inputs: [(bool, &mut TextEdit); 29] = [
+        let modal_inputs: [(bool, &mut TextEdit); 30] = [
             (self.palette.open, &mut self.palette.query),
             (explorer_open, &mut self.explorer_filter),
             (

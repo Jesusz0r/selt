@@ -1683,9 +1683,10 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     assert_eq!(entry.paths, vec!["src/api.rs".to_string()]);
     assert_eq!(entry.status, BoardSessionStatus::Done);
 
-    // Clear done hides finished worker from the board WITHOUT closing its terminal tab.
+    // Clear done closes the finished worker tab while keeping the still-working sibling open.
     state.clear_finished_board_sessions();
-    assert!(state.terminals.tabs.iter().any(|t| t.id == tid));
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == tid));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == tid2));
     assert!(
         !state
             .plan_board_ui
@@ -1724,7 +1725,7 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
             .any(|s| s.terminal_id == tid2 && s.status == BoardSessionStatus::Done)
     );
 
-    // Clear done clears and hides tid2 while keeping both terminal tabs open.
+    // Clear done clears and closes tid2 as well.
     state.clear_finished_board_sessions();
     assert!(state.plan_board_ui.board_sessions.is_empty());
     assert!(
@@ -1732,8 +1733,8 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
             .visible_plan_board_sessions_for_project(&active_proj)
             .is_empty()
     );
-    assert!(state.terminals.tabs.iter().any(|t| t.id == tid));
-    assert!(state.terminals.tabs.iter().any(|t| t.id == tid2));
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == tid));
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == tid2));
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
@@ -4000,12 +4001,12 @@ fn collab_auto_cleanup_clears_agent_notes_preserving_human_notes_and_sessions() 
 }
 
 #[test]
-fn clear_done_button_hides_finished_sessions_without_closing_tabs_and_reappears_on_agent_start() {
-    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+fn clear_done_button_closes_finished_tabs_and_cleans_session_artifacts() {
+    use selt_runtime::plan_board::{BoardNote, BoardSessionEntry, BoardSessionStatus};
     use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 
-    let data_dir = temp_dir("clear-done-hide-data");
-    let proj_dir = temp_dir("clear-done-hide-proj");
+    let data_dir = temp_dir("clear-done-close-data");
+    let proj_dir = temp_dir("clear-done-close-proj");
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.open_project_dir(&proj_dir).unwrap();
     let proj_key = state.active_project_key();
@@ -4046,30 +4047,78 @@ fn clear_done_button_hides_finished_sessions_without_closing_tabs_and_reappears_
         });
     }
 
-    // First click hides finished sessions (t_main, t_done1) without closing any terminal tabs.
+    // Seed notes (one from t_done1, one from t_work, one human) and peer messages.
+    state.plan_board_ui.board_notes.push(BoardNote {
+        id: "note-done".into(),
+        project_key: proj_key.clone(),
+        topic: "done-topic".into(),
+        kind: None,
+        revision: 1,
+        body: "from done1".into(),
+        author_terminal_id: Some(t_done1.clone()),
+        author_session_id: Some(format!("sess-{t_done1}")),
+        author_title: Some("Done 1".into()),
+        updated_at_ms: 1,
+    });
+    state.plan_board_ui.board_notes.push(BoardNote {
+        id: "note-work".into(),
+        project_key: proj_key.clone(),
+        topic: "work-topic".into(),
+        kind: None,
+        revision: 1,
+        body: "from work".into(),
+        author_terminal_id: Some(t_work.clone()),
+        author_session_id: Some(format!("sess-{t_work}")),
+        author_title: Some("Working".into()),
+        updated_at_ms: 1,
+    });
+    state.plan_board_ui.board_notes.push(BoardNote {
+        id: "note-human".into(),
+        project_key: proj_key.clone(),
+        topic: "human-topic".into(),
+        kind: None,
+        revision: 1,
+        body: "keep me".into(),
+        author_terminal_id: None,
+        author_session_id: None,
+        author_title: Some("You".into()),
+        updated_at_ms: 1,
+    });
+    state.record_peer_exchange(crate::plan_board_panel::PeerExchangeEvent::new(
+        proj_key.clone(),
+        Some(t_done1.clone()),
+        "Done 1".into(),
+        t_main.clone(),
+        "Main".into(),
+        "old exchange",
+    ));
+
+    // First click closes finished sessions (t_main, t_done1) while keeping t_work open.
     let mut rt = test_runtime_with(state);
-    rt.update(|s, _| s.open_plan_board_panel());
+    rt.update(|s, _| s.open_plan_board_on_tab(crate::plan_board_panel::PlanBoardTab::Sessions));
     rt.frame(1.0 / 60.0);
     assert!(rt.find("plan-sessions-clear-done").is_some());
     rt.click("plan-sessions-clear-done");
     rt.frame(1.0 / 60.0);
 
-    for tid in [&t_main, &t_done1, &t_work] {
-        assert!(rt.state.terminals.tabs.iter().any(|t| t.id == *tid));
-    }
+    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_main));
+    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_done1));
+    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_work));
     let visible = rt.state.visible_plan_board_sessions_for_project(&proj_key);
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].terminal_id, t_work);
     assert_eq!(visible[0].status, BoardSessionStatus::Working);
-    assert!(
-        !rt.state
-            .plan_board_ui
-            .board_sessions
-            .iter()
-            .any(|s| s.terminal_id == t_main || s.terminal_id == t_done1)
-    );
+    assert!(rt.state.plan_board_ui.peer_exchanges.is_empty());
+    let remaining_note_ids: Vec<&str> = rt
+        .state
+        .plan_board_ui
+        .board_notes
+        .iter()
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(remaining_note_ids, vec!["note-work", "note-human"]);
 
-    // Mark t_work Done and click Clear done again; all tabs stay open and section hides.
+    // Mark t_work Done and click Clear done again; t_work closes and its note is removed while human note remains.
     rt.update(|s, _| {
         if let Some(entry) = s
             .plan_board_ui
@@ -4084,36 +4133,22 @@ fn clear_done_button_hides_finished_sessions_without_closing_tabs_and_reappears_
     rt.click("plan-sessions-clear-done");
     rt.frame(1.0 / 60.0);
 
-    for tid in [&t_main, &t_done1, &t_work] {
-        assert!(rt.state.terminals.tabs.iter().any(|t| t.id == *tid));
-    }
+    assert!(rt.state.terminals.tabs.is_empty());
     assert!(
         rt.state
             .visible_plan_board_sessions_for_project(&proj_key)
             .is_empty()
     );
-    assert!(rt.find("plan-sessions-header").is_none());
-
-    // Starting t_done1 again makes it reappear in the Plan Board Sessions list as Working.
-    rt.update(|s, _| {
-        let ev = SidecarEvent {
-            terminal_id: t_done1.clone(),
-            generation: 1,
-            kind: SidecarEventKind::AgentStart {
-                run_id: Some("r-resume".into()),
-            },
-        };
-        s.terminals.activity.apply_sidecar_event(&ev);
-        s.handle_sidecar_workflow_event(&ev);
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.state
-            .visible_plan_board_sessions_for_project(&proj_key)
-            .iter()
-            .any(|s| s.terminal_id == t_done1 && s.status == BoardSessionStatus::Working)
-    );
-    assert!(rt.find("plan-sessions-header").is_some());
+    assert!(rt.find("plan-sessions-clear-done").is_none());
+    assert!(rt.find("plan-sessions-empty").is_some());
+    let remaining_note_ids: Vec<&str> = rt
+        .state
+        .plan_board_ui
+        .board_notes
+        .iter()
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(remaining_note_ids, vec!["note-human"]);
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
@@ -4216,19 +4251,24 @@ fn collab_grace_wake_explicit_claims_corrupt_guard_and_exit_close_cleanup() {
         .board_notes_load_errors
         .remove(&proj_key);
 
-    // 3. Non-handoff tab exit triggers agent-note auto-cleanup even without a board_sessions entry.
+    // 3. Non-handoff tab exit triggers agent-note and peer_exchange auto-cleanup even without a board_sessions entry.
+    state.record_peer_exchange(crate::plan_board_panel::PeerExchangeEvent::new(
+        proj_key.clone(),
+        Some(t1.clone()),
+        "Coord".into(),
+        "term-other".into(),
+        "Other".into(),
+        "cleanup me",
+    ));
     state.poll_exited_handoff_children();
     if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t1) {
         t.exited_code = Some(0);
     }
     state.poll_exited_handoff_children();
     assert!(state.plan_board_ui.board_notes.is_empty());
+    assert!(state.plan_board_ui.peer_exchanges.is_empty());
 
-    // 4. Closing project cleans dismissed_board_session_ids and collab_grace_until.
-    state
-        .plan_board_ui
-        .dismissed_board_session_ids
-        .insert(t1.clone());
+    // 4. Closing project cleans collab_grace_until.
     state.arm_collab_grace(&proj_key);
     if let Some(idx) = state
         .workspace
@@ -4241,15 +4281,185 @@ fn collab_grace_wake_explicit_claims_corrupt_guard_and_exit_close_cleanup() {
     assert!(
         !state
             .plan_board_ui
-            .dismissed_board_session_ids
-            .contains(&t1)
-    );
-    assert!(
-        !state
-            .plan_board_ui
             .collab_grace_until
             .contains_key(&proj_key)
     );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn plan_board_messages_and_tasks_can_be_deleted_and_cleared_individually_and_in_bulk() {
+    use selt_runtime::plan_board::BoardNote;
+    use selt_terminal::state::TerminalTabKind;
+
+    let data_dir = temp_dir("plan-delete-data");
+    let proj_dir = temp_dir("plan-delete-proj");
+    fs::write(
+        proj_dir.join("PLAN.md"),
+        "## Roadmap\nIntro prose stays.\n- [x] Done task\n- [ ] Keep task\n- [ ] Delete task\nOutro prose stays.\n",
+    )
+    .unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    state.refresh_plan_board();
+    assert_eq!(state.plan_board_ui.tasks.len(), 3);
+
+    let t1 = state.terminals.seed_demo_tab("A", b"a\r\n");
+    let t2 = state.terminals.seed_demo_tab("B", b"b\r\n");
+    let t3 = state.terminals.seed_demo_tab("C", b"c\r\n");
+    for tid in [&t1, &t2, &t3] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(format!("sess-{tid}")),
+                session_file: None,
+            };
+        }
+    }
+
+    // Seed messages and notes.
+    state.record_peer_exchange(crate::plan_board_panel::PeerExchangeEvent::new(
+        proj_key.clone(),
+        Some(t1.clone()),
+        "A".into(),
+        t2.clone(),
+        "B".into(),
+        "msg-1",
+    ));
+    state.record_peer_exchange(crate::plan_board_panel::PeerExchangeEvent::new(
+        proj_key.clone(),
+        Some(t2.clone()),
+        "B".into(),
+        t3.clone(),
+        "C".into(),
+        "msg-2",
+    ));
+    state.record_peer_exchange(crate::plan_board_panel::PeerExchangeEvent::new(
+        proj_key.clone(),
+        Some(t2.clone()),
+        "B".into(),
+        t3.clone(),
+        "C".into(),
+        "msg-3",
+    ));
+    state.plan_board_ui.board_notes.push(BoardNote {
+        id: "n-t1".into(),
+        project_key: proj_key.clone(),
+        topic: "t1".into(),
+        kind: None,
+        revision: 1,
+        body: "by t1".into(),
+        author_terminal_id: Some(t1.clone()),
+        author_session_id: Some(format!("sess-{t1}")),
+        author_title: Some("A".into()),
+        updated_at_ms: 1,
+    });
+    state.plan_board_ui.board_notes.push(BoardNote {
+        id: "n-t2".into(),
+        project_key: proj_key.clone(),
+        topic: "t2".into(),
+        kind: None,
+        revision: 1,
+        body: "by t2".into(),
+        author_terminal_id: Some(t2.clone()),
+        author_session_id: Some(format!("sess-{t2}")),
+        author_title: Some("B".into()),
+        updated_at_ms: 1,
+    });
+    state.plan_board_ui.board_notes.push(BoardNote {
+        id: "n-human".into(),
+        project_key: proj_key.clone(),
+        topic: "human".into(),
+        kind: None,
+        revision: 1,
+        body: "keep".into(),
+        author_terminal_id: None,
+        author_session_id: None,
+        author_title: Some("You".into()),
+        updated_at_ms: 1,
+    });
+
+    // Mark t2 Working so closing t1 only cleans t1's artifacts (not the whole project).
+    state
+        .plan_board_ui
+        .board_sessions
+        .push(selt_runtime::plan_board::BoardSessionEntry {
+            terminal_id: t2.clone(),
+            project_key: proj_key.clone(),
+            session_id: Some(format!("sess-{t2}")),
+            title: "B".into(),
+            parent_terminal_id: None,
+            task_text: None,
+            paths: Vec::new(),
+            status: selt_runtime::plan_board::BoardSessionStatus::Working,
+            messageable: true,
+        });
+
+    // Closing t1 removes msg-1 and n-t1, preserving unrelated messages/notes for active t2.
+    let idx_t1 = state
+        .terminals
+        .tabs
+        .iter()
+        .position(|t| t.id == t1)
+        .unwrap();
+    state.close_terminal_tab_by_index(idx_t1);
+    assert_eq!(state.plan_board_ui.peer_exchanges.len(), 2);
+    assert!(
+        state
+            .plan_board_ui
+            .peer_exchanges
+            .iter()
+            .all(|e| e.summary != "msg-1")
+    );
+    let note_ids: Vec<&str> = state
+        .plan_board_ui
+        .board_notes
+        .iter()
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(note_ids, vec!["n-t2", "n-human"]);
+
+    let mut rt = test_runtime_with(state);
+    rt.update(|s, _| s.open_plan_board_on_tab(crate::plan_board_panel::PlanBoardTab::Messages));
+    rt.frame(1.0 / 60.0);
+    // Dismiss one message individually, then Clear all.
+    rt.click("plan-message-dismiss-0");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.plan_board_ui.peer_exchanges.len(), 1);
+    rt.click("plan-messages-clear-all");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.plan_board_ui.peer_exchanges.is_empty());
+
+    // Tasks tab: delete one, clear done, clear all (and verify PLAN.md prose stays intact).
+    rt.update(|s, _| s.open_plan_board_on_tab(crate::plan_board_panel::PlanBoardTab::Tasks));
+    rt.frame(1.0 / 60.0);
+    rt.click("plan-task-delete-2");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.plan_board_ui.tasks.len(), 2);
+    let md_after_del = fs::read_to_string(proj_dir.join("PLAN.md")).unwrap();
+    assert!(md_after_del.contains("Intro prose stays."));
+    assert!(md_after_del.contains("Outro prose stays."));
+    assert!(!md_after_del.contains("Delete task"));
+
+    rt.click("plan-tasks-clear-done");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.plan_board_ui.tasks.len(), 1);
+    assert_eq!(rt.state.plan_board_ui.tasks[0].text, "Keep task");
+    let md_after_done = fs::read_to_string(proj_dir.join("PLAN.md")).unwrap();
+    assert!(!md_after_done.contains("Done task"));
+    assert!(md_after_done.contains("Keep task"));
+
+    rt.click("plan-tasks-clear-all");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.plan_board_ui.tasks.is_empty());
+    let md_after_all = fs::read_to_string(proj_dir.join("PLAN.md")).unwrap();
+    assert!(md_after_all.contains("Intro prose stays."));
+    assert!(md_after_all.contains("Outro prose stays."));
+    assert!(!md_after_all.contains("Keep task"));
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

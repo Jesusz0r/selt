@@ -608,17 +608,13 @@ impl AppState {
         }
 
         if matches!(target.kind, TerminalTabKind::ExternalCli { .. }) {
-            let board_finished = self
-                .plan_board_ui
-                .dismissed_board_session_ids
-                .contains(target_tid)
-                || self.plan_board_ui.board_sessions.iter().any(|s| {
-                    s.terminal_id == *target_tid
-                        && matches!(
-                            s.status,
-                            BoardSessionStatus::Done | BoardSessionStatus::Failed
-                        )
-                });
+            let board_finished = self.plan_board_ui.board_sessions.iter().any(|s| {
+                s.terminal_id == *target_tid
+                    && matches!(
+                        s.status,
+                        BoardSessionStatus::Done | BoardSessionStatus::Failed
+                    )
+            });
             let activity_unknown = self
                 .terminals
                 .activity

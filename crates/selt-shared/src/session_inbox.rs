@@ -634,7 +634,7 @@ pub fn format_inbox_messages_for_prompt(msgs: &[SessionInboxMessage]) -> String 
                     None => "standalone".to_string(),
                 };
                 format!(
-                    "[Handoff completed: \"{title}\" | session={sid} | terminal={tid} | outcome={outcome} | {sibling_status}]\n{}\nUse sessions(action=\"read\", session_id=\"{sid}\") for the full transcript or sessions(action=\"send\", ...) to follow up.",
+                    "[Handoff completed: \"{title}\" | session={sid} | terminal={tid} | outcome={outcome} | {sibling_status}]\n{}\nUse sessions(action=\"read\", session_id=\"{sid}\") for the full transcript, sessions(action=\"send\", ...) to follow up, or sessions(action=\"close\", terminal_id=\"{tid}\") once verified and no longer needed.",
                     msg.body
                 )
             }
@@ -857,6 +857,7 @@ mod tests {
         assert!(prompt.contains("[Handoff completed: \"Auth refactor\" | session=sess-2 | terminal=term-2 | outcome=settled | all siblings done]"));
         assert!(prompt.contains("Tests passed."));
         assert!(prompt.contains("sessions(action=\"read\", session_id=\"sess-2\")"));
+        assert!(prompt.contains("sessions(action=\"close\", terminal_id=\"term-2\")"));
 
         let mut dm = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "line 1\nline 2");
         dm.from_title = Some("Reviewer".to_string());

@@ -248,6 +248,7 @@ fn collect_filtered_models(state: &AppState) -> Vec<(ProviderId, String, Option<
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn model_picker_row(
     state: &AppState,
     target: ModelPickerTarget,
@@ -520,7 +521,7 @@ fn model_picker_row(
         .radius(radius::SM)
         .fill(p.bg)
         .border(1.0, p.border.alpha(0.45))
-        .scroll_y(ScrollSpec::default())
+        .scroll(ScrollSpec::default())
         .child(list_col);
 
     drawer = drawer.child(scroll_list);

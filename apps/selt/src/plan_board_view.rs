@@ -61,6 +61,31 @@ fn resolve_tab(
     }
 }
 
+fn dismiss_icon_btn(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    p: SeltPalette,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    el().key(key.into())
+        .role("button")
+        .label(label.into())
+        .focusable(true)
+        .size(20.0, 20.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(4.0)
+        .cursor(Cursor::Pointer)
+        .hover(p.bg_hover)
+        .on_press(on_press)
+        .child(
+            text("×")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(p.text_dim.alpha(0.65))
+                .a11y_hidden(),
+        )
+}
+
 fn note_kind_palette(kind: Option<BoardNoteKind>, p: SeltPalette) -> (Color, Color) {
     match kind {
         Some(BoardNoteKind::Contract) => (p.accent, p.accent.alpha(0.12)),
@@ -1489,24 +1514,12 @@ fn render_notes_tab(
                         .color(p.text_dim)
                         .a11y_hidden(),
                 );
-            let dismiss_btn = el()
-                .key(format!("plan-note-dismiss-{idx}"))
-                .role("button")
-                .label("Dismiss note")
-                .focusable(true)
-                .size(20.0, 20.0)
-                .shrink_by(0.0)
-                .center()
-                .radius(4.0)
-                .cursor(Cursor::Pointer)
-                .hover(p.bg_hover)
-                .on_press(move |s: &mut AppState| s.remove_board_note(&note_id_dismiss))
-                .child(
-                    text("×")
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(p.text_dim.alpha(0.65))
-                        .a11y_hidden(),
-                );
+            let dismiss_btn = dismiss_icon_btn(
+                format!("plan-note-dismiss-{idx}"),
+                "Dismiss note",
+                p,
+                move |s| s.remove_board_note(&note_id_dismiss),
+            );
 
             row1 = row1
                 .child(spacer())
@@ -1610,10 +1623,27 @@ fn render_messages_tab(
     now_ms: u64,
     p: SeltPalette,
 ) -> El {
-    body = body.child(
-        section_label(format!("PEER EXCHANGES · LATEST {}", exchanges.len()), p)
-            .key("plan-messages-header"),
-    );
+    let mut header_row = row()
+        .key("plan-messages-header")
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .child(section_label(
+            format!("PEER EXCHANGES · LATEST {}", exchanges.len()),
+            p,
+        ))
+        .child(spacer());
+    if !exchanges.is_empty() {
+        header_row = header_row.child(action_pill(
+            "plan-messages-clear-all",
+            "Clear all",
+            ButtonStyle::Ghost,
+            p,
+            |s| s.clear_peer_exchanges_for_active_project(),
+        ));
+    }
+    body = body.child(header_row);
 
     if exchanges.is_empty() {
         return body.child(
@@ -1641,6 +1671,7 @@ fn render_messages_tab(
         let from_short = short_session_label(&ex.from_title, from_is_parent);
         let to_short = short_session_label(&ex.to_title, to_is_parent);
         let to_tid = ex.to_terminal_id.clone();
+        let ex_id = ex.id;
 
         let from_tone = peer_badge_color(&from_short, p);
         let from_chip = if let Some(ref ftid) = ex.from_terminal_id {
@@ -1737,7 +1768,13 @@ fn render_messages_tab(
                             .font(TextStyle::new(12.0, 400.0).mono())
                             .color(p.text_dim.alpha(0.65))
                             .shrink_by(0.0),
-                    ),
+                    )
+                    .child(dismiss_icon_btn(
+                        format!("plan-message-dismiss-{idx}"),
+                        "Dismiss message",
+                        p,
+                        move |s| s.remove_peer_exchange(ex_id),
+                    )),
             )
             .child(
                 text(ex.summary.clone())
@@ -1813,6 +1850,40 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
             .key("plan-tasks-empty"),
         );
     }
+
+    let has_done = state
+        .plan_board_ui
+        .tasks
+        .iter()
+        .any(|t| t.state == PlanTaskState::Done);
+    let mut header_row = row()
+        .key("plan-tasks-header")
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .child(section_label(
+            format!("TASKS · {}", state.plan_board_ui.tasks.len()),
+            p,
+        ))
+        .child(spacer());
+    if has_done {
+        header_row = header_row.child(action_pill(
+            "plan-tasks-clear-done",
+            "Clear done",
+            ButtonStyle::Ghost,
+            p,
+            |s| s.clear_done_plan_board_tasks(),
+        ));
+    }
+    header_row = header_row.child(action_pill(
+        "plan-tasks-clear-all",
+        "Clear all",
+        ButtonStyle::Ghost,
+        p,
+        |s| s.clear_all_plan_board_tasks(),
+    ));
+    body = body.child(header_row);
 
     let mut list = hairline_container(p).key("plan-tasks-list");
     for (idx, task) in state.plan_board_ui.tasks.iter().enumerate() {
@@ -2028,7 +2099,13 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
             .gap(12.0)
             .child(el().pt(2.0).shrink_by(0.0).child(checkbox))
             .child(content)
-            .child(right_ctl);
+            .child(right_ctl)
+            .child(dismiss_icon_btn(
+                format!("plan-task-delete-{idx}"),
+                format!("Delete task {}", idx + 1),
+                p,
+                move |s| s.remove_plan_board_task(idx),
+            ));
 
         if idx > 0 {
             list = list.child(

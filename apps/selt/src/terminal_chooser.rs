@@ -744,10 +744,6 @@ pub(crate) fn spawn_external_cli_handoff(
         let entry_project = tab.project_key.clone();
         state
             .plan_board_ui
-            .dismissed_board_session_ids
-            .remove(&term_id);
-        state
-            .plan_board_ui
             .board_sessions
             .retain(|s| s.terminal_id != term_id);
         state
@@ -1361,9 +1357,6 @@ impl AppState {
                 tab_meta = Some((tab.title.clone(), tab.project_key.clone()));
             }
             if let Some((entry_title, entry_project)) = tab_meta {
-                self.plan_board_ui
-                    .dismissed_board_session_ids
-                    .remove(&term_id);
                 self.plan_board_ui
                     .board_sessions
                     .retain(|s| s.terminal_id != term_id);

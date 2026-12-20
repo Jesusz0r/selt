@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -31,8 +32,15 @@ use crate::plan_board_workers::{DispatchedWorker, default_subagent_host};
 
 const PLAN_CANDIDATE_FILES: [&str; 3] = ["PLAN.md", ".selt/plan.md", "TODO.md"];
 
-fn update_plan_markdown_preserving_prose(existing: &str, tasks: &[PlanTask]) -> String {
+fn update_plan_markdown_preserving_prose(
+    existing: &str,
+    tasks: &[PlanTask],
+    removed_texts: &[&str],
+) -> String {
     if existing.trim().is_empty() {
+        if tasks.is_empty() {
+            return String::new();
+        }
         let mut md = String::from("## Plan\n");
         for task in tasks {
             let box_ch = if task.state == PlanTaskState::Done {
@@ -46,10 +54,11 @@ fn update_plan_markdown_preserving_prose(existing: &str, tasks: &[PlanTask]) -> 
     }
 
     let mut matched = vec![false; tasks.len()];
-    let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
+    let mut lines: Vec<String> = Vec::new();
     let mut last_task_line: Option<usize> = None;
 
-    for (line_idx, line) in lines.iter_mut().enumerate() {
+    for raw_line in existing.lines() {
+        let mut line = raw_line.to_string();
         let indent_len = line.len() - line.trim_start().len();
         let indent = &line[..indent_len];
         let trimmed = &line[indent_len..];
@@ -57,29 +66,31 @@ fn update_plan_markdown_preserving_prose(existing: &str, tasks: &[PlanTask]) -> 
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("+ "));
-        let Some(rest) = bullet_rest else {
-            continue;
-        };
-        let body = rest
-            .strip_prefix("[ ] ")
-            .or_else(|| rest.strip_prefix("[x] "))
-            .or_else(|| rest.strip_prefix("[X] "))
-            .unwrap_or(rest)
-            .trim();
-        if let Some((tidx, task)) = tasks
-            .iter()
-            .enumerate()
-            .find(|(i, t)| !matched[*i] && t.text.trim() == body)
-        {
-            matched[tidx] = true;
-            last_task_line = Some(line_idx);
-            let box_ch = if task.state == PlanTaskState::Done {
-                "x"
-            } else {
-                " "
-            };
-            *line = format!("{indent}- [{box_ch}] {}", task.text);
+        if let Some(rest) = bullet_rest {
+            let body = rest
+                .strip_prefix("[ ] ")
+                .or_else(|| rest.strip_prefix("[x] "))
+                .or_else(|| rest.strip_prefix("[X] "))
+                .unwrap_or(rest)
+                .trim();
+            if let Some((tidx, task)) = tasks
+                .iter()
+                .enumerate()
+                .find(|(i, t)| !matched[*i] && t.text.trim() == body)
+            {
+                matched[tidx] = true;
+                last_task_line = Some(lines.len());
+                let box_ch = if task.state == PlanTaskState::Done {
+                    "x"
+                } else {
+                    " "
+                };
+                line = format!("{indent}- [{box_ch}] {}", task.text);
+            } else if removed_texts.iter().any(|r| r.trim() == body) {
+                continue;
+            }
         }
+        lines.push(line);
     }
 
     let mut new_lines: Vec<String> = Vec::new();
@@ -107,6 +118,9 @@ fn update_plan_markdown_preserving_prose(existing: &str, tasks: &[PlanTask]) -> 
         }
     }
 
+    if lines.is_empty() {
+        return String::new();
+    }
     let mut out = lines.join("\n");
     out.push('\n');
     out
@@ -114,6 +128,7 @@ fn update_plan_markdown_preserving_prose(existing: &str, tasks: &[PlanTask]) -> 
 
 const MAX_PEER_EXCHANGES: usize = 30;
 const MAX_PEER_SUMMARY_CHARS: usize = 400;
+static NEXT_PEER_EXCHANGE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlanBoardTab {
@@ -184,6 +199,7 @@ pub(crate) fn short_session_label(title: &str, is_parent: bool) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PeerExchangeEvent {
+    pub(crate) id: u64,
     pub(crate) project_key: String,
     pub(crate) from_terminal_id: Option<String>,
     pub(crate) from_title: String,
@@ -217,6 +233,7 @@ impl PeerExchangeEvent {
             collapsed
         };
         Self {
+            id: NEXT_PEER_EXCHANGE_ID.fetch_add(1, Ordering::Relaxed),
             project_key,
             from_terminal_id,
             from_title,
@@ -251,7 +268,6 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) tasks: Vec<PlanTask>,
     pub(crate) new_task_input: TextEdit,
     pub(crate) board_sessions: Vec<BoardSessionEntry>,
-    pub(crate) dismissed_board_session_ids: HashSet<String>,
     pub(crate) collab_grace_until: BTreeMap<String, Instant>,
     pub(crate) board_notes: Vec<BoardNote>,
     pub(crate) board_notes_store: Option<BoardNotesStore>,
@@ -304,7 +320,6 @@ impl Default for PlanBoardUiState {
             tasks: Vec::new(),
             new_task_input: TextEdit::new(""),
             board_sessions: Vec::new(),
-            dismissed_board_session_ids: HashSet::new(),
             collab_grace_until: BTreeMap::new(),
             board_notes: Vec::new(),
             board_notes_store: None,
@@ -392,6 +407,10 @@ impl AppState {
     }
 
     pub(crate) fn persist_plan_file(&mut self) {
+        self.persist_plan_file_with_removed(&[]);
+    }
+
+    pub(crate) fn persist_plan_file_with_removed(&mut self, removed_texts: &[&str]) {
         let Some(src) = self.plan_board_ui.source_file.clone() else {
             return;
         };
@@ -410,7 +429,11 @@ impl AppState {
         };
         let path = root.join(&src);
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        let next = update_plan_markdown_preserving_prose(&existing, &self.plan_board_ui.tasks);
+        let next = update_plan_markdown_preserving_prose(
+            &existing,
+            &self.plan_board_ui.tasks,
+            removed_texts,
+        );
         let write_res = selt_shared::durable_write::durable_atomic_write(&path, next.as_bytes());
         self.leases.release(&lease);
         if let Err(err) = write_res {
@@ -469,6 +492,60 @@ impl AppState {
         self.plan_board_ui.peer_exchanges.push_back(event);
     }
 
+    pub(crate) fn remove_peer_exchange(&mut self, id: u64) {
+        self.plan_board_ui.peer_exchanges.retain(|e| e.id != id);
+    }
+
+    pub(crate) fn clear_peer_exchanges_for_active_project(&mut self) {
+        let proj = self.active_project_key();
+        self.plan_board_ui
+            .peer_exchanges
+            .retain(|e| e.project_key != proj);
+    }
+
+    pub(crate) fn remove_session_peer_exchanges(&mut self, terminal_id: &str) {
+        self.plan_board_ui.peer_exchanges.retain(|e| {
+            e.from_terminal_id.as_deref() != Some(terminal_id) && e.to_terminal_id != terminal_id
+        });
+    }
+
+    pub(crate) fn remove_session_board_notes(
+        &mut self,
+        project_key: &str,
+        terminal_id: &str,
+        session_id: Option<&str>,
+    ) {
+        if self
+            .plan_board_ui
+            .board_notes_load_errors
+            .contains_key(project_key)
+        {
+            return;
+        }
+        let removed_ids: Vec<String> = self
+            .plan_board_ui
+            .board_notes
+            .iter()
+            .filter(|n| {
+                n.project_key == project_key
+                    && (n.author_terminal_id.as_deref() == Some(terminal_id)
+                        || session_id
+                            .is_some_and(|sid| n.author_session_id.as_deref() == Some(sid)))
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        if removed_ids.is_empty() {
+            return;
+        }
+        for id in &removed_ids {
+            self.plan_board_ui.expanded_note_ids.remove(id);
+        }
+        self.plan_board_ui
+            .board_notes
+            .retain(|n| !removed_ids.contains(&n.id));
+        self.persist_board_notes_for_project(project_key);
+    }
+
     pub(crate) fn clear_board_notes_for_active_project(&mut self) {
         let proj = self.active_project_key();
         if self
@@ -501,9 +578,28 @@ impl AppState {
         self.persist_board_notes_for_project(&proj);
     }
 
+    fn release_task_resources(&mut self, task: &mut PlanTask) {
+        let released_worker = task.worker_id.take();
+        let release_claim = if !task.paths.is_empty() {
+            task.owner_terminal_id
+                .as_ref()
+                .map(|otid| (otid.clone(), task.paths.clone()))
+        } else {
+            None
+        };
+        task.claimed = None;
+        if let Some(wid) = released_worker {
+            self.plan_board_ui.workers.remove(&wid);
+        }
+        if let Some((otid, paths)) = release_claim {
+            let proj = self.active_project_key();
+            let _ = self.release_project_claims_for_terminal(&proj, &otid, Some(&paths));
+        }
+    }
+
     pub(crate) fn toggle_plan_task_done(&mut self, idx: usize) {
-        let mut released_worker: Option<String> = None;
         let mut release_claim: Option<(String, Vec<String>)> = None;
+        let mut released_worker: Option<String> = None;
         if let Some(task) = self.plan_board_ui.tasks.get_mut(idx) {
             let next_state = match task.state {
                 PlanTaskState::Done => PlanTaskState::Pending,
@@ -520,9 +616,7 @@ impl AppState {
                     release_claim = Some((otid.clone(), task.paths.clone()));
                 }
             }
-            if let Some(wid) = task.worker_id.take() {
-                released_worker = Some(wid);
-            }
+            released_worker = task.worker_id.take();
             task.claimed = None;
         }
         if let Some(wid) = released_worker {
@@ -534,6 +628,58 @@ impl AppState {
         }
         self.sync_plan_scheduler();
         self.persist_plan_file();
+        self.sync_attention_and_notifications();
+    }
+
+    pub(crate) fn remove_plan_board_task(&mut self, idx: usize) {
+        if idx >= self.plan_board_ui.tasks.len() {
+            return;
+        }
+        let mut removed = self.plan_board_ui.tasks.remove(idx);
+        self.release_task_resources(&mut removed);
+        self.sync_plan_scheduler();
+        self.persist_plan_file_with_removed(&[removed.text.as_str()]);
+        self.sync_attention_and_notifications();
+    }
+
+    pub(crate) fn clear_done_plan_board_tasks(&mut self) {
+        let mut kept = Vec::new();
+        let mut removed = Vec::new();
+        for task in self.plan_board_ui.tasks.drain(..) {
+            if task.state == PlanTaskState::Done {
+                removed.push(task);
+            } else {
+                kept.push(task);
+            }
+        }
+        self.plan_board_ui.tasks = kept;
+        if removed.is_empty() {
+            return;
+        }
+        let mut removed_texts = Vec::with_capacity(removed.len());
+        for mut task in removed {
+            self.release_task_resources(&mut task);
+            removed_texts.push(task.text);
+        }
+        let refs: Vec<&str> = removed_texts.iter().map(String::as_str).collect();
+        self.sync_plan_scheduler();
+        self.persist_plan_file_with_removed(&refs);
+        self.sync_attention_and_notifications();
+    }
+
+    pub(crate) fn clear_all_plan_board_tasks(&mut self) {
+        if self.plan_board_ui.tasks.is_empty() {
+            return;
+        }
+        let removed: Vec<PlanTask> = std::mem::take(&mut self.plan_board_ui.tasks);
+        let mut removed_texts = Vec::with_capacity(removed.len());
+        for mut task in removed {
+            self.release_task_resources(&mut task);
+            removed_texts.push(task.text);
+        }
+        let refs: Vec<&str> = removed_texts.iter().map(String::as_str).collect();
+        self.sync_plan_scheduler();
+        self.persist_plan_file_with_removed(&refs);
         self.sync_attention_and_notifications();
     }
 
@@ -756,14 +902,7 @@ impl AppState {
         &self,
         project_key: &str,
     ) -> Vec<BoardSessionEntry> {
-        let mut sessions = self.effective_board_sessions_for_project(project_key);
-        sessions.retain(|s| {
-            !self
-                .plan_board_ui
-                .dismissed_board_session_ids
-                .contains(&s.terminal_id)
-        });
-        sessions
+        self.effective_board_sessions_for_project(project_key)
     }
 
     pub(crate) fn project_has_active_collaboration(&self, project_key: &str) -> bool {
@@ -880,33 +1019,53 @@ impl AppState {
             }
         }
 
+        let before_exchanges = self.plan_board_ui.peer_exchanges.len();
+        self.plan_board_ui
+            .peer_exchanges
+            .retain(|e| e.project_key != project_key);
+        if self.plan_board_ui.peer_exchanges.len() != before_exchanges {
+            changed = true;
+        }
+
         changed
     }
 
     pub(crate) fn clear_finished_board_sessions(&mut self) {
         let proj = self.active_project_key();
-        let finished_tids: Vec<String> = self
-            .visible_plan_board_sessions_for_project(&proj)
-            .into_iter()
-            .filter(|s| s.status != BoardSessionStatus::Working)
-            .map(|s| s.terminal_id)
-            .collect();
+        let mut finished_tids: Vec<String> = Vec::new();
+        for s in self.effective_board_sessions_for_project(&proj) {
+            if s.status != BoardSessionStatus::Working
+                && !self.is_terminal_busy(&s.terminal_id)
+                && !finished_tids.contains(&s.terminal_id)
+            {
+                finished_tids.push(s.terminal_id);
+            }
+        }
+        for s in &self.plan_board_ui.board_sessions {
+            if s.project_key == proj
+                && s.status != BoardSessionStatus::Working
+                && !self.is_terminal_busy(&s.terminal_id)
+                && !finished_tids.contains(&s.terminal_id)
+            {
+                finished_tids.push(s.terminal_id.clone());
+            }
+        }
+
+        for tid in finished_tids {
+            if let Some(idx) = self
+                .terminals
+                .tabs
+                .iter()
+                .position(|t| t.id == tid && t.project_key == proj)
+                && !self.is_terminal_busy(&tid)
+            {
+                self.close_terminal_tab_by_index(idx);
+            }
+        }
 
         self.plan_board_ui
             .board_sessions
             .retain(|s| s.project_key != proj || s.status == BoardSessionStatus::Working);
-
-        for tid in finished_tids {
-            if self
-                .terminals
-                .tabs
-                .iter()
-                .any(|t| t.id == tid && t.project_key == proj && t.exited_code.is_none())
-                && !self.is_terminal_busy(&tid)
-            {
-                self.plan_board_ui.dismissed_board_session_ids.insert(tid);
-            }
-        }
     }
 
     pub(crate) fn remove_board_note(&mut self, note_id: &str) {
