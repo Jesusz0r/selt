@@ -12,9 +12,12 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
       - name: Verify Cargo.toml version matches git tag
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -29,9 +32,64 @@ jobs:
       - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # v1.2.0
         with:
           toolchain: stable
-          components: rustfmt
+          components: clippy, rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check whether lint.yml already passed
+        id: lint-status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          has_passing_lint() {
+            local sha="$1"
+            local count
+            count="$(gh api "repos/${GH_REPO}/actions/workflows/lint.yml/runs?head_sha=${sha}&status=completed&per_page=10" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success")] | length' 2>/dev/null || echo "0")"
+            [ "${count:-0}" -gt 0 ]
+          }
+
+          head_sha="$(git rev-parse HEAD)"
+          if has_passing_lint "$head_sha"; then
+            echo "lint.yml already passed for HEAD ($head_sha)"
+            echo "already_passed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            changed="$(git diff-tree --no-commit-id --name-only -r HEAD)"
+            if [ -n "$changed" ] && ! echo "$changed" | grep -qvE '^(Cargo\.toml|Cargo\.lock)$'; then
+              parent_sha="$(git rev-parse HEAD^)"
+              if has_passing_lint "$parent_sha"; then
+                echo "HEAD ($head_sha) only touches Cargo.toml/Cargo.lock and lint.yml already passed for HEAD^ ($parent_sha)"
+                echo "already_passed=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+
+          echo "No passing lint.yml run found for HEAD (or qualifying parent); running fallback Clippy and workspace tests."
+          echo "already_passed=false" >> "$GITHUB_OUTPUT"
+      - name: Install Linux graphics/windowing build dependencies
+        if: steps.lint-status.outputs.already_passed != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lld pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libvulkan-dev
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2.9.2
+        if: steps.lint-status.outputs.already_passed != 'true'
+        with:
+          shared-key: ubuntu-24.04-${{ runner.arch }}
+      - name: Run fallback Clippy and workspace tests
+        if: steps.lint-status.outputs.already_passed != 'true'
+        env:
+          RUSTFLAGS: -C link-arg=-fuse-ld=lld
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo build -p selt-browser-engine
+          cargo test --workspace
 
   build:
     permissions:

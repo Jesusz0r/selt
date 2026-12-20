@@ -24,7 +24,10 @@ git push origin v0.2.0
 GitHub Actions (`.github/workflows/release.yml`) runs `verify` (version/tag
 match, `scripts/no-git-cli.sh`, `cargo fmt --all -- --check`) in parallel with
 `build`, then `publish` once both pass. Full workspace Clippy and tests run in
-`.github/workflows/lint.yml` on `main` and pull requests.
+`.github/workflows/lint.yml` on `main` and pull requests; if `verify` finds no
+passing `lint.yml` run for `HEAD` (or for `HEAD^` when `HEAD` only touches
+`Cargo.toml`/`Cargo.lock`), it runs Clippy, builds `selt-browser-engine`, and
+executes `cargo test --workspace` as a fallback gate before `publish`.
 
 `build` packages:
 - **macOS arm64:** `Selt-<version>-arm64.dmg`, `Selt-<version>-arm64.zip`,
