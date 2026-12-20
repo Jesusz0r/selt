@@ -70,6 +70,12 @@ pub const MAX_TRANSCRIPT_ENTRIES: usize = 2_000;
 const MAX_DRAFT_BYTES: usize = 256 * 1024;
 const MAX_HISTORY: usize = 100;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMessageDirection {
+    Incoming,
+    Outgoing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptEntry {
     User {
@@ -89,6 +95,13 @@ pub enum TranscriptEntry {
         path: Option<String>,
         output: String,
         ok: bool,
+        expanded: bool,
+    },
+    SessionMessage {
+        entry_id: u64,
+        direction: SessionMessageDirection,
+        header: String,
+        body: String,
         expanded: bool,
     },
     Assistant {
@@ -295,6 +308,21 @@ impl TuiApp {
     pub fn push_user(&mut self, text: impl Into<String>) {
         let t = text.into();
         self.entries.push(TranscriptEntry::User { text: t });
+    }
+
+    pub fn push_incoming_session_message(
+        &mut self,
+        msg: &selt_shared::session_inbox::SessionInboxMessage,
+    ) {
+        let entry_id = self.alloc_entry_id();
+        self.entries.push(TranscriptEntry::SessionMessage {
+            entry_id,
+            direction: SessionMessageDirection::Incoming,
+            header: selt_shared::session_inbox::format_inbox_card_header(msg),
+            body: msg.body.clone(),
+            expanded: false,
+        });
+        self.cap_transcript();
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -516,6 +544,40 @@ impl TuiApp {
                 {
                     *e_ok = *ok;
                     *output = formatted;
+                }
+            }
+            EngineEvent::SessionMessageSent {
+                call_id,
+                header,
+                body,
+            } => {
+                let idx = if !call_id.is_empty() {
+                    self.entries.iter().rposition(|e| {
+                        matches!(e, TranscriptEntry::Tool { call_id: Some(cid), .. } if cid == call_id)
+                    })
+                } else {
+                    None
+                };
+                if let Some(i) = idx
+                    && let TranscriptEntry::Tool { entry_id, .. } = &self.entries[i]
+                {
+                    let preserved_id = *entry_id;
+                    self.entries[i] = TranscriptEntry::SessionMessage {
+                        entry_id: preserved_id,
+                        direction: SessionMessageDirection::Outgoing,
+                        header: header.clone(),
+                        body: body.clone(),
+                        expanded: false,
+                    };
+                } else {
+                    let entry_id = self.alloc_entry_id();
+                    self.entries.push(TranscriptEntry::SessionMessage {
+                        entry_id,
+                        direction: SessionMessageDirection::Outgoing,
+                        header: header.clone(),
+                        body: body.clone(),
+                        expanded: false,
+                    });
                 }
             }
             EngineEvent::Meter(text) => {

@@ -413,6 +413,154 @@ pub fn apply_inbox_batch_hop(current_hops: u8, msgs: &[SessionInboxMessage]) -> 
     hops
 }
 
+/// Concise header label for an expandable incoming session-message card in the TUI.
+pub fn format_inbox_card_header(msg: &SessionInboxMessage) -> String {
+    match msg.kind {
+        SessionInboxKind::HandoffCompleted => {
+            let label = sender_label(msg);
+            let outcome = msg.outcome.as_deref().unwrap_or("done");
+            let sibling_suffix = match msg.remaining_siblings {
+                Some(0) => ", all done".to_string(),
+                Some(1) => ", 1 sibling left".to_string(),
+                Some(n) => format!(", {n} siblings left"),
+                None => String::new(),
+            };
+            format!("Handoff finished: {label} ({outcome}{sibling_suffix})")
+        }
+        SessionInboxKind::SessionMessage => {
+            let label = sender_label(msg);
+            format!("Message from {label}")
+        }
+        SessionInboxKind::SubagentCompleted => {
+            let id = msg
+                .from_session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| msg.from_title.as_deref().filter(|s| !s.trim().is_empty()))
+                .unwrap_or("unknown");
+            let outcome = msg.outcome.as_deref().unwrap_or("done");
+            format!("Subagent {id} {outcome}")
+        }
+        SessionInboxKind::BoardNote => {
+            let label = sender_label(msg);
+            match normalized_topic(msg).filter(|t| !t.eq_ignore_ascii_case("general")) {
+                Some(topic) => format!("Plan Board [{topic}] from {label}"),
+                None => format!("Plan Board from {label}"),
+            }
+        }
+    }
+}
+
+fn is_inbox_section_header_line(line: &str) -> bool {
+    line.starts_with("[Handoff completed: ")
+        || line.starts_with("[Message from session ")
+        || line.starts_with("[Subagent result (async): ")
+        || line.starts_with("[Plan Board note: ")
+}
+
+fn parse_inbox_section_header(line: &str) -> String {
+    let inner = line
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(line);
+    if let Some(rest) = inner.strip_prefix("Message from session ") {
+        let title = rest
+            .split(" | ")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        let label = if title.is_empty() { "unknown" } else { title };
+        return format!("Message from {label}");
+    }
+    if let Some(rest) = inner.strip_prefix("Handoff completed: ") {
+        let mut parts = rest.split(" | ");
+        let title = parts.next().unwrap_or("").trim().trim_matches('"');
+        let label = if title.is_empty() { "unknown" } else { title };
+        let mut outcome = "done";
+        let mut siblings: Option<&str> = None;
+        for part in parts {
+            let p = part.trim();
+            if let Some(o) = p.strip_prefix("outcome=") {
+                outcome = o;
+            } else if p == "all siblings done" {
+                siblings = Some("all done");
+            } else if p.ends_with("sibling remaining") || p.ends_with("siblings remaining") {
+                siblings = Some(p);
+            }
+        }
+        return match siblings {
+            Some(sib) => {
+                let sib_short = sib.replace(" remaining", " left");
+                format!("Handoff finished: {label} ({outcome}, {sib_short})")
+            }
+            None => format!("Handoff finished: {label} ({outcome})"),
+        };
+    }
+    if let Some(rest) = inner.strip_prefix("Subagent result (async): ") {
+        let mut parts = rest.split(" | ");
+        let id = parts.next().unwrap_or("unknown").trim();
+        let outcome = parts
+            .find_map(|p| p.trim().strip_prefix("outcome="))
+            .unwrap_or("done");
+        return format!("Subagent {id} {outcome}");
+    }
+    if let Some(rest) = inner.strip_prefix("Plan Board note: ") {
+        let mut parts = rest.split(" | ");
+        let topic = parts.next().unwrap_or("").trim().trim_matches('"');
+        let from = parts
+            .find_map(|p| {
+                p.trim()
+                    .strip_prefix("from=")
+                    .map(|v| v.trim().trim_matches('"'))
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        if !topic.is_empty() && !topic.eq_ignore_ascii_case("general") {
+            return format!("Plan Board [{topic}] from {from}");
+        }
+        return format!("Plan Board from {from}");
+    }
+    inner.to_string()
+}
+
+fn is_inbox_instruction_footer(line: &str) -> bool {
+    line.starts_with("Reply with sessions(action=\"send\", ")
+        || line.starts_with("Use sessions(action=\"read\", ")
+        || line.starts_with("This is an informational update; ")
+}
+
+/// Parse persisted [`format_inbox_messages_for_prompt`] output back into `(header, body)` pairs
+/// for rendering expandable incoming session-message cards on `/resume`.
+pub fn parse_inbox_prompt_sections(text: &str) -> Vec<(String, String)> {
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    for line in text.lines() {
+        if is_inbox_section_header_line(line) {
+            sections.push((parse_inbox_section_header(line), Vec::new()));
+        } else if let Some((_, body_lines)) = sections.last_mut() {
+            body_lines.push(line);
+        }
+    }
+    sections
+        .into_iter()
+        .map(|(header, mut body_lines)| {
+            while body_lines.last().is_some_and(|l| l.trim().is_empty()) {
+                body_lines.pop();
+            }
+            if body_lines
+                .last()
+                .is_some_and(|l| is_inbox_instruction_footer(l.trim()))
+            {
+                body_lines.pop();
+            }
+            while body_lines.last().is_some_and(|l| l.trim().is_empty()) {
+                body_lines.pop();
+            }
+            (header, body_lines.join("\n"))
+        })
+        .collect()
+}
+
 /// Concise 1-line TUI banner describing a single delivered inbox message.
 pub fn format_inbox_system_notice(msg: &SessionInboxMessage) -> String {
     match msg.kind {
@@ -881,5 +1029,41 @@ mod tests {
         }
         assert!(!is_session_inbox_prompt_text("Fix the failing test"));
         assert!(!is_session_inbox_prompt_text("[Recovery] Run cargo test."));
+    }
+
+    #[test]
+    fn card_header_and_parse_inbox_prompt_sections_round_trip_all_kinds() {
+        let mut dm =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Line one\nLine two");
+        dm.from_title = Some("Backend".to_string());
+        dm.from_session_id = Some("sess-be".to_string());
+        dm.from_terminal_id = Some("term-2".to_string());
+
+        let mut handoff =
+            SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "All tests green.");
+        handoff.from_title = Some("Worker".to_string());
+        handoff.from_session_id = Some("sess-w".to_string());
+        handoff.from_terminal_id = Some("term-3".to_string());
+        handoff.outcome = Some("success".to_string());
+        handoff.remaining_siblings = Some(0);
+
+        let mut sub = SessionInboxMessage::new(SessionInboxKind::SubagentCompleted, "Done.");
+        sub.from_session_id = Some("bg-1".to_string());
+        sub.outcome = Some("settled".to_string());
+
+        let mut board = SessionInboxMessage::new(SessionInboxKind::BoardNote, "Schema v2");
+        board.topic = Some("api-contract".to_string());
+        board.from_title = Some("Frontend".to_string());
+        board.from_session_id = Some("sess-fe".to_string());
+        board.from_terminal_id = Some("term-4".to_string());
+
+        let msgs = [dm, handoff, sub, board];
+        let prompt = format_inbox_messages_for_prompt(&msgs);
+        let parsed = parse_inbox_prompt_sections(&prompt);
+        let expected: Vec<(String, String)> = msgs
+            .iter()
+            .map(|m| (format_inbox_card_header(m), m.body.clone()))
+            .collect();
+        assert_eq!(parsed, expected);
     }
 }

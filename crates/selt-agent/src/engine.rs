@@ -119,10 +119,78 @@ pub enum EngineEvent {
         entry_id: u64,
         output: String,
     },
+    SessionMessageSent {
+        call_id: String,
+        header: String,
+        body: String,
+    },
     Meter(String),
     StallRecovery(String),
     SubagentCount(usize),
     SubagentProgress(String),
+}
+
+/// Format an outgoing `sessions(action="send"|"board_post")` call as a `(header, body)` card.
+pub(crate) fn format_outgoing_session_message(
+    input: &Value,
+    tool_output: &str,
+) -> Option<(String, String)> {
+    let action = input.get("action").and_then(Value::as_str).map(str::trim);
+    match action {
+        Some("send") => {
+            let body = input
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let first_line = tool_output.lines().next().unwrap_or("").trim();
+            let target = first_line
+                .strip_prefix("Sent message to ")
+                .or_else(|| first_line.strip_prefix("Delivered message to "))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    input
+                        .get("terminal_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .or_else(|| {
+                    input
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| "session".to_string());
+            let mut header = format!("Message to {target}");
+            if first_line.starts_with("Skipped") {
+                header.push_str(" (skipped)");
+            }
+            Some((header, body.to_string()))
+        }
+        Some("board_post") => {
+            let body = input
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let topic = input
+                .get("topic")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("general"));
+            let header = match topic {
+                Some(t) => format!("Plan Board [{t}]"),
+                None => "Plan Board note".to_string(),
+            };
+            Some((header, body.to_string()))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1235,6 +1303,16 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     entry_id: tool_sseq,
                     output,
                 });
+                if name == "sessions"
+                    && ok
+                    && let Some((header, body)) = format_outgoing_session_message(input, &raw_out)
+                {
+                    on_event(EngineEvent::SessionMessageSent {
+                        call_id: call_id.clone(),
+                        header,
+                        body,
+                    });
+                }
             }
 
             let trace_tools: Vec<TraceToolOutcome> = turn_calls

@@ -1426,3 +1426,206 @@ fn resume_skips_empty_thinking_and_coalesces_adjacent_fragmented_thinking_blocks
         .collect();
     assert_eq!(thinking_entries, vec!["Let's check files."]);
 }
+
+#[test]
+fn session_messages_show_directional_icons_expand_and_resume_cleanly() {
+    use selt_agent::tui::SessionMessageDirection;
+    use selt_shared::session_inbox::{
+        SessionInboxKind, SessionInboxMessage, format_inbox_messages_for_prompt,
+    };
+
+    let dir = TempDir::new("session-msg-cards");
+    let mut app = demo_app(dir.path().to_path_buf());
+
+    // Incoming message renders with ← in cyan and expands to full multi-line body.
+    let mut incoming = SessionInboxMessage::new(
+        SessionInboxKind::SessionMessage,
+        "First incoming line\nSecond incoming line",
+    );
+    incoming.from_title = Some("Backend".into());
+    incoming.from_terminal_id = Some("term-2".into());
+    app.push_incoming_session_message(&incoming);
+    let in_id = match &app.entries[0] {
+        TranscriptEntry::SessionMessage {
+            entry_id,
+            direction,
+            expanded,
+            ..
+        } => {
+            assert_eq!(*direction, SessionMessageDirection::Incoming);
+            assert!(!*expanded);
+            *entry_id
+        }
+        other => panic!("expected incoming SessionMessage, got {other:?}"),
+    };
+
+    let collapsed_in = render_frame(&app, 100, 20);
+    assert!(collapsed_in.contains("\x1b[36m"));
+    let plain_in = selt_agent::tui::selection::strip_ansi(&collapsed_in);
+    assert!(
+        plain_in.contains("▸ ← Message from Backend (First incoming line Second incoming line)")
+    );
+
+    assert!(app.toggle_fold_by_id(&format!("selt-transcript://{in_id}")));
+    let expanded_in = selt_agent::tui::selection::strip_ansi(&render_frame(&app, 100, 20));
+    assert!(expanded_in.contains("▾ ← Message from Backend"));
+    assert!(expanded_in.contains("│ First incoming line"));
+    assert!(expanded_in.contains("│ Second incoming line"));
+
+    // Outgoing sessions(action="send") replaces its Tool card in-place with → in yellow.
+    app.apply_engine_event(&EngineEvent::ToolStart {
+        call_id: "call-send-1".into(),
+        name: "sessions".into(),
+        path: None,
+    });
+    app.apply_engine_event(&EngineEvent::ToolEnd {
+        call_id: "call-send-1".into(),
+        name: "sessions".into(),
+        ok: true,
+        entry_id: 10,
+        output: "Sent message to Backend (term-2)".into(),
+    });
+    app.apply_engine_event(&EngineEvent::SessionMessageSent {
+        call_id: "call-send-1".into(),
+        header: "Message to Backend (term-2)".into(),
+        body: "Please return { id, status }".into(),
+    });
+    assert_eq!(app.entries.len(), 2);
+    let out_id = match &app.entries[1] {
+        TranscriptEntry::SessionMessage {
+            entry_id,
+            direction,
+            header,
+            body,
+            expanded,
+        } => {
+            assert_eq!(*direction, SessionMessageDirection::Outgoing);
+            assert_eq!(header, "Message to Backend (term-2)");
+            assert_eq!(body, "Please return { id, status }");
+            assert!(!*expanded);
+            *entry_id
+        }
+        other => panic!("expected outgoing SessionMessage, got {other:?}"),
+    };
+
+    let collapsed_out = render_frame(&app, 100, 20);
+    assert!(collapsed_out.contains("\x1b[33m"));
+    let plain_out = selt_agent::tui::selection::strip_ansi(&collapsed_out);
+    assert!(plain_out.contains("▸ → Message to Backend (term-2) (Please return { id, status })"));
+
+    assert!(app.toggle_fold_by_id(&format!("selt-transcript://{out_id}")));
+    let expanded_out = selt_agent::tui::selection::strip_ansi(&render_frame(&app, 100, 20));
+    assert!(expanded_out.contains("▾ → Message to Backend (term-2)"));
+    assert!(expanded_out.contains("│ Please return { id, status }"));
+
+    // `/resume` restores incoming inbox messages as ← cards, successful outgoing sends/board posts
+    // as → cards, and keeps failed sends as red Tool error cards.
+    let bundle = SessionBundle::new(dir.path().join("sess-msg-resume"));
+    let inbox_prompt = format_inbox_messages_for_prompt(&[incoming]);
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 1,
+            message: ReplayMessage {
+                role: MessageRole::User,
+                content: ReplayContent::Text(inbox_prompt),
+                sseq: 1,
+                tokens: None,
+            },
+        })
+        .unwrap();
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 2,
+            message: ReplayMessage {
+                role: MessageRole::Assistant,
+                content: ReplayContent::Blocks(vec![
+                    serde_json::json!({
+                        "type": "tool_use",
+                        "id": "send_ok",
+                        "name": "sessions",
+                        "input": { "action": "send", "terminal_id": "term-2", "message": "API ready" },
+                    }),
+                    serde_json::json!({
+                        "type": "tool_use",
+                        "id": "send_err",
+                        "name": "sessions",
+                        "input": { "action": "send", "terminal_id": "term-9", "message": "lost" },
+                    }),
+                    serde_json::json!({
+                        "type": "tool_use",
+                        "id": "board_ok",
+                        "name": "sessions",
+                        "input": { "action": "board_post", "topic": "api", "message": "schema v2" },
+                    }),
+                ]),
+                sseq: 2,
+                tokens: None,
+            },
+        })
+        .unwrap();
+    bundle
+        .append_record(&StoredSessionRecord::Message {
+            storage_seq: 3,
+            message: ReplayMessage {
+                role: MessageRole::User,
+                content: ReplayContent::Blocks(vec![
+                    serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": "send_ok",
+                        "content": "Sent message to Backend (term-2)",
+                        "is_error": false,
+                    }),
+                    serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": "send_err",
+                        "content": "error: target not found",
+                        "is_error": true,
+                    }),
+                    serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": "board_ok",
+                        "content": "Posted note to Plan Board",
+                        "is_error": false,
+                    }),
+                ]),
+                sseq: 3,
+                tokens: None,
+            },
+        })
+        .unwrap();
+
+    let mut resumed = demo_app(dir.path().to_path_buf());
+    apply_resume_session(&mut resumed, &bundle, 0);
+    assert!(matches!(
+        &resumed.entries[0],
+        TranscriptEntry::SessionMessage {
+            direction: SessionMessageDirection::Incoming,
+            header,
+            body,
+            ..
+        } if header == "Message from Backend" && body == "First incoming line\nSecond incoming line"
+    ));
+    assert!(matches!(
+        &resumed.entries[1],
+        TranscriptEntry::SessionMessage {
+            direction: SessionMessageDirection::Outgoing,
+            header,
+            body,
+            ..
+        } if header == "Message to Backend (term-2)" && body == "API ready"
+    ));
+    assert!(matches!(
+        &resumed.entries[2],
+        TranscriptEntry::Tool { name, ok: false, output, .. }
+            if name == "sessions" && output == "error: target not found"
+    ));
+    assert!(matches!(
+        &resumed.entries[3],
+        TranscriptEntry::SessionMessage {
+            direction: SessionMessageDirection::Outgoing,
+            header,
+            body,
+            ..
+        } if header == "Plan Board [api]" && body == "schema v2"
+    ));
+}

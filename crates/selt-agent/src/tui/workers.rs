@@ -14,8 +14,7 @@ use std::time::Duration;
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use selt_shared::session_inbox::{
     SessionInboxMessage, apply_inbox_batch_hop, drain_session_inbox,
-    format_inbox_messages_for_prompt, format_inbox_system_notice, has_unread_session_inbox,
-    sweep_stale_session_inbox_claims,
+    format_inbox_messages_for_prompt, has_unread_session_inbox, sweep_stale_session_inbox_claims,
 };
 use serde_json::Value;
 
@@ -728,7 +727,7 @@ pub(super) fn submit_inbox_turn_to_actor(
 
     for (msg, notice_printed) in &msgs {
         if !*notice_printed {
-            app.push_system(format_inbox_system_notice(msg), false);
+            app.push_incoming_session_message(msg);
         }
     }
     let raw_msgs: Vec<SessionInboxMessage> = msgs.into_iter().map(|(m, _)| m).collect();
@@ -1078,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn submit_inbox_turn_skips_system_notice_when_already_printed() {
+    fn submit_inbox_turn_skips_session_card_when_already_printed() {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let actor = EngineActorHandle {
             cmd_tx,
@@ -1093,7 +1092,7 @@ mod tests {
         let msg_printed =
             SessionInboxMessage::new(SessionInboxKind::SessionMessage, "already shown");
         let msg_new = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "show me");
-        let expected_notice = format_inbox_system_notice(&msg_new);
+        let expected_header = selt_shared::session_inbox::format_inbox_card_header(&msg_new);
         let expected_prompt =
             format_inbox_messages_for_prompt(&[msg_printed.clone(), msg_new.clone()]);
         let mut active_cancel = None;
@@ -1105,15 +1104,20 @@ mod tests {
             &mut active_cancel,
         );
 
-        let system_notices: Vec<&str> = app
+        let incoming_cards: Vec<(&str, &str)> = app
             .entries
             .iter()
             .filter_map(|e| match e {
-                TranscriptEntry::System { text, .. } => Some(text.as_str()),
+                TranscriptEntry::SessionMessage {
+                    direction: crate::tui::state::SessionMessageDirection::Incoming,
+                    header,
+                    body,
+                    ..
+                } => Some((header.as_str(), body.as_str())),
                 _ => None,
             })
             .collect();
-        assert_eq!(system_notices, vec![expected_notice.as_str()]);
+        assert_eq!(incoming_cards, vec![(expected_header.as_str(), "show me")]);
 
         match cmd_rx.try_recv().expect("expected RunPrompt command") {
             EngineCmd::RunPrompt(job) => {

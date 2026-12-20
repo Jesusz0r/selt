@@ -85,7 +85,8 @@ impl TuiApp {
                 *manual_override = true;
                 *expanded
             }
-            Some(TranscriptEntry::Tool { expanded, .. }) => {
+            Some(TranscriptEntry::Tool { expanded, .. })
+            | Some(TranscriptEntry::SessionMessage { expanded, .. }) => {
                 *expanded = !*expanded;
                 *expanded
             }
@@ -143,7 +144,7 @@ impl TuiApp {
     pub fn toggle_latest_foldable(&mut self) -> bool {
         let target_idx = self.entries.iter().rposition(|entry| match entry {
             TranscriptEntry::Thinking { text, .. } => !text.is_empty(),
-            TranscriptEntry::Tool { .. } => true,
+            TranscriptEntry::Tool { .. } | TranscriptEntry::SessionMessage { .. } => true,
             _ => false,
         });
         target_idx.is_some_and(|idx| self.toggle_fold_at_index(idx))
@@ -160,7 +161,8 @@ impl TuiApp {
         if let Ok(target_id) = cleaned.parse::<u64>() {
             let target_idx = self.entries.iter().rposition(|entry| match entry {
                 TranscriptEntry::Thinking { entry_id, .. }
-                | TranscriptEntry::Tool { entry_id, .. } => *entry_id == target_id,
+                | TranscriptEntry::Tool { entry_id, .. }
+                | TranscriptEntry::SessionMessage { entry_id, .. } => *entry_id == target_id,
                 _ => false,
             });
             return target_idx.is_some_and(|idx| self.toggle_fold_at_index(idx));

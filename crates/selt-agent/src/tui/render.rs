@@ -16,7 +16,7 @@ use crate::tui::selection::{
     RenderedTranscriptLine, TranscriptViewportMeta, highlight_ansi_range, selection_range_on_line,
     strip_ansi,
 };
-use crate::tui::state::{TranscriptEntry, TuiApp};
+use crate::tui::state::{SessionMessageDirection, TranscriptEntry, TuiApp};
 use crate::tui::text::{
     EMPTY_STATE_LINES, render_markdown_lines_with_meta, sanitize_terminal_text, truncate_ansi_line,
     truncate_middle, visible_width, wrap_ansi_cols_with_meta, wrap_plain_cols,
@@ -31,6 +31,7 @@ const AMBER_BOLD: &str = "\x1b[1;33m";
 const BLUE_BOLD: &str = "\x1b[1;34m";
 const SELECT_HL: &str = "\x1b[7;34m";
 const GREEN: &str = "\x1b[32m";
+const YELLOW: &str = "\x1b[33m";
 const RED: &str = "\x1b[31m";
 const CYAN: &str = "\x1b[36m";
 const THINK_STYLE: &str = "\x1b[3;90m";
@@ -203,6 +204,7 @@ fn entry_kind_code(entry: &TranscriptEntry) -> u8 {
         TranscriptEntry::Tool { .. } => 2,
         TranscriptEntry::Assistant { .. } => 3,
         TranscriptEntry::System { .. } => 4,
+        TranscriptEntry::SessionMessage { .. } => 5,
     }
 }
 
@@ -216,9 +218,9 @@ fn entry_is_visible(entry: &TranscriptEntry, thinking_visible: bool) -> bool {
 
 fn entry_is_expanded(entry: &TranscriptEntry) -> bool {
     match entry {
-        TranscriptEntry::Thinking { expanded, .. } | TranscriptEntry::Tool { expanded, .. } => {
-            *expanded
-        }
+        TranscriptEntry::Thinking { expanded, .. }
+        | TranscriptEntry::Tool { expanded, .. }
+        | TranscriptEntry::SessionMessage { expanded, .. } => *expanded,
         _ => false,
     }
 }
@@ -227,12 +229,12 @@ fn needs_leading_gap(prev_kind: Option<u8>, prev_expanded: bool, curr_kind: u8) 
     let Some(prev) = prev_kind else {
         return false;
     };
-    if prev_expanded && matches!(prev, 1 | 2) {
+    if prev_expanded && matches!(prev, 1 | 2 | 5) {
         return true;
     }
     matches!(
         (prev, curr_kind),
-        (_, 0) | (0, _) | (1 | 2, 3) | (3, 1 | 2 | 4)
+        (_, 0) | (0, _) | (1 | 2 | 5, 3) | (3, 1 | 2 | 4 | 5)
     )
 }
 
@@ -302,6 +304,32 @@ fn entry_cache_key(entry: &TranscriptEntry, leading_gap: bool) -> EntryCacheKey 
                 hash_b: h2,
                 flag_a: *expanded,
                 flag_b: *ok,
+                leading_gap,
+            }
+        }
+        TranscriptEntry::SessionMessage {
+            entry_id,
+            direction,
+            header,
+            body,
+            expanded,
+        } => {
+            let mut h1 = DefaultHasher::new();
+            header.hash(&mut h1);
+            body.hash(&mut h1);
+            let mut h2 = 0xcbf29ce484222325u64;
+            h2 = fnv1a_update(h2, &(header.len() as u64).to_le_bytes());
+            h2 = fnv1a_update(h2, header.as_bytes());
+            h2 = fnv1a_update(h2, &(body.len() as u64).to_le_bytes());
+            h2 = fnv1a_update(h2, body.as_bytes());
+            EntryCacheKey {
+                kind: 5,
+                entry_id: *entry_id,
+                text_len: body.len(),
+                hash_a: h1.finish(),
+                hash_b: h2,
+                flag_a: *expanded,
+                flag_b: matches!(direction, SessionMessageDirection::Outgoing),
                 leading_gap,
             }
         }
@@ -866,6 +894,41 @@ fn render_single_entry(
                     lines.push(RenderedTranscriptLine::hard(format!(
                         "  {DIM}{line}{RESET}"
                     )));
+                }
+            }
+        }
+        TranscriptEntry::SessionMessage {
+            entry_id,
+            direction,
+            header,
+            body,
+            expanded,
+        } => {
+            if leading_gap {
+                lines.push(RenderedTranscriptLine::hard(String::new()));
+            }
+            let (arrow, color) = match direction {
+                SessionMessageDirection::Incoming => ("←", CYAN),
+                SessionMessageDirection::Outgoing => ("→", YELLOW),
+            };
+            let glyph = if *expanded { "▾" } else { "▸" };
+            let clean_header = sanitize_terminal_text(header);
+            if !*expanded && !body.is_empty() {
+                let preview = truncate_middle(&sanitize_terminal_text(body).replace('\n', " "), 64);
+                lines.push(RenderedTranscriptLine::hard(format!(
+                    "{color}\x1b]8;;selt-transcript://{entry_id}\x07{glyph} {arrow} {clean_header}{RESET} {DIM}({preview}){RESET}\x1b]8;;\x07"
+                )));
+            } else {
+                lines.push(RenderedTranscriptLine::hard(format!(
+                    "{color}\x1b]8;;selt-transcript://{entry_id}\x07{glyph} {arrow} {clean_header}\x1b]8;;\x07{RESET}"
+                )));
+                if *expanded && !body.is_empty() {
+                    let clean_body = sanitize_terminal_text(body);
+                    for line in wrap_plain_cols(&clean_body, wrap_w) {
+                        lines.push(RenderedTranscriptLine::hard(format!(
+                            "  {DIM}│{RESET} {line}"
+                        )));
+                    }
                 }
             }
         }

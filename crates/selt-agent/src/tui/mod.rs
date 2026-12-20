@@ -59,8 +59,8 @@ pub use crate::tui::ops::{
 };
 pub use crate::tui::render::{ScreenDiffState, render_frame, render_frame_diff};
 pub use crate::tui::state::{
-    ChoiceItem, ChoiceKind, ChoiceOverlay, SlashPickerItem, TranscriptEntry, TuiAction, TuiApp,
-    TuiSessionConfig,
+    ChoiceItem, ChoiceKind, ChoiceOverlay, SessionMessageDirection, SlashPickerItem,
+    TranscriptEntry, TuiAction, TuiApp, TuiSessionConfig,
 };
 pub use crate::tui::term::{KeyDecoder, RawTerminalGuard, TuiKey, parse_key_bytes, terminal_size};
 
@@ -276,7 +276,8 @@ fn run_tui_loop(
     let mut pending_bash_replies: BTreeMap<String, mpsc::Sender<bool>> = BTreeMap::new();
     let mut pending_inbox: Vec<(selt_shared::session_inbox::SessionInboxMessage, bool)> =
         Vec::new();
-    let mut pending_mid_turn_notices: Vec<String> = Vec::new();
+    let mut pending_mid_turn_notices: Vec<selt_shared::session_inbox::SessionInboxMessage> =
+        Vec::new();
     let mut needs_redraw = true;
     let mut last_size = terminal_size();
     let mut last_resize_check = Instant::now();
@@ -394,7 +395,7 @@ fn run_tui_loop(
                                 && !pending_mid_turn_notices.is_empty()
                             {
                                 for notice in pending_mid_turn_notices.drain(..) {
-                                    app.push_system(notice, false);
+                                    app.push_incoming_session_message(&notice);
                                 }
                                 app.scroll_to_bottom();
                             }
@@ -402,14 +403,11 @@ fn run_tui_loop(
                         }
                         BgWorkerMsg::InboxMessages(msgs) => {
                             if app.busy && engine_actor.turn_active.load(Ordering::Acquire) {
-                                let notices: Vec<String> = msgs
-                                    .iter()
-                                    .map(selt_shared::session_inbox::format_inbox_system_notice)
-                                    .collect();
+                                let cloned = msgs.clone();
                                 let overflow = engine_actor.mid_turn_inbox.push_batch(msgs);
-                                let accepted_len = notices.len().saturating_sub(overflow.len());
+                                let accepted_len = cloned.len().saturating_sub(overflow.len());
                                 pending_mid_turn_notices
-                                    .extend(notices.into_iter().take(accepted_len));
+                                    .extend(cloned.into_iter().take(accepted_len));
                                 for msg in overflow {
                                     pending_inbox.push((msg, false));
                                 }
@@ -524,7 +522,7 @@ fn run_tui_loop(
                             app.busy = false;
                             if !pending_mid_turn_notices.is_empty() {
                                 for notice in pending_mid_turn_notices.drain(..) {
-                                    app.push_system(notice, false);
+                                    app.push_incoming_session_message(&notice);
                                 }
                                 app.scroll_to_bottom();
                             }
@@ -1166,7 +1164,7 @@ fn run_tui_loop(
 
         if !pending_mid_turn_notices.is_empty() && !app.busy {
             for notice in pending_mid_turn_notices.drain(..) {
-                app.push_system(notice, false);
+                app.push_incoming_session_message(&notice);
             }
             app.scroll_to_bottom();
             needs_redraw = true;

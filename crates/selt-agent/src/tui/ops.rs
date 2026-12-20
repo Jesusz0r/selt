@@ -304,9 +304,27 @@ fn push_replay_text(app: &mut TuiApp, role: &MessageRole, text: &str) {
         return;
     }
     match role {
-        MessageRole::User => app.entries.push(TranscriptEntry::User {
-            text: text.to_string(),
-        }),
+        MessageRole::User => {
+            if selt_shared::session_inbox::is_session_inbox_prompt_text(trimmed) {
+                let sections = selt_shared::session_inbox::parse_inbox_prompt_sections(trimmed);
+                if !sections.is_empty() {
+                    for (header, body) in sections {
+                        let entry_id = app.alloc_entry_id();
+                        app.entries.push(TranscriptEntry::SessionMessage {
+                            entry_id,
+                            direction: crate::tui::state::SessionMessageDirection::Incoming,
+                            header,
+                            body,
+                            expanded: false,
+                        });
+                    }
+                    return;
+                }
+            }
+            app.entries.push(TranscriptEntry::User {
+                text: text.to_string(),
+            });
+        }
         MessageRole::Assistant => app.entries.push(TranscriptEntry::Assistant {
             text: text.to_string(),
         }),
@@ -317,6 +335,7 @@ fn push_replay_message_entries(
     app: &mut TuiApp,
     msg: &ReplayMessage,
     tool_indices: &mut BTreeMap<String, usize>,
+    outgoing_indices: &mut BTreeMap<String, (usize, Value)>,
 ) {
     match (&msg.role, &msg.content) {
         (MessageRole::User, ReplayContent::Text(t)) => {
@@ -340,6 +359,38 @@ fn push_replay_message_entries(
                         let out = b.get("content").and_then(Value::as_str).unwrap_or("");
                         let is_err = b.get("is_error").and_then(Value::as_bool) == Some(true);
                         let call_id = b.get("tool_use_id").and_then(Value::as_str);
+                        if let Some(cid) = call_id
+                            && let Some((idx, saved_input)) = outgoing_indices.remove(cid)
+                        {
+                            if let Some(entry) = app.entries.get_mut(idx) {
+                                if is_err {
+                                    let entry_id = match entry {
+                                        TranscriptEntry::SessionMessage { entry_id, .. } => {
+                                            *entry_id
+                                        }
+                                        _ => 0,
+                                    };
+                                    *entry = TranscriptEntry::Tool {
+                                        entry_id,
+                                        call_id: Some(cid.to_string()),
+                                        name: "sessions".into(),
+                                        path: None,
+                                        output: out.to_string(),
+                                        ok: false,
+                                        expanded: false,
+                                    };
+                                } else if let Some((new_header, _)) =
+                                    crate::engine::format_outgoing_session_message(
+                                        &saved_input,
+                                        out,
+                                    )
+                                    && let TranscriptEntry::SessionMessage { header, .. } = entry
+                                {
+                                    *header = new_header;
+                                }
+                            }
+                            continue;
+                        }
                         if let Some(cid) = call_id
                             && let Some(&idx) = tool_indices.get(cid)
                             && let Some(TranscriptEntry::Tool { output, ok, .. }) =
@@ -419,6 +470,24 @@ fn push_replay_message_entries(
                             .unwrap_or("tool")
                             .to_string();
                         let idx = app.entries.len();
+                        let input_val = b.get("input").cloned().unwrap_or(Value::Null);
+                        if name == "sessions"
+                            && let Some((header, body)) =
+                                crate::engine::format_outgoing_session_message(&input_val, "")
+                        {
+                            if let Some(cid) = call_id.clone() {
+                                outgoing_indices.insert(cid, (idx, input_val));
+                            }
+                            let entry_id = app.alloc_entry_id();
+                            app.entries.push(TranscriptEntry::SessionMessage {
+                                entry_id,
+                                direction: crate::tui::state::SessionMessageDirection::Outgoing,
+                                header,
+                                body,
+                                expanded: false,
+                            });
+                            continue;
+                        }
                         if let Some(cid) = call_id.clone() {
                             tool_indices.insert(cid, idx);
                         }
@@ -464,8 +533,9 @@ pub fn apply_resume_session(app: &mut TuiApp, bundle: &SessionBundle, stamp_ms: 
                 app.effort = eff;
             }
             let mut tool_indices = BTreeMap::new();
+            let mut outgoing_indices = BTreeMap::new();
             for msg in &replayed.messages {
-                push_replay_message_entries(app, msg, &mut tool_indices);
+                push_replay_message_entries(app, msg, &mut tool_indices, &mut outgoing_indices);
             }
             app.estimated_context_tokens = replayed
                 .messages
