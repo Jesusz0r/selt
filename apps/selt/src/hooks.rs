@@ -129,27 +129,6 @@ pub(crate) fn topbar_hooks() -> TopbarHooks<AppState> {
                 s.focus_terminal_if_visible(tx);
             }
         }),
-        on_toggle_schedules: Rc::new(|s, tx| {
-            if s.right_pane == RightPane::Schedules && !s.terminal_fullscreen {
-                s.close_schedules_panel();
-                s.focus_terminal_if_visible(tx);
-            } else {
-                s.open_schedules_panel();
-            }
-        }),
-        on_toggle_preview: Rc::new(|s, tx| {
-            if s.right_pane == RightPane::Preview && !s.terminal_fullscreen {
-                s.close_right_pane_completely();
-                s.previews.sync_tab_visibility(false);
-                s.save_layout_prefs();
-                s.focus_terminal_if_visible(tx);
-            } else {
-                s.run_command("open-web-preview", tx);
-                s.previews.sync_tab_visibility(true);
-            }
-        }),
-        on_toggle_editor: Rc::new(|s, tx| s.run_command("toggle-editor", tx)),
-        on_toggle_settings: Rc::new(|s, _| s.toggle_settings_modal()),
         on_close_popovers: Rc::new(|s, _| {
             s.close_active_modal();
         }),
@@ -289,7 +268,10 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         has_project: Rc::new(|s| s.workspace.active_project().is_some()),
         on_new_tab: Rc::new(|s, tx| {
             s.context_menu = None;
-            if s.active_modal == ActiveModal::TerminalChooser {
+            if s.active_modal == ActiveModal::TerminalChooser
+                && s.terminal_chooser.open
+                && s.terminal_chooser.mode == crate::terminal_chooser::ChooserMode::Agents
+            {
                 s.close_active_modal();
             } else {
                 s.set_active_modal(ActiveModal::TerminalChooser);
@@ -312,8 +294,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             } else {
                 s.terminal_chooser.close();
             }
-            s.spawn_default_shell();
-            s.focus_terminal_if_visible(tx);
+            s.spawn_right_shell(tx);
         }),
         on_open_folder: Rc::new(|s, tx| {
             if s.active_modal == ActiveModal::TerminalChooser {
@@ -422,34 +403,19 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             if s.terminals.handle_mouse_event(phase, x, y, shift_held) {
                 return;
             }
-            match phase {
-                Phase::Down => {
-                    if s.terminals.tab_rename.is_open() {
-                        s.commit_terminal_tab_rename(tx);
-                    }
-                    s.terminals.start_selection(x, y, clicks);
-                }
-                Phase::Move => {
-                    s.terminals.update_selection(x, y);
-                    if s.terminals.is_selection_autoscrolling() {
-                        tx.wake_after_key(
-                            rune::WakeKey::new(2),
-                            std::time::Duration::from_millis(45),
-                        );
-                    }
-                }
-                Phase::Up => {
-                    let scrolled_during_drag = s.terminals.drag_did_scroll();
-                    s.terminals.end_selection_drag();
-                    let dist = (x - start_x).hypot(y - start_y);
-                    if clicks <= 1 && dist < 3.0 && !scrolled_during_drag {
-                        s.terminals.clear_selection();
-                    } else {
-                        s.terminals.update_selection(x, y);
-                        s.terminals.end_selection_drag();
-                    }
-                }
+            if phase == Phase::Down && s.terminals.tab_rename.is_open() {
+                s.commit_terminal_tab_rename(tx);
             }
+            finish_terminal_selection_drag(
+                &mut s.terminals,
+                phase,
+                x,
+                y,
+                start_x,
+                start_y,
+                clicks,
+                tx,
+            );
         }),
         on_selection_drag_cancel: Rc::new(|s, _| s.terminals.end_selection_drag()),
         on_copy: Rc::new(|s, tx| {
@@ -498,21 +464,214 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
     }
 }
 
-pub(crate) fn terminal_accepts_ime(s: &AppState) -> bool {
+fn terminal_ime_overlay_guards(s: &AppState) -> bool {
     let explorer_open = s.show_explorer && !s.terminal_fullscreen;
-    (s.show_terminal || s.terminal_fullscreen)
-        && s.active_pane == ActivePane::Terminal
-        && s.terminals.active_tab().is_some()
-        && s.active_modal == ActiveModal::None
+    s.active_modal == ActiveModal::None
         && !s.palette.open
         && !s.terminal_chooser.open
-        && !s.terminals.find.open
-        && !s.terminals.tab_rename.is_open()
         && s.pending_unsaved.is_none()
         && (!explorer_open
             || (s.pending_delete.is_none()
                 && s.new_entry_kind.is_none()
                 && s.rename_target.is_none()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_terminal_selection_drag(
+    mgr: &mut selt_terminal::state::TerminalManager,
+    phase: Phase,
+    x: f32,
+    y: f32,
+    start_x: f32,
+    start_y: f32,
+    clicks: u32,
+    tx: &mut Tx,
+) {
+    match phase {
+        Phase::Down => mgr.start_selection(x, y, clicks),
+        Phase::Move => {
+            mgr.update_selection(x, y);
+            if mgr.is_selection_autoscrolling() {
+                tx.wake_after_key(rune::WakeKey::new(2), std::time::Duration::from_millis(45));
+            }
+        }
+        Phase::Up => {
+            let scrolled_during_drag = mgr.drag_did_scroll();
+            mgr.end_selection_drag();
+            let dist = (x - start_x).hypot(y - start_y);
+            if clicks <= 1 && dist < 3.0 && !scrolled_during_drag {
+                mgr.clear_selection();
+            } else {
+                mgr.update_selection(x, y);
+                mgr.end_selection_drag();
+            }
+        }
+    }
+}
+
+pub(crate) fn terminal_accepts_ime(s: &AppState) -> bool {
+    (s.show_terminal || s.terminal_fullscreen)
+        && s.active_pane == ActivePane::Terminal
+        && s.terminals.active_tab().is_some()
+        && !s.terminals.find.open
+        && !s.terminals.tab_rename.is_open()
+        && terminal_ime_overlay_guards(s)
+}
+
+pub(crate) fn shell_accepts_ime(s: &AppState) -> bool {
+    !s.terminal_fullscreen
+        && s.right_pane == RightPane::Shell
+        && s.active_pane == ActivePane::Shell
+        && s.shells.active_tab().is_some()
+        && !s.shells.find.open
+        && !s.shells.tab_rename.is_open()
+        && terminal_ime_overlay_guards(s)
+}
+
+pub(crate) fn shell_hooks() -> TerminalHooks<AppState> {
+    TerminalHooks {
+        get: Rc::new(|s| &s.shells),
+        get_find_mut: Rc::new(|s| &mut s.shells.find.query),
+        get_tab_rename_mut: Rc::new(|s| &mut s.shells.tab_rename.edit),
+        has_project: Rc::new(|s| s.workspace.active_project().is_some()),
+        on_new_tab: Rc::new(|s, tx| s.open_shell_chooser(tx)),
+        on_new_agent: Rc::new(|s, tx| {
+            s.spawn_core_agent();
+            s.focus_terminal_if_visible(tx);
+        }),
+        on_new_shell: Rc::new(|s, tx| s.spawn_right_shell(tx)),
+        on_open_folder: Rc::new(|s, tx| s.run_command("open-folder", tx)),
+        on_activate_tab: Rc::new(|s, idx, tx| {
+            s.active_pane = ActivePane::Shell;
+            let clicked_id = s.shells.tabs.get(idx).map(|t| t.id.as_str());
+            if s.shells.tab_rename.is_open()
+                && s.shells.tab_rename.target_tab_id.as_deref() != clicked_id
+            {
+                s.shells.cancel_tab_rename();
+            }
+            s.shells.activate_tab(idx);
+            if !s.shells.tab_rename.is_open() {
+                tx.focus_when_shown("shell-terminal-viewport", false);
+            }
+        }),
+        on_close_tab: Rc::new(|s, idx, tx| {
+            s.shells.close_tab(idx);
+            if s.shells.visible_tab_indices().is_empty() && s.right_pane == RightPane::Shell {
+                s.close_right_pane_completely();
+                s.save_layout_prefs();
+                s.focus_terminal_if_visible(tx);
+            } else {
+                tx.focus_when_shown("shell-terminal-viewport", false);
+            }
+        }),
+        on_move_tab: Rc::new(|s, from, to, _| {
+            s.active_pane = ActivePane::Shell;
+            s.shells.move_tab(from, to);
+        }),
+        on_begin_tab_rename: Rc::new(|s, idx, tx| {
+            if s.shells.start_tab_rename(idx) {
+                s.active_pane = ActivePane::Shell;
+                tx.focus("shell-terminal-tab-rename-input", false);
+            }
+        }),
+        on_commit_tab_rename: Rc::new(|s, tx| {
+            let _ = s.shells.commit_tab_rename();
+            tx.focus_when_shown("shell-terminal-viewport", false);
+        }),
+        on_cancel_tab_rename: Rc::new(|s, tx| {
+            s.shells.cancel_tab_rename();
+            tx.focus_when_shown("shell-terminal-viewport", false);
+        }),
+        on_tab_context_menu: Rc::new(|_s, _idx, _x, _y, _| {}),
+        on_toggle_find: Rc::new(|s, tx| {
+            if s.shells.toggle_find() {
+                tx.focus("shell-terminal-find-input", false);
+            } else {
+                tx.focus("shell-terminal-viewport", false);
+            }
+        }),
+        on_find_step: Rc::new(|s, dir, _| s.shells.step_find(dir)),
+        on_jump_bottom: Rc::new(|s, _| s.shells.scroll_active_to_bottom()),
+        on_viewport_layout: Rc::new(|s, rect, _| {
+            s.shells.resize_active_to_pixels(rect[2], rect[3]);
+        }),
+        on_wheel: Rc::new(|s, ev, _| s.shells.handle_wheel(ev.dy, ev.x, ev.y)),
+        on_focus: Rc::new(|s, _| {
+            s.active_pane = ActivePane::Shell;
+        }),
+        on_key: Rc::new(|s, ev, tx| {
+            if s.active_modal == ActiveModal::TerminalChooser || s.terminal_chooser.open {
+                return crate::terminal_chooser::handle_chooser_key(s, ev, tx);
+            }
+            s.active_pane = ActivePane::Shell;
+            s.shells.send_key(ev)
+        }),
+        on_paste: Rc::new(|s, txt, _| {
+            s.active_pane = ActivePane::Shell;
+            s.shells.send_paste(&txt)
+        }),
+        on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, shift_held, tx| {
+            s.active_pane = ActivePane::Shell;
+            s.context_menu = None;
+            if s.shells.handle_mouse_event(phase, x, y, shift_held) {
+                return;
+            }
+            if phase == Phase::Down && s.shells.tab_rename.is_open() {
+                let _ = s.shells.commit_tab_rename();
+            }
+            finish_terminal_selection_drag(
+                &mut s.shells,
+                phase,
+                x,
+                y,
+                start_x,
+                start_y,
+                clicks,
+                tx,
+            );
+        }),
+        on_selection_drag_cancel: Rc::new(|s, _| s.shells.end_selection_drag()),
+        on_copy: Rc::new(|s, tx| {
+            if let Some(sel) = s.shells.selected_text() {
+                tx.copy(sel);
+            }
+        }),
+        on_select_all: Rc::new(|s, _| {
+            s.active_pane = ActivePane::Shell;
+            s.shells.select_all();
+        }),
+        on_open_link: Rc::new(|s, target, tx| {
+            s.shells.end_selection_drag();
+            crate::terminal_chooser::open_terminal_link(s, target, tx);
+        }),
+        on_transcript_fold: Rc::new(|s, id, _| {
+            s.shells.end_selection_drag();
+            s.shells.send_transcript_fold(id);
+        }),
+        is_ime_active: Rc::new(shell_accepts_ime),
+        is_drop_hover: Rc::new(|_| false),
+        on_drop_hover: Rc::new(|_, _, _| {}),
+        on_drop_files: Rc::new(|s, files, tx| {
+            let escaped = files
+                .iter()
+                .map(|p| {
+                    let raw = p.to_string_lossy();
+                    format!("'{}'", raw.replace('\'', "'\\''"))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !escaped.is_empty() {
+                s.shells.send_paste(&format!("{escaped} "));
+            }
+            tx.focus_when_shown("shell-terminal-viewport", false);
+        }),
+        on_context_menu: Rc::new(|_, _, _| {}),
+        on_minimize: Rc::new(|s, tx| {
+            s.close_right_pane_completely();
+            s.save_layout_prefs();
+            s.focus_terminal_if_visible(tx);
+        }),
+    }
 }
 
 pub(crate) fn reset_preview_tab_transient_ui(s: &mut AppState) {
@@ -621,13 +780,7 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                 tx.scroll_into_view_in("preview-tabs-scroll", format!("preview-tab-{idx}"));
             }
         }),
-        on_switch_to_editor: Rc::new(|s, _| {
-            s.set_terminal_fullscreen(false);
-            s.set_right_pane(RightPane::Editor);
-            s.active_pane = ActivePane::Editor;
-            s.previews.sync_tab_visibility(false);
-            s.save_layout_prefs();
-        }),
+        on_toggle_expand: Rc::new(|s, _| s.toggle_preview_expand()),
         on_minimize: Rc::new(|s, tx| {
             s.minimize_editor();
             s.previews.sync_tab_visibility(false);

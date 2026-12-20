@@ -183,9 +183,23 @@ pub fn find_overlay<S: 'static>(
     on_step: FindStepHook<S>,
     on_close: FindCloseHook<S>,
 ) -> Option<El> {
+    find_overlay_with_prefix(find, viewport_w, p, get_find_mut, on_step, on_close, "")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn find_overlay_with_prefix<S: 'static>(
+    find: &TerminalFindState,
+    viewport_w: f32,
+    p: SeltPalette,
+    get_find_mut: FindEditHook<S>,
+    on_step: FindStepHook<S>,
+    on_close: FindCloseHook<S>,
+    key_prefix: &str,
+) -> Option<El> {
     if !find.open {
         return None;
     }
+    let pk = |name: &str| crate::view::prefixed_key(key_prefix, name);
     let status = find.status_label();
     let on_enter_step = on_step.clone();
     let on_change = on_step.clone();
@@ -197,7 +211,7 @@ pub fn find_overlay<S: 'static>(
 
     Some(
         row()
-            .key("terminal-find-bar")
+            .key(pk("terminal-find-bar"))
             .absolute(left, 8.0)
             .w(bar_w)
             .h(34.0)
@@ -222,7 +236,7 @@ pub fn find_overlay<S: 'static>(
             })
             .child(
                 text_input(&find.query, TextStyle::new(12.0, 400.0))
-                    .key("terminal-find-input")
+                    .key(pk("terminal-find-input"))
                     .label("Find in terminal")
                     .single_line()
                     .align_y(Align::Center)
@@ -245,7 +259,7 @@ pub fn find_overlay<S: 'static>(
                     .min_w(44.0),
             )
             .child(find_nav_btn(
-                "terminal-find-prev",
+                pk("terminal-find-prev"),
                 "↑",
                 "Previous match",
                 p,
@@ -254,7 +268,7 @@ pub fn find_overlay<S: 'static>(
                 },
             ))
             .child(find_nav_btn(
-                "terminal-find-next",
+                pk("terminal-find-next"),
                 "↓",
                 "Next match",
                 p,
@@ -263,7 +277,7 @@ pub fn find_overlay<S: 'static>(
                 },
             ))
             .child(find_nav_btn(
-                "terminal-find-close",
+                pk("terminal-find-close"),
                 "×",
                 "Close find",
                 p,
@@ -273,7 +287,7 @@ pub fn find_overlay<S: 'static>(
 }
 
 fn find_nav_btn<S: 'static>(
-    key: &'static str,
+    key: String,
     glyph: &'static str,
     label: &'static str,
     p: SeltPalette,

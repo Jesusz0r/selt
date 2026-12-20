@@ -122,6 +122,10 @@ impl AppState {
                     self.preview_drawer_filter.focused = false;
                     self.preview_confirm_clear_site = None;
                     self.preview_inspect_drag = None;
+                    if self.preview_expanded_hid_terminal {
+                        self.show_terminal = true;
+                        self.preview_expanded_hid_terminal = false;
+                    }
                 }
                 RightPane::Checks => {
                     self.checks_ui.custom_command.focused = false;
@@ -140,6 +144,11 @@ impl AppState {
                         edit.focused = false;
                     }
                 }
+                RightPane::Shell => {
+                    self.shells.find.query.focused = false;
+                    self.shells.tab_rename.edit.focused = false;
+                    self.shells.end_selection_drag();
+                }
                 RightPane::None | RightPane::Review => {}
             }
         }
@@ -148,10 +157,121 @@ impl AppState {
             .sync_tab_visibility(pane == RightPane::Preview && !self.terminal_fullscreen);
     }
 
+    pub(crate) fn spawn_right_shell(&mut self, tx: &mut Tx) {
+        self.spawn_right_shell_path(selt_runtime::terminal::default_shell(), tx);
+    }
+
+    pub(crate) fn spawn_right_shell_path(&mut self, shell: String, tx: &mut Tx) {
+        let key = self.active_project_key();
+        self.shells.set_active_project(key);
+        let cwd = self.default_terminal_cwd();
+        let env = self.shell_hook_and_cli_env();
+        match self.shells.spawn_shell_path_with_env(cwd, shell, env) {
+            Ok(_id) => {
+                self.set_terminal_fullscreen(false);
+                self.set_right_pane(RightPane::Shell);
+                self.active_pane = ActivePane::Shell;
+                tx.focus_when_shown("shell-terminal-viewport", false);
+                self.save_layout_prefs();
+            }
+            Err(err) => {
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Terminal failed: {err}"),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn open_shell_chooser(&mut self, tx: &mut Tx) {
+        self.context_menu = None;
+        if self.active_modal == ActiveModal::TerminalChooser
+            && self.terminal_chooser.open
+            && self.terminal_chooser.mode == crate::terminal_chooser::ChooserMode::Shells
+        {
+            self.close_active_modal();
+            tx.focus_when_shown("shell-terminal-viewport", false);
+        } else {
+            self.set_active_modal(ActiveModal::TerminalChooser);
+            self.terminal_chooser.open_shells();
+            tx.focus("terminal-chooser", false);
+        }
+    }
+
+    pub(crate) fn open_right_shell_pane(&mut self, tx: &mut Tx) {
+        let key = self.active_project_key();
+        self.shells.set_active_project(key);
+        if self.shells.visible_tab_indices().is_empty() {
+            self.spawn_right_shell(tx);
+            return;
+        }
+        self.set_terminal_fullscreen(false);
+        self.set_right_pane(RightPane::Shell);
+        self.active_pane = ActivePane::Shell;
+        tx.focus_when_shown("shell-terminal-viewport", false);
+        self.save_layout_prefs();
+    }
+
+    pub(crate) fn toggle_right_rail_pane(&mut self, pane: RightPane, tx: &mut Tx) {
+        if !self.terminal_fullscreen && self.right_pane == pane {
+            self.close_right_pane_completely();
+            self.save_layout_prefs();
+            self.focus_terminal_if_visible(tx);
+            return;
+        }
+        match pane {
+            RightPane::Editor => {
+                self.set_terminal_fullscreen(false);
+                self.set_right_pane(RightPane::Editor);
+                self.active_pane = ActivePane::Editor;
+            }
+            RightPane::Preview => {
+                self.run_command("open-web-preview", tx);
+                self.previews.sync_tab_visibility(true);
+            }
+            RightPane::Shell => {
+                self.open_right_shell_pane(tx);
+                return;
+            }
+            RightPane::PlanBoard => {
+                self.open_plan_board_panel();
+            }
+            RightPane::Review => {
+                if self.terminals.active_tab().is_some() {
+                    self.open_review_for_active_terminal();
+                } else {
+                    self.set_terminal_fullscreen(false);
+                    self.set_right_pane(RightPane::Review);
+                    self.review_ui.snapshot_view = None;
+                    self.review_ui.terminal_id = None;
+                    self.review_ui.active_path = None;
+                    self.active_pane = ActivePane::Editor;
+                }
+            }
+            RightPane::Checks => {
+                self.open_checks_panel();
+            }
+            RightPane::Worldlines => {
+                self.open_worldlines_panel();
+            }
+            RightPane::Schedules => {
+                self.open_schedules_panel();
+            }
+            RightPane::None => {
+                self.close_right_pane_completely();
+                self.save_layout_prefs();
+                self.focus_terminal_if_visible(tx);
+                return;
+            }
+        }
+        self.save_layout_prefs();
+    }
+
     /// Close the entire right-side pane (Checks, Plan Board, Worldlines, Review,
     /// Snapshot, Schedules, Preview, or Editor), leaving the terminal visible and active.
     pub(crate) fn close_right_pane_completely(&mut self) {
         self.set_right_pane(RightPane::None);
+        self.preview_expanded_hid_terminal = false;
         self.review_ui.snapshot_view = None;
         self.review_ui.cached_hunks.clear();
         self.review_ui.cached_error = None;
@@ -159,6 +279,18 @@ impl AppState {
             self.show_terminal = true;
         }
         self.active_pane = ActivePane::Terminal;
+    }
+
+    pub(crate) fn toggle_preview_expand(&mut self) {
+        if self.show_terminal {
+            self.show_terminal = false;
+            self.preview_expanded_hid_terminal = true;
+            self.active_pane = ActivePane::Preview;
+        } else {
+            self.show_terminal = true;
+            self.preview_expanded_hid_terminal = false;
+        }
+        self.save_layout_prefs();
     }
 
     pub(crate) fn blur_settings_inputs(&mut self) {
@@ -529,10 +661,17 @@ impl AppState {
             }
             "refresh" => self.refresh_tree(),
             "new-terminal" => {
-                self.context_menu = None;
-                self.set_active_modal(ActiveModal::TerminalChooser);
-                self.terminal_chooser.open();
-                tx.focus("terminal-chooser", false);
+                if self.active_pane == ActivePane::Shell
+                    && self.right_pane == RightPane::Shell
+                    && !self.terminal_fullscreen
+                {
+                    self.open_shell_chooser(tx);
+                } else {
+                    self.context_menu = None;
+                    self.set_active_modal(ActiveModal::TerminalChooser);
+                    self.terminal_chooser.open();
+                    tx.focus("terminal-chooser", false);
+                }
             }
             "terminal.new_agent" => {
                 if self.active_modal == ActiveModal::TerminalChooser {
@@ -562,7 +701,16 @@ impl AppState {
                 self.terminals.prev_tab();
                 self.focus_terminal_if_visible(tx);
             }
-            "abort-terminal" => self.terminals.send_interrupt(),
+            "abort-terminal" => {
+                if self.active_pane == ActivePane::Shell
+                    && self.right_pane == RightPane::Shell
+                    && !self.terminal_fullscreen
+                {
+                    self.shells.send_interrupt();
+                } else {
+                    self.terminals.send_interrupt();
+                }
+            }
             "toggle-thinking" => {
                 self.update_prefs(|p| p.show_thinking = !p.show_thinking);
                 self.terminals
@@ -624,11 +772,12 @@ impl AppState {
                     }
                     return;
                 }
-                let term_focused = self.active_pane == ActivePane::Terminal
-                    && self
-                        .editor
-                        .active_text_edit_mut()
-                        .is_none_or(|e| !e.focused);
+                let term_focused =
+                    matches!(self.active_pane, ActivePane::Terminal | ActivePane::Shell)
+                        && self
+                            .editor
+                            .active_text_edit_mut()
+                            .is_none_or(|e| !e.focused);
                 self.update_prefs(|p| {
                     let target = if term_focused {
                         &mut p.terminal_font_size
@@ -824,6 +973,7 @@ impl AppState {
         let github_open = self.active_modal == ActiveModal::Github;
         let commit_open = self.active_modal == ActiveModal::Commit;
         let terminal_open = self.show_terminal || self.terminal_fullscreen;
+        let shell_open = right_open && self.right_pane == RightPane::Shell;
         let preview_open = right_open && self.right_pane == RightPane::Preview;
 
         if right_open
@@ -836,7 +986,7 @@ impl AppState {
         let settings_tab = self.settings_tab;
         let mcp_sub = self.mcp_ui.sub_tab;
         let mcp_stdio = self.mcp_ui.custom_stdio;
-        let modal_inputs: [(bool, &mut TextEdit); 27] = [
+        let modal_inputs: [(bool, &mut TextEdit); 29] = [
             (self.palette.open, &mut self.palette.query),
             (explorer_open, &mut self.explorer_filter),
             (
@@ -864,6 +1014,14 @@ impl AppState {
             (
                 terminal_open && self.terminals.tab_rename.is_open(),
                 &mut self.terminals.tab_rename.edit,
+            ),
+            (
+                shell_open && self.shells.find.open,
+                &mut self.shells.find.query,
+            ),
+            (
+                shell_open && self.shells.tab_rename.is_open(),
+                &mut self.shells.tab_rename.edit,
             ),
             (github_open, &mut self.github_modal.ref_input),
             (github_open, &mut self.github_modal.note_input),
@@ -1034,6 +1192,14 @@ impl AppState {
             {
                 return;
             }
+            if self.active_pane == ActivePane::Shell
+                && self.right_pane == RightPane::Shell
+                && !self.terminal_fullscreen
+            {
+                self.shells.open_find();
+                tx.focus("shell-terminal-find-input", false);
+                return;
+            }
             let editor_focused = self
                 .editor
                 .active_text_edit_any_mut()
@@ -1095,6 +1261,8 @@ impl AppState {
                             s.editor.refresh_find_matches();
                         } else if s.terminals.find.query.focused {
                             s.terminals.refresh_find();
+                        } else if s.shells.find.query.focused {
+                            s.shells.refresh_find();
                         } else if s.palette.query.focused {
                             let root = s.active_root();
                             let wake = s.bg_wake.clone();
@@ -1113,6 +1281,8 @@ impl AppState {
                 self.editor.refresh_find_matches();
             } else if mutated && self.terminals.find.query.focused {
                 self.terminals.refresh_find();
+            } else if mutated && self.shells.find.query.focused {
+                self.shells.refresh_find();
             } else if mutated && self.palette.query.focused {
                 let root = self.active_root();
                 let wake = self.bg_wake.clone();
@@ -1150,6 +1320,27 @@ impl AppState {
                 if self.right_pane == RightPane::Editor && !self.terminal_fullscreen =>
             {
                 self.apply_code_editor_action(cmd, tx);
+            }
+            ActivePane::Shell
+                if self.right_pane == RightPane::Shell && !self.terminal_fullscreen =>
+            {
+                match cmd {
+                    "copy" => {
+                        if let Some(sel) = self.shells.selected_text() {
+                            tx.copy(sel);
+                        }
+                    }
+                    "paste" => {
+                        tx.read_clipboard(|s: &mut AppState, content, _| {
+                            let txt = content.text();
+                            if !txt.is_empty() {
+                                s.shells.send_paste(txt);
+                            }
+                        });
+                    }
+                    "select-all" => self.shells.select_all(),
+                    _ => {}
+                }
             }
             _ => match cmd {
                 "copy" => {
@@ -1363,26 +1554,6 @@ fn key_event_to_preview_spec(event: &KeyEvent) -> Option<String> {
 }
 
 impl AppState {
-    pub(crate) fn spawn_default_shell(&mut self) {
-        let cwd = self.default_terminal_cwd();
-        let shell = selt_runtime::terminal::default_shell();
-        let env = self.shell_hook_and_cli_env();
-        match self.terminals.spawn_shell_path_with_env(cwd, shell, env) {
-            Ok(_id) => {
-                self.show_terminal = true;
-                self.active_pane = ActivePane::Terminal;
-                self.set_terminal_fullscreen(false);
-                crate::terminal_chooser::save_active_roster(self);
-            }
-            Err(err) => {
-                self.push_toast(
-                    crate::notifications::ToastTone::Error,
-                    format!("Terminal failed: {err}"),
-                );
-            }
-        }
-    }
-
     pub(crate) fn apply_agent_edited_paths(&mut self) {
         let edited = self.terminals.take_edited_paths();
         if edited.is_empty() {

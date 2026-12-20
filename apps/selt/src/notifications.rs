@@ -915,7 +915,7 @@ pub(crate) fn notification_toast(
 ) -> El {
     let tid = notice.terminal_id.clone();
     let is_preview_handoff = notice.title == "Preview handoff";
-    let width = (window_span[0] - 32.0).clamp(220.0, 340.0);
+    let width = (window_span[0] - 70.0).clamp(220.0, 340.0);
     let is_light = theme == ThemeId::Light;
     let tone = notice.tone;
     let title = notice.title;
@@ -974,7 +974,7 @@ pub(crate) fn notification_toast(
             .key("notification-toast")
             .role("status")
             .label(format!("{title} from {}", notice.terminal_id))
-            .pin(None, Some(50.0), Some(16.0), None),
+            .pin(None, Some(50.0), Some(54.0), None),
         width,
         tone,
         p,
@@ -1043,7 +1043,7 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
     if state.stacked_toasts.is_empty() {
         return None;
     }
-    let width = (state.window_span[0] - 32.0).clamp(220.0, 340.0);
+    let width = (state.window_span[0] - 70.0).clamp(220.0, 340.0);
     let is_light = state.prefs.theme == ThemeId::Light;
     let body_style = TextStyle::new(12.0, 400.0).lh(17.0);
     let mut stack = col()
@@ -1051,7 +1051,7 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
         .w(width)
         .max_w(width)
         .gap(8.0)
-        .pin(None, None, Some(16.0), Some(40.0));
+        .pin(None, None, Some(54.0), Some(40.0));
     for toast in &state.stacked_toasts {
         let tid = toast.id;
         let is_handoff_toast = toast.preview_handoff_id.is_some();

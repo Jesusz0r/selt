@@ -206,9 +206,17 @@ impl AppState {
                 && self.terminals.tab_rename.edit.focused)
             || (self.palette.open && self.palette.query.focused)
             || (right_open
+                && self.right_pane == RightPane::Shell
+                && ((self.shells.find.open && self.shells.find.query.focused)
+                    || (self.shells.tab_rename.is_open() && self.shells.tab_rename.edit.focused)))
+            || (right_open
                 && self.right_pane == RightPane::Editor
                 && self.editor.find_open
                 && self.editor.find_input.focused)
+            || (right_open
+                && self.right_pane == RightPane::Shell
+                && ((self.shells.find.open && self.shells.find.query.focused)
+                    || (self.shells.tab_rename.is_open() && self.shells.tab_rename.edit.focused)))
             || (right_open
                 && self.right_pane == RightPane::Editor
                 && self.editor.active_tab().is_some_and(|t| match &t.content {
@@ -870,6 +878,7 @@ impl AppState {
             self.plan_board_ui.project_claims.release_project(&key);
             self.remove_project_claims_snapshot(&key);
             self.terminals.close_project_tabs(&key);
+            self.shells.close_project_tabs(&key);
             let closed_preview_ids: Vec<String> = self
                 .previews
                 .sessions()

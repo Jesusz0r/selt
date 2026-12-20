@@ -100,6 +100,7 @@ pub(crate) enum ActivePane {
     Terminal,
     Editor,
     Preview,
+    Shell,
 }
 
 /// Mutually exclusive right-hand workbench pane.
@@ -109,6 +110,7 @@ pub(crate) enum RightPane {
     None,
     Editor,
     Preview,
+    Shell,
     Review,
     Checks,
     Worldlines,
@@ -155,6 +157,7 @@ pub(crate) struct AppState {
     pub(crate) pending_unsaved: Option<PendingUnsavedPrompt>,
     pub(crate) pending_draft_writes: HashMap<String, PendingDraftWrite>,
     pub(crate) terminals: TerminalManager,
+    pub(crate) shells: TerminalManager,
     pub(crate) timeline: TimelineReviewStore,
     pub(crate) timeline_ui: TimelineUiState,
     pub(crate) activity_ui: ActivityUiState,
@@ -203,6 +206,7 @@ pub(crate) struct AppState {
     pub(crate) last_preview_draft: Option<String>,
     pub(crate) show_explorer: bool,
     pub(crate) show_terminal: bool,
+    pub(crate) preview_expanded_hid_terminal: bool,
     pub(crate) right_pane: RightPane,
     pub(crate) terminal_fullscreen: bool,
     pub(crate) explorer_width: f32,
@@ -307,6 +311,7 @@ impl AppState {
             pending_unsaved: None,
             pending_draft_writes: HashMap::new(),
             terminals: TerminalManager::new(Some(events_dir)),
+            shells: TerminalManager::new(None),
             timeline: TimelineReviewStore::new(),
             timeline_ui: TimelineUiState::default(),
             activity_ui: ActivityUiState::default(),
@@ -355,6 +360,7 @@ impl AppState {
             last_preview_draft: None,
             show_explorer: false,
             show_terminal: true,
+            preview_expanded_hid_terminal: false,
             right_pane: RightPane::None,
             terminal_fullscreen: false,
             explorer_width: 224.0,
@@ -510,7 +516,8 @@ impl AppState {
         self.previews.set_waker(wake.clone());
         self.verify.set_waker(wake.clone());
         self.app_updater.set_waker(wake.clone());
-        self.terminals.set_waker(wake);
+        self.terminals.set_waker(wake.clone());
+        self.shells.set_waker(wake);
         self.apply_prefs_to_components();
         self.sync_watcher_roots();
 
@@ -547,6 +554,9 @@ impl AppState {
             .set_font_family(self.prefs.font_family.clone());
         self.terminals.set_font_size(self.prefs.terminal_font_size);
         self.terminals.set_theme_id(self.prefs.theme);
+        self.shells.set_font_family(self.prefs.font_family.clone());
+        self.shells.set_font_size(self.prefs.terminal_font_size);
+        self.shells.set_theme_id(self.prefs.theme);
     }
 
     pub(crate) fn persist_preferences_if_healthy(&mut self) {
@@ -802,7 +812,8 @@ impl AppState {
                 writer.flush_sync();
             }
             let drafts = self.drafts.load_drafts(&key);
-            self.terminals.set_active_project(key);
+            self.terminals.set_active_project(key.clone());
+            self.shells.set_active_project(key);
             for (rel_path, content) in drafts {
                 if validate_rel_path(&rel_path).is_err() {
                     continue;
@@ -1281,6 +1292,9 @@ impl AppState {
             }
             self.poll_exited_handoff_children();
             self.sync_attention_and_notifications();
+            changed = true;
+        }
+        if self.shells.poll() {
             changed = true;
         }
         if self.verify.poll() {

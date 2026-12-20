@@ -454,7 +454,7 @@ pub(crate) fn dispatch_custom_shortcuts(
         && !event.mods.ctrl
         && !event.mods.cmd
         && !event.mods.shift
-        && state.active_pane != ActivePane::Terminal
+        && !matches!(state.active_pane, ActivePane::Terminal | ActivePane::Shell)
         && !state.has_focused_text_input()
     {
         if matches!(event.key, Key::Up) {
@@ -497,7 +497,8 @@ pub(crate) fn dispatch_custom_shortcuts(
             if agent_terminal_focused && is_tui_owned_chord(&chord) {
                 return false;
             }
-            let resolved_cmd = if cmd == "terminal-find" && state.active_pane == ActivePane::Editor
+            let resolved_cmd = if cmd == "terminal-find"
+                && matches!(state.active_pane, ActivePane::Editor | ActivePane::Shell)
             {
                 "find"
             } else {

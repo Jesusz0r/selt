@@ -17,7 +17,7 @@ use selt_runtime::activity::ActivityStatus;
 use selt_shared::preferences::ThemeId;
 
 use crate::emulator::RenderedLine;
-use crate::find::find_overlay;
+use crate::find::find_overlay_with_prefix;
 use crate::links::TerminalLinkTarget;
 use crate::state::{CursorPrefixCacheKey, TerminalManager, TerminalTabKind};
 use crate::theme::terminal_theme;
@@ -172,8 +172,16 @@ fn empty_hint(keys: &[&str], label: &str, p: SeltPalette) -> El {
     )
 }
 
+pub(crate) fn prefixed_key(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}{name}")
+    }
+}
+
 fn empty_action_btn<S: 'static>(
-    key: &'static str,
+    key: String,
     label: &'static str,
     primary: bool,
     p: SeltPalette,
@@ -203,19 +211,20 @@ fn empty_placeholder<S: 'static>(
     has_project: bool,
     p: SeltPalette,
     hooks: &TerminalHooks<S>,
+    key_prefix: &str,
 ) -> El {
     let mut actions = row()
         .gap(space::S2)
         .center_y()
         .child(empty_action_btn(
-            "terminal-empty-agent",
+            prefixed_key(key_prefix, "terminal-empty-agent"),
             "New chat",
             true,
             p,
             hooks.on_new_agent.clone(),
         ))
         .child(empty_action_btn(
-            "terminal-empty-shell",
+            prefixed_key(key_prefix, "terminal-empty-shell"),
             "Open shell",
             false,
             p,
@@ -223,7 +232,7 @@ fn empty_placeholder<S: 'static>(
         ));
     if has_project {
         return col()
-            .key("terminal-empty")
+            .key(prefixed_key(key_prefix, "terminal-empty"))
             .grow(1.0)
             .w_full()
             .center()
@@ -248,7 +257,7 @@ fn empty_placeholder<S: 'static>(
         "Ctrl+"
     };
     actions = actions.child(empty_action_btn(
-        "terminal-empty-open-folder",
+        prefixed_key(key_prefix, "terminal-empty-open-folder"),
         "Open folder",
         false,
         p,
@@ -256,7 +265,7 @@ fn empty_placeholder<S: 'static>(
     ));
 
     col()
-        .key("terminal-empty")
+        .key(prefixed_key(key_prefix, "terminal-empty"))
         .grow(1.0)
         .w_full()
         .center()
@@ -315,8 +324,17 @@ fn tab_shell_badge(kind: &TerminalTabKind) -> Option<String> {
     }
 }
 
-fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHooks<S>) -> El {
-    let mut list = row().key("terminal-tab-list").h_full().center_y().gap(2.0);
+fn tab_bar<S: 'static>(
+    mgr: &TerminalManager,
+    p: SeltPalette,
+    hooks: &TerminalHooks<S>,
+    key_prefix: &str,
+) -> El {
+    let mut list = row()
+        .key(prefixed_key(key_prefix, "terminal-tab-list"))
+        .h_full()
+        .center_y()
+        .gap(2.0);
 
     let visible = mgr.visible_tab_indices();
     let tab_count = visible.len();
@@ -324,7 +342,14 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         let tab = &mgr.tabs[idx];
         let is_active = mgr.active == Some(idx);
         let status = mgr.activity.status_for(&tab.id);
-        let dot_color = activity_color(status, p);
+        let dot_color = match (&tab.kind, status) {
+            (TerminalTabKind::Shell { .. }, ActivityStatus::Unknown) => match tab.exited_code {
+                None => p.green,
+                Some(0) => p.text_dim,
+                Some(_) => p.red,
+            },
+            _ => activity_color(status, p),
+        };
         let on_activate = hooks.on_activate_tab.clone();
         let on_close = hooks.on_close_tab.clone();
         let on_move = hooks.on_move_tab.clone();
@@ -334,7 +359,10 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         let is_renaming = mgr.tab_rename.target_tab_id.as_deref() == Some(tab.id.as_str());
 
         let mut wrap = row()
-            .key(format!("terminal-tab-wrap-{vis_idx}"))
+            .key(prefixed_key(
+                key_prefix,
+                &format!("terminal-tab-wrap-{vis_idx}"),
+            ))
             .h_full()
             .shrink_by(0.0)
             .center_y()
@@ -357,7 +385,10 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         }
 
         let dot = el()
-            .key(format!("terminal-tab-dot-{vis_idx}"))
+            .key(prefixed_key(
+                key_prefix,
+                &format!("terminal-tab-dot-{vis_idx}"),
+            ))
             .size(6.0, 6.0)
             .radius(3.0)
             .shrink_by(0.0)
@@ -365,20 +396,23 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
             .a11y_hidden();
 
         let shell_badge = tab_shell_badge(&tab.kind).map(|badge| {
-            el().key(format!("terminal-tab-shell-{vis_idx}"))
-                .h(16.0)
-                .px(5.0)
-                .shrink_by(0.0)
-                .center()
-                .radius(4.0)
-                .fill(p.bg_raised)
-                .a11y_hidden()
-                .child(
-                    text(badge)
-                        .font(TextStyle::new(9.5, 600.0).mono())
-                        .color(p.text_dim)
-                        .a11y_hidden(),
-                )
+            el().key(prefixed_key(
+                key_prefix,
+                &format!("terminal-tab-shell-{vis_idx}"),
+            ))
+            .h(16.0)
+            .px(5.0)
+            .shrink_by(0.0)
+            .center()
+            .radius(4.0)
+            .fill(p.bg_raised)
+            .a11y_hidden()
+            .child(
+                text(badge)
+                    .font(TextStyle::new(9.5, 600.0).mono())
+                    .color(p.text_dim)
+                    .a11y_hidden(),
+            )
         });
 
         if is_renaming {
@@ -388,7 +422,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
             let on_cancel_key = hooks.on_cancel_tab_rename.clone();
             let on_cancel_btn = hooks.on_cancel_tab_rename.clone();
             let mut group = row()
-                .key(format!("terminal-tab-{vis_idx}"))
+                .key(prefixed_key(key_prefix, &format!("terminal-tab-{vis_idx}")))
                 .role("group")
                 .label(format!("Terminal {}", tab.title))
                 .checked(is_active)
@@ -404,7 +438,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
             group = group
                 .child(
                     text_input(&mgr.tab_rename.edit, TextStyle::new(12.0, 400.0))
-                        .key("terminal-tab-rename-input")
+                        .key(prefixed_key(key_prefix, "terminal-tab-rename-input"))
                         .label("Session name")
                         .single_line()
                         .autofocus()
@@ -428,7 +462,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                         }),
                 )
                 .child(
-                    el().key("terminal-tab-rename-confirm")
+                    el().key(prefixed_key(key_prefix, "terminal-tab-rename-confirm"))
                         .role("button")
                         .label("Confirm rename")
                         .focusable(true)
@@ -442,7 +476,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                         .child(text("✓").font(type_::LABEL).color(p.accent).a11y_hidden()),
                 )
                 .child(
-                    el().key("terminal-tab-rename-cancel")
+                    el().key(prefixed_key(key_prefix, "terminal-tab-rename-cancel"))
                         .role("button")
                         .label("Cancel rename")
                         .focusable(true)
@@ -459,7 +493,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         } else {
             let on_activate_press = hooks.on_activate_tab.clone();
             let mut body = row()
-                .key(format!("terminal-tab-{vis_idx}"))
+                .key(prefixed_key(key_prefix, &format!("terminal-tab-{vis_idx}")))
                 .role("button")
                 .label(format!("Terminal {}", tab.title))
                 .checked(is_active)
@@ -510,7 +544,10 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                     .a11y_hidden(),
             );
             let close_btn = el()
-                .key(format!("terminal-tab-close-{vis_idx}"))
+                .key(prefixed_key(
+                    key_prefix,
+                    &format!("terminal-tab-close-{vis_idx}"),
+                ))
                 .role("button")
                 .label(format!("Close {}", tab.id))
                 .focusable(true)
@@ -543,7 +580,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
     let on_tab_drop_files = hooks.on_drop_files.clone();
 
     let list_scroll = row()
-        .key("terminal-tab-scroll")
+        .key(prefixed_key(key_prefix, "terminal-tab-scroll"))
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -553,7 +590,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         .child(list);
 
     row()
-        .key("terminal-tabs")
+        .key(prefixed_key(key_prefix, "terminal-tabs"))
         .w_full()
         .h(42.0)
         .pl(10.0)
@@ -571,22 +608,30 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         .child(list_scroll)
         .child(
             row()
-                .key("terminal-tab-actions")
+                .key(prefixed_key(key_prefix, "terminal-tab-actions"))
                 .gap(2.0)
                 .shrink_by(0.0)
                 .center_y()
                 .child(icon_btn(
-                    "terminal-new",
+                    prefixed_key(key_prefix, "terminal-new"),
                     "+",
-                    "New terminal",
+                    if key_prefix.is_empty() {
+                        "New agent"
+                    } else {
+                        "New terminal"
+                    },
                     false,
                     p,
                     on_new,
                 ))
                 .child(icon_btn(
-                    "terminal-minimize",
-                    "‹",
-                    "Minimize terminal",
+                    prefixed_key(key_prefix, "terminal-minimize"),
+                    if key_prefix.is_empty() { "‹" } else { "×" },
+                    if key_prefix.is_empty() {
+                        "Minimize terminal"
+                    } else {
+                        "Close terminal"
+                    },
                     false,
                     p,
                     on_min,
@@ -595,7 +640,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
 }
 
 fn icon_btn<S: 'static>(
-    key: &'static str,
+    key: String,
     glyph: &'static str,
     a11y_label: &'static str,
     active: bool,
@@ -637,11 +682,21 @@ pub fn terminal_pane_with_footer<S: 'static>(
     hooks: &TerminalHooks<S>,
     footer: Option<El>,
 ) -> El {
+    terminal_pane_with_prefix(s, theme, hooks, footer, "")
+}
+
+pub fn terminal_pane_with_prefix<S: 'static>(
+    s: &S,
+    theme: ThemeId,
+    hooks: &TerminalHooks<S>,
+    footer: Option<El>,
+    key_prefix: &str,
+) -> El {
     let p = palette(theme);
     let mgr = (hooks.get)(s);
 
     let mut root = col()
-        .key("terminal-pane")
+        .key(prefixed_key(key_prefix, "terminal-pane"))
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
@@ -651,10 +706,15 @@ pub fn terminal_pane_with_footer<S: 'static>(
         .clip_rounded(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)
-        .child(tab_bar(mgr, p, hooks));
+        .child(tab_bar(mgr, p, hooks, key_prefix));
 
     let Some(tab) = mgr.active_tab() else {
-        return root.child(empty_placeholder((hooks.has_project)(s), p, hooks));
+        return root.child(empty_placeholder(
+            (hooks.has_project)(s),
+            p,
+            hooks,
+            key_prefix,
+        ));
     };
 
     let is_core_agent = matches!(tab.kind, TerminalTabKind::Agent { .. });
@@ -740,7 +800,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
     }
 
     let mut viewport = col()
-        .key("terminal-viewport")
+        .key(prefixed_key(key_prefix, "terminal-viewport"))
         .instant_changes()
         .role("region")
         .label(format!("Terminal {}", tab.id))
@@ -867,20 +927,21 @@ pub fn terminal_pane_with_footer<S: 'static>(
         )
         .child(rows_col);
 
-    if let Some(overlay) = find_overlay(
+    if let Some(overlay) = find_overlay_with_prefix(
         &mgr.find,
         mgr.last_viewport_width(),
         p,
         hooks.get_find_mut.clone(),
         hooks.on_find_step.clone(),
         hooks.on_toggle_find.clone(),
+        key_prefix,
     ) {
         viewport = viewport.child(overlay);
     }
 
     if drop_hover {
         viewport = viewport.child(
-            el().key("terminal-drop-highlight")
+            el().key(prefixed_key(key_prefix, "terminal-drop-highlight"))
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -926,7 +987,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
         let mut cursor_el = match cursor.shape {
             CursorShape::Block if ime_active => {
                 let mut block = el()
-                    .key("terminal-cursor")
+                    .key(prefixed_key(key_prefix, "terminal-cursor"))
                     .instant_changes()
                     .absolute(cx, cy)
                     .size(cw, line_h)
@@ -945,13 +1006,13 @@ pub fn terminal_pane_with_footer<S: 'static>(
                 block
             }
             CursorShape::Block | CursorShape::HollowBlock => el()
-                .key("terminal-cursor")
+                .key(prefixed_key(key_prefix, "terminal-cursor"))
                 .instant_changes()
                 .absolute(cx, cy)
                 .size(cw, line_h)
                 .border(1.0, cursor_color),
             CursorShape::Underline => el()
-                .key("terminal-cursor")
+                .key(prefixed_key(key_prefix, "terminal-cursor"))
                 .instant_changes()
                 .absolute(cx, cy + line_h - 2.0)
                 .size(cw, 2.0)
@@ -961,7 +1022,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
                     cursor_color.alpha(0.5)
                 }),
             CursorShape::Beam | CursorShape::Hidden => el()
-                .key("terminal-cursor")
+                .key(prefixed_key(key_prefix, "terminal-cursor"))
                 .instant_changes()
                 .absolute(cx, cy + 1.0)
                 .size(2.0, (line_h - 2.0).max(4.0))
@@ -978,7 +1039,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
         Some((cx, cy))
     } else if ime_active {
         viewport = viewport.child(
-            el().key("terminal-ime-anchor")
+            el().key(prefixed_key(key_prefix, "terminal-ime-anchor"))
                 .absolute(12.0, 10.0)
                 .size(1.0, line_h)
                 .ime_cursor()
@@ -994,7 +1055,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
         && let Some(preedit) = mgr.ime_preedit.as_deref().filter(|t| !t.is_empty())
     {
         viewport = viewport.child(
-            el().key("terminal-ime-preedit")
+            el().key(prefixed_key(key_prefix, "terminal-ime-preedit"))
                 .instant_changes()
                 .absolute(px, py)
                 .h(line_h)
@@ -1024,12 +1085,12 @@ pub fn terminal_pane_with_footer<S: 'static>(
             p.text_dim.alpha(0.32)
         };
         viewport = viewport.child(
-            el().key("terminal-scrollbar-track")
+            el().key(prefixed_key(key_prefix, "terminal-scrollbar-track"))
                 .pin(None, Some(6.0), Some(3.0), Some(6.0))
                 .w(5.0)
                 .a11y_hidden()
                 .child(
-                    el().key("terminal-scrollbar-thumb")
+                    el().key(prefixed_key(key_prefix, "terminal-scrollbar-thumb"))
                         .pin_frac(Some(0.0), Some(top_frac), Some(0.0), Some(bottom_frac))
                         .min_h(20.0_f32.min(track_h))
                         .radius(2.5)
@@ -1042,7 +1103,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
     if snap.display_offset > 0 {
         let on_bottom = hooks.on_jump_bottom.clone();
         viewport = viewport.child(
-            el().key("terminal-scroll-bottom")
+            el().key(prefixed_key(key_prefix, "terminal-scroll-bottom"))
                 .role("button")
                 .label("Jump to latest output")
                 .focusable(true)
@@ -1069,7 +1130,7 @@ pub fn terminal_pane_with_footer<S: 'static>(
     if let Some(code) = tab.exited_code {
         root = root.child(
             row()
-                .key("terminal-exit-banner")
+                .key(prefixed_key(key_prefix, "terminal-exit-banner"))
                 .w_full()
                 .h(24.0)
                 .px(space::S3)

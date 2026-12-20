@@ -58,9 +58,17 @@ pub(crate) struct TerminalChoice {
     pub(crate) kind: TerminalChoiceKind,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ChooserMode {
+    #[default]
+    Agents,
+    Shells,
+}
+
 #[derive(Default)]
 pub(crate) struct TerminalChooserState {
     pub(crate) open: bool,
+    pub(crate) mode: ChooserMode,
     pub(crate) selected: usize,
     pub(crate) items: Vec<TerminalChoice>,
 }
@@ -95,8 +103,16 @@ impl TerminalChooserState {
                 },
             });
         }
-        for shell in available_shells() {
-            items.push(TerminalChoice {
+        self.mode = ChooserMode::Agents;
+        self.items = items;
+        self.open = true;
+        self.selected = 0;
+    }
+
+    pub(crate) fn open_shells(&mut self) {
+        let items = available_shells()
+            .into_iter()
+            .map(|shell| TerminalChoice {
                 key: format!("shell-{}", shell.name),
                 label: shell.name.clone(),
                 description: format!("Interactive {} shell", shell.name),
@@ -105,8 +121,9 @@ impl TerminalChooserState {
                     name: shell.name,
                     path: shell.path,
                 },
-            });
-        }
+            })
+            .collect();
+        self.mode = ChooserMode::Shells;
         self.items = items;
         self.open = true;
         self.selected = 0;
@@ -139,13 +156,30 @@ impl TerminalChooserState {
     }
 }
 
-pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoice) {
+fn close_chooser_and_restore_focus(state: &mut AppState, tx: &mut Tx) {
+    let was_shells = state.terminal_chooser.mode == ChooserMode::Shells;
+    state.terminal_chooser.close();
+    if state.active_modal == ActiveModal::TerminalChooser {
+        state.active_modal = ActiveModal::None;
+    }
+    if was_shells && state.right_pane == crate::app::RightPane::Shell && !state.terminal_fullscreen
+    {
+        tx.focus_when_shown("shell-terminal-viewport", false);
+    } else {
+        state.focus_terminal_if_visible(tx);
+    }
+}
+
+pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoice, tx: &mut Tx) {
     state.terminal_chooser.close();
     if state.active_modal == ActiveModal::TerminalChooser {
         state.active_modal = ActiveModal::None;
     }
     match choice.kind {
-        TerminalChoiceKind::CoreAgent => state.spawn_core_agent(),
+        TerminalChoiceKind::CoreAgent => {
+            state.spawn_core_agent();
+            state.focus_terminal_if_visible(tx);
+        }
         TerminalChoiceKind::ExternalCli {
             id,
             label,
@@ -153,24 +187,10 @@ pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoic
         } => {
             let cwd = state.default_terminal_cwd();
             let _ = spawn_external_cli_tab(state, cwd, id, label, resolved_path, None, true);
+            state.focus_terminal_if_visible(tx);
         }
         TerminalChoiceKind::Shell { name: _, path } => {
-            let cwd = state.default_terminal_cwd();
-            let env = state.shell_hook_and_cli_env();
-            match state.terminals.spawn_shell_path_with_env(cwd, path, env) {
-                Ok(_term_id) => {
-                    state.show_terminal = true;
-                    state.active_pane = ActivePane::Terminal;
-                    state.set_terminal_fullscreen(false);
-                    save_active_roster(state);
-                }
-                Err(err) => {
-                    state.push_toast(
-                        crate::notifications::ToastTone::Error,
-                        format!("Terminal failed: {err}"),
-                    );
-                }
-            }
+            state.spawn_right_shell_path(path, tx);
         }
     }
 }
@@ -323,6 +343,7 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
     let key = active_roster_key(state);
     state.ensure_board_notes_loaded_for_project(&key);
     state.terminals.set_active_project(key.clone());
+    state.shells.set_active_project(key.clone());
     state.terminals.mark_project_restored(&key);
     let prev_active_id = state
         .terminals
@@ -443,6 +464,7 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
 pub(crate) fn sync_terminals_for_active_project(state: &mut AppState) {
     let key = active_roster_key(state);
     state.terminals.set_active_project(key.clone());
+    state.shells.set_active_project(key.clone());
     if state.terminals.mark_project_restored(&key) {
         restore_active_roster(state);
     }
@@ -851,11 +873,7 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mu
     };
     match &event.key {
         Key::Escape => {
-            state.terminal_chooser.close();
-            if state.active_modal == ActiveModal::TerminalChooser {
-                state.active_modal = ActiveModal::None;
-            }
-            state.focus_terminal_if_visible(tx);
+            close_chooser_and_restore_focus(state, tx);
         }
         Key::Down => {
             state.terminal_chooser.move_selection(1);
@@ -880,14 +898,12 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mu
         }
         Key::Enter => {
             if let Some(choice) = state.terminal_chooser.selected_item() {
-                launch_terminal_choice(state, choice);
-                state.focus_terminal_if_visible(tx);
+                launch_terminal_choice(state, choice, tx);
             }
         }
         Key::Text(s) if s == " " => {
             if let Some(choice) = state.terminal_chooser.selected_item() {
-                launch_terminal_choice(state, choice);
-                state.focus_terminal_if_visible(tx);
+                launch_terminal_choice(state, choice, tx);
             }
         }
         _ => {}
@@ -927,8 +943,7 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
             p.bg_hover.alpha(0.65)
         })
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            launch_terminal_choice(s, owned.clone());
-            s.focus_terminal_if_visible(tx);
+            launch_terminal_choice(s, owned.clone(), tx);
         })
         .child(
             col()
@@ -1001,18 +1016,19 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
         .border(1.0, p.border.alpha(0.55))
         .child(list);
 
+    let (title, a11y_label, close_label) = match state.terminal_chooser.mode {
+        ChooserMode::Agents => ("New Agent", "New agent", "Close agent chooser"),
+        ChooserMode::Shells => ("New Terminal", "New terminal", "Close terminal chooser"),
+    };
+
     let card = col()
         .key("terminal-chooser")
         .role("menu")
-        .label("New terminal")
+        .label(a11y_label)
         .focusable(true)
         .autofocus()
         .modal_tx(true, |s: &mut AppState, tx: &mut Tx| {
-            s.terminal_chooser.close();
-            if s.active_modal == ActiveModal::TerminalChooser {
-                s.active_modal = ActiveModal::None;
-            }
-            s.focus_terminal_if_visible(tx);
+            close_chooser_and_restore_focus(s, tx);
         })
         .modal_scope("app-modal-host")
         .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
@@ -1034,15 +1050,11 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
                 .justify_between()
                 .fill(p.bg_panel)
                 .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
-                .child(
-                    text("New Terminal")
-                        .font(TextStyle::new(13.0, 600.0))
-                        .color(p.text),
-                )
+                .child(text(title).font(TextStyle::new(13.0, 600.0)).color(p.text))
                 .child(
                     el().key("terminal-chooser-close")
                         .role("button")
-                        .label("Close terminal chooser")
+                        .label(close_label)
                         .focusable(true)
                         .h(22.0)
                         .px(7.0)
@@ -1053,11 +1065,7 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
                         .fill(p.bg_raised)
                         .hover(p.bg_hover)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.terminal_chooser.close();
-                            if s.active_modal == ActiveModal::TerminalChooser {
-                                s.active_modal = ActiveModal::None;
-                            }
-                            s.focus_terminal_if_visible(tx);
+                            close_chooser_and_restore_focus(s, tx);
                         })
                         .child(
                             text("Esc")

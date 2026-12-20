@@ -31,6 +31,7 @@ mod project_claims_ipc;
 mod project_rail;
 mod review_diff;
 mod review_panel;
+mod right_rail;
 mod scenes;
 mod schedules_panel;
 mod schedules_runner;
@@ -87,7 +88,7 @@ use rune::{App, AppSpec, Cx, El, Ime, Key, KeyEvent, QuitResponse, Titlebar, Tx,
 use selt_editor::view::editor_pane;
 use selt_shared::preferences::ThemeId;
 use selt_terminal::state::TerminalLayout;
-use selt_terminal::view::terminal_pane_with_footer;
+use selt_terminal::view::{terminal_pane_with_footer, terminal_pane_with_prefix};
 
 use activity_pane::activity_pane;
 use app::{ActiveModal, ActivePane, AppState, RightPane};
@@ -97,7 +98,7 @@ use explorer::{ExplorerProps, files_panel, project_rail};
 use explorer_content::explorer_content_section;
 use hooks::{
     editor_hooks, explorer_content_hooks, explorer_hooks, palette_hooks, preview_hooks,
-    terminal_hooks, topbar_hooks,
+    shell_hooks, terminal_hooks, topbar_hooks,
 };
 use layout::{explorer_divider, main_split_divider, status_bar, wrap_split_pane};
 use menu::attach_native_menus;
@@ -134,27 +135,14 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         "command-palette",
     ));
 
-    let active_project_key =
-        selt_shared::project_keys::canonicalize_project_key(&state.active_project_key());
     let tb_props = TopbarProps {
         chrome_insets,
-        active_project_key: &active_project_key,
         project_name,
         branch: state.active_branch.as_deref(),
         show_explorer: state.show_explorer,
-        show_schedules: !state.terminal_fullscreen && state.right_pane == RightPane::Schedules,
-        schedules_count: if state.schedules_ui.store.global_enabled {
-            state.schedules_ui.store.active_count()
-        } else {
-            0
-        },
-        schedules_missed: state.schedules_ui.store.missed_count(),
-        show_preview: !state.terminal_fullscreen && state.right_pane == RightPane::Preview,
-        show_editor: !state.terminal_fullscreen && state.right_pane == RightPane::Editor,
         attention_count: attention_items.len(),
         attention_items: &attention_items,
         attention_open: state.active_modal == ActiveModal::Attention,
-        settings_open: state.active_modal == ActiveModal::Settings,
         omnibar_shortcut,
     };
     let tb_hooks = topbar_hooks();
@@ -237,6 +225,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                     drawer_filter: &state.preview_drawer_filter,
                     confirm_clear_site: state.preview_confirm_clear_site.as_deref(),
                     expanded_log: state.preview_expanded_log,
+                    expanded: !state.show_terminal,
                     is_high_contrast: state.prefs.theme == ThemeId::HighContrast,
                 },
                 p,
@@ -248,6 +237,13 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             RightPane::Checks => Some(checks_pane(state, p)),
             RightPane::Review => Some(review_pane(state, p)),
             RightPane::Editor => Some(editor_pane(state, state.prefs.theme, &editor_hooks())),
+            RightPane::Shell => Some(terminal_pane_with_prefix(
+                state,
+                state.prefs.theme,
+                &shell_hooks(),
+                None,
+                "shell-",
+            )),
             RightPane::None => None,
         }
     };
@@ -308,6 +304,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         }
     }
     workspace = workspace.child(panes);
+    if !state.terminal_fullscreen {
+        workspace = workspace.child(right_rail::right_rail(state, &attention_items, p));
+    }
 
     let body = col()
         .w_full()
@@ -328,6 +327,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             s.window_focused = focused;
             if !focused {
                 s.terminals.end_selection_drag();
+                s.shells.end_selection_drag();
             }
             let mut cleared_toast = false;
             if focused
@@ -343,6 +343,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let mut focused_terminal = false;
             if focused && hooks::terminal_accepts_ime(s) && !s.has_focused_text_input() {
                 s.focus_terminal_if_visible(tx);
+                focused_terminal = true;
+            } else if focused && hooks::shell_accepts_ime(s) && !s.has_focused_text_input() {
+                tx.focus_when_shown("shell-terminal-viewport", false);
                 focused_terminal = true;
             }
             if !focused_terminal && (prev == focused || !cleared_toast) {
@@ -360,19 +363,12 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(topbar(
             TopbarProps {
                 chrome_insets: tb_props.chrome_insets,
-                active_project_key: tb_props.active_project_key,
                 project_name: tb_props.project_name,
                 branch: tb_props.branch,
                 show_explorer: tb_props.show_explorer,
-                show_schedules: tb_props.show_schedules,
-                schedules_count: tb_props.schedules_count,
-                schedules_missed: tb_props.schedules_missed,
-                show_preview: tb_props.show_preview,
-                show_editor: tb_props.show_editor,
                 attention_count: tb_props.attention_count,
                 attention_items: tb_props.attention_items,
                 attention_open: tb_props.attention_open,
-                settings_open: tb_props.settings_open,
                 omnibar_shortcut: tb_props.omnibar_shortcut.clone(),
             },
             p,
@@ -536,6 +532,19 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
             tx.focus("terminal-viewport", false);
             return true;
         }
+        if state.shells.tab_rename.is_open() {
+            state.shells.cancel_tab_rename();
+            tx.focus("shell-terminal-viewport", false);
+            return true;
+        }
+        if state.shells.find.open
+            && state.right_pane == RightPane::Shell
+            && !state.terminal_fullscreen
+        {
+            state.shells.close_find();
+            tx.focus("shell-terminal-viewport", false);
+            return true;
+        }
         if state.pending_delete.is_some() {
             state.cancel_delete_entry();
             return true;
@@ -584,7 +593,7 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
                     state.focus_terminal_if_visible(tx);
                     return true;
                 }
-                RightPane::Editor | RightPane::Preview | RightPane::None => {}
+                RightPane::Editor | RightPane::Preview | RightPane::Shell | RightPane::None => {}
             }
         }
         return false;
@@ -643,43 +652,70 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
         return true;
     }
 
-    // When the terminal is the active pane and no text input/modal is open, typing directly
-    // routes into the terminal and moves keyboard focus to `terminal-viewport` so the user
-    // never has to click inside the terminal after opening/switching projects or creating tabs.
-    if hooks::terminal_accepts_ime(state) && !state.has_focused_text_input() {
-        let has_selection = state.terminals.has_any_selection();
-        let is_letter = |target: char| {
-            matches!(&event.key, Key::Text(t) if t.len() == 1 && t.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&target)))
-                || matches!(event.key, Key::Command(c) if c.eq_ignore_ascii_case(&target))
-        };
-        let copy_chord = !event.mods.alt
-            && ((has_selection && event.is_command('c') && !event.mods.shift)
-                || (!cfg!(target_os = "macos")
-                    && event.mods.ctrl
-                    && event.mods.shift
-                    && is_letter('c')));
-        if copy_chord {
-            if has_selection {
-                state.dispatch_edit_command("copy", tx);
-            }
-            return true;
-        }
-        let select_all_chord = !event.mods.alt
-            && ((cfg!(target_os = "macos") && event.is_command('a') && !event.mods.shift)
-                || (!cfg!(target_os = "macos")
-                    && event.mods.ctrl
-                    && event.mods.shift
-                    && is_letter('a')));
-        if select_all_chord {
-            state.dispatch_edit_command("select-all", tx);
-            return true;
-        }
-        if state.terminals.send_key(event) {
-            tx.focus_when_shown("terminal-viewport", false);
-            return true;
-        }
+    // When the terminal or shell is the active pane and no text input/modal is open, typing directly
+    // routes into it and moves keyboard focus to its viewport so the user never has to click inside.
+    if hooks::terminal_accepts_ime(state)
+        && !state.has_focused_text_input()
+        && route_direct_terminal_key(state, event, tx, false)
+    {
+        return true;
+    }
+    if hooks::shell_accepts_ime(state)
+        && !state.has_focused_text_input()
+        && route_direct_terminal_key(state, event, tx, true)
+    {
+        return true;
     }
 
+    false
+}
+
+fn route_direct_terminal_key(
+    state: &mut AppState,
+    event: &KeyEvent,
+    tx: &mut Tx,
+    is_shell: bool,
+) -> bool {
+    let has_selection = if is_shell {
+        state.shells.has_any_selection()
+    } else {
+        state.terminals.has_any_selection()
+    };
+    let is_letter = |target: char| {
+        matches!(&event.key, Key::Text(t) if t.len() == 1 && t.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&target)))
+            || matches!(event.key, Key::Command(c) if c.eq_ignore_ascii_case(&target))
+    };
+    let copy_chord = !event.mods.alt
+        && ((has_selection && event.is_command('c') && !event.mods.shift)
+            || (!cfg!(target_os = "macos")
+                && event.mods.ctrl
+                && event.mods.shift
+                && is_letter('c')));
+    if copy_chord {
+        if has_selection {
+            state.dispatch_edit_command("copy", tx);
+        }
+        return true;
+    }
+    let select_all_chord = !event.mods.alt
+        && ((cfg!(target_os = "macos") && event.is_command('a') && !event.mods.shift)
+            || (!cfg!(target_os = "macos")
+                && event.mods.ctrl
+                && event.mods.shift
+                && is_letter('a')));
+    if select_all_chord {
+        state.dispatch_edit_command("select-all", tx);
+        return true;
+    }
+    let (sent, viewport_key) = if is_shell {
+        (state.shells.send_key(event), "shell-terminal-viewport")
+    } else {
+        (state.terminals.send_key(event), "terminal-viewport")
+    };
+    if sent {
+        tx.focus_when_shown(viewport_key, false);
+        return true;
+    }
     false
 }
 
@@ -690,6 +726,10 @@ fn setup_app(state: &mut AppState, waker: Waker) {
 fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     let mut changed = state.poll_background();
     if let Some(clip) = state.terminals.take_clipboard_copy() {
+        tx.copy(clip);
+        changed = true;
+    }
+    if let Some(clip) = state.shells.take_clipboard_copy() {
         tx.copy(clip);
         changed = true;
     }
@@ -834,6 +874,11 @@ fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
         && !state.has_focused_text_input()
     {
         return state.terminals.handle_ime(ime);
+    }
+    if (state.shells.has_active_ime_session() || hooks::shell_accepts_ime(state))
+        && !state.has_focused_text_input()
+    {
+        return state.shells.handle_ime(ime);
     }
     false
 }

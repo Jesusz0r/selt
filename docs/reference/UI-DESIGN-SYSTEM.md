@@ -99,6 +99,14 @@ Reserve saturated color for state and meaning; keep chrome monochrome.
 
 - **Footer tab bar (`h(36.0)`)**: `px(14.0)`, `gap(8.0)`, `fill(p.bg_panel)`, top hairline `border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))`, scrollable tab rail (`gap(16.0)`).
 - **Footer tabs (`h_full()`, underline style)**: match the right-side sub-tabs — no outer boxed fill/border. Active tab uses `p.text` (`12.0 / 600`) and `border_sides([0.0, 0.0, 2.0, 0.0], p.accent)`; inactive uses `p.text_dim` (`12.0 / 500`), transparent bottom border, and `hover(p.bg_hover.alpha(0.45))`.
+
+### Topbar & Vertical Right Rail (`38px`)
+
+- **Topbar (`h(42.0)`)**: keep strictly global — left cluster (`Explorer` toggle + project/branch pill), center (`Omnibar`), right cluster (`Attention` pill only). Do not place `Editor`, `Preview`, `Schedules`, or `Settings` icon toggles in the topbar (`Settings` lives in the native app menu + `⌘,` + Command Palette).
+- **Right Rail (`apps/selt/src/right_rail.rs`, `w(38.0)`)**: symmetrical outer shell (`fill(p.bg)`, `border(1.0, p.border)`, `radius::LG`) hosting the mutually exclusive right-side workspace modes in two groups separated by a `20.0 × 1.0` `p.border.alpha(0.55)` hairline:
+  - **Workspace:** `Editor`, `Browser` (`RightPane::Preview`), `Terminal` (`RightPane::Shell`, native non-agent shell tabs via `selt-terminal` with `"shell-"` key prefix; its `+` opens the `New Terminal` chooser with available shells while the left pane's `+` opens `New Agent` without shells).
+  - **Agent & Repo Tools:** `Plan Board`, `Review`, `Checks`, `Worldlines`, `Schedules`.
+- Each rail button is `size(28.0, 28.0)`, `radius(7.0)`, `p.accent.alpha(0.14)` / `p.accent` when active, transparent / `p.text_dim` when inactive, with optional `5.5×5.5` semantic status dots. Clicking the active icon collapses the right pane back to `RightPane::None`.
 - **Borderless semantic pill badges (`h(18.0).px(6.0).radius(999.0)`, `11.0 / 500`)**:
   - `Plan`: solid `6.0×6.0` `p.accent` lead dot when work is active + `Plan` + optional `N working` tinted pill (`p.accent.alpha(0.14)` / `p.accent`) + secondary count pill (`1/3` `.mono()`, `N notes`, or `N sessions`).
   - `Checks`: `Checks` + optional tinted status pill (`verify_tint.alpha(0.14)` / `verify_tint`).

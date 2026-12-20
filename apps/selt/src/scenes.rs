@@ -36,6 +36,7 @@ impl AppState {
             .seed_demo_project("selt-demo", PathBuf::from("~/projects/selt-demo"));
         let key = crate::terminal_chooser::active_roster_key(self);
         self.terminals.set_active_project(key.clone());
+        self.shells.set_active_project(key.clone());
         self.previews.set_active_project(key);
         self.active_branch = Some("main".to_string());
         self.expanded_dirs.insert("src".to_string());
@@ -113,6 +114,7 @@ impl AppState {
             .seed_demo_project("api-service", PathBuf::from("~/projects/api-service"));
         let key = crate::terminal_chooser::active_roster_key(self);
         self.terminals.set_active_project(key.clone());
+        self.shells.set_active_project(key.clone());
         self.previews.set_active_project(key);
         self.active_branch = Some("main".to_string());
         self.expanded_dirs.insert("src".to_string());

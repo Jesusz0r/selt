@@ -222,6 +222,7 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
             p,
             |s, tx| {
                 s.show_terminal = true;
+                s.preview_expanded_hid_terminal = false;
                 s.active_pane = ActivePane::Terminal;
                 s.save_layout_prefs();
                 s.focus_terminal_if_visible(tx);

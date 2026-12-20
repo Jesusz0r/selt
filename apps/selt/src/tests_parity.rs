@@ -18,7 +18,8 @@ use crate::tests::{temp_dir, test_runtime_with};
 fn settings_modal_tabs_persist_editor_terminal_agent_prefs_and_reset() {
     let data_dir = temp_dir("settings-persist");
     let mut rt = test_runtime_with(AppState::with_data_dir(data_dir.clone()));
-    rt.click("topbar-settings");
+    rt.update(|s, tx| s.run_command("open-settings", tx));
+    rt.frame(1.0 / 60.0);
     assert!(rt.presented("settings-modal").is_some());
 
     // General: font family pill
@@ -644,12 +645,24 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
     assert!(rt.presented("terminal-empty-agent").is_some());
     assert!(rt.presented("terminal-empty-shell").is_some());
 
-    // 2. Pressing the + button opens the Terminal Chooser with Agent (core) first + only installed CLIs + shells.
+    // 2. Pressing the + button opens the New Agent chooser with Agent (core) first + only installed CLIs (no shells).
     rt.click("terminal-new");
     assert!(rt.state.terminal_chooser.open);
+    assert_eq!(
+        rt.state.terminal_chooser.mode,
+        crate::terminal_chooser::ChooserMode::Agents
+    );
     assert_eq!(rt.state.terminal_chooser.selected, 0);
     assert!(rt.presented("terminal-chooser").is_some());
     assert!(rt.presented("terminal-chooser-item-agent").is_some());
+    assert!(
+        !rt.state
+            .terminal_chooser
+            .items
+            .iter()
+            .any(|item| item.badge == "shell"),
+        "New Agent chooser must not include shells"
+    );
     for cli in selt_runtime::terminal::external_cli_options() {
         let shown = rt
             .presented(&format!("terminal-chooser-item-cli-{}", cli.id))
@@ -684,15 +697,6 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("terminal-chooser-item-cli-claude").is_some());
     assert!(rt.find("terminal-chooser-item-cli-codex").is_none());
-    let first_shell_key = rt
-        .state
-        .terminal_chooser
-        .items
-        .iter()
-        .find(|item| item.badge == "shell")
-        .map(|item| format!("terminal-chooser-item-{}", item.key))
-        .expect("expected at least one shell item in chooser");
-    assert!(rt.presented(&first_shell_key).is_some());
 
     // 3. Escape dismisses the chooser.
     rt.key(KeyEvent::from(Key::Escape));
@@ -700,10 +704,14 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
     assert!(!rt.state.terminal_chooser.open);
     assert!(rt.find("terminal-chooser").is_none());
 
-    // 4. `new-terminal` (Cmd+T) reopens the chooser; arrow keys navigate selection.
+    // 4. `new-terminal` (Cmd+T) reopens New Agent; arrow keys navigate selection.
     rt.update(|s, tx| s.run_command("new-terminal", tx));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.terminal_chooser.open);
+    assert_eq!(
+        rt.state.terminal_chooser.mode,
+        crate::terminal_chooser::ChooserMode::Agents
+    );
     assert_eq!(rt.state.terminal_chooser.selected, 0);
     rt.key(KeyEvent::from(Key::Down));
     rt.frame(1.0 / 60.0);
@@ -712,13 +720,31 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.terminal_chooser.selected, 0);
 
-    // 5. Clicking a shell option closes the chooser and opens the shell tab cleanly.
+    // 5. Right-side Terminal chooser lists shells only and spawns into RightPane::Shell.
     rt.update(|s, _| s.seed_workspace_scene());
-    rt.update(|s, tx| s.run_command("new-terminal", tx));
+    rt.update(|s, tx| s.open_shell_chooser(tx));
     rt.frame(1.0 / 60.0);
+    assert!(rt.state.terminal_chooser.open);
+    assert_eq!(
+        rt.state.terminal_chooser.mode,
+        crate::terminal_chooser::ChooserMode::Shells
+    );
+    let first_shell_key = rt
+        .state
+        .terminal_chooser
+        .items
+        .iter()
+        .find(|item| item.badge == "shell")
+        .map(|item| format!("terminal-chooser-item-{}", item.key))
+        .expect("expected at least one shell item in New Terminal chooser");
+    assert!(rt.presented(&first_shell_key).is_some());
+    assert!(rt.find("terminal-chooser-item-agent").is_none());
+    let initial_shells = rt.state.shells.tabs.len();
     rt.click(&first_shell_key);
     assert!(!rt.state.terminal_chooser.open);
-    assert_eq!(rt.state.terminals.tabs.len(), initial_tabs + 1);
+    assert_eq!(rt.state.right_pane, crate::app::RightPane::Shell);
+    assert_eq!(rt.state.shells.tabs.len(), initial_shells + 1);
+    assert_eq!(rt.state.terminals.tabs.len(), initial_tabs);
 
     let _ = fs::remove_dir_all(&data_dir);
 }

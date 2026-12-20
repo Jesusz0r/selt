@@ -324,7 +324,8 @@ mod tests {
         let data_dir = temp_dir("app-update-settings");
         let mut rt = test_runtime_with(AppState::with_data_dir(data_dir.clone()));
 
-        rt.click("topbar-settings");
+        rt.update(|s, tx| s.run_command("open-settings", tx));
+        rt.frame(1.0 / 60.0);
         assert!(rt.presented("settings-modal").is_some());
         assert!(rt.presented("settings-update-disabled").is_some());
 
@@ -563,19 +564,12 @@ mod tests {
             rune::col().w_full().h_full().child(crate::topbar::topbar(
                 crate::topbar::TopbarProps {
                     chrome_insets,
-                    active_project_key: "",
                     project_name: Some("very-long-repository-name-for-topbar-truncation-check"),
                     branch: Some("feature/long-branch-name"),
                     show_explorer: true,
-                    show_schedules: false,
-                    schedules_count: 1,
-                    schedules_missed: 0,
-                    show_preview: false,
-                    show_editor: true,
                     attention_count: 12,
                     attention_items: &[],
                     attention_open: false,
-                    settings_open: false,
                     omnibar_shortcut: "⌘K".into(),
                 },
                 p,

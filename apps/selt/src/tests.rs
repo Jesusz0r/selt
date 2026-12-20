@@ -76,7 +76,8 @@ fn default_layout_renders_projects_and_terminal_only() {
 fn clicking_theme_pill_switches_active_theme() {
     let data_dir = temp_dir("theme-pref");
     let mut rt = test_runtime_with(AppState::with_data_dir(data_dir.clone()));
-    rt.click("topbar-settings");
+    rt.update(|s, tx| s.run_command("open-settings", tx));
+    rt.frame(1.0 / 60.0);
     assert!(rt.find("settings-modal").is_some());
     rt.click("theme-light");
     assert_eq!(rt.state.prefs.theme, ThemeId::Light);
@@ -124,7 +125,7 @@ fn minimize_and_restore_editor_and_terminal_panes() {
     assert!(rt.find("main-split-divider").is_none());
     assert!(rt.find("restore-editor").is_none());
 
-    rt.click("topbar-toggle-editor");
+    rt.click("right-rail-editor");
     assert_eq!(rt.state.right_pane, RightPane::Editor);
     assert!(rt.presented("editor-pane").is_some());
     assert!(rt.presented("main-split-divider").is_some());
@@ -139,6 +140,72 @@ fn minimize_and_restore_editor_and_terminal_panes() {
     assert!(rt.state.show_terminal);
     assert!(rt.presented("terminal-pane").is_some());
     assert!(rt.presented("main-split-divider").is_some());
+}
+
+#[test]
+fn right_rail_switches_modes_and_topbar_omits_pane_toggles() {
+    let mut rt = test_runtime();
+    assert!(rt.find("topbar-settings").is_none());
+    assert!(rt.find("topbar-toggle-editor").is_none());
+    assert!(rt.find("topbar-toggle-preview").is_none());
+    assert!(rt.find("topbar-toggle-schedules").is_none());
+
+    for key in [
+        "right-rail",
+        "right-rail-editor",
+        "right-rail-preview",
+        "right-rail-shell",
+        "right-rail-plan-board",
+        "right-rail-review",
+        "right-rail-checks",
+        "right-rail-worldlines",
+        "right-rail-schedules",
+    ] {
+        assert!(rt.presented(key).is_some(), "missing {key}");
+    }
+
+    rt.click("right-rail-plan-board");
+    assert_eq!(rt.state.right_pane, RightPane::PlanBoard);
+    rt.click("right-rail-review");
+    assert_eq!(rt.state.right_pane, RightPane::Review);
+    rt.click("right-rail-review");
+    assert_eq!(rt.state.right_pane, RightPane::None);
+}
+
+#[test]
+fn preview_expand_hides_agent_panel_and_restores_on_toggle_or_pane_switch() {
+    let mut rt = test_runtime_all_panes();
+    let initial_agent_tabs = rt.state.terminals.tabs.len();
+
+    rt.click("right-rail-preview");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, RightPane::Preview);
+    assert!(rt.state.show_terminal);
+    assert!(rt.presented("terminal-pane").is_some());
+    assert!(rt.presented("web-preview-pane").is_some());
+
+    rt.click("preview-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.show_terminal);
+    assert!(rt.state.preview_expanded_hid_terminal);
+    assert!(rt.find("terminal-pane").is_none());
+    assert!(rt.presented("web-preview-pane").is_some());
+    assert_eq!(rt.state.terminals.tabs.len(), initial_agent_tabs);
+
+    rt.click("preview-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.show_terminal);
+    assert!(!rt.state.preview_expanded_hid_terminal);
+    assert!(rt.presented("terminal-pane").is_some());
+
+    rt.click("preview-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.show_terminal);
+    rt.click("right-rail-editor");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
+    assert!(rt.state.show_terminal);
+    assert!(!rt.state.preview_expanded_hid_terminal);
 }
 
 #[test]

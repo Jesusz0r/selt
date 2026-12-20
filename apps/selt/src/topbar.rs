@@ -3,24 +3,10 @@
 
 use std::rc::Rc;
 
-use crate::notifications::{AttentionEntry, AttentionKind};
+use crate::notifications::AttentionEntry;
 use crate::theme::SeltPalette;
 use rune::tok::{TextStyle, radius, type_};
-use rune::{
-    ChromeInsets, Color, Cursor, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text,
-};
-
-static BROWSER_ICON: Icon = Icon {
-    name: "topbar-browser-preview",
-    view: 24.0,
-    body: r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 9h18" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
-};
-
-static CLOCK_ICON: Icon = Icon {
-    name: "topbar-schedules-clock",
-    view: 24.0,
-    body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5v4.8l3.2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
+use rune::{ChromeInsets, Color, Cursor, El, ScrollSpec, Tx, col, el, row, spacer, text};
 
 pub const TOPBAR_HEIGHT: f32 = 42.0;
 
@@ -33,28 +19,17 @@ pub struct TopbarHooks<S: 'static> {
     pub on_open_palette: TopbarTxHook<S>,
     pub on_toggle_attention: TopbarTxHook<S>,
     pub on_focus_attention_item: TopbarArgHook<S, AttentionEntry>,
-    pub on_toggle_schedules: TopbarTxHook<S>,
-    pub on_toggle_preview: TopbarTxHook<S>,
-    pub on_toggle_editor: TopbarTxHook<S>,
-    pub on_toggle_settings: TopbarTxHook<S>,
     pub on_close_popovers: TopbarTxHook<S>,
 }
 
 pub struct TopbarProps<'a> {
     pub chrome_insets: ChromeInsets,
-    pub active_project_key: &'a str,
     pub project_name: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub show_explorer: bool,
-    pub show_schedules: bool,
-    pub schedules_count: usize,
-    pub schedules_missed: usize,
-    pub show_preview: bool,
-    pub show_editor: bool,
     pub attention_count: usize,
     pub attention_items: &'a [AttentionEntry],
     pub attention_open: bool,
-    pub settings_open: bool,
     pub omnibar_shortcut: String,
 }
 
@@ -281,105 +256,6 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .a11y_hidden(),
         );
 
-    let on_toggle_schedules = hooks.on_toggle_schedules.clone();
-    let mut schedules_btn = el()
-        .key("topbar-toggle-schedules")
-        .role("button")
-        .label("Toggle Scheduled Tasks")
-        .checked(props.show_schedules)
-        .focusable(true)
-        .size(28.0, 28.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(7.0)
-        .cursor(Cursor::Pointer)
-        .fill(if props.show_schedules {
-            p.bg_raised
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(p.bg_raised)
-        .on_press(move |s: &mut S, tx: &mut Tx| on_toggle_schedules(s, tx))
-        .child(
-            icon(&CLOCK_ICON, 15.0)
-                .color(if props.show_schedules {
-                    p.accent
-                } else if props.schedules_missed > 0 {
-                    p.yellow
-                } else {
-                    p.text_dim
-                })
-                .a11y_hidden(),
-        );
-    if props.schedules_missed > 0 || props.schedules_count > 0 {
-        let dot = if props.schedules_missed > 0 {
-            p.yellow
-        } else {
-            p.green
-        };
-        schedules_btn = schedules_btn.child(
-            el().key("topbar-schedules-dot")
-                .absolute(19.0, 4.0)
-                .size(5.5, 5.5)
-                .radius(3.0)
-                .fill(dot)
-                .a11y_hidden(),
-        );
-    }
-
-    let on_toggle_preview = hooks.on_toggle_preview.clone();
-    let preview_handoff_pending = props.attention_items.iter().any(|e| {
-        e.kind == AttentionKind::PreviewHandoff && e.project_key == props.active_project_key
-    });
-    let mut preview_btn = el()
-        .key("topbar-toggle-preview")
-        .role("button")
-        .label(if preview_handoff_pending {
-            "Toggle Web Preview (handoff pending)"
-        } else {
-            "Toggle Web Preview"
-        })
-        .help(if preview_handoff_pending {
-            "Web Preview — handoff awaiting your decision"
-        } else {
-            "Toggle Web Preview"
-        })
-        .checked(props.show_preview)
-        .focusable(true)
-        .size(28.0, 28.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(7.0)
-        .cursor(Cursor::Pointer)
-        .fill(if props.show_preview {
-            p.bg_raised
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(p.bg_raised)
-        .on_press(move |s: &mut S, tx: &mut Tx| on_toggle_preview(s, tx))
-        .child(
-            icon(&BROWSER_ICON, 15.0)
-                .color(if props.show_preview {
-                    p.accent
-                } else if preview_handoff_pending {
-                    p.yellow
-                } else {
-                    p.text_dim
-                })
-                .a11y_hidden(),
-        );
-    if preview_handoff_pending {
-        preview_btn = preview_btn.child(
-            el().key("topbar-preview-handoff-dot")
-                .absolute(19.0, 4.0)
-                .size(5.5, 5.5)
-                .radius(3.0)
-                .fill(p.yellow)
-                .a11y_hidden(),
-        );
-    }
-
     let right_cluster = row().grow(1.0).center_y().justify_end().child(
         row()
             .pr(pr)
@@ -387,25 +263,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
             .center_y()
             .justify_end()
             .gap(8.0)
-            .child(attention_pill)
-            .child(schedules_btn)
-            .child(preview_btn)
-            .child(icon_btn(
-                "topbar-toggle-editor",
-                "◨",
-                "Toggle editor",
-                props.show_editor && !props.show_preview,
-                p,
-                hooks.on_toggle_editor.clone(),
-            ))
-            .child(icon_btn(
-                "topbar-settings",
-                "⚙",
-                "Settings and themes",
-                props.settings_open,
-                p,
-                hooks.on_toggle_settings.clone(),
-            )),
+            .child(attention_pill),
     );
 
     row()

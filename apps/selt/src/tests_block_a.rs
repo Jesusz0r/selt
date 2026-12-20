@@ -815,24 +815,25 @@ fn new_terminal_from_chooser_and_unfocused_typing_focus_terminal_viewport() {
     rt.on_key = Some(crate::handle_global_key);
     rt.frame(1.0 / 60.0);
 
-    // Empty project shows placeholder; clicking "New Shell" spawns a tab and focuses terminal-viewport.
+    // Empty project shows placeholder; clicking "Open shell" spawns a right-side terminal tab
+    // and focuses shell-terminal-viewport.
     assert!(rt.presented("terminal-empty").is_some());
     rt.click("terminal-empty-shell");
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("terminal-viewport").is_some());
-    assert_eq!(rt.presented_focus_key(), Some("terminal-viewport"));
+    assert!(rt.presented("shell-terminal-viewport").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("shell-terminal-viewport"));
 
     // Even if focus is cleared (e.g. after returning from an OS dialog), typing routes to the
-    // terminal and restores focus to terminal-viewport without needing a click.
+    // active shell terminal and restores focus to shell-terminal-viewport without needing a click.
     rt.update(|_, tx| tx.blur());
     rt.frame(1.0 / 60.0);
-    assert_ne!(rt.presented_focus_key(), Some("terminal-viewport"));
+    assert_ne!(rt.presented_focus_key(), Some("shell-terminal-viewport"));
     rt.key(KeyEvent {
         key: Key::Text("a".into()),
         mods: Mods::default(),
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.presented_focus_key(), Some("terminal-viewport"));
+    assert_eq!(rt.presented_focus_key(), Some("shell-terminal-viewport"));
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
@@ -1597,7 +1598,8 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
     // 6. Settings UI: search "sound", open Agent & Alerts, pick & preview sound, persist, mute, reset.
     state.prefs.sound_alerts = SoundAlertsConfig::default();
     let mut rt = test_runtime_with(state);
-    rt.click("topbar-settings");
+    rt.update(|s, tx| s.run_command("open-settings", tx));
+    rt.frame(1.0 / 60.0);
     assert!(rt.presented("settings-modal").is_some());
     rt.update(|s, _| s.settings_search.text = "sound".into());
     rt.frame(1.0 / 60.0);

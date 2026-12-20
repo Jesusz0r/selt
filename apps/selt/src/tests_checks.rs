@@ -125,26 +125,26 @@ fn right_pane_close_buttons_and_topbar_toggles_close_completely() {
     assert_eq!(rt.state.right_pane, RightPane::None);
     assert_eq!(rt.state.active_pane, ActivePane::Terminal);
 
-    // Topbar Editor toggle switches from Checks -> Editor, then closes Editor completely.
+    // Right-rail Editor toggle switches from Checks -> Editor, then closes Editor completely.
     rt.update(|s, _| s.open_checks_panel());
     rt.frame(1.0 / 60.0);
-    rt.click("topbar-toggle-editor");
+    rt.click("right-rail-editor");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("checks-pane").is_none());
     assert!(rt.find("editor-pane").is_some());
     assert_eq!(rt.state.right_pane, RightPane::Editor);
-    rt.click("topbar-toggle-editor");
+    rt.click("right-rail-editor");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("editor-pane").is_none());
     assert_eq!(rt.state.right_pane, RightPane::None);
     assert_eq!(rt.state.active_pane, ActivePane::Terminal);
 
-    // Topbar Preview toggle opens Preview and closes it completely.
-    rt.click("topbar-toggle-preview");
+    // Right-rail Preview toggle opens Preview and closes it completely.
+    rt.click("right-rail-preview");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("web-preview-pane").is_some());
     assert_eq!(rt.state.right_pane, RightPane::Preview);
-    rt.click("topbar-toggle-preview");
+    rt.click("right-rail-preview");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("web-preview-pane").is_none());
     assert!(rt.find("editor-pane").is_none());

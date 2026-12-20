@@ -273,8 +273,8 @@ fn scheduled_tasks_panel_cli_ipc_auto_fire_and_missed_detection_work_end_to_end(
     let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
 
-    // Open Scheduled Tasks panel from the topbar clock button.
-    rt.click("topbar-toggle-schedules");
+    // Open Scheduled Tasks panel from the right rail clock button.
+    rt.click("right-rail-schedules");
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.right_pane, crate::app::RightPane::Schedules);
     assert!(rt.presented("schedules-pane").is_some());
@@ -399,10 +399,10 @@ fn scheduled_tasks_panel_cli_ipc_auto_fire_and_missed_detection_work_end_to_end(
     assert!(due_at > 0);
     assert_eq!(rt.state.terminals.active_tab().unwrap().id, before_active);
 
-    // Global Active/Paused toggle visibly updates task status, inline banner, and topbar dot
+    // Global Active/Paused toggle visibly updates task status, inline banner, and right-rail dot
     // while preserving each task's individual enabled setting.
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("topbar-schedules-dot").is_some());
+    assert!(rt.presented("right-rail-schedules-dot").is_some());
     assert!(rt.find("schedules-paused-banner").is_none());
     {
         let task = rt.state.schedules_ui.store.get(&audit_id).unwrap();
@@ -417,7 +417,7 @@ fn scheduled_tasks_panel_cli_ipc_auto_fire_and_missed_detection_work_end_to_end(
     assert!(!ScheduledTaskStore::load(data_dir.join("schedules.json")).global_enabled);
     assert!(rt.presented("schedules-paused-banner").is_some());
     assert!(rt.presented("schedules-resume-all-btn").is_some());
-    assert!(rt.find("topbar-schedules-dot").is_none());
+    assert!(rt.find("right-rail-schedules-dot").is_none());
     {
         let task = rt.state.schedules_ui.store.get(&audit_id).unwrap();
         assert!(
@@ -435,7 +435,7 @@ fn scheduled_tasks_panel_cli_ipc_auto_fire_and_missed_detection_work_end_to_end(
     assert!(rt.state.schedules_ui.store.global_enabled);
     assert!(ScheduledTaskStore::load(data_dir.join("schedules.json")).global_enabled);
     assert!(rt.find("schedules-paused-banner").is_none());
-    assert!(rt.presented("topbar-schedules-dot").is_some());
+    assert!(rt.presented("right-rail-schedules-dot").is_some());
     {
         let task = rt.state.schedules_ui.store.get(&audit_id).unwrap();
         let summary = crate::schedules_panel::task_status_summary(task, true, due_at - 60_000)

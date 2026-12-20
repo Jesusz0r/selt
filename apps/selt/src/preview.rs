@@ -47,6 +47,7 @@ pub struct PreviewProps<'a> {
     pub drawer_filter: &'a TextEdit,
     pub confirm_clear_site: Option<&'a str>,
     pub expanded_log: Option<usize>,
+    pub expanded: bool,
     pub is_high_contrast: bool,
 }
 
@@ -57,7 +58,7 @@ pub struct PreviewHooks<S: 'static> {
     pub on_close_tab: PreviewIdxHook<S>,
     pub on_tab_context_menu: PreviewTabMenuHook<S>,
     pub on_new_tab: PreviewStrHook<S>,
-    pub on_switch_to_editor: PreviewTxHook<S>,
+    pub on_toggle_expand: PreviewTxHook<S>,
     pub on_minimize: PreviewTxHook<S>,
     pub get_url_mut: PreviewEditMutHook<S>,
     pub on_navigate: PreviewTxHook<S>,
@@ -667,7 +668,6 @@ pub fn web_preview_pane<S: 'static>(
     }
 
     let on_new = hooks.on_new_tab.clone();
-    let on_switch_ed = hooks.on_switch_to_editor.clone();
     let on_min = hooks.on_minimize.clone();
     let tabs_scroll = row()
         .key("preview-tabs-scroll")
@@ -699,14 +699,24 @@ pub fn web_preview_pane<S: 'static>(
             p,
             Rc::new(move |s: &mut S, tx: &mut Tx| on_new(s, "http://localhost:3000", tx)),
         ))
-        .child(push_btn(
-            "preview-switch-editor",
-            "Editor",
-            "Switch to code editor",
+        .child(toggle_btn(
+            "preview-expand-toggle",
+            if props.expanded { "⤡" } else { "⤢" },
+            if props.expanded {
+                "Restore split view"
+            } else {
+                "Expand preview"
+            },
+            if props.expanded {
+                "Restore agent panel"
+            } else {
+                "Expand preview (hide agent panel)"
+            },
+            props.expanded,
             false,
             hc,
             p,
-            on_switch_ed,
+            hooks.on_toggle_expand.clone(),
         ))
         .child(push_btn(
             "preview-minimize",
