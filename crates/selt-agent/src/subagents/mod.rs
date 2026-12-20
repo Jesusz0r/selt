@@ -335,6 +335,12 @@ impl Default for SubagentRegistry {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DelegatedDefaults {
+    pub model: Option<(ProviderId, String)>,
+    pub effort: Option<EffortLevel>,
+}
+
 impl SubagentRegistry {
     pub fn new() -> Self {
         Self {
@@ -358,6 +364,19 @@ impl SubagentRegistry {
         &mut self,
         req: SubagentSpawnRequest,
         parent: &SubagentParent,
+        auth_check: F,
+    ) -> Result<SubagentRun, String>
+    where
+        F: FnOnce(ProviderId) -> Result<(), String>,
+    {
+        self.spawn_with_defaults(req, parent, &DelegatedDefaults::default(), auth_check)
+    }
+
+    pub fn spawn_with_defaults<F>(
+        &mut self,
+        req: SubagentSpawnRequest,
+        parent: &SubagentParent,
+        defaults: &DelegatedDefaults,
         auth_check: F,
     ) -> Result<SubagentRun, String>
     where
@@ -438,7 +457,11 @@ impl SubagentRegistry {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            None => (parent.provider, parent.model.clone()),
+            None => match &defaults.model {
+                Some((prov, model)) if *prov == parent.provider => (*prov, model.clone()),
+                Some((prov, model)) if auth_check(*prov).is_ok() => (*prov, model.clone()),
+                _ => (parent.provider, parent.model.clone()),
+            },
             Some(raw) => {
                 if raw.starts_with('/') {
                     return Err("spawn_subagent model must be provider/id or a bare id".to_string());
@@ -454,7 +477,9 @@ impl SubagentRegistry {
                 } else {
                     parse_model_ref(raw, Some(parent.provider))
                 };
-                parsed.ok_or_else(|| format!("unknown model: {raw}"))?
+                let (prov, model) = parsed.ok_or_else(|| format!("unknown model: {raw}"))?;
+                auth_check(prov)?;
+                (prov, model)
             }
         };
 
@@ -464,8 +489,6 @@ impl SubagentRegistry {
             provider_protocol(provider, &model, None)
         };
 
-        auth_check(provider)?;
-
         let supported = supported_effort_levels(provider, &model, protocol, None);
         let effort = match req
             .effort
@@ -474,11 +497,11 @@ impl SubagentRegistry {
             .filter(|s| !s.is_empty())
         {
             None => {
-                let desired = if read_only {
+                let desired = defaults.effort.unwrap_or(if read_only {
                     EffortLevel::Medium
                 } else {
                     parent.effort
-                };
+                });
                 clamp_effort(desired, &supported).0
             }
             Some(raw) => {
@@ -722,5 +745,87 @@ pub fn consume_subagent_result_file(events_dir: &Path, parent_tid: &str, run_id:
         subagent_commit_lock_name(parent_tid, run_id),
     ] {
         remove_subagent_marker(events_dir, marker.as_deref());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_parent() -> SubagentParent {
+        SubagentParent {
+            provider: ProviderId::OpenAiCodex,
+            model: "gpt-6.3-astra".to_string(),
+            protocol: ProviderProtocol::OpenAiCodexResponses,
+            effort: EffortLevel::High,
+            permission_mode: AgentPermissionMode::Ask,
+            depth: 0,
+        }
+    }
+
+    fn base_req(model: Option<&str>, effort: Option<&str>) -> SubagentSpawnRequest {
+        SubagentSpawnRequest {
+            task: "inspect repo".to_string(),
+            read_only: Some(json!(true)),
+            model: model.map(ToString::to_string),
+            effort: effort.map(ToString::to_string),
+            paths: None,
+            resume: None,
+            user_requested: None,
+        }
+    }
+
+    #[test]
+    fn spawn_with_defaults_applies_precedence_and_auth_fallback() {
+        let parent = sample_parent();
+        let mut reg = SubagentRegistry::new();
+
+        // 1) No defaults, no override -> inherits parent model; read_only effort stays Medium.
+        let r1 = reg
+            .spawn_with_defaults(
+                base_req(None, None),
+                &parent,
+                &DelegatedDefaults::default(),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(r1.provider, ProviderId::OpenAiCodex);
+        assert_eq!(r1.model, "gpt-6.3-astra");
+        assert_eq!(r1.effort, EffortLevel::Medium);
+
+        // 2) Configured defaults win when no explicit override is passed.
+        let defaults = DelegatedDefaults {
+            model: Some((ProviderId::OpenRouter, "meta/muse-ember-1.1".to_string())),
+            effort: Some(EffortLevel::Low),
+        };
+        let r2 = reg
+            .spawn_with_defaults(base_req(None, None), &parent, &defaults, |_| Ok(()))
+            .unwrap();
+        assert_eq!(r2.provider, ProviderId::OpenRouter);
+        assert_eq!(r2.model, "meta/muse-ember-1.1");
+        assert_eq!(r2.effort, EffortLevel::Low);
+
+        // 3) Explicit override wins over configured defaults.
+        let r3 = reg
+            .spawn_with_defaults(
+                base_req(Some("anthropic/claude-sonnet-5-5"), Some("high")),
+                &parent,
+                &defaults,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(r3.provider, ProviderId::Anthropic);
+        assert_eq!(r3.model, "claude-sonnet-5-5");
+        assert_eq!(r3.effort, EffortLevel::High);
+
+        // 4) Unauthenticated configured default falls back to parent cleanly.
+        let r4 = reg
+            .spawn_with_defaults(base_req(None, None), &parent, &defaults, |_| {
+                Err("no credentials".to_string())
+            })
+            .unwrap();
+        assert_eq!(r4.provider, ProviderId::OpenAiCodex);
+        assert_eq!(r4.model, "gpt-6.3-astra");
+        assert_eq!(r4.effort, EffortLevel::Low);
     }
 }

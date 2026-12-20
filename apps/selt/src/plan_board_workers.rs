@@ -861,13 +861,16 @@ impl AppState {
 
             for (idx, task) in chosen.into_iter().enumerate() {
                 let preview_wid = format!("preview:{idx}");
-                let model = dispatch_worker_model(&task, None);
+                let explicit_model = dispatch_worker_model(&task, None);
                 // `spawn_core_agent_handoff` appends active peers & shared Plan Board notes once.
                 let mut brief = format_dispatch_briefing(&preview_wid, &task, &preview_jobs);
-                if let Some(m) = &model {
+                if let Some(m) = explicit_model
+                    .as_deref()
+                    .or(self.prefs.subagent_model.as_deref())
+                {
                     brief.push_str(&format!("\n\nPreferred model: `{m}`"));
                 }
-                let (provider_override, model_override) = model
+                let (provider_override, model_override) = explicit_model
                     .as_deref()
                     .and_then(|raw| raw.split_once('/'))
                     .map(|(p, m)| (Some(p.trim().to_string()), Some(m.trim().to_string())))
@@ -896,6 +899,7 @@ impl AppState {
                     provider_override,
                     model_override,
                     effort_override: None,
+                    use_delegated_defaults: true,
                     initial_prompt: brief.clone(),
                     title_override: (!short_title.is_empty()).then(|| short_title.clone()),
                     focus: false,
@@ -1002,7 +1006,8 @@ impl AppState {
 
         let mut briefings = Vec::new();
         for (wid, task) in &jobs {
-            let model = dispatch_worker_model(task, None);
+            let model =
+                dispatch_worker_model(task, None).or_else(|| self.prefs.subagent_model.clone());
             let mut brief = format_dispatch_briefing(wid, task, &briefing_jobs);
             if let Some(m) = &model {
                 brief.push_str(&format!("\n\nPreferred model: `{m}`"));

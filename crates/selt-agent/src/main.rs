@@ -284,7 +284,8 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
             cancel: Arc::new(AtomicBool::new(false)),
         },
         client,
-    );
+    )
+    .with_preferences_path(selt_agent::prefs::default_preferences_path());
 
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
         let _ = engine.replay_existing();
@@ -672,7 +673,8 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             cancel,
         },
         client,
-    );
+    )
+    .with_preferences_path(selt_agent::prefs::default_preferences_path());
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
         let _ = engine.replay_existing();
     }
@@ -739,46 +741,49 @@ fn run_complete(args: &[String]) -> ExitCode {
     };
     let store = AuthStore::new(auth_path);
     let env_lookup = |k: &str| env::var(k).ok();
-    let Some(provider) = store.first_authenticated_provider(env_lookup) else {
-        eprintln!("error: no authenticated provider");
-        return ExitCode::from(1);
+    let prefs = selt_agent::prefs::load_app_preferences_from(
+        selt_agent::prefs::default_preferences_path().as_deref(),
+    );
+    let chosen = prefs
+        .summary_model
+        .as_deref()
+        .and_then(selt_agent::prefs::parse_qualified_provider_model)
+        .filter(|(prov, _)| {
+            selt_agent::catalog::provider_has_credential(&store, *prov, &env_lookup)
+        })
+        .or_else(|| {
+            prefs.recent_models.first().and_then(|recent| {
+                let prov = ProviderId::from_id(&recent.provider)?;
+                if selt_agent::catalog::provider_has_credential(&store, prov, &env_lookup)
+                    && !recent.model.trim().is_empty()
+                {
+                    Some((prov, recent.model.trim().to_string()))
+                } else {
+                    None
+                }
+            })
+        });
+    let (provider, model) = match chosen {
+        Some(pair) => pair,
+        None => {
+            let Some(provider) = store.first_authenticated_provider(env_lookup) else {
+                eprintln!("error: no authenticated provider");
+                return ExitCode::from(1);
+            };
+            let def = provider_definition(provider);
+            (provider, def.default_models.main.to_string())
+        }
     };
-    let Ok(auth) = store.resolve_or_refresh_credential(provider, env_lookup, false) else {
-        eprintln!("error: could not resolve provider credential");
-        return ExitCode::from(1);
-    };
-    let def = provider_definition(provider);
-    let model = def.default_models.summary.to_string();
     let protocol = provider_protocol(provider, &model, None);
     let session_id = format!("complete-{}", uuid::Uuid::new_v4());
-    let cache_identity = cache_identity_for(
-        &cache_session_seed(Some(&session_id)),
-        CacheRole::Summary,
-        provider,
-        protocol,
-        &auth.base_url,
-    );
-    let cache_key = cache_identity.as_ref().map(|id| id.key.clone());
-    let headers = provider_headers(
-        provider,
-        &auth.token,
-        &HeaderOptions {
-            env_name: auth.env_name.clone(),
-            account_id: auth.account_id.clone(),
-            session_id: cache_key.clone(),
-            protocol: Some(protocol),
-            codex_turn_state: None,
-        },
-    );
-    let route_url = auth.base_url.clone();
-    let client = UreqProviderClient::new(provider, auth.base_url, headers).with_auth_refresh(
-        store,
-        auth.env_name,
-        cache_key,
-        protocol,
-        auth.account_id,
-        auth.expires_at,
-    );
+    let (client, route_url, cache_identity) =
+        match selt_agent::engine_runtime::build_summary_client(provider, protocol, &session_id) {
+            Ok(parts) => parts,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(1);
+            }
+        };
     let supported = supported_effort_levels(provider, &model, protocol, None);
     let (effort, effort_control) = clamp_effort(EffortLevel::Off, &supported);
     let cache_flags =

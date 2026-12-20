@@ -414,6 +414,7 @@ impl AppState {
             }
         }
         changed |= self.poll_mcp_test();
+        changed |= self.poll_agent_model_catalog();
         changed
     }
 }

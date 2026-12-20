@@ -292,6 +292,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     live_permission_mode: Option<Arc<std::sync::atomic::AtomicU8>>,
     permission_rules_dirty: Option<Arc<AtomicBool>>,
     open_preview_tabs: Vec<String>,
+    pub(crate) preferences_path: Option<PathBuf>,
 }
 
 pub fn encode_permission_mode(mode: AgentPermissionMode) -> u8 {
@@ -366,7 +367,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
             live_permission_mode: None,
             permission_rules_dirty: None,
             open_preview_tabs: Vec::new(),
+            preferences_path: None,
         }
+    }
+
+    pub fn with_preferences_path(mut self, path: Option<PathBuf>) -> Self {
+        self.preferences_path = path;
+        self
     }
 
     pub fn set_live_permission_sync(
@@ -751,6 +758,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
             let mut summary_usage: Option<(u64, u64)> = None;
             let provider = self.config.provider;
+            let session_model = self.config.model.clone();
+            let configured_summary_model =
+                crate::prefs::load_app_preferences_from(self.preferences_path.as_deref())
+                    .summary_model;
             let hints = self.config.catalog_hints.clone();
             let sid = self.config.session_id.clone();
             let cancel_ref = &self.config.cancel;
@@ -773,9 +784,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 cwd: Some(&self.config.cwd),
             };
             let mut summarizer = |evicted: &[ReplayMessage], inventory: &FileInventory| {
-                let (text, s_in, s_out) = summarize_evicted_with_transport(
+                let (text, s_in, s_out, _used_model) = summarize_evicted_with_transport(
                     transport_ref,
                     provider,
+                    &session_model,
+                    configured_summary_model.as_deref(),
                     &hints,
                     &sid,
                     cancel_ref,

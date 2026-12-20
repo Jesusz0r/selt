@@ -971,8 +971,15 @@ impl AppState {
                 let effective_focus = focus && is_active_project;
 
                 if matches!(target.as_str(), "agent" | "selt" | "core") {
+                    let (eff_provider, eff_model, eff_effort) = self
+                        .resolve_delegated_handoff_overrides(
+                            provider.clone(),
+                            model.clone(),
+                            effort.clone(),
+                            true,
+                        );
                     let tab_title = title.clone().or_else(|| {
-                        model
+                        eff_model
                             .as_deref()
                             .map(|m| format!("Agent · {m}"))
                             .or_else(|| Some("Agent · Handoff".to_string()))
@@ -984,9 +991,10 @@ impl AppState {
                             source_terminal_id: source_tid,
                             source_session_id,
                             notify_parent,
-                            provider_override: provider.clone(),
-                            model_override: model.clone(),
-                            effort_override: effort.clone(),
+                            provider_override: eff_provider.clone(),
+                            model_override: eff_model.clone(),
+                            effort_override: eff_effort.clone(),
+                            use_delegated_defaults: false,
                             initial_prompt: prompt.to_string(),
                             title_override: tab_title.clone(),
                             focus,
@@ -1003,9 +1011,9 @@ impl AppState {
                                     "terminalId": term_id,
                                     "sessionId": session_id,
                                     "projectKey": target_project,
-                                    "provider": provider,
-                                    "model": model,
-                                    "effort": effort,
+                                    "provider": eff_provider,
+                                    "model": eff_model,
+                                    "effort": eff_effort,
                                     "title": tab_title,
                                     "focused": effective_focus,
                                     "notifyParent": notify_parent,

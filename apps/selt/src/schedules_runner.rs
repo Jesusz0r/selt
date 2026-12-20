@@ -463,6 +463,7 @@ impl AppState {
             provider_override,
             model_override,
             effort_override: task.effort.clone(),
+            use_delegated_defaults: false,
             initial_prompt: task.prompt.clone(),
             title_override: Some(title),
             focus,

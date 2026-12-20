@@ -411,7 +411,8 @@ fn build_engine_for_route(
             cancel,
         },
         client,
-    );
+    )
+    .with_preferences_path(crate::prefs::default_preferences_path());
     engine.steering = steering.clone();
     engine.mid_turn_inbox = mid_turn_inbox.clone();
     engine.set_live_permission_sync(live_permissions.mode, live_permissions.rules_dirty);

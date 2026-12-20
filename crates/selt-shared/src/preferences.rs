@@ -345,6 +345,9 @@ pub struct AppPreferences {
     pub recent_models: Vec<RecentModel>,
     pub recent_files: Vec<RecentFile>,
     pub default_effort: Option<String>,
+    pub summary_model: Option<String>,
+    pub subagent_model: Option<String>,
+    pub subagent_effort: Option<String>,
     pub default_permissions: AgentPermissionMode,
     pub notify_on_blocked: bool,
     pub notify_on_verify: bool,
@@ -378,6 +381,9 @@ pub fn default_app_preferences() -> AppPreferences {
         recent_models: Vec::new(),
         recent_files: Vec::new(),
         default_effort: None,
+        summary_model: None,
+        subagent_model: None,
+        subagent_effort: None,
         default_permissions: AgentPermissionMode::Ask,
         notify_on_blocked: true,
         notify_on_verify: true,
@@ -626,6 +632,25 @@ fn sanitize_default_effort(raw: Option<&Value>) -> Option<String> {
     }
 }
 
+fn sanitize_qualified_model(raw: Option<&Value>) -> Option<String> {
+    let s = raw.and_then(|v| v.as_str())?.trim();
+    let (provider, model) = s.split_once('/')?;
+    let provider = provider.trim();
+    let model = model.trim();
+    if provider.is_empty()
+        || provider.len() > MAX_PROVIDER_ID_LENGTH
+        || model.is_empty()
+        || model.len() > MAX_MODEL_ID_LENGTH
+        || provider
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || model.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(format!("{provider}/{model}"))
+}
+
 fn sanitize_sound_field(raw: Option<&Value>, fallback: AlertSound) -> AlertSound {
     raw.and_then(|v| v.as_str())
         .and_then(|s| s.parse::<AlertSound>().ok())
@@ -718,6 +743,9 @@ pub fn normalize_app_preferences(raw: &Value) -> AppPreferences {
         recent_models: sanitize_recent_models(input.get("recentModels")),
         recent_files: sanitize_recent_files(input.get("recentFiles")),
         default_effort: sanitize_default_effort(input.get("defaultEffort")),
+        summary_model: sanitize_qualified_model(input.get("summaryModel")),
+        subagent_model: sanitize_qualified_model(input.get("subagentModel")),
+        subagent_effort: sanitize_default_effort(input.get("subagentEffort")),
         default_permissions: sanitize_permission_mode(
             input.get("defaultPermissions"),
             defaults.default_permissions,
@@ -863,5 +891,51 @@ mod tests {
         let serialized = serde_json::to_value(&partial).unwrap();
         let reparsed = normalize_app_preferences(&serialized);
         assert_eq!(reparsed.sound_alerts, partial.sound_alerts);
+    }
+
+    #[test]
+    fn normalizes_summary_and_subagent_model_preferences() {
+        let valid = normalize_app_preferences(&json!({
+            "summaryModel": "  openrouter/meta/muse-ember-1.1  ",
+            "subagentModel": "openai-codex/gpt-6.3-astra",
+            "subagentEffort": "HIGH"
+        }));
+        assert_eq!(
+            valid.summary_model.as_deref(),
+            Some("openrouter/meta/muse-ember-1.1")
+        );
+        assert_eq!(
+            valid.subagent_model.as_deref(),
+            Some("openai-codex/gpt-6.3-astra")
+        );
+        assert_eq!(valid.subagent_effort.as_deref(), Some("high"));
+
+        let out = serde_json::to_value(&valid).unwrap();
+        assert_eq!(out["summaryModel"], "openrouter/meta/muse-ember-1.1");
+        assert_eq!(out["subagentModel"], "openai-codex/gpt-6.3-astra");
+        assert_eq!(out["subagentEffort"], "high");
+
+        let round_trip = normalize_app_preferences(&out);
+        assert_eq!(round_trip.summary_model, valid.summary_model);
+        assert_eq!(round_trip.subagent_model, valid.subagent_model);
+        assert_eq!(round_trip.subagent_effort, valid.subagent_effort);
+
+        for bad in [
+            json!("gpt-6-luna"),
+            json!("/model"),
+            json!("openai/"),
+            json!("open ai/model"),
+            json!("openai/bad model"),
+            json!("openai/bad\nmodel"),
+            json!("openai/bad\0model"),
+            json!(""),
+        ] {
+            let p = normalize_app_preferences(&json!({
+                "summaryModel": bad,
+                "subagentModel": bad,
+            }));
+            assert_eq!(p.summary_model, None, "expected rejection for {bad}");
+            assert_eq!(p.subagent_model, None, "expected rejection for {bad}");
+        }
     }
 }

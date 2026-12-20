@@ -158,7 +158,9 @@ impl AppState {
             || (settings_open
                 && (self.settings_search.focused
                     || (self.settings_tab == crate::settings::SettingsTab::AgentAlerts
-                        && self.perm_rule_input.focused)
+                        && (self.perm_rule_input.focused
+                            || (self.agent_models_ui.expanded_picker.is_some()
+                                && self.agent_models_ui.search_input.focused)))
                     || (self.settings_tab == crate::settings::SettingsTab::Mcp
                         && match self.mcp_ui.sub_tab {
                             crate::settings_mcp_ops::McpSubTab::Catalog => {

@@ -305,6 +305,8 @@ impl AppState {
         self.mcp_ui.token_input.set_focused(false);
         self.mcp_ui.companion.port_input.focused = false;
         self.expanded_sound_event = None;
+        self.agent_models_ui.search_input.focused = false;
+        self.agent_models_ui.expanded_picker = None;
     }
 
     pub(crate) fn handle_settings_escape(&mut self) {
@@ -322,6 +324,19 @@ impl AppState {
             self.confirm_clear_browser_data = false;
         } else if self.settings_tab == SettingsTab::Mcp && self.mcp_ui.bg_oauth_for.is_some() {
             self.cancel_mcp_oauth();
+        } else if self.settings_tab == SettingsTab::AgentAlerts
+            && self.agent_models_ui.expanded_picker.is_some()
+        {
+            if self.agent_models_ui.search_input.focused
+                && !self.agent_models_ui.search_input.text.is_empty()
+            {
+                self.agent_models_ui
+                    .search_input
+                    .replace_text(String::new());
+            } else {
+                self.agent_models_ui.expanded_picker = None;
+                self.agent_models_ui.search_input.focused = false;
+            }
         } else if self.settings_tab == SettingsTab::AgentAlerts
             && self.expanded_sound_event.is_some()
         {
@@ -419,6 +434,9 @@ impl AppState {
         self.refresh_mcp_inventory();
         self.refresh_project_permissions();
         self.refresh_companion_status();
+        if self.settings_tab == crate::settings::SettingsTab::AgentAlerts {
+            self.refresh_authenticated_model_catalogs(false);
+        }
         if !cfg!(test) {
             selt_runtime::os_notify::refresh_os_notification_status();
         }
@@ -1031,6 +1049,12 @@ impl AppState {
             (
                 settings_open && settings_tab == SettingsTab::AgentAlerts,
                 &mut self.perm_rule_input,
+            ),
+            (
+                settings_open
+                    && settings_tab == SettingsTab::AgentAlerts
+                    && self.agent_models_ui.expanded_picker.is_some(),
+                &mut self.agent_models_ui.search_input,
             ),
             (
                 settings_open && settings_tab == SettingsTab::Mcp && mcp_sub == McpSubTab::Catalog,

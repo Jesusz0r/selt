@@ -1657,3 +1657,165 @@ fn sound_alerts_dispatch_all_events_respect_focus_off_cooldown_and_persist_in_se
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
 }
+
+#[test]
+fn settings_agent_models_picker_and_delegated_handoff_precedence() {
+    use selt_agent::catalog::ModelInfo;
+    use selt_agent::providers::ProviderId;
+    use selt_runtime::workspace::WorkspaceManager;
+
+    let data_dir = temp_dir("agent-models-data");
+    let proj = temp_dir("agent-models-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    state.set_active_modal(crate::app::ActiveModal::Settings);
+    state.settings_tab = crate::settings::SettingsTab::AgentAlerts;
+    state.agent_models_ui.loaded = true;
+    state.agent_models_ui.authenticated_providers =
+        vec![ProviderId::OpenAiCodex, ProviderId::OpenRouter];
+    state.agent_models_ui.catalogs.insert(
+        ProviderId::OpenAiCodex,
+        vec![ModelInfo {
+            id: "gpt-6.3-astra".to_string(),
+            name: Some("GPT-6.3 Astra".to_string()),
+            context: None,
+            context_ceiling: None,
+            output_limit: None,
+            supported_endpoints: Vec::new(),
+            reasoning_levels: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+            aliases: Vec::new(),
+            supported_parameters: Vec::new(),
+            reasoning_supported: Some(true),
+        }],
+    );
+    state.agent_models_ui.catalogs.insert(
+        ProviderId::OpenRouter,
+        vec![ModelInfo {
+            id: "meta/muse-ember-1.1".to_string(),
+            name: Some("Muse Ember 1.1".to_string()),
+            context: None,
+            context_ceiling: None,
+            output_limit: None,
+            supported_endpoints: Vec::new(),
+            reasoning_levels: vec!["low".to_string(), "high".to_string()],
+            aliases: Vec::new(),
+            supported_parameters: Vec::new(),
+            reasoning_supported: Some(true),
+        }],
+    );
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.presented("settings-model-summary-toggle").is_some());
+    assert!(rt.presented("settings-model-subagent-toggle").is_some());
+    assert!(rt.presented("settings-subagent-effort-inherit").is_some());
+
+    // Opening summary picker and pressing Escape collapses picker without closing Settings.
+    rt.click("settings-model-summary-toggle");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.agent_models_ui.expanded_picker,
+        Some(crate::settings_models::ModelPickerTarget::Summary)
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_modal, crate::app::ActiveModal::Settings);
+    assert!(rt.state.agent_models_ui.expanded_picker.is_none());
+
+    // Pick summary model from OpenRouter.
+    rt.click("settings-model-summary-toggle");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-model-provider-openrouter");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-model-option-0");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.prefs.summary_model.as_deref(),
+        Some("openrouter/meta/muse-ember-1.1")
+    );
+    assert!(rt.state.agent_models_ui.expanded_picker.is_none());
+
+    // Pick subagent model from OpenRouter + effort.
+    rt.click("settings-model-subagent-toggle");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-model-provider-openrouter");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-model-option-0");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-subagent-effort-low");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.prefs.subagent_model.as_deref(),
+        Some("openrouter/meta/muse-ember-1.1")
+    );
+    assert_eq!(rt.state.prefs.subagent_effort.as_deref(), Some("low"));
+
+    // Precedence helper checks:
+    // 1) Configured defaults apply when no explicit override.
+    assert_eq!(
+        rt.state
+            .resolve_delegated_handoff_overrides(None, None, None, true),
+        (
+            Some("openrouter".to_string()),
+            Some("meta/muse-ember-1.1".to_string()),
+            Some("low".to_string()),
+        )
+    );
+    // 2) Explicit model & effort override configured defaults.
+    assert_eq!(
+        rt.state.resolve_delegated_handoff_overrides(
+            Some("openai-codex".to_string()),
+            Some("gpt-6.3-astra".to_string()),
+            Some("high".to_string()),
+            true,
+        ),
+        (
+            Some("openai-codex".to_string()),
+            Some("gpt-6.3-astra".to_string()),
+            Some("high".to_string()),
+        )
+    );
+    // 3) Bare model override is preserved (not replaced by configured default).
+    assert_eq!(
+        rt.state.resolve_delegated_handoff_overrides(
+            None,
+            Some("gpt-6.3-astra".to_string()),
+            None,
+            true
+        ),
+        (
+            None,
+            Some("gpt-6.3-astra".to_string()),
+            Some("low".to_string())
+        )
+    );
+    // 4) Disabled flag ignores configured defaults.
+    assert_eq!(
+        rt.state
+            .resolve_delegated_handoff_overrides(None, None, None, false),
+        (None, None, None)
+    );
+
+    // Persisted to preferences.json.
+    let loaded = WorkspaceManager::new(data_dir.clone()).load_preferences();
+    assert_eq!(
+        loaded.summary_model.as_deref(),
+        Some("openrouter/meta/muse-ember-1.1")
+    );
+    assert_eq!(
+        loaded.subagent_model.as_deref(),
+        Some("openrouter/meta/muse-ember-1.1")
+    );
+    assert_eq!(loaded.subagent_effort.as_deref(), Some("low"));
+
+    // Reset summary model back to default (same as session).
+    rt.click("settings-model-summary-toggle");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-model-summary-reset");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.prefs.summary_model, None);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}

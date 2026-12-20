@@ -25,6 +25,7 @@ pub mod mcp;
 pub mod models;
 pub mod oauth;
 pub mod permissions;
+pub mod prefs;
 pub mod projection;
 pub mod protocol;
 pub mod providers;

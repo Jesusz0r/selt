@@ -67,6 +67,7 @@ pub struct CompactOutcome {
     pub reclaimed: usize,
     pub summarized: bool,
     pub used_summary_model: bool,
+    pub summary_model_used: Option<String>,
     pub estimated_tokens: u64,
 }
 
@@ -118,43 +119,152 @@ pub(crate) fn compute_main_turn_cost(
     compute_trace_cost(RateRole::Main, scope, &tokens, snapshot)
 }
 
-/// Call the provider's summary model through `transport` to synthesize a concise handoff
-/// for `evicted`, returning `None` if the request fails or produces empty text.
-pub(crate) fn summarize_evicted_with_transport<T: ProviderTransport>(
-    transport: &T,
-    provider: ProviderId,
-    catalog_hints: &CatalogRouteHints,
-    session_id: &str,
-    cancel: &AtomicBool,
-    evicted: &[ReplayMessage],
-    inventory: &FileInventory,
-) -> Option<(String, u64, u64)> {
-    let transcript = serialize_for_summary(evicted, 48_000);
-    if transcript.trim().is_empty() {
-        return None;
+/// Resolve which `(provider, model)` should perform compaction summarization.
+///
+/// Precedence:
+/// 1. `configured_summary_model` (`provider/model`) when valid and either on `session_provider`
+///    or on an authenticated provider.
+/// 2. The session's own `(session_provider, session_model)`.
+pub(crate) fn resolve_summary_target<F>(
+    session_provider: ProviderId,
+    session_model: &str,
+    configured_summary_model: Option<&str>,
+    is_provider_authenticated: F,
+) -> (ProviderId, String)
+where
+    F: Fn(ProviderId) -> bool,
+{
+    if let Some((target_provider, target_model)) =
+        configured_summary_model.and_then(crate::prefs::parse_qualified_provider_model)
+        && (target_provider == session_provider || is_provider_authenticated(target_provider))
+    {
+        return (target_provider, target_model);
     }
-    let summary_model = provider_definition(provider).default_models.summary;
-    let _ = catalog_hints;
-    let protocol = crate::providers::provider_protocol(provider, summary_model, None);
-    let route_url = transport
-        .base_url()
-        .unwrap_or_else(|| provider_definition(provider).base_url);
+    (session_provider, session_model.to_string())
+}
+
+pub fn build_summary_client(
+    provider: ProviderId,
+    protocol: ProviderProtocol,
+    session_id: &str,
+) -> Result<
+    (
+        crate::protocol::client::UreqProviderClient,
+        String,
+        Option<crate::cache_policy::CacheIdentity>,
+    ),
+    String,
+> {
+    let auth_path =
+        crate::auth::default_auth_path().ok_or_else(|| "error: HOME not set".to_string())?;
+    let store = crate::auth::AuthStore::new(auth_path);
+    let env_lookup = |k: &str| std::env::var(k).ok();
+    let auth = store
+        .resolve_or_refresh_credential(provider, env_lookup, false)
+        .map_err(|_| "error: could not resolve provider credential".to_string())?;
     let cache_seed = cache_session_seed(Some(session_id));
     let cache_identity = cache_identity_for(
         &cache_seed,
         CacheRole::Summary,
         provider,
         protocol,
-        route_url,
+        &auth.base_url,
     );
-    let cache_flags = resolve_route_cache_flags(
-        transport.cache_gate(),
+    let cache_key = cache_identity.as_ref().map(|id| id.key.clone());
+    let headers = crate::providers::provider_headers(
         provider,
+        &auth.token,
+        &crate::providers::HeaderOptions {
+            env_name: auth.env_name.clone(),
+            account_id: auth.account_id.clone(),
+            session_id: cache_key.clone(),
+            protocol: Some(protocol),
+            codex_turn_state: None,
+        },
+    );
+    let route_url = auth.base_url.clone();
+    let client = crate::protocol::client::UreqProviderClient::new(provider, auth.base_url, headers)
+        .with_auth_refresh(
+            store,
+            auth.env_name,
+            cache_key,
+            protocol,
+            auth.account_id,
+            auth.expires_at,
+        );
+    Ok((client, route_url, cache_identity))
+}
+
+/// Call the configured summary model (defaulting to the session's own model) to synthesize
+/// a concise handoff for `evicted`, returning `None` if the request fails or produces empty text.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn summarize_evicted_with_transport<T: ProviderTransport>(
+    transport: &T,
+    session_provider: ProviderId,
+    session_model: &str,
+    configured_summary_model: Option<&str>,
+    catalog_hints: &CatalogRouteHints,
+    session_id: &str,
+    cancel: &AtomicBool,
+    evicted: &[ReplayMessage],
+    inventory: &FileInventory,
+) -> Option<(String, u64, u64, String)> {
+    let transcript = serialize_for_summary(evicted, 48_000);
+    if transcript.trim().is_empty() {
+        return None;
+    }
+    let _ = catalog_hints;
+    let (mut target_provider, mut target_model) = resolve_summary_target(
+        session_provider,
+        session_model,
+        configured_summary_model,
+        crate::prefs::default_provider_has_credential,
+    );
+    let cross_client = if target_provider != session_provider {
+        let proto = crate::providers::provider_protocol(target_provider, &target_model, None);
+        build_summary_client(target_provider, proto, session_id).ok()
+    } else {
+        None
+    };
+    if target_provider != session_provider && cross_client.is_none() {
+        target_provider = session_provider;
+        target_model = session_model.to_string();
+    }
+    let protocol = crate::providers::provider_protocol(target_provider, &target_model, None);
+    let route_url = if let Some((_, ref url, _)) = cross_client {
+        url.as_str()
+    } else {
+        transport
+            .base_url()
+            .unwrap_or_else(|| provider_definition(target_provider).base_url)
+    };
+    let computed_cache_identity;
+    let cache_identity = if let Some((_, _, ref id)) = cross_client {
+        id.as_ref()
+    } else {
+        let cache_seed = cache_session_seed(Some(session_id));
+        computed_cache_identity = cache_identity_for(
+            &cache_seed,
+            CacheRole::Summary,
+            target_provider,
+            protocol,
+            route_url,
+        );
+        computed_cache_identity.as_ref()
+    };
+    let cache_gate = if let Some((ref client, _, _)) = cross_client {
+        client.cache_gate()
+    } else {
+        transport.cache_gate()
+    };
+    let cache_flags = resolve_route_cache_flags(
+        cache_gate,
+        target_provider,
         protocol,
         route_url,
-        summary_model,
+        &target_model,
     );
-    let supported = supported_effort_levels(provider, summary_model, protocol, None);
+    let supported = supported_effort_levels(target_provider, &target_model, protocol, None);
     let (effort, effort_control) = clamp_effort(EffortLevel::Off, &supported);
     let prompt_msg = WireMessage {
         role: MessageRole::User,
@@ -162,9 +272,9 @@ pub(crate) fn summarize_evicted_with_transport<T: ProviderTransport>(
     };
     let msgs = [prompt_msg];
     let params = TurnRequestParams {
-        provider,
+        provider: target_provider,
         protocol,
-        model: summary_model,
+        model: &target_model,
         system: SUMMARY_SYSTEM_PROMPT,
         messages: &msgs,
         tools: &[],
@@ -174,13 +284,17 @@ pub(crate) fn summarize_evicted_with_transport<T: ProviderTransport>(
         session_id,
         include_anthropic_web_search: false,
         read_only: true,
-        cache_identity: cache_identity.as_ref(),
+        cache_identity,
         anthropic_cache_markers: cache_flags.anthropic_cache_markers,
         prompt_cache_key: cache_flags.prompt_cache_key,
         prompt_cache_options: cache_flags.prompt_cache_options,
         prompt_cache_breakpoints: cache_flags.prompt_cache_breakpoints,
     };
-    let resp = transport.stream_turn(&params, cancel, &mut |_| {}).ok()?;
+    let resp = if let Some((ref client, _, _)) = cross_client {
+        client.stream_turn(&params, cancel, &mut |_| {}).ok()?
+    } else {
+        transport.stream_turn(&params, cancel, &mut |_| {}).ok()?
+    };
     if crate::engine_completion::is_stream_interrupted(&resp) {
         return None;
     }
@@ -189,7 +303,8 @@ pub(crate) fn summarize_evicted_with_transport<T: ProviderTransport>(
         return None;
     }
     let in_tok = resp.usage.total_input_tokens().unwrap_or(0);
-    Some((summary, in_tok, resp.usage.output_tokens))
+    let used_label = format!("{}/{}", target_provider.as_str(), target_model);
+    Some((summary, in_tok, resp.usage.output_tokens, used_label))
 }
 
 impl<T: ProviderTransport> AgentEngine<T> {
@@ -321,6 +436,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 reclaimed: 0,
                 summarized: false,
                 used_summary_model: false,
+                summary_model_used: None,
                 estimated_tokens: 0,
             });
         }
@@ -364,13 +480,19 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
         let mut summarized = false;
         let mut used_summary_model = false;
+        let mut summary_model_used = None;
         let est_now = self.estimated_context_tokens();
         if let Some(plan) = plan_summarization_span(&self.history, usable_window, est_now, true) {
             let evicted = &self.history[plan.start_index..plan.start_index + plan.evict_count];
-            let summary_text = if let Some((llm_summary, s_in, s_out)) =
+            let configured_summary_model =
+                crate::prefs::load_app_preferences_from(self.preferences_path.as_deref())
+                    .summary_model;
+            let summary_text = if let Some((llm_summary, s_in, s_out, used_model)) =
                 summarize_evicted_with_transport(
                     &self.transport,
                     self.config.provider,
+                    &self.config.model,
+                    configured_summary_model.as_deref(),
                     &self.config.catalog_hints,
                     &self.config.session_id,
                     &self.config.cancel,
@@ -378,6 +500,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     &plan.inventory,
                 ) {
                 used_summary_model = true;
+                summary_model_used = Some(used_model);
                 self.usage_tracker.record_summary(s_in, s_out);
                 llm_summary
             } else {
@@ -418,6 +541,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             reclaimed,
             summarized,
             used_summary_model,
+            summary_model_used,
             estimated_tokens: self.estimated_context_tokens(),
         })
     }
@@ -815,6 +939,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     &self.config,
                     &mut self.subagent_registry,
                     &runnable_spawns,
+                    self.preferences_path.as_deref(),
                 );
                 on_event(EngineEvent::SubagentCount(
                     self.subagent_registry.active_runs().len(),
@@ -1132,6 +1257,8 @@ mod tests {
         let res = summarize_evicted_with_transport(
             &transport,
             ProviderId::Anthropic,
+            "claude-sonnet-5-5",
+            None,
             &CatalogRouteHints::default(),
             "sess-summary-int",
             &cancel,
@@ -1141,6 +1268,43 @@ mod tests {
         assert!(
             res.is_none(),
             "stream_interrupted summary response must return None"
+        );
+    }
+
+    #[test]
+    fn resolve_summary_target_defaults_to_session_and_checks_auth_cross_provider() {
+        assert_eq!(
+            resolve_summary_target(ProviderId::OpenRouter, "meta/muse-ember-1.1", None, |_| {
+                true
+            },),
+            (ProviderId::OpenRouter, "meta/muse-ember-1.1".to_string())
+        );
+        assert_eq!(
+            resolve_summary_target(
+                ProviderId::OpenRouter,
+                "meta/muse-ember-1.1",
+                Some("openrouter/openai/gpt-6-luna"),
+                |_| false,
+            ),
+            (ProviderId::OpenRouter, "openai/gpt-6-luna".to_string())
+        );
+        assert_eq!(
+            resolve_summary_target(
+                ProviderId::OpenRouter,
+                "meta/muse-ember-1.1",
+                Some("openai-codex/gpt-6.3-astra"),
+                |p| p == ProviderId::OpenAiCodex,
+            ),
+            (ProviderId::OpenAiCodex, "gpt-6.3-astra".to_string())
+        );
+        assert_eq!(
+            resolve_summary_target(
+                ProviderId::OpenRouter,
+                "meta/muse-ember-1.1",
+                Some("openai-codex/gpt-6.3-astra"),
+                |_| false,
+            ),
+            (ProviderId::OpenRouter, "meta/muse-ember-1.1".to_string())
         );
     }
 

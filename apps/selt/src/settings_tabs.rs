@@ -863,9 +863,10 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
         .gap(18.0)
         .child(section_heading(
             "Agent & Alerts",
-            "Default permission mode, per-project allow rules, notification triggers, and alert sounds.",
+            "Models, permissions, allow rules, notifications, and alert sounds.",
             p,
         ))
+        .child(crate::settings_models::agent_models_section(state, p))
         .child(
             col()
                 .key("settings-default-perms-section")

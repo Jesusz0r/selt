@@ -672,6 +672,7 @@ pub(crate) struct CoreAgentHandoffOpts {
     pub(crate) provider_override: Option<String>,
     pub(crate) model_override: Option<String>,
     pub(crate) effort_override: Option<String>,
+    pub(crate) use_delegated_defaults: bool,
     pub(crate) initial_prompt: String,
     pub(crate) title_override: Option<String>,
     pub(crate) focus: bool,
@@ -1262,6 +1263,44 @@ impl AppState {
         );
     }
 
+    pub(crate) fn resolve_delegated_handoff_overrides(
+        &self,
+        provider_override: Option<String>,
+        model_override: Option<String>,
+        effort_override: Option<String>,
+        use_delegated_defaults: bool,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        if !use_delegated_defaults {
+            return (provider_override, model_override, effort_override);
+        }
+        let (provider, model) = if provider_override.is_none() && model_override.is_none() {
+            let parsed = self
+                .prefs
+                .subagent_model
+                .as_deref()
+                .and_then(selt_agent::prefs::parse_qualified_provider_model);
+            match parsed {
+                Some((prov, model)) => {
+                    let allowed = if self.bg_wake.is_some() {
+                        selt_agent::prefs::default_provider_has_credential(prov)
+                    } else {
+                        true
+                    };
+                    if allowed {
+                        (Some(prov.as_str().to_string()), Some(model))
+                    } else {
+                        (None, None)
+                    }
+                }
+                None => (None, None),
+            }
+        } else {
+            (provider_override, model_override)
+        };
+        let effort = effort_override.or_else(|| self.prefs.subagent_effort.clone());
+        (provider, model, effort)
+    }
+
     pub(crate) fn spawn_core_agent_handoff(
         &mut self,
         opts: CoreAgentHandoffOpts,
@@ -1269,6 +1308,13 @@ impl AppState {
         let source_tid_for_parent = opts.source_terminal_id.clone();
         let source_sid_for_parent = opts.source_session_id;
         let notify_parent = opts.notify_parent;
+        let (provider_override, model_override, effort_override) = self
+            .resolve_delegated_handoff_overrides(
+                opts.provider_override,
+                opts.model_override,
+                opts.effort_override,
+                opts.use_delegated_defaults,
+            );
         let target_proj = opts
             .project_key_override
             .clone()
@@ -1293,9 +1339,9 @@ impl AppState {
             opts.source_terminal_id,
             None,
             None,
-            opts.provider_override,
-            opts.model_override,
-            opts.effort_override,
+            provider_override,
+            model_override,
+            effort_override,
             Some(initial_prompt),
             opts.title_override,
             opts.focus,
@@ -1431,6 +1477,10 @@ impl AppState {
             (
                 "SELT_PERMISSIONS_FILE".to_string(),
                 perms_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "SELT_DATA_DIR".to_string(),
+                self.workspace.data_dir().to_string_lossy().into_owned(),
             ),
         ];
         extra_env.extend(self.cli_env_vars_for_project(&proj_key));

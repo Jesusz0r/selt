@@ -2,7 +2,7 @@
 //! (`spawn_subagent`, `message_subagent`, child inbox/outbox polling).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,7 @@ pub(crate) fn execute_spawn_subagent_batch(
     config: &AgentConfig,
     registry: &mut SubagentRegistry,
     batch: &[(usize, Value)],
+    preferences_path: Option<&Path>,
 ) -> Vec<(usize, ToolExecResult)> {
     if batch.is_empty() {
         return Vec::new();
@@ -148,6 +149,18 @@ pub(crate) fn execute_spawn_subagent_batch(
         depth: config.subagent.depth,
     };
 
+    let live_prefs = crate::prefs::load_app_preferences_from(preferences_path);
+    let delegated_defaults = crate::subagents::DelegatedDefaults {
+        model: live_prefs
+            .subagent_model
+            .as_deref()
+            .and_then(crate::prefs::parse_qualified_provider_model),
+        effort: live_prefs
+            .subagent_effort
+            .as_deref()
+            .and_then(crate::models::EffortLevel::parse),
+    };
+
     let mut results: BTreeMap<usize, ToolExecResult> = BTreeMap::new();
     let mut registered: Vec<(usize, crate::subagents::SubagentRun)> = Vec::new();
 
@@ -171,7 +184,7 @@ pub(crate) fn execute_spawn_subagent_batch(
             resume: raw_input.get("resume").cloned(),
             user_requested: raw_input.get("user_requested").cloned(),
         };
-        match registry.spawn(req, &parent, |target_provider| {
+        match registry.spawn_with_defaults(req, &parent, &delegated_defaults, |target_provider| {
             if target_provider == config.provider {
                 return Ok(());
             }
@@ -786,7 +799,7 @@ mod tests {
             let cfg = test_config(&root, events_dir.clone(), tid, cancel, Some(20), Some(50));
             let mut reg = SubagentRegistry::new();
             let batch = vec![(0usize, json!({ "task": "cancelled before handoff" }))];
-            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch);
+            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch, None);
             assert_eq!(res.len(), 1);
             assert!(res[0].1.is_error);
             assert!(!reg.has_undelivered_results());
@@ -812,7 +825,7 @@ mod tests {
             let cfg = test_config(&root, bad_events, tid, cancel, Some(20), Some(50));
             let mut reg = SubagentRegistry::new();
             let batch = vec![(0usize, json!({ "task": "write error task" }))];
-            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch);
+            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch, None);
             assert_eq!(res.len(), 1);
             assert!(res[0].1.is_error);
             assert!(!reg.has_undelivered_results());
@@ -851,7 +864,7 @@ mod tests {
             let cfg = test_config(&root, rej_events, tid, cancel, Some(100), Some(50));
             let mut reg = SubagentRegistry::new();
             let batch = vec![(0usize, json!({ "task": "rejected task" }))];
-            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch);
+            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch, None);
             assert_eq!(res.len(), 1);
             assert!(res[0].1.is_error);
             assert!(res[0].1.content.contains("host rejected"));
@@ -878,7 +891,7 @@ mod tests {
             let cfg = test_config(&root, to_events.clone(), tid, cancel, Some(20), Some(50));
             let mut reg = SubagentRegistry::new();
             let batch = vec![(0usize, json!({ "task": "timeout task" }))];
-            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch);
+            let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch, None);
             assert_eq!(res.len(), 1);
             assert!(res[0].1.is_error);
             assert!(res[0].1.content.contains("timed out"));

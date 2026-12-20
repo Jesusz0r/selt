@@ -506,11 +506,11 @@ fn run_tui_loop(
                                         note.push_str(&format!("; reclaimed {}", out.reclaimed));
                                     }
                                     if out.summarized {
-                                        note.push_str(if out.used_summary_model {
-                                            "; summarized via summary model"
+                                        if let Some(model) = out.summary_model_used.as_deref() {
+                                            note.push_str(&format!("; summarized via {model}"));
                                         } else {
-                                            "; summarized"
-                                        });
+                                            note.push_str("; summarized");
+                                        }
                                     }
                                     note.push(')');
                                     app.push_system(note, false);

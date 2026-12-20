@@ -240,6 +240,7 @@ pub(crate) struct AppState {
     pub(crate) sound_cooldowns: HashMap<SoundEvent, Instant>,
     pub(crate) seen_verify_pass_keys: HashSet<String>,
     pub(crate) expanded_sound_event: Option<SoundEvent>,
+    pub(crate) agent_models_ui: crate::settings_models::AgentModelsSettingsUi,
     #[cfg(test)]
     pub(crate) dispatched_sounds: Vec<(SoundEvent, AlertSound)>,
     #[cfg(test)]
@@ -394,6 +395,7 @@ impl AppState {
             sound_cooldowns: HashMap::new(),
             seen_verify_pass_keys: HashSet::new(),
             expanded_sound_event: None,
+            agent_models_ui: crate::settings_models::AgentModelsSettingsUi::default(),
             #[cfg(test)]
             dispatched_sounds: Vec::new(),
             #[cfg(test)]

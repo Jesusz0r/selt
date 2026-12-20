@@ -130,7 +130,6 @@ pub enum LoginMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultModels {
     pub main: &'static str,
-    pub summary: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +208,6 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             env_keys: &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
             default_models: DefaultModels {
                 main: "claude-sonnet-5-5",
-                summary: "claude-haiku-5-5",
             },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &[],
@@ -221,7 +219,6 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             env_keys: &["OPENAI_API_KEY"],
             default_models: DefaultModels {
                 main: "gpt-6.3-astra",
-                summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &[],
@@ -233,7 +230,6 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             env_keys: &[],
             default_models: DefaultModels {
                 main: "gpt-6.3-astra",
-                summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Browser,
             unified_reasoning_levels: &[],
@@ -245,7 +241,6 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             env_keys: &[],
             default_models: DefaultModels {
                 main: "gpt-6.1-terra",
-                summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Device,
             unified_reasoning_levels: &[],
@@ -255,10 +250,7 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_url: "https://api.x.ai/v1",
             base_env: Some("XAI_BASE_URL"),
             env_keys: &["XAI_API_KEY"],
-            default_models: DefaultModels {
-                main: "grok-4.7",
-                summary: "grok-4.7",
-            },
+            default_models: DefaultModels { main: "grok-4.7" },
             login_mode: LoginMode::Device,
             unified_reasoning_levels: &[],
         },
@@ -269,7 +261,6 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             env_keys: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             default_models: DefaultModels {
                 main: "gemini-4-neon",
-                summary: "gemini-4-hydrogen",
             },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &[],
@@ -281,7 +272,6 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             env_keys: &["OPENROUTER_API_KEY"],
             default_models: DefaultModels {
                 main: "openai/gpt-6-sol",
-                summary: "openai/gpt-6-luna",
             },
             login_mode: LoginMode::Browser,
             unified_reasoning_levels: &["low", "medium", "high"],
@@ -291,10 +281,7 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             base_url: "https://opencode.ai/zen/go/v1",
             base_env: None,
             env_keys: &["OPENCODE_GO_API_KEY"],
-            default_models: DefaultModels {
-                main: "glm-5.4",
-                summary: "glm-5.3-flash",
-            },
+            default_models: DefaultModels { main: "glm-5.4" },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &["low", "medium", "high"],
         },
@@ -305,7 +292,6 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             env_keys: &["OPENCODE_API_KEY"],
             default_models: DefaultModels {
                 main: "gpt-6.1-sol",
-                summary: "gpt-6-luna",
             },
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &["low", "medium", "high"],
