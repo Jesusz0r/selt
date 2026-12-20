@@ -2165,8 +2165,8 @@ fn project_claims_block_edit_write_and_bash_across_tabs_and_exempt_worldline() {
 
     // term-2 cannot edit or write inside term-1's claimed directory.
     let edit_res = execute_builtin_tool(
-        "edit_file",
         &ctx_t2,
+        "edit_file",
         &json!({
             "path": "src/auth/jwt.rs",
             "old_text": "false",
@@ -2181,8 +2181,8 @@ fn project_claims_block_edit_write_and_bash_across_tabs_and_exempt_worldline() {
     assert!(edit_res.content.contains("term-1"));
 
     let write_res = execute_builtin_tool(
-        "write_file",
         &ctx_t2,
+        "write_file",
         &json!({
             "path": "src/auth/new.rs",
             "content": "pub fn added() {}\n"
@@ -2199,8 +2199,8 @@ fn project_claims_block_edit_write_and_bash_across_tabs_and_exempt_worldline() {
     #[cfg(target_os = "macos")]
     if std::path::Path::new("/usr/bin/sandbox-exec").exists() {
         let bash_res = execute_builtin_tool(
-            "bash",
             &ctx_t2,
+            "bash",
             &json!({ "command": "echo hi > src/auth/from_bash.txt" }),
         );
         assert!(bash_res.is_error || !auth_dir.join("from_bash.txt").exists());
@@ -2209,8 +2209,8 @@ fn project_claims_block_edit_write_and_bash_across_tabs_and_exempt_worldline() {
     // Worldline candidate is exempt from main-tree project claims.
     ctx_t2.worldline_candidate = true;
     let wl_write = execute_builtin_tool(
-        "write_file",
         &ctx_t2,
+        "write_file",
         &json!({
             "path": "src/auth/wl.rs",
             "content": "pub fn wl() {}\n"
@@ -2227,8 +2227,8 @@ fn project_claims_block_edit_write_and_bash_across_tabs_and_exempt_worldline() {
     ctx_t2.worldline_candidate = false;
     write_project_claims_file(&events, "pk-e2e", &[]).unwrap();
     let edit_ok = execute_builtin_tool(
-        "edit_file",
         &ctx_t2,
+        "edit_file",
         &json!({
             "path": "src/auth/jwt.rs",
             "old_text": "false",

@@ -174,12 +174,11 @@ impl AppState {
                     extra_env.insert("SELT_PROJECT_KEY".to_string(), proj_key.clone());
                 }
                 if !is_worldline
-                    && let Ok(Some(task_file_data)) =
-                        selt_shared::subagent_wire::read_subagent_task_file(
-                            &events_dir,
-                            &ev.terminal_id,
-                            run_id,
-                        )
+                    && let Some(task_fname) =
+                        selt_shared::subagent_wire::subagent_task_file_name(&ev.terminal_id, run_id)
+                    && let Ok(task_file_data) = selt_shared::subagent_wire::read_subagent_task_file(
+                        &events_dir.join(task_fname),
+                    )
                     && !task_file_data.paths.is_empty()
                     && let Err(err) = self.plan_board_ui.project_claims.check_conflict(
                         &proj_key,
