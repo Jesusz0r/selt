@@ -1675,9 +1675,9 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     assert_eq!(entry.paths, vec!["src/api.rs".to_string()]);
     assert_eq!(entry.status, BoardSessionStatus::Done);
 
-    // Clear done closes finished worker tab and removes it from board_sessions.
+    // Clear done hides finished worker from the board WITHOUT closing its terminal tab.
     state.clear_finished_board_sessions();
-    assert!(!state.terminals.tabs.iter().any(|t| t.id == tid));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == tid));
     assert!(
         !state
             .plan_board_ui
@@ -1685,17 +1685,47 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
             .iter()
             .any(|s| s.terminal_id == tid)
     );
+    assert!(
+        !state
+            .visible_plan_board_sessions_for_project(&state.active_project_key())
+            .iter()
+            .any(|s| s.terminal_id == tid)
+    );
 
-    // Settling the last sibling triggers auto-cleanup.
+    // Settling the last sibling leaves it visible as Done until Clear done is clicked.
+    let active_proj = state.active_project_key();
     state.handle_sidecar_workflow_event(&SidecarEvent {
-        terminal_id: tid2,
+        terminal_id: tid2.clone(),
         generation: 1,
         kind: SidecarEventKind::AgentSettled {
             outcome: Some("success".into()),
             critical_class: None,
         },
     });
+    assert!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .any(|s| s.terminal_id == tid2 && s.status == BoardSessionStatus::Done)
+    );
+    assert!(
+        state
+            .visible_plan_board_sessions_for_project(&active_proj)
+            .iter()
+            .any(|s| s.terminal_id == tid2 && s.status == BoardSessionStatus::Done)
+    );
+
+    // Clear done clears and hides tid2 while keeping both terminal tabs open.
+    state.clear_finished_board_sessions();
     assert!(state.plan_board_ui.board_sessions.is_empty());
+    assert!(
+        state
+            .visible_plan_board_sessions_for_project(&active_proj)
+            .is_empty()
+    );
+    assert!(state.terminals.tabs.iter().any(|t| t.id == tid));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == tid2));
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
@@ -3757,7 +3787,7 @@ fn corrupt_board_notes_file_refuses_writes_and_shows_ui_banner() {
 }
 
 #[test]
-fn collab_auto_cleanup_clears_finished_sessions_and_agent_notes_preserving_human_notes() {
+fn collab_auto_cleanup_clears_agent_notes_preserving_human_notes_and_sessions() {
     use selt_runtime::cli_server::PendingCliCommand;
     use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
     use selt_shared::session_inbox::drain_session_inbox;
@@ -3821,6 +3851,28 @@ fn collab_auto_cleanup_clears_finished_sessions_and_agent_notes_preserving_human
     state.plan_board_ui.new_note_input.text = "human: keep this note".into();
     state.submit_human_board_note();
     assert_eq!(state.plan_board_ui.board_notes.len(), 2);
+    // Drain the human note broadcast so worker settle notifications aren't blocked by unread inbox.
+    for tid in [&t1, &t2, &t3] {
+        let _ = drain_session_inbox(&events_dir, tid, "human-note");
+    }
+
+    // Worker 1 acquires an auto file claim via edit.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t2.clone(),
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "edit".into(),
+            ok: true,
+            path: Some("src/worker.rs".into()),
+        },
+    });
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .active_claim_owner_for_path(&proj_key, "src/worker.rs")
+            .is_some_and(|c| c.owner_terminal_id == t2 && c.auto_acquired)
+    );
 
     // 1. Coordinator settles while workers are still active -> no cleanup.
     state.handle_sidecar_workflow_event(&SidecarEvent {
@@ -3839,7 +3891,7 @@ fn collab_auto_cleanup_clears_finished_sessions_and_agent_notes_preserving_human
         3
     );
 
-    // 2. Worker 1 settles -> notifies coordinator (armed) and Worker 2 still working -> no cleanup.
+    // 2. Worker 1 settles -> auto file claim released, notifies coordinator (armed), Worker 2 still working -> no note cleanup.
     state.handle_sidecar_workflow_event(&SidecarEvent {
         terminal_id: t2.clone(),
         generation: 1,
@@ -3848,9 +3900,16 @@ fn collab_auto_cleanup_clears_finished_sessions_and_agent_notes_preserving_human
             critical_class: None,
         },
     });
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .active_claim_owner_for_path(&proj_key, "src/worker.rs")
+            .is_none()
+    );
     assert_eq!(state.plan_board_ui.board_notes.len(), 2);
 
-    // 3. Worker 2 settles -> coordinator still has unread inbox -> no cleanup.
+    // 3. Worker 2 settles -> coordinator still has unread HandoffCompleted inbox -> no note cleanup.
     state.handle_sidecar_workflow_event(&SidecarEvent {
         terminal_id: t3.clone(),
         generation: 1,
@@ -3861,7 +3920,7 @@ fn collab_auto_cleanup_clears_finished_sessions_and_agent_notes_preserving_human
     });
     assert_eq!(state.plan_board_ui.board_notes.len(), 2);
 
-    // 4. Coordinator consumes inbox, starts again, then settles -> all agents done -> auto-cleanup!
+    // 4. Coordinator consumes inbox, starts again, then settles -> agent notes cleaned, human notes & Done sessions preserved.
     let _ = drain_session_inbox(&events_dir, &t1, "coord");
     state.handle_sidecar_workflow_event(&SidecarEvent {
         terminal_id: t1.clone(),
@@ -3877,7 +3936,7 @@ fn collab_auto_cleanup_clears_finished_sessions_and_agent_notes_preserving_human
             .any(|s| s.terminal_id == t1)
     );
     state.handle_sidecar_workflow_event(&SidecarEvent {
-        terminal_id: t1,
+        terminal_id: t1.clone(),
         generation: 1,
         kind: SidecarEventKind::AgentSettled {
             outcome: Some("success".into()),
@@ -3885,18 +3944,30 @@ fn collab_auto_cleanup_clears_finished_sessions_and_agent_notes_preserving_human
         },
     });
 
-    assert!(state.plan_board_ui.board_sessions.is_empty());
-    assert!(
-        state
-            .visible_plan_board_sessions_for_project(&proj_key)
-            .is_empty()
-    );
     assert_eq!(state.plan_board_ui.board_notes.len(), 1);
     assert_eq!(state.plan_board_ui.board_notes[0].topic, "human");
     assert_eq!(
         state.plan_board_ui.board_notes[0].author_title.as_deref(),
         Some("You")
     );
+    // Sessions stay visible as Done and all tabs remain open.
+    assert_eq!(state.plan_board_ui.board_sessions.len(), 3);
+    assert!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .all(|s| s.status == BoardSessionStatus::Done)
+    );
+    assert_eq!(
+        state
+            .visible_plan_board_sessions_for_project(&proj_key)
+            .len(),
+        3
+    );
+    for tid in [&t1, &t2, &t3] {
+        assert!(state.terminals.tabs.iter().any(|t| t.id == *tid));
+    }
 
     // Reload from disk confirms agent note was persisted as deleted.
     let reloaded_notes = state
@@ -3914,29 +3985,23 @@ fn collab_auto_cleanup_clears_finished_sessions_and_agent_notes_preserving_human
 }
 
 #[test]
-fn clear_done_button_closes_safe_finished_tabs_preserves_primary_and_skips_unread_inbox() {
+fn clear_done_button_hides_finished_sessions_without_closing_tabs_and_reappears_on_agent_start() {
     use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
-    use selt_shared::session_inbox::{
-        SessionInboxKind, SessionInboxMessage, append_session_inbox_message, drain_session_inbox,
-    };
     use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 
-    let data_dir = temp_dir("clear-done-close-data");
-    let proj_dir = temp_dir("clear-done-close-proj");
+    let data_dir = temp_dir("clear-done-hide-data");
+    let proj_dir = temp_dir("clear-done-hide-proj");
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.open_project_dir(&proj_dir).unwrap();
     let proj_key = state.active_project_key();
-    let events_dir = state.terminals.events_dir().unwrap().clone();
 
     let t_main = state.terminals.seed_demo_tab("Main", b"m\r\n");
     let t_done1 = state.terminals.seed_demo_tab("Done 1", b"d1\r\n");
-    let t_done2 = state.terminals.seed_demo_tab("Done Inbox", b"d2\r\n");
     let t_work = state.terminals.seed_demo_tab("Working", b"w\r\n");
 
     for (tid, status, is_child) in [
         (&t_main, BoardSessionStatus::Done, false),
         (&t_done1, BoardSessionStatus::Done, true),
-        (&t_done2, BoardSessionStatus::Done, true),
         (&t_work, BoardSessionStatus::Working, true),
     ] {
         if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
@@ -3966,10 +4031,7 @@ fn clear_done_button_closes_safe_finished_tabs_preserves_primary_and_skips_unrea
         });
     }
 
-    let msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "unread follow-up");
-    append_session_inbox_message(&events_dir, &t_done2, &msg).unwrap();
-
-    // First click closes t_done1, keeps t_done2 (unread inbox), t_work (Working), and t_main (primary).
+    // First click hides finished sessions (t_main, t_done1) without closing any terminal tabs.
     let mut rt = test_runtime_with(state);
     rt.update(|s, _| s.open_plan_board_panel());
     rt.frame(1.0 / 60.0);
@@ -3977,20 +4039,23 @@ fn clear_done_button_closes_safe_finished_tabs_preserves_primary_and_skips_unrea
     rt.click("plan-sessions-clear-done");
     rt.frame(1.0 / 60.0);
 
-    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_done1));
-    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_done2));
-    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_work));
-    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_main));
+    for tid in [&t_main, &t_done1, &t_work] {
+        assert!(rt.state.terminals.tabs.iter().any(|t| t.id == *tid));
+    }
+    let visible = rt.state.visible_plan_board_sessions_for_project(&proj_key);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].terminal_id, t_work);
+    assert_eq!(visible[0].status, BoardSessionStatus::Working);
     assert!(
         !rt.state
-            .visible_plan_board_sessions_for_project(&proj_key)
+            .plan_board_ui
+            .board_sessions
             .iter()
-            .any(|s| s.terminal_id == t_main)
+            .any(|s| s.terminal_id == t_main || s.terminal_id == t_done1)
     );
 
-    // Drain inbox & settle t_work; t_done2 and t_work get closed, t_main is preserved, section hides.
+    // Mark t_work Done and click Clear done again; all tabs stay open and section hides.
     rt.update(|s, _| {
-        let _ = drain_session_inbox(&events_dir, &t_done2, "done2");
         if let Some(entry) = s
             .plan_board_ui
             .board_sessions
@@ -4004,15 +4069,34 @@ fn clear_done_button_closes_safe_finished_tabs_preserves_primary_and_skips_unrea
     rt.click("plan-sessions-clear-done");
     rt.frame(1.0 / 60.0);
 
-    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_done2));
-    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_work));
-    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_main));
+    for tid in [&t_main, &t_done1, &t_work] {
+        assert!(rt.state.terminals.tabs.iter().any(|t| t.id == *tid));
+    }
     assert!(
         rt.state
             .visible_plan_board_sessions_for_project(&proj_key)
             .is_empty()
     );
     assert!(rt.find("plan-sessions-header").is_none());
+
+    // Starting t_done1 again makes it reappear in the Plan Board Sessions list.
+    rt.update(|s, _| {
+        s.handle_sidecar_workflow_event(&SidecarEvent {
+            terminal_id: t_done1.clone(),
+            generation: 1,
+            kind: SidecarEventKind::AgentStart {
+                run_id: Some("r-resume".into()),
+            },
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .visible_plan_board_sessions_for_project(&proj_key)
+            .iter()
+            .any(|s| s.terminal_id == t_done1)
+    );
+    assert!(rt.find("plan-sessions-header").is_some());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

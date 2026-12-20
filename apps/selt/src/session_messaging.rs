@@ -568,7 +568,7 @@ impl AppState {
         );
     }
 
-    pub(crate) fn session_close_active_reason(&self, target_idx: usize) -> Option<String> {
+    fn session_close_active_reason(&self, target_idx: usize) -> Option<String> {
         let target = &self.terminals.tabs[target_idx];
         if target.exited_code.is_some() {
             return None;

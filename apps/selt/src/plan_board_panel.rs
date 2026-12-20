@@ -761,28 +761,6 @@ impl AppState {
         self.plan_board_ui.collab_grace_until.remove(project_key);
         let mut changed = false;
 
-        let prev_sess_len = self.plan_board_ui.board_sessions.len();
-        self.plan_board_ui
-            .board_sessions
-            .retain(|s| s.project_key != project_key || s.status == BoardSessionStatus::Working);
-        if self.plan_board_ui.board_sessions.len() != prev_sess_len {
-            changed = true;
-        }
-
-        for tab in &self.terminals.tabs {
-            if tab.project_key == project_key
-                && tab.exited_code.is_none()
-                && !matches!(tab.kind, TerminalTabKind::Shell { .. })
-                && !self.is_terminal_busy(&tab.id)
-                && self
-                    .plan_board_ui
-                    .dismissed_board_session_ids
-                    .insert(tab.id.clone())
-            {
-                changed = true;
-            }
-        }
-
         if !self
             .plan_board_ui
             .board_notes_load_errors
@@ -815,124 +793,18 @@ impl AppState {
 
     pub(crate) fn clear_finished_board_sessions(&mut self) {
         let proj = self.active_project_key();
-        let visible = self.visible_plan_board_sessions_for_project(&proj);
-        let finished_tids: Vec<String> = visible
+        let finished_tids: Vec<String> = self
+            .visible_plan_board_sessions_for_project(&proj)
             .into_iter()
             .filter(|s| s.status != BoardSessionStatus::Working)
             .map(|s| s.terminal_id)
             .collect();
 
-        let mut closable_tids: Vec<String> = Vec::new();
-        let mut skipped_tids: HashSet<String> = HashSet::new();
-        for tid in &finished_tids {
-            let Some(idx) = self.terminals.tabs.iter().position(|t| t.id == *tid) else {
-                continue;
-            };
-            let tab = &self.terminals.tabs[idx];
-            if tab.project_key != proj || matches!(tab.kind, TerminalTabKind::Shell { .. }) {
-                continue;
-            }
-            if self.session_close_active_reason(idx).is_some() {
-                skipped_tids.insert(tid.clone());
-                continue;
-            }
-            if tab
-                .handoff_parent
-                .as_ref()
-                .is_some_and(|hp| hp.notify_on_settle)
-                || tab.settle_waiters.iter().any(|w| w.notify_on_settle)
-            {
-                skipped_tids.insert(tid.clone());
-                continue;
-            }
-            if tab.exited_code.is_none()
-                && matches!(tab.kind, TerminalTabKind::Agent { .. })
-                && self.terminals.events_dir().is_some_and(|dir| {
-                    selt_shared::session_inbox::has_pending_session_inbox(dir, &tab.id)
-                })
-            {
-                skipped_tids.insert(tid.clone());
-                continue;
-            }
-            closable_tids.push(tid.clone());
-        }
-
-        // Preserve any tab that is still the parent of another live tab not being closed.
-        let closable_set: HashSet<String> = closable_tids.iter().cloned().collect();
-        let active_parents: HashSet<String> = self
-            .terminals
-            .tabs
-            .iter()
-            .filter(|t| {
-                t.project_key == proj && t.exited_code.is_none() && !closable_set.contains(&t.id)
-            })
-            .filter_map(|t| t.handoff_parent.as_ref().map(|hp| hp.terminal_id.clone()))
-            .chain(
-                self.plan_board_ui
-                    .board_sessions
-                    .iter()
-                    .filter(|s| s.project_key == proj && !closable_set.contains(&s.terminal_id))
-                    .filter_map(|s| s.parent_terminal_id.clone()),
-            )
-            .collect();
-        closable_tids.retain(|tid| !active_parents.contains(tid));
-
-        let total_proj_tabs = self
-            .terminals
-            .tabs
-            .iter()
-            .filter(|t| t.project_key == proj)
-            .count();
-        if closable_tids.len() >= total_proj_tabs && total_proj_tabs > 0 {
-            let active_tid = self.terminals.active_tab().map(|t| t.id.as_str());
-            let preserve_tid = closable_tids
-                .iter()
-                .find(|tid| {
-                    active_tid == Some(tid.as_str())
-                        && self
-                            .terminals
-                            .tabs
-                            .iter()
-                            .find(|t| t.id == **tid)
-                            .is_some_and(|t| t.handoff_parent.is_none())
-                })
-                .or_else(|| {
-                    closable_tids.iter().find(|tid| {
-                        self.terminals
-                            .tabs
-                            .iter()
-                            .find(|t| t.id == **tid)
-                            .is_some_and(|t| t.handoff_parent.is_none())
-                    })
-                })
-                .or_else(|| {
-                    active_tid.and_then(|aid| closable_tids.iter().find(|tid| tid.as_str() == aid))
-                })
-                .or_else(|| closable_tids.first())
-                .cloned();
-            if let Some(keep) = preserve_tid {
-                closable_tids.retain(|tid| tid != &keep);
-            }
-        }
-
-        let mut closed_count = 0usize;
-        for tid in closable_tids {
-            if let Some(idx) = self.terminals.tabs.iter().position(|t| t.id == tid) {
-                self.close_terminal_tab_by_index(idx);
-                closed_count += 1;
-            }
-        }
-
-        self.plan_board_ui.board_sessions.retain(|s| {
-            s.project_key != proj
-                || s.status == BoardSessionStatus::Working
-                || skipped_tids.contains(&s.terminal_id)
-        });
+        self.plan_board_ui
+            .board_sessions
+            .retain(|s| s.project_key != proj || s.status == BoardSessionStatus::Working);
 
         for tid in finished_tids {
-            if skipped_tids.contains(&tid) {
-                continue;
-            }
             if self
                 .terminals
                 .tabs
@@ -942,23 +814,6 @@ impl AppState {
             {
                 self.plan_board_ui.dismissed_board_session_ids.insert(tid);
             }
-        }
-
-        let skipped_busy = skipped_tids.len();
-        if closed_count > 0 && skipped_busy > 0 {
-            self.push_toast(
-                crate::notifications::ToastTone::Warning,
-                format!(
-                    "Closed {closed_count} finished session(s); skipped {skipped_busy} with active work or unread messages"
-                ),
-            );
-        } else if closed_count > 0 {
-            self.push_info_toast(format!("Closed {closed_count} finished session(s)"));
-        } else if skipped_busy > 0 {
-            self.push_toast(
-                crate::notifications::ToastTone::Warning,
-                format!("Skipped {skipped_busy} session(s) with active work or unread messages"),
-            );
         }
     }
 
