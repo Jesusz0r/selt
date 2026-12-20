@@ -72,7 +72,7 @@ fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
 }
 
 impl AppState {
-    fn is_terminal_busy(&self, terminal_id: &str) -> bool {
+    pub(crate) fn is_terminal_busy(&self, terminal_id: &str) -> bool {
         self.terminals
             .activity
             .activity_for(terminal_id)
@@ -331,6 +331,7 @@ impl AppState {
 
         let ok_msg_text = format!("Sent message to {target_title} ({target_tid})");
         if let Some(wake) = self.bg_wake.clone() {
+            self.arm_collab_grace(&source_project);
             let reply_tx = pending.reply_tx;
             let outcome_tx = self.plan_board_ui.bg_session_send_tx.clone();
             let target_tid_for_outcome = target_tid.clone();
@@ -567,7 +568,7 @@ impl AppState {
         );
     }
 
-    fn session_close_active_reason(&self, target_idx: usize) -> Option<String> {
+    pub(crate) fn session_close_active_reason(&self, target_idx: usize) -> Option<String> {
         let target = &self.terminals.tabs[target_idx];
         if target.exited_code.is_some() {
             return None;
@@ -928,6 +929,7 @@ impl AppState {
                     }
                 };
                 if self.bg_wake.is_some() {
+                    self.arm_collab_grace(project_key);
                     let _ = std::thread::Builder::new()
                         .name("selt-board-broadcast".into())
                         .spawn(deliver);
@@ -1724,7 +1726,11 @@ impl AppState {
         ));
     }
 
-    pub(crate) fn notify_handoff_parent_if_armed(&mut self, child_tid: &str, outcome: &str) {
+    pub(crate) fn notify_handoff_parent_if_armed(
+        &mut self,
+        child_tid: &str,
+        outcome: &str,
+    ) -> bool {
         if let Some(entry) = self
             .plan_board_ui
             .board_sessions
@@ -1739,14 +1745,14 @@ impl AppState {
         }
 
         let Some(child_idx) = self.terminals.tabs.iter().position(|t| t.id == child_tid) else {
-            return;
+            return false;
         };
         if outcome != "closed"
             && self.terminals.tabs[child_idx].exited_code.is_none()
             && let Some(events_dir) = self.terminals.events_dir()
             && has_pending_session_inbox(events_dir, child_tid)
         {
-            return;
+            return false;
         }
         let mut raw_recipients: Vec<(String, bool)> = Vec::new();
         let mut primary_tid: Option<String> = None;
@@ -1774,25 +1780,36 @@ impl AppState {
             }
         }
         if raw_recipients.is_empty() {
-            return;
+            return false;
         }
 
-        let (child_title, child_sid, child_session_file, is_external_cli) = {
+        let (child_proj_key, child_title, child_sid, child_session_file, is_external_cli) = {
             let child = &self.terminals.tabs[child_idx];
             match &child.kind {
                 TerminalTabKind::Agent {
                     session_id,
                     session_file,
                 } => (
+                    child.project_key.clone(),
                     child.title.clone(),
                     session_id.clone(),
                     session_file.clone(),
                     false,
                 ),
-                TerminalTabKind::ExternalCli { session_id, .. } => {
-                    (child.title.clone(), session_id.clone(), None, true)
-                }
-                TerminalTabKind::Shell { .. } => (child.title.clone(), None, None, false),
+                TerminalTabKind::ExternalCli { session_id, .. } => (
+                    child.project_key.clone(),
+                    child.title.clone(),
+                    session_id.clone(),
+                    None,
+                    true,
+                ),
+                TerminalTabKind::Shell { .. } => (
+                    child.project_key.clone(),
+                    child.title.clone(),
+                    None,
+                    None,
+                    false,
+                ),
             }
         };
 
@@ -1812,11 +1829,11 @@ impl AppState {
             })
             .collect();
         if live_recipients.is_empty() {
-            return;
+            return false;
         }
 
         let Some(events_dir) = self.terminals.events_dir().cloned() else {
-            return;
+            return false;
         };
 
         let has_primary = live_recipients
@@ -1848,6 +1865,7 @@ impl AppState {
         };
 
         if self.bg_wake.is_some() {
+            self.arm_collab_grace(&child_proj_key);
             let _ = std::thread::Builder::new()
                 .name("selt-handoff-notify".into())
                 .spawn(deliver);
@@ -1862,16 +1880,19 @@ impl AppState {
             format!("Handoff '{child_title}' finished → notified {recipient_count} sessions")
         };
         self.push_info_toast(toast);
+        true
     }
 
     pub(crate) fn poll_exited_handoff_children(&mut self) {
-        let mut exited_for_board: Vec<(String, i32)> = Vec::new();
-        let mut exited_armed: Vec<(String, Option<i32>, bool)> = Vec::new();
+        let mut exited_for_board: Vec<(String, i32, String)> = Vec::new();
+        let mut exited_armed: Vec<(String, String, Option<i32>, bool)> = Vec::new();
         for tab in &self.terminals.tabs {
             let Some(code) = tab.exited_code else {
                 continue;
             };
-            exited_for_board.push((tab.id.clone(), code));
+            if !matches!(tab.kind, TerminalTabKind::Shell { .. }) {
+                exited_for_board.push((tab.id.clone(), code, tab.project_key.clone()));
+            }
             if tab
                 .handoff_parent
                 .as_ref()
@@ -1880,12 +1901,14 @@ impl AppState {
             {
                 exited_armed.push((
                     tab.id.clone(),
+                    tab.project_key.clone(),
                     Some(code),
                     matches!(tab.kind, TerminalTabKind::ExternalCli { .. }),
                 ));
             }
         }
-        for (tid, code) in exited_for_board {
+        let mut affected_projects = std::collections::BTreeSet::new();
+        for (tid, code, proj_key) in exited_for_board {
             if let Some(entry) = self
                 .plan_board_ui
                 .board_sessions
@@ -1901,15 +1924,26 @@ impl AppState {
                 } else {
                     BoardSessionStatus::Failed
                 };
+                affected_projects.insert(proj_key);
             }
         }
-        for (tid, code_opt, is_external) in exited_armed {
+        let mut notified_projects = std::collections::BTreeSet::new();
+        for (tid, proj_key, code_opt, is_external) in exited_armed {
             let outcome = if code_opt == Some(0) && is_external {
                 "success".to_string()
             } else {
                 format!("exited (code {})", code_opt.unwrap_or(0))
             };
-            self.notify_handoff_parent_if_armed(&tid, &outcome);
+            if self.notify_handoff_parent_if_armed(&tid, &outcome) {
+                notified_projects.insert(proj_key);
+            } else {
+                affected_projects.insert(proj_key);
+            }
+        }
+        for pk in affected_projects {
+            if !notified_projects.contains(&pk) {
+                self.maybe_cleanup_finished_project_collaboration(&pk);
+            }
         }
     }
 
@@ -1920,14 +1954,19 @@ impl AppState {
         }
         let mut still_pending = Vec::new();
         for (parent_tid, res, queued_at) in pending {
-            let parent_alive = self.terminals.tabs.iter().any(|t| {
-                t.id == parent_tid
-                    && t.exited_code.is_none()
-                    && matches!(t.kind, TerminalTabKind::Agent { .. })
-            });
-            if !parent_alive {
+            let parent_proj_key = self
+                .terminals
+                .tabs
+                .iter()
+                .find(|t| {
+                    t.id == parent_tid
+                        && t.exited_code.is_none()
+                        && matches!(t.kind, TerminalTabKind::Agent { .. })
+                })
+                .map(|t| t.project_key.clone());
+            let Some(parent_proj_key) = parent_proj_key else {
                 continue;
-            }
+            };
             if self.is_terminal_busy(&parent_tid) && queued_at.elapsed() < ASYNC_SUBAGENT_BUSY_GRACE
             {
                 still_pending.push((parent_tid, res, queued_at));
@@ -2004,6 +2043,7 @@ impl AppState {
                 let _ = append_session_inbox_message(&events_dir, &parent_tid, &msg);
             };
             if self.bg_wake.is_some() {
+                self.arm_collab_grace(&parent_proj_key);
                 let _ = std::thread::Builder::new()
                     .name("selt-subagent-wakeup".into())
                     .spawn(deliver);

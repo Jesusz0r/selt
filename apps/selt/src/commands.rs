@@ -293,6 +293,10 @@ impl AppState {
 
     pub(crate) fn close_terminal_tab_by_index(&mut self, idx: usize) {
         let closed_proj_key = self.terminals.tabs.get(idx).map(|t| t.project_key.clone());
+        let was_agent_or_cli = self.terminals.tabs.get(idx).is_some_and(|t| {
+            !matches!(t.kind, selt_terminal::state::TerminalTabKind::Shell { .. })
+        });
+        let mut notified_parent = false;
         if let Some(tab) = self.terminals.tabs.get(idx) {
             let tid = tab.id.clone();
             let claim_info = match &tab.kind {
@@ -311,7 +315,8 @@ impl AppState {
             if let Some(srv) = &self.hook_server {
                 srv.revoke(&tid);
             }
-            self.notify_handoff_parent_if_armed(&tid, "closed");
+            notified_parent = self.notify_handoff_parent_if_armed(&tid, "closed");
+            self.plan_board_ui.dismissed_board_session_ids.remove(&tid);
             self.plan_board_ui
                 .board_sessions
                 .retain(|s| s.terminal_id != tid);
@@ -378,6 +383,12 @@ impl AppState {
             }
         }
         self.terminals.close_tab(idx);
+        if was_agent_or_cli
+            && !notified_parent
+            && let Some(ref proj_key) = closed_proj_key
+        {
+            self.maybe_cleanup_finished_project_collaboration(proj_key);
+        }
         if let Some(proj_key) = closed_proj_key {
             crate::terminal_chooser::save_roster_for_project(self, &proj_key);
         } else {

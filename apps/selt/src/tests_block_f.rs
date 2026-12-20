@@ -1595,6 +1595,7 @@ fn plan_board_shared_note_wraps_inside_card_without_horizontal_overflow() {
 #[test]
 fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+    use selt_terminal::state::TerminalTabKind;
 
     let data_dir = temp_dir("board-session-track-data");
     let proj_dir = temp_dir("board-session-track-proj");
@@ -1602,12 +1603,33 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     state.open_project_dir(&proj_dir).unwrap();
     let proj_key = state.active_project_key();
     let tid = state.terminals.seed_demo_tab("agent", b"worker\r\n");
+    let tid2 = state.terminals.seed_demo_tab("agent2", b"sibling\r\n");
+    for t in &mut state.terminals.tabs {
+        if t.id == tid || t.id == tid2 {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(format!("sess-{}", t.id)),
+                session_file: None,
+            };
+        }
+    }
 
     state.plan_board_ui.board_sessions.push(BoardSessionEntry {
         terminal_id: tid.clone(),
-        project_key: proj_key,
+        project_key: proj_key.clone(),
         session_id: Some("sess-w".into()),
         title: "Worker".into(),
+        parent_terminal_id: None,
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::Working,
+        messageable: true,
+    });
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: tid2.clone(),
+        project_key: proj_key,
+        session_id: Some("sess-s".into()),
+        title: "Sibling".into(),
         parent_terminal_id: None,
         task_text: None,
         paths: Vec::new(),
@@ -1643,6 +1665,7 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
         },
     });
 
+    // Sibling is still working, so worker stays visible as Done until Clear done.
     let entry = state
         .plan_board_ui
         .board_sessions
@@ -1652,7 +1675,26 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     assert_eq!(entry.paths, vec!["src/api.rs".to_string()]);
     assert_eq!(entry.status, BoardSessionStatus::Done);
 
+    // Clear done closes finished worker tab and removes it from board_sessions.
     state.clear_finished_board_sessions();
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == tid));
+    assert!(
+        !state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .any(|s| s.terminal_id == tid)
+    );
+
+    // Settling the last sibling triggers auto-cleanup.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: tid2,
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
     assert!(state.plan_board_ui.board_sessions.is_empty());
 
     let _ = fs::remove_dir_all(&data_dir);
@@ -3709,6 +3751,268 @@ fn corrupt_board_notes_file_refuses_writes_and_shows_ui_banner() {
     rt.state.open_plan_board_panel();
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("plan-notes-load-error").is_some());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn collab_auto_cleanup_clears_finished_sessions_and_agent_notes_preserving_human_notes() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+    use selt_shared::session_inbox::drain_session_inbox;
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+
+    let data_dir = temp_dir("collab-autoclean-data");
+    let proj_dir = temp_dir("collab-autoclean-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let t1 = state.terminals.seed_demo_tab("Coordinator", b"c\r\n");
+    let t2 = state.terminals.seed_demo_tab("Worker 1", b"w1\r\n");
+    let t3 = state.terminals.seed_demo_tab("Worker 2", b"w2\r\n");
+    for (tid, sid) in [(&t1, "sess-1"), (&t2, "sess-2"), (&t3, "sess-3")] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+        state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+            terminal_id: tid.clone(),
+            project_key: proj_key.clone(),
+            session_id: Some(sid.into()),
+            title: tid.clone(),
+            parent_terminal_id: (*tid != t1).then(|| t1.clone()),
+            task_text: None,
+            paths: Vec::new(),
+            status: BoardSessionStatus::Working,
+            messageable: true,
+        });
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t2) {
+        tab.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t1.clone(),
+            session_id: Some("sess-1".into()),
+            notify_on_settle: true,
+        });
+    }
+
+    // Worker posts an agent-authored note; human posts a manual note.
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t2,
+            "sourceSessionId": "sess-2",
+            "topic": "api.contract",
+            "kind": "contract",
+            "message": "returns { id }",
+            "broadcast": false,
+        }),
+        reply_tx: tx,
+    });
+    assert!(rx.recv().unwrap().ok);
+
+    state.plan_board_ui.new_note_input.text = "human: keep this note".into();
+    state.submit_human_board_note();
+    assert_eq!(state.plan_board_ui.board_notes.len(), 2);
+
+    // 1. Coordinator settles while workers are still active -> no cleanup.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t1.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    assert_eq!(state.plan_board_ui.board_notes.len(), 2);
+    assert_eq!(
+        state
+            .visible_plan_board_sessions_for_project(&proj_key)
+            .len(),
+        3
+    );
+
+    // 2. Worker 1 settles -> notifies coordinator (armed) and Worker 2 still working -> no cleanup.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t2.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    assert_eq!(state.plan_board_ui.board_notes.len(), 2);
+
+    // 3. Worker 2 settles -> coordinator still has unread inbox -> no cleanup.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t3.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    assert_eq!(state.plan_board_ui.board_notes.len(), 2);
+
+    // 4. Coordinator consumes inbox, starts again, then settles -> all agents done -> auto-cleanup!
+    let _ = drain_session_inbox(&events_dir, &t1, "coord");
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t1.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentStart {
+            run_id: Some("r2".into()),
+        },
+    });
+    assert!(
+        state
+            .visible_plan_board_sessions_for_project(&proj_key)
+            .iter()
+            .any(|s| s.terminal_id == t1)
+    );
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t1,
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+
+    assert!(state.plan_board_ui.board_sessions.is_empty());
+    assert!(
+        state
+            .visible_plan_board_sessions_for_project(&proj_key)
+            .is_empty()
+    );
+    assert_eq!(state.plan_board_ui.board_notes.len(), 1);
+    assert_eq!(state.plan_board_ui.board_notes[0].topic, "human");
+    assert_eq!(
+        state.plan_board_ui.board_notes[0].author_title.as_deref(),
+        Some("You")
+    );
+
+    // Reload from disk confirms agent note was persisted as deleted.
+    let reloaded_notes = state
+        .plan_board_ui
+        .board_notes_store
+        .as_ref()
+        .unwrap()
+        .load(&proj_key)
+        .unwrap();
+    assert_eq!(reloaded_notes.len(), 1);
+    assert_eq!(reloaded_notes[0].topic, "human");
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn clear_done_button_closes_safe_finished_tabs_preserves_primary_and_skips_unread_inbox() {
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+    use selt_shared::session_inbox::{
+        SessionInboxKind, SessionInboxMessage, append_session_inbox_message, drain_session_inbox,
+    };
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+
+    let data_dir = temp_dir("clear-done-close-data");
+    let proj_dir = temp_dir("clear-done-close-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let t_main = state.terminals.seed_demo_tab("Main", b"m\r\n");
+    let t_done1 = state.terminals.seed_demo_tab("Done 1", b"d1\r\n");
+    let t_done2 = state.terminals.seed_demo_tab("Done Inbox", b"d2\r\n");
+    let t_work = state.terminals.seed_demo_tab("Working", b"w\r\n");
+
+    for (tid, status, is_child) in [
+        (&t_main, BoardSessionStatus::Done, false),
+        (&t_done1, BoardSessionStatus::Done, true),
+        (&t_done2, BoardSessionStatus::Done, true),
+        (&t_work, BoardSessionStatus::Working, true),
+    ] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(format!("sess-{tid}")),
+                session_file: None,
+            };
+            if is_child {
+                t.handoff_parent = Some(TerminalHandoffParent {
+                    terminal_id: t_main.clone(),
+                    session_id: Some(format!("sess-{t_main}")),
+                    notify_on_settle: false,
+                });
+            }
+        }
+        state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+            terminal_id: tid.clone(),
+            project_key: proj_key.clone(),
+            session_id: Some(format!("sess-{tid}")),
+            title: tid.clone(),
+            parent_terminal_id: is_child.then(|| t_main.clone()),
+            task_text: None,
+            paths: Vec::new(),
+            status,
+            messageable: true,
+        });
+    }
+
+    let msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "unread follow-up");
+    append_session_inbox_message(&events_dir, &t_done2, &msg).unwrap();
+
+    // First click closes t_done1, keeps t_done2 (unread inbox), t_work (Working), and t_main (primary).
+    let mut rt = test_runtime_with(state);
+    rt.update(|s, _| s.open_plan_board_panel());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("plan-sessions-clear-done").is_some());
+    rt.click("plan-sessions-clear-done");
+    rt.frame(1.0 / 60.0);
+
+    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_done1));
+    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_done2));
+    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_work));
+    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_main));
+    assert!(
+        !rt.state
+            .visible_plan_board_sessions_for_project(&proj_key)
+            .iter()
+            .any(|s| s.terminal_id == t_main)
+    );
+
+    // Drain inbox & settle t_work; t_done2 and t_work get closed, t_main is preserved, section hides.
+    rt.update(|s, _| {
+        let _ = drain_session_inbox(&events_dir, &t_done2, "done2");
+        if let Some(entry) = s
+            .plan_board_ui
+            .board_sessions
+            .iter_mut()
+            .find(|e| e.terminal_id == t_work)
+        {
+            entry.status = BoardSessionStatus::Done;
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("plan-sessions-clear-done");
+    rt.frame(1.0 / 60.0);
+
+    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_done2));
+    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_work));
+    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_main));
+    assert!(
+        rt.state
+            .visible_plan_board_sessions_for_project(&proj_key)
+            .is_empty()
+    );
+    assert!(rt.find("plan-sessions-header").is_none());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

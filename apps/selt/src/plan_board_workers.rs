@@ -102,6 +102,9 @@ impl AppState {
                             .insert(ev.terminal_id.clone(), lease);
                     }
                 }
+                self.plan_board_ui
+                    .dismissed_board_session_ids
+                    .remove(&ev.terminal_id);
                 if let Some(entry) = self
                     .plan_board_ui
                     .board_sessions
@@ -347,7 +350,18 @@ impl AppState {
                 for wid in matching {
                     self.settle_dispatched_worker(&wid, clean, interrupted);
                 }
-                self.notify_handoff_parent_if_armed(&ev.terminal_id, outcome_str);
+                let notified_parent =
+                    self.notify_handoff_parent_if_armed(&ev.terminal_id, outcome_str);
+                if !notified_parent
+                    && let Some(proj_key) = self
+                        .terminals
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == ev.terminal_id)
+                        .map(|t| t.project_key.clone())
+                {
+                    self.maybe_cleanup_finished_project_collaboration(&proj_key);
+                }
             }
             SidecarEventKind::AgentSettings {
                 model,
@@ -616,6 +630,21 @@ impl AppState {
         }
 
         self.poll_pending_async_subagent_wakeups();
+
+        let now = Instant::now();
+        let expired_grace: Vec<String> = self
+            .plan_board_ui
+            .collab_grace_until
+            .iter()
+            .filter(|(_, until)| now >= **until)
+            .map(|(pk, _)| pk.clone())
+            .collect();
+        for pk in expired_grace {
+            self.plan_board_ui.collab_grace_until.remove(&pk);
+            if self.maybe_cleanup_finished_project_collaboration(&pk) {
+                changed = true;
+            }
+        }
 
         changed
     }
@@ -891,6 +920,9 @@ impl AppState {
                                 tool_outcomes: BTreeMap::new(),
                             },
                         );
+                        self.plan_board_ui
+                            .dismissed_board_session_ids
+                            .remove(&child_tid);
                         if let Some(entry) = self
                             .plan_board_ui
                             .board_sessions

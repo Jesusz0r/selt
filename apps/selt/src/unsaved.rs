@@ -847,6 +847,10 @@ impl AppState {
             self.plan_board_ui.board_notes_load_errors.remove(&key);
             self.plan_board_ui.paused_collab_projects.remove(&key);
             self.plan_board_ui
+                .dismissed_board_session_ids
+                .retain(|tid| !closed_tids.contains(tid));
+            self.plan_board_ui.collab_grace_until.remove(&key);
+            self.plan_board_ui
                 .peer_exchanges
                 .retain(|e| e.project_key != key);
             self.plan_board_ui.workers.retain(|wid, _| {

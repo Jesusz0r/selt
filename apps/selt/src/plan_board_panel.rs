@@ -185,6 +185,8 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) tasks: Vec<PlanTask>,
     pub(crate) new_task_input: TextEdit,
     pub(crate) board_sessions: Vec<BoardSessionEntry>,
+    pub(crate) dismissed_board_session_ids: HashSet<String>,
+    pub(crate) collab_grace_until: BTreeMap<String, Instant>,
     pub(crate) board_notes: Vec<BoardNote>,
     pub(crate) board_notes_store: Option<BoardNotesStore>,
     pub(crate) loaded_note_projects: HashSet<String>,
@@ -232,6 +234,8 @@ impl Default for PlanBoardUiState {
             tasks: Vec::new(),
             new_task_input: TextEdit::new(""),
             board_sessions: Vec::new(),
+            dismissed_board_session_ids: HashSet::new(),
+            collab_grace_until: BTreeMap::new(),
             board_notes: Vec::new(),
             board_notes_store: None,
             loaded_note_projects: HashSet::new(),
@@ -646,11 +650,316 @@ impl AppState {
         }
     }
 
-    pub(crate) fn clear_finished_board_sessions(&mut self) {
-        let proj = self.active_project_key();
+    pub(crate) fn arm_collab_grace(&mut self, project_key: &str) {
+        if self.bg_wake.is_some() {
+            const COLLAB_CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+            self.plan_board_ui.collab_grace_until.insert(
+                project_key.to_string(),
+                Instant::now() + COLLAB_CLEANUP_GRACE,
+            );
+        }
+    }
+
+    pub(crate) fn visible_plan_board_sessions_for_project(
+        &self,
+        project_key: &str,
+    ) -> Vec<BoardSessionEntry> {
+        let mut sessions = self.effective_board_sessions_for_project(project_key);
+        sessions.retain(|s| {
+            !self
+                .plan_board_ui
+                .dismissed_board_session_ids
+                .contains(&s.terminal_id)
+        });
+        sessions
+    }
+
+    pub(crate) fn project_has_active_collaboration(&self, project_key: &str) -> bool {
+        if self
+            .plan_board_ui
+            .collab_grace_until
+            .get(project_key)
+            .is_some_and(|until| Instant::now() < *until)
+        {
+            return true;
+        }
+        if self
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .any(|s| s.project_key == project_key && s.status == BoardSessionStatus::Working)
+        {
+            return true;
+        }
+        let events_dir = self.terminals.events_dir();
+        for tab in &self.terminals.tabs {
+            if tab.project_key != project_key || tab.exited_code.is_some() {
+                continue;
+            }
+            if self.is_terminal_busy(&tab.id) {
+                return true;
+            }
+            let worker_prefix = format!("{}:", tab.id);
+            if self
+                .plan_board_ui
+                .workers
+                .keys()
+                .any(|wid| wid.starts_with(&worker_prefix))
+            {
+                return true;
+            }
+            if !self
+                .plan_board_ui
+                .subagent_host
+                .active_runs_for(&tab.id)
+                .is_empty()
+            {
+                return true;
+            }
+            if self
+                .plan_board_ui
+                .pending_approvals
+                .iter()
+                .any(|r| r.parent_terminal_id == tab.id)
+            {
+                return true;
+            }
+            if self
+                .plan_board_ui
+                .pending_async_subagent_wakeups
+                .iter()
+                .any(|(ptid, _, _)| ptid == &tab.id)
+            {
+                return true;
+            }
+            if tab
+                .handoff_parent
+                .as_ref()
+                .is_some_and(|hp| hp.notify_on_settle)
+                || tab.settle_waiters.iter().any(|w| w.notify_on_settle)
+            {
+                return true;
+            }
+            if matches!(tab.kind, TerminalTabKind::Agent { .. })
+                && events_dir.is_some_and(|dir| {
+                    selt_shared::session_inbox::has_pending_session_inbox(dir, &tab.id)
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn maybe_cleanup_finished_project_collaboration(
+        &mut self,
+        project_key: &str,
+    ) -> bool {
+        if self.project_has_active_collaboration(project_key) {
+            return false;
+        }
+        self.plan_board_ui.collab_grace_until.remove(project_key);
+        let mut changed = false;
+
+        let prev_sess_len = self.plan_board_ui.board_sessions.len();
         self.plan_board_ui
             .board_sessions
-            .retain(|s| s.project_key != proj || s.status == BoardSessionStatus::Working);
+            .retain(|s| s.project_key != project_key || s.status == BoardSessionStatus::Working);
+        if self.plan_board_ui.board_sessions.len() != prev_sess_len {
+            changed = true;
+        }
+
+        for tab in &self.terminals.tabs {
+            if tab.project_key == project_key
+                && tab.exited_code.is_none()
+                && !matches!(tab.kind, TerminalTabKind::Shell { .. })
+                && !self.is_terminal_busy(&tab.id)
+                && self
+                    .plan_board_ui
+                    .dismissed_board_session_ids
+                    .insert(tab.id.clone())
+            {
+                changed = true;
+            }
+        }
+
+        if !self
+            .plan_board_ui
+            .board_notes_load_errors
+            .contains_key(project_key)
+        {
+            let removed_ids: HashSet<String> = self
+                .plan_board_ui
+                .board_notes
+                .iter()
+                .filter(|n| {
+                    n.project_key == project_key
+                        && (n.author_terminal_id.is_some() || n.author_session_id.is_some())
+                })
+                .map(|n| n.id.clone())
+                .collect();
+            if !removed_ids.is_empty() {
+                for id in &removed_ids {
+                    self.plan_board_ui.expanded_note_ids.remove(id);
+                }
+                self.plan_board_ui
+                    .board_notes
+                    .retain(|n| !removed_ids.contains(&n.id));
+                self.persist_board_notes_for_project(project_key);
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    pub(crate) fn clear_finished_board_sessions(&mut self) {
+        let proj = self.active_project_key();
+        let visible = self.visible_plan_board_sessions_for_project(&proj);
+        let finished_tids: Vec<String> = visible
+            .into_iter()
+            .filter(|s| s.status != BoardSessionStatus::Working)
+            .map(|s| s.terminal_id)
+            .collect();
+
+        let mut closable_tids: Vec<String> = Vec::new();
+        let mut skipped_tids: HashSet<String> = HashSet::new();
+        for tid in &finished_tids {
+            let Some(idx) = self.terminals.tabs.iter().position(|t| t.id == *tid) else {
+                continue;
+            };
+            let tab = &self.terminals.tabs[idx];
+            if tab.project_key != proj || matches!(tab.kind, TerminalTabKind::Shell { .. }) {
+                continue;
+            }
+            if self.session_close_active_reason(idx).is_some() {
+                skipped_tids.insert(tid.clone());
+                continue;
+            }
+            if tab
+                .handoff_parent
+                .as_ref()
+                .is_some_and(|hp| hp.notify_on_settle)
+                || tab.settle_waiters.iter().any(|w| w.notify_on_settle)
+            {
+                skipped_tids.insert(tid.clone());
+                continue;
+            }
+            if tab.exited_code.is_none()
+                && matches!(tab.kind, TerminalTabKind::Agent { .. })
+                && self.terminals.events_dir().is_some_and(|dir| {
+                    selt_shared::session_inbox::has_pending_session_inbox(dir, &tab.id)
+                })
+            {
+                skipped_tids.insert(tid.clone());
+                continue;
+            }
+            closable_tids.push(tid.clone());
+        }
+
+        // Preserve any tab that is still the parent of another live tab not being closed.
+        let closable_set: HashSet<String> = closable_tids.iter().cloned().collect();
+        let active_parents: HashSet<String> = self
+            .terminals
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.project_key == proj && t.exited_code.is_none() && !closable_set.contains(&t.id)
+            })
+            .filter_map(|t| t.handoff_parent.as_ref().map(|hp| hp.terminal_id.clone()))
+            .chain(
+                self.plan_board_ui
+                    .board_sessions
+                    .iter()
+                    .filter(|s| s.project_key == proj && !closable_set.contains(&s.terminal_id))
+                    .filter_map(|s| s.parent_terminal_id.clone()),
+            )
+            .collect();
+        closable_tids.retain(|tid| !active_parents.contains(tid));
+
+        let total_proj_tabs = self
+            .terminals
+            .tabs
+            .iter()
+            .filter(|t| t.project_key == proj)
+            .count();
+        if closable_tids.len() >= total_proj_tabs && total_proj_tabs > 0 {
+            let active_tid = self.terminals.active_tab().map(|t| t.id.as_str());
+            let preserve_tid = closable_tids
+                .iter()
+                .find(|tid| {
+                    active_tid == Some(tid.as_str())
+                        && self
+                            .terminals
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == **tid)
+                            .is_some_and(|t| t.handoff_parent.is_none())
+                })
+                .or_else(|| {
+                    closable_tids.iter().find(|tid| {
+                        self.terminals
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == **tid)
+                            .is_some_and(|t| t.handoff_parent.is_none())
+                    })
+                })
+                .or_else(|| {
+                    active_tid.and_then(|aid| closable_tids.iter().find(|tid| tid.as_str() == aid))
+                })
+                .or_else(|| closable_tids.first())
+                .cloned();
+            if let Some(keep) = preserve_tid {
+                closable_tids.retain(|tid| tid != &keep);
+            }
+        }
+
+        let mut closed_count = 0usize;
+        for tid in closable_tids {
+            if let Some(idx) = self.terminals.tabs.iter().position(|t| t.id == tid) {
+                self.close_terminal_tab_by_index(idx);
+                closed_count += 1;
+            }
+        }
+
+        self.plan_board_ui.board_sessions.retain(|s| {
+            s.project_key != proj
+                || s.status == BoardSessionStatus::Working
+                || skipped_tids.contains(&s.terminal_id)
+        });
+
+        for tid in finished_tids {
+            if skipped_tids.contains(&tid) {
+                continue;
+            }
+            if self
+                .terminals
+                .tabs
+                .iter()
+                .any(|t| t.id == tid && t.project_key == proj && t.exited_code.is_none())
+                && !self.is_terminal_busy(&tid)
+            {
+                self.plan_board_ui.dismissed_board_session_ids.insert(tid);
+            }
+        }
+
+        let skipped_busy = skipped_tids.len();
+        if closed_count > 0 && skipped_busy > 0 {
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                format!(
+                    "Closed {closed_count} finished session(s); skipped {skipped_busy} with active work or unread messages"
+                ),
+            );
+        } else if closed_count > 0 {
+            self.push_info_toast(format!("Closed {closed_count} finished session(s)"));
+        } else if skipped_busy > 0 {
+            self.push_toast(
+                crate::notifications::ToastTone::Warning,
+                format!("Skipped {skipped_busy} session(s) with active work or unread messages"),
+            );
+        }
     }
 
     pub(crate) fn remove_board_note(&mut self, note_id: &str) {
@@ -1224,7 +1533,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         }
     }
 
-    let project_sessions = state.effective_board_sessions_for_project(&active_proj);
+    let project_sessions = state.visible_plan_board_sessions_for_project(&active_proj);
 
     if !project_sessions.is_empty() {
         let has_finished = project_sessions
