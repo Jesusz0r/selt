@@ -713,6 +713,26 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
         crate::terminal_chooser::ChooserMode::Agents
     );
     assert_eq!(rt.state.terminal_chooser.selected, 0);
+    // Seed a deterministic 2-item list (Agent + Claude Code) so navigation does not depend on host $PATH.
+    rt.update(|s, _| {
+        s.terminal_chooser.open_with_clis(vec![
+            selt_runtime::terminal::ExternalCliOption {
+                id: "claude",
+                label: "Claude Code",
+                binary: "claude",
+                description: "Anthropic CLI",
+                resolved_path: Some("/usr/local/bin/claude".into()),
+            },
+            selt_runtime::terminal::ExternalCliOption {
+                id: "codex",
+                label: "Codex",
+                binary: "codex",
+                description: "OpenAI CLI",
+                resolved_path: None,
+            },
+        ]);
+    });
+    rt.frame(1.0 / 60.0);
     rt.key(KeyEvent::from(Key::Down));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.terminal_chooser.selected, 1);

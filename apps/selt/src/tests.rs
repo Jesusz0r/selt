@@ -583,7 +583,19 @@ fn terminal_context_menu_select_all_clear_and_escape_dismiss() {
     rt.pointer_move(tx + 120.0, ty);
     rt.pointer_up(tx + 120.0, ty);
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.terminals.selected_text().is_some());
+    assert!(
+        rt.state.terminals.selected_text().is_some(),
+        "expected terminal selection after drag: rect={rect:?} start=({tx},{ty}) active_pane={:?} cell_metrics={:?} tab={:?}",
+        rt.state.active_pane,
+        rt.state.terminals.cell_metrics(),
+        rt.state.terminals.active_tab().map(|t| (
+            t.id.as_str(),
+            t.cols,
+            t.rows,
+            t.emulator.has_selection(),
+            t.emulator.display_offset()
+        ))
+    );
 
     rt.pointer_down(tx, ty);
     rt.pointer_up(tx, ty);
