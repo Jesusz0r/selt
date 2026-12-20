@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use rune::tok::{radius, space, type_};
-use rune::{Align, El, Key, TextEdit, TextStyle, Tx, el, row, text, text_input};
+use rune::{Align, Color, Cursor, El, Key, TextEdit, TextStyle, Tx, el, row, text, text_input};
 use selt_editor::kit::SeltPalette;
 
 use crate::emulator::TerminalEmulator;
@@ -205,8 +205,10 @@ pub fn find_overlay<S: 'static>(
             .center_y()
             .gap(4.0)
             .radius(radius::MD)
+            .continuous_corners()
+            .clip_rounded(radius::MD)
             .fill(p.bg_panel)
-            .border(1.0, p.border)
+            .border(1.0, p.border.alpha(0.7))
             .on_key_preview(move |s: &mut S, ev, tx| {
                 if matches!(ev.key, Key::Enter) {
                     on_enter_step(s, if ev.mods.shift { -1 } else { 1 }, tx);
@@ -229,7 +231,7 @@ pub fn find_overlay<S: 'static>(
                     .h(24.0)
                     .px(space::S2)
                     .radius(radius::SM)
-                    .fill(p.bg_raised)
+                    .fill(p.bg)
                     .border(1.0, p.border)
                     .color(p.text)
                     .placeholder("Find…", p.text_dim)
@@ -284,9 +286,14 @@ fn find_nav_btn<S: 'static>(
         .size(22.0, 22.0)
         .center()
         .radius(radius::SM)
-        .fill(p.bg_raised)
+        .cursor(Cursor::Pointer)
+        .fill(Color::TRANSPARENT)
         .hover(p.bg_hover)
-        .border(1.0, p.border)
         .on_press(on_press)
-        .child(text(glyph).font(type_::LABEL).color(p.text).a11y_hidden())
+        .child(
+            text(glyph)
+                .font(type_::LABEL)
+                .color(p.text_dim)
+                .a11y_hidden(),
+        )
 }

@@ -39,9 +39,10 @@ fn worldlines_panel_forks_compares_exports_promotes_and_discards() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("worldlines-pane").is_some());
 
-    // Fork A/B pair directly from UI button.
+    // Fork A/B pair directly from UI button (composer is open when empty).
     rt.click("worldlines-fork-btn");
     rt.frame(1.0 / 60.0);
+    assert!(rt.find("worldlines-subtabs").is_some());
     assert!(rt.find("worldline-pair-0").is_some());
     assert!(rt.find("worldline-cand-a-0").is_some());
     assert!(rt.find("worldline-cand-b-0").is_some());
@@ -66,12 +67,18 @@ fn worldlines_panel_forks_compares_exports_promotes_and_discards() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("worldlines-ab-diff").is_some());
 
-    // Export Candidate A patch.
+    // Return to Pairs, expand More ▾ on Candidate A, and export patch (switches to Compare).
+    rt.click("worldlines-tab-pairs");
+    rt.frame(1.0 / 60.0);
+    rt.click("worldline-cand-more-a-0");
+    rt.frame(1.0 / 60.0);
     rt.click("worldline-export-a-0");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("worldlines-patch-preview").is_some());
 
-    // Promote Candidate A into primary workspace.
+    // Return to Pairs and promote Candidate A into primary workspace.
+    rt.click("worldlines-tab-pairs");
+    rt.frame(1.0 / 60.0);
     rt.click("worldline-promote-a-0");
     rt.frame(1.0 / 60.0);
     assert_eq!(
@@ -79,7 +86,9 @@ fn worldlines_panel_forks_compares_exports_promotes_and_discards() {
         "fn main() { println!(\"candidate-a\"); }\n"
     );
 
-    // Discard cleans up pair card and store.
+    // Open ••• pair menu and discard pair.
+    rt.click("worldline-pair-more-0");
+    rt.frame(1.0 / 60.0);
     rt.click("worldline-discard-0");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("worldline-pair-0").is_none());

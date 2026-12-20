@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rune::tok::{TextStyle, radius, space};
+use rune::tok::{TextStyle, radius};
 use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use selt_runtime::external_cli::ExternalCli;
 use selt_runtime::external_cli::activity::{
@@ -30,7 +30,7 @@ use selt_shared::session_meta::{
     write_session_meta,
 };
 use selt_terminal::links::{TerminalLinkTarget, is_allowed_preview_url};
-use selt_terminal::state::{TerminalLayout, TerminalTabKind};
+use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActiveModal, ActivePane, AppState};
 use crate::theme::SeltPalette;
@@ -896,13 +896,11 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mu
 }
 
 fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El {
-    let is_agent = matches!(choice.kind, TerminalChoiceKind::CoreAgent);
-    let badge_bg = if is_agent {
-        p.accent.alpha(0.16)
-    } else {
-        p.bg_raised
+    let (badge_bg, badge_fg) = match choice.kind {
+        TerminalChoiceKind::CoreAgent => (p.accent.alpha(0.14), p.accent),
+        TerminalChoiceKind::ExternalCli { .. } => (p.purple.alpha(0.14), p.purple),
+        TerminalChoiceKind::Shell { .. } => (p.bg_raised, p.text_dim),
     };
-    let badge_fg = if is_agent { p.accent } else { p.text_dim };
     let owned = choice.clone();
 
     row()
@@ -912,27 +910,22 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
         .checked(is_selected)
         .focusable(true)
         .w_full()
-        .h(46.0)
-        .px(space::S2)
+        .h(50.0)
+        .px(14.0)
         .center_y()
         .justify_between()
-        .gap(space::S2)
-        .radius(radius::SM)
+        .gap(10.0)
         .cursor(Cursor::Pointer)
         .fill(if is_selected {
-            p.bg_raised
+            p.accent.alpha(0.08)
         } else {
             Color::TRANSPARENT
         })
-        .hover(p.bg_hover)
-        .border(
-            1.0,
-            if is_selected {
-                p.accent
-            } else {
-                Color::TRANSPARENT
-            },
-        )
+        .hover(if is_selected {
+            p.accent.alpha(0.11)
+        } else {
+            p.bg_hover.alpha(0.65)
+        })
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             launch_terminal_choice(s, owned.clone());
             s.focus_terminal_if_visible(tx);
@@ -944,29 +937,32 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
                 .gap(2.0)
                 .child(
                     text(choice.label.clone())
-                        .font(TextStyle::new(12.5, 600.0))
+                        .font(TextStyle::new(
+                            12.5,
+                            if is_selected { 600.0 } else { 500.0 },
+                        ))
                         .color(p.text)
                         .truncate()
                         .a11y_hidden(),
                 )
                 .child(
                     text(choice.description.clone())
-                        .font(TextStyle::new(11.0, 400.0))
+                        .font(TextStyle::new(11.5, 400.0))
                         .color(p.text_dim)
                         .truncate()
                         .a11y_hidden(),
                 ),
         )
         .child(
-            el().h(20.0)
-                .px(7.0)
+            el().h(18.0)
+                .px(6.0)
+                .shrink_by(0.0)
                 .center()
-                .radius(radius::SM)
+                .radius(4.0)
                 .fill(badge_bg)
-                .border(1.0, if is_agent { p.accent } else { p.border })
                 .child(
                     text(choice.badge)
-                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .font(TextStyle::new(10.0, 600.0).mono())
                         .color(badge_fg)
                         .a11y_hidden(),
                 ),
@@ -982,39 +978,28 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
         .key("terminal-chooser-list")
         .w_full()
         .max_h(440.0)
-        .gap(3.0)
         .scroll(ScrollSpec::default());
 
     for (idx, item) in state.terminal_chooser.items.iter().enumerate() {
+        if idx > 0 {
+            list = list.child(
+                el().key(format!("terminal-chooser-div-{idx}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.45)),
+            );
+        }
         list = list.child(choice_row(item, idx == state.terminal_chooser.selected, p));
     }
 
-    let win_w = state.window_span[0].max(640.0);
-    let win_h = state.window_span[1].max(480.0);
-    let pop_w = 304.0;
-    let explorer_offset = if state.show_explorer && !state.terminal_fullscreen {
-        state.explorer_width + 16.0
-    } else {
-        12.0
-    };
-    let avail_w = (win_w - explorer_offset - 12.0).max(pop_w);
-    let left = match state.terminals.layout {
-        TerminalLayout::Right if !state.terminal_fullscreen => (win_w - pop_w - 16.0).max(16.0),
-        TerminalLayout::Left if !state.terminal_fullscreen => {
-            let term_w = (avail_w * state.split_ratio).max(260.0);
-            (explorer_offset + term_w - pop_w - 12.0)
-                .max(explorer_offset)
-                .min(win_w - pop_w - 12.0)
-        }
-        _ => (win_w - pop_w - 16.0).max(explorer_offset),
-    };
-    let top = match state.terminals.layout {
-        TerminalLayout::Bottom if !state.terminal_fullscreen => {
-            let pane_h = (win_h - 48.0).max(320.0);
-            (44.0 + pane_h * (1.0 - state.split_ratio) + 42.0).min(win_h - 280.0)
-        }
-        _ => 84.0,
-    };
+    let list_box = col()
+        .w_full()
+        .radius(radius::MD)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55))
+        .child(list);
 
     let card = col()
         .key("terminal-chooser")
@@ -1034,20 +1019,21 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
             handle_chooser_key(s, ev, tx)
         })
         .on_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| handle_chooser_key(s, ev, tx))
-        .absolute(left, top)
-        .w(pop_w)
-        .padding(space::S2)
-        .gap(space::S2)
-        .radius(10.0)
-        .fill(p.bg_panel)
+        .w(380.0)
+        .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
+        .fill(p.bg)
         .border(1.0, p.border)
         .child(
             row()
                 .w_full()
-                .px(4.0)
-                .pt(2.0)
+                .h(42.0)
+                .px(16.0)
                 .center_y()
                 .justify_between()
+                .fill(p.bg_panel)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
                 .child(
                     text("New Terminal")
                         .font(TextStyle::new(13.0, 600.0))
@@ -1058,14 +1044,14 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
                         .role("button")
                         .label("Close terminal chooser")
                         .focusable(true)
-                        .h(20.0)
-                        .px(6.0)
+                        .h(22.0)
+                        .px(7.0)
+                        .shrink_by(0.0)
                         .center()
                         .radius(radius::SM)
                         .cursor(Cursor::Pointer)
                         .fill(p.bg_raised)
                         .hover(p.bg_hover)
-                        .border(1.0, p.border)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.terminal_chooser.close();
                             if s.active_modal == ActiveModal::TerminalChooser {
@@ -1081,21 +1067,15 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
                         ),
                 ),
         )
-        .child(list);
+        .child(el().w_full().padding(12.0).child(list_box));
 
     Some(
         el().key("terminal-chooser-backdrop")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .fill(Color::TRANSPARENT)
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                s.terminal_chooser.close();
-                if s.active_modal == ActiveModal::TerminalChooser {
-                    s.active_modal = ActiveModal::None;
-                }
-                s.focus_terminal_if_visible(tx);
-            })
+            .center()
+            .fill(Color::srgba(0x0000_0078))
             .child(card),
     )
 }

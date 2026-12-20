@@ -6,7 +6,7 @@
 
 use std::sync::mpsc;
 
-use rune::tok::{TextStyle, radius, space};
+use rune::tok::{TextStyle, radius};
 use rune::{
     Align, Color, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input,
 };
@@ -14,11 +14,15 @@ use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::verify::{VerifyState, detect_test_command};
 
 use crate::app::{ActivePane, AppState, RightPane};
-use crate::review_panel::{ButtonStyle, action_pill, panel_close_btn};
+use crate::review_panel::{
+    ButtonStyle, action_pill, empty_card, hairline_container, panel_close_btn, section_label,
+};
 use crate::theme::SeltPalette;
 
 pub(crate) struct ChecksUiState {
     pub(crate) show_report: bool,
+    pub(crate) editing_command: bool,
+    pub(crate) output_filter_errors: bool,
     pub(crate) detected_label: Option<String>,
     pub(crate) custom_command: TextEdit,
     pub(crate) sandbox_offline: bool,
@@ -28,7 +32,9 @@ pub(crate) struct ChecksUiState {
 impl Default for ChecksUiState {
     fn default() -> Self {
         Self {
-            show_report: false,
+            show_report: true,
+            editing_command: false,
+            output_filter_errors: false,
             detected_label: None,
             custom_command: TextEdit::new(""),
             sandbox_offline: true,
@@ -137,66 +143,190 @@ fn state_color(state: VerifyState, p: SeltPalette) -> Color {
     }
 }
 
+fn is_error_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.starts_with("error[")
+        || trimmed.starts_with("error:")
+        || lower.contains("failed")
+        || lower.contains("panicked at")
+}
+
+fn is_ok_line(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    trimmed.ends_with("... ok")
+        || trimmed.starts_with("test result: ok")
+        || trimmed.starts_with("PASS")
+}
+
+fn filter_chip(
+    key: &'static str,
+    label: impl Into<String>,
+    count: Option<usize>,
+    dot_color: Option<Color>,
+    active: bool,
+    p: SeltPalette,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let label_str = label.into();
+    let mut chip = row()
+        .key(key)
+        .role("button")
+        .label(label_str.clone())
+        .focusable(true)
+        .h(24.0)
+        .px(10.0)
+        .w_fit()
+        .shrink_by(0.0)
+        .center_y()
+        .gap(6.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .fill(if active {
+            p.bg_raised
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.bg_hover)
+        .on_press(on_press);
+    if let Some(dot) = dot_color {
+        chip = chip.child(el().size(6.0, 6.0).radius(3.0).fill(dot).a11y_hidden());
+    }
+    chip = chip.child(
+        text(label_str)
+            .font(TextStyle::new(12.0, 500.0))
+            .color(if active { p.text } else { p.text_dim })
+            .a11y_hidden(),
+    );
+    if let Some(n) = count {
+        chip = chip.child(
+            text(n.to_string())
+                .font(TextStyle::new(11.0, 500.0).mono())
+                .color(p.text_dim.alpha(0.65))
+                .a11y_hidden(),
+        );
+    }
+    chip
+}
+
 pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
     let mono = TextStyle::new(11.5, 400.0).mono();
     let active_tab = state.terminals.active_tab();
-    let (tid_label, verify_info, has_report, report_text) = match active_tab {
+    let (has_tab, verify_info, report_text) = match active_tab {
         Some(tab) => {
             let info = state.verify.info_for(&tab.id);
             let raw_report = state.verify.report_for(&tab.id, tab.generation);
-            let has_report = raw_report.is_some();
-            let report = if state.checks_ui.show_report {
-                raw_report
-            } else {
-                None
-            };
-            (Some(tab.id.clone()), info, has_report, report)
+            (true, info, raw_report)
         }
-        None => (None, Default::default(), false, None),
+        None => (false, Default::default(), None),
     };
 
     let status_col = state_color(verify_info.state, p);
     let is_running = verify_info.state == VerifyState::Running;
+    let is_fail = matches!(verify_info.state, VerifyState::Fail | VerifyState::Timeout);
+    let status_label = if verify_info.state == VerifyState::Untested {
+        "Ready"
+    } else {
+        verify_info.state.label()
+    };
     let detected = state
         .checks_ui
         .detected_label
         .as_deref()
         .unwrap_or("No test command detected");
-    let root_label = state
+    let workspace_name = state
         .active_root()
-        .map(|r| r.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "No workspace open".to_string());
+        .and_then(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "this workspace".to_string());
+
+    let sandbox_label = if state.checks_ui.sandbox_offline {
+        "Sandbox"
+    } else {
+        "Sandbox Off"
+    };
+    let sandbox_dot = if state.checks_ui.sandbox_offline {
+        p.green
+    } else {
+        p.yellow
+    };
+    let sandbox_toggle = row()
+        .key("checks-sandbox-toggle")
+        .role("button")
+        .label(if state.checks_ui.sandbox_offline {
+            "Offline Sandbox: On"
+        } else {
+            "Offline Sandbox: Off"
+        })
+        .focusable(true)
+        .h(24.0)
+        .px(10.0)
+        .w_fit()
+        .shrink_by(0.0)
+        .center_y()
+        .gap(6.0)
+        .radius(999.0)
+        .cursor(Cursor::Pointer)
+        .fill(sandbox_dot.alpha(0.12))
+        .hover(p.bg_hover)
+        .on_press(|s: &mut AppState| s.checks_ui.sandbox_offline = !s.checks_ui.sandbox_offline)
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(sandbox_dot)
+                .a11y_hidden(),
+        )
+        .child(
+            text(sandbox_label)
+                .font(TextStyle::new(11.5, 500.0))
+                .color(sandbox_dot)
+                .a11y_hidden(),
+        );
 
     let mut header = row()
         .key("checks-header")
         .w_full()
-        .h(38.0)
-        .px(10.0)
+        .h(42.0)
+        .px(16.0)
         .center_y()
-        .gap(6.0)
+        .gap(10.0)
         .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(
             text("Checks")
-                .font(TextStyle::new(12.5, 600.0))
+                .font(TextStyle::new(13.0, 600.0))
                 .color(p.text)
                 .shrink_by(0.0),
         )
         .child(
-            el().key("checks-status-badge")
-                .h(20.0)
-                .px(8.0)
+            text("·")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(p.text_dim.alpha(0.55))
+                .shrink_by(0.0),
+        )
+        .child(
+            row()
+                .key("checks-status-badge")
+                .h(22.0)
+                .px(9.0)
                 .w_fit()
                 .shrink_by(0.0)
-                .center()
+                .center_y()
+                .gap(6.0)
                 .radius(999.0)
-                .fill(status_col.alpha(0.12))
+                .fill(if verify_info.state == VerifyState::Untested {
+                    p.bg_raised
+                } else {
+                    status_col.alpha(0.13)
+                })
+                .child(el().size(6.0, 6.0).radius(3.0).fill(status_col))
                 .child(
-                    text(verify_info.state.label())
-                        .font(TextStyle::new(10.5, 500.0))
+                    text(status_label)
+                        .font(TextStyle::new(11.5, 500.0))
                         .color(status_col),
                 ),
         )
-        .child(spacer());
+        .child(spacer())
+        .child(sandbox_toggle);
 
     if is_running {
         header = header.child(action_pill(
@@ -225,167 +355,259 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         },
     ));
 
-    let sandbox_label = if state.checks_ui.sandbox_offline {
-        "Offline Sandbox: On"
+    let custom_trimmed = state.checks_ui.custom_command.text.trim();
+    let effective_cmd = if !custom_trimmed.is_empty() {
+        custom_trimmed
     } else {
-        "Offline Sandbox: Off"
+        verify_info.command.as_deref().unwrap_or(detected)
     };
-    let sandbox_dot = if state.checks_ui.sandbox_offline {
-        p.green
-    } else {
-        p.yellow
-    };
-    let sandbox_toggle = row()
-        .key("checks-sandbox-toggle")
-        .role("button")
-        .label(sandbox_label)
-        .focusable(true)
-        .h(24.0)
-        .px(9.0)
-        .w_fit()
-        .shrink_by(0.0)
-        .center_y()
-        .gap(6.0)
-        .radius(6.0)
-        .cursor(Cursor::Pointer)
-        .fill(p.bg_raised)
-        .hover(p.bg_hover)
-        .border(1.0, p.border)
-        .on_press(|s: &mut AppState| s.checks_ui.sandbox_offline = !s.checks_ui.sandbox_offline)
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(sandbox_dot)
-                .a11y_hidden(),
-        )
-        .child(
-            text(sandbox_label)
-                .font(TextStyle::new(11.5, 500.0))
-                .color(p.text_dim)
-                .a11y_hidden(),
-        );
+    let show_cmd_editor = state.checks_ui.editing_command
+        || (state.checks_ui.detected_label.is_none() && custom_trimmed.is_empty());
 
-    let actions_bar = row()
-        .key("checks-actions-bar")
-        .w_full()
-        .h(34.0)
-        .px(space::S2)
-        .center_y()
-        .gap(6.0)
-        .fill(p.bg_panel)
-        .child(sandbox_toggle)
-        .child(spacer())
-        .child(action_pill(
-            "checks-details-btn",
-            if state.checks_ui.show_report {
-                "Hide Details"
-            } else {
-                "Details"
-            },
-            ButtonStyle::Ghost,
-            p,
-            |s| s.checks_ui.show_report = !s.checks_ui.show_report,
-        ))
-        .child(if has_report {
-            action_pill(
-                "checks-send-btn",
-                "Send to Terminal",
-                ButtonStyle::Secondary,
-                p,
-                |s| s.send_verify_report_to_terminal(),
+    let mut cmd_bar = hairline_container(p).key("checks-cmd-bar");
+    cmd_bar = cmd_bar.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(9.0)
+            .center_y()
+            .gap(10.0)
+            .child(section_label("COMMAND", p).shrink_by(0.0))
+            .child(
+                text(effective_cmd.to_string())
+                    .font(TextStyle::new(12.0, 400.0).mono())
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
             )
-        } else {
-            el().key("checks-send-btn")
-                .role("button")
-                .label("Send to Terminal")
-                .h(24.0)
-                .px(9.0)
-                .w_fit()
-                .shrink_by(0.0)
-                .center()
-                .radius(6.0)
-                .fill(p.bg_raised.alpha(0.5))
-                .border(1.0, p.border)
-                .child(
-                    text("Send to Terminal")
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(p.text_dim.alpha(0.55))
-                        .a11y_hidden(),
-                )
-        });
-
-    let context_summary = match tid_label {
-        Some(tid) => {
-            let cmd = verify_info.command.as_deref().unwrap_or(detected);
-            let mut s = format!(
-                "{tid} · {root_label}\n{} · {cmd}",
-                verify_info.state.label()
+            .child(action_pill(
+                "checks-edit-cmd-toggle",
+                if show_cmd_editor {
+                    "Edit ▴"
+                } else {
+                    "Edit ▾"
+                },
+                ButtonStyle::Ghost,
+                p,
+                |s| s.checks_ui.editing_command = !s.checks_ui.editing_command,
+            )),
+    );
+    if let Some(reason) = &verify_info.stale_reason {
+        cmd_bar = cmd_bar
+            .child(
+                el().key("checks-stale-div")
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.45)),
+            )
+            .child(
+                row()
+                    .key("checks-stale-notice")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .center_y()
+                    .gap(8.0)
+                    .fill(p.yellow.alpha(0.06))
+                    .child(
+                        el().px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .shrink_by(0.0)
+                            .fill(p.yellow.alpha(0.14))
+                            .child(
+                                text("Stale")
+                                    .font(TextStyle::new(10.5, 600.0))
+                                    .color(p.yellow),
+                            ),
+                    )
+                    .child(
+                        text(reason.clone())
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(p.yellow)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap_anywhere(),
+                    ),
             );
-            if let Some(reason) = &verify_info.stale_reason {
-                s.push_str(&format!("\n{reason}"));
-            }
-            s
-        }
-        None => "Select a terminal to run or inspect workspace checks.".to_string(),
-    };
+    }
 
-    let cmd_input = text_input(&state.checks_ui.custom_command, mono)
+    let mut body = col()
+        .key("checks-body")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::default())
+        .child(cmd_bar);
+
+    if show_cmd_editor {
+        let cmd_input = text_input(
+            &state.checks_ui.custom_command,
+            TextStyle::new(12.0, 400.0).mono(),
+        )
         .key("checks-cmd-input")
         .label("Custom verify command")
         .single_line()
         .align_y(Align::Center)
-        .w_full()
+        .grow(1.0)
         .min_w(0.0)
         .h(30.0)
         .px(10.0)
         .radius(6.0)
-        .fill(p.bg_panel)
+        .fill(p.bg)
         .border(1.0, p.border)
         .color(p.text)
         .placeholder(format!("Auto: {detected}"), p.text_dim)
         .on_edit(|s: &mut AppState| &mut s.checks_ui.custom_command)
         .on_submit(|s: &mut AppState, _| s.run_verify_for_active_terminal());
 
-    let mut body = col()
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .padding(space::S3)
-        .gap(10.0)
-        .scroll(ScrollSpec::default())
-        .child(
-            col()
-                .key("checks-context")
-                .w_full()
-                .min_w(0.0)
-                .padding(space::S2)
-                .gap(4.0)
-                .radius(radius::MD)
-                .fill(p.bg_panel)
-                .border(1.0, p.border)
-                .child(text(context_summary).font(mono).color(p.text).wrap()),
-        )
-        .child(cmd_input);
+        body = body.child(
+            hairline_container(p)
+                .key("checks-cmd-editor")
+                .px(12.0)
+                .py(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(8.0)
+                        .child(cmd_input)
+                        .child(action_pill(
+                            "checks-cmd-save",
+                            "Save",
+                            ButtonStyle::Secondary,
+                            p,
+                            |s| s.checks_ui.editing_command = false,
+                        )),
+                ),
+        );
+    }
 
-    if state.checks_ui.show_report {
-        let mut report_box = col()
-            .key("checks-report")
+    if let Some(content) = report_text {
+        let all_lines: Vec<&str> = content.lines().take(400).collect();
+        let error_count = all_lines.iter().filter(|l| is_error_line(l)).count();
+        let filter_errors = state.checks_ui.output_filter_errors && error_count > 0;
+
+        let mut output_header = row()
+            .key("checks-output-header")
             .w_full()
             .min_w(0.0)
-            .padding(space::S2)
-            .gap(2.0)
-            .radius(radius::MD)
-            .fill(p.bg_panel)
-            .border(1.0, p.border);
-        let content = report_text.unwrap_or_else(|| {
-            "No check details recorded for this terminal generation yet. Click Run Verify."
-                .to_string()
-        });
-        for line in content.lines().take(400) {
-            report_box = report_box.child(text(line.to_string()).font(mono).color(p.text).wrap());
+            .center_y()
+            .gap(6.0)
+            .child(section_label("OUTPUT", p).shrink_by(0.0))
+            .child(spacer());
+
+        if error_count > 0 {
+            output_header = output_header
+                .child(filter_chip(
+                    "checks-filter-all",
+                    "All",
+                    None,
+                    None,
+                    !filter_errors,
+                    p,
+                    |s| s.checks_ui.output_filter_errors = false,
+                ))
+                .child(filter_chip(
+                    "checks-filter-errors",
+                    "Errors",
+                    Some(error_count),
+                    Some(p.red),
+                    filter_errors,
+                    p,
+                    |s| s.checks_ui.output_filter_errors = true,
+                ));
         }
-        body = body.child(report_box);
+
+        output_header = output_header.child(action_pill(
+            "checks-send-btn",
+            "Send to Terminal",
+            if is_fail {
+                ButtonStyle::Secondary
+            } else {
+                ButtonStyle::Ghost
+            },
+            p,
+            |s| s.send_verify_report_to_terminal(),
+        ));
+
+        let mut report_box = hairline_container(p)
+            .key("checks-report")
+            .px(14.0)
+            .py(12.0)
+            .gap(2.0);
+        for line in all_lines {
+            let err = is_error_line(line);
+            if filter_errors && !err {
+                continue;
+            }
+            let line_col = if err {
+                p.red
+            } else if is_ok_line(line) {
+                p.green
+            } else {
+                p.text_dim
+            };
+            report_box = report_box.child(
+                text(line.to_string())
+                    .font(mono)
+                    .color(line_col)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            );
+        }
+
+        body = body.child(output_header).child(report_box);
+    } else if has_tab {
+        body = body.child(
+            col()
+                .key("checks-report")
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(40.0)
+                .gap(8.0)
+                .center()
+                .radius(radius::MD)
+                .continuous_corners()
+                .fill(p.bg_panel)
+                .border(1.0, p.border.alpha(0.55))
+                .child(
+                    text(format!("Ready to verify {workspace_name}"))
+                        .font(TextStyle::new(13.0, 500.0))
+                        .color(p.text),
+                )
+                .child(
+                    text("Runs in an isolated offline sandbox without touching your editor state.")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.text_dim.alpha(0.65))
+                        .wrap(),
+                )
+                .child(el().pt(4.0).child(action_pill(
+                    "checks-empty-run-btn",
+                    "Run Verify",
+                    ButtonStyle::Primary,
+                    p,
+                    |s| s.run_verify_for_active_terminal(),
+                ))),
+        );
+    } else {
+        body = body.child(
+            empty_card(
+                "No active terminal",
+                "Select a terminal to run or inspect workspace checks.",
+                p,
+            )
+            .key("checks-report"),
+        );
     }
 
     col()
@@ -395,11 +617,10 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)
         .child(header)
-        .child(el().w_full().h(1.0).fill(p.border))
-        .child(actions_bar)
-        .child(el().w_full().h(1.0).fill(p.border))
         .child(body)
 }

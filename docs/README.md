@@ -5,6 +5,7 @@ Current reference describes the product and architecture as they exist today. It
 ## Current reference
 
 - [`reference/USER-GUIDE.md`](reference/USER-GUIDE.md) — user-facing feature guide
+- [`reference/UI-DESIGN-SYSTEM.md`](reference/UI-DESIGN-SYSTEM.md) — visual direction, Rune patterns, and panel migration checklist
 - [`reference/WORLDLINES.md`](reference/WORLDLINES.md) — maintained Worldlines design and invariants
 - [`reference/AGENT-CORE.md`](reference/AGENT-CORE.md) — agent-core principles and current behavior
 - [`reference/GOVERNORS.md`](reference/GOVERNORS.md) — what actually fails a change (advisory map)

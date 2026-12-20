@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::tok::{TextStyle, radius, space, type_};
+use rune::tok::{TextStyle, radius, type_};
 use rune::{
     Align, Color, Cursor, El, Key, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
 };
@@ -47,19 +47,29 @@ fn mode_tab<S: 'static>(
         .label(label)
         .checked(selected)
         .focusable(true)
-        .h(24.0)
-        .px(space::S2)
+        .h_full()
+        .px(2.0)
+        .shrink_by(0.0)
         .center()
-        .radius(radius::SM)
         .cursor(Cursor::Pointer)
-        .fill(if selected { p.accent } else { p.bg_raised })
-        .hover(if selected { p.accent } else { p.bg_hover })
-        .border(1.0, if selected { p.accent } else { p.border })
+        .border_sides(
+            [0.0, 0.0, 2.0, 0.0],
+            if selected {
+                p.accent
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(if selected {
+            Color::TRANSPARENT
+        } else {
+            p.bg_hover.alpha(0.45)
+        })
         .on_press(move |s: &mut S, tx: &mut Tx| on_switch(s, mode, tx))
         .child(
             text(label)
-                .font(type_::LABEL)
-                .color(if selected { p.on_accent } else { p.text_dim })
+                .font(TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }))
+                .color(if selected { p.text } else { p.text_dim })
                 .a11y_hidden(),
         )
 }
@@ -79,34 +89,30 @@ fn result_row<S: 'static>(
     p: SeltPalette,
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    row()
+    let mut r = row()
         .key(spec.key)
         .role("button")
         .label(spec.a11y_label)
         .checked(spec.is_selected)
         .focusable(true)
         .w_full()
-        .h(28.0)
-        .px(space::S2)
+        .h(32.0)
+        .px(10.0)
         .center_y()
         .justify_between()
-        .gap(space::S2)
+        .gap(10.0)
         .radius(radius::SM)
         .cursor(Cursor::Pointer)
         .fill(if spec.is_selected {
-            p.bg_raised
+            p.accent.alpha(0.09)
         } else {
             Color::TRANSPARENT
         })
-        .border(
-            1.0,
-            if spec.is_selected {
-                p.accent
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .hover(p.bg_hover)
+        .hover(if spec.is_selected {
+            p.accent.alpha(0.12)
+        } else {
+            p.bg_hover.alpha(0.65)
+        })
         .on_press(on_press)
         .child(
             text(spec.title)
@@ -120,14 +126,26 @@ fn result_row<S: 'static>(
                 .grow(1.0)
                 .min_w(0.0)
                 .a11y_hidden(),
-        )
-        .child(
-            text(spec.detail)
-                .font(TextStyle::new(11.0, 400.0).mono())
-                .color(p.text_dim)
-                .truncate()
-                .a11y_hidden(),
-        )
+        );
+    if !spec.detail.is_empty() {
+        r = r.child(
+            el().px(6.0)
+                .h(18.0)
+                .shrink_by(0.0)
+                .max_w(260.0)
+                .center()
+                .radius(4.0)
+                .fill(p.bg_raised)
+                .child(
+                    text(spec.detail)
+                        .font(TextStyle::new(10.5, 400.0).mono())
+                        .color(p.text_dim)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    r
 }
 
 pub(crate) fn format_shortcut(raw: &str) -> String {
@@ -347,24 +365,21 @@ pub fn palette_overlay<S: 'static>(
                         .checked(is_selected)
                         .focusable(true)
                         .w_full()
-                        .padding(6.0)
+                        .px(10.0)
+                        .py(7.0)
                         .gap(2.0)
                         .radius(radius::SM)
                         .cursor(Cursor::Pointer)
                         .fill(if is_selected {
-                            p.bg_raised
+                            p.accent.alpha(0.09)
                         } else {
                             Color::TRANSPARENT
                         })
-                        .border(
-                            1.0,
-                            if is_selected {
-                                p.accent
-                            } else {
-                                Color::TRANSPARENT
-                            },
-                        )
-                        .hover(p.bg_hover)
+                        .hover(if is_selected {
+                            p.accent.alpha(0.12)
+                        } else {
+                            p.bg_hover.alpha(0.65)
+                        })
                         .on_press(move |s: &mut S, tx: &mut Tx| {
                             on_hit(s, rel.clone(), line, col_num, tx)
                         })
@@ -398,24 +413,21 @@ pub fn palette_overlay<S: 'static>(
                         .checked(is_selected)
                         .focusable(true)
                         .w_full()
-                        .padding(6.0)
+                        .px(10.0)
+                        .py(7.0)
                         .gap(2.0)
                         .radius(radius::SM)
                         .cursor(Cursor::Pointer)
                         .fill(if is_selected {
-                            p.bg_raised
+                            p.accent.alpha(0.09)
                         } else {
                             Color::TRANSPARENT
                         })
-                        .border(
-                            1.0,
-                            if is_selected {
-                                p.accent
-                            } else {
-                                Color::TRANSPARENT
-                            },
-                        )
-                        .hover(p.bg_hover)
+                        .hover(if is_selected {
+                            p.accent.alpha(0.12)
+                        } else {
+                            p.bg_hover.alpha(0.65)
+                        })
                         .on_press(move |s: &mut S, tx: &mut Tx| on_sess(s, hit_clone.clone(), tx))
                         .child(
                             text(format!("{heading} · {}", hit.role))
@@ -467,64 +479,83 @@ pub fn palette_overlay<S: 'static>(
             }
             _ => false,
         })
-        .w(580.0)
-        .h(410.0)
-        .padding(space::S3)
-        .gap(space::S2)
+        .w(600.0)
+        .h(440.0)
         .radius(radius::LG)
-        .fill(p.bg_panel)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
+        .fill(p.bg)
         .border(1.0, p.border)
         .child(
             row()
+                .key("palette-header")
                 .w_full()
+                .h(42.0)
+                .px(16.0)
                 .center_y()
                 .justify_between()
-                .child(text(title).font(type_::TITLE).color(p.text))
+                .fill(p.bg_panel)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+                .child(text(title).font(TextStyle::new(13.0, 600.0)).color(p.text))
                 .child(
                     el().key("palette-close")
                         .role("button")
                         .label("Close palette")
                         .focusable(true)
                         .h(22.0)
-                        .px(space::S2)
+                        .px(7.0)
+                        .shrink_by(0.0)
                         .center()
                         .radius(radius::SM)
                         .cursor(Cursor::Pointer)
                         .fill(p.bg_raised)
                         .hover(p.bg_hover)
-                        .border(1.0, p.border)
                         .on_press(move |s: &mut S, tx: &mut Tx| on_close_btn(s, tx))
                         .child(
                             text("Esc")
-                                .font(type_::LABEL)
+                                .font(TextStyle::new(10.5, 500.0).mono())
                                 .color(p.text_dim)
                                 .a11y_hidden(),
                         ),
                 ),
         )
         .child(
-            text_input(&state.query, TextStyle::new(13.0, 400.0))
-                .key("palette-query")
-                .label("Command palette query")
-                .single_line()
-                .autofocus()
-                .align_y(Align::Center)
+            el().key("palette-query-wrap")
                 .w_full()
-                .h(30.0)
-                .px(space::S2)
-                .radius(radius::SM)
-                .fill(p.bg_raised)
-                .border(1.0, p.accent)
-                .color(p.text)
-                .placeholder(placeholder, p.text_dim)
-                .on_edit(move |s: &mut S| get_query_mut(s))
-                .on_input_change(move |s: &mut S, tx: &mut Tx| on_query_change(s, tx))
-                .on_submit(move |s: &mut S, tx: &mut Tx| on_submit(s, tx)),
+                .px(14.0)
+                .pt(12.0)
+                .pb(8.0)
+                .fill(p.bg_panel)
+                .child(
+                    text_input(&state.query, TextStyle::new(13.0, 400.0))
+                        .key("palette-query")
+                        .label("Command palette query")
+                        .single_line()
+                        .autofocus()
+                        .align_y(Align::Center)
+                        .w_full()
+                        .h(34.0)
+                        .px(12.0)
+                        .radius(radius::MD)
+                        .fill(p.bg)
+                        .border(1.0, p.border)
+                        .color(p.text)
+                        .placeholder(placeholder, p.text_dim)
+                        .on_edit(move |s: &mut S| get_query_mut(s))
+                        .on_input_change(move |s: &mut S, tx: &mut Tx| on_query_change(s, tx))
+                        .on_submit(move |s: &mut S, tx: &mut Tx| on_submit(s, tx)),
+                ),
         )
         .child(
             row()
+                .key("palette-mode-tabs")
                 .w_full()
-                .gap(4.0)
+                .h(36.0)
+                .px(16.0)
+                .gap(18.0)
+                .fill(p.bg_panel)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+                .scroll_x()
                 .child(mode_tab(
                     "palette-mode-all",
                     "All",
@@ -568,14 +599,24 @@ pub fn palette_overlay<S: 'static>(
         );
 
     if let Some((msg, is_err)) = status {
-        modal = modal.child(text(msg).font(type_::LABEL).color(if is_err {
-            p.red
-        } else {
-            p.text_dim
-        }));
+        modal = modal.child(
+            el().key("palette-status").w_full().px(16.0).pt(8.0).child(
+                text(msg)
+                    .font(type_::LABEL)
+                    .color(if is_err { p.red } else { p.text_dim }),
+            ),
+        );
     }
 
-    modal = modal.child(list);
+    modal = modal.child(
+        col()
+            .key("palette-results-wrap")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(8.0)
+            .child(list),
+    );
 
     Some(
         col()

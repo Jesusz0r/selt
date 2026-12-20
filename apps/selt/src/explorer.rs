@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use rune::tok::TextStyle;
+use rune::tok::{TextStyle, radius};
 use rune::{
     Align, Color, Cursor, El, FileDialogOptions, Key, TextEdit, Tx, col, el, icon, row, text,
     text_input,
@@ -92,12 +92,13 @@ fn header_icon_btn<S: 'static>(
         .role("button")
         .label(a11y_label)
         .focusable(true)
-        .size(24.0, 24.0)
+        .size(26.0, 26.0)
+        .shrink_by(0.0)
         .center()
         .radius(6.0)
         .cursor(Cursor::Pointer)
         .fill(Color::TRANSPARENT)
-        .hover(p.bg_raised)
+        .hover(p.bg_hover)
         .on_press(on_press)
         .child(
             text(label)
@@ -126,9 +127,11 @@ fn inline_entry_card<S: 'static>(
         .w_full()
         .gap(4.0)
         .padding(6.0)
-        .radius(7.0)
-        .fill(p.bg_raised)
-        .border(1.0, p.accent)
+        .radius(radius::MD)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.accent.alpha(0.55))
         .on_key_preview(move |s: &mut S, ev, tx| {
             if matches!(ev.key, Key::Escape) {
                 on_cancel_key(s, tx);
@@ -232,16 +235,17 @@ pub fn files_panel<S: 'static>(
 
     let header = row()
         .w_full()
-        .h(38.0)
+        .h(42.0)
         .pl(12.0)
-        .pr(6.0)
+        .pr(8.0)
         .center_y()
         .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(
-            text("FILES")
-                .font(TextStyle::new(11.0, 600.0))
-                .color(p.text_dim),
+            text("Files")
+                .font(TextStyle::new(13.0, 600.0))
+                .color(p.text),
         )
         .child(header_actions);
 
@@ -250,9 +254,10 @@ pub fn files_panel<S: 'static>(
         .w(width)
         .h_full()
         .min_h(0.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
-        .fill(p.bg_panel)
+        .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
+        .fill(p.bg)
         .border(1.0, p.border)
         .child(header);
 
@@ -273,7 +278,6 @@ pub fn files_panel<S: 'static>(
                     .cursor(Cursor::Pointer)
                     .fill(p.bg_raised)
                     .hover(p.bg_hover)
-                    .border(1.0, p.border)
                     .on_press(move |_s: &mut S, tx: &mut Tx| {
                         let cb = on_picked.clone();
                         tx.open_folder(
@@ -378,10 +382,12 @@ pub fn files_panel<S: 'static>(
                 .key("explorer-delete-box")
                 .w_full()
                 .gap(6.0)
-                .padding(6.0)
-                .radius(7.0)
-                .fill(p.bg_raised)
-                .border(1.0, p.red)
+                .padding(8.0)
+                .radius(radius::MD)
+                .continuous_corners()
+                .clip_rounded(radius::MD)
+                .fill(p.bg_panel)
+                .border(1.0, p.red.alpha(0.35))
                 .child(
                     text(format!("Delete {kind_label} {}?", target.rel_path))
                         .font(TextStyle::new(11.0, 500.0))
@@ -410,9 +416,8 @@ pub fn files_panel<S: 'static>(
                                 .center()
                                 .radius(6.0)
                                 .cursor(Cursor::Pointer)
-                                .fill(p.red.alpha(0.18))
-                                .hover(p.red.alpha(0.30))
-                                .border(1.0, p.red)
+                                .fill(p.red.alpha(0.14))
+                                .hover(p.red.alpha(0.24))
                                 .on_press(move |s: &mut S, tx: &mut Tx| on_confirm(s, tx))
                                 .child(
                                     text("Delete")

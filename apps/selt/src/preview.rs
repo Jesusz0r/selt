@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::tok::{TextStyle, type_};
+use rune::tok::{TextStyle, radius, type_};
 use rune::{
     Align, Color, Cursor, El, KeyEvent, Mods, Phase, Pixels, ScrollSpec, SurfaceFit, SurfacePlace,
     TextEdit, Tx, col, el, row, text, text_input,
@@ -40,6 +40,7 @@ pub struct PreviewProps<'a> {
     pub note_edit: &'a TextEdit,
     pub errors_note_edit: &'a TextEdit,
     pub errors_open: bool,
+    pub more_open: bool,
     pub include_errors: bool,
     pub inspect_drag: Option<(i32, i32, i32, i32)>,
     pub drawer_tab: PreviewDrawerTab,
@@ -68,6 +69,7 @@ pub struct PreviewHooks<S: 'static> {
     pub on_cycle_viewport: PreviewTxHook<S>,
     pub on_toggle_inspect: PreviewTxHook<S>,
     pub on_toggle_errors: PreviewTxHook<S>,
+    pub on_toggle_more: PreviewTxHook<S>,
     pub on_clear_session: PreviewTxHook<S>,
     pub on_toggle_private: PreviewTxHook<S>,
     pub on_resolve_handoff: PreviewDecisionHook<S>,
@@ -217,9 +219,24 @@ fn preview_btn<S: 'static>(
             p.text_dim,
             p.bg_hover,
         ),
-        BtnTone::Active => (p.bg_raised, p.accent, p.accent, p.bg_hover),
-        BtnTone::Primary => (p.accent, p.accent, p.on_accent, p.accent.alpha(0.88)),
-        BtnTone::Danger => (p.red.alpha(0.14), p.red, p.red, p.red.alpha(0.24)),
+        BtnTone::Active => (
+            p.bg_raised,
+            if hc { p.accent } else { Color::TRANSPARENT },
+            p.accent,
+            p.bg_hover,
+        ),
+        BtnTone::Primary => (
+            p.accent,
+            Color::TRANSPARENT,
+            p.on_accent,
+            p.accent.alpha(0.88),
+        ),
+        BtnTone::Danger => (
+            p.red.alpha(0.14),
+            if hc { p.red } else { Color::TRANSPARENT },
+            p.red,
+            p.red.alpha(0.24),
+        ),
     };
     let mut base = el()
         .key(key)
@@ -395,48 +412,64 @@ fn log_line_color(tab: PreviewDrawerTab, line: &str, p: SeltPalette) -> Color {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drawer_tab_btn<S: 'static>(
     key: &'static str,
-    label: String,
+    label: &'static str,
+    count: usize,
     tab: PreviewDrawerTab,
     active: bool,
-    hc: bool,
+    is_error_badge: bool,
     p: SeltPalette,
     on_select: PreviewDrawerTabHook<S>,
 ) -> El {
-    el().key(key)
+    let (pill_bg, pill_fg) = if active {
+        (p.accent.alpha(0.16), p.accent)
+    } else if is_error_badge && count > 0 {
+        (p.red.alpha(0.14), p.red)
+    } else {
+        (p.bg_raised, p.text_dim)
+    };
+    row()
+        .key(key)
         .role("tab")
-        .label(label.clone())
+        .label(format!("{label} ({count})"))
         .checked(active)
         .focusable(true)
-        .h(22.0)
-        .px(8.0)
+        .h_full()
+        .px(2.0)
         .shrink_by(0.0)
-        .center()
-        .radius(5.0)
+        .center_y()
+        .gap(6.0)
         .cursor(Cursor::Pointer)
-        .fill(if active {
-            p.bg_raised
-        } else {
+        .hover(if active {
             Color::TRANSPARENT
+        } else {
+            p.bg_hover.alpha(0.45)
         })
-        .hover(p.bg_hover)
-        .border(
-            1.0,
-            if active {
-                p.accent
-            } else if hc {
-                p.border
-            } else {
-                Color::TRANSPARENT
-            },
+        .border_sides(
+            [0.0, 0.0, 2.0, 0.0],
+            if active { p.accent } else { Color::TRANSPARENT },
         )
         .on_press(move |s: &mut S, tx: &mut Tx| on_select(s, tab, tx))
         .child(
             text(label)
-                .font(TextStyle::new(10.5, if active { 600.0 } else { 500.0 }))
+                .font(TextStyle::new(12.0, if active { 600.0 } else { 500.0 }))
                 .color(if active { p.text } else { p.text_dim })
                 .a11y_hidden(),
+        )
+        .child(
+            el().h(18.0)
+                .px(6.0)
+                .center()
+                .radius(999.0)
+                .fill(pill_bg)
+                .child(
+                    text(count.to_string())
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(pill_fg)
+                        .a11y_hidden(),
+                ),
         )
 }
 
@@ -461,9 +494,11 @@ fn overlay_card(
                 .max_w(420.0)
                 .padding(18.0)
                 .gap(10.0)
-                .radius(10.0)
+                .radius(radius::LG)
+                .continuous_corners()
+                .clip_rounded(radius::LG)
                 .fill(p.bg_panel)
-                .border(1.0, accent.alpha(0.55))
+                .border(1.0, accent.alpha(0.35))
                 .child(
                     text(title.to_string())
                         .font(TextStyle::new(13.5, 600.0))
@@ -486,14 +521,13 @@ pub fn web_preview_pane<S: 'static>(
     p: SeltPalette,
     hooks: &PreviewHooks<S>,
 ) -> El {
-    let mono = TextStyle::new(11.5, 500.0).mono();
     let hc = props.is_high_contrast;
     let active = props.previews.active_session();
     let active_idx = props.previews.active_index();
     let active_id = active.map(|s| s.state.preview_id.as_str());
 
-    // 1. Tab header (38px, matching editor-tabs & terminal-tabs)
-    let mut tabs_row = row().center_y().gap(4.0);
+    // 1. Tab header (42px, matching editor-tabs & terminal-tabs)
+    let mut tabs_row = row().h_full().center_y().gap(2.0);
 
     for idx in props.previews.visible_session_indices() {
         let session = &props.previews.sessions()[idx];
@@ -519,29 +553,14 @@ pub fn web_preview_pane<S: 'static>(
             .help(tooltip)
             .checked(is_active)
             .focusable(true)
-            .h(26.0)
-            .max_w(190.0)
+            .h_full()
+            .max_w(168.0)
             .shrink_by(0.0)
             .pl(10.0)
-            .pr(6.0)
+            .pr(4.0)
             .center_y()
             .gap(6.0)
-            .radius(7.0)
             .cursor(Cursor::Pointer)
-            .fill(if is_active {
-                p.bg_raised
-            } else {
-                Color::TRANSPARENT
-            })
-            .hover(p.bg_hover)
-            .border(
-                1.0,
-                if is_active || hc {
-                    p.border
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
             .on_press(move |s: &mut S, tx: &mut Tx| on_activate(s, idx, tx))
             .on_middle_press(move |s: &mut S, tx: &mut Tx| on_mid_close(s, idx, tx))
             .on_secondary_press(move |s: &mut S, press, tx| {
@@ -571,13 +590,12 @@ pub fn web_preview_pane<S: 'static>(
         if is_tab_private {
             tab_el = tab_el.child(
                 el().key(format!("preview-tab-private-badge-{idx}"))
-                    .h(15.0)
+                    .h(16.0)
                     .px(5.0)
                     .shrink_by(0.0)
                     .center()
                     .radius(4.0)
-                    .fill(p.accent.alpha(0.16))
-                    .border(1.0, p.accent.alpha(0.45))
+                    .fill(p.accent.alpha(0.14))
                     .child(
                         text("Private")
                             .font(TextStyle::new(9.5, 600.0))
@@ -587,32 +605,65 @@ pub fn web_preview_pane<S: 'static>(
             );
         }
 
-        tabs_row = tabs_row.child(
-            tab_el
-                .child(
-                    text(label)
-                        .font(mono)
-                        .color(if is_active { p.text } else { p.text_dim })
-                        .min_w(0.0)
-                        .truncate()
-                        .a11y_hidden(),
-                )
-                .child(
-                    el().key(format!("preview-tab-close-{idx}"))
-                        .role("button")
-                        .label("Close preview")
-                        .help("Close tab")
-                        .focusable(true)
-                        .size(16.0, 16.0)
-                        .shrink_by(0.0)
-                        .center()
-                        .radius(4.0)
-                        .cursor(Cursor::Pointer)
-                        .hover(p.bg_hover)
-                        .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-                        .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
-                ),
+        let body = tab_el.child(
+            text(label)
+                .font(TextStyle::new(12.0, if is_active { 600.0 } else { 500.0 }))
+                .color(if is_active { p.text } else { p.text_dim })
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
         );
+        let close_btn = el()
+            .key(format!("preview-tab-close-{idx}"))
+            .role("button")
+            .label("Close preview")
+            .help("Close tab")
+            .focusable(true)
+            .size(18.0, 18.0)
+            .mr(4.0)
+            .shrink_by(0.0)
+            .center()
+            .radius(4.0)
+            .cursor(Cursor::Pointer)
+            .hover(p.bg_raised)
+            .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
+            .child(
+                text("×")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(if is_active {
+                        p.text_dim
+                    } else {
+                        p.text_dim.alpha(0.55)
+                    })
+                    .a11y_hidden(),
+            );
+        let wrap = row()
+            .key(format!("preview-tab-wrap-{idx}"))
+            .h_full()
+            .shrink_by(0.0)
+            .center_y()
+            .gap(1.0)
+            .fill(if is_active {
+                p.accent.alpha(0.04)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if is_active {
+                p.accent.alpha(0.04)
+            } else {
+                p.bg_hover.alpha(0.55)
+            })
+            .border_sides(
+                [0.0, 0.0, 2.0, 0.0],
+                if is_active {
+                    p.accent
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .child(body)
+            .child(close_btn);
+        tabs_row = tabs_row.child(wrap);
     }
 
     let on_new = hooks.on_new_tab.clone();
@@ -631,11 +682,13 @@ pub fn web_preview_pane<S: 'static>(
     let header = row()
         .key("preview-tabs")
         .w_full()
-        .h(38.0)
-        .px(10.0)
+        .h(42.0)
+        .pl(10.0)
+        .pr(8.0)
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
         .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(tabs_scroll)
         .child(push_btn(
             "preview-new-tab",
@@ -665,7 +718,7 @@ pub fn web_preview_pane<S: 'static>(
             on_min,
         ));
 
-    // 2. Navigation & inspector toolbar (36px, scrollable horizontally so buttons never clip)
+    // 2. Navigation & inspector bar (40px, single decluttered row + quiet overflow strip)
     let can_back = active.is_some_and(|s| s.state.can_go_back);
     let can_forward = active.is_some_and(|s| s.state.can_go_forward);
     let has_active = active.is_some();
@@ -673,9 +726,9 @@ pub fn web_preview_pane<S: 'static>(
     let is_inspect = active.is_some_and(|s| s.state.inspect);
     let is_private = active.is_some_and(|s| s.state.private);
     let error_count = active.map_or(0, |s| s.errors.len());
-    let viewport_text = active.map_or_else(
-        || "Desktop".to_string(),
-        |s| s.state.viewport.label().to_string(),
+    let viewport_label = format!(
+        "{} ▾",
+        active.map_or("Desktop", |s| s.state.viewport.label())
     );
     let is_https = active.is_some_and(|s| s.state.url.starts_with("https://"));
     let confirm_clear = active_id.is_some() && props.confirm_clear_site == active_id;
@@ -683,13 +736,13 @@ pub fn web_preview_pane<S: 'static>(
     let on_nav = hooks.on_navigate.clone();
     let on_focus_url = hooks.on_focus_pane.clone();
     let on_focus_url_edit = hooks.on_focus_pane.clone();
-    let on_focus_toolbar = hooks.on_focus_pane.clone();
 
     let url_box = row()
+        .key("preview-url")
         .grow(1.0)
         .min_w(80.0)
         .h(26.0)
-        .px(8.0)
+        .px(10.0)
         .center_y()
         .gap(6.0)
         .radius(6.0)
@@ -699,7 +752,7 @@ pub fn web_preview_pane<S: 'static>(
             if props.url_edit.focused {
                 p.accent
             } else {
-                p.border
+                p.border.alpha(0.55)
             },
         )
         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -728,21 +781,20 @@ pub fn web_preview_pane<S: 'static>(
                 .on_submit(move |s: &mut S, tx: &mut Tx| on_nav(s, tx)),
         );
 
-    let err_label = if error_count > 0 {
-        format!("! {error_count}")
+    let devtools_label = if error_count > 0 {
+        format!("DevTools {error_count}")
     } else {
-        "0 err".to_string()
+        "DevTools".to_string()
     };
 
     let toolbar = row()
         .key("preview-toolbar")
         .w_full()
-        .h(34.0)
-        .px(8.0)
+        .h(40.0)
+        .px(10.0)
         .center_y()
-        .gap(4.0)
-        .fill(p.bg)
-        .on_press(move |s: &mut S, tx: &mut Tx| on_focus_toolbar(s, tx))
+        .gap(6.0)
+        .fill(p.bg_panel)
         .child(push_btn(
             "preview-back",
             "←",
@@ -782,30 +834,10 @@ pub fn web_preview_pane<S: 'static>(
                 hooks.on_reload.clone(),
             )
         })
-        .child(url_box);
-
-    let actions_bar = row()
-        .key("preview-actions-bar")
-        .w_full()
-        .h(30.0)
-        .px(8.0)
-        .center_y()
-        .gap(4.0)
-        .fill(p.bg)
-        .scroll_x()
-        .scroll_x_wheel(true)
-        .child(push_btn(
-            "preview-viewport",
-            &viewport_text,
-            "Cycle viewport preset (Desktop / Tablet / Mobile)",
-            !has_active,
-            hc,
-            p,
-            hooks.on_cycle_viewport.clone(),
-        ))
+        .child(url_box)
         .child(toggle_btn(
             "preview-inspect",
-            "⌖",
+            "Inspect",
             "Toggle element inspector",
             if is_inspect {
                 "Stop inspecting (Esc)"
@@ -819,8 +851,24 @@ pub fn web_preview_pane<S: 'static>(
             hooks.on_toggle_inspect.clone(),
         ))
         .child(preview_btn(
+            "preview-viewport",
+            &viewport_label,
+            "Cycle viewport preset (Desktop / Tablet / Mobile)",
+            "Cycle viewport preset (Desktop / Tablet / Mobile)",
+            if active.is_some_and(|s| s.state.viewport != WebPreviewViewport::Desktop) {
+                BtnTone::Active
+            } else {
+                BtnTone::Neutral
+            },
+            None,
+            !has_active,
+            hc,
+            p,
+            hooks.on_cycle_viewport.clone(),
+        ))
+        .child(preview_btn(
             "preview-errors-toggle",
-            &err_label,
+            &devtools_label,
             "Toggle preview console and errors drawer",
             "Toggle Errors / Console / Network drawer",
             if error_count > 0 && !props.errors_open {
@@ -837,53 +885,15 @@ pub fn web_preview_pane<S: 'static>(
             hooks.on_toggle_errors.clone(),
         ))
         .child(toggle_btn(
-            "preview-private",
-            "Private",
-            if is_private {
-                "Private tab active (isolated cookies)"
-            } else {
-                "Switch tab to private session"
-            },
-            if is_private {
-                "Private tab active (isolated cookies) — click to use shared browser profile"
-            } else {
-                "Switch tab to private session (no shared cookies)"
-            },
-            is_private,
-            !has_active,
+            "preview-more-toggle",
+            "•••",
+            "More preview actions",
+            "More preview actions",
+            props.more_open,
+            false,
             hc,
             p,
-            hooks.on_toggle_private.clone(),
-        ))
-        .child(preview_btn(
-            "preview-clear-session",
-            if confirm_clear {
-                "Confirm clear"
-            } else {
-                "Clear site"
-            },
-            if is_private {
-                "Clear this private tab's cookies and storage"
-            } else {
-                "Clear cookies and storage for this site"
-            },
-            if confirm_clear {
-                "Click again to confirm clearing cookies and storage"
-            } else if is_private {
-                "Clear this private tab's cookies and storage"
-            } else {
-                "Clear cookies and storage for this site only"
-            },
-            if confirm_clear {
-                BtnTone::Danger
-            } else {
-                BtnTone::Neutral
-            },
-            None,
-            !has_active,
-            hc,
-            p,
-            hooks.on_clear_session.clone(),
+            hooks.on_toggle_more.clone(),
         ));
 
     let mut pane = col()
@@ -894,13 +904,87 @@ pub fn web_preview_pane<S: 'static>(
         .h_full()
         .fill(p.bg)
         .border(1.0, p.border)
-        .radius(10.0)
-        .clip_rounded(10.0)
+        .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
         .child(header)
-        .child(el().w_full().h(1.0).fill(p.border))
         .child(toolbar)
-        .child(actions_bar)
-        .child(el().w_full().h(1.0).fill(p.border));
+        .child(
+            el().key("preview-toolbar-div")
+                .w_full()
+                .h(1.0)
+                .fill(p.border.alpha(0.55)),
+        );
+
+    if props.more_open {
+        pane = pane
+            .child(
+                row()
+                    .key("preview-more-bar")
+                    .w_full()
+                    .px(12.0)
+                    .py(6.0)
+                    .center_y()
+                    .justify_end()
+                    .gap(6.0)
+                    .fill(p.bg_panel)
+                    .child(toggle_btn(
+                        "preview-private",
+                        "Private",
+                        if is_private {
+                            "Private tab active (isolated cookies)"
+                        } else {
+                            "Switch tab to private session"
+                        },
+                        if is_private {
+                            "Private tab active (isolated cookies) — click to use shared browser profile"
+                        } else {
+                            "Switch tab to private session (no shared cookies)"
+                        },
+                        is_private,
+                        !has_active,
+                        hc,
+                        p,
+                        hooks.on_toggle_private.clone(),
+                    ))
+                    .child(preview_btn(
+                        "preview-clear-site",
+                        if confirm_clear {
+                            "Confirm clear"
+                        } else {
+                            "Clear site data"
+                        },
+                        if is_private {
+                            "Clear this private tab's cookies and storage"
+                        } else {
+                            "Clear cookies and storage for this site"
+                        },
+                        if confirm_clear {
+                            "Click again to confirm clearing cookies and storage"
+                        } else if is_private {
+                            "Clear this private tab's cookies and storage"
+                        } else {
+                            "Clear cookies and storage for this site only"
+                        },
+                        if confirm_clear {
+                            BtnTone::Danger
+                        } else {
+                            BtnTone::Neutral
+                        },
+                        None,
+                        !has_active,
+                        hc,
+                        p,
+                        hooks.on_clear_session.clone(),
+                    )),
+            )
+            .child(
+                el().key("preview-more-div")
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.55)),
+            );
+    }
 
     // 3. Human handoff bar
     if let Some(session) = active
@@ -989,39 +1073,52 @@ pub fn web_preview_pane<S: 'static>(
         let on_copy_all = hooks.on_copy_all_logs.clone();
         let on_clear_errs = hooks.on_clear_errors.clone();
 
-        let drawer_header = row()
+        let drawer_tabs_bar = row()
             .w_full()
+            .h(36.0)
+            .px(12.0)
             .center_y()
-            .gap(4.0)
+            .gap(20.0)
+            .fill(p.bg_panel)
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
             .scroll_x()
             .scroll_x_wheel(true)
             .child(drawer_tab_btn(
                 "preview-drawer-tab-errors",
-                format!("Errors ({})", session.errors.len()),
+                "Errors",
+                session.errors.len(),
                 PreviewDrawerTab::Errors,
                 props.drawer_tab == PreviewDrawerTab::Errors,
-                hc,
+                true,
                 p,
                 on_sel_tab.clone(),
             ))
             .child(drawer_tab_btn(
                 "preview-drawer-tab-console",
-                format!("Console ({})", session.console_logs.len()),
+                "Console",
+                session.console_logs.len(),
                 PreviewDrawerTab::Console,
                 props.drawer_tab == PreviewDrawerTab::Console,
-                hc,
+                false,
                 p,
                 on_sel_tab.clone(),
             ))
             .child(drawer_tab_btn(
                 "preview-drawer-tab-network",
-                format!("Network ({})", session.network_logs.len()),
+                "Network",
+                session.network_logs.len(),
                 PreviewDrawerTab::Network,
                 props.drawer_tab == PreviewDrawerTab::Network,
-                hc,
+                false,
                 p,
                 on_sel_tab,
-            ))
+            ));
+
+        let drawer_filter_row = row()
+            .w_full()
+            .px(10.0)
+            .center_y()
+            .gap(6.0)
             .child(
                 text_input(props.drawer_filter, TextStyle::new(11.0, 400.0))
                     .key("preview-drawer-filter")
@@ -1030,9 +1127,9 @@ pub fn web_preview_pane<S: 'static>(
                     .align_y(Align::Center)
                     .grow(1.0)
                     .min_w(80.0)
-                    .h(22.0)
-                    .px(7.0)
-                    .radius(5.0)
+                    .h(26.0)
+                    .px(8.0)
+                    .radius(6.0)
                     .fill(p.bg)
                     .border(
                         1.0,
@@ -1182,14 +1279,20 @@ pub fn web_preview_pane<S: 'static>(
                 col()
                     .key("preview-errors-drawer")
                     .w_full()
-                    .padding(10.0)
+                    .pb(10.0)
                     .gap(8.0)
                     .fill(p.bg_panel)
-                    .child(drawer_header)
-                    .child(list)
-                    .child(footer),
+                    .child(drawer_tabs_bar)
+                    .child(drawer_filter_row)
+                    .child(el().w_full().px(10.0).child(list))
+                    .child(el().w_full().px(10.0).child(footer)),
             )
-            .child(el().w_full().h(1.0).fill(p.border));
+            .child(
+                el().key("preview-drawer-div")
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.55)),
+            );
     }
 
     // 5. Staged picked-element bar
@@ -1288,7 +1391,12 @@ pub fn web_preview_pane<S: 'static>(
                             )),
                     ),
             )
-            .child(el().w_full().h(1.0).fill(p.border));
+            .child(
+                el().key("preview-picked-div")
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.55)),
+            );
     }
 
     // 6. Live viewport surface or empty state (with on_layout_tx captured on stage even before open)

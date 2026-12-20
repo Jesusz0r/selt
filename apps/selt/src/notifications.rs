@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use rune::tok::TextStyle;
+use rune::tok::{TextStyle, radius};
 use rune::{Color, Cursor, El, Icon, Shadow, Tx, col, el, icon, row, text};
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::plan_board::PlanTaskState;
@@ -19,30 +19,6 @@ use crate::unsaved::GENERAL_WORKSPACE_KEY;
 const OS_NOTIFY_COOLDOWN: Duration = Duration::from_secs(15);
 const SOUND_EVENT_COOLDOWN: Duration = Duration::from_millis(1500);
 const MAX_STACKED_TOASTS: usize = 4;
-
-static TOAST_INFO_ICON: Icon = Icon {
-    name: "toast-info",
-    view: 24.0,
-    body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 11v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="8" r="0.9" fill="currentColor"/>"#,
-};
-
-static TOAST_SUCCESS_ICON: Icon = Icon {
-    name: "toast-success",
-    view: 24.0,
-    body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8.5 12.2l2.3 2.3 4.7-4.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
-static TOAST_WARNING_ICON: Icon = Icon {
-    name: "toast-warning",
-    view: 24.0,
-    body: r#"<path d="M10.4 4.8L3.4 17a1.8 1.8 0 0 0 1.6 2.7h14a1.8 1.8 0 0 0 1.6-2.7l-7-12.2a1.8 1.8 0 0 0-3.2 0z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 9.5v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="16.2" r="0.9" fill="currentColor"/>"#,
-};
-
-static TOAST_ERROR_ICON: Icon = Icon {
-    name: "toast-error",
-    view: 24.0,
-    body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 8.2v4.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="15.8" r="0.9" fill="currentColor"/>"#,
-};
 
 static TOAST_CLOSE_ICON: Icon = Icon {
     name: "toast-close",
@@ -859,44 +835,28 @@ impl AppState {
     }
 }
 
-fn toast_tone_visuals(tone: ToastTone, p: SeltPalette) -> (&'static Icon, Color, Color, Color) {
+fn toast_tone_colors(tone: ToastTone, p: SeltPalette) -> (Color, Color) {
     match tone {
-        // Quiet neutral mineral badge so informational notices stay distinct from amber warnings.
-        ToastTone::Info => (&TOAST_INFO_ICON, p.text_dim, p.bg_hover, p.border),
-        ToastTone::Success => (
-            &TOAST_SUCCESS_ICON,
-            p.green,
-            p.green.alpha(0.13),
-            p.green.alpha(0.28),
-        ),
-        ToastTone::Warning => (
-            &TOAST_WARNING_ICON,
-            p.yellow,
-            p.yellow.alpha(0.14),
-            p.yellow.alpha(0.30),
-        ),
-        ToastTone::Error => (
-            &TOAST_ERROR_ICON,
-            p.red,
-            p.red.alpha(0.14),
-            p.red.alpha(0.30),
-        ),
+        ToastTone::Info => (p.text_dim, p.border.alpha(0.55)),
+        ToastTone::Success => (p.green, p.green.alpha(0.35)),
+        ToastTone::Warning => (p.yellow, p.yellow.alpha(0.35)),
+        ToastTone::Error => (p.red, p.red.alpha(0.35)),
     }
 }
 
-fn toast_card_style(card: El, width: f32, p: SeltPalette, is_light: bool) -> El {
+fn toast_card_style(card: El, width: f32, tone: ToastTone, p: SeltPalette, is_light: bool) -> El {
+    let (_, border_color) = toast_tone_colors(tone, p);
     let (contact_alpha, ambient_alpha) = if is_light { (0.08, 0.14) } else { (0.28, 0.42) };
     card.w(width)
         .max_w(width)
         .min_w(0.0)
-        .clip_x()
         .hit()
         .preserve_focus_on_press(true)
-        .on_press(|_: &mut AppState| {})
-        .radius(10.0)
+        .radius(radius::MD)
         .continuous_corners()
-        .fill(p.bg_raised)
-        .border(1.0, p.border)
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, border_color)
         .box_shadow(Shadow {
             x: 0.0,
             y: 2.0,
@@ -915,16 +875,12 @@ fn toast_card_style(card: El, width: f32, p: SeltPalette, is_light: bool) -> El 
         })
 }
 
-fn toast_icon_badge(tone: ToastTone, p: SeltPalette) -> El {
-    let (ic, fg, bg, rim) = toast_tone_visuals(tone, p);
-    el().size(22.0, 22.0)
+fn toast_status_dot(tone: ToastTone, p: SeltPalette) -> El {
+    let (dot_color, _) = toast_tone_colors(tone, p);
+    el().size(6.0, 6.0)
         .shrink_by(0.0)
-        .center()
-        .radius(6.0)
-        .continuous_corners()
-        .fill(bg)
-        .border(1.0, rim)
-        .child(icon(ic, 13.0).color(fg).a11y_hidden())
+        .radius(999.0)
+        .fill(dot_color)
 }
 
 fn toast_close_button(
@@ -946,7 +902,7 @@ fn toast_close_button(
         .on_press(on_press)
         .child(
             icon(&TOAST_CLOSE_ICON, 12.0)
-                .color(p.text_dim)
+                .color(p.text_dim.alpha(0.75))
                 .a11y_hidden(),
         )
 }
@@ -963,115 +919,123 @@ pub(crate) fn notification_toast(
     let is_light = theme == ThemeId::Light;
     let tone = notice.tone;
     let title = notice.title;
-    let body_style = TextStyle::new(12.5, 400.0).lh(17.5);
+    let body_style = TextStyle::new(12.0, 400.0).lh(17.0);
     let card_tid = tid.clone();
 
-    let mut card = toast_card_style(
-        row()
-            .key("notification-toast")
-            .role("status")
-            .label(format!("{title} from {}", notice.terminal_id))
-            .pin(None, Some(50.0), Some(16.0), None),
-        width,
-        p,
-        is_light,
-    );
+    let mut content = col()
+        .key("toast-content")
+        .grow(1.0)
+        .shrink_by(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(7.0)
+                .child(toast_status_dot(tone, p))
+                .child(
+                    text(title)
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(p.text)
+                        .shrink_by(0.0),
+                )
+                .child(
+                    text(notice.terminal_id.clone())
+                        .font(TextStyle::new(10.5, 400.0).mono())
+                        .color(p.text_dim.alpha(0.75))
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(notice.summary.clone())
+                .key("toast-summary")
+                .font(body_style)
+                .color(p.text.alpha(0.88))
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere()
+                .max_lines(3),
+        );
     if is_preview_handoff {
-        card = card
+        content = content
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut AppState| {
                 s.focus_preview_handoff_by_id(&card_tid);
             });
     }
+
+    let card = toast_card_style(
+        col()
+            .key("notification-toast")
+            .role("status")
+            .label(format!("{title} from {}", notice.terminal_id))
+            .pin(None, Some(50.0), Some(16.0), None),
+        width,
+        tone,
+        p,
+        is_light,
+    );
+
     card.px(12.0)
         .py(11.0)
-        .items_start()
-        .gap(10.0)
-        .child(toast_icon_badge(tone, p).mt(1.0))
+        .gap(8.0)
         .child(
-            col()
-                .grow(1.0)
-                .shrink_by(1.0)
+            row()
+                .w_full()
                 .min_w(0.0)
-                .gap(4.0)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .center_y()
-                        .gap(6.0)
-                        .child(
-                            text(title)
-                                .font(TextStyle::new(12.5, 600.0))
-                                .color(p.text)
-                                .shrink_by(0.0),
-                        )
-                        .child(
-                            text(notice.terminal_id.clone())
-                                .font(TextStyle::new(10.5, 500.0).mono())
-                                .color(p.text_dim)
-                                .grow(1.0)
-                                .shrink_by(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(toast_close_button(
-                            "toast-dismiss",
-                            "Dismiss notification",
-                            p,
-                            |s: &mut AppState| s.toast_notice = None,
-                        )),
-                )
-                .child(
-                    text(notice.summary.clone())
-                        .key("toast-summary")
-                        .font(body_style)
-                        .color(p.text_dim)
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap_anywhere()
-                        .max_lines(3),
-                )
-                .child(
-                    row().w_full().pt(4.0).justify_end().child(
-                        el().key("toast-jump")
-                            .role("button")
-                            .label(if is_preview_handoff {
-                                "Jump to preview"
-                            } else {
-                                "Jump to terminal"
-                            })
-                            .focusable(true)
-                            .h(24.0)
-                            .px(10.0)
-                            .center()
-                            .radius(6.0)
-                            .continuous_corners()
-                            .cursor(Cursor::Pointer)
-                            .fill(p.bg_hover)
-                            .hover(p.selection)
-                            .border(1.0, p.border)
-                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                if is_preview_handoff {
-                                    s.focus_preview_handoff_by_id(&tid);
-                                    tx.focus("preview-canvas", false);
-                                } else {
-                                    s.focus_attention_terminal(&tid);
-                                    s.focus_terminal_if_visible(tx);
-                                }
-                            })
-                            .child(
-                                text(if is_preview_handoff {
-                                    "Open preview →"
-                                } else {
-                                    "Open terminal →"
-                                })
-                                .font(TextStyle::new(11.5, 500.0))
-                                .color(p.text)
-                                .a11y_hidden(),
-                            ),
+                .items_start()
+                .gap(8.0)
+                .child(content)
+                .child(toast_close_button(
+                    "toast-dismiss",
+                    "Dismiss notification",
+                    p,
+                    |s: &mut AppState| s.toast_notice = None,
+                )),
+        )
+        .child(
+            row().w_full().justify_end().child(
+                el().key("toast-jump")
+                    .role("button")
+                    .label(if is_preview_handoff {
+                        "Jump to preview"
+                    } else {
+                        "Jump to terminal"
+                    })
+                    .focusable(true)
+                    .h(24.0)
+                    .px(10.0)
+                    .center()
+                    .radius(6.0)
+                    .continuous_corners()
+                    .cursor(Cursor::Pointer)
+                    .fill(p.bg_raised)
+                    .hover(p.bg_hover)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        if is_preview_handoff {
+                            s.focus_preview_handoff_by_id(&tid);
+                            tx.focus("preview-canvas", false);
+                        } else {
+                            s.focus_attention_terminal(&tid);
+                            s.focus_terminal_if_visible(tx);
+                        }
+                    })
+                    .child(
+                        text(if is_preview_handoff {
+                            "Open preview →"
+                        } else {
+                            "Open terminal →"
+                        })
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(p.text)
+                        .a11y_hidden(),
                     ),
-                ),
+            ),
         )
 }
 
@@ -1081,7 +1045,7 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
     }
     let width = (state.window_span[0] - 32.0).clamp(220.0, 340.0);
     let is_light = state.prefs.theme == ThemeId::Light;
-    let body_style = TextStyle::new(12.5, 400.0).lh(17.5);
+    let body_style = TextStyle::new(12.0, 400.0).lh(17.0);
     let mut stack = col()
         .key("stacked-toasts")
         .w(width)
@@ -1091,15 +1055,28 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
     for toast in &state.stacked_toasts {
         let tid = toast.id;
         let is_handoff_toast = toast.preview_handoff_id.is_some();
-        let mut card = toast_card_style(
-            row().key(format!("stacked-toast-{tid}")).role("status"),
-            width,
-            p,
-            is_light,
-        );
+        let mut content = row()
+            .key(format!("stacked-toast-content-{tid}"))
+            .grow(1.0)
+            .shrink_by(1.0)
+            .min_w(0.0)
+            .items_start()
+            .gap(8.0)
+            .child(toast_status_dot(toast.tone, p).mt(6.0))
+            .child(
+                text(toast.message.clone())
+                    .key(format!("stacked-toast-text-{tid}"))
+                    .font(body_style)
+                    .color(p.text.alpha(0.92))
+                    .grow(1.0)
+                    .shrink_by(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere()
+                    .max_lines(3),
+            );
         if is_handoff_toast {
             let handoff_preview_id = toast.preview_handoff_id.clone();
-            card = card
+            content = content
                 .cursor(Cursor::Pointer)
                 .help("Click to open Web Preview tab awaiting handoff")
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
@@ -1112,23 +1089,19 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
                     tx.focus("preview-canvas", false);
                 });
         }
+        let card = toast_card_style(
+            row().key(format!("stacked-toast-{tid}")).role("status"),
+            width,
+            toast.tone,
+            p,
+            is_light,
+        );
         stack = stack.child(
             card.px(12.0)
                 .py(10.0)
                 .items_start()
-                .gap(10.0)
-                .child(toast_icon_badge(toast.tone, p).mt(1.0))
-                .child(
-                    text(toast.message.clone())
-                        .key(format!("stacked-toast-text-{tid}"))
-                        .font(body_style)
-                        .color(p.text)
-                        .grow(1.0)
-                        .shrink_by(1.0)
-                        .min_w(0.0)
-                        .wrap_anywhere()
-                        .max_lines(3),
-                )
+                .gap(8.0)
+                .child(content)
                 .child(toast_close_button(
                     format!("stacked-toast-dismiss-{tid}"),
                     "Dismiss notification",

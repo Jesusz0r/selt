@@ -664,6 +664,13 @@ pub(crate) fn explorer_root_context_menu(can_paste: bool, x: f32, y: f32) -> Con
     }
 }
 
+fn is_destructive_action(action: &ContextAction) -> bool {
+    matches!(
+        action,
+        ContextAction::ExplorerDelete { .. } | ContextAction::PreviewClearSiteData
+    )
+}
+
 pub(crate) fn context_menu_overlay(
     menu: &ContextMenuState,
     window_span: [f32; 2],
@@ -677,7 +684,7 @@ pub(crate) fn context_menu_overlay(
         .y
         .clamp(8.0, (window_span[1] - est_height - 8.0).max(8.0));
 
-    let label_style = TextStyle::new(12.0, 500.0);
+    let label_style = TextStyle::new(12.0, 400.0);
     let shortcut_style = TextStyle::new(10.5, 400.0).mono();
     let mut card = col()
         .key("context-menu")
@@ -688,14 +695,23 @@ pub(crate) fn context_menu_overlay(
         .padding(4.0)
         .gap(1.0)
         .radius(radius::MD)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
         .fill(p.bg_panel)
-        .border(1.0, p.border);
+        .border(1.0, p.border.alpha(0.7));
 
     for (idx, entry) in menu.items.iter().enumerate() {
         if entry.separator_before {
-            card = card.child(el().w_full().h(1.0).my(3.0).fill(p.border));
+            card = card.child(
+                el().key(format!("context-menu-sep-{idx}"))
+                    .w_full()
+                    .h(1.0)
+                    .my(3.0)
+                    .fill(p.border.alpha(0.45)),
+            );
         }
         let action = entry.action.clone();
+        let destructive = is_destructive_action(&action);
         let mut btn = row()
             .key(format!("context-menu-item-{idx}"))
             .role("menuitem")
@@ -710,24 +726,39 @@ pub(crate) fn context_menu_overlay(
             .radius(radius::SM)
             .fill(Color::TRANSPARENT);
         if !entry.disabled {
-            btn = btn.cursor(Cursor::Pointer).hover(p.bg_hover).on_press(
+            let hover_fill = if destructive {
+                p.red.alpha(0.12)
+            } else {
+                p.bg_hover
+            };
+            btn = btn.cursor(Cursor::Pointer).hover(hover_fill).on_press(
                 move |s: &mut AppState, tx: &mut Tx| {
                     s.context_menu = None;
                     execute_context_action(s, action.clone(), tx);
                 },
             );
         }
+        let label_color = if entry.disabled {
+            p.text_dim.alpha(0.55)
+        } else if destructive {
+            p.red
+        } else {
+            p.text
+        };
         btn = btn.child(
             text(entry.label.clone())
                 .font(label_style)
-                .color(if entry.disabled { p.text_dim } else { p.text })
+                .color(label_color)
+                .min_w(0.0)
+                .truncate()
                 .a11y_hidden(),
         );
         if let Some(sc) = entry.shortcut {
             btn = btn.child(
                 text(sc)
                     .font(shortcut_style)
-                    .color(p.text_dim)
+                    .color(p.text_dim.alpha(0.75))
+                    .shrink_by(0.0)
                     .a11y_hidden(),
             );
         }

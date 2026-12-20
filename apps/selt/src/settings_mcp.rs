@@ -42,14 +42,6 @@ fn small_badge(label: &str, accent: bool, p: SeltPalette) -> El {
         } else {
             p.bg_raised
         })
-        .border(
-            1.0,
-            if accent {
-                p.accent.alpha(0.35)
-            } else {
-                p.border
-            },
-        )
         .child(
             text(label.to_string())
                 .font(TextStyle::new(9.5, 600.0))
@@ -74,11 +66,11 @@ fn action_button(
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let enabled = !matches!(tone, BtnTone::Disabled);
-    let (fill, border, fg) = match tone {
-        BtnTone::Disabled => (p.bg_raised, p.border, p.text_dim),
-        BtnTone::Danger => (p.red.alpha(0.12), p.red, p.red),
-        BtnTone::Accent => (p.accent.alpha(0.14), p.accent, p.accent),
-        BtnTone::Neutral => (p.bg_raised, p.border, p.text),
+    let (fill, fg) = match tone {
+        BtnTone::Disabled => (p.bg_raised.alpha(0.55), p.text_dim.alpha(0.55)),
+        BtnTone::Danger => (p.red.alpha(0.12), p.red),
+        BtnTone::Accent => (p.accent.alpha(0.14), p.accent),
+        BtnTone::Neutral => (p.bg_raised, p.text),
     };
     let mut b = el()
         .key(key)
@@ -91,7 +83,6 @@ fn action_button(
         .center()
         .radius(radius::SM)
         .fill(fill)
-        .border(1.0, border)
         .child(
             text(label.to_string())
                 .font(type_::LABEL)
@@ -102,13 +93,77 @@ fn action_button(
         b = b
             .cursor(Cursor::Pointer)
             .hover(match tone {
-                BtnTone::Danger => p.red.alpha(0.22),
-                BtnTone::Accent => p.accent.alpha(0.22),
+                BtnTone::Danger => p.red.alpha(0.20),
+                BtnTone::Accent => p.accent.alpha(0.20),
                 _ => p.bg_hover,
             })
             .on_press(on_press);
     }
     b
+}
+
+fn mcp_subtab(
+    key: &'static str,
+    label: &'static str,
+    count: Option<usize>,
+    target: McpSubTab,
+    active: McpSubTab,
+    p: SeltPalette,
+) -> El {
+    let is_active = target == active;
+    let mut tab = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .checked(is_active)
+        .focusable(true)
+        .h_full()
+        .px(2.0)
+        .shrink_by(0.0)
+        .center_y()
+        .gap(6.0)
+        .cursor(Cursor::Pointer)
+        .border_sides(
+            [0.0, 0.0, 2.0, 0.0],
+            if is_active {
+                p.accent
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
+        .hover(if is_active {
+            rune::Color::TRANSPARENT
+        } else {
+            p.bg_hover.alpha(0.45)
+        })
+        .on_press(move |s: &mut AppState| s.set_mcp_sub_tab(target))
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, if is_active { 600.0 } else { 500.0 }))
+                .color(if is_active { p.text } else { p.text_dim })
+                .a11y_hidden(),
+        );
+    if let Some(n) = count {
+        tab = tab.child(
+            el().px(6.0)
+                .h(18.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(999.0)
+                .fill(if is_active {
+                    p.accent.alpha(0.14)
+                } else {
+                    p.bg_raised
+                })
+                .child(
+                    text(format!("{n}"))
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(if is_active { p.accent } else { p.text_dim })
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    tab
 }
 
 pub(crate) fn mcp_tab(state: &AppState, p: SeltPalette) -> El {
@@ -121,8 +176,9 @@ pub(crate) fn mcp_tab(state: &AppState, p: SeltPalette) -> El {
         format!("{enabled} / {MAX_MCP_SERVERS} active")
     };
 
-    let mut root = col().w_full().gap(12.0).child(
+    let mut root = col().key("settings-tab-body-mcp").w_full().gap(14.0).child(
         row()
+            .key("mcp-header")
             .w_full()
             .center_y()
             .justify_between()
@@ -134,43 +190,45 @@ pub(crate) fn mcp_tab(state: &AppState, p: SeltPalette) -> El {
             )))
             .child(
                 el().px(9.0)
-                    .h(24.0)
+                    .h(22.0)
                     .shrink_by(0.0)
                     .center()
                     .radius(999.0)
                     .fill(p.bg_raised)
-                    .border(1.0, p.border)
                     .child(text(badge_text).font(mono).color(p.accent)),
             ),
     );
 
     let subtabs = row()
+        .key("mcp-subtabs")
         .w_full()
-        .gap(6.0)
-        .pb(2.0)
-        .child(choice_pill(
-            "mcp-subtab-catalog".into(),
-            &format!("Catalog ({})", MCP_CATALOG.len()),
-            TextStyle::new(11.5, 500.0),
-            state.mcp_ui.sub_tab == McpSubTab::Catalog,
+        .h(36.0)
+        .gap(20.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .scroll_x()
+        .child(mcp_subtab(
+            "mcp-subtab-catalog",
+            "Catalog",
+            Some(MCP_CATALOG.len()),
+            McpSubTab::Catalog,
+            state.mcp_ui.sub_tab,
             p,
-            |s, _| s.set_mcp_sub_tab(McpSubTab::Catalog),
         ))
-        .child(choice_pill(
-            "mcp-subtab-installed".into(),
-            &format!("Installed ({total})"),
-            TextStyle::new(11.5, 500.0),
-            state.mcp_ui.sub_tab == McpSubTab::Installed,
+        .child(mcp_subtab(
+            "mcp-subtab-installed",
+            "Installed",
+            Some(total),
+            McpSubTab::Installed,
+            state.mcp_ui.sub_tab,
             p,
-            |s, _| s.set_mcp_sub_tab(McpSubTab::Installed),
         ))
-        .child(choice_pill(
-            "mcp-subtab-custom".into(),
+        .child(mcp_subtab(
+            "mcp-subtab-custom",
             "+ Custom",
-            TextStyle::new(11.5, 500.0),
-            state.mcp_ui.sub_tab == McpSubTab::Custom,
+            None,
+            McpSubTab::Custom,
+            state.mcp_ui.sub_tab,
             p,
-            |s, _| s.set_mcp_sub_tab(McpSubTab::Custom),
         ));
     root = root.child(subtabs);
 
@@ -252,18 +310,21 @@ fn catalog_card(
     }
 
     col()
+        .key(format!("mcp-catalog-card-{pid}"))
         .grow(1.0)
         .min_w(0.0)
-        .padding(11.0)
+        .padding(12.0)
         .gap(7.0)
         .radius(radius::MD)
-        .fill(p.bg)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
         .border(
             1.0,
             if is_installed {
                 p.accent.alpha(0.35)
             } else {
-                p.border
+                p.border.alpha(0.55)
             },
         )
         .child(
@@ -335,14 +396,15 @@ fn catalog_view(state: &AppState, p: SeltPalette) -> El {
     let active_cat = state.mcp_ui.catalog_category;
 
     let mut search_bar = row()
+        .key("mcp-catalog-search-bar")
         .w_full()
         .h(30.0)
-        .px(9.0)
+        .px(10.0)
         .center_y()
         .gap(6.0)
         .radius(radius::SM)
-        .fill(p.bg)
-        .border(1.0, p.border)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55))
         .child(
             text_input(&state.mcp_ui.catalog_search, TextStyle::new(11.5, 400.0))
                 .key("mcp-catalog-search")
@@ -409,7 +471,12 @@ fn catalog_view(state: &AppState, p: SeltPalette) -> El {
         .filter(|pr| preset_matches_query(pr, &query))
         .collect();
 
-    let mut body = col().w_full().gap(10.0).child(search_bar).child(cats);
+    let mut body = col()
+        .key("mcp-catalog-view")
+        .w_full()
+        .gap(10.0)
+        .child(search_bar)
+        .child(cats);
 
     if active_cat.is_some() || !query.is_empty() {
         body = body.child(
@@ -418,6 +485,7 @@ fn catalog_view(state: &AppState, p: SeltPalette) -> El {
                 filtered.len(),
                 MCP_CATALOG.len()
             ))
+            .key("mcp-catalog-count")
             .font(TextStyle::new(10.5, 400.0))
             .color(p.text_dim),
         );
@@ -426,13 +494,16 @@ fn catalog_view(state: &AppState, p: SeltPalette) -> El {
     if filtered.is_empty() {
         body = body.child(
             col()
+                .key("mcp-catalog-empty")
                 .w_full()
                 .padding(18.0)
                 .gap(8.0)
                 .items_center()
                 .radius(radius::MD)
-                .fill(p.bg)
-                .border(1.0, p.border)
+                .continuous_corners()
+                .clip_rounded(radius::MD)
+                .fill(p.bg_panel)
+                .border(1.0, p.border.alpha(0.55))
                 .child(
                     text("No built-in MCP servers match your filter.")
                         .font(TextStyle::new(12.0, 500.0))
@@ -464,9 +535,12 @@ fn catalog_view(state: &AppState, p: SeltPalette) -> El {
         );
     } else {
         let cols = if state.window_span[0] < 920.0 { 1 } else { 2 };
-        let mut grid = col().w_full().gap(8.0);
-        for chunk in filtered.chunks(cols) {
-            let mut r = row().w_full().gap(8.0);
+        let mut grid = col().key("mcp-catalog-grid").w_full().gap(8.0);
+        for (row_idx, chunk) in filtered.chunks(cols).enumerate() {
+            let mut r = row()
+                .key(format!("mcp-catalog-row-{row_idx}"))
+                .w_full()
+                .gap(8.0);
             for preset in chunk {
                 let installed_state = state
                     .mcp_ui
@@ -689,11 +763,13 @@ fn installed_server_card(srv: &McpInventoryEntry, state: &AppState, p: SeltPalet
     let mut card = col()
         .key(format!("mcp-server-{name}"))
         .w_full()
-        .padding(10.0)
+        .padding(12.0)
         .gap(8.0)
         .radius(radius::MD)
-        .fill(p.bg)
-        .border(1.0, p.border)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55))
         .child(
             row()
                 .w_full()
@@ -721,6 +797,7 @@ fn installed_server_card(srv: &McpInventoryEntry, state: &AppState, p: SeltPalet
         let hint = preset_token_hint(&name);
         card = card.child(
             row()
+                .key("mcp-token-editor")
                 .w_full()
                 .center_y()
                 .gap(6.0)
@@ -735,9 +812,9 @@ fn installed_server_card(srv: &McpInventoryEntry, state: &AppState, p: SeltPalet
                         .min_w(120.0)
                         .h(26.0)
                         .px(8.0)
-                        .radius(5.0)
-                        .fill(p.bg_raised)
-                        .border(1.0, p.border)
+                        .radius(radius::SM)
+                        .fill(p.bg)
+                        .border(1.0, p.border.alpha(0.55))
                         .color(p.text)
                         .placeholder(format!("Paste {hint}"), p.text_dim)
                         .on_secret_edit(|s: &mut AppState| &mut s.mcp_ui.token_input)
@@ -779,13 +856,16 @@ fn installed_server_card(srv: &McpInventoryEntry, state: &AppState, p: SeltPalet
 fn installed_view(state: &AppState, p: SeltPalette) -> El {
     if state.mcp_ui.servers.is_empty() {
         return col()
+            .key("mcp-installed-empty")
             .w_full()
-            .padding(22.0)
+            .padding(24.0)
             .gap(10.0)
             .items_center()
             .radius(radius::MD)
-            .fill(p.bg)
-            .border(1.0, p.border)
+            .continuous_corners()
+            .clip_rounded(radius::MD)
+            .fill(p.bg_panel)
+            .border(1.0, p.border.alpha(0.55))
             .child(
                 text("No MCP servers installed yet.")
                     .font(TextStyle::new(13.0, 600.0))
@@ -818,7 +898,7 @@ fn installed_view(state: &AppState, p: SeltPalette) -> El {
             );
     }
 
-    let mut root = col().w_full().gap(8.0);
+    let mut root = col().key("mcp-installed-view").w_full().gap(8.0);
     let q = state
         .mcp_ui
         .installed_search
@@ -827,14 +907,15 @@ fn installed_view(state: &AppState, p: SeltPalette) -> El {
         .to_ascii_lowercase();
     if state.mcp_ui.servers.len() > 4 || !q.is_empty() {
         let mut search_bar = row()
+            .key("mcp-installed-search-bar")
             .w_full()
             .h(28.0)
-            .px(8.0)
+            .px(10.0)
             .center_y()
             .gap(6.0)
             .radius(radius::SM)
-            .fill(p.bg)
-            .border(1.0, p.border)
+            .fill(p.bg_panel)
+            .border(1.0, p.border.alpha(0.55))
             .child(
                 text_input(&state.mcp_ui.installed_search, TextStyle::new(11.5, 400.0))
                     .key("mcp-installed-search")
@@ -886,13 +967,16 @@ fn installed_view(state: &AppState, p: SeltPalette) -> El {
     if filtered.is_empty() {
         root = root.child(
             col()
+                .key("mcp-installed-no-match")
                 .w_full()
                 .padding(18.0)
                 .gap(8.0)
                 .items_center()
                 .radius(radius::MD)
-                .fill(p.bg)
-                .border(1.0, p.border)
+                .continuous_corners()
+                .clip_rounded(radius::MD)
+                .fill(p.bg_panel)
+                .border(1.0, p.border.alpha(0.55))
                 .child(
                     text("No installed MCP servers match your filter.")
                         .font(TextStyle::new(12.0, 500.0))
@@ -967,10 +1051,10 @@ fn custom_view(state: &AppState, p: SeltPalette) -> El {
             .grow(1.0)
             .min_w(120.0)
             .h(28.0)
-            .px(8.0)
-            .radius(5.0)
-            .fill(p.bg_raised)
-            .border(1.0, p.border)
+            .px(10.0)
+            .radius(radius::SM)
+            .fill(p.bg)
+            .border(1.0, p.border.alpha(0.55))
             .color(p.text)
             .placeholder(extra_ph, p.text_dim)
             .on_edit(|s: &mut AppState| &mut s.mcp_ui.custom_args_input)
@@ -983,26 +1067,29 @@ fn custom_view(state: &AppState, p: SeltPalette) -> El {
             .grow(1.0)
             .min_w(120.0)
             .h(28.0)
-            .px(8.0)
-            .radius(5.0)
-            .fill(p.bg_raised)
-            .border(1.0, p.border)
+            .px(10.0)
+            .radius(radius::SM)
+            .fill(p.bg)
+            .border(1.0, p.border.alpha(0.55))
             .color(p.text)
             .placeholder(extra_ph, p.text_dim)
             .on_secret_edit(|s: &mut AppState| &mut s.mcp_ui.custom_token_input)
             .on_submit(|s: &mut AppState, _| s.add_custom_mcp_server())
     };
     col()
+        .key("mcp-custom-view")
         .w_full()
         .gap(10.0)
         .padding(14.0)
         .radius(radius::MD)
-        .fill(p.bg)
-        .border(1.0, p.border)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55))
         .child(group_label("ADD CUSTOM MCP SERVER", p))
         .child(
             text("Connect any remote Streamable HTTP endpoint or local stdio command.")
-                .font(TextStyle::new(11.0, 400.0))
+                .font(TextStyle::new(11.5, 400.0))
                 .color(p.text_dim),
         )
         .child(mode_row)
@@ -1014,10 +1101,10 @@ fn custom_view(state: &AppState, p: SeltPalette) -> El {
                 .align_y(Align::Center)
                 .w_full()
                 .h(28.0)
-                .px(8.0)
-                .radius(5.0)
-                .fill(p.bg_raised)
-                .border(1.0, p.border)
+                .px(10.0)
+                .radius(radius::SM)
+                .fill(p.bg)
+                .border(1.0, p.border.alpha(0.55))
                 .color(p.text)
                 .placeholder("Server name (e.g. my-api)", p.text_dim)
                 .on_edit(|s: &mut AppState| &mut s.mcp_ui.name_input)
@@ -1031,10 +1118,10 @@ fn custom_view(state: &AppState, p: SeltPalette) -> El {
                 .align_y(Align::Center)
                 .w_full()
                 .h(28.0)
-                .px(8.0)
-                .radius(5.0)
-                .fill(p.bg_raised)
-                .border(1.0, p.border)
+                .px(10.0)
+                .radius(radius::SM)
+                .fill(p.bg)
+                .border(1.0, p.border.alpha(0.55))
                 .color(p.text)
                 .placeholder(target_ph, p.text_dim)
                 .on_edit(|s: &mut AppState| &mut s.mcp_ui.target_input)

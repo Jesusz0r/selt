@@ -3,8 +3,10 @@
 
 use std::time::Instant;
 
-use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Align, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use rune::tok::{TextStyle, radius};
+use rune::{
+    Align, Color, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input,
+};
 use selt_runtime::scheduler::{
     NewScheduledTask, ScheduledTask, ScheduledTaskStore, ScheduledTaskUpdate, TaskSchedule,
     add_days, epoch_ms_to_local, format_relative_time, format_task_schedule, local_to_epoch_ms,
@@ -13,7 +15,9 @@ use selt_runtime::scheduler::{
 
 use crate::app::{ActivePane, AppState, RightPane};
 use crate::notifications::ToastTone;
-use crate::review_panel::{ButtonStyle, action_pill, action_pill_sized, panel_close_btn};
+use crate::review_panel::{
+    ButtonStyle, action_pill, action_pill_sized, empty_card, hairline_container, panel_close_btn,
+};
 use crate::schedules_runner::{now_epoch_ms, validate_schedule_model};
 use crate::theme::SeltPalette;
 
@@ -37,9 +41,20 @@ impl ScheduleFormKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ScheduleStatusFilter {
+    #[default]
+    All,
+    Active,
+    Missed,
+    Paused,
+}
+
 pub(crate) struct SchedulesUiState {
     pub(crate) store: ScheduledTaskStore,
     pub(crate) show_all_projects: bool,
+    pub(crate) status_filter: ScheduleStatusFilter,
+    pub(crate) confirm_delete_id: Option<String>,
     pub(crate) form_open: bool,
     pub(crate) editing_id: Option<String>,
     pub(crate) kind: ScheduleFormKind,
@@ -62,6 +77,8 @@ impl Default for SchedulesUiState {
         Self {
             store: ScheduledTaskStore::in_memory(),
             show_all_projects: false,
+            status_filter: ScheduleStatusFilter::All,
+            confirm_delete_id: None,
             form_open: false,
             editing_id: None,
             kind: ScheduleFormKind::Once,
@@ -421,6 +438,9 @@ impl AppState {
     }
 
     pub(crate) fn delete_scheduled_task(&mut self, id: &str) {
+        if self.schedules_ui.confirm_delete_id.as_deref() == Some(id) {
+            self.schedules_ui.confirm_delete_id = None;
+        }
         if self.schedules_ui.editing_id.as_deref() == Some(id) {
             self.cancel_schedule_form();
         }
@@ -428,6 +448,14 @@ impl AppState {
             && let Err(err) = self.schedules_ui.store.save()
         {
             self.push_toast(ToastTone::Error, err);
+        }
+    }
+
+    pub(crate) fn request_or_confirm_delete_scheduled_task(&mut self, id: &str) {
+        if self.schedules_ui.confirm_delete_id.as_deref() == Some(id) {
+            self.delete_scheduled_task(id);
+        } else {
+            self.schedules_ui.confirm_delete_id = Some(id.to_string());
         }
     }
 }
@@ -444,26 +472,77 @@ fn chip_btn(
         .label(label)
         .checked(active)
         .focusable(true)
-        .h(22.0)
-        .px(8.0)
+        .h(24.0)
+        .px(10.0)
         .w_fit()
         .shrink_by(0.0)
         .center()
-        .radius(5.0)
+        .radius(6.0)
         .cursor(Cursor::Pointer)
         .fill(if active {
-            p.accent.alpha(0.18)
+            p.accent.alpha(0.14)
         } else {
             p.bg_raised
         })
         .hover(p.bg_hover)
-        .border(1.0, if active { p.accent } else { p.border })
         .on_press(move |s: &mut AppState| on_press(s))
         .child(
             text(label)
-                .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
+                .font(TextStyle::new(12.0, if active { 500.0 } else { 400.0 }))
                 .color(if active { p.accent } else { p.text_dim })
                 .a11y_hidden(),
+        )
+}
+
+fn scope_underline_tab(
+    key: &'static str,
+    label: &'static str,
+    count: usize,
+    active: bool,
+    p: SeltPalette,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("tab")
+        .label(format!("{label} ({count})"))
+        .focusable(true)
+        .h(36.0)
+        .shrink_by(0.0)
+        .center_y()
+        .gap(6.0)
+        .cursor(Cursor::Pointer)
+        .border_sides(
+            [0.0, 0.0, 2.0, 0.0],
+            if active { p.accent } else { Color::TRANSPARENT },
+        )
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, if active { 600.0 } else { 500.0 }))
+                .color(if active { p.text } else { p.text_dim })
+                .a11y_hidden(),
+        )
+        .child(
+            el().px(6.0)
+                .py(1.0)
+                .radius(999.0)
+                .shrink_by(0.0)
+                .fill(if active {
+                    p.accent.alpha(0.16)
+                } else {
+                    p.bg_raised
+                })
+                .child(
+                    text(count.to_string())
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(if active {
+                            p.accent
+                        } else {
+                            p.text_dim.alpha(0.65)
+                        })
+                        .a11y_hidden(),
+                ),
         )
 }
 
@@ -483,45 +562,192 @@ fn project_label_for_key(state: &AppState, key: &str) -> String {
         })
 }
 
-pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
-    let mono = TextStyle::new(11.5, 400.0).mono();
-    let now = now_epoch_ms();
-    let local_now = epoch_ms_to_local(now).format_datetime();
-    let active_project = state.active_project_key();
-    let active_count = state.schedules_ui.store.active_count();
-    let missed_count = state.schedules_ui.store.missed_count();
-    let global_enabled = state.schedules_ui.store.global_enabled;
-
-    let global_label = if global_enabled {
-        format!("Active ({active_count})")
-    } else {
-        "Paused (all)".to_string()
-    };
-    let global_dot = if global_enabled { p.green } else { p.yellow };
-
-    let header = row()
-        .key("schedules-header")
-        .w_full()
-        .h(38.0)
+fn status_filter_chip(
+    key: &'static str,
+    label: &'static str,
+    count: usize,
+    dot_color: Option<Color>,
+    active: bool,
+    p: SeltPalette,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let mut chip = row()
+        .key(key)
+        .role("button")
+        .label(format!("{label} ({count})"))
+        .checked(active)
+        .focusable(true)
+        .h(24.0)
         .px(10.0)
+        .w_fit()
+        .shrink_by(0.0)
         .center_y()
         .gap(6.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .fill(if active {
+            p.bg_raised
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.bg_hover)
+        .on_press(on_press);
+    if let Some(color) = dot_color {
+        chip = chip.child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(color)
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        );
+    }
+    chip.child(
+        text(label)
+            .font(TextStyle::new(12.0, 500.0))
+            .color(if active { p.text } else { p.text_dim })
+            .a11y_hidden(),
+    )
+    .child(
+        text(count.to_string())
+            .font(TextStyle::new(11.0, 400.0).mono())
+            .color(p.text_dim.alpha(0.65))
+            .a11y_hidden(),
+    )
+}
+
+fn task_matches_filter(
+    task: &ScheduledTask,
+    filter: ScheduleStatusFilter,
+    global_enabled: bool,
+) -> bool {
+    match filter {
+        ScheduleStatusFilter::All => true,
+        ScheduleStatusFilter::Active => task.enabled && !task.completed && global_enabled,
+        ScheduleStatusFilter::Missed => task.missed_at_ms.is_some(),
+        ScheduleStatusFilter::Paused => !task.enabled || (!task.completed && !global_enabled),
+    }
+}
+
+pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
+    let mono = TextStyle::new(12.0, 400.0).mono();
+    let now = now_epoch_ms();
+    let active_project = state.active_project_key();
+    let active_count = state.schedules_ui.store.active_count();
+    let global_enabled = state.schedules_ui.store.global_enabled;
+    let project_count = state
+        .schedules_ui
+        .store
+        .tasks()
+        .iter()
+        .filter(|t| t.project_key == active_project)
+        .count();
+    let all_count = state.schedules_ui.store.tasks().len();
+
+    let scope_tasks: Vec<&ScheduledTask> = state
+        .schedules_ui
+        .store
+        .tasks()
+        .iter()
+        .filter(|t| state.schedules_ui.show_all_projects || t.project_key == active_project)
+        .collect();
+    let scope_all_count = scope_tasks.len();
+    let scope_active_count = scope_tasks
+        .iter()
+        .filter(|t| task_matches_filter(t, ScheduleStatusFilter::Active, global_enabled))
+        .count();
+    let scope_missed_count = scope_tasks
+        .iter()
+        .filter(|t| task_matches_filter(t, ScheduleStatusFilter::Missed, global_enabled))
+        .count();
+    let scope_paused_count = scope_tasks
+        .iter()
+        .filter(|t| task_matches_filter(t, ScheduleStatusFilter::Paused, global_enabled))
+        .count();
+
+    let subtitle = if active_count == 0 {
+        "Ready".to_string()
+    } else {
+        format!("{active_count} active")
+    };
+
+    let show_global_toggle = !(all_count == 0 && global_enabled);
+    let global_label = if global_enabled { "Active" } else { "Paused" };
+    let global_dot = if global_enabled { p.green } else { p.yellow };
+
+    let form_is_new = state.schedules_ui.form_open && state.schedules_ui.editing_id.is_none();
+    let mut header = row()
+        .key("schedules-header")
+        .w_full()
+        .h(42.0)
+        .px(16.0)
+        .center_y()
+        .gap(10.0)
         .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(
-            text("Scheduled Tasks")
-                .font(TextStyle::new(12.5, 600.0))
+            text("Schedules")
+                .font(TextStyle::new(13.0, 600.0))
                 .color(p.text)
                 .shrink_by(0.0),
         )
-        .child(spacer())
+        .child(
+            text("·")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(p.text_dim.alpha(0.55))
+                .shrink_by(0.0),
+        )
+        .child(
+            text(subtitle)
+                .key("schedules-header-subtitle")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(p.text_dim)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(spacer());
+
+    if show_global_toggle {
+        header = header.child(
+            row()
+                .key("schedules-global-toggle")
+                .role("button")
+                .label(global_label)
+                .focusable(true)
+                .h(24.0)
+                .px(10.0)
+                .w_fit()
+                .shrink_by(0.0)
+                .center_y()
+                .gap(6.0)
+                .radius(999.0)
+                .cursor(Cursor::Pointer)
+                .fill(global_dot.alpha(0.12))
+                .hover(p.bg_hover)
+                .on_press(|s: &mut AppState| s.toggle_all_schedules_enabled())
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(global_dot)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(global_label)
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(global_dot)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    header = header
         .child(action_pill(
             "schedules-new-btn",
-            if state.schedules_ui.form_open && state.schedules_ui.editing_id.is_none() {
-                "Close Form"
+            if form_is_new { "Close Form" } else { "+ New" },
+            if form_is_new {
+                ButtonStyle::Secondary
             } else {
-                "+ New"
+                ButtonStyle::Primary
             },
-            ButtonStyle::Primary,
             p,
             |s| {
                 if s.schedules_ui.form_open && s.schedules_ui.editing_id.is_none() {
@@ -541,82 +767,45 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
             },
         ));
 
-    let global_toggle = row()
-        .key("schedules-global-toggle")
-        .role("button")
-        .label(global_label.clone())
-        .focusable(true)
-        .h(24.0)
-        .px(9.0)
-        .w_fit()
-        .shrink_by(0.0)
-        .center_y()
-        .gap(6.0)
-        .radius(6.0)
-        .cursor(Cursor::Pointer)
-        .fill(p.bg_raised)
-        .hover(p.bg_hover)
-        .border(
-            1.0,
-            if global_enabled {
-                p.border
-            } else {
-                p.yellow.alpha(0.65)
-            },
-        )
-        .on_press(|s: &mut AppState| s.toggle_all_schedules_enabled())
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(global_dot)
-                .a11y_hidden(),
-        )
-        .child(
-            text(global_label)
-                .font(TextStyle::new(11.5, 500.0))
-                .color(if global_enabled { p.text_dim } else { p.yellow })
-                .a11y_hidden(),
-        );
-
     let filter_bar = row()
         .key("schedules-filter-bar")
         .w_full()
-        .min_w(0.0)
-        .clip_x()
-        .h(34.0)
-        .px(space::S2)
+        .h(36.0)
+        .px(16.0)
         .center_y()
-        .gap(6.0)
+        .gap(20.0)
         .fill(p.bg_panel)
-        .child(global_toggle)
-        .child(chip_btn(
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .scroll_x()
+        .child(scope_underline_tab(
             "schedules-scope-project",
             "This project",
+            project_count,
             !state.schedules_ui.show_all_projects,
             p,
-            |s| s.schedules_ui.show_all_projects = false,
+            |s| {
+                s.schedules_ui.show_all_projects = false;
+                s.schedules_ui.confirm_delete_id = None;
+            },
         ))
-        .child(chip_btn(
+        .child(scope_underline_tab(
             "schedules-scope-all",
             "All projects",
+            all_count,
             state.schedules_ui.show_all_projects,
             p,
-            |s| s.schedules_ui.show_all_projects = true,
-        ))
-        .child(spacer())
-        .child(
-            text(format!("Local {local_now}"))
-                .font(TextStyle::new(10.5, 400.0).mono())
-                .color(p.text_dim)
-                .shrink_by(0.0),
-        );
+            |s| {
+                s.schedules_ui.show_all_projects = true;
+                s.schedules_ui.confirm_delete_id = None;
+            },
+        ));
 
     let mut body = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .padding(space::S3)
-        .gap(10.0)
+        .padding(16.0)
+        .gap(12.0)
         .scroll(ScrollSpec::default());
 
     // Load error banner (refusing to overwrite corrupted schedules.json)
@@ -627,15 +816,16 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                 .w_full()
                 .min_w(0.0)
                 .clip_x()
-                .padding(space::S2)
+                .px(14.0)
+                .py(12.0)
                 .gap(4.0)
-                .radius(8.0)
+                .radius(radius::MD)
                 .continuous_corners()
                 .fill(p.red.alpha(0.08))
-                .border(1.0, p.red.alpha(0.28))
+                .border(1.0, p.red.alpha(0.35))
                 .child(
                     text("Schedules file could not be loaded (saves paused to prevent data loss)")
-                        .font(TextStyle::new(11.5, 600.0))
+                        .font(TextStyle::new(12.0, 600.0))
                         .color(p.red)
                         .w_full()
                         .min_w(0.0)
@@ -660,17 +850,18 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                 .w_full()
                 .min_w(0.0)
                 .clip_x()
-                .padding(space::S2)
-                .items_start()
+                .px(14.0)
+                .py(12.0)
+                .center_y()
                 .justify_between()
-                .gap(8.0)
-                .radius(8.0)
+                .gap(10.0)
+                .radius(radius::MD)
                 .continuous_corners()
                 .fill(p.yellow.alpha(0.08))
-                .border(1.0, p.yellow.alpha(0.28))
+                .border(1.0, p.yellow.alpha(0.35))
                 .child(
                     text("Scheduler paused — automatic runs are suspended for all tasks. You can still use Run now.")
-                        .font(TextStyle::new(11.5, 500.0))
+                        .font(TextStyle::new(12.0, 400.0))
                         .color(p.yellow)
                         .grow(1.0)
                         .shrink_by(1.0)
@@ -687,109 +878,108 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
         );
     }
 
-    // Missed tasks banner (surfaced immediately on reopen)
-    if missed_count > 0 {
-        let mut missed_box = col()
-            .key("schedules-missed-banner")
-            .w_full()
-            .min_w(0.0)
-            .clip_x()
-            .padding(space::S2)
-            .gap(6.0)
-            .radius(8.0)
-            .continuous_corners()
-            .fill(p.yellow.alpha(0.08))
-            .border(1.0, p.yellow.alpha(0.28))
-            .child(
-                text(format!("Missed while Selt was closed ({missed_count})"))
-                    .font(TextStyle::new(11.5, 600.0))
-                    .color(p.yellow)
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap_anywhere(),
-            );
-        for (idx, task) in state
-            .schedules_ui
-            .store
-            .tasks()
-            .iter()
-            .filter(|t| t.missed_at_ms.is_some())
-            .enumerate()
-        {
-            let id_run = task.id.clone();
-            let id_dismiss = task.id.clone();
-            let missed_when = task
-                .missed_at_ms
-                .map(|ms| epoch_ms_to_local(ms).format_datetime())
-                .unwrap_or_default();
-            missed_box = missed_box.child(
-                row()
-                    .key(format!("schedules-missed-row-{idx}"))
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .child(
-                        text(format!("{} ({missed_when})", task.title))
-                            .font(mono)
-                            .color(p.text)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(action_pill(
-                        format!("schedules-missed-run-{idx}"),
-                        "Run now",
-                        ButtonStyle::Tinted(p.accent),
-                        p,
-                        move |s| {
-                            if let Err(err) = s.run_scheduled_task_now(&id_run, false) {
-                                s.push_toast(ToastTone::Error, err);
-                            }
-                        },
-                    ))
-                    .child(action_pill(
-                        format!("schedules-missed-dismiss-{idx}"),
-                        "Dismiss",
-                        ButtonStyle::Ghost,
-                        p,
-                        move |s| s.dismiss_missed_scheduled_task(&id_dismiss),
-                    )),
-            );
-        }
-        body = body.child(missed_box);
-    }
-
     // Create / Edit form
     if state.schedules_ui.form_open {
         body = body.child(schedule_form_card(state, p));
     }
 
+    // Status filter chips (replaces duplicate missed banner)
+    if !scope_tasks.is_empty() {
+        let filter = state.schedules_ui.status_filter;
+        body = body.child(
+            row()
+                .key("schedules-status-filters")
+                .w_full()
+                .center_y()
+                .gap(4.0)
+                .scroll_x()
+                .child(status_filter_chip(
+                    "schedules-filter-all",
+                    "All",
+                    scope_all_count,
+                    None,
+                    filter == ScheduleStatusFilter::All,
+                    p,
+                    |s| {
+                        s.schedules_ui.status_filter = ScheduleStatusFilter::All;
+                        s.schedules_ui.confirm_delete_id = None;
+                    },
+                ))
+                .child(status_filter_chip(
+                    "schedules-filter-active",
+                    "Active",
+                    scope_active_count,
+                    None,
+                    filter == ScheduleStatusFilter::Active,
+                    p,
+                    |s| {
+                        s.schedules_ui.status_filter = ScheduleStatusFilter::Active;
+                        s.schedules_ui.confirm_delete_id = None;
+                    },
+                ))
+                .child(status_filter_chip(
+                    "schedules-filter-missed",
+                    "Missed",
+                    scope_missed_count,
+                    (scope_missed_count > 0).then_some(p.yellow),
+                    filter == ScheduleStatusFilter::Missed,
+                    p,
+                    |s| {
+                        s.schedules_ui.status_filter = ScheduleStatusFilter::Missed;
+                        s.schedules_ui.confirm_delete_id = None;
+                    },
+                ))
+                .child(status_filter_chip(
+                    "schedules-filter-paused",
+                    "Paused",
+                    scope_paused_count,
+                    None,
+                    filter == ScheduleStatusFilter::Paused,
+                    p,
+                    |s| {
+                        s.schedules_ui.status_filter = ScheduleStatusFilter::Paused;
+                        s.schedules_ui.confirm_delete_id = None;
+                    },
+                )),
+        );
+    }
+
     // Task list
-    let visible_tasks: Vec<&ScheduledTask> = state
-        .schedules_ui
-        .store
-        .tasks()
-        .iter()
-        .filter(|t| state.schedules_ui.show_all_projects || t.project_key == active_project)
+    let visible_tasks: Vec<&ScheduledTask> = scope_tasks
+        .into_iter()
+        .filter(|t| task_matches_filter(t, state.schedules_ui.status_filter, global_enabled))
         .collect();
 
     if visible_tasks.is_empty() {
+        let (title, desc) = if scope_all_count == 0 {
+            (
+                "No scheduled tasks",
+                if state.schedules_ui.show_all_projects {
+                    "Create one with + New or use /schedule inside any agent terminal."
+                } else {
+                    "Create one with + New, switch to All projects, or use /schedule."
+                },
+            )
+        } else {
+            (
+                "No matching tasks",
+                "Try another status filter to see your scheduled tasks.",
+            )
+        };
         body = body.child(
-            text(if state.schedules_ui.show_all_projects {
-                "No scheduled tasks yet. Create one above or ask the agent with /schedule."
-            } else {
-                "No scheduled tasks for this project. Create one above, switch to All projects, or use /schedule in chat."
-            })
-            .font(type_::BODY)
-            .color(p.text_dim)
-            .w_full()
-            .min_w(0.0)
-            .wrap_anywhere(),
+            el().key("schedules-empty")
+                .w_full()
+                .child(empty_card(title, desc, p)),
         );
     } else {
+        let mut list = hairline_container(p).key("schedules-list");
         for (idx, task) in visible_tasks.iter().enumerate() {
-            body = body.child(schedule_task_card(state, task, idx, now, p));
+            if idx > 0 {
+                list = list.child(el().w_full().h(1.0).fill(p.border.alpha(0.45)));
+            }
+            list = list.child(schedule_task_card(state, task, idx, now, p));
         }
+        body = body.child(list);
     }
 
     col()
@@ -799,12 +989,12 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)
         .child(header)
-        .child(el().w_full().h(1.0).fill(p.border))
         .child(filter_bar)
-        .child(el().w_full().h(1.0).fill(p.border))
         .child(body)
 }
 
@@ -861,18 +1051,20 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
     let mut form = col()
         .key("schedules-form")
         .w_full()
-        .padding(space::S3)
-        .gap(8.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
         .radius(radius::MD)
+        .continuous_corners()
         .fill(p.bg_panel)
-        .border(1.0, p.border)
+        .border(1.0, p.border.alpha(0.55))
         .child(
             text(if is_edit {
                 "Edit scheduled task"
             } else {
                 "New scheduled task"
             })
-            .font(TextStyle::new(12.0, 600.0))
+            .font(TextStyle::new(12.5, 600.0))
             .color(p.text),
         )
         .child(
@@ -1156,6 +1348,7 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn task_status_summary(
     task: &ScheduledTask,
     global_enabled: bool,
@@ -1187,25 +1380,36 @@ fn schedule_task_card(
     now_ms: u64,
     p: SeltPalette,
 ) -> El {
-    let mono = TextStyle::new(11.0, 400.0).mono();
     let global_enabled = state.schedules_ui.store.global_enabled;
+    let is_missed = task.missed_at_ms.is_some();
     let actively_scheduled = task.enabled && !task.completed && global_enabled;
-    let dot_color =
-        if task.missed_at_ms.is_some() || (task.enabled && !task.completed && !global_enabled) {
-            p.yellow
-        } else if actively_scheduled {
-            p.green
-        } else {
-            p.text_dim
-        };
+    let dot_color = if is_missed || (task.enabled && !task.completed && !global_enabled) {
+        p.yellow
+    } else if actively_scheduled {
+        p.green
+    } else {
+        p.text_dim
+    };
 
     let sched_badge = format_task_schedule(&task.schedule);
     let mut meta = Vec::new();
-    if let Some(status) = task_status_summary(task, global_enabled, now_ms) {
-        meta.push(status);
+    if let Some(missed_ms) = task.missed_at_ms {
+        meta.push(format!(
+            "missed {}",
+            format_relative_time(missed_ms, now_ms)
+        ));
+    } else if task.completed {
+        meta.push("completed".to_string());
+    } else if !task.enabled {
+        meta.push("paused".to_string());
+    } else if !global_enabled {
+        meta.push("paused (scheduler)".to_string());
+    } else if let Some(next_ms) = task.next_run_at_ms {
+        meta.push(format_relative_time(next_ms, now_ms));
     }
     if task.run_count > 0 {
-        meta.push(format!("{} run(s)", task.run_count));
+        let noun = if task.run_count == 1 { "run" } else { "runs" };
+        meta.push(format!("{} {noun}", task.run_count));
     }
     if let Some(m) = &task.model {
         meta.push(m.clone());
@@ -1215,19 +1419,30 @@ fn schedule_task_card(
     }
 
     let id_run = task.id.clone();
+    let id_dismiss = task.id.clone();
     let id_toggle = task.id.clone();
     let id_edit = task.id.clone();
     let id_del = task.id.clone();
+    let delete_armed = state.schedules_ui.confirm_delete_id.as_deref() == Some(task.id.as_str());
     let open_tid = task
         .last_run_terminal_id
         .clone()
         .filter(|tid| state.terminals.tabs.iter().any(|t| &t.id == tid));
 
-    let mut actions = row()
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .child(action_pill(
+    let mut actions = row().shrink_by(0.0).center_y().gap(4.0);
+    if let Some(tid) = open_tid {
+        actions = actions.child(action_pill(
+            format!("schedules-open-run-{idx}"),
+            "Open run",
+            ButtonStyle::Tinted(p.accent),
+            p,
+            move |s| {
+                s.focus_attention_terminal(&tid);
+                s.pending_focus_terminal = true;
+            },
+        ));
+    } else {
+        actions = actions.child(action_pill(
             format!("schedules-run-{idx}"),
             "Run now",
             ButtonStyle::Secondary,
@@ -1237,7 +1452,18 @@ fn schedule_task_card(
                     s.push_toast(ToastTone::Error, err);
                 }
             },
-        ))
+        ));
+    }
+    if is_missed {
+        actions = actions.child(action_pill(
+            format!("schedules-missed-dismiss-{idx}"),
+            "Dismiss",
+            ButtonStyle::Ghost,
+            p,
+            move |s| s.dismiss_missed_scheduled_task(&id_dismiss),
+        ));
+    }
+    actions = actions
         .child(action_pill(
             format!("schedules-toggle-{idx}"),
             if task.enabled { "Pause" } else { "Resume" },
@@ -1251,28 +1477,18 @@ fn schedule_task_card(
             ButtonStyle::Ghost,
             p,
             move |s| s.edit_scheduled_task(&id_edit),
-        ));
-
-    if let Some(tid) = open_tid {
-        actions = actions.child(action_pill(
-            format!("schedules-open-run-{idx}"),
-            "Open run",
-            ButtonStyle::Tinted(p.accent),
-            p,
-            move |s| {
-                s.focus_attention_terminal(&tid);
-                s.pending_focus_terminal = true;
+        ))
+        .child(action_pill(
+            format!("schedules-delete-{idx}"),
+            if delete_armed { "Confirm" } else { "×" },
+            if delete_armed {
+                ButtonStyle::Tinted(p.red)
+            } else {
+                ButtonStyle::Ghost
             },
+            p,
+            move |s| s.request_or_confirm_delete_scheduled_task(&id_del),
         ));
-    }
-
-    actions = actions.child(spacer()).child(action_pill(
-        format!("schedules-delete-{idx}"),
-        "Delete",
-        ButtonStyle::Tinted(p.red),
-        p,
-        move |s| s.delete_scheduled_task(&id_del),
-    ));
 
     let prompt_preview = task
         .prompt
@@ -1282,51 +1498,32 @@ fn schedule_task_card(
         .collect::<Vec<_>>()
         .join(" ");
 
-    col()
-        .key(format!("schedules-card-{idx}"))
-        .w_full()
-        .padding(space::S2)
-        .gap(6.0)
-        .radius(radius::MD)
-        .fill(p.bg_panel)
-        .border(
-            1.0,
-            if task.missed_at_ms.is_some() {
-                p.yellow.alpha(0.5)
-            } else {
-                p.border
-            },
-        )
+    let mut main = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
         .child(
             row()
                 .w_full()
                 .center_y()
-                .gap(6.0)
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(dot_color)
-                        .shrink_by(0.0),
-                )
+                .gap(8.0)
                 .child(
                     text(task.title.clone())
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(if actively_scheduled {
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(if actively_scheduled || is_missed {
                             p.text
                         } else {
                             p.text_dim
                         })
-                        .grow(1.0)
                         .min_w(0.0)
                         .truncate(),
                 )
                 .child(
-                    el().px(6.0)
+                    el().px(7.0)
                         .h(18.0)
                         .center()
                         .radius(999.0)
                         .fill(p.bg_raised)
-                        .border(1.0, p.border)
                         .shrink_by(0.0)
                         .child(
                             text(sched_badge)
@@ -1337,16 +1534,44 @@ fn schedule_task_card(
         )
         .child(
             text(prompt_preview)
-                .font(type_::BODY)
+                .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_dim)
+                .min_w(0.0)
                 .truncate(),
-        )
-        .child(
+        );
+
+    if !meta.is_empty() {
+        main = main.child(
             text(meta.join(" · "))
                 .key(format!("schedules-card-meta-{idx}"))
-                .font(mono)
-                .color(p.text_dim)
+                .font(TextStyle::new(11.0, 400.0).mono())
+                .color(p.text_dim.alpha(0.65))
+                .min_w(0.0)
                 .truncate(),
+        );
+    }
+
+    row()
+        .key(format!("schedules-card-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .items_start()
+        .gap(12.0)
+        .fill(if is_missed {
+            p.yellow.alpha(0.04)
+        } else {
+            p.bg_panel
+        })
+        .hover(p.bg_hover.alpha(0.55))
+        .child(
+            el().mt(6.0)
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(dot_color)
+                .shrink_by(0.0),
         )
+        .child(main)
         .child(actions)
 }

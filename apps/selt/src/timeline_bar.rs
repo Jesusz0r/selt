@@ -148,7 +148,7 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
         return None;
     }
 
-    let mono = TextStyle::new(11.0, 500.0).mono();
+    let mono = TextStyle::new(12.0, 400.0).mono();
     let selected_seq = state
         .timeline_ui
         .selected_seq
@@ -169,7 +169,7 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
             "Replay timeline"
         })
         .focusable(true)
-        .size(20.0, 20.0)
+        .size(24.0, 24.0)
         .shrink_by(0.0)
         .center()
         .radius(6.0)
@@ -192,7 +192,7 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
                 .a11y_hidden(),
         );
 
-    let mut dots = row().center_y().gap(5.0);
+    let mut dots = row().center_y().gap(6.0);
     for ev in &events {
         let seq = ev.seq;
         let is_sel = selected_seq == Some(seq);
@@ -246,12 +246,12 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
     let mut bar = row()
         .key("timeline-strip")
         .w_full()
-        .h(32.0)
-        .px(10.0)
+        .px(12.0)
+        .py(8.0)
         .center_y()
-        .gap(8.0)
-        .fill(p.bg_panel)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .gap(10.0)
+        .fill(p.bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))
         .child(play_btn)
         .child(dots_scroll);
 
@@ -261,7 +261,7 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
                 .font(mono)
                 .color(p.text_dim)
                 .truncate()
-                .max_w(180.0),
+                .max_w(220.0),
         );
     }
     let edit_count = events
@@ -275,8 +275,8 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
     };
     bar = bar.child(
         text(counts_label)
-            .font(mono)
-            .color(p.text_dim)
+            .font(TextStyle::new(11.0, 400.0).mono())
+            .color(p.text_dim.alpha(0.65))
             .shrink_by(0.0),
     );
     if mod_count > 0 {
@@ -287,28 +287,24 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
                 .role("button")
                 .label(format!("Review {mod_count} modified file(s)"))
                 .focusable(true)
-                .h(22.0)
-                .px(9.0)
+                .h(24.0)
+                .px(8.0)
                 .w_fit()
                 .shrink_by(0.0)
                 .center()
                 .radius(6.0)
                 .cursor(Cursor::Pointer)
-                .fill(if active_review { p.accent } else { p.bg_raised })
-                .border(1.0, if active_review { p.accent } else { p.border })
-                .hover(if active_review {
-                    p.accent.alpha(0.86)
+                .fill(if active_review {
+                    p.accent.alpha(0.14)
                 } else {
-                    p.bg_hover
+                    Color::TRANSPARENT
                 })
+                .hover(p.bg_hover)
                 .on_press(|s: &mut AppState| s.open_review_for_active_terminal())
                 .child(
-                    text(format!("Review ({mod_count})"))
-                        .font(TextStyle::new(
-                            11.5,
-                            if active_review { 600.0 } else { 500.0 },
-                        ))
-                        .color(if active_review { p.on_accent } else { p.text })
+                    text(format!("Review {mod_count} ↗"))
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(if active_review { p.accent } else { p.text_dim })
                         .a11y_hidden(),
                 ),
         );

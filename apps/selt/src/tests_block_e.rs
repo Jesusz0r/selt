@@ -245,32 +245,35 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
     assert!(rt.presented("timeline-strip").is_some());
     assert_eq!(rt.state.activity_ui.tab, ActivityTab::Timeline);
 
-    // Switch to Files tab -> lists modified file + Accept all + 2-click Clear.
+    // Switch to Files tab -> read-only list of modified files + link to Review.
     rt.click("activity-tab-files");
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.activity_ui.tab, ActivityTab::Files);
     assert!(rt.presented("activity-files-pane").is_some());
     assert!(rt.presented("activity-file-0").is_some());
-    assert!(rt.presented("activity-files-accept-all").is_some());
-    assert!(rt.presented("activity-files-clear").is_some());
+    assert!(rt.presented("activity-files-open").is_some());
+    assert!(rt.find("activity-files-accept-all").is_none());
+    assert!(rt.find("activity-files-clear").is_none());
 
-    // Clicking file opens Change Review directly on that file.
+    // Clicking file opens Change Review directly on that file, where bulk actions live.
     rt.click("activity-file-0");
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("review-pane").is_some());
+    assert!(rt.presented("review-accept-all").is_some());
+    assert!(rt.presented("review-revert-all").is_some());
     assert_eq!(
         rt.state.review_ui.active_path.as_deref(),
         Some("src/lib.rs")
     );
 
     // First click on Revert all arms confirmation without reverting.
-    rt.click("activity-files-clear");
+    rt.click("review-revert-all");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.activity_ui.confirm_clear_files);
     assert_eq!(rt.state.timeline.modified_count(&tid), 1);
 
     // Second click reverts modified files back to baseline on disk.
-    rt.click("activity-files-clear");
+    rt.click("review-revert-all");
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.activity_ui.confirm_clear_files);
     assert_eq!(rt.state.timeline.modified_count(&tid), 0);

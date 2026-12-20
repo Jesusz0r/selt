@@ -1446,6 +1446,10 @@ fn preview_toolbar_private_toggle_is_per_tab_and_leaves_prefs_unchanged() {
             .private
     );
 
+    if rt.find("preview-private").is_none() {
+        rt.click("preview-more-toggle");
+        rt.frame(1.0 / 60.0);
+    }
     rt.click("preview-private");
     rt.frame(1.0 / 60.0);
     assert!(
@@ -1471,6 +1475,10 @@ fn preview_toolbar_private_toggle_is_per_tab_and_leaves_prefs_unchanged() {
     );
     assert_eq!(rt.state.prefs, prefs_before);
 
+    if rt.find("preview-private").is_none() {
+        rt.click("preview-more-toggle");
+        rt.frame(1.0 / 60.0);
+    }
     rt.click("preview-private");
     rt.frame(1.0 / 60.0);
     assert!(

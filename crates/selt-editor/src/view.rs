@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::tok::{TextStyle, space, type_};
+use rune::tok::{TextStyle, radius, space, type_};
 use rune::{
     Align, Color, Cursor, El, Icon, Key, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el,
     icon, row, spacer, text, text_input,
@@ -68,8 +68,9 @@ fn toolbar_button_ex<S: 'static>(
         .role("button")
         .label(a11y_label)
         .checked(active)
-        .h(24.0)
+        .h(26.0)
         .px(space::S2)
+        .shrink_by(0.0)
         .center()
         .radius(6.0)
         .fill(if active {
@@ -77,7 +78,6 @@ fn toolbar_button_ex<S: 'static>(
         } else {
             Color::TRANSPARENT
         })
-        .border(1.0, if active { p.accent } else { Color::TRANSPARENT })
         .child(
             text(display)
                 .font(type_::LABEL)
@@ -101,8 +101,7 @@ fn toolbar_button_ex<S: 'static>(
 }
 
 fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<S>) -> El {
-    let mono = TextStyle::new(11.5, 500.0).mono();
-    let mut tabs_row = row().center_y().gap(4.0);
+    let mut tabs_row = row().h_full().center_y().gap(2.0);
 
     let tab_count = state.tabs.len();
     for (idx, tab) in state.tabs.iter().enumerate() {
@@ -113,36 +112,24 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
         let on_pin = hooks.on_pin_tab.clone();
         let on_tab_menu = hooks.on_tab_context_menu.clone();
         let label_text = tab.title.clone();
+        let wrap_key = format!("editor-tab-wrap-{idx}");
         let close_key = format!("editor-tab-close-{idx}");
         let tab_key = format!("editor-tab-{idx}");
 
+        let title_style = TextStyle::new(12.0, if is_active { 600.0 } else { 500.0 });
         let on_activate_press = hooks.on_activate_tab.clone();
-        let mut pill = row()
+        let mut body = row()
             .key(tab_key)
             .role("tab")
             .label(tab.rel_path.clone())
+            .checked(is_active)
             .focusable(true)
-            .h(26.0)
+            .h_full()
             .pl(10.0)
-            .pr(6.0)
+            .pr(4.0)
             .center_y()
             .gap(6.0)
-            .radius(7.0)
             .cursor(Cursor::Pointer)
-            .fill(if is_active {
-                p.bg_raised
-            } else {
-                Color::TRANSPARENT
-            })
-            .hover(p.bg_hover)
-            .border(
-                1.0,
-                if is_active {
-                    p.border
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
             .on_press(move |s: &mut S, tx: &mut Tx| on_activate_press(s, idx, tx))
             .on_drag(move |s: &mut S, drag, tx| {
                 if drag.phase != Phase::Up || drag.cancelled() {
@@ -176,32 +163,75 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
             )
             .child(
                 text(label_text)
-                    .font(if tab.is_preview { mono.italic() } else { mono })
+                    .font(if tab.is_preview {
+                        title_style.italic()
+                    } else {
+                        title_style
+                    })
+                    .max_w(140.0)
+                    .truncate()
                     .color(if is_active { p.text } else { p.text_dim })
                     .a11y_hidden(),
             );
         if tab.dirty {
-            pill = pill.child(
+            body = body.child(
                 text("M")
                     .font(TextStyle::new(10.5, 600.0).mono())
                     .color(p.accent)
+                    .shrink_by(0.0)
                     .a11y_hidden(),
             );
         }
-        let pill = pill.child(
-            el().key(close_key)
-                .role("button")
-                .label(format!("Close {}", tab.title))
-                .focusable(true)
-                .size(16.0, 16.0)
-                .center()
-                .radius(4.0)
-                .cursor(Cursor::Pointer)
-                .hover(p.bg_hover)
-                .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-                .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
-        );
-        tabs_row = tabs_row.child(pill);
+        let close_btn = el()
+            .key(close_key)
+            .role("button")
+            .label(format!("Close {}", tab.title))
+            .focusable(true)
+            .size(18.0, 18.0)
+            .mr(4.0)
+            .shrink_by(0.0)
+            .center()
+            .radius(4.0)
+            .cursor(Cursor::Pointer)
+            .hover(p.bg_raised)
+            .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
+            .child(
+                text("×")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(if is_active {
+                        p.text_dim
+                    } else {
+                        p.text_dim.alpha(0.55)
+                    })
+                    .a11y_hidden(),
+            );
+        let wrap = row()
+            .key(wrap_key)
+            .h_full()
+            .shrink_by(0.0)
+            .center_y()
+            .gap(1.0)
+            .fill(if is_active {
+                p.accent.alpha(0.04)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if is_active {
+                p.accent.alpha(0.04)
+            } else {
+                p.bg_hover.alpha(0.55)
+            })
+            .border_sides(
+                [0.0, 0.0, 2.0, 0.0],
+                if is_active {
+                    p.accent
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .child(body)
+            .child(close_btn);
+        tabs_row = tabs_row.child(wrap);
     }
 
     let mut actions = row().center_y().gap(4.0);
@@ -267,12 +297,13 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
                 .role("button")
                 .label("Open Web Preview")
                 .focusable(true)
-                .size(24.0, 24.0)
+                .size(26.0, 26.0)
+                .shrink_by(0.0)
                 .center()
                 .radius(6.0)
                 .cursor(Cursor::Pointer)
                 .fill(Color::TRANSPARENT)
-                .hover(p.bg_raised)
+                .hover(p.bg_hover)
                 .on_press(move |s: &mut S, tx: &mut Tx| on_open_preview(s, tx))
                 .child(icon(&BROWSER_ICON, 14.0).color(p.text_dim).a11y_hidden()),
         )
@@ -298,12 +329,13 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
     row()
         .key("editor-tabs")
         .w_full()
-        .h(38.0)
-        .px(space::S2)
+        .h(42.0)
+        .pl(10.0)
+        .pr(8.0)
         .center_y()
-        .gap(space::S2)
+        .gap(6.0)
         .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(tabs_scroll)
         .child(actions)
 }
@@ -350,7 +382,7 @@ fn diagnostics_strip(tab: &EditorTab, p: SeltPalette) -> Option<El> {
             .center_y()
             .gap(space::S2)
             .fill(p.bg_panel)
-            .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))
             .child(text(summary).font(mono).color(ink).truncate()),
     )
 }
@@ -374,9 +406,8 @@ fn empty_editor(p: SeltPalette) -> El {
                     .h(20.0)
                     .center()
                     .radius(5.0)
-                    .fill(p.bg_panel)
-                    .border(1.0, p.border)
-                    .child(text(key).font(mono).color(p.text)),
+                    .fill(p.bg_raised)
+                    .child(text(key).font(mono).color(p.text_dim)),
             )
             .child(text(label).font(type_::LABEL).color(p.text_dim))
     };
@@ -546,7 +577,7 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
         .center_y()
         .gap(6.0)
         .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(
             text_input(&state.find_input, mono)
                 .key("editor-find-input")
@@ -640,7 +671,7 @@ fn image_body<S: 'static>(
         .center_y()
         .gap(space::S2)
         .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(
             text(format!("{} · {:.0}%", tab.rel_path, zoom * 100.0))
                 .font(type_::LABEL)
@@ -773,7 +804,7 @@ fn pdf_body<S: 'static>(
         .center_y()
         .gap(space::S2)
         .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(text(status_text).font(type_::LABEL).color(p.text_dim))
         .child(spacer())
         .child(toolbar_button_ex(
@@ -910,8 +941,9 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
-        .radius(10.0)
-        .clip_rounded(10.0)
+        .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)
         .child(tab_bar(state, p, hooks));

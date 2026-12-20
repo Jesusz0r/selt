@@ -734,6 +734,10 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
             s.active_pane = ActivePane::Preview;
             s.preview_errors_open = !s.preview_errors_open;
         }),
+        on_toggle_more: Rc::new(|s, _| {
+            s.active_pane = ActivePane::Preview;
+            s.preview_more_open = !s.preview_more_open;
+        }),
         on_clear_session: Rc::new(|s, _| {
             s.active_pane = ActivePane::Preview;
             if s.guard_preview_busy() {

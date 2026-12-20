@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::notifications::{AttentionEntry, AttentionKind};
 use crate::theme::SeltPalette;
-use rune::tok::{TextStyle, type_};
+use rune::tok::{TextStyle, radius, type_};
 use rune::{
     ChromeInsets, Color, Cursor, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text,
 };
@@ -82,7 +82,6 @@ fn icon_btn<S: 'static>(
             Color::TRANSPARENT
         })
         .hover(p.bg_raised)
-        .border(1.0, if active { p.border } else { Color::TRANSPARENT })
         .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
         .child(
             text(glyph)
@@ -124,7 +123,6 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .cursor(Cursor::Pointer)
         .fill(p.bg_panel)
         .hover(p.bg_raised)
-        .border(1.0, p.border)
         .on_press(move |s: &mut S, tx: &mut Tx| on_open_switcher(s, tx))
         .child(
             text("›")
@@ -147,7 +145,6 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .center()
                 .radius(999.0)
                 .fill(p.bg_raised)
-                .border(1.0, p.border)
                 .a11y_hidden()
                 .child(text(tag.to_string()).font(mono).color(p.text_dim)),
         );
@@ -188,7 +185,7 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .cursor(Cursor::Pointer)
         .fill(p.bg_panel)
         .hover(p.bg_raised)
-        .border(1.0, p.border)
+        .border(1.0, p.border.alpha(0.55))
         .on_press(move |s: &mut S, tx: &mut Tx| on_open_palette(s, tx))
         .child(
             text("⌕")
@@ -210,7 +207,6 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
                 .center()
                 .radius(5.0)
                 .fill(p.bg_raised)
-                .border(1.0, p.border)
                 .child(
                     text(props.omnibar_shortcut.clone())
                         .font(mono)
@@ -244,20 +240,18 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
         .radius(999.0)
         .no_window_drag()
         .cursor(Cursor::Pointer)
-        .fill(if props.attention_open {
+        .fill(if has_attention {
+            p.yellow.alpha(0.14)
+        } else if props.attention_open {
             p.bg_raised
         } else {
             p.bg_panel
         })
-        .hover(p.bg_raised)
-        .border(
-            1.0,
-            if has_attention || props.attention_open {
-                p.yellow
-            } else {
-                p.border
-            },
-        )
+        .hover(if has_attention {
+            p.yellow.alpha(0.22)
+        } else {
+            p.bg_raised
+        })
         .on_press(move |s: &mut S, tx: &mut Tx| on_toggle_att(s, tx))
         .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
         .child(
@@ -305,14 +299,6 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
             Color::TRANSPARENT
         })
         .hover(p.bg_raised)
-        .border(
-            1.0,
-            if props.show_schedules {
-                p.border
-            } else {
-                Color::TRANSPARENT
-            },
-        )
         .on_press(move |s: &mut S, tx: &mut Tx| on_toggle_schedules(s, tx))
         .child(
             icon(&CLOCK_ICON, 15.0)
@@ -371,16 +357,6 @@ pub fn topbar<S: 'static>(props: TopbarProps<'_>, p: SeltPalette, hooks: &Topbar
             Color::TRANSPARENT
         })
         .hover(p.bg_raised)
-        .border(
-            1.0,
-            if props.show_preview {
-                p.border
-            } else if preview_handoff_pending {
-                p.yellow.alpha(0.6)
-            } else {
-                Color::TRANSPARENT
-            },
-        )
         .on_press(move |s: &mut S, tx: &mut Tx| on_toggle_preview(s, tx))
         .child(
             icon(&BROWSER_ICON, 15.0)
@@ -455,19 +431,28 @@ pub fn topbar_popovers<S: 'static>(
     }
     let on_close = hooks.on_close_popovers.clone();
 
-    let mut list = col()
-        .w_full()
-        .gap(8.0)
-        .max_h(340.0)
-        .scroll(ScrollSpec::default());
+    let mut list = col().w_full().max_h(340.0).scroll(ScrollSpec::default());
     if props.attention_items.is_empty() {
         list = list.child(
-            text("All clear — no blocked sessions, approvals, handoffs, failed runs, or missed schedules.")
-                .font(type_::BODY)
-                .color(p.text_dim),
+            el().w_full().px(14.0).py(16.0).child(
+                text("All clear — no blocked sessions, approvals, handoffs, failed runs, or missed schedules.")
+                    .font(type_::BODY)
+                    .color(p.text_dim),
+            ),
         );
     } else {
+        let mut group = col()
+            .w_full()
+            .min_w(0.0)
+            .radius(radius::MD)
+            .continuous_corners()
+            .clip_rounded(radius::MD)
+            .fill(p.bg)
+            .border(1.0, p.border.alpha(0.55));
         for (idx, item) in props.attention_items.iter().enumerate() {
+            if idx > 0 {
+                group = group.child(el().w_full().h(1.0).fill(p.border.alpha(0.45)));
+            }
             let entry = item.clone();
             let on_focus = hooks.on_focus_attention_item.clone();
             let header_line = if item.terminal_id.is_empty() {
@@ -483,26 +468,33 @@ pub fn topbar_popovers<S: 'static>(
             } else {
                 format!("Focus {}: {}", item.terminal_id, item.summary)
             };
-            list = list.child(
+            group = group.child(
                 col()
                     .key(format!("attention-item-{idx}"))
                     .role("button")
                     .label(a11y_label)
                     .focusable(true)
                     .w_full()
-                    .padding(8.0)
-                    .gap(4.0)
-                    .radius(8.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(5.0)
                     .cursor(Cursor::Pointer)
-                    .fill(p.bg_raised)
+                    .fill(p.yellow.alpha(0.04))
                     .hover(p.bg_hover)
-                    .border(1.0, p.border)
                     .on_press(move |s: &mut S, tx: &mut Tx| on_focus(s, entry.clone(), tx))
                     .child(
-                        text(header_line)
-                            .font(TextStyle::new(11.0, 600.0).mono())
-                            .color(p.yellow)
-                            .a11y_hidden(),
+                        el().w_fit()
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(p.yellow.alpha(0.14))
+                            .a11y_hidden()
+                            .child(
+                                text(header_line)
+                                    .font(TextStyle::new(10.5, 600.0).mono())
+                                    .color(p.yellow)
+                                    .truncate(),
+                            ),
                     )
                     .child(
                         text(item.summary.clone())
@@ -512,35 +504,55 @@ pub fn topbar_popovers<S: 'static>(
                     ),
             );
         }
+        list = list.child(el().w_full().padding(10.0).child(group));
     }
+    let count_label = if props.attention_count == 1 {
+        "1 item".to_string()
+    } else {
+        format!("{} items", props.attention_count)
+    };
     let card = col()
         .key("attention-popover")
         .role("dialog")
         .label("Attention")
         .w(340.0)
-        .padding(12.0)
-        .gap(10.0)
-        .radius(12.0)
+        .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
         .fill(p.bg_panel)
-        .border(1.0, p.border)
+        .border(1.0, p.border.alpha(0.55))
         .child(
             row()
                 .w_full()
+                .h(42.0)
+                .px(14.0)
                 .center_y()
                 .justify_between()
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.45))
                 .child(
                     text("Attention")
-                        .font(TextStyle::new(12.5, 600.0))
+                        .font(TextStyle::new(13.0, 600.0))
                         .color(p.text),
                 )
                 .child(
-                    text(format!("{} items", props.attention_count))
-                        .font(TextStyle::new(10.5, 500.0).mono())
-                        .color(if props.attention_count > 0 {
-                            p.yellow
+                    el().h(20.0)
+                        .px(8.0)
+                        .center()
+                        .radius(999.0)
+                        .fill(if props.attention_count > 0 {
+                            p.yellow.alpha(0.14)
                         } else {
-                            p.text_dim
-                        }),
+                            p.bg_raised
+                        })
+                        .child(
+                            text(count_label)
+                                .font(TextStyle::new(11.0, 500.0).mono())
+                                .color(if props.attention_count > 0 {
+                                    p.yellow
+                                } else {
+                                    p.text_dim
+                                }),
+                        ),
                 ),
         )
         .child(list);

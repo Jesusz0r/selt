@@ -180,7 +180,7 @@ impl AppState {
 
         if self.is_collab_paused(&source_project) {
             let _ = pending.reply_tx.send(CliControlResponse::err(
-                "Agent collaboration is paused for this project. Resume collaboration in the Plan Board or Activity pane to re-enable peer messaging.",
+                "Agent collaboration is paused for this project. Resume collaboration in the Plan Board to re-enable peer messaging.",
             ));
             return;
         }

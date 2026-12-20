@@ -153,7 +153,6 @@ fn kbd_chip(key_label: &str, p: SeltPalette) -> El {
         .center()
         .radius(4.0)
         .fill(p.bg_raised)
-        .border(1.0, p.border)
         .child(
             text(key_label)
                 .font(TextStyle::new(10.5, 500.0).mono())
@@ -188,9 +187,9 @@ fn empty_action_btn<S: 'static>(
         .px(14.0)
         .center()
         .radius(7.0)
+        .cursor(Cursor::Pointer)
         .fill(if primary { p.accent } else { p.bg_raised })
         .hover(if primary { p.accent } else { p.bg_hover })
-        .border(1.0, if primary { p.accent } else { p.border })
         .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
         .child(
             text(label)
@@ -317,8 +316,7 @@ fn tab_shell_badge(kind: &TerminalTabKind) -> Option<String> {
 }
 
 fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHooks<S>) -> El {
-    let mono = TextStyle::new(11.5, 500.0).mono();
-    let mut list = row().center_y().gap(4.0);
+    let mut list = row().key("terminal-tab-list").h_full().center_y().gap(2.0);
 
     let visible = mgr.visible_tab_indices();
     let tab_count = visible.len();
@@ -335,37 +333,143 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         let visible_map = visible.clone();
         let is_renaming = mgr.tab_rename.target_tab_id.as_deref() == Some(tab.id.as_str());
 
-        let mut tab_el = row()
-            .key(format!("terminal-tab-{vis_idx}"))
-            .role(if is_renaming { "group" } else { "button" })
-            .label(format!("Terminal {}", tab.title))
-            .checked(is_active)
-            .focusable(!is_renaming)
-            .h(26.0)
-            .pl(10.0)
-            .pr(6.0)
+        let mut wrap = row()
+            .key(format!("terminal-tab-wrap-{vis_idx}"))
+            .h_full()
+            .shrink_by(0.0)
             .center_y()
-            .gap(6.0)
-            .radius(7.0)
+            .gap(2.0)
             .fill(if is_active || is_renaming {
-                p.bg_raised
+                p.accent.alpha(0.04)
             } else {
                 Color::TRANSPARENT
             })
-            .hover(p.bg_hover)
-            .border(
-                1.0,
-                if is_renaming {
+            .border_sides(
+                [0.0, 0.0, 2.0, 0.0],
+                if is_active || is_renaming {
                     p.accent
-                } else if is_active {
-                    p.border
                 } else {
                     Color::TRANSPARENT
                 },
             );
-        if !is_renaming {
+        if !(is_active || is_renaming) {
+            wrap = wrap.hover(p.bg_hover.alpha(0.55));
+        }
+
+        let dot = el()
+            .key(format!("terminal-tab-dot-{vis_idx}"))
+            .size(6.0, 6.0)
+            .radius(3.0)
+            .shrink_by(0.0)
+            .fill(dot_color)
+            .a11y_hidden();
+
+        let shell_badge = tab_shell_badge(&tab.kind).map(|badge| {
+            el().key(format!("terminal-tab-shell-{vis_idx}"))
+                .h(16.0)
+                .px(5.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(4.0)
+                .fill(p.bg_raised)
+                .a11y_hidden()
+                .child(
+                    text(badge)
+                        .font(TextStyle::new(9.5, 600.0).mono())
+                        .color(p.text_dim)
+                        .a11y_hidden(),
+                )
+        });
+
+        if is_renaming {
+            let get_rename_mut = hooks.get_tab_rename_mut.clone();
+            let on_commit_submit = hooks.on_commit_tab_rename.clone();
+            let on_commit_btn = hooks.on_commit_tab_rename.clone();
+            let on_cancel_key = hooks.on_cancel_tab_rename.clone();
+            let on_cancel_btn = hooks.on_cancel_tab_rename.clone();
+            let mut group = row()
+                .key(format!("terminal-tab-{vis_idx}"))
+                .role("group")
+                .label(format!("Terminal {}", tab.title))
+                .checked(is_active)
+                .focusable(false)
+                .h_full()
+                .px(8.0)
+                .center_y()
+                .gap(5.0)
+                .child(dot);
+            if let Some(badge_el) = shell_badge {
+                group = group.child(badge_el);
+            }
+            group = group
+                .child(
+                    text_input(&mgr.tab_rename.edit, TextStyle::new(12.0, 400.0))
+                        .key("terminal-tab-rename-input")
+                        .label("Session name")
+                        .single_line()
+                        .autofocus()
+                        .align_y(Align::Center)
+                        .w(148.0)
+                        .h(24.0)
+                        .px(6.0)
+                        .radius(5.0)
+                        .fill(p.bg)
+                        .border(1.0, p.accent)
+                        .color(p.text)
+                        .on_edit(move |s: &mut S| get_rename_mut(s))
+                        .on_submit(move |s: &mut S, tx: &mut Tx| on_commit_submit(s, tx))
+                        .on_key_preview(move |s: &mut S, ev, tx| {
+                            if ev.key == Key::Escape {
+                                on_cancel_key(s, tx);
+                                true
+                            } else {
+                                false
+                            }
+                        }),
+                )
+                .child(
+                    el().key("terminal-tab-rename-confirm")
+                        .role("button")
+                        .label("Confirm rename")
+                        .focusable(true)
+                        .size(20.0, 20.0)
+                        .shrink_by(0.0)
+                        .center()
+                        .radius(4.0)
+                        .cursor(Cursor::Pointer)
+                        .hover(p.bg_raised)
+                        .on_press(move |s: &mut S, tx: &mut Tx| on_commit_btn(s, tx))
+                        .child(text("✓").font(type_::LABEL).color(p.accent).a11y_hidden()),
+                )
+                .child(
+                    el().key("terminal-tab-rename-cancel")
+                        .role("button")
+                        .label("Cancel rename")
+                        .focusable(true)
+                        .size(20.0, 20.0)
+                        .shrink_by(0.0)
+                        .center()
+                        .radius(4.0)
+                        .cursor(Cursor::Pointer)
+                        .hover(p.bg_raised)
+                        .on_press(move |s: &mut S, tx: &mut Tx| on_cancel_btn(s, tx))
+                        .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
+                );
+            wrap = wrap.child(group);
+        } else {
             let on_activate_press = hooks.on_activate_tab.clone();
-            tab_el = tab_el
+            let mut body = row()
+                .key(format!("terminal-tab-{vis_idx}"))
+                .role("button")
+                .label(format!("Terminal {}", tab.title))
+                .checked(is_active)
+                .focusable(true)
+                .h_full()
+                .pl(10.0)
+                .pr(4.0)
+                .center_y()
+                .gap(7.0)
+                .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut S, tx: &mut Tx| on_activate_press(s, idx, tx))
                 .on_drag(move |s: &mut S, drag, tx| {
                     if drag.phase != Phase::Up || drag.cancelled() {
@@ -393,106 +497,44 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
                 })
                 .on_secondary_press(move |s: &mut S, press, tx| {
                     on_tab_menu(s, idx, press.x, press.y, tx);
-                });
-        }
-        if let Some(badge) = tab_shell_badge(&tab.kind) {
-            tab_el = tab_el.child(
-                el().h(16.0)
-                    .px(5.0)
-                    .center()
-                    .radius(4.0)
-                    .fill(p.bg_panel)
-                    .border(1.0, p.border)
-                    .child(
-                        text(badge)
-                            .font(TextStyle::new(9.5, 600.0).mono())
-                            .color(p.text_dim)
-                            .a11y_hidden(),
-                    ),
+                })
+                .child(dot);
+            if let Some(badge_el) = shell_badge {
+                body = body.child(badge_el);
+            }
+            body = body.child(
+                text(truncate_tab_title(&tab.title, 26))
+                    .font(TextStyle::new(12.0, if is_active { 600.0 } else { 500.0 }))
+                    .max_w(190.0)
+                    .color(if is_active { p.text } else { p.text_dim })
+                    .a11y_hidden(),
             );
-        }
-        let tab_el = tab_el.child(el().size(7.0, 7.0).radius(3.5).fill(dot_color));
-        let tab_el = if is_renaming {
-            let get_rename_mut = hooks.get_tab_rename_mut.clone();
-            let on_commit_submit = hooks.on_commit_tab_rename.clone();
-            let on_commit_btn = hooks.on_commit_tab_rename.clone();
-            let on_cancel_key = hooks.on_cancel_tab_rename.clone();
-            let on_cancel_btn = hooks.on_cancel_tab_rename.clone();
-            tab_el
+            let close_btn = el()
+                .key(format!("terminal-tab-close-{vis_idx}"))
+                .role("button")
+                .label(format!("Close {}", tab.id))
+                .focusable(true)
+                .size(18.0, 18.0)
+                .mr(4.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(4.0)
+                .cursor(Cursor::Pointer)
+                .hover(p.bg_raised)
+                .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
                 .child(
-                    text_input(&mgr.tab_rename.edit, mono)
-                        .key("terminal-tab-rename-input")
-                        .label("Session name")
-                        .single_line()
-                        .autofocus()
-                        .align_y(Align::Center)
-                        .w(148.0)
-                        .h(20.0)
-                        .px(4.0)
-                        .radius(4.0)
-                        .fill(p.bg)
-                        .border(1.0, p.accent)
-                        .color(p.text)
-                        .on_edit(move |s: &mut S| get_rename_mut(s))
-                        .on_submit(move |s: &mut S, tx: &mut Tx| on_commit_submit(s, tx))
-                        .on_key_preview(move |s: &mut S, ev, tx| {
-                            if ev.key == Key::Escape {
-                                on_cancel_key(s, tx);
-                                true
-                            } else {
-                                false
-                            }
-                        }),
-                )
-                .child(
-                    el().key("terminal-tab-rename-confirm")
-                        .role("button")
-                        .label("Confirm rename")
-                        .focusable(true)
-                        .size(16.0, 16.0)
-                        .center()
-                        .radius(4.0)
-                        .cursor(Cursor::Pointer)
-                        .hover(p.bg_hover)
-                        .on_press(move |s: &mut S, tx: &mut Tx| on_commit_btn(s, tx))
-                        .child(text("✓").font(type_::LABEL).color(p.accent).a11y_hidden()),
-                )
-                .child(
-                    el().key("terminal-tab-rename-cancel")
-                        .role("button")
-                        .label("Cancel rename")
-                        .focusable(true)
-                        .size(16.0, 16.0)
-                        .center()
-                        .radius(4.0)
-                        .cursor(Cursor::Pointer)
-                        .hover(p.bg_hover)
-                        .on_press(move |s: &mut S, tx: &mut Tx| on_cancel_btn(s, tx))
-                        .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
-                )
-        } else {
-            tab_el
-                .child(
-                    text(truncate_tab_title(&tab.title, 26))
-                        .font(mono)
-                        .max_w(200.0)
-                        .color(if is_active { p.text } else { p.text_dim })
+                    text("×")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(if is_active {
+                            p.text_dim
+                        } else {
+                            p.text_dim.alpha(0.55)
+                        })
                         .a11y_hidden(),
-                )
-                .child(
-                    el().key(format!("terminal-tab-close-{vis_idx}"))
-                        .role("button")
-                        .label(format!("Close {}", tab.id))
-                        .focusable(true)
-                        .size(16.0, 16.0)
-                        .center()
-                        .radius(4.0)
-                        .hover(p.bg_hover)
-                        .on_press(move |s: &mut S, tx: &mut Tx| on_close(s, idx, tx))
-                        .child(text("×").font(type_::LABEL).color(p.text_dim).a11y_hidden()),
-                )
-        };
-        list = list.child(tab_el);
+                );
+            wrap = wrap.child(body).child(close_btn);
+        }
+        list = list.child(wrap);
     }
 
     let on_new = hooks.on_new_tab.clone();
@@ -501,6 +543,7 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
     let on_tab_drop_files = hooks.on_drop_files.clone();
 
     let list_scroll = row()
+        .key("terminal-tab-scroll")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -512,12 +555,13 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
     row()
         .key("terminal-tabs")
         .w_full()
-        .h(38.0)
-        .px(space::S2)
+        .h(42.0)
+        .pl(10.0)
+        .pr(8.0)
         .center_y()
-        .gap(4.0)
+        .gap(6.0)
         .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .on_drop_hover(move |s: &mut S, over: bool, tx: &mut Tx| on_tab_drop_hover(s, over, tx))
         .on_drop_files(
             move |s: &mut S, files: &[std::path::PathBuf], tx: &mut Tx| {
@@ -527,7 +571,9 @@ fn tab_bar<S: 'static>(mgr: &TerminalManager, p: SeltPalette, hooks: &TerminalHo
         .child(list_scroll)
         .child(
             row()
-                .gap(4.0)
+                .key("terminal-tab-actions")
+                .gap(2.0)
+                .shrink_by(0.0)
                 .center_y()
                 .child(icon_btn(
                     "terminal-new",
@@ -561,20 +607,21 @@ fn icon_btn<S: 'static>(
         .label(a11y_label)
         .checked(active)
         .focusable(true)
-        .size(28.0, 28.0)
+        .size(26.0, 26.0)
+        .shrink_by(0.0)
         .center()
-        .radius(7.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
         .fill(if active {
             p.bg_raised
         } else {
             Color::TRANSPARENT
         })
-        .hover(p.bg_raised)
-        .border(1.0, if active { p.accent } else { Color::TRANSPARENT })
+        .hover(p.bg_hover)
         .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
         .child(
             text(glyph)
-                .font(TextStyle::new(14.0, 500.0))
+                .font(TextStyle::new(13.5, 500.0))
                 .color(if active { p.accent } else { p.text_dim })
                 .a11y_hidden(),
         )
@@ -599,8 +646,9 @@ pub fn terminal_pane_with_footer<S: 'static>(
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
-        .radius(10.0)
-        .clip_rounded(10.0)
+        .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)
         .child(tab_bar(mgr, p, hooks));

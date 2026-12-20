@@ -187,6 +187,7 @@ impl AppState {
             || (right_open
                 && self.right_pane == RightPane::PlanBoard
                 && (self.plan_board_ui.new_task_input.focused
+                    || self.plan_board_ui.new_note_topic_input.focused
                     || self.plan_board_ui.new_note_input.focused))
             || self
                 .schedules_ui
@@ -981,113 +982,227 @@ fn save_paths_in_editor(
 pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
     let prompt = state.pending_unsaved.as_ref()?;
     let count = prompt.dirty_paths.len();
-    let title = if count == 1 {
-        format!("Save changes to {}?", prompt.dirty_paths[0])
+    let title = "Save unsaved changes?";
+    let subtitle = if count == 1 {
+        "1 file".to_string()
     } else {
-        format!("Save changes to {count} unsaved files?")
+        format!("{count} files")
     };
-    let preview = prompt
-        .dirty_paths
-        .iter()
-        .take(5)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-
     let body = if prompt.action == PendingUnsavedAction::UpdateRestart {
-        format!(
-            "Save or discard your changes before restarting Selt to apply the update ({preview})."
-        )
+        "Save or discard your changes before restarting Selt to apply the update."
     } else {
-        format!("Your changes will be lost if you don't save them ({preview}).")
+        "Your changes will be lost if you don't save them."
     };
+
+    let header = row()
+        .key("unsaved-modal-header")
+        .w_full()
+        .h(42.0)
+        .px(16.0)
+        .center_y()
+        .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .child(
+            text(title)
+                .font(TextStyle::new(13.0, 600.0))
+                .color(p.text)
+                .shrink_by(0.0),
+        )
+        .child(
+            text("·")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(p.text_dim.alpha(0.55))
+                .shrink_by(0.0),
+        )
+        .child(
+            text(subtitle)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(p.text_dim)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(spacer())
+        .child(
+            el().key("unsaved-close-btn")
+                .role("button")
+                .label("Close unsaved changes dialog")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(6.0)
+                .cursor(Cursor::Pointer)
+                .hover(p.bg_hover)
+                .on_press(|s: &mut AppState| s.pending_unsaved = None)
+                .child(
+                    text("×")
+                        .font(TextStyle::new(15.0, 400.0))
+                        .color(p.text_dim)
+                        .a11y_hidden(),
+                ),
+        );
+
+    let mono = TextStyle::new(11.5, 400.0).mono();
+    let mut file_list = col()
+        .key("unsaved-file-list")
+        .w_full()
+        .min_w(0.0)
+        .radius(radius::MD)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55));
+    for (idx, path) in prompt.dirty_paths.iter().take(5).enumerate() {
+        if idx > 0 {
+            file_list = file_list.child(
+                el().key(format!("unsaved-file-sep-{idx}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.45)),
+            );
+        }
+        file_list = file_list.child(
+            row()
+                .key(format!("unsaved-file-row-{idx}"))
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .center_y()
+                .gap(8.0)
+                .child(
+                    el().size(6.0, 6.0)
+                        .shrink_by(0.0)
+                        .radius(999.0)
+                        .fill(p.yellow),
+                )
+                .child(
+                    text(path.clone())
+                        .font(mono)
+                        .color(p.text.alpha(0.92))
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    }
+    if count > 5 {
+        file_list = file_list
+            .child(
+                el().key("unsaved-file-more-sep")
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.45)),
+            )
+            .child(
+                el().key("unsaved-file-more")
+                    .w_full()
+                    .px(12.0)
+                    .py(6.0)
+                    .child(
+                        text(format!("+{} more", count - 5))
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(p.text_dim),
+                    ),
+            );
+    }
+
+    let footer = row()
+        .key("unsaved-modal-footer")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .center_y()
+        .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))
+        .child(spacer())
+        .child(
+            el().key("unsaved-cancel-btn")
+                .role("button")
+                .label("Cancel")
+                .focusable(true)
+                .h(28.0)
+                .px(space::S3)
+                .center()
+                .radius(radius::SM)
+                .cursor(Cursor::Pointer)
+                .fill(p.bg_raised)
+                .hover(p.bg_hover)
+                .on_press(|s: &mut AppState| s.pending_unsaved = None)
+                .child(
+                    text("Cancel")
+                        .font(type_::LABEL)
+                        .color(p.text)
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            el().key("unsaved-discard-btn")
+                .role("button")
+                .label("Discard")
+                .focusable(true)
+                .h(28.0)
+                .px(space::S3)
+                .center()
+                .radius(radius::SM)
+                .cursor(Cursor::Pointer)
+                .fill(p.red.alpha(0.14))
+                .hover(p.red.alpha(0.24))
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.resolve_unsaved_prompt(false, tx))
+                .child(
+                    text("Discard")
+                        .font(type_::LABEL)
+                        .color(p.red)
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            el().key("unsaved-save-btn")
+                .role("button")
+                .label("Save")
+                .focusable(true)
+                .h(28.0)
+                .px(space::S3)
+                .center()
+                .radius(radius::SM)
+                .cursor(Cursor::Pointer)
+                .fill(p.accent.alpha(0.18))
+                .hover(p.accent.alpha(0.28))
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.resolve_unsaved_prompt(true, tx))
+                .child(
+                    text("Save")
+                        .font(type_::LABEL)
+                        .color(p.accent)
+                        .a11y_hidden(),
+                ),
+        );
 
     let card = col()
         .key("unsaved-confirm-modal")
         .role("dialog")
         .label("Unsaved changes")
-        .w(420.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(10.0)
-        .fill(p.bg_panel)
+        .w(440.0)
+        .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
+        .fill(p.bg)
         .border(1.0, p.border)
-        .child(text(title).font(TextStyle::new(13.5, 600.0)).color(p.text))
-        .child(text(body).font(type_::BODY).color(p.text_dim))
+        .child(header)
         .child(
-            row()
+            col()
+                .key("unsaved-modal-body")
                 .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(spacer())
+                .padding(16.0)
+                .gap(12.0)
                 .child(
-                    el().key("unsaved-cancel-btn")
-                        .role("button")
-                        .label("Cancel")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(space::S3)
-                        .center()
-                        .radius(radius::SM)
-                        .cursor(Cursor::Pointer)
-                        .fill(p.bg_raised)
-                        .hover(p.bg_hover)
-                        .border(1.0, p.border)
-                        .on_press(|s: &mut AppState| s.pending_unsaved = None)
-                        .child(
-                            text("Cancel")
-                                .font(type_::LABEL)
-                                .color(p.text)
-                                .a11y_hidden(),
-                        ),
+                    text(body)
+                        .font(TextStyle::new(12.5, 400.0))
+                        .color(p.text_dim)
+                        .wrap_anywhere(),
                 )
-                .child(
-                    el().key("unsaved-discard-btn")
-                        .role("button")
-                        .label("Discard")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(space::S3)
-                        .center()
-                        .radius(radius::SM)
-                        .cursor(Cursor::Pointer)
-                        .fill(p.red.alpha(0.14))
-                        .hover(p.red.alpha(0.24))
-                        .border(1.0, p.red)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.resolve_unsaved_prompt(false, tx)
-                        })
-                        .child(
-                            text("Discard")
-                                .font(type_::LABEL)
-                                .color(p.red)
-                                .a11y_hidden(),
-                        ),
-                )
-                .child(
-                    el().key("unsaved-save-btn")
-                        .role("button")
-                        .label("Save")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(space::S3)
-                        .center()
-                        .radius(radius::SM)
-                        .cursor(Cursor::Pointer)
-                        .fill(p.accent.alpha(0.18))
-                        .hover(p.accent.alpha(0.28))
-                        .border(1.0, p.accent)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.resolve_unsaved_prompt(true, tx)
-                        })
-                        .child(
-                            text("Save")
-                                .font(type_::LABEL)
-                                .color(p.accent)
-                                .a11y_hidden(),
-                        ),
-                ),
-        );
+                .child(file_list),
+        )
+        .child(footer);
 
     Some(
         el().key("unsaved-confirm-backdrop")

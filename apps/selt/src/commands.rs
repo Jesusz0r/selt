@@ -128,6 +128,7 @@ impl AppState {
                 }
                 RightPane::PlanBoard => {
                     self.plan_board_ui.new_task_input.focused = false;
+                    self.plan_board_ui.new_note_topic_input.focused = false;
                     self.plan_board_ui.new_note_input.focused = false;
                 }
                 RightPane::Worldlines => {
@@ -835,7 +836,7 @@ impl AppState {
         let settings_tab = self.settings_tab;
         let mcp_sub = self.mcp_ui.sub_tab;
         let mcp_stdio = self.mcp_ui.custom_stdio;
-        let modal_inputs: [(bool, &mut TextEdit); 26] = [
+        let modal_inputs: [(bool, &mut TextEdit); 27] = [
             (self.palette.open, &mut self.palette.query),
             (explorer_open, &mut self.explorer_filter),
             (
@@ -909,6 +910,10 @@ impl AppState {
             (
                 right_open && self.right_pane == RightPane::PlanBoard,
                 &mut self.plan_board_ui.new_task_input,
+            ),
+            (
+                right_open && self.right_pane == RightPane::PlanBoard,
+                &mut self.plan_board_ui.new_note_topic_input,
             ),
             (
                 right_open && self.right_pane == RightPane::PlanBoard,

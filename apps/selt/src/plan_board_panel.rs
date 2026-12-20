@@ -10,18 +10,17 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use rune::tok::{TextStyle, radius, space, type_};
-use rune::{Align, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
+use rune::TextEdit;
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::plan_board::{
-    BoardNote, BoardNotesStore, BoardSessionEntry, BoardSessionStatus, PlanTask, PlanTaskState,
-    is_review_task, mark_plan_progress, parse_human_board_note_input, parse_plan_tasks,
-    parse_schedule_marker, preserve_task_collab_metadata,
+    BoardNote, BoardNoteKind, BoardNotesStore, BoardSessionEntry, BoardSessionStatus, PlanTask,
+    PlanTaskState, mark_plan_progress, parse_human_board_note_input, parse_plan_tasks,
+    preserve_task_collab_metadata,
 };
 use selt_runtime::project_claims::ProjectClaimsRegistry;
-use selt_runtime::scheduler::{ScheduleRunner, format_schedule_badge};
+use selt_runtime::scheduler::ScheduleRunner;
 use selt_runtime::subagent_host::SubagentHost;
 use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::subagent_approval::SubagentApprovalRequest;
@@ -29,8 +28,6 @@ use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActivePane, AppState, RightPane};
 use crate::plan_board_workers::{DispatchedWorker, default_subagent_host};
-use crate::review_panel::{ButtonStyle, action_pill, action_pill_sized, panel_close_btn};
-use crate::theme::SeltPalette;
 
 const PLAN_CANDIDATE_FILES: [&str; 3] = ["PLAN.md", ".selt/plan.md", "TODO.md"];
 
@@ -116,7 +113,74 @@ fn update_plan_markdown_preserving_prose(existing: &str, tasks: &[PlanTask]) -> 
 }
 
 const MAX_PEER_EXCHANGES: usize = 30;
-const MAX_PEER_SUMMARY_CHARS: usize = 80;
+const MAX_PEER_SUMMARY_CHARS: usize = 400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanBoardTab {
+    Sessions,
+    Notes,
+    Messages,
+    Tasks,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PlanNoteFilter {
+    #[default]
+    All,
+    Contract,
+    Decision,
+    Status,
+    Blocker,
+}
+
+pub(crate) fn format_elapsed_short(ts_ms: u64, now_ms: u64) -> String {
+    if ts_ms == 0 {
+        return "now".to_string();
+    }
+    let elapsed_ms = now_ms.saturating_sub(ts_ms);
+    if elapsed_ms < 60_000 {
+        "now".to_string()
+    } else if elapsed_ms < 3_600_000 {
+        format!("{}m", elapsed_ms / 60_000)
+    } else if elapsed_ms < 86_400_000 {
+        format!("{}h", elapsed_ms / 3_600_000)
+    } else {
+        format!("{}d", elapsed_ms / 86_400_000)
+    }
+}
+
+pub(crate) fn format_elapsed_ago(ts_ms: u64, now_ms: u64) -> String {
+    let short = format_elapsed_short(ts_ms, now_ms);
+    if short == "now" {
+        short
+    } else {
+        format!("{short} ago")
+    }
+}
+
+pub(crate) fn short_session_label(title: &str, is_parent: bool) -> String {
+    let trimmed = title.trim();
+    if let Some((prefix, _)) = trimmed.split_once('·') {
+        let p = prefix.trim();
+        let len = p.chars().count();
+        if (1..=8).contains(&len) {
+            return p.to_string();
+        }
+    }
+    if is_parent {
+        return "Root".to_string();
+    }
+    if trimmed.is_empty() {
+        return "Agent".to_string();
+    }
+    if trimmed.chars().count() > 10 {
+        let mut s: String = trimmed.chars().take(9).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PeerExchangeEvent {
@@ -126,6 +190,7 @@ pub(crate) struct PeerExchangeEvent {
     pub(crate) to_terminal_id: String,
     pub(crate) to_title: String,
     pub(crate) summary: String,
+    pub(crate) timestamp_ms: u64,
 }
 
 impl PeerExchangeEvent {
@@ -158,6 +223,7 @@ impl PeerExchangeEvent {
             to_terminal_id,
             to_title,
             summary,
+            timestamp_ms: crate::schedules_runner::now_epoch_ms(),
         }
     }
 }
@@ -193,10 +259,14 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) board_notes_load_errors: BTreeMap<String, String>,
     pub(crate) paused_collab_projects: HashSet<String>,
     pub(crate) peer_exchanges: VecDeque<PeerExchangeEvent>,
-    pub(crate) notes_collapsed: bool,
+    pub(crate) active_tab: Option<PlanBoardTab>,
+    pub(crate) note_filter: PlanNoteFilter,
     pub(crate) notes_composer_open: bool,
     pub(crate) bg_notes_writer_tx: Option<mpsc::Sender<(PathBuf, Vec<u8>)>>,
     pub(crate) expanded_note_ids: HashSet<String>,
+    pub(crate) expanded_session_file_ids: HashSet<String>,
+    pub(crate) new_note_topic_input: TextEdit,
+    pub(crate) new_note_kind: Option<BoardNoteKind>,
     pub(crate) new_note_input: TextEdit,
     pub(crate) subagent_host: SubagentHost,
     pub(crate) project_claims: ProjectClaimsRegistry,
@@ -242,10 +312,14 @@ impl Default for PlanBoardUiState {
             board_notes_load_errors: BTreeMap::new(),
             paused_collab_projects: HashSet::new(),
             peer_exchanges: VecDeque::new(),
-            notes_collapsed: false,
+            active_tab: None,
+            note_filter: PlanNoteFilter::All,
             notes_composer_open: false,
             bg_notes_writer_tx: None,
             expanded_note_ids: HashSet::new(),
+            expanded_session_file_ids: HashSet::new(),
+            new_note_topic_input: TextEdit::new(""),
+            new_note_kind: None,
             new_note_input: TextEdit::new(""),
             subagent_host: default_subagent_host(),
             project_claims: ProjectClaimsRegistry::default(),
@@ -306,6 +380,11 @@ impl AppState {
         self.set_right_pane(RightPane::PlanBoard);
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
+    }
+
+    pub(crate) fn open_plan_board_on_tab(&mut self, tab: PlanBoardTab) {
+        self.plan_board_ui.active_tab = Some(tab);
+        self.open_plan_board_panel();
     }
 
     pub(crate) fn close_plan_board_panel(&mut self) {
@@ -857,17 +936,28 @@ impl AppState {
     }
 
     pub(crate) fn submit_human_board_note(&mut self) {
-        let raw = self.plan_board_ui.new_note_input.text.trim().to_string();
-        if raw.is_empty() {
+        let topic_raw = self
+            .plan_board_ui
+            .new_note_topic_input
+            .text
+            .trim()
+            .to_string();
+        let body_raw = self.plan_board_ui.new_note_input.text.trim().to_string();
+        if body_raw.is_empty() {
             return;
         }
-        let (topic, body) = parse_human_board_note_input(&raw);
+        let (topic, body) = if !topic_raw.is_empty() {
+            (Some(topic_raw.as_str()), body_raw.as_str())
+        } else {
+            parse_human_board_note_input(&body_raw)
+        };
+        let kind = self.plan_board_ui.new_note_kind;
         let proj = self.active_project_key();
         match self.post_plan_board_note_for_project(
             &proj,
             topic,
             body,
-            None,
+            kind,
             None,
             None,
             None,
@@ -877,7 +967,10 @@ impl AppState {
             true,
         ) {
             Ok(_) => {
+                self.plan_board_ui.new_note_topic_input = TextEdit::new("");
                 self.plan_board_ui.new_note_input = TextEdit::new("");
+                self.plan_board_ui.new_note_kind = None;
+                self.plan_board_ui.notes_composer_open = false;
             }
             Err(err) => {
                 self.push_toast(crate::notifications::ToastTone::Warning, err.to_string());
@@ -886,1029 +979,4 @@ impl AppState {
     }
 }
 
-pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
-    let mono = TextStyle::new(11.5, 400.0).mono();
-    let total = state.plan_board_ui.tasks.len();
-    let done = state
-        .plan_board_ui
-        .tasks
-        .iter()
-        .filter(|t| t.state == PlanTaskState::Done)
-        .count();
-    let src_badge = state
-        .plan_board_ui
-        .source_file
-        .as_deref()
-        .unwrap_or("in-memory");
-
-    let active_subs = state.plan_board_ui.subagent_host.active_count();
-    let sched_count = state.plan_board_ui.scheduler.scheduled_count();
-    let sched_label = if state.plan_board_ui.scheduler.enabled {
-        format!("Schedules ({sched_count})")
-    } else {
-        format!("Schedules Paused ({sched_count})")
-    };
-
-    let mut header = row()
-        .key("plan-board-header")
-        .w_full()
-        .h(38.0)
-        .px(10.0)
-        .center_y()
-        .gap(6.0)
-        .fill(p.bg_panel)
-        .child(
-            text(format!("Plan Board ({done}/{total})"))
-                .font(TextStyle::new(12.5, 600.0))
-                .color(p.text)
-                .shrink_by(0.0),
-        )
-        .child(
-            text(src_badge)
-                .font(mono)
-                .color(p.text_dim)
-                .min_w(0.0)
-                .truncate(),
-        );
-    if active_subs > 0 {
-        header = header.child(
-            text(format!("{active_subs} sub"))
-                .font(mono)
-                .color(p.accent)
-                .shrink_by(0.0),
-        );
-    }
-    header = header
-        .child(spacer())
-        .child(action_pill(
-            "plan-dispatch-batch-btn",
-            "Dispatch Batch",
-            ButtonStyle::Primary,
-            p,
-            |s| s.dispatch_plan_batch(),
-        ))
-        .child(panel_close_btn(
-            "plan-back",
-            "Close Plan Board",
-            p,
-            |s, tx| {
-                s.close_plan_board_panel();
-                s.focus_terminal_if_visible(tx);
-            },
-        ));
-
-    let sched_dot = if state.plan_board_ui.scheduler.enabled {
-        p.green
-    } else {
-        p.yellow
-    };
-    let sched_toggle = row()
-        .key("plan-schedules-toggle")
-        .role("button")
-        .label(sched_label.clone())
-        .focusable(true)
-        .h(24.0)
-        .px(9.0)
-        .w_fit()
-        .shrink_by(0.0)
-        .center_y()
-        .gap(6.0)
-        .radius(6.0)
-        .cursor(Cursor::Pointer)
-        .fill(p.bg_raised)
-        .hover(p.bg_hover)
-        .border(1.0, p.border)
-        .on_press(|s: &mut AppState| s.toggle_plan_scheduler())
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(sched_dot)
-                .a11y_hidden(),
-        )
-        .child(
-            text(sched_label)
-                .font(TextStyle::new(11.5, 500.0))
-                .color(p.text_dim)
-                .a11y_hidden(),
-        );
-
-    let active_proj = state.active_project_key();
-    let project_notes: Vec<&BoardNote> = state
-        .plan_board_ui
-        .board_notes
-        .iter()
-        .filter(|n| n.project_key == active_proj)
-        .collect();
-    let notes_load_error = state
-        .plan_board_ui
-        .board_notes_load_errors
-        .get(&active_proj);
-    let show_notes_section = !project_notes.is_empty()
-        || notes_load_error.is_some()
-        || state.plan_board_ui.notes_composer_open;
-    let collab_paused = state.is_collab_paused(&active_proj);
-    let collab_dot = if collab_paused { p.yellow } else { p.green };
-    let collab_label = if collab_paused {
-        "Collab Paused"
-    } else {
-        "Collab Active"
-    };
-    let collab_toggle = row()
-        .key("plan-collab-toggle")
-        .role("button")
-        .label(collab_label)
-        .focusable(true)
-        .h(24.0)
-        .px(9.0)
-        .w_fit()
-        .shrink_by(0.0)
-        .center_y()
-        .gap(6.0)
-        .radius(6.0)
-        .cursor(Cursor::Pointer)
-        .fill(p.bg_raised)
-        .hover(p.bg_hover)
-        .border(1.0, p.border)
-        .on_press(|s: &mut AppState| s.toggle_collab_paused_for_active_project())
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(collab_dot)
-                .a11y_hidden(),
-        )
-        .child(
-            text(collab_label)
-                .font(TextStyle::new(11.5, 500.0))
-                .color(p.text_dim)
-                .a11y_hidden(),
-        );
-
-    let mut actions_bar = row()
-        .key("plan-board-actions-bar")
-        .w_full()
-        .h(34.0)
-        .px(space::S2)
-        .center_y()
-        .gap(6.0)
-        .fill(p.bg_panel)
-        .child(sched_toggle)
-        .child(collab_toggle)
-        .child(spacer());
-    if !show_notes_section {
-        actions_bar = actions_bar.child(action_pill(
-            "plan-notes-add-toggle",
-            "Add Note",
-            ButtonStyle::Ghost,
-            p,
-            |s| {
-                s.plan_board_ui.notes_composer_open = true;
-                s.plan_board_ui.notes_collapsed = false;
-            },
-        ));
-    }
-    actions_bar = actions_bar.child(action_pill(
-        "plan-refresh-btn",
-        "Reload",
-        ButtonStyle::Ghost,
-        p,
-        |s| s.refresh_plan_board(),
-    ));
-
-    let add_row = row()
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .child(
-            text_input(&state.plan_board_ui.new_task_input, mono)
-                .key("plan-add-input")
-                .label("Add plan task")
-                .single_line()
-                .align_y(Align::Center)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(28.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(p.bg_panel)
-                .border(1.0, p.border)
-                .color(p.text)
-                .placeholder(
-                    "Add a task (mention files or @model provider/id)…",
-                    p.text_dim,
-                )
-                .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_task_input)
-                .on_submit(|s: &mut AppState, _| s.add_plan_board_task()),
-        )
-        .child(action_pill_sized(
-            "plan-add-btn",
-            "Add",
-            28.0,
-            ButtonStyle::Secondary,
-            p,
-            |s| {
-                s.add_plan_board_task();
-            },
-        ));
-
-    let mut body = col()
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .padding(space::S3)
-        .gap(8.0)
-        .scroll(ScrollSpec::default())
-        .child(add_row);
-
-    for (idx, req) in state.plan_board_ui.pending_approvals.iter().enumerate() {
-        let req_id_approve = req.request_id.clone();
-        let req_id_deny = req.request_id.clone();
-        body = body.child(
-            row()
-                .key(format!("subagent-approval-{idx}"))
-                .w_full()
-                .padding(space::S2)
-                .center_y()
-                .gap(8.0)
-                .radius(radius::MD)
-                .fill(p.bg_raised)
-                .border(1.0, p.yellow.alpha(0.45))
-                .child(
-                    text(format!("Subagent {} requests: {}", req.run_id, req.command))
-                        .font(mono)
-                        .color(p.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(action_pill(
-                    format!("subagent-approve-{idx}"),
-                    "Approve",
-                    ButtonStyle::Tinted(p.green),
-                    p,
-                    move |s| {
-                        s.decide_subagent_approval_by_id(&req_id_approve, true);
-                    },
-                ))
-                .child(action_pill(
-                    format!("subagent-deny-{idx}"),
-                    "Deny",
-                    ButtonStyle::Tinted(p.red),
-                    p,
-                    move |s| {
-                        s.decide_subagent_approval_by_id(&req_id_deny, false);
-                    },
-                )),
-        );
-    }
-
-    if state.plan_board_ui.tasks.is_empty() {
-        body = body.child(
-            text("No tasks found in PLAN.md / TODO.md. Add a task above to start tracking.")
-                .font(type_::BODY)
-                .color(p.text_dim)
-                .w_full()
-                .min_w(0.0)
-                .wrap(),
-        );
-    } else {
-        for (idx, task) in state.plan_board_ui.tasks.iter().enumerate() {
-            let (glyph, col_state, box_fill, box_border) = match task.state {
-                PlanTaskState::Pending => ("", p.text_dim, p.bg, p.border),
-                PlanTaskState::Active => ("•", p.accent, p.accent.alpha(0.14), p.accent.alpha(0.5)),
-                PlanTaskState::Review => ("◎", p.yellow, p.yellow.alpha(0.14), p.yellow.alpha(0.5)),
-                PlanTaskState::Done => ("✓", p.green, p.green.alpha(0.14), p.green.alpha(0.45)),
-            };
-            let task_checkbox = el()
-                .key(format!("plan-task-toggle-{idx}"))
-                .role("button")
-                .label(format!("Toggle task {}", idx + 1))
-                .focusable(true)
-                .size(20.0, 20.0)
-                .shrink_by(0.0)
-                .center()
-                .radius(5.0)
-                .cursor(Cursor::Pointer)
-                .fill(box_fill)
-                .hover(p.bg_hover)
-                .border(1.0, box_border)
-                .on_press(move |s: &mut AppState| s.toggle_plan_task_done(idx))
-                .child(
-                    text(glyph)
-                        .font(TextStyle::new(11.0, 600.0))
-                        .color(col_state)
-                        .a11y_hidden(),
-                );
-            let mut meta_parts = Vec::new();
-            if !task.paths.is_empty() {
-                meta_parts.push(task.paths.join(", "));
-            }
-            if let Some(m) = &task.model {
-                meta_parts.push(format!("@{m}"));
-            }
-            if is_review_task(task) {
-                meta_parts.push("@review".to_string());
-            }
-            if let Some(sched) = parse_schedule_marker(&task.text) {
-                meta_parts.push(format_schedule_badge(sched));
-            }
-            if let Some(wid) = &task.worker_id {
-                meta_parts.push(format!("worker:{wid}"));
-            }
-            if let Some(res) = &task.dispatch_result {
-                meta_parts.push(format!("last:{:?}", res.outcome));
-            }
-
-            let mut card = col()
-                .key(format!("plan-task-{idx}"))
-                .w_full()
-                .min_w(0.0)
-                .padding(space::S2)
-                .gap(4.0)
-                .radius(radius::MD)
-                .fill(p.bg_panel)
-                .border(
-                    1.0,
-                    match task.state {
-                        PlanTaskState::Active => p.accent.alpha(0.55),
-                        PlanTaskState::Review => p.yellow.alpha(0.55),
-                        PlanTaskState::Pending | PlanTaskState::Done => p.border,
-                    },
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .center_y()
-                        .gap(8.0)
-                        .child(task_checkbox)
-                        .child(
-                            text(task.text.clone())
-                                .font(type_::BODY)
-                                .color(if task.state == PlanTaskState::Done {
-                                    p.text_dim
-                                } else {
-                                    p.text
-                                })
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .wrap_anywhere(),
-                        )
-                        .child(if task.state == PlanTaskState::Pending {
-                            action_pill(
-                                format!("plan-task-dispatch-{idx}"),
-                                "Dispatch",
-                                ButtonStyle::Secondary,
-                                p,
-                                move |s| s.dispatch_plan_task(idx),
-                            )
-                        } else {
-                            let (label, label_color) = match task.state {
-                                PlanTaskState::Active => ("Running", p.text_dim.alpha(0.6)),
-                                PlanTaskState::Review => ("Review", p.yellow),
-                                PlanTaskState::Done => ("Done", p.text_dim.alpha(0.6)),
-                                PlanTaskState::Pending => ("Dispatch", p.text_dim.alpha(0.6)),
-                            };
-                            el().key(format!("plan-task-dispatch-{idx}"))
-                                .role("button")
-                                .label(label)
-                                .h(24.0)
-                                .px(9.0)
-                                .w_fit()
-                                .shrink_by(0.0)
-                                .center()
-                                .radius(6.0)
-                                .fill(if task.state == PlanTaskState::Review {
-                                    p.yellow.alpha(0.14)
-                                } else {
-                                    p.bg_raised.alpha(0.45)
-                                })
-                                .border(
-                                    1.0,
-                                    if task.state == PlanTaskState::Review {
-                                        p.yellow.alpha(0.45)
-                                    } else {
-                                        p.border
-                                    },
-                                )
-                                .child(
-                                    text(label)
-                                        .font(TextStyle::new(11.5, 500.0))
-                                        .color(label_color)
-                                        .a11y_hidden(),
-                                )
-                        }),
-                );
-            if task.owner_terminal_id.is_some() || task.reviewer_terminal_id.is_some() {
-                let mut pills = row().w_full().min_w(0.0).center_y().gap(6.0);
-                if let Some(ref otid) = task.owner_terminal_id {
-                    let owner_title = state
-                        .terminals
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == *otid)
-                        .map(|t| t.title.clone())
-                        .unwrap_or_else(|| "Owner".to_string());
-                    let otid_click = otid.clone();
-                    pills = pills.child(
-                        el().key(format!("plan-task-owner-{idx}"))
-                            .role("button")
-                            .label(format!("Focus task owner {owner_title}"))
-                            .focusable(true)
-                            .h(20.0)
-                            .px(7.0)
-                            .min_w(0.0)
-                            .max_w(160.0)
-                            .center()
-                            .radius(4.0)
-                            .cursor(Cursor::Pointer)
-                            .fill(p.accent.alpha(0.14))
-                            .hover(p.bg_hover)
-                            .border(1.0, p.accent.alpha(0.35))
-                            .on_press(move |s: &mut AppState| {
-                                s.focus_terminal_tab_by_id(&otid_click);
-                            })
-                            .child(
-                                text(owner_title)
-                                    .font(TextStyle::new(10.5, 500.0))
-                                    .color(p.accent)
-                                    .min_w(0.0)
-                                    .truncate()
-                                    .a11y_hidden(),
-                            ),
-                    );
-                }
-                if let Some(ref rtid) = task.reviewer_terminal_id {
-                    let rev_title = state
-                        .terminals
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == *rtid)
-                        .map(|t| t.title.clone())
-                        .unwrap_or_else(|| "Reviewer".to_string());
-                    let rtid_click = rtid.clone();
-                    pills = pills.child(
-                        el().key(format!("plan-task-reviewer-{idx}"))
-                            .role("button")
-                            .label(format!("Focus task reviewer {rev_title}"))
-                            .focusable(true)
-                            .h(20.0)
-                            .px(7.0)
-                            .min_w(0.0)
-                            .max_w(180.0)
-                            .center()
-                            .radius(4.0)
-                            .cursor(Cursor::Pointer)
-                            .fill(p.yellow.alpha(0.14))
-                            .hover(p.bg_hover)
-                            .border(1.0, p.yellow.alpha(0.35))
-                            .on_press(move |s: &mut AppState| {
-                                s.focus_terminal_tab_by_id(&rtid_click);
-                            })
-                            .child(
-                                text(format!("Review: {rev_title}"))
-                                    .font(TextStyle::new(10.5, 500.0))
-                                    .color(p.yellow)
-                                    .min_w(0.0)
-                                    .truncate()
-                                    .a11y_hidden(),
-                            ),
-                    );
-                }
-                card = card.child(pills);
-            }
-            if let Some(ref reason) = task.blocked_reason
-                && task.state != PlanTaskState::Done
-            {
-                card = card.child(
-                    text(format!("Blocked: {reason}"))
-                        .font(mono)
-                        .color(p.yellow)
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap_anywhere(),
-                );
-            }
-            if !meta_parts.is_empty() {
-                card = card.child(
-                    text(meta_parts.join(" · "))
-                        .font(mono)
-                        .color(p.text_dim)
-                        .truncate(),
-                );
-            }
-            body = body.child(card);
-        }
-    }
-
-    let project_sessions = state.visible_plan_board_sessions_for_project(&active_proj);
-
-    if !project_sessions.is_empty() {
-        let has_finished = project_sessions
-            .iter()
-            .any(|s| s.status != BoardSessionStatus::Working);
-        let mut sessions_header = row()
-            .key("plan-sessions-header")
-            .w_full()
-            .center_y()
-            .gap(6.0)
-            .child(
-                text(format!("Sessions ({})", project_sessions.len()))
-                    .font(TextStyle::new(11.5, 600.0))
-                    .color(p.text_dim),
-            )
-            .child(spacer());
-        if has_finished {
-            sessions_header = sessions_header.child(action_pill(
-                "plan-sessions-clear-done",
-                "Clear done",
-                ButtonStyle::Ghost,
-                p,
-                |s| s.clear_finished_board_sessions(),
-            ));
-        }
-        body = body.child(sessions_header);
-
-        for (idx, sess) in project_sessions.iter().enumerate() {
-            let (dot_color, status_word) = match sess.status {
-                BoardSessionStatus::Working => (p.accent, "Working"),
-                BoardSessionStatus::Done => (p.green, "Done"),
-                BoardSessionStatus::Failed => (p.red, "Failed"),
-            };
-            let tid_for_click = sess.terminal_id.clone();
-            let mut header_row = row()
-                .w_full()
-                .min_w(0.0)
-                .center_y()
-                .gap(6.0)
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(3.5)
-                        .shrink_by(0.0)
-                        .fill(dot_color)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(sess.title.clone())
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(p.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(status_word)
-                        .font(TextStyle::new(11.0, 500.0))
-                        .color(dot_color)
-                        .shrink_by(0.0)
-                        .a11y_hidden(),
-                );
-            if !sess.messageable {
-                header_row = header_row.child(
-                    el().px(5.0)
-                        .py(1.0)
-                        .radius(4.0)
-                        .shrink_by(0.0)
-                        .fill(p.bg_raised)
-                        .border(1.0, p.border)
-                        .child(
-                            text("CLI")
-                                .font(TextStyle::new(10.0, 600.0).mono())
-                                .color(p.text_dim)
-                                .a11y_hidden(),
-                        ),
-                );
-            }
-            header_row = header_row.child(
-                text(sess.terminal_id.clone())
-                    .font(mono)
-                    .color(p.text_dim)
-                    .shrink_by(0.0)
-                    .a11y_hidden(),
-            );
-            let mut card = col()
-                .key(format!("plan-session-{idx}"))
-                .role("button")
-                .label(format!("Focus session {} ({status_word})", sess.title))
-                .focusable(true)
-                .w_full()
-                .min_w(0.0)
-                .padding(space::S2)
-                .gap(3.0)
-                .radius(radius::MD)
-                .cursor(Cursor::Pointer)
-                .fill(p.bg_panel)
-                .hover(p.bg_hover)
-                .border(1.0, p.border)
-                .on_press(move |s: &mut AppState| s.focus_terminal_tab_by_id(&tid_for_click))
-                .child(header_row);
-            if let Some(task_text) = sess
-                .task_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-            {
-                card = card.child(
-                    text(task_text.to_string())
-                        .font(type_::BODY)
-                        .color(p.text_dim)
-                        .truncate()
-                        .a11y_hidden(),
-                );
-            }
-            if !sess.paths.is_empty() {
-                card = card.child(
-                    text(sess.paths.join(", "))
-                        .font(mono)
-                        .color(p.text_dim)
-                        .truncate()
-                        .a11y_hidden(),
-                );
-            }
-            body = body.child(card);
-        }
-    }
-
-    let project_claims = state
-        .plan_board_ui
-        .project_claims
-        .list_for_project(&active_proj);
-    if !project_claims.is_empty() {
-        body = body.child(
-            row()
-                .key("plan-claims-header")
-                .w_full()
-                .min_w(0.0)
-                .center_y()
-                .gap(6.0)
-                .child(
-                    text(format!("File Claims ({})", project_claims.len()))
-                        .font(TextStyle::new(11.5, 600.0))
-                        .color(p.text_dim),
-                ),
-        );
-        for (idx, claim) in project_claims.iter().enumerate() {
-            let proj_rel = claim.project_key.clone();
-            let tid_rel = claim.owner_terminal_id.clone();
-            let run_rel = claim.owner_run_id.clone();
-            let owner_label = if let Some(ref rid) = claim.owner_run_id {
-                format!("{} · {rid}", claim.owner_title)
-            } else {
-                claim.owner_title.clone()
-            };
-            let mut header_row = row().w_full().min_w(0.0).center_y().gap(6.0).child(
-                text(owner_label)
-                    .font(TextStyle::new(11.5, 600.0))
-                    .color(p.accent)
-                    .min_w(0.0)
-                    .truncate(),
-            );
-            if claim.auto_acquired {
-                header_row = header_row.child(
-                    text("auto")
-                        .font(TextStyle::new(10.0, 500.0).mono())
-                        .color(p.text_dim)
-                        .shrink_by(0.0),
-                );
-            }
-            header_row = header_row.child(spacer()).child(
-                el().key(format!("plan-claim-release-{idx}"))
-                    .role("button")
-                    .label("Release file claim")
-                    .focusable(true)
-                    .size(20.0, 20.0)
-                    .shrink_by(0.0)
-                    .center()
-                    .radius(5.0)
-                    .cursor(Cursor::Pointer)
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut AppState| {
-                        s.release_project_claim_from_ui(&proj_rel, &tid_rel, run_rel.as_deref());
-                    })
-                    .child(
-                        text("×")
-                            .font(TextStyle::new(12.5, 500.0))
-                            .color(p.text_dim)
-                            .a11y_hidden(),
-                    ),
-            );
-            body = body.child(
-                col()
-                    .key(format!("plan-claim-{idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .padding(space::S2)
-                    .gap(3.0)
-                    .radius(radius::MD)
-                    .fill(p.bg_panel)
-                    .border(1.0, p.border)
-                    .child(header_row)
-                    .child(
-                        text(claim.paths.join(", "))
-                            .font(mono)
-                            .color(p.text_dim)
-                            .w_full()
-                            .min_w(0.0)
-                            .wrap_anywhere(),
-                    ),
-            );
-        }
-    }
-
-    if show_notes_section {
-        let chevron = if state.plan_board_ui.notes_collapsed {
-            "▸"
-        } else {
-            "▾"
-        };
-        let mut notes_header = row()
-            .key("plan-notes-header")
-            .w_full()
-            .center_y()
-            .gap(6.0)
-            .child(
-                el().key("plan-notes-toggle")
-                    .role("button")
-                    .label("Toggle shared notes")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|s: &mut AppState| {
-                        s.plan_board_ui.notes_collapsed = !s.plan_board_ui.notes_collapsed;
-                    })
-                    .child(
-                        text(format!("{chevron} Shared Notes ({})", project_notes.len()))
-                            .font(TextStyle::new(11.5, 600.0))
-                            .color(p.text_dim)
-                            .a11y_hidden(),
-                    ),
-            )
-            .child(spacer());
-        if !project_notes.is_empty() {
-            notes_header = notes_header.child(action_pill(
-                "plan-notes-clear-all",
-                "Clear",
-                ButtonStyle::Ghost,
-                p,
-                |s| s.clear_board_notes_for_active_project(),
-            ));
-        }
-        body = body.child(notes_header);
-
-        if notes_load_error.is_some() {
-            body = body.child(
-                el().key("plan-notes-load-error")
-                    .w_full()
-                    .min_w(0.0)
-                    .padding(space::S2)
-                    .radius(radius::MD)
-                    .fill(p.yellow.alpha(0.12))
-                    .border(1.0, p.yellow.alpha(0.45))
-                    .child(
-                        text("Shared notes file could not be read; writes are paused to prevent data loss.")
-                            .font(mono)
-                            .color(p.yellow)
-                            .w_full()
-                            .min_w(0.0)
-                            .wrap_anywhere(),
-                    ),
-            );
-        }
-
-        if !state.plan_board_ui.notes_collapsed {
-            let note_add_row = row()
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .child(
-                    text_input(&state.plan_board_ui.new_note_input, mono)
-                        .key("plan-note-input")
-                        .label("Share note or contract")
-                        .single_line()
-                        .align_y(Align::Center)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h(28.0)
-                        .px(8.0)
-                        .radius(6.0)
-                        .fill(p.bg_panel)
-                        .border(1.0, p.border)
-                        .color(p.text)
-                        .placeholder("Share note or contract (topic: body)…", p.text_dim)
-                        .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_note_input)
-                        .on_submit(|s: &mut AppState, _| s.submit_human_board_note()),
-                )
-                .child(action_pill_sized(
-                    "plan-note-post-btn",
-                    "Post",
-                    28.0,
-                    ButtonStyle::Secondary,
-                    p,
-                    |s| s.submit_human_board_note(),
-                ));
-            body = body.child(note_add_row);
-
-            for (idx, note) in project_notes.iter().enumerate() {
-                let note_id_dismiss = note.id.clone();
-                let note_body_copy = note.body.clone();
-                let author = note
-                    .author_title
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        note.author_terminal_id
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                    })
-                    .or_else(|| {
-                        note.author_session_id
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                    })
-                    .unwrap_or("unknown");
-                let cleaned_body: String = note
-                    .body
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .chars()
-                    .map(|c| {
-                        if c == '\n' || c == '\t' {
-                            c
-                        } else if c.is_control() {
-                            ' '
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-                let is_expanded = state.plan_board_ui.expanded_note_ids.contains(&note.id);
-                let (preview, is_truncated) = if is_expanded {
-                    (cleaned_body, false)
-                } else {
-                    let (line_count, limited_lines) = {
-                        let lines: Vec<&str> = cleaned_body.lines().collect();
-                        let count = lines.len();
-                        let joined = if count > 4 {
-                            Some(lines[..4].join("\n"))
-                        } else {
-                            None
-                        };
-                        (count, joined.unwrap_or(cleaned_body))
-                    };
-                    if limited_lines.chars().count() > 240 {
-                        let mut truncated: String = limited_lines.chars().take(239).collect();
-                        truncated.push('…');
-                        (truncated, true)
-                    } else if line_count > 4 {
-                        let mut truncated = limited_lines;
-                        truncated.push('…');
-                        (truncated, true)
-                    } else {
-                        (limited_lines, false)
-                    }
-                };
-                let note_id_toggle = note.id.clone();
-                let mut body_el = col()
-                    .key(format!("plan-note-body-{idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .child(
-                        text(preview)
-                            .key(format!("plan-note-body-text-{idx}"))
-                            .font(type_::BODY)
-                            .color(p.text)
-                            .w_full()
-                            .min_w(0.0)
-                            .wrap_anywhere(),
-                    );
-                if is_truncated || is_expanded {
-                    body_el = body_el
-                        .role("button")
-                        .label(if is_expanded {
-                            "Collapse note"
-                        } else {
-                            "Expand note"
-                        })
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut AppState| {
-                            if !s.plan_board_ui.expanded_note_ids.remove(&note_id_toggle) {
-                                s.plan_board_ui
-                                    .expanded_note_ids
-                                    .insert(note_id_toggle.clone());
-                            }
-                        });
-                }
-                let copy_btn = el()
-                    .key(format!("plan-note-copy-{idx}"))
-                    .role("button")
-                    .label("Copy note")
-                    .focusable(true)
-                    .h(20.0)
-                    .px(5.0)
-                    .shrink_by(0.0)
-                    .center()
-                    .radius(4.0)
-                    .cursor(Cursor::Pointer)
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                        tx.copy(note_body_copy.clone());
-                        s.push_success_toast("Note copied to clipboard");
-                    })
-                    .child(
-                        text("Copy")
-                            .font(TextStyle::new(10.5, 500.0))
-                            .color(p.text_dim)
-                            .a11y_hidden(),
-                    );
-                let dismiss_btn = el()
-                    .key(format!("plan-note-dismiss-{idx}"))
-                    .role("button")
-                    .label("Dismiss note")
-                    .focusable(true)
-                    .size(20.0, 20.0)
-                    .shrink_by(0.0)
-                    .center()
-                    .radius(5.0)
-                    .cursor(Cursor::Pointer)
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut AppState| s.remove_board_note(&note_id_dismiss))
-                    .child(
-                        text("×")
-                            .font(TextStyle::new(12.5, 500.0))
-                            .color(p.text_dim)
-                            .a11y_hidden(),
-                    );
-                let mut note_header = row().w_full().min_w(0.0).center_y().gap(6.0).child(
-                    text(note.topic.clone())
-                        .font(TextStyle::new(11.5, 600.0).mono())
-                        .color(p.accent)
-                        .min_w(0.0)
-                        .truncate(),
-                );
-                if let Some(kind) = note.kind {
-                    note_header = note_header.child(
-                        el().px(4.0)
-                            .py(1.0)
-                            .radius(4.0)
-                            .shrink_by(0.0)
-                            .fill(p.bg_raised)
-                            .border(1.0, p.border)
-                            .child(
-                                text(kind.as_str())
-                                    .font(TextStyle::new(9.5, 500.0).mono())
-                                    .color(p.text_dim),
-                            ),
-                    );
-                }
-                if note.revision > 1 {
-                    note_header = note_header.child(
-                        text(format!("v{}", note.revision))
-                            .font(TextStyle::new(10.0, 400.0).mono())
-                            .color(p.text_dim)
-                            .shrink_by(0.0),
-                    );
-                }
-                note_header = note_header
-                    .child(
-                        text(author.to_string())
-                            .font(mono)
-                            .color(p.text_dim)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(spacer())
-                    .child(copy_btn)
-                    .child(dismiss_btn);
-                body = body.child(
-                    col()
-                        .key(format!("plan-note-{idx}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .padding(space::S2)
-                        .gap(3.0)
-                        .radius(radius::MD)
-                        .fill(p.bg_panel)
-                        .border(1.0, p.border)
-                        .child(note_header)
-                        .child(body_el),
-                );
-            }
-        }
-    }
-
-    col()
-        .key("plan-board-pane")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .radius(radius::LG)
-        .fill(p.bg)
-        .border(1.0, p.border)
-        .child(header)
-        .child(el().w_full().h(1.0).fill(p.border))
-        .child(actions_bar)
-        .child(el().w_full().h(1.0).fill(p.border))
-        .child(body)
-}
+pub(crate) use crate::plan_board_view::plan_board_pane;

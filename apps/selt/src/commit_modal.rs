@@ -150,49 +150,110 @@ pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option
     }
     let mono = TextStyle::new(11.5, 400.0).mono();
     let subj_len = state.commit_modal.subject_input.text.trim().chars().count();
-    let counter_color = if subj_len > 72 { p.red } else { p.text_dim };
+    let over_limit = subj_len > 72;
+    let counter_color = if over_limit { p.red } else { p.text_dim };
 
-    let card = col()
-        .key("commit-message-modal")
-        .role("dialog")
-        .label("Commit Message")
-        .w(520.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(10.0)
+    let header = row()
+        .key("commit-modal-header")
+        .w_full()
+        .h(42.0)
+        .px(16.0)
+        .center_y()
+        .gap(10.0)
         .fill(p.bg_panel)
-        .border(1.0, p.border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(
             row()
-                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
                 .center_y()
-                .justify_between()
+                .gap(6.0)
                 .child(
-                    text(format!(
-                        "Commit Message · {}",
-                        state.commit_modal.source_label
-                    ))
-                    .font(TextStyle::new(13.5, 600.0))
-                    .color(p.text),
+                    text("Commit Message")
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(p.text)
+                        .shrink_by(0.0),
                 )
                 .child(
-                    text(if state.commit_modal.loading {
-                        "Drafting with agent…".to_string()
-                    } else {
-                        format!("{subj_len}/72")
-                    })
-                    .font(mono)
-                    .color(counter_color),
+                    text("·")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.text_dim.alpha(0.55))
+                        .shrink_by(0.0),
+                )
+                .child(
+                    text(state.commit_modal.source_label.clone())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.text_dim)
+                        .min_w(0.0)
+                        .truncate(),
                 ),
         )
         .child(
+            el().key("commit-modal-counter")
+                .h(20.0)
+                .px(8.0)
+                .center()
+                .shrink_by(0.0)
+                .radius(999.0)
+                .fill(if over_limit {
+                    p.red.alpha(0.14)
+                } else {
+                    p.bg_raised
+                })
+                .child(
+                    text(if state.commit_modal.loading {
+                        "Drafting…".to_string()
+                    } else {
+                        format!("{subj_len}/72")
+                    })
+                    .font(TextStyle::new(11.0, 500.0).mono())
+                    .color(if state.commit_modal.loading {
+                        p.accent
+                    } else {
+                        counter_color
+                    }),
+                ),
+        )
+        .child(
+            el().key("commit-modal-close")
+                .role("button")
+                .label("Close commit modal")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(6.0)
+                .cursor(Cursor::Pointer)
+                .hover(p.bg_hover)
+                .on_press(|s: &mut AppState| s.close_commit_modal())
+                .child(
+                    text("×")
+                        .font(TextStyle::new(15.0, 400.0))
+                        .color(p.text_dim)
+                        .a11y_hidden(),
+                ),
+        );
+
+    let fields = col()
+        .key("commit-modal-fields")
+        .w_full()
+        .min_w(0.0)
+        .radius(radius::MD)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55))
+        .child(
             col()
+                .key("commit-subject-group")
                 .w_full()
-                .gap(4.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(6.0)
                 .child(
                     text("SUBJECT")
                         .font(TextStyle::new(10.0, 600.0))
-                        .color(p.text_dim),
+                        .color(p.text_dim.alpha(0.7)),
                 )
                 .child(
                     text_input(&state.commit_modal.subject_input, mono)
@@ -201,36 +262,52 @@ pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option
                         .single_line()
                         .align_y(Align::Center)
                         .w_full()
-                        .h(28.0)
-                        .px(8.0)
+                        .h(30.0)
+                        .px(10.0)
                         .radius(radius::SM)
                         .fill(p.bg)
-                        .border(1.0, if subj_len > 72 { p.red } else { p.border })
+                        .border(
+                            1.0,
+                            if over_limit {
+                                p.red
+                            } else {
+                                p.border.alpha(0.7)
+                            },
+                        )
                         .color(p.text)
                         .placeholder("feat(scope): concise summary", p.text_dim)
                         .on_edit(|s: &mut AppState| &mut s.commit_modal.subject_input),
                 ),
         )
         .child(
-            col()
+            el().key("commit-fields-sep")
                 .w_full()
-                .gap(4.0)
+                .h(1.0)
+                .fill(p.border.alpha(0.45)),
+        )
+        .child(
+            col()
+                .key("commit-body-group")
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(6.0)
                 .child(
                     text("BODY (OPTIONAL)")
                         .font(TextStyle::new(10.0, 600.0))
-                        .color(p.text_dim),
+                        .color(p.text_dim.alpha(0.7)),
                 )
                 .child(
                     text_input(&state.commit_modal.body_input, mono)
                         .key("commit-body-input")
                         .label("Commit body")
                         .w_full()
-                        .h(84.0)
-                        .px(8.0)
-                        .py(6.0)
+                        .h(88.0)
+                        .px(10.0)
+                        .py(8.0)
                         .radius(radius::SM)
                         .fill(p.bg)
-                        .border(1.0, p.border)
+                        .border(1.0, p.border.alpha(0.7))
                         .color(p.text)
                         .placeholder(
                             "Optional explanation of why this change was made…",
@@ -238,77 +315,98 @@ pub(crate) fn commit_message_overlay(state: &AppState, p: SeltPalette) -> Option
                         )
                         .on_edit(|s: &mut AppState| &mut s.commit_modal.body_input),
                 ),
+        );
+
+    let footer = row()
+        .key("commit-modal-footer")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .center_y()
+        .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))
+        .child(spacer())
+        .child(
+            el().key("commit-modal-cancel")
+                .role("button")
+                .label("Cancel")
+                .focusable(true)
+                .h(28.0)
+                .px(space::S3)
+                .center()
+                .radius(radius::SM)
+                .cursor(Cursor::Pointer)
+                .fill(p.bg_raised)
+                .hover(p.bg_hover)
+                .on_press(|s: &mut AppState| s.close_commit_modal())
+                .child(
+                    text("Cancel")
+                        .font(type_::LABEL)
+                        .color(p.text)
+                        .a11y_hidden(),
+                ),
         )
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(spacer())
+            el().key("commit-modal-copy")
+                .role("button")
+                .label("Copy commit message")
+                .focusable(true)
+                .h(28.0)
+                .px(space::S3)
+                .center()
+                .radius(radius::SM)
+                .cursor(Cursor::Pointer)
+                .fill(p.bg_raised)
+                .hover(p.bg_hover)
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.copy_commit_modal_message(tx))
                 .child(
-                    el().key("commit-modal-cancel")
-                        .role("button")
-                        .label("Cancel")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(space::S3)
-                        .center()
-                        .radius(radius::SM)
-                        .cursor(Cursor::Pointer)
-                        .fill(p.bg_raised)
-                        .hover(p.bg_hover)
-                        .border(1.0, p.border)
-                        .on_press(|s: &mut AppState| s.close_commit_modal())
-                        .child(
-                            text("Cancel")
-                                .font(type_::LABEL)
-                                .color(p.text)
-                                .a11y_hidden(),
-                        ),
-                )
+                    text("Copy message")
+                        .font(type_::LABEL)
+                        .color(p.text)
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            el().key("commit-modal-send")
+                .role("button")
+                .label("Send git commit to terminal")
+                .focusable(true)
+                .h(28.0)
+                .px(space::S3)
+                .center()
+                .radius(radius::SM)
+                .cursor(Cursor::Pointer)
+                .fill(p.accent.alpha(0.18))
+                .hover(p.accent.alpha(0.28))
+                .on_press(|s: &mut AppState| s.send_commit_modal_to_terminal())
                 .child(
-                    el().key("commit-modal-copy")
-                        .role("button")
-                        .label("Copy commit message")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(space::S3)
-                        .center()
-                        .radius(radius::SM)
-                        .cursor(Cursor::Pointer)
-                        .fill(p.bg_raised)
-                        .hover(p.bg_hover)
-                        .border(1.0, p.border)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| s.copy_commit_modal_message(tx))
-                        .child(
-                            text("Copy message")
-                                .font(type_::LABEL)
-                                .color(p.text)
-                                .a11y_hidden(),
-                        ),
-                )
-                .child(
-                    el().key("commit-modal-send")
-                        .role("button")
-                        .label("Send git commit to terminal")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(space::S3)
-                        .center()
-                        .radius(radius::SM)
-                        .cursor(Cursor::Pointer)
-                        .fill(p.accent.alpha(0.18))
-                        .hover(p.accent.alpha(0.28))
-                        .border(1.0, p.accent)
-                        .on_press(|s: &mut AppState| s.send_commit_modal_to_terminal())
-                        .child(
-                            text("Paste git commit")
-                                .font(type_::LABEL)
-                                .color(p.accent)
-                                .a11y_hidden(),
-                        ),
+                    text("Paste git commit")
+                        .font(type_::LABEL)
+                        .color(p.accent)
+                        .a11y_hidden(),
                 ),
         );
+
+    let card = col()
+        .key("commit-message-modal")
+        .role("dialog")
+        .label("Commit Message")
+        .w(520.0)
+        .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .child(header)
+        .child(
+            col()
+                .key("commit-modal-body")
+                .w_full()
+                .padding(16.0)
+                .child(fields),
+        )
+        .child(footer);
 
     Some(
         el().key("commit-message-backdrop")

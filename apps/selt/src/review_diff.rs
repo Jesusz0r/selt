@@ -68,33 +68,45 @@ fn render_hunk_card(
         .key(format!("review-hunk-{idx}"))
         .w_full()
         .min_w(0.0)
-        .clip_x()
         .radius(radius::MD)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
         .fill(p.bg_panel)
         .border(
             1.0,
             if is_active {
-                p.accent.alpha(0.55)
+                p.accent.alpha(0.45)
             } else {
-                p.border
+                p.border.alpha(0.55)
             },
         )
         .child(
             row()
                 .w_full()
-                .h(32.0)
-                .px(space::S2)
+                .h(34.0)
+                .px(14.0)
                 .center_y()
-                .gap(6.0)
-                .fill(p.bg_raised)
-                .on_press(move |s: &mut AppState| s.select_review_hunk(idx))
+                .gap(8.0)
+                .fill(p.bg_raised.alpha(0.7))
                 .child(
-                    text(range)
-                        .font(mono)
-                        .color(if is_active { p.accent } else { p.text_dim })
+                    el().key(format!("review-hunk-head-{idx}"))
                         .grow(1.0)
                         .min_w(0.0)
-                        .truncate(),
+                        .h_full()
+                        .center_y()
+                        .on_press(move |s: &mut AppState| s.select_review_hunk(idx))
+                        .child(
+                            text(range)
+                                .font(mono)
+                                .color(if is_active {
+                                    p.accent
+                                } else {
+                                    p.text_dim.alpha(0.65)
+                                })
+                                .w_full()
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
                 )
                 .child(action_pill(
                     format!("review-hunk-accept-{idx}"),
@@ -111,7 +123,7 @@ fn render_hunk_card(
                     move |s| s.review_revert_hunk(spec_rev.clone()),
                 )),
         )
-        .child(el().w_full().h(1.0).fill(p.border));
+        .child(el().w_full().h(1.0).fill(p.border.alpha(0.45)));
 
     let body = if side_by_side {
         render_side_by_side_body(idx, h, base_lines, cur_lines, mono, p)
@@ -236,10 +248,28 @@ fn unified_line(
     let new_s = new_ln
         .map(|n| format!("{n:>4}"))
         .unwrap_or_else(|| "    ".into());
+    let wash = match prefix {
+        "+" => p.green.alpha(0.08),
+        "-" => p.red.alpha(0.08),
+        _ => Color::TRANSPARENT,
+    };
     row()
+        .w_full()
+        .px(4.0)
         .gap(6.0)
-        .child(text(old_s).font(mono).color(p.text_dim).shrink_by(0.0))
-        .child(text(new_s).font(mono).color(p.text_dim).shrink_by(0.0))
+        .fill(wash)
+        .child(
+            text(old_s)
+                .font(mono)
+                .color(p.text_dim.alpha(0.55))
+                .shrink_by(0.0),
+        )
+        .child(
+            text(new_s)
+                .font(mono)
+                .color(p.text_dim.alpha(0.55))
+                .shrink_by(0.0),
+        )
         .child(
             text(format!("{prefix} {content}"))
                 .font(mono)
@@ -348,9 +378,22 @@ fn split_cell(
     let ln_s = ln
         .map(|n| format!("{n:>4}"))
         .unwrap_or_else(|| "    ".into());
+    let wash = match prefix {
+        "+" => p.green.alpha(0.08),
+        "-" => p.red.alpha(0.08),
+        _ => Color::TRANSPARENT,
+    };
     row()
+        .w_full()
+        .px(4.0)
         .gap(6.0)
-        .child(text(ln_s).font(mono).color(p.text_dim).shrink_by(0.0))
+        .fill(wash)
+        .child(
+            text(ln_s)
+                .font(mono)
+                .color(p.text_dim.alpha(0.55))
+                .shrink_by(0.0),
+        )
         .child(
             text(format!("{prefix} {content}"))
                 .font(mono)
@@ -376,14 +419,15 @@ pub(crate) fn render_snapshot_pane(
     let mut header = row()
         .key("snapshot-header")
         .w_full()
-        .h(38.0)
-        .px(10.0)
+        .h(42.0)
+        .px(16.0)
         .center_y()
-        .gap(6.0)
+        .gap(10.0)
         .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(
             text(format!("Snapshot #{} · {}", snap.seq, snap.label))
-                .font(TextStyle::new(11.5, 600.0).mono())
+                .font(TextStyle::new(13.0, 600.0))
                 .color(p.text)
                 .grow(1.0)
                 .min_w(0.0)
@@ -393,10 +437,16 @@ pub(crate) fn render_snapshot_pane(
     if let Some(sid) = &snap.state_id {
         let short = &sid[..sid.len().min(8)];
         header = header.child(
-            text(format!("#{short}"))
-                .font(TextStyle::new(10.5, 500.0).mono())
-                .color(p.text_dim)
-                .shrink_by(0.0),
+            el().px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .shrink_by(0.0)
+                .fill(p.bg_raised)
+                .child(
+                    text(format!("#{short}"))
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(p.text_dim),
+                ),
         );
     }
     header = header.child(panel_close_btn(
@@ -412,11 +462,12 @@ pub(crate) fn render_snapshot_pane(
     let mut actions_bar = row()
         .key("snapshot-actions-bar")
         .w_full()
-        .h(34.0)
-        .px(space::S2)
+        .h(36.0)
+        .px(16.0)
         .center_y()
-        .gap(6.0)
-        .fill(p.bg_panel)
+        .gap(8.0)
+        .fill(p.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(spacer())
         .child(action_pill(
             "snapshot-open-editor",
@@ -546,14 +597,13 @@ pub(crate) fn render_snapshot_pane(
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .clip_x()
         .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)
         .child(header)
-        .child(el().w_full().h(1.0).fill(p.border))
         .child(actions_bar)
-        .child(el().w_full().h(1.0).fill(p.border))
         .child(lines_viewport)
 }
 

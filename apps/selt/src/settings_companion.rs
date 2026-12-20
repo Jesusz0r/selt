@@ -339,13 +339,16 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
         ))
         .child(
             row()
+                .key("companion-status-card")
                 .w_full()
-                .padding(12.0)
+                .padding(14.0)
                 .center_y()
                 .justify_between()
                 .radius(radius::MD)
-                .fill(p.bg_raised)
-                .border(1.0, p.border)
+                .continuous_corners()
+                .clip_rounded(radius::MD)
+                .fill(p.bg_panel)
+                .border(1.0, p.border.alpha(0.55))
                 .child(
                     col()
                         .gap(3.0)
@@ -420,10 +423,10 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
                     .align_y(Align::Center)
                     .w(120.0)
                     .h(28.0)
-                    .px(8.0)
+                    .px(10.0)
                     .radius(radius::SM)
-                    .fill(p.bg)
-                    .border(1.0, p.border)
+                    .fill(p.bg_panel)
+                    .border(1.0, p.border.alpha(0.55))
                     .color(p.text)
                     .placeholder("0", p.text_dim)
                     .on_edit(|s: &mut AppState| &mut s.mcp_ui.companion.port_input)
@@ -440,14 +443,19 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
         )
         .child(group_label("PAIRING & SESSIONS", p));
 
-    let mut actions = row().w_full().center_y().gap(8.0).child(choice_pill(
-        "companion-pair-btn".into(),
-        "Generate Pairing Code",
-        TextStyle::new(11.5, 600.0),
-        false,
-        p,
-        |s, _| s.generate_companion_pairing(),
-    ));
+    let mut actions = row()
+        .key("companion-actions")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(choice_pill(
+            "companion-pair-btn".into(),
+            "Generate Pairing Code",
+            TextStyle::new(11.5, 600.0),
+            false,
+            p,
+            |s, _| s.generate_companion_pairing(),
+        ));
     if let Some(u) = url_copy {
         actions = actions.child(choice_pill(
             "companion-copy-url".into(),
@@ -482,12 +490,12 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
                 .key("companion-revoke-btn")
                 .role("button")
                 .label("Revoke All")
-                .h(28.0)
+                .h(26.0)
                 .px(11.0)
+                .shrink_by(0.0)
                 .center()
                 .radius(radius::SM)
                 .fill(p.bg_raised.alpha(0.5))
-                .border(1.0, p.border)
                 .child(
                     text("Revoke All")
                         .font(TextStyle::new(11.5, 500.0))
@@ -502,12 +510,14 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
             row()
                 .key("companion-pairing-code")
                 .w_full()
-                .padding(12.0)
+                .padding(14.0)
                 .center_y()
                 .justify_between()
                 .radius(radius::MD)
-                .fill(p.bg)
-                .border(1.0, p.accent)
+                .continuous_corners()
+                .clip_rounded(radius::MD)
+                .fill(p.accent.alpha(0.06))
+                .border(1.0, p.accent.alpha(0.35))
                 .child(
                     text(format!("Single-use code: {}", pair.code))
                         .font(TextStyle::new(14.0, 700.0).mono())

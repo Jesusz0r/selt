@@ -101,13 +101,19 @@ fn worldlines_challenge_evidence_profiles_clickable_diff_bundle_and_mine_guard()
     rt.click("worldlines-refresh-btn");
     rt.frame(1.0 / 60.0);
 
-    // Click changed file on Candidate A -> renders per-file diff preview.
+    // Expand changed files chip on Candidate A -> click file -> switches to Compare.
+    rt.click("worldline-cand-files-a-0");
+    rt.frame(1.0 / 60.0);
     assert!(rt.find("worldline-file-diff-a-0-0").is_some());
     rt.click("worldline-file-diff-a-0-0");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("worldlines-file-diff-preview").is_some());
 
-    // Export Candidate A bundle to disk.
+    // Return to Pairs, expand More ▾ on Candidate A, and export bundle to disk.
+    rt.click("worldlines-tab-pairs");
+    rt.frame(1.0 / 60.0);
+    rt.click("worldline-cand-more-a-0");
+    rt.frame(1.0 / 60.0);
     rt.click("worldline-bundle-a-0");
     rt.frame(1.0 / 60.0);
     assert!(
@@ -117,13 +123,17 @@ fn worldlines_challenge_evidence_profiles_clickable_diff_bundle_and_mine_guard()
             .any(|t| t.message.contains("Exported Candidate A bundle"))
     );
 
-    // Switch profile to `Fewer Deps` and evaluate 6-adapter Evidence.
+    // Switch to Evidence tab to select `Fewer Deps`, then return to Pairs and evaluate.
+    rt.click("worldlines-tab-evidence");
+    rt.frame(1.0 / 60.0);
     rt.click("evidence-profile-fewer-dependencies");
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.worldlines_ui.evidence_profile,
         EvidenceProfile::FewerDependencies
     );
+    rt.click("worldlines-tab-pairs");
+    rt.frame(1.0 / 60.0);
     rt.click("worldline-evidence-btn-0");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("worldline-evidence-card-0").is_some());
@@ -135,6 +145,10 @@ fn worldlines_challenge_evidence_profiles_clickable_diff_bundle_and_mine_guard()
         verdict.candidate_a.trajectory.mine_conflicts,
         vec!["src/lib.rs"]
     );
+
+    // Return to Pairs for Mine conflict guard checks on Promote A.
+    rt.click("worldlines-tab-pairs");
+    rt.frame(1.0 / 60.0);
 
     // 1st click on Promote A is blocked by Mine conflict guard.
     rt.click("worldline-promote-a-0");

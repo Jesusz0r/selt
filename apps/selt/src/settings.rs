@@ -1,6 +1,6 @@
 //! Full Mineral Precision Settings modal backed by `AppPreferences` persistence.
 
-use rune::tok::{TextStyle, radius, type_};
+use rune::tok::{TextStyle, radius};
 use rune::{
     Align, Color, ColorScheme, Cursor, El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text,
     text_input,
@@ -187,16 +187,42 @@ pub(crate) fn section_heading(title: &'static str, subtitle: &'static str, p: Se
     col()
         .w_full()
         .gap(3.0)
-        .child(text(title).font(TextStyle::new(15.0, 600.0)).color(p.text))
+        .child(text(title).font(TextStyle::new(14.0, 600.0)).color(p.text))
         .child(
             text(subtitle)
-                .font(TextStyle::new(11.5, 400.0))
+                .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_dim),
         )
 }
 
 pub(crate) fn group_label(label: &'static str, p: SeltPalette) -> El {
-    text(label).font(type_::SECTION).color(p.text_dim)
+    text(label)
+        .font(TextStyle::new(10.5, 600.0))
+        .color(p.text_dim.alpha(0.7))
+}
+
+pub(crate) fn grouped_list(key: &'static str, rows: Vec<El>, p: SeltPalette) -> El {
+    let mut box_el = col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .radius(radius::MD)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55));
+    for (idx, item) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            box_el = box_el.child(
+                el().key(format!("{key}-div-{idx}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.45)),
+            );
+        }
+        box_el = box_el.child(item);
+    }
+    box_el
 }
 
 fn nav_item(
@@ -219,21 +245,21 @@ fn nav_item(
         .px(10.0)
         .center_y()
         .gap(8.0)
-        .radius(7.0)
+        .radius(6.0)
         .cursor(Cursor::Pointer)
         .fill(if active {
-            p.bg_raised
+            p.accent.alpha(0.08)
         } else {
             Color::TRANSPARENT
         })
-        .hover(p.bg_hover)
-        .border(1.0, if active { p.border } else { Color::TRANSPARENT })
+        .hover(if active {
+            p.accent.alpha(0.11)
+        } else {
+            p.bg_hover.alpha(0.65)
+        })
         .on_press(move |s: &mut AppState| {
             tab.activate(s, &query_for_jump);
         });
-    if active {
-        item = item.child(el().size(3.0, 14.0).radius(1.5).fill(p.accent));
-    }
     item = item.child(
         text(label)
             .grow(1.0)
@@ -245,24 +271,17 @@ fn nav_item(
     );
     if let Some(b) = badge {
         item = item.child(
-            el().px(6.0)
+            el().key(format!("{key}-badge"))
+                .px(6.0)
                 .h(18.0)
                 .shrink_by(0.0)
                 .center()
                 .radius(999.0)
                 .fill(if active {
-                    p.accent.alpha(0.16)
+                    p.accent.alpha(0.14)
                 } else {
                     p.bg_raised
                 })
-                .border(
-                    1.0,
-                    if active {
-                        p.accent.alpha(0.45)
-                    } else {
-                        p.border
-                    },
-                )
                 .child(
                     text(b)
                         .font(TextStyle::new(10.0, 600.0).mono())
@@ -287,20 +306,27 @@ pub(crate) fn choice_pill(
         .label(label.to_string())
         .checked(active)
         .focusable(true)
-        .h(28.0)
+        .h(26.0)
         .px(11.0)
         .shrink_by(0.0)
         .center()
         .radius(radius::SM)
         .cursor(Cursor::Pointer)
-        .fill(if active { p.accent } else { p.bg_raised })
-        .hover(if active { p.accent } else { p.bg_hover })
-        .border(1.0, if active { p.accent } else { p.border })
+        .fill(if active {
+            p.accent.alpha(0.14)
+        } else {
+            p.bg_raised
+        })
+        .hover(if active {
+            p.accent.alpha(0.20)
+        } else {
+            p.bg_hover
+        })
         .on_press(on_press)
         .child(
             text(label.to_string())
                 .font(font)
-                .color(if active { p.on_accent } else { p.text })
+                .color(if active { p.accent } else { p.text })
                 .a11y_hidden(),
         )
 }
@@ -313,7 +339,7 @@ pub(crate) fn theme_card(id: ThemeId, active: bool, p: SeltPalette) -> El {
         .gap(2.0)
         .radius(5.0)
         .fill(sw.bg)
-        .border(1.0, sw.border)
+        .border(1.0, sw.border.alpha(0.75))
         .child(
             row()
                 .w_full()
@@ -333,13 +359,30 @@ pub(crate) fn theme_card(id: ThemeId, active: bool, p: SeltPalette) -> El {
         .focusable(true)
         .grow(1.0)
         .min_w(0.0)
-        .padding(10.0)
+        .padding(12.0)
         .gap(6.0)
-        .radius(9.0)
+        .radius(radius::MD)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
         .cursor(Cursor::Pointer)
-        .fill(if active { p.accent.alpha(0.10) } else { p.bg })
-        .hover(p.bg_hover)
-        .border(1.0, if active { p.accent } else { p.border })
+        .fill(if active {
+            p.accent.alpha(0.08)
+        } else {
+            p.bg_panel
+        })
+        .hover(if active {
+            p.accent.alpha(0.11)
+        } else {
+            p.bg_hover.alpha(0.65)
+        })
+        .border(
+            1.0,
+            if active {
+                p.accent.alpha(0.55)
+            } else {
+                p.border.alpha(0.55)
+            },
+        )
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.update_prefs(|prefs| prefs.theme = id);
             tx.set_color_scheme(if id == ThemeId::Light {
@@ -358,7 +401,7 @@ pub(crate) fn theme_card(id: ThemeId, active: bool, p: SeltPalette) -> El {
         )
         .child(
             text(theme_subtitle(id))
-                .font(TextStyle::new(10.5, 400.0))
+                .font(TextStyle::new(11.0, 400.0))
                 .color(p.text_dim)
                 .a11y_hidden(),
         )
@@ -380,10 +423,10 @@ pub(crate) fn switch_row(
         .w(34.0)
         .h(18.0)
         .px(2.0)
+        .shrink_by(0.0)
         .center_y()
         .radius(9.0)
-        .fill(if enabled { p.accent } else { p.bg })
-        .border(1.0, if enabled { p.accent } else { p.border })
+        .fill(if enabled { p.accent } else { p.bg_raised })
         .child(if enabled { spacer() } else { el() })
         .child(knob)
         .child(if enabled { el() } else { spacer() });
@@ -395,16 +438,14 @@ pub(crate) fn switch_row(
         .checked(enabled)
         .focusable(true)
         .w_full()
-        .px(12.0)
-        .py(9.0)
+        .px(14.0)
+        .py(10.0)
         .center_y()
         .justify_between()
         .gap(12.0)
-        .radius(radius::MD)
         .cursor(Cursor::Pointer)
-        .fill(p.bg)
-        .hover(p.bg_hover)
-        .border(1.0, p.border)
+        .fill(Color::TRANSPARENT)
+        .hover(p.bg_hover.alpha(0.45))
         .on_press(on_toggle)
         .child(
             col()
@@ -413,13 +454,13 @@ pub(crate) fn switch_row(
                 .gap(2.0)
                 .child(
                     text(title)
-                        .font(TextStyle::new(12.0, 500.0))
+                        .font(TextStyle::new(12.5, 500.0))
                         .color(p.text)
                         .a11y_hidden(),
                 )
                 .child(
                     text(subtitle)
-                        .font(TextStyle::new(10.5, 400.0))
+                        .font(TextStyle::new(11.0, 400.0))
                         .color(p.text_dim)
                         .a11y_hidden(),
                 ),
@@ -444,14 +485,18 @@ pub(crate) fn stepper_row(
             .label(format!("{title} {label}"))
             .focusable(!disabled)
             .size(26.0, 26.0)
+            .shrink_by(0.0)
             .center()
             .radius(radius::SM)
             .fill(p.bg_raised)
-            .border(1.0, p.border)
             .child(
                 text(label)
                     .font(TextStyle::new(13.0, 600.0).mono())
-                    .color(if disabled { p.text_dim } else { p.text })
+                    .color(if disabled {
+                        p.text_dim.alpha(0.45)
+                    } else {
+                        p.text
+                    })
                     .a11y_hidden(),
             );
         if !disabled {
@@ -471,25 +516,22 @@ pub(crate) fn stepper_row(
     };
 
     row()
+        .key(format!("{dec_key}-row"))
         .w_full()
-        .px(12.0)
-        .py(9.0)
+        .px(14.0)
+        .py(10.0)
         .center_y()
         .justify_between()
         .gap(12.0)
-        .radius(radius::MD)
-        .cursor(Cursor::Pointer)
-        .fill(p.bg)
-        .border(1.0, p.border)
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(title).font(TextStyle::new(12.0, 500.0)).color(p.text))
+                .child(text(title).font(TextStyle::new(12.5, 500.0)).color(p.text))
                 .child(
                     text(subtitle)
-                        .font(TextStyle::new(10.5, 400.0))
+                        .font(TextStyle::new(11.0, 400.0))
                         .color(p.text_dim),
                 ),
         )
@@ -497,6 +539,7 @@ pub(crate) fn stepper_row(
             row()
                 .center_y()
                 .gap(8.0)
+                .shrink_by(0.0)
                 .child(dec)
                 .child(
                     text(format!("{size_px}px"))
@@ -524,14 +567,15 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
     };
 
     let mut search_bar = row()
+        .key("settings-nav-search-bar")
         .w_full()
         .h(30.0)
-        .px(8.0)
+        .px(9.0)
         .center_y()
         .gap(6.0)
         .radius(radius::SM)
-        .fill(p.bg_raised)
-        .border(1.0, p.border)
+        .fill(p.bg)
+        .border(1.0, p.border.alpha(0.55))
         .child(
             text_input(&state.settings_search, TextStyle::new(11.5, 400.0))
                 .key("settings-nav-search")
@@ -583,7 +627,7 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
         );
     }
 
-    let mut nav_list = col().w_full().gap(10.0);
+    let mut nav_list = col().key("settings-nav-list").w_full().gap(10.0);
     let mut matched_any = false;
     for (group_name, items) in SettingsTab::GROUPS {
         let visible: Vec<_> = items
@@ -598,8 +642,9 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
         }
         matched_any = true;
         let mut group = col()
+            .key(format!("settings-nav-group-{group_name}"))
             .w_full()
-            .gap(3.0)
+            .gap(2.0)
             .child(el().px(10.0).pb(2.0).child(group_label(group_name, p)));
         for (tab, key, label, _) in visible {
             let badge = if tab == SettingsTab::Mcp {
@@ -628,6 +673,7 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
     if !matched_any {
         nav_list = nav_list.child(
             col()
+                .key("settings-nav-empty")
                 .w_full()
                 .px(10.0)
                 .py(8.0)
@@ -657,16 +703,18 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
     };
 
     let nav_rail = col()
+        .key("settings-nav-rail")
         .w(rail_w)
         .shrink_by(0.0)
         .h_full()
         .padding(10.0)
         .gap(10.0)
-        .fill(p.bg)
-        .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 1.0, 0.0, 0.0], p.border.alpha(0.55))
         .child(search_bar)
         .child(
             col()
+                .key("settings-nav-scroll")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -773,6 +821,12 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
         }
     };
 
+    let body_pad = if state.window_span[0] < 720.0 {
+        14.0
+    } else {
+        20.0
+    };
+
     let modal = col()
         .key("settings-modal")
         .role("dialog")
@@ -788,35 +842,44 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
         .max_h(680.0)
         .min_h(0.0)
         .radius(radius::LG)
+        .continuous_corners()
         .clip_rounded(radius::LG)
-        .fill(p.bg_panel)
+        .fill(p.bg)
         .border(1.0, p.border)
         .child(
             row()
+                .key("settings-header")
                 .w_full()
-                .h(52.0)
-                .px(20.0)
+                .h(42.0)
+                .px(16.0)
                 .center_y()
                 .justify_between()
-                .gap(12.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+                .gap(10.0)
+                .fill(p.bg_panel)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
                 .child(
                     row()
                         .grow(1.0)
                         .min_w(0.0)
                         .center_y()
-                        .gap(10.0)
+                        .gap(8.0)
                         .child(
                             text("Settings")
                                 .shrink_by(0.0)
-                                .font(TextStyle::new(15.0, 600.0))
+                                .font(TextStyle::new(13.0, 600.0))
                                 .color(p.text),
+                        )
+                        .child(
+                            text("·")
+                                .shrink_by(0.0)
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(p.text_dim.alpha(0.55)),
                         )
                         .child(
                             text("Workspace, editor, agent, MCP servers, and shortcuts")
                                 .min_w(0.0)
                                 .truncate()
-                                .font(TextStyle::new(11.5, 400.0))
+                                .font(TextStyle::new(12.0, 400.0))
                                 .color(p.text_dim),
                         ),
                 )
@@ -828,11 +891,9 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                         .size(26.0, 26.0)
                         .shrink_by(0.0)
                         .center()
-                        .radius(radius::SM)
+                        .radius(6.0)
                         .cursor(Cursor::Pointer)
-                        .fill(p.bg_raised)
                         .hover(p.bg_hover)
-                        .border(1.0, p.border)
                         .on_press(|s: &mut AppState| s.close_settings_modal())
                         .child(
                             text("×")
@@ -843,27 +904,38 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
                 ),
         )
         .child(
-            row().w_full().grow(1.0).min_h(0.0).child(nav_rail).child(
-                col()
-                    .key("settings-body")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h_full()
-                    .padding(20.0)
-                    .scroll(ScrollSpec::default())
-                    .child(body_content),
-            ),
+            row()
+                .key("settings-content-row")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(nav_rail)
+                .child(
+                    col()
+                        .key("settings-body")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .padding(body_pad)
+                        .scroll(ScrollSpec::default())
+                        .child(body_content),
+                ),
         )
         .child({
             let mut footer = row()
+                .key("settings-footer")
                 .w_full()
-                .h(48.0)
-                .px(20.0)
+                .h(40.0)
+                .px(16.0)
                 .center_y()
                 .justify_between()
-                .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+                .gap(10.0)
+                .fill(p.bg_panel)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))
                 .child(
                     text("Preferences save automatically to local workspace storage")
+                        .min_w(0.0)
+                        .truncate()
                         .font(TextStyle::new(11.0, 400.0))
                         .color(p.text_dim),
                 );

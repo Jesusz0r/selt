@@ -23,6 +23,7 @@ mod notifications;
 mod palette;
 mod palette_view;
 mod plan_board_panel;
+mod plan_board_view;
 mod plan_board_workers;
 mod preview;
 mod preview_ops;
@@ -229,6 +230,7 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                     note_edit: &state.preview_note_input,
                     errors_note_edit: &state.preview_errors_note_input,
                     errors_open: state.preview_errors_open,
+                    more_open: state.preview_more_open,
                     include_errors: state.preview_include_errors,
                     inspect_drag: state.preview_inspect_drag,
                     drawer_tab: state.preview_drawer_tab,

@@ -278,9 +278,14 @@ fn scheduled_tasks_panel_cli_ipc_auto_fire_and_missed_detection_work_end_to_end(
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.right_pane, crate::app::RightPane::Schedules);
     assert!(rt.presented("schedules-pane").is_some());
-    assert!(rt.presented("schedules-missed-banner").is_some());
+    assert!(rt.find("schedules-missed-banner").is_none());
 
-    // Dismiss the missed banner item.
+    // Switch to All projects, filter to Missed, and dismiss the inline missed item.
+    rt.click("schedules-scope-all");
+    rt.frame(1.0 / 60.0);
+    rt.click("schedules-filter-missed");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("schedules-card-0").is_some());
     rt.click("schedules-missed-dismiss-0");
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.schedules_ui.store.missed_count(), 0);
@@ -1484,13 +1489,16 @@ fn plan_board_post_and_read_upsert_isolate_broadcast_and_render() {
     assert!(other_data["notes"].as_array().unwrap().is_empty());
 
     // Render Plan Board pane with active sessions and shared notes.
+    // Auto-select lands on Notes when there are notes and no tasks.
     let mut rt = test_runtime_with(state);
     rt.state.open_plan_board_panel();
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("plan-sessions-header").is_some());
-    assert!(rt.presented("plan-session-0").is_some());
     assert!(rt.presented("plan-notes-header").is_some());
     assert!(rt.presented("plan-note-0").is_some());
+    rt.click("plan-tab-sessions");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("plan-sessions-header").is_some());
+    assert!(rt.presented("plan-session-0").is_some());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
@@ -3713,20 +3721,27 @@ fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
         s.terminals.activate_by_id(&t2);
     });
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("plan-notes-header").is_some());
-    assert!(rt.find("plan-notes-clear-all").is_some());
+    // Auto-select lands on Tasks; bottom Plan drawer is read-only (no collab toggle).
     assert!(rt.presented("plan-task-owner-0").is_some());
     assert!(rt.presented("activity-peer-exchange-0").is_some());
+    assert!(rt.find("activity-collab-toggle").is_none());
     rt.click("plan-task-owner-0");
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.terminals.active_tab().map(|t| t.id.as_str()),
         Some(t1.as_str())
     );
+    rt.click("plan-tab-notes");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("plan-notes-header").is_some());
+    assert!(rt.find("plan-notes-clear-all").is_some());
     rt.click("plan-notes-clear-all");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.plan_board_ui.board_notes.is_empty());
-    assert!(rt.find("plan-notes-header").is_none());
+    assert!(rt.find("plan-notes-clear-all").is_none());
+    rt.click("plan-tab-messages");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("plan-message-0").is_some());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

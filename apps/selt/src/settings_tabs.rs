@@ -13,7 +13,7 @@ use selt_terminal::state::TerminalLayout;
 use crate::app::AppState;
 use crate::palette_view::format_shortcut;
 use crate::settings::{
-    choice_pill, group_label, section_heading, stepper_row, switch_row, theme_card,
+    choice_pill, group_label, grouped_list, section_heading, stepper_row, switch_row, theme_card,
 };
 
 fn layout_key(layout: TerminalLayout) -> &'static str {
@@ -103,8 +103,9 @@ pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
     );
 
     col()
+        .key("settings-tab-body-general")
         .w_full()
-        .gap(16.0)
+        .gap(18.0)
         .child(section_heading(
             "General",
             "Theme, workbench split position, and shared code font family.",
@@ -112,6 +113,7 @@ pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
         ))
         .child(
             col()
+                .key("settings-theme-section")
                 .w_full()
                 .gap(8.0)
                 .child(group_label("THEME", p))
@@ -119,6 +121,7 @@ pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
         )
         .child(
             col()
+                .key("settings-layout-section")
                 .w_full()
                 .gap(8.0)
                 .child(group_label("TERMINAL LAYOUT", p))
@@ -126,6 +129,7 @@ pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
         )
         .child(
             col()
+                .key("settings-font-section")
                 .w_full()
                 .gap(8.0)
                 .child(group_label("CODE FONT FAMILY", p))
@@ -133,60 +137,63 @@ pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
         )
         .child(
             col()
+                .key("settings-cli-section")
                 .w_full()
                 .gap(8.0)
                 .child(group_label("COMMAND LINE", p))
-                .child(
-                    row()
-                        .w_full()
-                        .px(12.0)
-                        .py(9.0)
-                        .center_y()
-                        .justify_between()
-                        .gap(12.0)
-                        .radius(radius::MD)
-                        .fill(p.bg)
-                        .border(1.0, p.border)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(2.0)
-                                .child(
-                                    text("selt CLI in PATH")
-                                        .font(TextStyle::new(12.0, 500.0))
-                                        .color(p.text),
+                .child(grouped_list(
+                    "settings-cli-group",
+                    vec![
+                        row()
+                            .key("settings-cli-row")
+                            .w_full()
+                            .px(14.0)
+                            .py(10.0)
+                            .center_y()
+                            .justify_between()
+                            .gap(12.0)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(
+                                        text("selt CLI in PATH")
+                                            .font(TextStyle::new(12.5, 500.0))
+                                            .color(p.text),
+                                    )
+                                    .child(
+                                        text(if state.cli_installed {
+                                            "Installed in ~/.local/bin/selt"
+                                        } else {
+                                            "Link the running binary to ~/.local/bin/selt"
+                                        })
+                                        .font(TextStyle::new(11.0, 400.0))
+                                        .color(p.text_dim),
+                                    ),
+                            )
+                            .child(if state.cli_installed {
+                                choice_pill(
+                                    "settings-cli-uninstall".to_string(),
+                                    "Uninstall CLI",
+                                    TextStyle::new(11.5, 500.0),
+                                    false,
+                                    p,
+                                    |s, _| s.uninstall_cli_command(),
                                 )
-                                .child(
-                                    text(if state.cli_installed {
-                                        "Installed in ~/.local/bin/selt"
-                                    } else {
-                                        "Link the running binary to ~/.local/bin/selt"
-                                    })
-                                    .font(TextStyle::new(10.5, 400.0))
-                                    .color(p.text_dim),
-                                ),
-                        )
-                        .child(if state.cli_installed {
-                            choice_pill(
-                                "settings-cli-uninstall".to_string(),
-                                "Uninstall CLI",
-                                TextStyle::new(11.5, 500.0),
-                                false,
-                                p,
-                                |s, _| s.uninstall_cli_command(),
-                            )
-                        } else {
-                            choice_pill(
-                                "settings-cli-install".to_string(),
-                                "Install CLI",
-                                TextStyle::new(11.5, 500.0),
-                                true,
-                                p,
-                                |s, _| s.install_cli_command(),
-                            )
-                        }),
-                ),
+                            } else {
+                                choice_pill(
+                                    "settings-cli-install".to_string(),
+                                    "Install CLI",
+                                    TextStyle::new(11.5, 500.0),
+                                    true,
+                                    p,
+                                    |s, _| s.install_cli_command(),
+                                )
+                            }),
+                    ],
+                    p,
+                )),
         )
         .child(web_preview_settings_section(state, p))
         .child(updates_settings_section(state, p))
@@ -195,13 +202,12 @@ pub(crate) fn general_tab(state: &AppState, p: SeltPalette) -> El {
 fn web_preview_settings_section(state: &AppState, p: SeltPalette) -> El {
     let controls = if state.bg_clear_browser_data.is_some() {
         el().key("settings-clear-browser-data-busy")
-            .h(28.0)
+            .h(26.0)
             .px(11.0)
             .shrink_by(0.0)
             .center()
             .radius(radius::SM)
             .fill(p.bg_raised)
-            .border(1.0, p.border)
             .child(
                 text("Clearing…")
                     .font(TextStyle::new(11.5, 500.0))
@@ -209,6 +215,7 @@ fn web_preview_settings_section(state: &AppState, p: SeltPalette) -> El {
             )
     } else if state.confirm_clear_browser_data {
         row()
+            .key("settings-clear-browser-confirm")
             .shrink_by(0.0)
             .center_y()
             .gap(6.0)
@@ -228,7 +235,7 @@ fn web_preview_settings_section(state: &AppState, p: SeltPalette) -> El {
                     .role("button")
                     .label("Confirm clear all browser data")
                     .focusable(true)
-                    .h(28.0)
+                    .h(26.0)
                     .px(11.0)
                     .shrink_by(0.0)
                     .center()
@@ -236,7 +243,6 @@ fn web_preview_settings_section(state: &AppState, p: SeltPalette) -> El {
                     .cursor(rune::Cursor::Pointer)
                     .fill(p.red)
                     .hover(p.red.alpha(0.88))
-                    .border(1.0, p.red)
                     .on_press(|s: &mut AppState, tx: &mut Tx| {
                         tx.instant();
                         s.clear_all_browser_data_command();
@@ -263,44 +269,47 @@ fn web_preview_settings_section(state: &AppState, p: SeltPalette) -> El {
     };
 
     col()
+        .key("settings-web-preview-section")
         .w_full()
         .gap(8.0)
         .child(group_label("WEB PREVIEW", p))
-        .child(
-            row()
-                .w_full()
-                .px(12.0)
-                .py(9.0)
-                .center_y()
-                .justify_between()
-                .gap(12.0)
-                .instant_changes()
-                .radius(radius::MD)
-                .fill(p.bg)
-                .border(1.0, p.border)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink_by(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("Browser cookies & site data")
-                                .font(TextStyle::new(12.0, 500.0))
-                                .color(p.text),
-                        )
-                        .child(
-                            text("Shared across projects and restarts. Use Private on a tab to isolate.")
-                                .key("settings-web-preview-subtitle")
-                                .w_full()
-                                .min_w(0.0)
-                                .wrap_anywhere()
-                                .font(TextStyle::new(10.5, 400.0))
-                                .color(p.text_dim),
-                        ),
-                )
-                .child(controls),
-        )
+        .child(grouped_list(
+            "settings-web-preview-group",
+            vec![
+                row()
+                    .key("settings-web-preview-row")
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(12.0)
+                    .instant_changes()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink_by(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Browser cookies & site data")
+                                    .font(TextStyle::new(12.5, 500.0))
+                                    .color(p.text),
+                            )
+                            .child(
+                                text("Shared across projects and restarts. Use Private on a tab to isolate.")
+                                    .key("settings-web-preview-subtitle")
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .wrap_anywhere()
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(p.text_dim),
+                            ),
+                    )
+                    .child(controls),
+            ],
+            p,
+        ))
 }
 
 fn updates_settings_section(state: &AppState, p: SeltPalette) -> El {
@@ -319,12 +328,12 @@ fn updates_settings_section(state: &AppState, p: SeltPalette) -> El {
         | AppUpdateState::Available { .. }
         | AppUpdateState::Downloading { .. } => el()
             .key("settings-update-busy")
-            .h(28.0)
+            .h(26.0)
             .px(11.0)
+            .shrink_by(0.0)
             .center()
             .radius(radius::SM)
             .fill(p.bg_raised)
-            .border(1.0, p.border)
             .child(
                 text(match &state.app_update_state {
                     AppUpdateState::Checking => "Checking…".to_string(),
@@ -339,12 +348,12 @@ fn updates_settings_section(state: &AppState, p: SeltPalette) -> El {
             ),
         AppUpdateState::Disabled => el()
             .key("settings-update-disabled")
-            .h(28.0)
+            .h(26.0)
             .px(11.0)
+            .shrink_by(0.0)
             .center()
             .radius(radius::SM)
             .fill(p.bg_raised)
-            .border(1.0, p.border)
             .child(
                 text("Packaged only")
                     .font(TextStyle::new(11.5, 500.0))
@@ -365,51 +374,55 @@ fn updates_settings_section(state: &AppState, p: SeltPalette) -> El {
     };
 
     col()
+        .key("settings-updates-section")
         .w_full()
         .gap(8.0)
         .child(group_label("UPDATES", p))
-        .child(
-            row()
-                .w_full()
-                .px(12.0)
-                .py(9.0)
-                .center_y()
-                .justify_between()
-                .gap(12.0)
-                .radius(radius::MD)
-                .fill(p.bg)
-                .border(1.0, p.border)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(format!("Selt v{version}"))
-                                .font(TextStyle::new(12.0, 500.0))
-                                .color(p.text),
-                        )
-                        .child(
-                            text(summary)
-                                .w_full()
-                                .min_w(0.0)
-                                .wrap_anywhere()
-                                .font(TextStyle::new(10.5, 400.0))
-                                .color(match state.app_update_state {
-                                    AppUpdateState::Ready { .. } => p.accent,
-                                    AppUpdateState::Error { .. } => p.red,
-                                    _ => p.text_dim,
-                                }),
-                        ),
-                )
-                .child(action_btn),
-        )
+        .child(grouped_list(
+            "settings-updates-group",
+            vec![
+                row()
+                    .key("settings-updates-row")
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(format!("Selt v{version}"))
+                                    .font(TextStyle::new(12.5, 500.0))
+                                    .color(p.text),
+                            )
+                            .child(
+                                text(summary)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .wrap_anywhere()
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(match state.app_update_state {
+                                        AppUpdateState::Ready { .. } => p.accent,
+                                        AppUpdateState::Error { .. } => p.red,
+                                        _ => p.text_dim,
+                                    }),
+                            ),
+                    )
+                    .child(action_btn),
+            ],
+            p,
+        ))
 }
 
 pub(crate) fn editor_terminal_tab(state: &AppState, p: SeltPalette) -> El {
     col()
+        .key("settings-tab-body-editor")
         .w_full()
-        .gap(16.0)
+        .gap(18.0)
         .child(section_heading(
             "Editor & Terminal",
             "Adjust live text sizing and editor buffer ergonomics.",
@@ -417,66 +430,81 @@ pub(crate) fn editor_terminal_tab(state: &AppState, p: SeltPalette) -> El {
         ))
         .child(
             col()
+                .key("settings-typography-section")
                 .w_full()
                 .gap(8.0)
                 .child(group_label("TYPOGRAPHY", p))
-                .child(stepper_row(
-                    "Editor Font Size",
-                    "Applies immediately across open code editors",
-                    state.prefs.editor_font_size,
-                    ["settings-editor-font-dec", "settings-editor-font-inc"],
+                .child(grouped_list(
+                    "settings-typography-group",
+                    vec![
+                        stepper_row(
+                            "Editor Font Size",
+                            "Applies immediately across open code editors",
+                            state.prefs.editor_font_size,
+                            ["settings-editor-font-dec", "settings-editor-font-inc"],
+                            p,
+                            |s, _| {
+                                s.update_prefs(|prefs| {
+                                    prefs.editor_font_size =
+                                        prefs.editor_font_size.saturating_sub(1).max(10);
+                                });
+                            },
+                            |s, _| {
+                                s.update_prefs(|prefs| {
+                                    prefs.editor_font_size = (prefs.editor_font_size + 1).min(20);
+                                });
+                            },
+                        ),
+                        stepper_row(
+                            "Terminal Font Size",
+                            "Resizes active PTY grid dimensions automatically",
+                            state.prefs.terminal_font_size,
+                            ["settings-terminal-font-dec", "settings-terminal-font-inc"],
+                            p,
+                            |s, _| {
+                                s.update_prefs(|prefs| {
+                                    prefs.terminal_font_size =
+                                        prefs.terminal_font_size.saturating_sub(1).max(10);
+                                });
+                            },
+                            |s, _| {
+                                s.update_prefs(|prefs| {
+                                    prefs.terminal_font_size =
+                                        (prefs.terminal_font_size + 1).min(20);
+                                });
+                            },
+                        ),
+                    ],
                     p,
-                    |s, _| {
-                        s.update_prefs(|prefs| {
-                            prefs.editor_font_size =
-                                prefs.editor_font_size.saturating_sub(1).max(10);
-                        });
-                    },
-                    |s, _| {
-                        s.update_prefs(|prefs| {
-                            prefs.editor_font_size = (prefs.editor_font_size + 1).min(20);
-                        });
-                    },
-                ))
-                .child(stepper_row(
-                    "Terminal Font Size",
-                    "Resizes active PTY grid dimensions automatically",
-                    state.prefs.terminal_font_size,
-                    ["settings-terminal-font-dec", "settings-terminal-font-inc"],
-                    p,
-                    |s, _| {
-                        s.update_prefs(|prefs| {
-                            prefs.terminal_font_size =
-                                prefs.terminal_font_size.saturating_sub(1).max(10);
-                        });
-                    },
-                    |s, _| {
-                        s.update_prefs(|prefs| {
-                            prefs.terminal_font_size = (prefs.terminal_font_size + 1).min(20);
-                        });
-                    },
                 )),
         )
         .child(
             col()
+                .key("settings-editor-surface-section")
                 .w_full()
                 .gap(8.0)
                 .child(group_label("EDITOR SURFACE", p))
-                .child(switch_row(
-                    "settings-toggle-word-wrap",
-                    "Word Wrap",
-                    "Wrap long lines inside the code editor",
-                    state.prefs.word_wrap,
+                .child(grouped_list(
+                    "settings-editor-surface-group",
+                    vec![
+                        switch_row(
+                            "settings-toggle-word-wrap",
+                            "Word Wrap",
+                            "Wrap long lines inside the code editor",
+                            state.prefs.word_wrap,
+                            p,
+                            |s, _| s.update_prefs(|prefs| prefs.word_wrap = !prefs.word_wrap),
+                        ),
+                        switch_row(
+                            "settings-toggle-minimap",
+                            "Minimap",
+                            "Show overview minimap beside active code buffers",
+                            state.prefs.minimap,
+                            p,
+                            |s, _| s.update_prefs(|prefs| prefs.minimap = !prefs.minimap),
+                        ),
+                    ],
                     p,
-                    |s, _| s.update_prefs(|prefs| prefs.word_wrap = !prefs.word_wrap),
-                ))
-                .child(switch_row(
-                    "settings-toggle-minimap",
-                    "Minimap",
-                    "Show overview minimap beside active code buffers",
-                    state.prefs.minimap,
-                    p,
-                    |s, _| s.update_prefs(|prefs| prefs.minimap = !prefs.minimap),
                 )),
         )
 }
@@ -517,7 +545,11 @@ fn os_notification_status_card(p: SeltPalette) -> El {
         (default_detail.to_string(), p.text_dim)
     };
 
-    let mut actions = row().center_y().gap(6.0).shrink_by(0.0);
+    let mut actions = row()
+        .key("settings-notify-actions")
+        .center_y()
+        .gap(6.0)
+        .shrink_by(0.0);
     if status.permission == OsNotificationPermission::NotDetermined {
         actions = actions.child(choice_pill(
             "settings-notify-enable".to_string(),
@@ -562,17 +594,14 @@ fn os_notification_status_card(p: SeltPalette) -> El {
     row()
         .key("settings-notify-status-card")
         .w_full()
-        .px(12.0)
-        .py(9.0)
+        .px(14.0)
+        .py(10.0)
         .center_y()
         .gap(10.0)
-        .radius(radius::MD)
-        .fill(p.bg)
-        .border(1.0, p.border)
         .child(
-            el().w(8.0)
-                .h(8.0)
-                .radius(4.0)
+            el().w(7.0)
+                .h(7.0)
+                .radius(3.5)
                 .shrink_by(0.0)
                 .fill(dot_color),
         )
@@ -584,7 +613,7 @@ fn os_notification_status_card(p: SeltPalette) -> El {
                 .gap(2.0)
                 .child(
                     text(headline)
-                        .font(TextStyle::new(12.0, 500.0))
+                        .font(TextStyle::new(12.5, 500.0))
                         .color(p.text),
                 )
                 .child(
@@ -593,7 +622,7 @@ fn os_notification_status_card(p: SeltPalette) -> El {
                         .w_full()
                         .min_w(0.0)
                         .wrap_anywhere()
-                        .font(TextStyle::new(10.5, 400.0))
+                        .font(TextStyle::new(11.0, 400.0))
                         .color(detail_color),
                 ),
         )
@@ -628,12 +657,15 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
 
     let mono = TextStyle::new(11.0, 500.0).mono();
     let mut rules_box = col()
+        .key("settings-perm-rules-box")
         .w_full()
-        .gap(6.0)
-        .padding(10.0)
+        .gap(8.0)
+        .padding(14.0)
         .radius(radius::MD)
-        .fill(p.bg)
-        .border(1.0, p.border);
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55));
     let total_rules = state.project_permissions.bash_allow.len()
         + state.project_permissions.mcp_allow.len()
         + state.project_permissions.preview_origins.len();
@@ -645,18 +677,28 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
             .focusable(total_rules > 0)
             .h(22.0)
             .px(8.0)
+            .shrink_by(0.0)
             .center()
             .radius(radius::SM)
-            .fill(p.bg_raised)
-            .border(1.0, p.border)
+            .fill(if total_rules > 0 {
+                p.red.alpha(0.12)
+            } else {
+                p.bg_raised
+            })
             .child(
                 text("Clear all")
                     .font(type_::LABEL)
-                    .color(if total_rules > 0 { p.red } else { p.text_dim })
+                    .color(if total_rules > 0 {
+                        p.red
+                    } else {
+                        p.text_dim.alpha(0.55)
+                    })
                     .a11y_hidden(),
             );
         if total_rules > 0 {
-            btn.on_press(|s: &mut AppState| s.clear_active_project_permissions())
+            btn.cursor(rune::Cursor::Pointer)
+                .hover(p.red.alpha(0.20))
+                .on_press(|s: &mut AppState| s.clear_active_project_permissions())
         } else {
             btn
         }
@@ -714,11 +756,11 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                     .align_y(Align::Center)
                     .grow(1.0)
                     .min_w(120.0)
-                    .h(26.0)
-                    .px(8.0)
-                    .radius(5.0)
-                    .fill(p.bg_raised)
-                    .border(1.0, p.border)
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(radius::SM)
+                    .fill(p.bg)
+                    .border(1.0, p.border.alpha(0.55))
                     .color(p.text)
                     .placeholder(rule_ph, p.text_dim)
                     .on_edit(|s: &mut AppState| &mut s.perm_rule_input)
@@ -729,12 +771,14 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                     .role("button")
                     .label("Add permission rule")
                     .focusable(true)
-                    .h(26.0)
+                    .h(28.0)
                     .px(10.0)
+                    .shrink_by(0.0)
                     .center()
                     .radius(radius::SM)
-                    .fill(p.accent.alpha(0.16))
-                    .border(1.0, p.accent)
+                    .cursor(rune::Cursor::Pointer)
+                    .fill(p.accent.alpha(0.14))
+                    .hover(p.accent.alpha(0.22))
                     .on_press(|s: &mut AppState| s.add_active_project_permission_rule())
                     .child(
                         text("+ Add")
@@ -747,6 +791,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
     if total_rules == 0 {
         rules_box = rules_box.child(
             text("No saved allow rules for this project.")
+                .key("settings-perm-empty")
                 .font(type_::BODY)
                 .color(p.text_dim),
         );
@@ -813,8 +858,9 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
     }
 
     col()
+        .key("settings-tab-body-agent")
         .w_full()
-        .gap(16.0)
+        .gap(18.0)
         .child(section_heading(
             "Agent & Alerts",
             "Default permission mode, per-project allow rules, notification triggers, and alert sounds.",
@@ -822,6 +868,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
         ))
         .child(
             col()
+                .key("settings-default-perms-section")
                 .w_full()
                 .gap(8.0)
                 .child(group_label("DEFAULT PERMISSIONS", p))
@@ -830,82 +877,101 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
         .child(rules_box)
         .child(
             col()
+                .key("settings-agent-behavior-section")
                 .w_full()
                 .gap(8.0)
                 .child(group_label("AGENT BEHAVIOR", p))
-                .child(switch_row(
-                    "settings-toggle-thinking",
-                    "Show thinking blocks",
-                    "Show agent reasoning summaries in Agent TUI sessions",
-                    state.prefs.show_thinking,
+                .child(grouped_list(
+                    "settings-agent-behavior-group",
+                    vec![
+                        switch_row(
+                            "settings-toggle-thinking",
+                            "Show thinking blocks",
+                            "Show agent reasoning summaries in Agent TUI sessions",
+                            state.prefs.show_thinking,
+                            p,
+                            |s, _| {
+                                s.update_prefs(|prefs| prefs.show_thinking = !prefs.show_thinking);
+                                s.terminals.send_thinking_toggle(s.prefs.show_thinking);
+                            },
+                        ),
+                        switch_row(
+                            "settings-toggle-auto-open",
+                            "Auto-open agent edited files",
+                            "Open files modified by agents in the active editor pane",
+                            state.prefs.auto_open_agent_files,
+                            p,
+                            |s, _| {
+                                s.update_prefs(|prefs| {
+                                    prefs.auto_open_agent_files = !prefs.auto_open_agent_files;
+                                });
+                            },
+                        ),
+                    ],
                     p,
-                    |s, _| {
-                        s.update_prefs(|prefs| prefs.show_thinking = !prefs.show_thinking);
-                        s.terminals.send_thinking_toggle(s.prefs.show_thinking);
-                    },
-                ))
-                .child(switch_row(
-                    "settings-toggle-auto-open",
-                    "Auto-open agent edited files",
-                    "Open files modified by agents in the active editor pane",
-                    state.prefs.auto_open_agent_files,
-                    p,
-                    |s, _| {
-                        s.update_prefs(|prefs| {
-                            prefs.auto_open_agent_files = !prefs.auto_open_agent_files;
-                        });
-                    },
                 )),
         )
         .child(
             col()
+                .key("settings-notifications-section")
                 .w_full()
                 .gap(8.0)
                 .child(group_label("NOTIFICATIONS", p))
-                .child(os_notification_status_card(p))
-                .child(switch_row(
-                    "settings-toggle-notify-blocked",
-                    "Notify when blocked",
-                    "Raise attention alert when an agent waits on confirmation",
-                    state.prefs.notify_on_blocked,
+                .child(grouped_list(
+                    "settings-notifications-group",
+                    vec![
+                        os_notification_status_card(p),
+                        switch_row(
+                            "settings-toggle-notify-blocked",
+                            "Notify when blocked",
+                            "Raise attention alert when an agent waits on confirmation",
+                            state.prefs.notify_on_blocked,
+                            p,
+                            |s, _| {
+                                s.update_prefs(|prefs| {
+                                    prefs.notify_on_blocked = !prefs.notify_on_blocked
+                                });
+                            },
+                        ),
+                        switch_row(
+                            "settings-toggle-notify-verify",
+                            "Notify on verify result",
+                            "Alert when background checks finish or fail",
+                            state.prefs.notify_on_verify,
+                            p,
+                            |s, _| {
+                                s.update_prefs(|prefs| {
+                                    prefs.notify_on_verify = !prefs.notify_on_verify
+                                });
+                            },
+                        ),
+                        switch_row(
+                            "settings-toggle-notify-done",
+                            "Notify on task done",
+                            "Send alert when an agent turn settles cleanly",
+                            state.prefs.notify_on_task_done,
+                            p,
+                            |s, _| {
+                                s.update_prefs(|prefs| {
+                                    prefs.notify_on_task_done = !prefs.notify_on_task_done;
+                                });
+                            },
+                        ),
+                        switch_row(
+                            "settings-toggle-notify-unfocused",
+                            "Only notify when unfocused",
+                            "Suppress OS notifications while Selt is active",
+                            state.prefs.notify_only_when_unfocused,
+                            p,
+                            |s, _| {
+                                s.update_prefs(|prefs| {
+                                    prefs.notify_only_when_unfocused =
+                                        !prefs.notify_only_when_unfocused;
+                                });
+                            },
+                        ),
+                    ],
                     p,
-                    |s, _| {
-                        s.update_prefs(|prefs| prefs.notify_on_blocked = !prefs.notify_on_blocked);
-                    },
-                ))
-                .child(switch_row(
-                    "settings-toggle-notify-verify",
-                    "Notify on verify result",
-                    "Alert when background checks finish or fail",
-                    state.prefs.notify_on_verify,
-                    p,
-                    |s, _| {
-                        s.update_prefs(|prefs| prefs.notify_on_verify = !prefs.notify_on_verify);
-                    },
-                ))
-                .child(switch_row(
-                    "settings-toggle-notify-done",
-                    "Notify on task done",
-                    "Send alert when an agent turn settles cleanly",
-                    state.prefs.notify_on_task_done,
-                    p,
-                    |s, _| {
-                        s.update_prefs(|prefs| {
-                            prefs.notify_on_task_done = !prefs.notify_on_task_done;
-                        });
-                    },
-                ))
-                .child(switch_row(
-                    "settings-toggle-notify-unfocused",
-                    "Only notify when unfocused",
-                    "Suppress OS notifications while Selt is active",
-                    state.prefs.notify_only_when_unfocused,
-                    p,
-                    |s, _| {
-                        s.update_prefs(|prefs| {
-                            prefs.notify_only_when_unfocused = !prefs.notify_only_when_unfocused;
-                        });
-                    },
                 )),
         )
         .child(crate::settings_sounds::sound_alerts_section(state, p))
@@ -921,6 +987,7 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
         CommandCategory::Settings,
     ];
     let header = row()
+        .key("settings-shortcuts-header")
         .w_full()
         .center_y()
         .justify_between()
@@ -937,11 +1004,12 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
                 .focusable(true)
                 .h(26.0)
                 .px(10.0)
+                .shrink_by(0.0)
                 .center()
-                .radius(6.0)
+                .radius(radius::SM)
+                .cursor(rune::Cursor::Pointer)
                 .fill(p.bg_raised)
                 .hover(p.bg_hover)
-                .border(1.0, p.border)
                 .on_press(|s: &mut AppState| crate::shortcuts::restore_default_shortcuts(s))
                 .child(
                     text("Restore defaults")
@@ -951,28 +1019,36 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
                 ),
         );
 
-    let mut root = col().w_full().gap(14.0).child(header);
+    let mut root = col()
+        .key("settings-tab-body-shortcuts")
+        .w_full()
+        .gap(16.0)
+        .child(header);
     if let Some(msg) = &state.shortcut_recorder.feedback {
         root = root.child(
             el().key("shortcut-recorder-feedback")
                 .w_full()
-                .px(10.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(p.accent.alpha(0.12))
-                .border(1.0, p.accent.alpha(0.45))
+                .px(12.0)
+                .py(8.0)
+                .radius(radius::MD)
+                .continuous_corners()
+                .fill(p.accent.alpha(0.10))
+                .border(1.0, p.accent.alpha(0.35))
                 .child(text(msg.clone()).font(mono).color(p.accent)),
         );
     }
 
     for cat in categories {
-        let mut group = col()
+        let mut cat_list = col()
             .w_full()
-            .gap(4.0)
-            .child(group_label(category_heading(cat), p));
-        let mut has_rows = false;
+            .min_w(0.0)
+            .radius(radius::MD)
+            .continuous_corners()
+            .clip_rounded(radius::MD)
+            .fill(p.bg_panel)
+            .border(1.0, p.border.alpha(0.55));
+        let mut row_count = 0usize;
         for def in COMMAND_DEFINITIONS.iter().filter(|d| d.category == cat) {
-            has_rows = true;
             let cmd = def.command;
             let is_recording = state.shortcut_recorder.command.as_deref() == Some(cmd);
             let raw_sc = crate::shortcuts::effective_shortcut(&state.prefs, cmd);
@@ -983,17 +1059,28 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
             } else {
                 format_shortcut(raw_sc)
             };
-            group = group.child(
+            if row_count > 0 {
+                cat_list = cat_list.child(
+                    el().key(format!("shortcut-div-{cmd}"))
+                        .w_full()
+                        .h(1.0)
+                        .fill(p.border.alpha(0.45)),
+                );
+            }
+            cat_list = cat_list.child(
                 row()
+                    .key(format!("shortcut-row-{cmd}"))
                     .w_full()
-                    .px(10.0)
-                    .py(7.0)
+                    .px(14.0)
+                    .py(8.0)
                     .center_y()
                     .justify_between()
                     .gap(12.0)
-                    .radius(rune::tok::radius::SM)
-                    .fill(p.bg)
-                    .border(1.0, if is_recording { p.accent } else { p.border })
+                    .fill(if is_recording {
+                        p.accent.alpha(0.05)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
                     .child(
                         col()
                             .grow(1.0)
@@ -1001,12 +1088,12 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
                             .gap(1.0)
                             .child(
                                 text(def.label)
-                                    .font(TextStyle::new(12.0, 500.0))
+                                    .font(TextStyle::new(12.5, 500.0))
                                     .color(p.text),
                             )
                             .child(
                                 text(def.description)
-                                    .font(TextStyle::new(10.5, 400.0))
+                                    .font(TextStyle::new(11.0, 400.0))
                                     .color(p.text_dim)
                                     .truncate(),
                             ),
@@ -1017,16 +1104,21 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
                             .label(format!("Bind shortcut for {}", def.label))
                             .focusable(true)
                             .h(22.0)
-                            .px(7.0)
+                            .px(8.0)
+                            .shrink_by(0.0)
                             .center()
-                            .radius(5.0)
+                            .radius(4.0)
+                            .cursor(rune::Cursor::Pointer)
                             .fill(if is_recording {
-                                p.accent.alpha(0.18)
+                                p.accent.alpha(0.16)
                             } else {
                                 p.bg_raised
                             })
-                            .hover(p.bg_hover)
-                            .border(1.0, if is_recording { p.accent } else { p.border })
+                            .hover(if is_recording {
+                                p.accent.alpha(0.22)
+                            } else {
+                                p.bg_hover
+                            })
                             .on_press(move |s: &mut AppState| {
                                 if s.shortcut_recorder.command.as_deref() == Some(cmd) {
                                     s.shortcut_recorder.command = None;
@@ -1044,8 +1136,15 @@ pub(crate) fn shortcuts_tab(state: &AppState, p: SeltPalette) -> El {
                             )),
                     ),
             );
+            row_count += 1;
         }
-        if has_rows {
+        if row_count > 0 {
+            let group = col()
+                .key(format!("settings-shortcut-cat-{}", category_heading(cat)))
+                .w_full()
+                .gap(8.0)
+                .child(group_label(category_heading(cat), p))
+                .child(cat_list);
             root = root.child(group);
         }
     }

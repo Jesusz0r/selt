@@ -6,39 +6,48 @@ use selt_editor::kit::SeltPalette;
 use selt_shared::preferences::{AlertSound, SoundEvent};
 
 use crate::app::AppState;
-use crate::settings::{choice_pill, group_label, switch_row};
+use crate::settings::{choice_pill, group_label, grouped_list, switch_row};
 
 pub(crate) fn sound_alerts_section(state: &AppState, p: SeltPalette) -> El {
     let cfg = &state.prefs.sound_alerts;
     let mut section = col()
+        .key("settings-sound-section")
         .w_full()
         .gap(8.0)
         .child(group_label("SOUND ALERTS", p))
-        .child(switch_row(
-            "settings-toggle-sound-enabled",
-            "Sound alerts",
-            "Play audio cues for blocked agents, finished turns, verify runs, schedules, and terminal bells",
-            cfg.enabled,
+        .child(grouped_list(
+            "settings-sound-toggles",
+            vec![
+                switch_row(
+                    "settings-toggle-sound-enabled",
+                    "Sound alerts",
+                    "Play audio cues for blocked agents, finished turns, verify runs, schedules, and terminal bells",
+                    cfg.enabled,
+                    p,
+                    |s, _| {
+                        s.update_prefs(|prefs| {
+                            prefs.sound_alerts.enabled = !prefs.sound_alerts.enabled;
+                        });
+                        if !s.prefs.sound_alerts.enabled {
+                            s.expanded_sound_event = None;
+                        }
+                    },
+                ),
+                switch_row(
+                    "settings-toggle-sound-unfocused",
+                    "Only play sounds when unfocused",
+                    "Mute alert sounds while Selt is the active window",
+                    cfg.only_when_unfocused,
+                    p,
+                    |s, _| {
+                        s.update_prefs(|prefs| {
+                            prefs.sound_alerts.only_when_unfocused =
+                                !prefs.sound_alerts.only_when_unfocused;
+                        });
+                    },
+                ),
+            ],
             p,
-            |s, _| {
-                s.update_prefs(|prefs| prefs.sound_alerts.enabled = !prefs.sound_alerts.enabled);
-                if !s.prefs.sound_alerts.enabled {
-                    s.expanded_sound_event = None;
-                }
-            },
-        ))
-        .child(switch_row(
-            "settings-toggle-sound-unfocused",
-            "Only play sounds when unfocused",
-            "Mute alert sounds while Selt is the active window",
-            cfg.only_when_unfocused,
-            p,
-            |s, _| {
-                s.update_prefs(|prefs| {
-                    prefs.sound_alerts.only_when_unfocused =
-                        !prefs.sound_alerts.only_when_unfocused;
-                });
-            },
         ));
 
     if !cfg.enabled {
@@ -48,11 +57,13 @@ pub(crate) fn sound_alerts_section(state: &AppState, p: SeltPalette) -> El {
                 .px(12.0)
                 .py(10.0)
                 .radius(radius::MD)
-                .fill(p.bg)
-                .border(1.0, p.border)
+                .continuous_corners()
+                .clip_rounded(radius::MD)
+                .fill(p.bg_panel)
+                .border(1.0, p.border.alpha(0.55))
                 .child(
                     text("Sound alerts are muted. Enable Sound alerts above to pick sounds per event.")
-                        .font(TextStyle::new(11.0, 400.0))
+                        .font(TextStyle::new(11.5, 400.0))
                         .color(p.text_dim),
                 ),
         );
@@ -61,13 +72,22 @@ pub(crate) fn sound_alerts_section(state: &AppState, p: SeltPalette) -> El {
     let mut card = col()
         .key("settings-sound-events")
         .w_full()
-        .padding(8.0)
-        .gap(4.0)
+        .min_w(0.0)
         .radius(radius::MD)
-        .fill(p.bg)
-        .border(1.0, p.border);
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55));
 
-    for ev in SoundEvent::ALL {
+    for (idx, ev) in SoundEvent::ALL.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(
+                el().key(format!("settings-sound-div-{idx}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.45)),
+            );
+        }
         let current = cfg.sound_for(ev);
         let expanded = state.expanded_sound_event == Some(ev);
         let can_preview = current != AlertSound::Off;
@@ -83,11 +103,14 @@ pub(crate) fn sound_alerts_section(state: &AppState, p: SeltPalette) -> El {
             .center()
             .radius(radius::SM)
             .fill(p.bg_raised)
-            .border(1.0, p.border)
             .child(
                 text("▶")
                     .font(TextStyle::new(9.5, 600.0))
-                    .color(if can_preview { p.text } else { p.text_dim })
+                    .color(if can_preview {
+                        p.text
+                    } else {
+                        p.text_dim.alpha(0.55)
+                    })
                     .a11y_hidden(),
             );
         if can_preview {
@@ -111,7 +134,7 @@ pub(crate) fn sound_alerts_section(state: &AppState, p: SeltPalette) -> El {
             .radius(radius::SM)
             .cursor(Cursor::Pointer)
             .fill(if expanded {
-                p.accent.alpha(0.16)
+                p.accent.alpha(0.14)
             } else {
                 p.bg_raised
             })
@@ -120,7 +143,6 @@ pub(crate) fn sound_alerts_section(state: &AppState, p: SeltPalette) -> El {
             } else {
                 p.bg_hover
             })
-            .border(1.0, if expanded { p.accent } else { p.border })
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 tx.instant();
                 s.expanded_sound_event = if s.expanded_sound_event == Some(ev) {
@@ -142,14 +164,13 @@ pub(crate) fn sound_alerts_section(state: &AppState, p: SeltPalette) -> El {
 
         let event_row = row()
             .w_full()
-            .px(8.0)
-            .py(6.0)
+            .px(12.0)
+            .py(9.0)
             .center_y()
             .justify_between()
             .gap(10.0)
-            .radius(radius::SM)
             .fill(if expanded {
-                p.bg_raised.alpha(0.55)
+                p.accent.alpha(0.05)
             } else {
                 Color::TRANSPARENT
             })

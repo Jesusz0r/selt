@@ -107,9 +107,8 @@ fn restore_btn(
         .center()
         .radius(5.0)
         .cursor(Cursor::Pointer)
-        .fill(p.bg_panel)
-        .hover(p.bg_raised)
-        .border(1.0, p.border)
+        .fill(p.bg_raised)
+        .hover(p.bg_hover)
         .on_press(on_press)
         .child(text(label).font(type_::LABEL).color(p.text).a11y_hidden())
 }
@@ -119,14 +118,13 @@ fn status_app_update_pill(
     show_check_error: bool,
     p: SeltPalette,
 ) -> Option<El> {
-    let (glyph, label_text, a11y_label, bg, hover_bg, border, fg, glyph_fg) = match state {
+    let (glyph, label_text, a11y_label, bg, hover_bg, fg, glyph_fg) = match state {
         AppUpdateState::Available { version } => (
             "↑",
             format!("v{version}"),
             format!("Selt v{version} is available (downloading…)"),
-            p.bg_panel,
             p.bg_raised,
-            p.border,
+            p.bg_hover,
             p.text_dim,
             p.accent,
         ),
@@ -134,9 +132,8 @@ fn status_app_update_pill(
             "↓",
             format!("{percent}%"),
             format!("Downloading Selt v{version} ({percent}%)"),
-            p.bg_panel,
-            p.bg_raised,
-            p.accent.alpha(0.55),
+            p.accent.alpha(0.14),
+            p.accent.alpha(0.22),
             p.text,
             p.accent,
         ),
@@ -146,7 +143,6 @@ fn status_app_update_pill(
             format!("Restart to install Selt v{version}"),
             p.accent,
             p.accent.alpha(0.86),
-            p.accent,
             p.on_accent,
             p.on_accent,
         ),
@@ -160,7 +156,6 @@ fn status_app_update_pill(
                 format!("Update failed: {message}"),
                 p.red.alpha(0.14),
                 p.red.alpha(0.22),
-                p.red.alpha(0.45),
                 p.text,
                 p.red,
             )
@@ -185,7 +180,6 @@ fn status_app_update_pill(
             .cursor(Cursor::Pointer)
             .fill(bg)
             .hover(hover_bg)
-            .border(1.0, border)
             .on_press(|s: &mut AppState, tx: &mut Tx| s.handle_app_update_pill_press(tx))
             .child(
                 text(glyph)
@@ -312,21 +306,13 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
                 .fill(if is_untested {
                     p.bg_raised
                 } else {
-                    verify_color.alpha(0.11)
+                    verify_color.alpha(0.14)
                 })
                 .hover(if is_untested {
                     p.bg_hover
                 } else {
-                    verify_color.alpha(0.20)
+                    verify_color.alpha(0.22)
                 })
-                .border(
-                    1.0,
-                    if is_untested {
-                        p.border
-                    } else {
-                        verify_color.alpha(0.30)
-                    },
-                )
                 .on_press(move |s: &mut AppState| {
                     if matches!(
                         verify_state,
@@ -388,7 +374,6 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
                     .center()
                     .radius(4.0)
                     .fill(p.accent.alpha(0.14))
-                    .border(1.0, p.accent.alpha(0.4))
                     .child(
                         text("Private")
                             .font(TextStyle::new(9.5, 600.0))

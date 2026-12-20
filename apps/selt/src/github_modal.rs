@@ -177,58 +177,115 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
         return None;
     }
     let mono = TextStyle::new(11.5, 400.0).mono();
-    let mut body = col().w_full().gap(10.0).child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(6.0)
-            .child(
-                text_input(&state.github_modal.ref_input, mono)
-                    .key("github-ref-input")
-                    .label("GitHub Issue or PR reference")
-                    .single_line()
-                    .align_y(Align::Center)
-                    .grow(1.0)
-                    .min_w(180.0)
-                    .h(28.0)
-                    .px(8.0)
-                    .radius(radius::SM)
-                    .fill(p.bg)
-                    .border(1.0, p.border)
-                    .color(p.text)
-                    .placeholder("owner/repo#123 or https://github.com/…", p.text_dim)
-                    .on_edit(|s: &mut AppState| &mut s.github_modal.ref_input)
-                    .on_submit(|s: &mut AppState, _| s.fetch_github_modal()),
-            )
-            .child(
-                el().key("github-fetch-btn")
-                    .role("button")
-                    .label("Fetch GitHub item")
-                    .focusable(true)
-                    .h(28.0)
-                    .px(12.0)
-                    .center()
-                    .radius(radius::SM)
-                    .cursor(Cursor::Pointer)
-                    .fill(p.accent.alpha(0.16))
-                    .hover(p.accent.alpha(0.26))
-                    .border(1.0, p.accent)
-                    .on_press(|s: &mut AppState| s.fetch_github_modal())
-                    .child(
-                        text(if state.github_modal.loading {
-                            "Fetching…"
-                        } else {
-                            "Fetch"
-                        })
-                        .font(type_::LABEL)
-                        .color(p.accent)
+    let header = row()
+        .key("github-modal-header")
+        .w_full()
+        .h(42.0)
+        .px(16.0)
+        .center_y()
+        .gap(10.0)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .child(
+            text("Import from GitHub")
+                .font(TextStyle::new(13.0, 600.0))
+                .color(p.text)
+                .shrink_by(0.0),
+        )
+        .child(spacer())
+        .child(
+            el().key("github-modal-close")
+                .role("button")
+                .label("Close GitHub intake")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(6.0)
+                .cursor(Cursor::Pointer)
+                .hover(p.bg_hover)
+                .on_press(|s: &mut AppState| s.close_github_modal())
+                .child(
+                    text("×")
+                        .font(TextStyle::new(15.0, 400.0))
+                        .color(p.text_dim)
                         .a11y_hidden(),
-                    ),
-            ),
-    );
+                ),
+        );
+
+    let mut body = col()
+        .key("github-modal-body")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(
+            row()
+                .key("github-ref-row")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text_input(&state.github_modal.ref_input, mono)
+                        .key("github-ref-input")
+                        .label("GitHub Issue or PR reference")
+                        .single_line()
+                        .align_y(Align::Center)
+                        .grow(1.0)
+                        .min_w(180.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(radius::SM)
+                        .fill(p.bg_panel)
+                        .border(1.0, p.border)
+                        .color(p.text)
+                        .placeholder("owner/repo#123 or https://github.com/…", p.text_dim)
+                        .on_edit(|s: &mut AppState| &mut s.github_modal.ref_input)
+                        .on_submit(|s: &mut AppState, _| s.fetch_github_modal()),
+                )
+                .child(
+                    el().key("github-fetch-btn")
+                        .role("button")
+                        .label("Fetch GitHub item")
+                        .focusable(true)
+                        .h(30.0)
+                        .px(12.0)
+                        .shrink_by(0.0)
+                        .center()
+                        .radius(radius::SM)
+                        .cursor(Cursor::Pointer)
+                        .fill(p.accent.alpha(0.16))
+                        .hover(p.accent.alpha(0.26))
+                        .on_press(|s: &mut AppState| s.fetch_github_modal())
+                        .child(
+                            text(if state.github_modal.loading {
+                                "Fetching…"
+                            } else {
+                                "Fetch"
+                            })
+                            .font(type_::LABEL)
+                            .color(p.accent)
+                            .a11y_hidden(),
+                        ),
+                ),
+        );
 
     if let Some(err) = &state.github_modal.error {
-        body = body.child(text(err.clone()).font(type_::BODY).color(p.red));
+        body = body.child(
+            el().key("github-error-card")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(radius::MD)
+                .continuous_corners()
+                .clip_rounded(radius::MD)
+                .fill(p.red.alpha(0.08))
+                .border(1.0, p.red.alpha(0.35))
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.red),
+                ),
+        );
     }
 
     let mut import_count = 0usize;
@@ -247,39 +304,70 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
         let mut preview = col()
             .key("github-preview-card")
             .w_full()
-            .max_h(220.0)
-            .padding(10.0)
-            .gap(6.0)
+            .min_w(0.0)
+            .max_h(240.0)
             .radius(radius::MD)
-            .fill(p.bg)
-            .border(1.0, p.border)
+            .continuous_corners()
+            .clip_rounded(radius::MD)
+            .fill(p.bg_panel)
+            .border(1.0, p.border.alpha(0.55))
             .scroll(ScrollSpec::default())
             .child(
-                row()
+                col()
+                    .key("github-preview-header")
                     .w_full()
-                    .center_y()
+                    .px(12.0)
+                    .py(10.0)
                     .gap(6.0)
                     .child(
-                        el().px(6.0)
-                            .h(18.0)
-                            .center()
-                            .radius(4.0)
-                            .fill(p.accent.alpha(0.16))
-                            .child(text(res.kind_label.clone()).font(mono).color(p.accent)),
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(6.0)
+                            .child(
+                                el().px(6.0)
+                                    .h(18.0)
+                                    .shrink_by(0.0)
+                                    .center()
+                                    .radius(4.0)
+                                    .fill(p.accent.alpha(0.14))
+                                    .child(
+                                        text(res.kind_label.clone())
+                                            .font(TextStyle::new(11.0, 500.0).mono())
+                                            .color(p.accent),
+                                    ),
+                            )
+                            .child(
+                                text(res.reference_label.clone())
+                                    .font(mono)
+                                    .color(p.text_dim)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            ),
                     )
                     .child(
-                        text(res.reference_label.clone())
-                            .font(mono)
-                            .color(p.text_dim),
+                        text(res.title.clone())
+                            .font(TextStyle::new(12.5, 600.0))
+                            .color(p.text)
+                            .wrap_anywhere(),
                     ),
-            )
-            .child(
-                text(res.title.clone())
-                    .font(TextStyle::new(12.5, 600.0))
-                    .color(p.text),
             );
         if !res.checklist_items.is_empty() {
+            preview = preview.child(
+                el().key("github-preview-list-sep")
+                    .w_full()
+                    .h(1.0)
+                    .fill(p.border.alpha(0.45)),
+            );
             for (idx, item) in res.checklist_items.iter().enumerate() {
+                if idx > 0 {
+                    preview = preview.child(
+                        el().key(format!("github-check-sep-{idx}"))
+                            .w_full()
+                            .h(1.0)
+                            .fill(p.border.alpha(0.45)),
+                    );
+                }
                 let checked = state
                     .github_modal
                     .selected_items
@@ -294,10 +382,9 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                         .focusable(true)
                         .w_full()
                         .center_y()
-                        .gap(6.0)
-                        .py(2.0)
-                        .px(4.0)
-                        .radius(radius::SM)
+                        .gap(8.0)
+                        .px(12.0)
+                        .py(7.0)
                         .cursor(Cursor::Pointer)
                         .hover(p.bg_hover)
                         .on_press(move |s: &mut AppState| {
@@ -309,12 +396,14 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                             text(if checked { "[x]" } else { "[ ]" })
                                 .font(mono)
                                 .color(if checked { p.green } else { p.text_dim })
+                                .shrink_by(0.0)
                                 .a11y_hidden(),
                         )
                         .child(
                             text(item.clone())
-                                .font(type_::BODY)
-                                .color(p.text)
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(p.text.alpha(0.92))
+                                .min_w(0.0)
                                 .truncate()
                                 .a11y_hidden(),
                         ),
@@ -322,7 +411,25 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
             }
         } else if !res.body_preview.is_empty() {
             let snippet: String = res.body_preview.chars().take(360).collect();
-            preview = preview.child(text(snippet).font(type_::BODY).color(p.text_dim));
+            preview = preview
+                .child(
+                    el().key("github-preview-body-sep")
+                        .w_full()
+                        .h(1.0)
+                        .fill(p.border.alpha(0.45)),
+                )
+                .child(
+                    el().key("github-preview-body-text")
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .child(
+                            text(snippet)
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(p.text_dim)
+                                .wrap_anywhere(),
+                        ),
+                );
         }
         body = body.child(preview).child(
             text_input(&state.github_modal.note_input, mono)
@@ -331,11 +438,11 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                 .single_line()
                 .align_y(Align::Center)
                 .w_full()
-                .h(26.0)
-                .px(8.0)
+                .h(30.0)
+                .px(10.0)
                 .radius(radius::SM)
-                .fill(p.bg)
-                .border(1.0, p.border)
+                .fill(p.bg_panel)
+                .border(1.0, p.border.alpha(0.7))
                 .color(p.text)
                 .placeholder("Optional instruction for the agent…", p.text_dim)
                 .on_edit(|s: &mut AppState| &mut s.github_modal.note_input),
@@ -344,9 +451,14 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
 
     let has_result = state.github_modal.fetched.is_some();
     let footer = row()
+        .key("github-modal-footer")
         .w_full()
+        .px(16.0)
+        .py(12.0)
         .center_y()
         .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))
         .child(spacer())
         .child(
             el().key("github-close-btn")
@@ -360,7 +472,6 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                 .cursor(Cursor::Pointer)
                 .fill(p.bg_raised)
                 .hover(p.bg_hover)
-                .border(1.0, p.border)
                 .on_press(|s: &mut AppState| s.close_github_modal())
                 .child(
                     text("Cancel")
@@ -380,11 +491,10 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                 .center()
                 .radius(radius::SM)
                 .fill(if has_result {
-                    p.green.alpha(0.16)
+                    p.green.alpha(0.14)
                 } else {
                     p.bg_raised
                 })
-                .border(1.0, if has_result { p.green } else { p.border })
                 .child(
                     text(if import_count > 0 {
                         format!("Import {import_count} to Plan Board")
@@ -398,7 +508,7 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
             if has_result {
                 btn = btn
                     .cursor(Cursor::Pointer)
-                    .hover(p.green.alpha(0.26))
+                    .hover(p.green.alpha(0.24))
                     .on_press(|s: &mut AppState| s.import_github_modal_to_plan_board());
             }
             btn
@@ -418,7 +528,6 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                 } else {
                     p.bg_raised
                 })
-                .border(1.0, if has_result { p.accent } else { p.border })
                 .child(
                     text("Send to Terminal")
                         .font(type_::LABEL)
@@ -439,16 +548,12 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
         .role("dialog")
         .label("Import from GitHub")
         .w(540.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(10.0)
-        .fill(p.bg_panel)
+        .radius(radius::LG)
+        .continuous_corners()
+        .clip_rounded(radius::LG)
+        .fill(p.bg)
         .border(1.0, p.border)
-        .child(
-            text("Import from GitHub")
-                .font(TextStyle::new(14.0, 600.0))
-                .color(p.text),
-        )
+        .child(header)
         .child(body)
         .child(footer);
 

@@ -65,7 +65,7 @@ Keep the Rune UI thread at 60–120 Hz: no blocking fs/git/network calls inside 
 
 ## Styling
 
-Theme palettes live in `crates/selt-editor/src/kit.rs` (re-exported via `apps/selt/src/theme.rs`) matching the 4 canonical Selt themes (`dark`, `light`, `high-contrast`, `atom`). Use `SeltPalette` and Rune tokens (`rune::tok`); don't scatter ad-hoc hex colors in view code.
+Theme palettes live in `crates/selt-editor/src/kit.rs` (re-exported via `apps/selt/src/theme.rs`) matching the 4 canonical Selt themes (`dark`, `light`, `high-contrast`, `atom`). Use `SeltPalette` and Rune tokens (`rune::tok`); don't scatter ad-hoc hex colors in view code. New UI panels and redesigns of existing panels must follow `docs/reference/UI-DESIGN-SYSTEM.md` (single `42px` header, underline sub-tabs, hairline lists, borderless semantic pills and subtle row washes, read-only bottom Activity strips; canonical reference: `apps/selt/src/plan_board_view.rs` and `apps/selt/src/activity_pane.rs`).
 
 ## Live provider docs for `selt-agent`
 

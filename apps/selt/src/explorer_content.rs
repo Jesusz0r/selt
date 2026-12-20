@@ -213,7 +213,7 @@ fn mini_btn<S: 'static>(
         .radius(4.0)
         .cursor(Cursor::Pointer)
         .fill(Color::TRANSPARENT)
-        .hover(p.bg_raised)
+        .hover(p.bg_hover)
         .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
         .child(
             text(glyph)
@@ -364,8 +364,10 @@ pub(crate) fn explorer_content_section<S: 'static>(
             .gap(4.0)
             .padding(6.0)
             .radius(radius::MD)
-            .fill(p.bg)
-            .border(1.0, p.border)
+            .continuous_corners()
+            .clip_rounded(radius::MD)
+            .fill(p.bg_panel)
+            .border(1.0, p.border.alpha(0.55))
             .child(
                 row()
                     .w_full()
