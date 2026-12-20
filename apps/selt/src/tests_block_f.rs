@@ -3648,7 +3648,7 @@ fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
         rt.state.terminals.active_tab().map(|t| t.id.as_str()),
         Some(t1.as_str())
     );
-    rt.state.clear_board_notes_for_active_project();
+    rt.click("plan-notes-clear-all");
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("plan-notes-header").is_none());
 
@@ -3676,6 +3676,7 @@ fn corrupt_board_notes_file_refuses_writes_and_shows_ui_banner() {
         .unwrap();
     fs::create_dir_all(notes_path.parent().unwrap()).unwrap();
     fs::write(&notes_path, b"{corrupt json").unwrap();
+    state.plan_board_ui.loaded_note_projects.remove(&proj_key);
 
     let (tx, rx) = std::sync::mpsc::channel();
     state.handle_cli_command(PendingCliCommand {
