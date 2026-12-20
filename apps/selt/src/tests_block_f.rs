@@ -3416,6 +3416,7 @@ fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
     use selt_runtime::cli_server::PendingCliCommand;
     use selt_shared::session_inbox::drain_session_inbox;
     use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
 
     let data_dir = temp_dir("collab-p3-data");
     let proj_dir = temp_dir("collab-p3-proj");
@@ -3629,13 +3630,14 @@ fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
     let plan_md = fs::read_to_string(proj_dir.join("PLAN.md")).unwrap();
     assert!(plan_md.contains("- [x] Build invoice API"));
 
-    // 8. Rune UI checks: owner pill focuses t1, peer exchange renders with zero protocol leakage.
+    // 8. Rune UI checks: owner pill focuses t1, peer exchange renders, Shared Notes hides when cleared.
     state.plan_board_ui.tasks[0].state = PlanTaskState::Review;
     state.plan_board_ui.tasks[0].owner_terminal_id = Some(t1.clone());
     let mut rt = test_runtime_with(state);
     rt.state.open_plan_board_panel();
     rt.state.activity_ui.tab = crate::activity_pane::ActivityTab::Plan;
     rt.state.activity_ui.expanded = Some(true);
+    rt.state.terminals.activate_by_id(&t2);
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("plan-notes-header").is_some());
     assert!(rt.presented("plan-task-owner-0").is_some());
@@ -3646,6 +3648,9 @@ fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
         rt.state.terminals.active_tab().map(|t| t.id.as_str()),
         Some(t1.as_str())
     );
+    rt.state.clear_board_notes_for_active_project();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("plan-notes-header").is_none());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
@@ -3654,6 +3659,7 @@ fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
 #[test]
 fn corrupt_board_notes_file_refuses_writes_and_shows_ui_banner() {
     use selt_runtime::cli_server::PendingCliCommand;
+    use serde_json::json;
 
     let data_dir = temp_dir("corrupt-notes-data");
     let proj_dir = temp_dir("corrupt-notes-proj");
