@@ -11,7 +11,6 @@ use selt_editor::model::EditorContent;
 use selt_editor::tabs::EditorState;
 use selt_runtime::workspace::WorkspaceManager;
 
-use crate::activity_pane::ActivityTab;
 use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::explorer_content::ExplorerContentState;
 use crate::explorer_kbd::ExplorerKbdState;
@@ -23,8 +22,6 @@ const DRAFT_DEBOUNCE_MS: u64 = 1500;
 pub(crate) struct ProjectUiState {
     pub(crate) show_explorer: bool,
     pub(crate) right_pane: RightPane,
-    pub(crate) activity_tab: ActivityTab,
-    pub(crate) activity_expanded: Option<bool>,
     pub(crate) expanded_dirs: HashSet<String>,
     pub(crate) explorer_scroll_y: f32,
     pub(crate) explorer_filter: TextEdit,
@@ -42,8 +39,6 @@ impl Default for ProjectUiState {
         Self {
             show_explorer: false,
             right_pane: RightPane::None,
-            activity_tab: ActivityTab::default(),
-            activity_expanded: None,
             expanded_dirs: HashSet::new(),
             explorer_scroll_y: 0.0,
             explorer_filter: TextEdit::new(""),
@@ -277,11 +272,6 @@ impl AppState {
         let prev_ui = ProjectUiState {
             show_explorer: std::mem::replace(&mut self.show_explorer, next_ui.show_explorer),
             right_pane: std::mem::replace(&mut self.right_pane, next_ui.right_pane),
-            activity_tab: std::mem::replace(&mut self.activity_ui.tab, next_ui.activity_tab),
-            activity_expanded: std::mem::replace(
-                &mut self.activity_ui.expanded,
-                next_ui.activity_expanded,
-            ),
             expanded_dirs: std::mem::replace(&mut self.expanded_dirs, next_ui.expanded_dirs),
             explorer_scroll_y: std::mem::replace(
                 &mut self.explorer_scroll_y,
@@ -910,8 +900,6 @@ impl AppState {
                 self.show_explorer = false;
                 self.right_pane = RightPane::None;
                 self.schedules_ui.blur_inputs();
-                self.activity_ui.tab = ActivityTab::default();
-                self.activity_ui.expanded = None;
                 self.expanded_dirs.clear();
                 self.explorer_scroll_y = 0.0;
                 self.explorer_filter = TextEdit::new("");

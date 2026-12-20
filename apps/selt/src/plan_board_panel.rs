@@ -397,6 +397,7 @@ impl AppState {
         self.active_pane = ActivePane::Editor;
     }
 
+    #[cfg(test)]
     pub(crate) fn open_plan_board_on_tab(&mut self, tab: PlanBoardTab) {
         self.plan_board_ui.active_tab = Some(tab);
         self.open_plan_board_panel();

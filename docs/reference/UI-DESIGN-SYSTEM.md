@@ -95,10 +95,19 @@ Reserve saturated color for state and meaning; keep chrome monochrome.
 - Inside each tab: solid `6.0×6.0` status dot, optional borderless shell badge (`h(16.0).px(5.0).radius(4.0).fill(p.bg_raised)`, `9.5 / 600` `.mono()`), and proportional title (`12.0`, `600` active / `500` inactive).
 - Right-side controls (`+`, `‹`): quiet borderless `size(26.0, 26.0)`, `radius(6.0)`, `hover(p.bg_hover)`.
 
-### Bottom Activity drawer strips
+### Minimal terminal footer (`32px` Timeline strip)
 
-- **Footer tab bar (`h(36.0)`)**: `px(14.0)`, `gap(8.0)`, `fill(p.bg_panel)`, top hairline `border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))`, scrollable tab rail (`gap(16.0)`).
-- **Footer tabs (`h_full()`, underline style)**: match the right-side sub-tabs — no outer boxed fill/border. Active tab uses `p.text` (`12.0 / 600`) and `border_sides([0.0, 0.0, 2.0, 0.0], p.accent)`; inactive uses `p.text_dim` (`12.0 / 500`), transparent bottom border, and `hover(p.bg_hover.alpha(0.45))`.
+- The terminal footer no longer hosts `Checks`, `Plan`, `Worldlines`, or `Modified` tabs — those live solely in the `38px` vertical right rail (`Review` carries a numeric modified-file badge and `Review · N modified` tooltip).
+- When there are no timeline events, no modified files, and no pending subagent approval, the footer renders at `0px` (`None`).
+- **Pending subagent approval banner** (`activity-subagent-approval`): renders directly above the Timeline strip whenever a subagent requires approval.
+- **Single-line Timeline bar** (`apps/selt/src/timeline_bar.rs`, `h(32.0)`, `fill(p.bg)`, top hairline `p.border.alpha(0.55)`):
+  - Left step/replay controls (`‹` / `▶` / `›`, `size(22.0, 22.0)`, `radius(5.0)`).
+  - Scrollable turn-grouped scrub track (`T1`, `T2`, … pills in `p.bg_raised.alpha(0.70)`, `p.accent.alpha(0.08)` for the active turn) with `5×5` start/settled dots, `2.5×7` read/bash ticks, and `3×12` snapshot/error ticks.
+  - Right telemetry: `#seq` + truncated event label (`11.0 / 400 .mono()`), compact edit count (`4 ed`), and `Review N ↗` tinted pill when modified files exist.
+
+### TUI composer ("chat box")
+
+- In `crates/selt-agent/src/tui/render.rs`, use a flat top-hairline composer (`───` in `DIM`, or bash tint for `!`), amber `› ` prompt lead on the first row (no rounded `╭─╮ / ╰─╯` box or blank spacer row), and a steady underline `_` cursor (`\x1b[4 q`, restored to `\x1b[0 q` on exit).
 
 ### Topbar & Vertical Right Rail (`38px`)
 

@@ -291,8 +291,7 @@ fn attention_collects_and_routes_approvals_handoffs_failed_runs_and_missed_sched
             .is_none()
     );
 
-    // 2. Clicking SubagentApproval focuses parent terminal (project A) and expands Activity pane.
-    rt.update(|s, _| s.activity_ui.expanded = Some(false));
+    // 2. Clicking SubagentApproval focuses parent terminal (project A) and shows approval banner.
     rt.click("topbar-attention-pill");
     assert!(rt.presented("attention-popover").is_some());
     let approval_now = if approval_idx > run_failed_idx {
@@ -301,12 +300,13 @@ fn attention_collects_and_routes_approvals_handoffs_failed_runs_and_missed_sched
         approval_idx
     };
     rt.click(&format!("attention-item-{approval_now}"));
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_project_key(), key_a);
     assert_eq!(
         rt.state.terminals.active_tab().map(|t| t.id.as_str()),
         Some(tid_a.as_str())
     );
-    assert_eq!(rt.state.activity_ui.expanded, Some(true));
+    assert!(rt.presented("activity-subagent-approval").is_some());
 
     // 3. Clicking PreviewHandoff from project B switches to project A and opens Web Preview.
     rt.update(|s, _| s.select_project_index(1));

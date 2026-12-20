@@ -140,6 +140,52 @@ fn dot_color(kind: &TimelineEventKind, p: SeltPalette) -> Color {
     }
 }
 
+fn timeline_step_btn(
+    key: &'static str,
+    label: &'static str,
+    help: &'static str,
+    glyph: &'static str,
+    enabled: bool,
+    delta: isize,
+    p: SeltPalette,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .help(help)
+        .focusable(true)
+        .size(22.0, 22.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(5.0)
+        .cursor(if enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .hover(if enabled {
+            p.bg_hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut AppState| {
+            if enabled {
+                s.timeline_ui.replaying = false;
+                s.step_timeline_selection(delta);
+            }
+        })
+        .child(
+            text(glyph)
+                .font(TextStyle::new(12.0, 500.0).mono())
+                .color(if enabled {
+                    p.text_dim
+                } else {
+                    p.text_dim.alpha(0.35)
+                })
+                .a11y_hidden(),
+        )
+}
+
 pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
     let tid = state.terminals.active_tab()?.id.clone();
     let events = state.timeline.events_for(&tid);
@@ -148,12 +194,26 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
         return None;
     }
 
-    let mono = TextStyle::new(12.0, 400.0).mono();
-    let selected_seq = state
+    let selected_idx = state
         .timeline_ui
         .selected_seq
-        .filter(|s| events.iter().any(|e| e.seq == *s))
-        .or_else(|| events.last().map(|e| e.seq));
+        .and_then(|s| events.iter().position(|e| e.seq == s))
+        .unwrap_or_else(|| events.len().saturating_sub(1));
+    let selected_ev = events.get(selected_idx).copied();
+    let selected_seq = selected_ev.map(|e| e.seq);
+
+    let can_play = !events.is_empty();
+    let can_prev = can_play && selected_idx > 0;
+    let can_next = can_play && selected_idx + 1 < events.len();
+    let prev_btn = timeline_step_btn(
+        "timeline-prev-btn",
+        "Previous timeline moment",
+        "Previous moment (‹)",
+        "‹",
+        can_prev,
+        -1,
+        p,
+    );
 
     let play_glyph = if state.timeline_ui.replaying {
         "■"
@@ -168,117 +228,239 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
         } else {
             "Replay timeline"
         })
+        .help(if state.timeline_ui.replaying {
+            "Stop replay"
+        } else {
+            "Replay timeline"
+        })
         .focusable(true)
-        .size(24.0, 24.0)
+        .size(22.0, 22.0)
         .shrink_by(0.0)
         .center()
-        .radius(6.0)
-        .cursor(Cursor::Pointer)
+        .radius(5.0)
+        .cursor(if can_play {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
         .fill(if state.timeline_ui.replaying {
-            p.bg_raised
+            p.accent.alpha(0.14)
         } else {
             Color::TRANSPARENT
         })
-        .hover(p.bg_hover)
-        .on_press(|s: &mut AppState| s.toggle_timeline_replay())
+        .hover(if can_play {
+            p.bg_hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut AppState| {
+            if can_play {
+                s.toggle_timeline_replay();
+            }
+        })
         .child(
             text(play_glyph)
-                .font(TextStyle::new(10.5, 600.0).mono())
+                .font(TextStyle::new(10.0, 600.0).mono())
                 .color(if state.timeline_ui.replaying {
                     p.accent
-                } else {
+                } else if can_play {
                     p.text_dim
+                } else {
+                    p.text_dim.alpha(0.35)
                 })
                 .a11y_hidden(),
         );
 
-    let mut dots = row().center_y().gap(6.0);
+    let next_btn = timeline_step_btn(
+        "timeline-next-btn",
+        "Next timeline moment",
+        "Next moment (›)",
+        "›",
+        can_next,
+        1,
+        p,
+    );
+
+    // Group events into turns separated by `AgentStart`.
+    let mut turns: Vec<Vec<&TimelineEvent>> = Vec::new();
     for ev in &events {
-        let seq = ev.seq;
-        let is_sel = selected_seq == Some(seq);
-        let tid_click = tid.clone();
-        let tid_menu = tid.clone();
-        let has_snapshot = ev.snapshot_content.is_some();
-        let dot_col = dot_color(&ev.kind, p);
-        let a11y = format!("Timeline #{seq}: {}", format_event_label(ev));
-        dots = dots.child(
-            el().key(format!("timeline-dot-{seq}"))
-                .role("button")
-                .label(a11y)
-                .focusable(true)
-                .size(12.0, 12.0)
-                .center()
-                .radius(6.0)
-                .border(
-                    if is_sel { 1.5 } else { 0.0 },
-                    if is_sel { p.text } else { Color::TRANSPARENT },
-                )
-                .hover(p.bg_hover)
-                .on_press(move |s: &mut AppState| s.open_timeline_snapshot(&tid_click, seq))
-                .on_secondary_press(move |s: &mut AppState, press, _| {
-                    s.timeline_ui.selected_seq = Some(seq);
-                    s.context_menu = Some(timeline_dot_context_menu(
-                        tid_menu.clone(),
-                        seq,
-                        has_snapshot,
-                        press.x,
-                        press.y,
-                    ));
-                })
-                .child(el().size(6.0, 6.0).radius(3.0).fill(dot_col).a11y_hidden()),
-        );
+        if matches!(ev.kind, TimelineEventKind::AgentStart { .. })
+            && turns.last().is_some_and(|t| !t.is_empty())
+        {
+            turns.push(Vec::new());
+        }
+        if turns.is_empty() {
+            turns.push(Vec::new());
+        }
+        if let Some(last) = turns.last_mut() {
+            last.push(ev);
+        }
     }
 
-    let dots_scroll = row()
+    let mut track = row()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
+        .px(4.0)
         .center_y()
         .scroll_x()
-        .scroll_x_wheel(true)
-        .child(dots);
+        .scroll_x_wheel(true);
+    for (turn_idx, turn_events) in turns.iter().enumerate() {
+        let turn_active = selected_seq.is_some_and(|sel| turn_events.iter().any(|e| e.seq == sel));
+        let mut group = row()
+            .key(format!("timeline-turn-{turn_idx}"))
+            .h(20.0)
+            .px(5.0)
+            .mr(4.0)
+            .radius(5.0)
+            .center_y()
+            .gap(2.0)
+            .shrink_by(0.0)
+            .fill(if turn_active {
+                p.accent.alpha(0.08)
+            } else {
+                p.bg_raised.alpha(0.70)
+            })
+            .child(
+                text(format!("T{}", turn_idx + 1))
+                    .font(TextStyle::new(9.5, 400.0).mono())
+                    .color(p.text_dim.alpha(0.65))
+                    .mr(3.0)
+                    .shrink_by(0.0)
+                    .a11y_hidden(),
+            );
+        for ev in turn_events {
+            let seq = ev.seq;
+            let is_sel = selected_seq == Some(seq);
+            let tid_click = tid.clone();
+            let tid_menu = tid.clone();
+            let has_snapshot = ev.snapshot_content.is_some();
+            let dot_col = dot_color(&ev.kind, p);
+            let lbl = format_event_label(ev);
+            let a11y = format!("Timeline #{seq}: {lbl}");
+            let mut mark = match &ev.kind {
+                TimelineEventKind::AgentStart { .. } | TimelineEventKind::AgentSettled { .. } => {
+                    el().size(5.0, 5.0).radius(2.5).fill(dot_col)
+                }
+                TimelineEventKind::Tool { ok: false, .. }
+                | TimelineEventKind::DiskChange { .. } => {
+                    el().size(3.0, 12.0).radius(1.5).fill(dot_col)
+                }
+                TimelineEventKind::Tool { ok: true, .. } if has_snapshot => {
+                    el().size(3.0, 12.0).radius(1.5).fill(dot_col)
+                }
+                TimelineEventKind::Tool { ok: true, .. } => {
+                    el().size(2.5, 7.0).radius(1.25).fill(dot_col.alpha(0.72))
+                }
+            }
+            .a11y_hidden();
+            if is_sel {
+                mark = mark.border(1.0, p.text);
+            }
+            group = group.child(
+                el().key(format!("timeline-dot-{seq}"))
+                    .role("button")
+                    .label(a11y)
+                    .help(format!("#{seq} {lbl}"))
+                    .focusable(true)
+                    .size(11.0, 18.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .radius(3.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(if is_sel {
+                        p.selection
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(p.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.timeline_ui.replaying = false;
+                        s.open_timeline_snapshot(&tid_click, seq);
+                    })
+                    .on_secondary_press(move |s: &mut AppState, press, _| {
+                        s.timeline_ui.selected_seq = Some(seq);
+                        s.context_menu = Some(timeline_dot_context_menu(
+                            tid_menu.clone(),
+                            seq,
+                            has_snapshot,
+                            press.x,
+                            press.y,
+                        ));
+                    })
+                    .child(mark),
+            );
+        }
+        track = track.child(group);
+    }
 
-    let summary = selected_seq
-        .and_then(|s| events.iter().find(|e| e.seq == s))
-        .map(|ev| format_event_label(ev))
-        .unwrap_or_default();
+    let mk_divider = || {
+        el().w(1.0)
+            .h(14.0)
+            .mx(4.0)
+            .shrink_by(0.0)
+            .fill(p.border)
+            .a11y_hidden()
+    };
 
     let mut bar = row()
         .key("timeline-strip")
         .w_full()
-        .px(12.0)
-        .py(8.0)
+        .h(32.0)
+        .pl(6.0)
+        .pr(8.0)
         .center_y()
-        .gap(10.0)
+        .gap(4.0)
         .fill(p.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))
+        .child(prev_btn)
         .child(play_btn)
-        .child(dots_scroll);
+        .child(next_btn)
+        .child(mk_divider())
+        .child(track);
 
-    if !summary.is_empty() {
+    if !events.is_empty() {
+        bar = bar.child(mk_divider());
+    }
+    if let Some(ev) = selected_ev {
         bar = bar.child(
-            text(summary)
-                .font(mono)
-                .color(p.text_dim)
-                .truncate()
-                .max_w(220.0),
+            row()
+                .min_w(0.0)
+                .max_w(210.0)
+                .center_y()
+                .gap(4.0)
+                .child(
+                    text(format!("#{}", ev.seq))
+                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .color(p.text_dim.alpha(0.60))
+                        .shrink_by(0.0),
+                )
+                .child(
+                    text(format_event_label(ev))
+                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .color(p.text_dim)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
         );
     }
-    let edit_count = events
-        .iter()
-        .filter(|e| e.snapshot_content.is_some())
-        .count();
-    let counts_label = if edit_count > 0 {
-        format!("{} · {edit_count} ed", events.len())
-    } else {
-        format!("{}", events.len())
-    };
-    bar = bar.child(
-        text(counts_label)
-            .font(TextStyle::new(11.0, 400.0).mono())
-            .color(p.text_dim.alpha(0.65))
-            .shrink_by(0.0),
-    );
+    if !events.is_empty() {
+        let edit_count = events
+            .iter()
+            .filter(|e| e.snapshot_content.is_some())
+            .count();
+        let counts_label = if edit_count > 0 {
+            format!("{edit_count} ed")
+        } else {
+            format!("{}", events.len())
+        };
+        bar = bar.child(
+            text(counts_label)
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(p.text_dim.alpha(0.65))
+                .shrink_by(0.0),
+        );
+    }
     if mod_count > 0 {
         let active_review =
             state.right_pane == RightPane::Review && state.review_ui.snapshot_view.is_none();
@@ -287,24 +469,24 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
                 .role("button")
                 .label(format!("Review {mod_count} modified file(s)"))
                 .focusable(true)
-                .h(24.0)
+                .h(22.0)
                 .px(8.0)
                 .w_fit()
                 .shrink_by(0.0)
                 .center()
-                .radius(6.0)
+                .radius(5.0)
                 .cursor(Cursor::Pointer)
                 .fill(if active_review {
-                    p.accent.alpha(0.14)
+                    p.accent.alpha(0.16)
                 } else {
-                    Color::TRANSPARENT
+                    p.yellow.alpha(0.12)
                 })
-                .hover(p.bg_hover)
+                .hover(p.yellow.alpha(0.20))
                 .on_press(|s: &mut AppState| s.open_review_for_active_terminal())
                 .child(
                     text(format!("Review {mod_count} ↗"))
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(if active_review { p.accent } else { p.text_dim })
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(if active_review { p.accent } else { p.yellow })
                         .a11y_hidden(),
                 ),
         );

@@ -200,11 +200,6 @@ impl AppState {
         self.refresh_review_hunks();
     }
 
-    pub(crate) fn open_review_on_file(&mut self, rel_path: &str) {
-        self.review_ui.active_path = Some(rel_path.to_string());
-        self.open_review_for_active_terminal();
-    }
-
     pub(crate) fn suggest_commit_for_active_review(&mut self) {
         let Some(tid) = self
             .review_ui

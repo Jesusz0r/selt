@@ -699,7 +699,6 @@ impl AppState {
             AttentionKind::SubagentApproval => {
                 self.plan_board_ui.selected_approval_request_id = entry.target_id.clone();
                 self.focus_attention_terminal(&entry.terminal_id);
-                self.activity_ui.expanded = Some(true);
             }
             AttentionKind::PreviewHandoff => {
                 if let Some(pid) = entry.target_id.as_deref() {

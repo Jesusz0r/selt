@@ -3,7 +3,6 @@ use std::fs;
 use rune::{Key, KeyEvent, Mods};
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 
-use crate::activity_pane::ActivityTab;
 use crate::app::AppState;
 use crate::tests::{temp_dir, test_runtime_with};
 
@@ -240,23 +239,20 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
     let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
 
-    // Default tab is Timeline with activity tabs strip visible.
-    assert!(rt.presented("activity-tabs-bar").is_some());
+    // Only the minimal 32px Timeline strip renders below the terminal (no redundant footer tabs).
+    assert!(rt.find("activity-tabs-bar").is_none());
+    assert!(rt.find("activity-tab-checks").is_none());
+    assert!(rt.find("activity-tab-plan").is_none());
+    assert!(rt.find("activity-tab-worldlines").is_none());
+    assert!(rt.find("activity-tab-files").is_none());
     assert!(rt.presented("timeline-strip").is_some());
-    assert_eq!(rt.state.activity_ui.tab, ActivityTab::Timeline);
+    assert!(rt.presented("timeline-prev-btn").is_some());
+    assert!(rt.presented("timeline-next-btn").is_some());
+    assert!(rt.presented("timeline-review-btn").is_some());
+    assert!(rt.presented("right-rail-review-count").is_some());
 
-    // Switch to Files tab -> read-only list of modified files + link to Review.
-    rt.click("activity-tab-files");
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.activity_ui.tab, ActivityTab::Files);
-    assert!(rt.presented("activity-files-pane").is_some());
-    assert!(rt.presented("activity-file-0").is_some());
-    assert!(rt.presented("activity-files-open").is_some());
-    assert!(rt.find("activity-files-accept-all").is_none());
-    assert!(rt.find("activity-files-clear").is_none());
-
-    // Clicking file opens Change Review directly on that file, where bulk actions live.
-    rt.click("activity-file-0");
+    // Clicking Review N ↗ opens Change Review directly, where bulk actions live.
+    rt.click("timeline-review-btn");
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("review-pane").is_some());
     assert!(rt.presented("review-accept-all").is_some());
@@ -277,26 +273,27 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.activity_ui.confirm_clear_files);
     assert_eq!(rt.state.timeline.modified_count(&tid), 0);
+    assert!(rt.find("right-rail-review-count").is_none());
     assert_eq!(rt.state.right_pane, crate::app::RightPane::None);
     assert!(rt.find("review-pane").is_none());
     let reverted_disk = fs::read_to_string(proj_dir.join("src/lib.rs")).unwrap();
     assert!(reverted_disk.contains("pub fn one() -> i32 { 1 }"));
     assert!(reverted_disk.contains("pub fn three() -> i32 { 3 }"));
 
-    // Checks, Plan & Worldlines tabs live in the terminal footer (not the global status bar).
+    // Checks, Plan & Worldlines live in the vertical right rail (not the footer or status bar).
     assert!(rt.presented("status-plan-btn").is_none());
     assert!(rt.presented("status-worldlines-btn").is_none());
     assert!(rt.presented("status-checks-btn").is_none());
 
-    rt.click("activity-tab-checks");
+    rt.click("right-rail-checks");
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("activity-checks-bar").is_some());
-    rt.click("activity-tab-plan");
+    assert!(rt.presented("checks-pane").is_some());
+    rt.click("right-rail-plan-board");
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("activity-plan-bar").is_some());
-    rt.click("activity-tab-worldlines");
+    assert!(rt.presented("plan-board-pane").is_some());
+    rt.click("right-rail-worldlines");
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("activity-worldlines-bar").is_some());
+    assert!(rt.presented("worldlines-pane").is_some());
 
     // Global status bar hides usage for plain shells, and renders live token/cache usage for agents.
     rt.update(|s, _| {

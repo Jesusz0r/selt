@@ -3717,15 +3717,11 @@ fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
     let mut rt = test_runtime_with(state);
     rt.update(|s, _| {
         s.open_plan_board_panel();
-        s.activity_ui.tab = crate::activity_pane::ActivityTab::Plan;
-        s.activity_ui.expanded = Some(true);
         s.terminals.activate_by_id(&t2);
     });
     rt.frame(1.0 / 60.0);
-    // Auto-select lands on Tasks; bottom Plan drawer is read-only (no collab toggle).
+    // Auto-select lands on Tasks.
     assert!(rt.presented("plan-task-owner-0").is_some());
-    assert!(rt.presented("activity-peer-exchange-0").is_some());
-    assert!(rt.find("activity-collab-toggle").is_none());
     rt.click("plan-task-owner-0");
     rt.frame(1.0 / 60.0);
     assert_eq!(

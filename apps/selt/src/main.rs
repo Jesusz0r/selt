@@ -933,8 +933,6 @@ fn main() {
             ("plan-board", |s| {
                 s.seed_launch_workspace_scene();
                 s.open_plan_board_panel();
-                s.activity_ui.tab = activity_pane::ActivityTab::Plan;
-                s.activity_ui.expanded = Some(true);
                 s.plan_board_ui.source_file = Some("PLAN.md".into());
                 s.plan_board_ui.tasks = selt_runtime::plan_board::parse_plan_tasks(
                     "- [x] Replace digest check with constant-time compare (`src/auth/verify.rs`)\n\

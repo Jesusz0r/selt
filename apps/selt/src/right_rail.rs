@@ -1,8 +1,8 @@
 //! Vertical right-hand mode rail (`38px`) for switching or collapsing the
 //! mutually exclusive right-side workspace pane.
 
-use rune::tok::radius;
-use rune::{Color, Cursor, El, Icon, Tx, col, el, icon};
+use rune::tok::{TextStyle, radius};
+use rune::{Color, Cursor, El, Icon, Tx, col, el, icon, text};
 use selt_runtime::plan_board::{BoardSessionStatus, PlanTaskState};
 use selt_runtime::verify::VerifyState;
 
@@ -58,20 +58,25 @@ static CLOCK_ICON: Icon = Icon {
     body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5v4.8l3.2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-#[allow(clippy::too_many_arguments)]
+enum RailBadge {
+    Dot(Color),
+    Count(usize, Color),
+}
+
 fn rail_btn(
     key: &'static str,
-    label: &'static str,
+    label: impl Into<String>,
     glyph: &'static Icon,
     active: bool,
-    dot: Option<Color>,
+    badge: Option<RailBadge>,
     target: RightPane,
     p: SeltPalette,
 ) -> El {
+    let label = label.into();
     let mut btn = el()
         .key(key)
         .role("button")
-        .label(label)
+        .label(label.clone())
         .help(label)
         .checked(active)
         .focusable(true)
@@ -96,16 +101,44 @@ fn rail_btn(
                 .color(if active { p.accent } else { p.text_dim })
                 .a11y_hidden(),
         );
-    if let Some(dot_color) = dot {
-        btn = btn.child(
-            el().key(format!("{key}-dot"))
-                .absolute(18.0, 3.0)
-                .size(7.0, 7.0)
-                .radius(3.5)
-                .fill(dot_color)
-                .border(1.5, p.bg)
-                .a11y_hidden(),
-        );
+    match badge {
+        Some(RailBadge::Dot(dot_color)) => {
+            btn = btn.child(
+                el().key(format!("{key}-dot"))
+                    .absolute(18.0, 3.0)
+                    .size(7.0, 7.0)
+                    .radius(3.5)
+                    .fill(dot_color)
+                    .border(1.5, p.bg)
+                    .a11y_hidden(),
+            );
+        }
+        Some(RailBadge::Count(count, badge_color)) => {
+            let count_text = if count > 99 {
+                "99+".to_string()
+            } else {
+                count.to_string()
+            };
+            btn = btn.child(
+                el().key(format!("{key}-count"))
+                    .absolute(14.0, 1.0)
+                    .min_w(14.0)
+                    .h(14.0)
+                    .px(3.0)
+                    .center()
+                    .radius(999.0)
+                    .fill(badge_color)
+                    .border(1.5, p.bg)
+                    .a11y_hidden()
+                    .child(
+                        text(count_text)
+                            .font(TextStyle::new(9.0, 700.0).mono())
+                            .color(p.on_accent)
+                            .a11y_hidden(),
+                    ),
+            );
+        }
+        None => {}
     }
     btn
 }
@@ -160,9 +193,15 @@ pub(crate) fn right_rail(
     let plan_dot = plan_working.then_some(p.accent);
 
     let active_tid = state.terminals.active_tab().map(|t| t.id.as_str());
-    let review_dot = active_tid
-        .is_some_and(|tid| !state.timeline.modified_files(tid).is_empty())
-        .then_some(p.yellow);
+    let mod_count = active_tid
+        .map(|tid| state.timeline.modified_count(tid))
+        .unwrap_or(0);
+    let review_label = if mod_count > 0 {
+        format!("Review · {mod_count} modified")
+    } else {
+        "Review".to_string()
+    };
+    let review_badge = (mod_count > 0).then_some(RailBadge::Count(mod_count, p.yellow));
     let checks_dot = active_tid.and_then(|tid| verify_dot(state.verify.info_for(tid).state, p));
     let worldlines_dot = state
         .active_root()
@@ -196,7 +235,7 @@ pub(crate) fn right_rail(
             "Editor",
             &EDITOR_ICON,
             right_open && active_pane == RightPane::Editor,
-            editor_dot,
+            editor_dot.map(RailBadge::Dot),
             RightPane::Editor,
             p,
         ))
@@ -205,7 +244,7 @@ pub(crate) fn right_rail(
             "Browser",
             &BROWSER_ICON,
             right_open && active_pane == RightPane::Preview,
-            preview_dot,
+            preview_dot.map(RailBadge::Dot),
             RightPane::Preview,
             p,
         ))
@@ -214,7 +253,7 @@ pub(crate) fn right_rail(
             "Terminal",
             &SHELL_ICON,
             right_open && active_pane == RightPane::Shell,
-            shell_dot,
+            shell_dot.map(RailBadge::Dot),
             RightPane::Shell,
             p,
         ))
@@ -232,16 +271,16 @@ pub(crate) fn right_rail(
             "Plan Board",
             &PLAN_ICON,
             right_open && active_pane == RightPane::PlanBoard,
-            plan_dot,
+            plan_dot.map(RailBadge::Dot),
             RightPane::PlanBoard,
             p,
         ))
         .child(rail_btn(
             "right-rail-review",
-            "Review",
+            review_label,
             &REVIEW_ICON,
             right_open && active_pane == RightPane::Review,
-            review_dot,
+            review_badge,
             RightPane::Review,
             p,
         ))
@@ -250,7 +289,7 @@ pub(crate) fn right_rail(
             "Checks",
             &CHECKS_ICON,
             right_open && active_pane == RightPane::Checks,
-            checks_dot,
+            checks_dot.map(RailBadge::Dot),
             RightPane::Checks,
             p,
         ))
@@ -259,7 +298,7 @@ pub(crate) fn right_rail(
             "Worldlines",
             &WORLDLINES_ICON,
             right_open && active_pane == RightPane::Worldlines,
-            worldlines_dot,
+            worldlines_dot.map(RailBadge::Dot),
             RightPane::Worldlines,
             p,
         ))
@@ -268,7 +307,7 @@ pub(crate) fn right_rail(
             "Schedules",
             &CLOCK_ICON,
             right_open && active_pane == RightPane::Schedules,
-            schedules_dot,
+            schedules_dot.map(RailBadge::Dot),
             RightPane::Schedules,
             p,
         ))
