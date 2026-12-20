@@ -901,6 +901,9 @@ fn main() {
     if let Some(code) = cli_bridge::maybe_run_cli_subcommand() {
         std::process::exit(code);
     }
+    if !std::env::args().any(|a| a == "--snap" || a == "--scene") {
+        selt_runtime::terminal::warm_login_shell_env();
+    }
     let spec = AppSpec::<AppState> {
         min_size: Some((960.0, 600.0)),
         setup: Some(setup_app),

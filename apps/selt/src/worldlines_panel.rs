@@ -586,10 +586,12 @@ impl AppState {
                         &[primary_root, sibling_root],
                         true,
                     );
+                    let mut args = vec!["-p".to_string(), profile, shell.clone()];
+                    args.extend(selt_runtime::terminal::interactive_shell_args(&shell));
                     self.terminals.spawn_command_with_env(
                         format!("Candidate {}", label.as_str()),
                         sandbox_bin.to_string(),
-                        vec!["-p".to_string(), profile, shell],
+                        args,
                         cand_root,
                         extra_env,
                     )

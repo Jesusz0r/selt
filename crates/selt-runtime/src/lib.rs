@@ -26,6 +26,7 @@ pub mod search;
 pub mod secret_vault;
 pub mod session_retention;
 pub mod session_search;
+mod shell_env;
 pub mod sidecar;
 pub mod sound;
 pub mod subagent_host;

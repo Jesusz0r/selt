@@ -12,7 +12,9 @@ use rune::TextEdit;
 use selt_runtime::activity::ActivityReducer;
 use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind, SidecarTailer};
-use selt_runtime::terminal::{PtyEvent, PtySession, PtySpawnSpec, default_shell};
+use selt_runtime::terminal::{
+    PtyEvent, PtySession, PtySpawnSpec, default_shell, interactive_shell_args,
+};
 use selt_shared::preferences::ThemeId;
 use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
 use selt_shared::session_meta::normalize_session_name;
@@ -395,6 +397,18 @@ impl TerminalManager {
         cwd: PathBuf,
         extra_env: Vec<(String, String)>,
     ) -> Result<String, String> {
+        self.spawn_command_inner(title, program, args, cwd, extra_env, false)
+    }
+
+    fn spawn_command_inner(
+        &mut self,
+        title: String,
+        program: String,
+        args: Vec<String>,
+        cwd: PathBuf,
+        extra_env: Vec<(String, String)>,
+        login_shell: bool,
+    ) -> Result<String, String> {
         let (id, generation) = self.alloc_tab_meta();
         let (cols, rows) = self.initial_grid_size();
         self.sidecar.prepare_terminal_file(&id);
@@ -410,6 +424,7 @@ impl TerminalManager {
                 rows,
                 events_dir: self.events_dir.clone(),
                 extra_env,
+                login_shell,
             },
             self.waker.clone(),
         )?;
@@ -513,7 +528,9 @@ impl TerminalManager {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "shell".to_string())
             });
-        self.spawn_command_with_env(title, shell_path, Vec::new(), cwd, extra_env)
+        let shell_args = interactive_shell_args(&shell_path);
+        let is_login = !shell_args.is_empty();
+        self.spawn_command_inner(title, shell_path, shell_args, cwd, extra_env, is_login)
     }
 
     #[allow(clippy::too_many_arguments)]

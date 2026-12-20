@@ -179,7 +179,7 @@ pub fn resolve_hook_node(cli_bin: &Path) -> Option<String> {
             return Some(sibling.to_string_lossy().into_owned());
         }
     }
-    let path_var = std::env::var_os("PATH")?;
+    let path_var = crate::terminal::resolved_path_env()?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join("node");
         if candidate.is_file() {

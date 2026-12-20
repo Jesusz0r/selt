@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+pub use crate::shell_env::{interactive_shell_args, warm_login_shell_env};
+
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 const OUTPUT_CHANNEL_CHUNKS: usize = 128;
 const WRITER_CHANNEL_CHUNKS: usize = 256;
@@ -48,6 +50,7 @@ pub struct PtySpawnSpec {
     pub rows: u16,
     pub events_dir: Option<PathBuf>,
     pub extra_env: Vec<(String, String)>,
+    pub login_shell: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,8 +149,26 @@ pub fn available_shells() -> Vec<ShellOption> {
     out
 }
 
+/// Returns the process `PATH` merged with the cached login-shell `PATH` (if already resolved).
+/// Never blocks; safe to call from UI or lookup paths.
+pub fn resolved_path_env() -> Option<std::ffi::OsString> {
+    let host = std::env::var_os("PATH");
+    let Some(login_env) = crate::shell_env::cached_login_env_nonblocking() else {
+        return host;
+    };
+    let Some(login_path) = login_env.get("PATH").filter(|s| !s.is_empty()) else {
+        return host;
+    };
+    let host_str = host
+        .as_deref()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let merged = crate::shell_env::merge_paths(login_path, &host_str);
+    Some(std::ffi::OsString::from(merged))
+}
+
 fn external_cli_search_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+    let mut dirs: Vec<PathBuf> = resolved_path_env()
         .map(|val| std::env::split_paths(&val).collect())
         .unwrap_or_default();
 
@@ -233,7 +254,7 @@ pub fn default_shell() -> String {
     "/bin/sh".to_string()
 }
 
-fn is_denied_host_env_key(key: &str) -> bool {
+pub(crate) fn is_denied_host_env_key(key: &str) -> bool {
     key.is_empty()
         || AGENT_ENV_DENY_EXACT.contains(&key)
         || AGENT_ENV_DENY_PREFIX
@@ -241,13 +262,10 @@ fn is_denied_host_env_key(key: &str) -> bool {
             .any(|prefix| key.starts_with(prefix))
 }
 
-/// Builds a sanitized child environment: preserves host env while stripping loader-injection,
-/// Electron pins, `PI_*`, and stale `SELT_CORE_*` session bindings (`v0.1.80:agent-env.ts`),
-/// ensures `TERM`/`COLORTERM`/UTF-8 locale, and applies caller overrides.
-pub fn sanitize_child_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
-    let mut env: BTreeMap<String, String> = std::env::vars()
-        .filter(|(k, _)| !is_denied_host_env_key(k))
-        .collect();
+fn finalize_sanitized_env(
+    mut env: BTreeMap<String, String>,
+    extra: &[(&str, &str)],
+) -> Vec<(String, String)> {
     for (k, v) in extra {
         if !k.starts_with("PI_") {
             env.insert((*k).to_string(), (*v).to_string());
@@ -272,6 +290,41 @@ pub fn sanitize_child_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
         env.insert("LANG".to_string(), "en_US.UTF-8".to_string());
     }
     env.into_iter().collect()
+}
+
+fn filtered_host_env() -> BTreeMap<String, String> {
+    std::env::vars()
+        .filter(|(k, _)| !is_denied_host_env_key(k))
+        .collect()
+}
+
+/// Sanitizes the raw host environment without overlaying the cached login-shell environment.
+/// Used for PTYs started as login shells so macOS `path_helper` does not demote Homebrew/user paths.
+fn sanitize_host_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+    finalize_sanitized_env(filtered_host_env(), extra)
+}
+
+/// Builds a sanitized child environment: preserves host env while stripping loader-injection,
+/// Electron pins, `PI_*`, and stale `SELT_CORE_*` session bindings (`v0.1.80:agent-env.ts`),
+/// overlays the captured login-shell environment (when Selt was launched from a GUI),
+/// ensures `TERM`/`COLORTERM`/UTF-8 locale, and applies caller overrides.
+pub fn sanitize_child_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut env = filtered_host_env();
+    if let Some(login_env) = crate::shell_env::resolved_login_env() {
+        for (k, v) in login_env.iter() {
+            if is_denied_host_env_key(k) {
+                continue;
+            }
+            if k == "PATH" {
+                let host_path = env.get("PATH").map(String::as_str).unwrap_or("");
+                let merged = crate::shell_env::merge_paths(v, host_path);
+                env.insert(k.clone(), merged);
+            } else {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    finalize_sanitized_env(env, extra)
 }
 
 pub(crate) fn kill_process_group(pid: u32, force: bool) {
@@ -348,7 +401,12 @@ impl PtySession {
         for (k, v) in &spec.extra_env {
             extra_pairs.push((k.as_str(), v.as_str()));
         }
-        for (k, v) in sanitize_child_env(&extra_pairs) {
+        let child_env = if spec.login_shell {
+            sanitize_host_env(&extra_pairs)
+        } else {
+            sanitize_child_env(&extra_pairs)
+        };
+        for (k, v) in child_env {
             cmd.env(k, v);
         }
 
@@ -630,6 +688,7 @@ mod tests {
             rows: 24,
             events_dir: None,
             extra_env: Vec::new(),
+            login_shell: false,
         };
 
         let mut session = PtySession::spawn(spec, None).expect("spawn PTY");
@@ -758,6 +817,7 @@ mod tests {
             rows: 24,
             events_dir: None,
             extra_env: Vec::new(),
+            login_shell: false,
         };
         let session = PtySession::spawn(spec, None).expect("spawn holding PTY");
         thread::sleep(Duration::from_millis(40));
