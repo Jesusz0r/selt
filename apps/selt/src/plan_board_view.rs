@@ -164,7 +164,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
     let now_ms = now_epoch_ms();
     let active_proj = state.active_project_key();
 
-    let project_sessions = state.visible_plan_board_sessions_for_project(&active_proj);
+    let project_sessions = state.effective_board_sessions_for_project(&active_proj);
     let project_notes: Vec<&BoardNote> = state
         .plan_board_ui
         .board_notes
@@ -1190,25 +1190,13 @@ fn render_notes_tab(
         .gap(8.0)
         .child(filter_chips);
     if !project_notes.is_empty() {
-        header_row = header_row.child(
-            el().key("plan-notes-clear-all")
-                .role("button")
-                .label("Clear all notes")
-                .focusable(true)
-                .px(8.0)
-                .py(2.0)
-                .radius(5.0)
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .hover(p.bg_hover)
-                .on_press(|s: &mut AppState| s.clear_board_notes_for_active_project())
-                .child(
-                    text("Clear all")
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(p.text_dim.alpha(0.65))
-                        .a11y_hidden(),
-                ),
-        );
+        header_row = header_row.child(action_pill(
+            "plan-notes-clear-all",
+            "Clear all",
+            ButtonStyle::Ghost,
+            p,
+            |s| s.clear_board_notes_for_active_project(),
+        ));
     }
     body = body.child(header_row);
 

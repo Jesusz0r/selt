@@ -1696,7 +1696,7 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     );
     assert!(
         !state
-            .visible_plan_board_sessions_for_project(&state.active_project_key())
+            .effective_board_sessions_for_project(&state.active_project_key())
             .iter()
             .any(|s| s.terminal_id == tid)
     );
@@ -1720,7 +1720,7 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     );
     assert!(
         state
-            .visible_plan_board_sessions_for_project(&active_proj)
+            .effective_board_sessions_for_project(&active_proj)
             .iter()
             .any(|s| s.terminal_id == tid2 && s.status == BoardSessionStatus::Done)
     );
@@ -1730,7 +1730,7 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     assert!(state.plan_board_ui.board_sessions.is_empty());
     assert!(
         state
-            .visible_plan_board_sessions_for_project(&active_proj)
+            .effective_board_sessions_for_project(&active_proj)
             .is_empty()
     );
     assert!(!state.terminals.tabs.iter().any(|t| t.id == tid));
@@ -3901,9 +3901,7 @@ fn collab_auto_cleanup_clears_agent_notes_preserving_human_notes_and_sessions() 
     });
     assert_eq!(state.plan_board_ui.board_notes.len(), 2);
     assert_eq!(
-        state
-            .visible_plan_board_sessions_for_project(&proj_key)
-            .len(),
+        state.effective_board_sessions_for_project(&proj_key).len(),
         3
     );
 
@@ -3947,7 +3945,7 @@ fn collab_auto_cleanup_clears_agent_notes_preserving_human_notes_and_sessions() 
     });
     assert!(
         state
-            .visible_plan_board_sessions_for_project(&proj_key)
+            .effective_board_sessions_for_project(&proj_key)
             .iter()
             .any(|s| s.terminal_id == t1)
     );
@@ -3976,9 +3974,7 @@ fn collab_auto_cleanup_clears_agent_notes_preserving_human_notes_and_sessions() 
             .all(|s| s.status == BoardSessionStatus::Done)
     );
     assert_eq!(
-        state
-            .visible_plan_board_sessions_for_project(&proj_key)
-            .len(),
+        state.effective_board_sessions_for_project(&proj_key).len(),
         3
     );
     for tid in [&t1, &t2, &t3] {
@@ -4104,7 +4100,7 @@ fn clear_done_button_closes_finished_tabs_and_cleans_session_artifacts() {
     assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_main));
     assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_done1));
     assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_work));
-    let visible = rt.state.visible_plan_board_sessions_for_project(&proj_key);
+    let visible = rt.state.effective_board_sessions_for_project(&proj_key);
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].terminal_id, t_work);
     assert_eq!(visible[0].status, BoardSessionStatus::Working);
@@ -4136,7 +4132,7 @@ fn clear_done_button_closes_finished_tabs_and_cleans_session_artifacts() {
     assert!(rt.state.terminals.tabs.is_empty());
     assert!(
         rt.state
-            .visible_plan_board_sessions_for_project(&proj_key)
+            .effective_board_sessions_for_project(&proj_key)
             .is_empty()
     );
     assert!(rt.find("plan-sessions-clear-done").is_none());

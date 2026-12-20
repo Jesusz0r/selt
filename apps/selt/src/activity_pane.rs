@@ -284,7 +284,7 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         .iter()
         .filter(|n| n.project_key == active_proj)
         .count();
-    let board_sessions = state.visible_plan_board_sessions_for_project(&active_proj);
+    let board_sessions = state.effective_board_sessions_for_project(&active_proj);
     let working_sessions: Vec<_> = board_sessions
         .iter()
         .filter(|s| s.status == BoardSessionStatus::Working)

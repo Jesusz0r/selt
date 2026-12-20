@@ -509,33 +509,27 @@ impl AppState {
         });
     }
 
-    pub(crate) fn remove_session_board_notes(
+    fn remove_board_notes_matching(
         &mut self,
         project_key: &str,
-        terminal_id: &str,
-        session_id: Option<&str>,
-    ) {
+        pred: impl Fn(&BoardNote) -> bool,
+    ) -> bool {
         if self
             .plan_board_ui
             .board_notes_load_errors
             .contains_key(project_key)
         {
-            return;
+            return false;
         }
         let removed_ids: Vec<String> = self
             .plan_board_ui
             .board_notes
             .iter()
-            .filter(|n| {
-                n.project_key == project_key
-                    && (n.author_terminal_id.as_deref() == Some(terminal_id)
-                        || session_id
-                            .is_some_and(|sid| n.author_session_id.as_deref() == Some(sid)))
-            })
+            .filter(|n| n.project_key == project_key && pred(n))
             .map(|n| n.id.clone())
             .collect();
         if removed_ids.is_empty() {
-            return;
+            return false;
         }
         for id in &removed_ids {
             self.plan_board_ui.expanded_note_ids.remove(id);
@@ -544,6 +538,19 @@ impl AppState {
             .board_notes
             .retain(|n| !removed_ids.contains(&n.id));
         self.persist_board_notes_for_project(project_key);
+        true
+    }
+
+    pub(crate) fn remove_session_board_notes(
+        &mut self,
+        project_key: &str,
+        terminal_id: &str,
+        session_id: Option<&str>,
+    ) {
+        self.remove_board_notes_matching(project_key, |n| {
+            n.author_terminal_id.as_deref() == Some(terminal_id)
+                || session_id.is_some_and(|sid| n.author_session_id.as_deref() == Some(sid))
+        });
     }
 
     pub(crate) fn clear_board_notes_for_active_project(&mut self) {
@@ -559,42 +566,45 @@ impl AppState {
             );
             return;
         }
-        let removed_ids: Vec<String> = self
-            .plan_board_ui
-            .board_notes
-            .iter()
-            .filter(|n| n.project_key == proj)
-            .map(|n| n.id.clone())
-            .collect();
-        if removed_ids.is_empty() {
-            return;
-        }
-        for id in &removed_ids {
-            self.plan_board_ui.expanded_note_ids.remove(id);
-        }
-        self.plan_board_ui
-            .board_notes
-            .retain(|n| n.project_key != proj);
-        self.persist_board_notes_for_project(&proj);
+        self.remove_board_notes_matching(&proj, |_| true);
     }
 
-    fn release_task_resources(&mut self, task: &mut PlanTask) {
-        let released_worker = task.worker_id.take();
-        let release_claim = if !task.paths.is_empty() {
-            task.owner_terminal_id
-                .as_ref()
-                .map(|otid| (otid.clone(), task.paths.clone()))
-        } else {
-            None
-        };
-        task.claimed = None;
-        if let Some(wid) = released_worker {
+    fn release_worker_and_claims(
+        &mut self,
+        worker_id: Option<String>,
+        claim: Option<(String, Vec<String>)>,
+    ) {
+        if let Some(wid) = worker_id {
             self.plan_board_ui.workers.remove(&wid);
         }
-        if let Some((otid, paths)) = release_claim {
+        if let Some((otid, paths)) = claim {
             let proj = self.active_project_key();
             let _ = self.release_project_claims_for_terminal(&proj, &otid, Some(&paths));
         }
+    }
+
+    fn finalize_removed_tasks(&mut self, removed: Vec<PlanTask>) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut removed_texts = Vec::with_capacity(removed.len());
+        for mut task in removed {
+            let worker_id = task.worker_id.take();
+            let claim = (!task.paths.is_empty())
+                .then(|| {
+                    task.owner_terminal_id
+                        .as_ref()
+                        .map(|otid| (otid.clone(), task.paths.clone()))
+                })
+                .flatten();
+            task.claimed = None;
+            self.release_worker_and_claims(worker_id, claim);
+            removed_texts.push(task.text);
+        }
+        let refs: Vec<&str> = removed_texts.iter().map(String::as_str).collect();
+        self.sync_plan_scheduler();
+        self.persist_plan_file_with_removed(&refs);
+        self.sync_attention_and_notifications();
     }
 
     pub(crate) fn toggle_plan_task_done(&mut self, idx: usize) {
@@ -619,13 +629,7 @@ impl AppState {
             released_worker = task.worker_id.take();
             task.claimed = None;
         }
-        if let Some(wid) = released_worker {
-            self.plan_board_ui.workers.remove(&wid);
-        }
-        if let Some((otid, paths)) = release_claim {
-            let proj = self.active_project_key();
-            let _ = self.release_project_claims_for_terminal(&proj, &otid, Some(&paths));
-        }
+        self.release_worker_and_claims(released_worker, release_claim);
         self.sync_plan_scheduler();
         self.persist_plan_file();
         self.sync_attention_and_notifications();
@@ -635,11 +639,8 @@ impl AppState {
         if idx >= self.plan_board_ui.tasks.len() {
             return;
         }
-        let mut removed = self.plan_board_ui.tasks.remove(idx);
-        self.release_task_resources(&mut removed);
-        self.sync_plan_scheduler();
-        self.persist_plan_file_with_removed(&[removed.text.as_str()]);
-        self.sync_attention_and_notifications();
+        let removed = self.plan_board_ui.tasks.remove(idx);
+        self.finalize_removed_tasks(vec![removed]);
     }
 
     pub(crate) fn clear_done_plan_board_tasks(&mut self) {
@@ -653,34 +654,12 @@ impl AppState {
             }
         }
         self.plan_board_ui.tasks = kept;
-        if removed.is_empty() {
-            return;
-        }
-        let mut removed_texts = Vec::with_capacity(removed.len());
-        for mut task in removed {
-            self.release_task_resources(&mut task);
-            removed_texts.push(task.text);
-        }
-        let refs: Vec<&str> = removed_texts.iter().map(String::as_str).collect();
-        self.sync_plan_scheduler();
-        self.persist_plan_file_with_removed(&refs);
-        self.sync_attention_and_notifications();
+        self.finalize_removed_tasks(removed);
     }
 
     pub(crate) fn clear_all_plan_board_tasks(&mut self) {
-        if self.plan_board_ui.tasks.is_empty() {
-            return;
-        }
-        let removed: Vec<PlanTask> = std::mem::take(&mut self.plan_board_ui.tasks);
-        let mut removed_texts = Vec::with_capacity(removed.len());
-        for mut task in removed {
-            self.release_task_resources(&mut task);
-            removed_texts.push(task.text);
-        }
-        let refs: Vec<&str> = removed_texts.iter().map(String::as_str).collect();
-        self.sync_plan_scheduler();
-        self.persist_plan_file_with_removed(&refs);
-        self.sync_attention_and_notifications();
+        let removed = std::mem::take(&mut self.plan_board_ui.tasks);
+        self.finalize_removed_tasks(removed);
     }
 
     pub(crate) fn dispatch_plan_task(&mut self, idx: usize) {
@@ -898,13 +877,6 @@ impl AppState {
             .min()
     }
 
-    pub(crate) fn visible_plan_board_sessions_for_project(
-        &self,
-        project_key: &str,
-    ) -> Vec<BoardSessionEntry> {
-        self.effective_board_sessions_for_project(project_key)
-    }
-
     pub(crate) fn project_has_active_collaboration(&self, project_key: &str) -> bool {
         if self
             .plan_board_ui
@@ -990,34 +962,9 @@ impl AppState {
             return false;
         }
         self.plan_board_ui.collab_grace_until.remove(project_key);
-        let mut changed = false;
-
-        if !self
-            .plan_board_ui
-            .board_notes_load_errors
-            .contains_key(project_key)
-        {
-            let removed_ids: HashSet<String> = self
-                .plan_board_ui
-                .board_notes
-                .iter()
-                .filter(|n| {
-                    n.project_key == project_key
-                        && (n.author_terminal_id.is_some() || n.author_session_id.is_some())
-                })
-                .map(|n| n.id.clone())
-                .collect();
-            if !removed_ids.is_empty() {
-                for id in &removed_ids {
-                    self.plan_board_ui.expanded_note_ids.remove(id);
-                }
-                self.plan_board_ui
-                    .board_notes
-                    .retain(|n| !removed_ids.contains(&n.id));
-                self.persist_board_notes_for_project(project_key);
-                changed = true;
-            }
-        }
+        let mut changed = self.remove_board_notes_matching(project_key, |n| {
+            n.author_terminal_id.is_some() || n.author_session_id.is_some()
+        });
 
         let before_exchanges = self.plan_board_ui.peer_exchanges.len();
         self.plan_board_ui

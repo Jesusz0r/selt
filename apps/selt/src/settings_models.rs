@@ -248,9 +248,7 @@ fn collect_filtered_models(state: &AppState) -> Vec<(ProviderId, String, Option<
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn model_picker_row(
-    state: &AppState,
+struct ModelPickerSpec {
     target: ModelPickerTarget,
     toggle_key: &'static str,
     title: &'static str,
@@ -258,13 +256,23 @@ fn model_picker_row(
     default_label: &'static str,
     reset_key: &'static str,
     reset_label: &'static str,
+}
+
+fn model_picker_row(
+    state: &AppState,
+    spec: &ModelPickerSpec,
     current_value: Option<&str>,
     p: SeltPalette,
 ) -> El {
+    let target = spec.target;
     let expanded = state.agent_models_ui.expanded_picker == Some(target);
     let badge_label = match current_value {
         Some(v) => format!("{v} {}", if expanded { "▴" } else { "▾" }),
-        None => format!("{default_label} {}", if expanded { "▴" } else { "▾" }),
+        None => format!(
+            "{} {}",
+            spec.default_label,
+            if expanded { "▴" } else { "▾" }
+        ),
     };
 
     let header = row()
@@ -280,9 +288,13 @@ fn model_picker_row(
                 .shrink_by(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(title).font(TextStyle::new(12.5, 500.0)).color(p.text))
                 .child(
-                    text(subtitle)
+                    text(spec.title)
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(p.text),
+                )
+                .child(
+                    text(spec.subtitle)
                         .w_full()
                         .min_w(0.0)
                         .wrap_anywhere()
@@ -291,9 +303,9 @@ fn model_picker_row(
                 ),
         )
         .child(
-            el().key(toggle_key)
+            el().key(spec.toggle_key)
                 .role("button")
-                .label(format!("Configure {title}"))
+                .label(format!("Configure {}", spec.title))
                 .focusable(true)
                 .h(26.0)
                 .px(10.0)
@@ -401,8 +413,8 @@ fn model_picker_row(
             },
         ))
         .child(choice_pill(
-            reset_key.to_string(),
-            reset_label,
+            spec.reset_key.to_string(),
+            spec.reset_label,
             TextStyle::new(11.0, 500.0),
             current_value.is_none(),
             p,
@@ -589,25 +601,29 @@ pub(crate) fn agent_models_section(state: &AppState, p: SeltPalette) -> El {
 
     let summary_row = model_picker_row(
         state,
-        ModelPickerTarget::Summary,
-        "settings-model-summary-toggle",
-        "Compaction & summary model",
-        "Used for automatic context compaction, /compact, and short completions.",
-        "Same as session",
-        "settings-model-summary-reset",
-        "Same as session (default)",
+        &ModelPickerSpec {
+            target: ModelPickerTarget::Summary,
+            toggle_key: "settings-model-summary-toggle",
+            title: "Compaction & summary model",
+            subtitle: "Used for automatic context compaction, /compact, and short completions.",
+            default_label: "Same as session",
+            reset_key: "settings-model-summary-reset",
+            reset_label: "Same as session (default)",
+        },
         state.prefs.summary_model.as_deref(),
         p,
     );
     let delegated_row = model_picker_row(
         state,
-        ModelPickerTarget::Delegated,
-        "settings-model-subagent-toggle",
-        "Subagents & spawned sessions",
-        "Default model for subagents, handoffs, and Plan Board workers. Explicit overrides always win; manual New Agent is unchanged.",
-        "Same as parent",
-        "settings-model-subagent-reset",
-        "Same as parent (default)",
+        &ModelPickerSpec {
+            target: ModelPickerTarget::Delegated,
+            toggle_key: "settings-model-subagent-toggle",
+            title: "Subagents & spawned sessions",
+            subtitle: "Default model for subagents, handoffs, and Plan Board workers. Explicit overrides always win; manual New Agent is unchanged.",
+            default_label: "Same as parent",
+            reset_key: "settings-model-subagent-reset",
+            reset_label: "Same as parent (default)",
+        },
         state.prefs.subagent_model.as_deref(),
         p,
     );
