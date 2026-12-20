@@ -150,4 +150,6 @@ transaction sequencing visible.
 ## Releasing
 
 Releases are tag-driven: bump `[workspace.package].version` in `Cargo.toml`,
-tag `v<version>`, and push. See **`RELEASING.md`** for the full runbook.
+commit with a `chore(release):` prefix (e.g. `chore(release): bump version to v<version>`)
+so single-commit release bumps skip duplicate `lint.yml` CI, tag `v<version>`,
+and push. See **`RELEASING.md`** for the full runbook.

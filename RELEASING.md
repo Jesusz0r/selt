@@ -7,14 +7,26 @@ CI secrets, local packaging, and the tag-driven GitHub release workflow.
 
 ```bash
 # 1. Bump `[workspace.package].version` in root Cargo.toml (must match the tag).
-# 2. Update Cargo.lock (`cargo update --workspace --offline`, avoids building `target/`), commit, and push.
-# 3. Tag and push:
+# 2. Update Cargo.lock (`cargo update --workspace --offline`, avoids building `target/`).
+# 3. Commit with a `chore(release):` prefix and push:
+git commit -m "chore(release): bump version to v0.2.0"
+git push origin main
+# 4. Tag and push:
 git tag v0.2.0
 git push origin v0.2.0
 ```
 
-GitHub Actions (`.github/workflows/release.yml`) runs the full Linux workspace
-test suite first, then builds and packages:
+> **Why `chore(release):`?** `.github/workflows/lint.yml` skips single-commit
+> pushes whose message starts with `chore(release):` so cutting a release from
+> an already-green `main` does not run duplicate Linux/macOS CI. If a push
+> contains additional commits before the release bump, `lint.yml` still runs.
+
+GitHub Actions (`.github/workflows/release.yml`) runs `verify` (version/tag
+match, `scripts/no-git-cli.sh`, `cargo fmt --all -- --check`) in parallel with
+`build`, then `publish` once both pass. Full workspace Clippy and tests run in
+`.github/workflows/lint.yml` on `main` and pull requests.
+
+`build` packages:
 - **macOS arm64:** `Selt-<version>-arm64.dmg`, `Selt-<version>-arm64.zip`,
   `selt-core-darwin-arm64`, `selt-agent-darwin-arm64`
 - **Linux x64:** `Selt-<version>-linux-x64.tar.gz`,
@@ -96,9 +108,9 @@ via `xcrun notarytool submit --wait`, and staples it with `xcrun stapler staple`
 
 ## Known failures (do not repeat)
 
-1. **Tag/version mismatch.** The release workflow fails fast in `test` if
-   `Cargo.toml`'s `[workspace.package].version` does not equal the git tag
-   (without the leading `v`). Keep them in lockstep.
+1. **Tag/version mismatch.** The release workflow fails fast in `verify` and
+   `build` if `Cargo.toml`'s `[workspace.package].version` does not equal the git
+   tag (without the leading `v`). Keep them in lockstep.
 2. **Nested binaries must be signed inside-out.** `scripts/package-macos.sh`
    signs nested `.dylib` libraries inside `Chromium Embedded Framework.framework`,
    the framework itself, CEF helpers, `SeltBrowserEngine.app`, `Contents/MacOS/*`

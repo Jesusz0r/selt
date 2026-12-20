@@ -97,6 +97,7 @@ Run = one agent session (`agent_start` → `agent_settled`). Sidecar = JSONL per
 ## Conventions & verification
 
 - Terminals `term-N`, app-created snapshot commits `selt <dev@selt.local>`, release tags `v<version>`.
+- Release version-bump commits must start with `chore(release):` (e.g., `chore(release): bump version to v<version>`). A standalone single-commit push with this prefix skips duplicate `.github/workflows/lint.yml` CI; push code changes first (or include them in a multi-commit push) so `lint.yml` validates them before tagging.
 - Preserve unrelated working-tree changes. Keep edits scoped to the task.
 - Cargo workspace root: `/Cargo.toml`.
 - **No local compilation by default.** Do **not** run local Rust-compiling Cargo commands (`cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo run`) on the host machine unless the user explicitly asks for a local build/test run (avoids large `target/` bloat and SSD wear).
