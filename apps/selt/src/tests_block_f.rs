@@ -42,6 +42,10 @@ fn plan_sidecar_extraction_merges_github_tasks_and_enforces_review_and_batch_dis
             url: "https://github.com/org/repo/issues/42".into(),
         }),
         dispatch_result: None,
+        owner_terminal_id: None,
+        owner_session_id: None,
+        reviewer_terminal_id: None,
+        blocked_reason: None,
     });
 
     // Simulate `/plan` sidecar event with a normal task + a `@review` task without paths.
@@ -1959,6 +1963,10 @@ fn close_terminal_tab_cleans_board_state_and_resets_active_tasks() {
         candidate: None,
         source: None,
         dispatch_result: None,
+        owner_terminal_id: None,
+        owner_session_id: None,
+        reviewer_terminal_id: None,
+        blocked_reason: None,
     });
     state.plan_board_ui.workers.insert(
         format!("{tid}:w1"),
@@ -2370,6 +2378,10 @@ fn tool_end_cross_project_isolation_does_not_mark_active_project_task() {
         candidate: None,
         source: None,
         dispatch_result: None,
+        owner_terminal_id: None,
+        owner_session_id: None,
+        reviewer_terminal_id: None,
+        blocked_reason: None,
     });
 
     state.handle_sidecar_workflow_event(&SidecarEvent {
@@ -2402,6 +2414,8 @@ fn board_notes_persistence_round_trips_across_app_state_instances() {
                 &proj_key,
                 Some("schema"),
                 "use uuid v4",
+                None,
+                None,
                 None,
                 None,
                 Some("You"),
@@ -3392,6 +3406,298 @@ fn cli_project_claims_acquire_conflict_auto_claim_settle_and_close_release() {
             .unwrap()
             .is_none()
     );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn collab_phase3_plan_lifecycle_redaction_corrupt_guard_pause_and_ui() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::session_inbox::drain_session_inbox;
+    use selt_terminal::state::TerminalTabKind;
+
+    let data_dir = temp_dir("collab-p3-data");
+    let proj_dir = temp_dir("collab-p3-proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::write(
+        proj_dir.join("PLAN.md"),
+        "## Plan\n- [ ] Build invoice API `src/invoices.rs`\n",
+    )
+    .unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let t1 = state.terminals.seed_demo_tab("Backend", b"ready\r\n");
+    let t2 = state.terminals.seed_demo_tab("Reviewer", b"ready\r\n");
+    for (tid, sid) in [(&t1, "sess-1"), (&t2, "sess-2")] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    let send_cmd = |state: &mut AppState, command: serde_json::Value| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // 1. SecretVault redaction on board_post and session_send.
+    let raw_secret = "sk-live-super-secret-999999";
+    let _ = state
+        .secret_vault
+        .store("api_key", "test", raw_secret, selt_shared::now_ms());
+    let post = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t1,
+            "topic": "api.invoices",
+            "kind": "contract",
+            "message": format!("POST /invoices uses {raw_secret}"),
+        }),
+    );
+    assert!(post.ok, "board_post failed: {:?}", post.error);
+    assert!(!state.plan_board_ui.board_notes[0].body.contains(raw_secret));
+
+    let msg_resp = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": t1,
+            "targetTerminalId": t2,
+            "message": format!("Check token {raw_secret}"),
+        }),
+    );
+    assert!(msg_resp.ok, "session_send failed: {:?}", msg_resp.error);
+    let inbox_t2 = drain_session_inbox(&events_dir, &t2, "reviewer");
+    assert!(inbox_t2.iter().all(|m| !m.body.contains(raw_secret)));
+    assert!(
+        state
+            .plan_board_ui
+            .peer_exchanges
+            .iter()
+            .all(|e| !e.summary.contains(raw_secret))
+    );
+
+    // 2. CAS conflict on board_post.
+    let conflict = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t1,
+            "topic": "api.invoices",
+            "expectedRevision": 99,
+            "message": "stale overwrite",
+        }),
+    );
+    assert!(!conflict.ok);
+    assert_eq!(conflict.data.unwrap()["conflict"], true);
+
+    // 3. Plan task claim acquires Phase 2 claim & blocks t2.
+    let claim1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim",
+            "sourceTerminalId": t1,
+            "sourceSessionId": "sess-1",
+            "taskIndex": 0,
+        }),
+    );
+    assert!(claim1.ok, "plan_task_claim failed: {:?}", claim1.error);
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .list_for_project(&proj_key)
+            .iter()
+            .any(|c| c.owner_terminal_id == t1)
+    );
+    let claim2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim",
+            "sourceTerminalId": t2,
+            "taskIndex": 0,
+        }),
+    );
+    assert!(!claim2.ok);
+    assert_eq!(
+        state.plan_board_ui.tasks[0].owner_terminal_id.as_deref(),
+        Some(t1.as_str())
+    );
+
+    // 4. Submit review releases file claim and pings reviewer.
+    let submit = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t1,
+            "taskIndex": 0,
+            "reviewerTerminalId": t2,
+            "summary": "Ready for diff review",
+        }),
+    );
+    assert!(submit.ok, "submit_review failed: {:?}", submit.error);
+    assert_eq!(state.plan_board_ui.tasks[0].state, PlanTaskState::Review);
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .list_for_project(&proj_key)
+            .is_empty()
+    );
+
+    // 5. Reopen -> Blocked (shows in attention) -> Done (persists to PLAN.md).
+    let reopen = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t2,
+            "taskIndex": 0,
+            "outcome": "reopen",
+            "message": "Handle empty invoice lines",
+        }),
+    );
+    assert!(reopen.ok);
+    assert_eq!(state.plan_board_ui.tasks[0].state, PlanTaskState::Active);
+
+    let blocked = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t1,
+            "taskIndex": 0,
+            "outcome": "blocked",
+            "reason": "Waiting on tax rule",
+        }),
+    );
+    assert!(blocked.ok);
+    let attn = crate::notifications::collect_attention_entries(&state);
+    assert!(
+        attn.iter()
+            .any(|a| a.summary.contains("Waiting on tax rule"))
+    );
+
+    // 6. Pause collaboration blocks session_send and suppresses board_post broadcast.
+    state.toggle_collab_paused_for_active_project();
+    assert!(state.is_collab_paused(&proj_key));
+    let paused_send = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": t1,
+            "targetTerminalId": t2,
+            "message": "Should be paused",
+        }),
+    );
+    assert!(!paused_send.ok);
+    let paused_post = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t1,
+            "topic": "paused.note",
+            "message": "Saved without broadcast",
+        }),
+    );
+    assert!(paused_post.ok);
+    assert_eq!(paused_post.data.unwrap()["broadcastSuppressed"], true);
+    state.toggle_collab_paused_for_active_project();
+
+    // 7. Complete as Done persists [x] in PLAN.md.
+    let done = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t2,
+            "taskIndex": 0,
+            "outcome": "done",
+        }),
+    );
+    assert!(done.ok);
+    let plan_md = fs::read_to_string(proj_dir.join("PLAN.md")).unwrap();
+    assert!(plan_md.contains("- [x] Build invoice API"));
+
+    // 8. Rune UI checks: owner pill focuses t1, peer exchange renders with zero protocol leakage.
+    state.plan_board_ui.tasks[0].state = PlanTaskState::Review;
+    state.plan_board_ui.tasks[0].owner_terminal_id = Some(t1.clone());
+    let mut rt = test_runtime_with(state);
+    rt.state.open_plan_board_panel();
+    rt.state.activity_ui.tab = crate::activity_pane::ActivityTab::Plan;
+    rt.state.activity_ui.expanded = Some(true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("plan-notes-header").is_some());
+    assert!(rt.presented("plan-task-owner-0").is_some());
+    assert!(rt.presented("activity-peer-exchange-0").is_some());
+    rt.click("plan-task-owner-0");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.terminals.active_tab().map(|t| t.id.as_str()),
+        Some(t1.as_str())
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn corrupt_board_notes_file_refuses_writes_and_shows_ui_banner() {
+    use selt_runtime::cli_server::PendingCliCommand;
+
+    let data_dir = temp_dir("corrupt-notes-data");
+    let proj_dir = temp_dir("corrupt-notes-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let notes_path = state
+        .plan_board_ui
+        .board_notes_store
+        .as_ref()
+        .unwrap()
+        .notes_path(&proj_key)
+        .unwrap();
+    fs::create_dir_all(notes_path.parent().unwrap()).unwrap();
+    fs::write(&notes_path, b"{corrupt json").unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "plan_board_post",
+            "topic": "api",
+            "message": "must not overwrite",
+        }),
+        reply_tx: tx,
+    });
+    assert!(!rx.recv().unwrap().ok);
+    assert_eq!(fs::read(&notes_path).unwrap(), b"{corrupt json");
+
+    let (tx_del, rx_del) = std::sync::mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "plan_board_delete",
+            "topic": "api",
+        }),
+        reply_tx: tx_del,
+    });
+    assert!(!rx_del.recv().unwrap().ok);
+    assert_eq!(fs::read(&notes_path).unwrap(), b"{corrupt json");
+
+    let mut rt = test_runtime_with(state);
+    rt.state.open_plan_board_panel();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("plan-notes-load-error").is_some());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

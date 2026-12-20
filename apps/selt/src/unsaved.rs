@@ -103,6 +103,8 @@ impl AppState {
             self.refresh_tree();
             self.refresh_project_permissions();
             crate::terminal_chooser::sync_terminals_for_active_project(self);
+            self.plan_board_ui.source_file = None;
+            self.plan_board_ui.tasks.clear();
             if self.right_pane == RightPane::Review {
                 self.refresh_review_hunks();
             }
@@ -119,6 +121,8 @@ impl AppState {
         self.show_explorer = false;
         self.active_branch = None;
         self.cached_tree.clear();
+        self.plan_board_ui.source_file = None;
+        self.plan_board_ui.tasks.clear();
         crate::terminal_chooser::sync_terminals_for_active_project(self);
         self.persist_preferences_if_healthy();
     }
@@ -840,6 +844,11 @@ impl AppState {
                 .board_notes
                 .retain(|n| n.project_key != key);
             self.plan_board_ui.loaded_note_projects.remove(&key);
+            self.plan_board_ui.board_notes_load_errors.remove(&key);
+            self.plan_board_ui.paused_collab_projects.remove(&key);
+            self.plan_board_ui
+                .peer_exchanges
+                .retain(|e| e.project_key != key);
             self.plan_board_ui.workers.retain(|wid, _| {
                 !closed_tids
                     .iter()

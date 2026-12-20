@@ -151,7 +151,7 @@ impl AppState {
         }
     }
 
-    fn persist_project_claims_with_reply(
+    pub(crate) fn persist_project_claims_with_reply(
         &mut self,
         project_key: &str,
         reply_tx: mpsc::Sender<CliControlResponse>,
@@ -267,6 +267,67 @@ impl AppState {
         Ok((source_tid, source_project, source_title))
     }
 
+    pub(crate) fn acquire_project_claims_for_terminal(
+        &mut self,
+        project_key: &str,
+        owner_tid: &str,
+        owner_title: &str,
+        raw_paths: &[String],
+        reason: Option<String>,
+    ) -> Result<ProjectPathClaim, AcquireClaimError> {
+        let project_root = self
+            .workspace
+            .projects()
+            .iter()
+            .find(|p| p.storage_key == project_key)
+            .map(|p| p.root.clone())
+            .or_else(|| {
+                self.terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == owner_tid && !t.cwd.as_os_str().is_empty())
+                    .map(|t| t.cwd.clone())
+            });
+        if let Some(ref root) = project_root {
+            for raw in raw_paths {
+                let rel = normalize_claim_path(raw).map_err(AcquireClaimError::Invalid)?;
+                stays_under_root(root, &rel).map_err(AcquireClaimError::Invalid)?;
+            }
+        }
+        self.plan_board_ui.project_claims.acquire_explicit(
+            project_key,
+            owner_tid,
+            None,
+            owner_title,
+            raw_paths,
+            reason,
+            now_ms(),
+        )
+    }
+
+    pub(crate) fn release_project_claims_for_terminal(
+        &mut self,
+        project_key: &str,
+        owner_tid: &str,
+        paths: Option<&[String]>,
+    ) -> usize {
+        let norm_paths: Option<Vec<String>> = paths.map(|list| {
+            list.iter()
+                .filter_map(|p| normalize_claim_path(p).ok())
+                .collect()
+        });
+        let released = self.plan_board_ui.project_claims.release(
+            project_key,
+            owner_tid,
+            None,
+            norm_paths.as_deref(),
+        );
+        if released > 0 {
+            self.persist_project_claims(project_key);
+        }
+        released
+    }
+
     pub(crate) fn handle_cli_claims_acquire(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
         let (source_tid, source_project, source_title) = match self.resolve_claims_project(cmd) {
@@ -336,43 +397,12 @@ impl AppState {
             None => None,
         };
 
-        let project_root = self
-            .workspace
-            .projects()
-            .iter()
-            .find(|p| p.storage_key == source_project)
-            .map(|p| p.root.clone())
-            .or_else(|| {
-                self.terminals
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == owner_tid && !t.cwd.as_os_str().is_empty())
-                    .map(|t| t.cwd.clone())
-            });
-        if let Some(ref root) = project_root {
-            for raw in &raw_paths {
-                let rel = match normalize_claim_path(raw) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let _ = pending.reply_tx.send(CliControlResponse::err(err));
-                        return;
-                    }
-                };
-                if let Err(err) = stays_under_root(root, &rel) {
-                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
-                    return;
-                }
-            }
-        }
-
-        match self.plan_board_ui.project_claims.acquire_explicit(
+        match self.acquire_project_claims_for_terminal(
             &source_project,
             &owner_tid,
-            None,
             &source_title,
             &raw_paths,
             reason,
-            now_ms(),
         ) {
             Ok(claim) => {
                 let ok_resp = CliControlResponse::ok_msg(

@@ -150,12 +150,68 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    props.insert(
+        "note_id".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "expected_revision".to_string(),
+        ToolSchema {
+            kind: SchemaType::Integer,
+            minimum: Some(0.0),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "kind".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "task_index".to_string(),
+        ToolSchema {
+            kind: SchemaType::Integer,
+            minimum: Some(0.0),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "task_text".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "reviewer_terminal_id".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "outcome".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
 
     BuiltinToolDef {
         name: SESSIONS_TOOL_NAME,
         wire_definition: json!({
             "name": SESSIONS_TOOL_NAME,
-            "description": "Inspect, message, or close existing Selt sessions/tabs, read/post Plan Board notes/contracts, or manage project-wide file claims (does not spawn tabs: use handoff to open a tab or spawn_subagent for silent background workers). list/search/read/board_read/claims_list are /plan-safe; send/board_post coordinate live tabs (board_post upserts named topics case-insensitively, appends 'general'). claims_acquire/claims_release reserve or release project-relative paths across live tabs. Use action='close' only after verifying a tab's work and confirming no follow-up fixes are needed (keep tabs open for warm context during review/fixes; running tabs require force=true).",
+            "description": "Inspect, message, or close existing Selt sessions/tabs, read/post/delete Plan Board notes/contracts (with optional kind and expected_revision CAS), coordinate multi-session Plan Board tasks (plan_claim, plan_submit_review, plan_complete), or manage project-wide file claims (does not spawn tabs: use handoff to open a tab or spawn_subagent for silent background workers). list/search/read/board_read/claims_list are /plan-safe; mutating actions coordinate live tabs.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -163,7 +219,42 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "search", "read", "send", "board_read", "board_post", "close", "claims_list", "claims_acquire", "claims_release"]
+                        "enum": ["list", "search", "read", "send", "board_read", "board_post", "board_delete", "close", "claims_list", "claims_acquire", "claims_release", "plan_claim", "plan_submit_review", "plan_complete"]
+                    },
+                    "note_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Note ID for board_delete (required when deleting a 'general' note)."
+                    },
+                    "expected_revision": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optimistic concurrency revision for named topics on board_post (0 to create only if missing)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["contract", "decision", "status", "blocker"],
+                        "description": "Optional note classification for board_post or filter for board_read."
+                    },
+                    "task_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based Plan Board task index for plan_claim / plan_submit_review / plan_complete."
+                    },
+                    "task_text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Exact Plan Board task text (alternative to task_index)."
+                    },
+                    "reviewer_terminal_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional live reviewer agent terminal ID for plan_submit_review."
+                    },
+                    "outcome": {
+                        "type": "string",
+                        "enum": ["done", "reopen", "blocked"],
+                        "description": "Completion outcome for plan_complete (default 'done')."
                     },
                     "session_id": {
                         "type": "string",
@@ -771,12 +862,47 @@ fn run_sessions_with_options(
         }
         "board_read" => {
             return run_sessions_board_read(
+                Some(input),
                 cli_target,
                 non_empty_env("SELT_TERMINAL_ID").as_deref(),
             );
         }
         "board_post" => {
             return run_sessions_board_post(
+                ctx,
+                input,
+                cli_target,
+                current_hop,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        "board_delete" => {
+            return run_sessions_board_delete(
+                ctx,
+                input,
+                cli_target,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        "plan_claim" => {
+            return run_sessions_plan_claim(
+                ctx,
+                input,
+                cli_target,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        "plan_submit_review" => {
+            return run_sessions_plan_submit_review(
+                ctx,
+                input,
+                cli_target,
+                current_hop,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        "plan_complete" => {
+            return run_sessions_plan_complete(
                 ctx,
                 input,
                 cli_target,
@@ -1322,6 +1448,7 @@ fn bound_board_read_json(raw: &str, max_bytes: usize) -> String {
 }
 
 fn run_sessions_board_read(
+    input: Option<&Value>,
     cli_target: Option<CliDiscoveryTarget>,
     env_tid: Option<&str>,
 ) -> ToolExecResult {
@@ -1338,6 +1465,24 @@ fn run_sessions_board_read(
         }
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
+        }
+        if let Some(inp) = input {
+            if let Some(t) = inp
+                .get("topic")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("topic".into(), json!(t));
+            }
+            if let Some(k) = inp
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("kind".into(), json!(k));
+            }
         }
     }
 
@@ -1447,6 +1592,22 @@ fn run_sessions_board_post(
         if let Some(t) = topic {
             obj.insert("topic".into(), json!(t));
         }
+        if let Some(k) = input
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !matches!(k, "contract" | "decision" | "status" | "blocker") {
+                return ToolExecResult::refused(format!(
+                    "error: invalid kind '{k}' (expected contract, decision, status, or blocker)"
+                ));
+            }
+            obj.insert("kind".into(), json!(k));
+        }
+        if let Some(rev) = input.get("expected_revision").and_then(Value::as_u64) {
+            obj.insert("expectedRevision".into(), json!(rev));
+        }
         if let Some(src_tid) = env_tid {
             obj.insert("sourceTerminalId".into(), json!(src_tid));
         }
@@ -1474,6 +1635,349 @@ fn run_sessions_board_post(
                 .error
                 .or(resp.message)
                 .unwrap_or_else(|| format!("sessions board_post failed (exit {})", resp.exit_code));
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::err(format!("error: {err}{details}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn run_sessions_board_delete(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions board_delete is disabled in worldline candidates",
+        );
+    }
+    let note_id = input
+        .get("note_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let topic = input
+        .get("topic")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if note_id.is_none() && topic.is_none() {
+        return ToolExecResult::refused("error: sessions board_delete requires note_id or topic");
+    }
+    if note_id.is_some_and(|s| s.contains('\0')) || topic.is_some_and(|s| s.contains('\0')) {
+        return ToolExecResult::refused(
+            "error: sessions board_delete arguments must not contain NUL bytes",
+        );
+    }
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions board_delete requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+    let mut cmd = json!({ "type": "plan_board_delete" });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(id) = note_id {
+            obj.insert("noteId".into(), json!(id));
+        }
+        if let Some(t) = topic {
+            obj.insert("topic".into(), json!(t));
+        }
+        if let Some(src_tid) = env_tid {
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+    match send_cli_request(&target, &cmd, PLAN_BOARD_POST_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "Deleted note from Plan Board".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp.error.or(resp.message).unwrap_or_else(|| {
+                format!("sessions board_delete failed (exit {})", resp.exit_code)
+            });
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn insert_plan_task_selector(
+    obj: &mut serde_json::Map<String, Value>,
+    input: &Value,
+) -> Result<(), String> {
+    let task_index = input.get("task_index").and_then(Value::as_u64);
+    let task_text = input
+        .get("task_text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if task_index.is_none() && task_text.is_none() {
+        return Err("provide task_index or task_text".to_string());
+    }
+    if let Some(idx) = task_index {
+        obj.insert("taskIndex".into(), json!(idx));
+    }
+    if let Some(txt) = task_text {
+        obj.insert("taskText".into(), json!(txt));
+    }
+    Ok(())
+}
+
+fn run_sessions_plan_claim(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions plan_claim is disabled in worldline candidates",
+        );
+    }
+    let mut cmd = json!({ "type": "plan_task_claim" });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Err(err) = insert_plan_task_selector(obj, input) {
+            return ToolExecResult::refused(format!("error: {err}"));
+        }
+        if let Some(src_tid) = env_tid {
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(src_sid) = &ctx.current_session_id {
+            obj.insert("sourceSessionId".into(), json!(src_sid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions plan_claim requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+    match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "Claimed plan task".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("sessions plan_claim failed (exit {})", resp.exit_code));
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::err(format!("error: {err}{details}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn run_sessions_plan_submit_review(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    current_hop: u8,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions plan_submit_review is disabled in worldline candidates",
+        );
+    }
+    let reviewer_tid = input
+        .get("reviewer_terminal_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(rtid) = reviewer_tid
+        && !is_valid_terminal_id(rtid)
+    {
+        return ToolExecResult::refused("error: invalid reviewer_terminal_id");
+    }
+    let hop_to_send = if reviewer_tid.is_some() {
+        let next_hop = current_hop.saturating_add(1);
+        if next_hop > MAX_NO_PROGRESS_HOPS {
+            return ToolExecResult::refused(format!(
+                "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits."
+            ));
+        }
+        next_hop
+    } else {
+        0
+    };
+    let mut cmd = json!({
+        "type": "plan_task_submit_review",
+        "hop": hop_to_send,
+    });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Err(err) = insert_plan_task_selector(obj, input) {
+            return ToolExecResult::refused(format!("error: {err}"));
+        }
+        if let Some(rtid) = reviewer_tid {
+            obj.insert("reviewerTerminalId".into(), json!(rtid));
+        }
+        if let Some(msg) = input
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("summary".into(), json!(msg));
+        }
+        if let Some(src_tid) = env_tid {
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(src_sid) = &ctx.current_session_id {
+            obj.insert("sourceSessionId".into(), json!(src_sid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions plan_submit_review requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+    match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "Submitted plan task for review".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp.error.or(resp.message).unwrap_or_else(|| {
+                format!(
+                    "sessions plan_submit_review failed (exit {})",
+                    resp.exit_code
+                )
+            });
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn run_sessions_plan_complete(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    current_hop: u8,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions plan_complete is disabled in worldline candidates",
+        );
+    }
+    let outcome = input
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("done");
+    if !matches!(outcome, "done" | "reopen" | "blocked") {
+        return ToolExecResult::refused(format!(
+            "error: invalid outcome '{outcome}' (expected done, reopen, or blocked)"
+        ));
+    }
+    let message = input
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reason = input
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if outcome == "blocked" && reason.is_none() {
+        return ToolExecResult::refused("error: blocked outcome requires a non-empty reason");
+    }
+    let counts_hop = outcome == "reopen" && message.is_some();
+    let hop_to_send = if counts_hop {
+        let next_hop = current_hop.saturating_add(1);
+        if next_hop > MAX_NO_PROGRESS_HOPS {
+            return ToolExecResult::refused(format!(
+                "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits."
+            ));
+        }
+        next_hop
+    } else {
+        1
+    };
+    let mut cmd = json!({
+        "type": "plan_task_complete",
+        "outcome": outcome,
+        "hop": hop_to_send,
+    });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Err(err) = insert_plan_task_selector(obj, input) {
+            return ToolExecResult::refused(format!("error: {err}"));
+        }
+        if let Some(r) = reason {
+            obj.insert("reason".into(), json!(r));
+        }
+        if let Some(m) = message {
+            obj.insert("message".into(), json!(m));
+        }
+        if let Some(src_tid) = env_tid {
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(src_sid) = &ctx.current_session_id {
+            obj.insert("sourceSessionId".into(), json!(src_sid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions plan_complete requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+    match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| format!("Updated plan task ({outcome})"));
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp.error.or(resp.message).unwrap_or_else(|| {
+                format!("sessions plan_complete failed (exit {})", resp.exit_code)
+            });
             ToolExecResult::err(format!("error: {err}"))
         }
         Err(err) => ToolExecResult::err(format!("error: {err}")),
@@ -2389,7 +2893,7 @@ mod tests {
             socket_path: sock_read.clone(),
             token: "tok-br-1".into(),
         };
-        let res_read = run_sessions_board_read(Some(target_read), Some("term-3"));
+        let res_read = run_sessions_board_read(None, Some(target_read), Some("term-3"));
         assert!(
             !res_read.is_error,
             "board_read failed: {}",
@@ -2748,6 +3252,101 @@ mod tests {
             Some("term-1"),
         );
         assert!(empty_paths.is_error);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collab_phase3_actions_validate_worldline_kind_and_hop_guard() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-p3-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut ctx = test_ctx(root.clone(), Some("sess-1"));
+
+        // Invalid kind refused before IPC.
+        let bad_kind = run_sessions_board_post(
+            &ctx,
+            &json!({ "action": "board_post", "topic": "api", "message": "ok", "kind": "invalid" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(bad_kind.is_error);
+        assert!(bad_kind.content.contains("invalid kind"));
+
+        // board_delete requires note_id or topic.
+        let empty_del = run_sessions_board_delete(
+            &ctx,
+            &json!({ "action": "board_delete" }),
+            None,
+            Some("term-1"),
+        );
+        assert!(empty_del.is_error);
+
+        // Worldline candidates refuse all mutating Phase 3 actions.
+        ctx.worldline_candidate = true;
+        assert!(
+            run_sessions_board_delete(
+                &ctx,
+                &json!({ "action": "board_delete", "topic": "api" }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        assert!(
+            run_sessions_plan_claim(
+                &ctx,
+                &json!({ "action": "plan_claim", "task_index": 0 }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        assert!(
+            run_sessions_plan_submit_review(
+                &ctx,
+                &json!({ "action": "plan_submit_review", "task_index": 0 }),
+                None,
+                0,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        assert!(
+            run_sessions_plan_complete(
+                &ctx,
+                &json!({ "action": "plan_complete", "task_index": 0 }),
+                None,
+                0,
+                Some("term-1"),
+            )
+            .is_error
+        );
+
+        ctx.worldline_candidate = false;
+        // plan_complete blocked requires reason.
+        let missing_reason = run_sessions_plan_complete(
+            &ctx,
+            &json!({ "action": "plan_complete", "task_index": 0, "outcome": "blocked" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(missing_reason.is_error);
+        assert!(missing_reason.content.contains("reason"));
+
+        // plan_submit_review with reviewer enforces hop guard.
+        let hop_guard = run_sessions_plan_submit_review(
+            &ctx,
+            &json!({ "action": "plan_submit_review", "task_index": 0, "reviewer_terminal_id": "term-2" }),
+            None,
+            MAX_NO_PROGRESS_HOPS,
+            Some("term-1"),
+        );
+        assert!(hop_guard.is_error);
+        assert!(hop_guard.content.contains("Loop guard"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

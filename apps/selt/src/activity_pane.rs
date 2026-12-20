@@ -254,6 +254,15 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         .filter(|r| r.parent_terminal_id == tid)
         .count();
 
+    let project_exchanges: Vec<_> = state
+        .plan_board_ui
+        .peer_exchanges
+        .iter()
+        .rev()
+        .filter(|e| e.project_key == active_proj)
+        .take(3)
+        .collect();
+    let collab_paused = state.is_collab_paused(&active_proj);
     let has_activity = ev_count > 0
         || mod_count > 0
         || has_verify
@@ -262,7 +271,9 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         || pending_approvals > 0
         || project_notes > 0
         || live_sessions > 1
-        || has_board_sessions;
+        || has_board_sessions
+        || !project_exchanges.is_empty()
+        || collab_paused;
     let body_open = state.activity_ui.expanded.unwrap_or(has_activity);
 
     let active = state.activity_ui.tab;
@@ -467,30 +478,124 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
                     |s| s.run_verify_for_active_terminal(),
                 )
             }),
-        ActivityTab::Plan => row()
-            .key("activity-plan-bar")
-            .w_full()
-            .h(34.0)
-            .px(10.0)
-            .center_y()
-            .gap(8.0)
-            .fill(p.bg_panel)
-            .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-            .child(
-                text(plan_summary)
-                    .font(TextStyle::new(11.5, 500.0).mono())
-                    .color(p.text_dim)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(action_pill(
+        ActivityTab::Plan => {
+            let show_collab_toggle = live_sessions > 1
+                || has_board_sessions
+                || project_notes > 0
+                || !project_exchanges.is_empty()
+                || collab_paused;
+            let mut bar = row()
+                .key("activity-plan-bar")
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .center_y()
+                .gap(8.0)
+                .fill(p.bg_panel)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+                .child(
+                    text(plan_summary)
+                        .font(TextStyle::new(11.5, 500.0).mono())
+                        .color(p.text_dim)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if show_collab_toggle {
+                bar = bar.child(action_pill(
+                    "activity-collab-toggle",
+                    if collab_paused {
+                        "Resume collab"
+                    } else {
+                        "Pause collab"
+                    },
+                    if collab_paused {
+                        ButtonStyle::Tinted(p.yellow)
+                    } else {
+                        ButtonStyle::Ghost
+                    },
+                    p,
+                    |s| s.toggle_collab_paused_for_active_project(),
+                ));
+            }
+            bar = bar.child(action_pill(
                 "activity-plan-open",
                 "Open Plan Board",
                 ButtonStyle::Secondary,
                 p,
                 |s| s.open_plan_board_panel(),
-            )),
+            ));
+            if project_exchanges.is_empty() {
+                bar
+            } else {
+                let mut container = col().w_full().fill(p.bg_panel).child(bar);
+                for (i, ex) in project_exchanges.iter().enumerate() {
+                    let to_tid = ex.to_terminal_id.clone();
+                    let label = format!("{} → {}: {}", ex.from_title, ex.to_title, ex.summary);
+                    let mut ex_row = row()
+                        .key(format!("activity-peer-exchange-{i}"))
+                        .role("button")
+                        .label(label.clone())
+                        .focusable(true)
+                        .w_full()
+                        .h(26.0)
+                        .px(10.0)
+                        .center_y()
+                        .gap(6.0)
+                        .cursor(Cursor::Pointer)
+                        .fill(p.bg_panel)
+                        .hover(p.bg_hover)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+                        .on_press(move |s: &mut AppState| s.focus_terminal_tab_by_id(&to_tid));
+                    if let Some(ref ftid) = ex.from_terminal_id {
+                        let ftid_click = ftid.clone();
+                        ex_row = ex_row.child(
+                            el().key(format!("activity-peer-from-{i}"))
+                                .role("button")
+                                .label(format!("Focus {}", ex.from_title))
+                                .focusable(true)
+                                .px(5.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .shrink_by(0.0)
+                                .cursor(Cursor::Pointer)
+                                .fill(p.accent.alpha(0.14))
+                                .hover(p.bg_hover)
+                                .on_press(move |s: &mut AppState| {
+                                    s.focus_terminal_tab_by_id(&ftid_click);
+                                })
+                                .child(
+                                    text(ex.from_title.clone())
+                                        .font(TextStyle::new(10.5, 500.0))
+                                        .color(p.accent)
+                                        .a11y_hidden(),
+                                ),
+                        );
+                        ex_row = ex_row.child(
+                            text(format!("→ {}: {}", ex.to_title, ex.summary))
+                                .font(TextStyle::new(11.0, 400.0).mono())
+                                .color(p.text_dim)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .a11y_hidden(),
+                        );
+                    } else {
+                        ex_row = ex_row.child(
+                            text(label)
+                                .font(TextStyle::new(11.0, 400.0).mono())
+                                .color(p.text_dim)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .a11y_hidden(),
+                        );
+                    }
+                    container = container.child(ex_row);
+                }
+                container
+            }
+        }
         ActivityTab::Worldlines => row()
             .key("activity-worldlines-bar")
             .w_full()

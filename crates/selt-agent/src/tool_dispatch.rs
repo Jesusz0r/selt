@@ -353,7 +353,17 @@ pub fn plan_tool_waves_with_read_only(
                     .get("action")
                     .and_then(Value::as_str)
                     .map(str::trim),
-                Some("send" | "board_post" | "close" | "claims_acquire" | "claims_release")
+                Some(
+                    "send"
+                        | "board_post"
+                        | "board_delete"
+                        | "close"
+                        | "claims_acquire"
+                        | "claims_release"
+                        | "plan_claim"
+                        | "plan_submit_review"
+                        | "plan_complete"
+                )
             );
         let is_read = (!is_sessions_mutating && READ_TOOLS.contains(&call.name.as_str()))
             || extra_read_only.contains(call.name.as_str());

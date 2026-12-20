@@ -282,6 +282,10 @@ fn plan_board_parsing_dispatch_selection_and_finalization() {
             url: "https://github.com/org/repo/issues/42".into(),
         }),
         dispatch_result: None,
+        owner_terminal_id: None,
+        owner_session_id: None,
+        reviewer_terminal_id: None,
+        blocked_reason: None,
     };
     let merged = merge_plan_with_external_tasks(vec![tasks[0].clone()], &[gh_task], 50);
     assert_eq!(merged.len(), 2);

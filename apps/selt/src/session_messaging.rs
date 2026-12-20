@@ -8,8 +8,11 @@ use std::time::{Duration, Instant};
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::cli_server::{CliControlResponse, PendingCliCommand};
 use selt_runtime::plan_board::{
-    BoardNote, BoardSessionStatus, MAX_BOARD_NOTE_BODY_CHARS, upsert_board_note,
+    BoardNote, BoardNoteKind, BoardNoteUpsertError, BoardSessionStatus, MAX_BOARD_NOTE_BODY_CHARS,
+    PlanTaskCompleteOutcome, claim_plan_task, complete_plan_task, delete_board_note,
+    resolve_plan_task_index, submit_plan_task_review, upsert_board_note, validate_claim_plan_task,
 };
+use selt_runtime::project_claims::AcquireClaimError;
 use selt_shared::project_keys::canonicalize_project_key;
 use selt_shared::session_inbox::{
     MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS, SessionInboxKind, SessionInboxMessage,
@@ -25,7 +28,7 @@ use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 use serde_json::{Value, json};
 
 use crate::app::AppState;
-use crate::plan_board_panel::{BgSessionCloseCheck, BgSessionSendOutcome};
+use crate::plan_board_panel::{BgSessionCloseCheck, BgSessionSendOutcome, PeerExchangeEvent};
 
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 4_000;
 const ASYNC_SUBAGENT_BUSY_GRACE: Duration = Duration::from_secs(2);
@@ -175,6 +178,16 @@ impl AppState {
             .as_ref()
             .is_some_and(|(_, _, can_recv)| *can_recv);
 
+        if self.is_collab_paused(&source_project) {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "Agent collaboration is paused for this project. Resume collaboration in the Plan Board or Activity pane to re-enable peer messaging.",
+            ));
+            return;
+        }
+
+        let redacted_message = self.secret_vault.redact_str(message);
+        let message = redacted_message.as_str();
+
         let target_idx = self.terminals.tabs.iter().position(|t| {
             if let Some(ref tid) = target_terminal_id {
                 return t.id == *tid;
@@ -302,6 +315,14 @@ impl AppState {
             (false, None, None)
         };
 
+        let peer_exchange = PeerExchangeEvent::new(
+            source_project.clone(),
+            source_tid.clone(),
+            source_title.clone().unwrap_or_else(|| "Agent".to_string()),
+            target_tid.clone(),
+            target_title.clone(),
+            message,
+        );
         let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, message);
         msg.from_session_id = source_sid;
         msg.from_terminal_id = source_tid;
@@ -339,6 +360,7 @@ impl AppState {
                         dedupe_key,
                         rollback_waiter_tid,
                         disarm_parent_tid,
+                        peer_exchange: ok.then_some(peer_exchange),
                     });
                     let _ = reply_tx.send(resp);
                     wake();
@@ -356,6 +378,7 @@ impl AppState {
                             .recent_session_sends
                             .push_back((src, dst, fp, now));
                     }
+                    self.record_peer_exchange(peer_exchange);
                     CliControlResponse::ok_msg(
                         ok_msg_text,
                         Some(json!({
@@ -766,37 +789,54 @@ impl AppState {
         project_key: &str,
         topic: Option<&str>,
         message: &str,
+        kind: Option<BoardNoteKind>,
+        expected_revision: Option<u64>,
         author_terminal_id: Option<&str>,
         author_session_id: Option<&str>,
         author_title: Option<&str>,
         hop: u8,
         broadcast: bool,
         is_human_post: bool,
-    ) -> Result<(BoardNote, Vec<String>), String> {
+    ) -> Result<(BoardNote, Vec<String>, bool), BoardNoteUpsertError> {
         if broadcast && hop > MAX_NO_PROGRESS_HOPS {
-            return Err(format!("hop limit exceeded ({hop}/{MAX_NO_PROGRESS_HOPS})"));
+            return Err(BoardNoteUpsertError::Invalid(format!(
+                "hop limit exceeded ({hop}/{MAX_NO_PROGRESS_HOPS})"
+            )));
         }
         self.ensure_board_notes_loaded_for_project(project_key);
+        if let Some(load_err) = self.plan_board_ui.board_notes_load_errors.get(project_key) {
+            return Err(BoardNoteUpsertError::Invalid(format!(
+                "Shared notes file could not be read; writes are paused to prevent data loss ({load_err})"
+            )));
+        }
+        let redacted_topic = topic.map(|t| self.secret_vault.redact_str(t));
+        let redacted_body = self.secret_vault.redact_str(message);
         static NOTE_SEQ: AtomicU64 = AtomicU64::new(1);
         let now = selt_shared::now_ms();
         let seq = NOTE_SEQ.fetch_add(1, Ordering::Relaxed);
         let note = BoardNote {
             id: format!("note-{now}-{seq}"),
             project_key: project_key.to_string(),
-            topic: topic.unwrap_or("general").to_string(),
-            body: message.to_string(),
+            topic: redacted_topic.as_deref().unwrap_or("general").to_string(),
+            body: redacted_body,
+            kind,
+            revision: 1,
             author_terminal_id: author_terminal_id.map(ToString::to_string),
             author_session_id: author_session_id.map(ToString::to_string),
             author_title: author_title.map(ToString::to_string),
             updated_at_ms: now,
         };
-        let (stored, changed) = upsert_board_note(&mut self.plan_board_ui.board_notes, note)?;
+        let (stored, changed) =
+            upsert_board_note(&mut self.plan_board_ui.board_notes, note, expected_revision)?;
         if changed {
             self.persist_board_notes_for_project(project_key);
         }
+        let broadcast_suppressed =
+            changed && broadcast && !is_human_post && self.is_collab_paused(project_key);
         let mut notified_tids = Vec::new();
         if changed
             && broadcast
+            && !broadcast_suppressed
             && let Some(events_dir) = self.terminals.events_dir().cloned()
         {
             let author_parent_tid = if is_human_post {
@@ -810,7 +850,7 @@ impl AppState {
                         .and_then(|t| t.handoff_parent.as_ref().map(|p| p.terminal_id.as_str()))
                 })
             };
-            notified_tids = self
+            let target_tabs: Vec<(String, String)> = self
                 .terminals
                 .tabs
                 .iter()
@@ -843,9 +883,37 @@ impl AppState {
                         is_working || is_related
                     }
                 })
-                .map(|t| t.id.clone())
+                .map(|t| (t.id.clone(), t.title.clone()))
                 .collect();
-            if !notified_tids.is_empty() {
+            notified_tids = target_tabs.iter().map(|(tid, _)| tid.clone()).collect();
+            if !target_tabs.is_empty() {
+                let from_label = stored
+                    .author_title
+                    .clone()
+                    .unwrap_or_else(|| "Agent".to_string());
+                let note_summary = format!("note [{}]: {}", stored.topic, stored.body);
+                if target_tabs.len() <= 3 {
+                    for (tid, title) in &target_tabs {
+                        self.record_peer_exchange(PeerExchangeEvent::new(
+                            project_key.to_string(),
+                            stored.author_terminal_id.clone(),
+                            from_label.clone(),
+                            tid.clone(),
+                            title.clone(),
+                            &note_summary,
+                        ));
+                    }
+                } else {
+                    let (first_tid, _) = &target_tabs[0];
+                    self.record_peer_exchange(PeerExchangeEvent::new(
+                        project_key.to_string(),
+                        stored.author_terminal_id.clone(),
+                        from_label,
+                        first_tid.clone(),
+                        format!("{} sessions", target_tabs.len()),
+                        &note_summary,
+                    ));
+                }
                 let mut msg =
                     SessionInboxMessage::new(SessionInboxKind::BoardNote, stored.body.clone());
                 msg.topic = Some(stored.topic.clone());
@@ -868,7 +936,7 @@ impl AppState {
                 }
             }
         }
-        Ok((stored, notified_tids))
+        Ok((stored, notified_tids, broadcast_suppressed))
     }
 
     pub(crate) fn handle_cli_plan_board_read(&mut self, pending: PendingCliCommand) {
@@ -893,16 +961,51 @@ impl AppState {
             .or(explicit_project)
             .unwrap_or_else(|| active_project.clone());
 
+        let topic_filter = non_empty_trimmed(cmd.get("topic")).map(|s| s.to_ascii_lowercase());
+        let kind_filter = match non_empty_trimmed(cmd.get("kind")) {
+            Some(raw) => match BoardNoteKind::parse(raw) {
+                Some(k) => Some(k),
+                None => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "invalid kind '{raw}' (expected contract, decision, status, or blocker)"
+                    )));
+                    return;
+                }
+            },
+            None => None,
+        };
+
         self.ensure_board_notes_loaded_for_project(&source_project);
         let sessions = self.effective_board_sessions_for_project(&source_project);
         let notes: Vec<_> = self
             .plan_board_ui
             .board_notes
             .iter()
-            .filter(|n| n.project_key == source_project)
+            .filter(|n| {
+                if n.project_key != source_project {
+                    return false;
+                }
+                if let Some(k) = kind_filter
+                    && n.kind != Some(k)
+                {
+                    return false;
+                }
+                if let Some(ref tf) = topic_filter
+                    && !n.topic.to_ascii_lowercase().contains(tf)
+                {
+                    return false;
+                }
+                true
+            })
             .cloned()
             .collect();
         let tasks = self.load_plan_tasks_for_project(&source_project);
+        let paused = self.is_collab_paused(&source_project);
+        let notes_load_error = self
+            .plan_board_ui
+            .board_notes_load_errors
+            .get(&source_project)
+            .cloned();
 
         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
             "Plan Board",
@@ -911,6 +1014,8 @@ impl AppState {
                 "sessions": sessions,
                 "tasks": tasks,
                 "notes": notes,
+                "paused": paused,
+                "notesLoadError": notes_load_error,
             })),
         ));
     }
@@ -940,6 +1045,34 @@ impl AppState {
             )));
             return;
         }
+
+        let kind = match non_empty_trimmed(cmd.get("kind")) {
+            Some(raw) => match BoardNoteKind::parse(raw) {
+                Some(k) => Some(k),
+                None => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "invalid kind '{raw}' (expected contract, decision, status, or blocker)"
+                    )));
+                    return;
+                }
+            },
+            None => None,
+        };
+        let expected_revision = match cmd
+            .get("expectedRevision")
+            .or_else(|| cmd.get("expected_revision"))
+        {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) => Some(n),
+                None => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        "expectedRevision must be a non-negative integer",
+                    ));
+                    return;
+                }
+            },
+        };
 
         let broadcast = cmd
             .get("broadcast")
@@ -1007,6 +1140,8 @@ impl AppState {
             &source_project,
             topic,
             message,
+            kind,
+            expected_revision,
             source_tid.as_deref(),
             source_sid.as_deref(),
             source_title.as_deref(),
@@ -1014,21 +1149,579 @@ impl AppState {
             broadcast,
             false,
         ) {
-            Ok((stored, notified)) => {
+            Ok((stored, notified, broadcast_suppressed)) => {
                 let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
-                    format!("Posted Plan Board note [{}]", stored.topic),
+                    format!(
+                        "Posted Plan Board note [{}] (v{})",
+                        stored.topic, stored.revision
+                    ),
                     Some(json!({
                         "noteId": stored.id,
                         "topic": stored.topic,
+                        "kind": stored.kind.map(BoardNoteKind::as_str),
+                        "revision": stored.revision,
                         "notifiedTerminals": notified,
+                        "broadcastSuppressed": broadcast_suppressed,
                         "hop": hop,
                     })),
+                ));
+            }
+            Err(BoardNoteUpsertError::Conflict {
+                topic,
+                expected_revision,
+                current,
+            }) => {
+                let _ = pending.reply_tx.send(CliControlResponse {
+                    ok: false,
+                    exit_code: 1,
+                    message: None,
+                    error: Some(format!(
+                        "Conflict updating board note [{topic}]: expected revision {expected_revision}, current revision is {}",
+                        current.revision
+                    )),
+                    data: Some(json!({
+                        "conflict": true,
+                        "topic": topic,
+                        "expectedRevision": expected_revision,
+                        "currentRevision": current.revision,
+                        "currentNote": current,
+                    })),
+                });
+            }
+            Err(BoardNoteUpsertError::Invalid(err)) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+            }
+        }
+    }
+
+    pub(crate) fn handle_cli_plan_board_delete(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let note_id = non_empty_trimmed(cmd.get("noteId").or_else(|| cmd.get("note_id")));
+        let topic = non_empty_trimmed(cmd.get("topic"));
+        let source_tid = non_empty_trimmed(
+            cmd.get("terminalId")
+                .or_else(|| cmd.get("sourceTerminalId"))
+                .or_else(|| cmd.get("source_terminal_id")),
+        );
+        let explicit_project =
+            non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
+                .map(canonicalize_project_key);
+        let source_tab_project = source_tid.and_then(|stid| {
+            self.terminals
+                .tabs
+                .iter()
+                .find(|t| t.id == stid)
+                .map(|t| t.project_key.clone())
+        });
+        if source_tid.is_some() && source_tab_project.is_none() && explicit_project.is_none() {
+            let _ = pending
+                .reply_tx
+                .send(CliControlResponse::err("Source terminal not found"));
+            return;
+        }
+        let source_project = source_tab_project
+            .or(explicit_project)
+            .unwrap_or_else(|| self.active_project_key());
+
+        self.ensure_board_notes_loaded_for_project(&source_project);
+        if let Some(load_err) = self
+            .plan_board_ui
+            .board_notes_load_errors
+            .get(&source_project)
+        {
+            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                "Shared notes file could not be read; writes are paused to prevent data loss ({load_err})"
+            )));
+            return;
+        }
+        match delete_board_note(
+            &mut self.plan_board_ui.board_notes,
+            &source_project,
+            note_id,
+            topic,
+        ) {
+            Ok(Some(removed)) => {
+                self.plan_board_ui.expanded_note_ids.remove(&removed.id);
+                self.persist_board_notes_for_project(&source_project);
+                let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                    format!("Deleted Plan Board note [{}]", removed.topic),
+                    Some(json!({
+                        "deleted": true,
+                        "noteId": removed.id,
+                        "topic": removed.topic,
+                    })),
+                ));
+            }
+            Ok(None) => {
+                let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                    "No matching Plan Board note found",
+                    Some(json!({ "deleted": false })),
                 ));
             }
             Err(err) => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(err));
             }
         }
+    }
+
+    fn resolve_plan_task_caller(
+        &self,
+        cmd: &Value,
+        action: &str,
+    ) -> Result<(String, Option<String>, String, String), String> {
+        let source_tid = non_empty_trimmed(
+            cmd.get("sourceTerminalId")
+                .or_else(|| cmd.get("source_terminal_id"))
+                .or_else(|| cmd.get("terminalId")),
+        )
+        .ok_or_else(|| format!("{action} requires sourceTerminalId"))?
+        .to_string();
+        let source_sid = non_empty_trimmed(
+            cmd.get("sourceSessionId")
+                .or_else(|| cmd.get("source_session_id")),
+        )
+        .map(ToString::to_string);
+        let tab = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == source_tid)
+            .ok_or_else(|| "Source terminal not found".to_string())?;
+        if tab.exited_code.is_some() {
+            return Err("Source terminal has already exited".to_string());
+        }
+        if self.worldlines.is_candidate_terminal(&source_tid) {
+            return Err(format!("{action} is disabled in worldline candidates"));
+        }
+        if tab.project_key != self.active_project_key() {
+            return Err("Plan task actions require the active project".to_string());
+        }
+        Ok((
+            source_tid,
+            source_sid,
+            tab.project_key.clone(),
+            tab.title.clone(),
+        ))
+    }
+
+    fn parse_plan_task_selector(cmd: &Value) -> Result<(Option<usize>, Option<&str>), String> {
+        let task_index = match cmd.get("taskIndex").or_else(|| cmd.get("task_index")) {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) => Some(n as usize),
+                None => return Err("taskIndex must be a non-negative integer".to_string()),
+            },
+        };
+        let task_text = non_empty_trimmed(cmd.get("taskText").or_else(|| cmd.get("task_text")));
+        Ok((task_index, task_text))
+    }
+
+    pub(crate) fn handle_cli_plan_task_claim(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let (source_tid, source_sid, source_project, source_title) =
+            match self.resolve_plan_task_caller(cmd, "plan_task_claim") {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            };
+        let (task_index, task_text) = match Self::parse_plan_task_selector(cmd) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+        if self.plan_board_ui.tasks.is_empty() {
+            self.refresh_plan_board();
+        }
+        let idx = match resolve_plan_task_index(&self.plan_board_ui.tasks, task_index, task_text) {
+            Ok(i) => i,
+            Err(err) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+        if let Err(err) = validate_claim_plan_task(&self.plan_board_ui.tasks, idx, &source_tid) {
+            let _ = pending.reply_tx.send(CliControlResponse::err(err));
+            return;
+        }
+        let task_paths = self.plan_board_ui.tasks[idx].paths.clone();
+        let acquired_claim = if !task_paths.is_empty() {
+            match self.acquire_project_claims_for_terminal(
+                &source_project,
+                &source_tid,
+                &source_title,
+                &task_paths,
+                Some(format!("plan task #{idx}")),
+            ) {
+                Ok(claim) => Some(claim),
+                Err(AcquireClaimError::Invalid(err)) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+                Err(AcquireClaimError::Conflict(c)) => {
+                    let _ = pending.reply_tx.send(CliControlResponse {
+                        ok: false,
+                        exit_code: 1,
+                        message: None,
+                        error: Some(format!(
+                            "Claim conflict on '{}' held by '{}' ({})",
+                            c.path, c.held_by_title, c.held_by_terminal_id
+                        )),
+                        data: Some(json!({
+                            "conflict": true,
+                            "path": c.path,
+                            "heldByTerminalId": c.held_by_terminal_id,
+                            "heldByRunId": c.held_by_run_id,
+                            "heldByTitle": c.held_by_title,
+                        })),
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let task_snapshot = match claim_plan_task(
+            &mut self.plan_board_ui.tasks,
+            idx,
+            &source_tid,
+            source_sid.as_deref(),
+        ) {
+            Ok(t) => t.clone(),
+            Err(err) => {
+                if !task_paths.is_empty() {
+                    let _ = self.release_project_claims_for_terminal(
+                        &source_project,
+                        &source_tid,
+                        Some(&task_paths),
+                    );
+                }
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+
+        let ok_resp = CliControlResponse::ok_msg(
+            format!("Claimed plan task #{}: {}", idx + 1, task_snapshot.text),
+            Some(json!({
+                "taskIndex": idx,
+                "task": task_snapshot,
+                "claim": acquired_claim,
+            })),
+        );
+        if acquired_claim.is_some() {
+            self.persist_project_claims_with_reply(&source_project, pending.reply_tx, ok_resp);
+        } else {
+            let _ = pending.reply_tx.send(ok_resp);
+        }
+    }
+
+    pub(crate) fn handle_cli_plan_task_submit_review(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let (source_tid, source_sid, source_project, source_title) =
+            match self.resolve_plan_task_caller(cmd, "plan_task_submit_review") {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            };
+        let (task_index, task_text) = match Self::parse_plan_task_selector(cmd) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+        let reviewer_tid = non_empty_trimmed(
+            cmd.get("reviewerTerminalId")
+                .or_else(|| cmd.get("reviewer_terminal_id")),
+        )
+        .map(ToString::to_string);
+        let reviewer_info = if let Some(ref rtid) = reviewer_tid {
+            let Some(rtab) = self.terminals.tabs.iter().find(|t| t.id == *rtid) else {
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::err("Reviewer terminal not found"));
+                return;
+            };
+            if rtab.project_key != source_project {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Reviewer terminal must be in the same project",
+                ));
+                return;
+            }
+            if rtab.exited_code.is_some() || !matches!(rtab.kind, TerminalTabKind::Agent { .. }) {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Reviewer terminal is not a live Selt agent session",
+                ));
+                return;
+            }
+            if *rtid == source_tid {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Reviewer cannot be the same session as the task owner",
+                ));
+                return;
+            }
+            Some((rtid.clone(), rtab.title.clone()))
+        } else {
+            None
+        };
+        let hop: u8 = match cmd.get("hop") {
+            None => 1,
+            Some(v) => match v.as_u64() {
+                Some(n) if reviewer_info.is_none() && n <= u64::from(u8::MAX) => n as u8,
+                Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS)).contains(&n) => n as u8,
+                _ => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "hop must be an integer between 1 and {MAX_NO_PROGRESS_HOPS}"
+                    )));
+                    return;
+                }
+            },
+        };
+        let raw_summary = non_empty_trimmed(cmd.get("summary").or_else(|| cmd.get("message")))
+            .unwrap_or("Ready for review");
+        let summary = self.secret_vault.redact_str(raw_summary);
+
+        if self.plan_board_ui.tasks.is_empty() {
+            self.refresh_plan_board();
+        }
+        let idx = match resolve_plan_task_index(&self.plan_board_ui.tasks, task_index, task_text) {
+            Ok(i) => i,
+            Err(err) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+        let task_snapshot = match submit_plan_task_review(
+            &mut self.plan_board_ui.tasks,
+            idx,
+            &source_tid,
+            reviewer_tid.as_deref(),
+        ) {
+            Ok(t) => t.clone(),
+            Err(err) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+
+        let released_claims = if !task_snapshot.paths.is_empty() {
+            self.release_project_claims_for_terminal(
+                &source_project,
+                &source_tid,
+                Some(&task_snapshot.paths),
+            )
+        } else {
+            0
+        };
+
+        let mut notified_reviewer = false;
+        if let Some((rtid, rtitle)) = reviewer_info
+            && !self.is_collab_paused(&source_project)
+            && let Some(events_dir) = self.terminals.events_dir().cloned()
+        {
+            let body = format!(
+                "Plan task #{} ready for review: {}\n{}",
+                idx + 1,
+                task_snapshot.text,
+                summary
+            );
+            let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, &body);
+            msg.from_terminal_id = Some(source_tid.clone());
+            msg.from_session_id = source_sid;
+            msg.from_title = Some(source_title.clone());
+            msg.hop = hop;
+            self.record_peer_exchange(PeerExchangeEvent::new(
+                source_project.clone(),
+                Some(source_tid.clone()),
+                source_title,
+                rtid.clone(),
+                rtitle,
+                &format!("review task #{}: {summary}", idx + 1),
+            ));
+            let deliver = move || {
+                let _ = append_session_inbox_message(&events_dir, &rtid, &msg);
+            };
+            if self.bg_wake.is_some() {
+                let _ = std::thread::Builder::new()
+                    .name("selt-plan-review-notify".into())
+                    .spawn(deliver);
+            } else {
+                deliver();
+            }
+            notified_reviewer = true;
+        }
+
+        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+            format!("Submitted plan task #{} for review", idx + 1),
+            Some(json!({
+                "taskIndex": idx,
+                "task": task_snapshot,
+                "releasedClaims": released_claims,
+                "notifiedReviewer": notified_reviewer,
+            })),
+        ));
+    }
+
+    pub(crate) fn handle_cli_plan_task_complete(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let (source_tid, source_sid, source_project, source_title) =
+            match self.resolve_plan_task_caller(cmd, "plan_task_complete") {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            };
+        let (task_index, task_text) = match Self::parse_plan_task_selector(cmd) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+        let outcome = match non_empty_trimmed(cmd.get("outcome")) {
+            None => PlanTaskCompleteOutcome::Done,
+            Some(raw) => match PlanTaskCompleteOutcome::parse(raw) {
+                Some(o) => o,
+                None => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "invalid outcome '{raw}' (expected done, reopen, or blocked)"
+                    )));
+                    return;
+                }
+            },
+        };
+        let raw_reason = non_empty_trimmed(cmd.get("reason"));
+        let redacted_reason = raw_reason.map(|r| self.secret_vault.redact_str(r));
+        let raw_message = non_empty_trimmed(cmd.get("message"));
+        let redacted_message = raw_message.map(|m| self.secret_vault.redact_str(m));
+        let hop: u8 = match cmd.get("hop") {
+            None => 1,
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS)).contains(&n) => n as u8,
+                _ => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "hop must be an integer between 1 and {MAX_NO_PROGRESS_HOPS}"
+                    )));
+                    return;
+                }
+            },
+        };
+
+        if self.plan_board_ui.tasks.is_empty() {
+            self.refresh_plan_board();
+        }
+        let idx = match resolve_plan_task_index(&self.plan_board_ui.tasks, task_index, task_text) {
+            Ok(i) => i,
+            Err(err) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+        let task_snapshot = match complete_plan_task(
+            &mut self.plan_board_ui.tasks,
+            idx,
+            &source_tid,
+            outcome,
+            redacted_reason.as_deref(),
+        ) {
+            Ok(t) => t.clone(),
+            Err(err) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+
+        let mut notified_owner = false;
+        match outcome {
+            PlanTaskCompleteOutcome::Done => {
+                if !task_snapshot.paths.is_empty()
+                    && let Some(ref owner_tid) = task_snapshot.owner_terminal_id
+                {
+                    let _ = self.release_project_claims_for_terminal(
+                        &source_project,
+                        owner_tid,
+                        Some(&task_snapshot.paths),
+                    );
+                }
+                self.persist_plan_file();
+                self.sync_plan_scheduler();
+                self.sync_attention_and_notifications();
+            }
+            PlanTaskCompleteOutcome::Reopen => {
+                if let Some(ref feedback) = redacted_message
+                    && let Some(ref owner_tid) = task_snapshot.owner_terminal_id
+                    && *owner_tid != source_tid
+                    && !self.is_collab_paused(&source_project)
+                    && let Some(owner_tab) = self.terminals.tabs.iter().find(|t| {
+                        t.id == *owner_tid
+                            && t.exited_code.is_none()
+                            && t.project_key == source_project
+                            && matches!(t.kind, TerminalTabKind::Agent { .. })
+                    })
+                    && let Some(events_dir) = self.terminals.events_dir().cloned()
+                {
+                    let owner_tid_owned = owner_tid.clone();
+                    let owner_title = owner_tab.title.clone();
+                    let body = format!(
+                        "Plan task #{} reopened from review: {}\n{}",
+                        idx + 1,
+                        task_snapshot.text,
+                        feedback
+                    );
+                    let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, &body);
+                    msg.from_terminal_id = Some(source_tid.clone());
+                    msg.from_session_id = source_sid;
+                    msg.from_title = Some(source_title.clone());
+                    msg.hop = hop;
+                    self.record_peer_exchange(PeerExchangeEvent::new(
+                        source_project,
+                        Some(source_tid),
+                        source_title,
+                        owner_tid_owned.clone(),
+                        owner_title,
+                        &format!("reopened task #{}: {feedback}", idx + 1),
+                    ));
+                    let deliver = move || {
+                        let _ = append_session_inbox_message(&events_dir, &owner_tid_owned, &msg);
+                    };
+                    if self.bg_wake.is_some() {
+                        let _ = std::thread::Builder::new()
+                            .name("selt-plan-reopen-notify".into())
+                            .spawn(deliver);
+                    } else {
+                        deliver();
+                    }
+                    notified_owner = true;
+                }
+                self.sync_attention_and_notifications();
+            }
+            PlanTaskCompleteOutcome::Blocked => {
+                self.sync_attention_and_notifications();
+            }
+        }
+
+        let outcome_str = match outcome {
+            PlanTaskCompleteOutcome::Done => "done",
+            PlanTaskCompleteOutcome::Reopen => "reopen",
+            PlanTaskCompleteOutcome::Blocked => "blocked",
+        };
+        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+            format!("Updated plan task #{} ({outcome_str})", idx + 1),
+            Some(json!({
+                "taskIndex": idx,
+                "outcome": outcome_str,
+                "task": task_snapshot,
+                "notifiedOwner": notified_owner,
+            })),
+        ));
     }
 
     pub(crate) fn notify_handoff_parent_if_armed(&mut self, child_tid: &str, outcome: &str) {

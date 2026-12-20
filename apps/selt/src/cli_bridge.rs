@@ -1084,6 +1084,18 @@ impl AppState {
             "plan_board_post" => {
                 self.handle_cli_plan_board_post(pending);
             }
+            "plan_board_delete" => {
+                self.handle_cli_plan_board_delete(pending);
+            }
+            "plan_task_claim" => {
+                self.handle_cli_plan_task_claim(pending);
+            }
+            "plan_task_submit_review" => {
+                self.handle_cli_plan_task_submit_review(pending);
+            }
+            "plan_task_complete" => {
+                self.handle_cli_plan_task_complete(pending);
+            }
             "claims_acquire" => {
                 self.handle_cli_claims_acquire(pending);
             }

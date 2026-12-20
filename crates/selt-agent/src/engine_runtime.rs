@@ -668,7 +668,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     .filter(|act| {
                         matches!(
                             *act,
-                            "send" | "board_post" | "close" | "claims_acquire" | "claims_release"
+                            "send"
+                                | "board_post"
+                                | "board_delete"
+                                | "close"
+                                | "claims_acquire"
+                                | "claims_release"
+                                | "plan_claim"
+                                | "plan_submit_review"
+                                | "plan_complete"
                         )
                     });
                 if let Some(act) = sessions_mut_action {
@@ -838,6 +846,20 @@ impl<T: ProviderTransport> AgentEngine<T> {
                             .get("broadcast")
                             .and_then(Value::as_bool)
                             .unwrap_or(true),
+                        Some("plan_submit_review") => inp
+                            .get("reviewer_terminal_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty()),
+                        Some("plan_complete") => {
+                            inp.get("outcome").and_then(Value::as_str).map(str::trim)
+                                == Some("reopen")
+                                && inp
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .is_some_and(|s| !s.is_empty())
+                        }
                         _ => false,
                     };
                     if counts_hop {

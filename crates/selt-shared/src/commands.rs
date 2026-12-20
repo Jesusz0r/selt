@@ -200,6 +200,14 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
+        command: "toggle-agent-collaboration",
+        label: "Pause / Resume Agent Collaboration",
+        category: CommandCategory::Terminal,
+        description: "Pause or resume automated cross-session peer messaging for the active project",
+        default_shortcut: "",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
         command: "import-github",
         label: "Import from GitHub Issue / PR…",
         category: CommandCategory::Terminal,
@@ -550,7 +558,7 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 62);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 63);
         assert!(
             COMMAND_DEFINITIONS
                 .iter()

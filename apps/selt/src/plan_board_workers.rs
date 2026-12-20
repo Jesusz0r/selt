@@ -462,10 +462,15 @@ impl AppState {
             .iter()
             .filter(|t| {
                 t.exited_code.is_some()
-                    && self
+                    && (self
                         .plan_board_ui
                         .project_claims
                         .has_claims_for_terminal(&t.id)
+                        || self.plan_board_ui.tasks.iter().any(|task| {
+                            (task.state == PlanTaskState::Active
+                                && task.owner_terminal_id.as_deref() == Some(t.id.as_str()))
+                                || task.reviewer_terminal_id.as_deref() == Some(t.id.as_str())
+                        }))
             })
             .map(|t| t.id.clone())
             .collect();
@@ -477,7 +482,21 @@ impl AppState {
             for pk in affected {
                 self.persist_project_claims(&pk);
             }
+            for task in &mut self.plan_board_ui.tasks {
+                if task.state == PlanTaskState::Active
+                    && task.owner_terminal_id.as_deref() == Some(tid.as_str())
+                {
+                    task.state = PlanTaskState::Pending;
+                    task.owner_terminal_id = None;
+                    task.owner_session_id = None;
+                    task.blocked_reason = None;
+                }
+                if task.reviewer_terminal_id.as_deref() == Some(tid.as_str()) {
+                    task.reviewer_terminal_id = None;
+                }
+            }
             changed = true;
+            attention_changed = true;
         }
 
         if let Some(rx) = &self.plan_board_ui.bg_approvals_rx {
@@ -568,6 +587,9 @@ impl AppState {
                     self.plan_board_ui
                         .recent_session_sends
                         .push_back((key.0, key.1, key.2, now));
+                }
+                if let Some(ex) = outcome.peer_exchange {
+                    self.record_peer_exchange(ex);
                 }
             } else if let Some(target) = self
                 .terminals

@@ -341,6 +341,21 @@ impl AppState {
                     }
                 }
             }
+            for task in &mut self.plan_board_ui.tasks {
+                if task.owner_terminal_id.as_deref() == Some(tid.as_str()) {
+                    if task.state == selt_runtime::plan_board::PlanTaskState::Active {
+                        task.state = selt_runtime::plan_board::PlanTaskState::Pending;
+                        task.owner_terminal_id = None;
+                        task.owner_session_id = None;
+                        task.blocked_reason = None;
+                    } else if task.state == selt_runtime::plan_board::PlanTaskState::Review {
+                        task.owner_terminal_id = None;
+                    }
+                }
+                if task.reviewer_terminal_id.as_deref() == Some(tid.as_str()) {
+                    task.reviewer_terminal_id = None;
+                }
+            }
             self.plan_board_ui
                 .recent_session_sends
                 .retain(|(src, dst, _, _)| src != &tid && dst != &tid);
@@ -576,6 +591,7 @@ impl AppState {
             "open-worldlines" => self.open_worldlines_panel(),
             "fork-worldline" => self.fork_worldline_for_active_project(),
             "open-plan-board" => self.open_plan_board_panel(),
+            "toggle-agent-collaboration" => self.toggle_collab_paused_for_active_project(),
             "open-schedules" => self.open_schedules_panel(),
             "install-cli" => self.install_cli_command(),
             "prune-sessions" => self.prune_old_sessions_command(),

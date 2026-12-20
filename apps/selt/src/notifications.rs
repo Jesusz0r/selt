@@ -248,10 +248,30 @@ pub(crate) fn collect_attention_entries(state: &AppState) -> Vec<AttentionEntry>
             .map(|t| t.id.clone())
             .unwrap_or_default();
         for (idx, task) in state.plan_board_ui.tasks.iter().enumerate() {
+            if task.state != PlanTaskState::Done
+                && let Some(ref reason) = task.blocked_reason
+            {
+                let tid = task
+                    .owner_terminal_id
+                    .clone()
+                    .unwrap_or_else(|| active_tid.clone());
+                entries.push(AttentionEntry {
+                    kind: AttentionKind::PlanAttention,
+                    key: format!("plan-blocked::{}::{idx}", proj.storage_key),
+                    project_key: proj.storage_key.clone(),
+                    project_name: proj.name.clone(),
+                    terminal_id: tid,
+                    target_id: None,
+                    title: format!("Plan task #{} blocked", idx + 1),
+                    summary: format!("{}: {reason}", task.text),
+                });
+                continue;
+            }
+            let owner_tid = task.owner_terminal_id.as_deref().unwrap_or(&active_tid);
             if task.state == PlanTaskState::Active
-                && !active_tid.is_empty()
+                && !owner_tid.is_empty()
                 && matches!(
-                    state.verify.info_for(&active_tid).state,
+                    state.verify.info_for(owner_tid).state,
                     VerifyState::Fail | VerifyState::Timeout
                 )
             {
@@ -260,7 +280,7 @@ pub(crate) fn collect_attention_entries(state: &AppState) -> Vec<AttentionEntry>
                     key: format!("plan::{}::{idx}", proj.storage_key),
                     project_key: proj.storage_key.clone(),
                     project_name: proj.name.clone(),
-                    terminal_id: active_tid.clone(),
+                    terminal_id: owner_tid.to_string(),
                     target_id: None,
                     title: format!("Plan task #{} needs attention", idx + 1),
                     summary: task.text.clone(),
