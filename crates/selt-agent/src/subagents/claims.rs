@@ -3,34 +3,50 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use selt_shared::subagent_wire::{
-    SubagentClaimSet, read_subagent_claims_file, subagent_paths_overlap,
-};
+use selt_shared::project_claims::{paths_overlap, read_project_claims_file};
+use selt_shared::subagent_wire::{SubagentClaimSet, read_subagent_claims_file};
 
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 fn canonical_claim(root: &Path, raw: &str) -> String {
-    let joined = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
+    let raw_path = Path::new(raw);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
     } else {
-        root.join(raw)
+        canonicalize_best_effort(root).join(raw_path)
     };
-    fs::canonicalize(&joined)
-        .unwrap_or(joined)
+    canonicalize_best_effort(&joined)
         .to_string_lossy()
-        .into_owned()
+        .replace('\\', "/")
 }
 
 fn canonical_abs(path: &Path) -> String {
-    if let Ok(c) = fs::canonicalize(path) {
-        return c.to_string_lossy().into_owned();
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(c_parent) = fs::canonicalize(parent)
-    {
-        return c_parent.join(name).to_string_lossy().into_owned();
-    }
-    path.to_string_lossy().into_owned()
+    canonicalize_best_effort(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn sibling_paths(runs: &[SubagentClaimSet], self_run_id: Option<&str>) -> Vec<String> {
@@ -75,10 +91,41 @@ pub fn subagent_mutation_block(
     let target = canonical_abs(abs_path);
     for claim in sibling_paths(&runs, self_run_id) {
         let resolved = canonical_claim(project_root, &claim);
-        if subagent_paths_overlap(&target, &resolved) {
+        if paths_overlap(&target, &resolved) {
             return Some(format!(
                 "error: path overlaps a sibling subagent claim ({resolved})"
             ));
+        }
+    }
+    None
+}
+
+/// Error when a mutation overlaps another live tab's project-wide file claim. `None` means allowed.
+pub fn project_claims_mutation_block(
+    events_dir: &Path,
+    project_key: &str,
+    self_tid: &str,
+    project_root: &Path,
+    abs_path: &Path,
+) -> Option<String> {
+    let claims = match read_project_claims_file(events_dir, project_key) {
+        Ok(None) => return None,
+        Ok(Some(c)) => c,
+        Err(e) => return Some(format!("error: {e}; write refused")),
+    };
+    let target = canonical_abs(abs_path);
+    for claim in claims {
+        if claim.owner_terminal_id == self_tid {
+            continue;
+        }
+        for claim_path in &claim.paths {
+            let resolved = canonical_claim(project_root, claim_path);
+            if paths_overlap(&target, &resolved) {
+                return Some(format!(
+                    "error: path overlaps file claim held by '{}' ({}) on '{}'; coordinate via sessions(action=\"send\") or use a Worldline for isolated edits",
+                    claim.owner_title, claim.owner_terminal_id, claim_path
+                ));
+            }
         }
     }
     None
@@ -98,34 +145,112 @@ pub fn subagent_bash_sandbox(
     self_run_id: Option<&str>,
     project_root: &Path,
 ) -> Result<Option<String>, String> {
-    let runs = match read_subagent_claims_file(events_dir, parent_tid) {
-        Ok(None) => return Ok(None),
+    combined_bash_sandbox(
+        events_dir,
+        parent_tid,
+        self_run_id,
+        None,
+        false,
+        project_root,
+    )
+}
+
+/// macOS `sandbox-exec` write-deny profile uniting sibling subagent claims and
+/// other live tabs' project-wide file claims.
+pub fn combined_bash_sandbox(
+    events_dir: &Path,
+    parent_tid: &str,
+    self_run_id: Option<&str>,
+    project_key: Option<&str>,
+    worldline_candidate: bool,
+    project_root: &Path,
+) -> Result<Option<String>, String> {
+    let sibling_runs = match read_subagent_claims_file(events_dir, parent_tid) {
+        Ok(None) => Vec::new(),
         Ok(Some(r)) => r,
         Err(e) => return Err(format!("error: {e}; bash refused")),
     };
-    let claims: Vec<String> = sibling_paths(&runs, self_run_id)
+    let sibling_claims: Vec<String> = sibling_paths(&sibling_runs, self_run_id)
         .into_iter()
         .map(|p| canonical_claim(project_root, &p))
         .collect();
-    if claims.is_empty() {
+    let has_sibling_claims = !sibling_claims.is_empty();
+
+    let mut project_claims_paths: Vec<String> = Vec::new();
+    let mut has_explicit_project_claim = false;
+    if !worldline_candidate && let Some(pk) = project_key {
+        let project_claims = match read_project_claims_file(events_dir, pk) {
+            Ok(None) => Vec::new(),
+            Ok(Some(c)) => c,
+            Err(e) => return Err(format!("error: {e}; bash refused")),
+        };
+        for claim in project_claims {
+            if claim.owner_terminal_id == parent_tid {
+                continue;
+            }
+            if !claim.auto_acquired && !claim.paths.is_empty() {
+                has_explicit_project_claim = true;
+            }
+            for p in &claim.paths {
+                let resolved = canonical_claim(project_root, p);
+                if !project_claims_paths.contains(&resolved) {
+                    project_claims_paths.push(resolved);
+                }
+            }
+        }
+    }
+
+    let mut all_claims = sibling_claims;
+    for p in project_claims_paths {
+        if !all_claims.contains(&p) {
+            all_claims.push(p);
+        }
+    }
+    if all_claims.is_empty() {
         return Ok(None);
     }
     if !cfg!(target_os = "macos") || !Path::new(SANDBOX_EXEC).exists() {
-        return Err(
-            "error: bash cannot be isolated from sibling claims on this platform".to_string(),
-        );
+        if has_sibling_claims || has_explicit_project_claim {
+            return Err(
+                "error: bash cannot be isolated from active file claims on this platform"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
     }
     let mut rules = vec!["(version 1)".to_string(), "(allow default)".to_string()];
-    for p in claims {
+    for p in all_claims {
         let Some(safe) = safe_sandbox_path(&p) else {
             return Err(
-                "error: a sibling claim path cannot be expressed in the sandbox profile; bash refused"
+                "error: an active claim path cannot be expressed in the sandbox profile; bash refused"
                     .to_string(),
             );
         };
         rules.push(format!("(deny file-write* (subpath \"{safe}\"))"));
     }
     Ok(Some(rules.join("\n")))
+}
+
+/// Non-read-only MCP tools cannot be proven clear of another terminal's explicit project claim.
+pub fn project_unconfined_tool_block(
+    events_dir: &Path,
+    project_key: &str,
+    self_tid: &str,
+) -> Option<String> {
+    let claims = match read_project_claims_file(events_dir, project_key) {
+        Ok(None) => return None,
+        Ok(Some(c)) => c,
+        Err(e) => return Some(format!("error: {e}; tool refused")),
+    };
+    if claims
+        .iter()
+        .any(|c| c.owner_terminal_id != self_tid && !c.auto_acquired && !c.paths.is_empty())
+    {
+        return Some(
+            "error: this tool cannot be isolated from active project file claims".to_string(),
+        );
+    }
+    None
 }
 
 /// Non-read-only MCP tools cannot be proven clear of a sibling claim.
@@ -143,4 +268,85 @@ pub fn subagent_unconfined_tool_block(
         return None;
     }
     Some("error: this tool cannot be isolated from sibling subagent claims".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selt_shared::project_claims::{ProjectPathClaim, write_project_claims_file};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-claims-guard-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn project_claims_block_other_terminal_and_sandbox_skips_worldline() {
+        let root = temp_dir("proj");
+        let events = root.join("events");
+        let proj = root.join("workspace");
+        let auth_dir = proj.join("src/auth");
+        fs::create_dir_all(&auth_dir).unwrap();
+        let jwt = auth_dir.join("jwt.rs");
+        fs::write(&jwt, "fn verify() {}\n").unwrap();
+
+        let claims = vec![ProjectPathClaim {
+            owner_terminal_id: "term-1".into(),
+            owner_run_id: None,
+            owner_title: "Backend".into(),
+            project_key: "pk-1".into(),
+            paths: vec!["src/auth".into()],
+            reason: Some("Refactor auth".into()),
+            acquired_at_ms: 1,
+            auto_acquired: false,
+        }];
+        write_project_claims_file(&events, "pk-1", &claims).unwrap();
+
+        // Owner term-1 is allowed; peer term-2 is blocked with actionable message.
+        assert!(project_claims_mutation_block(&events, "pk-1", "term-1", &proj, &jwt).is_none());
+        let err = project_claims_mutation_block(&events, "pk-1", "term-2", &proj, &jwt)
+            .expect("term-2 must be blocked");
+        assert!(err.contains("term-1") && err.contains("Worldline"));
+
+        // Unconfined MCP tool guard blocks term-2 on explicit claim.
+        assert!(project_unconfined_tool_block(&events, "pk-1", "term-1").is_none());
+        assert!(project_unconfined_tool_block(&events, "pk-1", "term-2").is_some());
+
+        // Worldline candidate is exempt from main-tree project claims.
+        let wl_sandbox =
+            combined_bash_sandbox(&events, "term-2", None, Some("pk-1"), true, &proj).unwrap();
+        assert!(wl_sandbox.is_none());
+
+        #[cfg(target_os = "macos")]
+        if Path::new(SANDBOX_EXEC).exists() {
+            let profile =
+                combined_bash_sandbox(&events, "term-2", None, Some("pk-1"), false, &proj)
+                    .unwrap()
+                    .expect("expected sandbox profile");
+            assert!(profile.contains("deny file-write*"));
+            assert!(profile.contains("src/auth"));
+        }
+
+        // Clearing claims immediately unblocks term-2.
+        write_project_claims_file(&events, "pk-1", &[]).unwrap();
+        assert!(project_claims_mutation_block(&events, "pk-1", "term-2", &proj, &jwt).is_none());
+
+        // Internal symlink + 2 nested uncreated subdirs is still blocked.
+        #[cfg(unix)]
+        {
+            write_project_claims_file(&events, "pk-1", &claims).unwrap();
+            let link = proj.join("auth_link");
+            let _ = std::os::unix::fs::symlink(&auth_dir, &link);
+            let nested = link.join("new_sub").join("deep.rs");
+            assert!(
+                project_claims_mutation_block(&events, "pk-1", "term-2", &proj, &nested).is_some()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -1038,6 +1038,7 @@ mod tests {
             current_session_id: Some("sess-compact-rules".to_string()),
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
 
         let first = run_read_file(&ctx, &serde_json::json!({ "path": "src/lib.rs" }));

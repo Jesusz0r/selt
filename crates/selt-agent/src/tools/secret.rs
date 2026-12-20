@@ -772,6 +772,7 @@ mod tests {
             current_session_id: None,
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
         let input = json!({
             "action": "capture_preview",

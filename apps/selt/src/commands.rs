@@ -348,6 +348,13 @@ impl AppState {
             self.plan_board_ui
                 .subagent_host
                 .kill_owner_runs(&tid, "parent terminal closed");
+            let affected_claim_projects = self
+                .plan_board_ui
+                .project_claims
+                .release_all_for_terminal(&tid);
+            for pk in affected_claim_projects {
+                self.persist_project_claims(&pk);
+            }
             self.release_agent_lease(&tid);
             self.timeline.remove_terminal(&tid);
             self.verify.remove_terminal(&tid);

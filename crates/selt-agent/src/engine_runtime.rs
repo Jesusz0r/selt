@@ -511,6 +511,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
             })
             .map(std::path::Path::to_path_buf);
         self.sync_live_permission_mode();
+        let project_key = (!self.config.worldline_candidate)
+            .then(|| {
+                std::env::var("SELT_PROJECT_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| selt_shared::project_keys::canonicalize_project_key(&s))
+            })
+            .flatten();
         let mut tool_ctx = ToolContext {
             cwd: self.config.cwd.clone(),
             allow_paths: self.allow_paths.clone(),
@@ -525,6 +534,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             current_session_id: Some(self.config.session_id.clone()),
             provider: Some(self.config.provider),
             worldline_candidate: self.config.worldline_candidate,
+            project_key,
         };
 
         let mut steered_now: Vec<String> = Vec::new();
@@ -589,6 +599,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         &self.config,
                         mcp_tool,
                         subagent_claims_ctx.as_ref(),
+                        tool_ctx.project_key.as_deref(),
                         raw_input,
                     ) {
                         Ok(input_obj) => runnable_mcp.push((entry.index, name.clone(), input_obj)),
@@ -654,7 +665,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                             .map(str::trim)
                     })
                     .flatten()
-                    .filter(|act| matches!(*act, "send" | "board_post" | "close"));
+                    .filter(|act| {
+                        matches!(
+                            *act,
+                            "send" | "board_post" | "close" | "claims_acquire" | "claims_release"
+                        )
+                    });
                 if let Some(act) = sessions_mut_action {
                     if self.config.plan_mode {
                         exec_results[entry.index] = Some(ToolExecResult::refused(format!(
@@ -1178,6 +1194,7 @@ mod tests {
             current_session_id: Some(sid.clone()),
             provider: Some(ProviderId::Anthropic),
             worldline_candidate: false,
+            project_key: None,
         };
         let r1 = execute_builtin_tool(&tool_ctx, "read_file", &json!({ "path": "src/lib.rs" }));
         assert!(r1.content.contains("<path_rule "));

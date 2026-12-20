@@ -1625,6 +1625,7 @@ mod tests {
             current_session_id: Some(sid),
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
         let target = CliDiscoveryTarget {
             socket_path: sock,
@@ -1906,6 +1907,7 @@ mod tests {
             current_session_id: Some(sid.clone()),
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
         let denied = run_preview_with_target(
             &deny_ctx,
@@ -2004,6 +2006,7 @@ mod tests {
             current_session_id: None,
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
 
         let res = run_preview_with_target(

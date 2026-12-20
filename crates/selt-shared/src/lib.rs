@@ -9,6 +9,7 @@ pub mod permissions;
 pub mod plan_task;
 pub mod preferences;
 pub mod preview_shm;
+pub mod project_claims;
 pub mod project_keys;
 pub mod review_hunk;
 pub mod session_inbox;

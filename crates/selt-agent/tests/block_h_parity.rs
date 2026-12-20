@@ -94,6 +94,7 @@ fn browser_and_desktop_schemas_parsers_and_guards_work() {
         current_session_id: None,
         provider: None,
         worldline_candidate: false,
+        project_key: None,
     };
     let denied_b = execute_builtin_tool(&ctx_ask, "browser", &json!({ "action": "snapshot" }));
     assert!(denied_b.is_error && denied_b.content.contains("denied"));

@@ -283,6 +283,7 @@ fn sibling_claims_block_fs_writes_mcp_and_macos_bash_sandbox() {
         current_session_id: None,
         provider: None,
         worldline_candidate: false,
+        project_key: None,
     };
     let denied = execute_builtin_tool(
         &ctx,
@@ -2119,4 +2120,126 @@ fn sessions_close_refused_in_plan_read_only_worldline_and_background_subagent() 
             "{label}: expected '{expected_err}' in '{close_out}'"
         );
     }
+}
+
+#[test]
+fn project_claims_block_edit_write_and_bash_across_tabs_and_exempt_worldline() {
+    use selt_shared::project_claims::{ProjectPathClaim, write_project_claims_file};
+
+    let root = temp_dir("project-claims-e2e");
+    let proj = root.join("proj");
+    let events = root.join("events");
+    let auth_dir = proj.join("src/auth");
+    fs::create_dir_all(&auth_dir).unwrap();
+    let jwt = auth_dir.join("jwt.rs");
+    fs::write(&jwt, "pub fn verify() -> bool { false }\n").unwrap();
+
+    let claim = ProjectPathClaim {
+        owner_terminal_id: "term-1".into(),
+        owner_run_id: None,
+        owner_title: "Backend".into(),
+        project_key: "pk-e2e".into(),
+        paths: vec!["src/auth".into()],
+        reason: Some("Refactor auth".into()),
+        acquired_at_ms: 1,
+        auto_acquired: false,
+    };
+    write_project_claims_file(&events, "pk-e2e", &[claim]).unwrap();
+
+    let mut ctx_t2 = ToolContext {
+        cwd: proj.clone(),
+        allow_paths: BTreeSet::new(),
+        protected_paths: BTreeSet::new(),
+        skills: Vec::new(),
+        permission_mode: AgentPermissionMode::Always,
+        permission_rules: ProjectPermissionRules::default(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        approve_bash: None,
+        subagent_claims_ctx: Some((events.clone(), "term-2".into(), None)),
+        sessions_root: None,
+        current_session_id: Some("sess-t2".into()),
+        provider: None,
+        worldline_candidate: false,
+        project_key: Some("pk-e2e".into()),
+    };
+
+    // term-2 cannot edit or write inside term-1's claimed directory.
+    let edit_res = execute_builtin_tool(
+        "edit_file",
+        &ctx_t2,
+        &json!({
+            "path": "src/auth/jwt.rs",
+            "old_text": "false",
+            "new_text": "true"
+        }),
+    );
+    assert!(
+        edit_res.is_error,
+        "expected edit refusal: {}",
+        edit_res.content
+    );
+    assert!(edit_res.content.contains("term-1"));
+
+    let write_res = execute_builtin_tool(
+        "write_file",
+        &ctx_t2,
+        &json!({
+            "path": "src/auth/new.rs",
+            "content": "pub fn added() {}\n"
+        }),
+    );
+    assert!(
+        write_res.is_error,
+        "expected write refusal: {}",
+        write_res.content
+    );
+    assert!(!auth_dir.join("new.rs").exists());
+
+    // On macOS, bash redirect inside claimed directory is denied by sandbox-exec.
+    #[cfg(target_os = "macos")]
+    if std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+        let bash_res = execute_builtin_tool(
+            "bash",
+            &ctx_t2,
+            &json!({ "command": "echo hi > src/auth/from_bash.txt" }),
+        );
+        assert!(bash_res.is_error || !auth_dir.join("from_bash.txt").exists());
+    }
+
+    // Worldline candidate is exempt from main-tree project claims.
+    ctx_t2.worldline_candidate = true;
+    let wl_write = execute_builtin_tool(
+        "write_file",
+        &ctx_t2,
+        &json!({
+            "path": "src/auth/wl.rs",
+            "content": "pub fn wl() {}\n"
+        }),
+    );
+    assert!(
+        !wl_write.is_error,
+        "worldline write failed: {}",
+        wl_write.content
+    );
+    assert!(auth_dir.join("wl.rs").exists());
+
+    // After term-1 releases the claim, term-2 edits succeed normally.
+    ctx_t2.worldline_candidate = false;
+    write_project_claims_file(&events, "pk-e2e", &[]).unwrap();
+    let edit_ok = execute_builtin_tool(
+        "edit_file",
+        &ctx_t2,
+        &json!({
+            "path": "src/auth/jwt.rs",
+            "old_text": "false",
+            "new_text": "true"
+        }),
+    );
+    assert!(
+        !edit_ok.is_error,
+        "expected edit success: {}",
+        edit_ok.content
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

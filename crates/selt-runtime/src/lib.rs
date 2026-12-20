@@ -19,6 +19,7 @@ pub mod os_notify;
 pub mod permissions_store;
 pub mod plan_board;
 pub mod preview;
+pub mod project_claims;
 pub mod roster;
 pub mod scheduler;
 pub mod search;

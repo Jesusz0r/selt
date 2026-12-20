@@ -9,7 +9,7 @@ use selt_shared::durable_write::durable_atomic_write;
 use serde_json::Value;
 
 use crate::permissions::is_sensitive_path;
-use crate::subagents::claims::subagent_mutation_block;
+use crate::subagents::claims::{project_claims_mutation_block, subagent_mutation_block};
 use crate::tools::fs_tools::{attach_rule_bodies, confine_existing_path, confine_write_path};
 use crate::tools::{ToolContext, ToolExecResult};
 
@@ -40,10 +40,16 @@ fn check_mutation_guards(ctx: &ToolContext, target: &Path) -> Result<(), String>
             target.display()
         ));
     }
-    if let Some((ref dir, ref tid, ref self_id)) = ctx.subagent_claims_ctx
-        && let Some(err) = subagent_mutation_block(dir, tid, self_id.as_deref(), &ctx.cwd, target)
-    {
-        return Err(err);
+    if let Some((ref dir, ref tid, ref self_id)) = ctx.subagent_claims_ctx {
+        if let Some(err) = subagent_mutation_block(dir, tid, self_id.as_deref(), &ctx.cwd, target) {
+            return Err(err);
+        }
+        if !ctx.worldline_candidate
+            && let Some(ref pk) = ctx.project_key
+            && let Some(err) = project_claims_mutation_block(dir, pk, tid, &ctx.cwd, target)
+        {
+            return Err(err);
+        }
     }
     Ok(())
 }

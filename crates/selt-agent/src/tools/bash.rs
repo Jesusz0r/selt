@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::permissions::{PermissionDecision, evaluate_bash_permission};
-use crate::subagents::claims::{SANDBOX_EXEC, subagent_bash_sandbox};
+use crate::subagents::claims::{SANDBOX_EXEC, combined_bash_sandbox};
 use crate::tools::{ToolContext, ToolExecResult};
 
 pub const BASH_CAP_BYTES: usize = 20 * 1024;
@@ -185,7 +185,14 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     }
 
     let sandbox_profile = if let Some((ref dir, ref tid, ref self_id)) = ctx.subagent_claims_ctx {
-        match subagent_bash_sandbox(dir, tid, self_id.as_deref(), &ctx.cwd) {
+        match combined_bash_sandbox(
+            dir,
+            tid,
+            self_id.as_deref(),
+            ctx.project_key.as_deref(),
+            ctx.worldline_candidate,
+            &ctx.cwd,
+        ) {
             Ok(p) => p,
             Err(e) => return ToolExecResult::refused(e),
         }

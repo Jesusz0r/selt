@@ -25,7 +25,6 @@ use crate::skills::{
     match_path_rules,
 };
 use crate::stall::GREP_NO_MATCHES_PREFIX;
-use crate::subagents::claims::subagent_mutation_block;
 use crate::tools::{ToolContext, ToolExecResult};
 
 pub use crate::tools::fs_edit::{apply_atomic_edits, run_edit, run_write_file};
@@ -172,11 +171,6 @@ pub(super) fn confine_write_path(
                 "error: write path '{raw}' escapes project root via symlink"
             ));
         }
-    }
-    if let Some((ref dir, ref tid, ref self_id)) = ctx.subagent_claims_ctx
-        && let Some(err) = subagent_mutation_block(dir, tid, self_id.as_deref(), &ctx.cwd, &norm)
-    {
-        return Err(err);
     }
     Ok((root, norm))
 }
@@ -1018,6 +1012,7 @@ mod tests {
             current_session_id: None,
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
         let r1 = run_read_file(
             &ctx,
@@ -1158,6 +1153,7 @@ mod tests {
             current_session_id: None,
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
 
         let env_res = run_read_file(&ctx, &serde_json::json!({ "path": ".env" }));
@@ -1206,6 +1202,7 @@ mod tests {
             current_session_id: None,
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
 
         // `glob: "*.rs"` matches nested `src/nested/deep.rs`, skips `.git/`, and caps at 8 hits.
@@ -1275,6 +1272,7 @@ mod tests {
             current_session_id: Some(format!("sess-dedup-{ns}")),
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
 
         let results: Vec<ToolExecResult> = std::thread::scope(|s| {
@@ -1341,6 +1339,7 @@ mod tests {
             current_session_id: None,
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
 
         let no_lock = run_grep(
@@ -1414,6 +1413,7 @@ mod tests {
             current_session_id: None,
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
 
         for rel in rel_files {

@@ -15,7 +15,7 @@ use crate::mcp::command::mcp_servers_named_in;
 use crate::mcp::config::load_mcp_configs;
 use crate::mcp::tools::{McpClientTool, mcp_tool_needs_approval, mcp_tool_target};
 use crate::session::{MessageRole, ReplayContent, ReplayMessage, StoredSessionRecord};
-use crate::subagents::claims::subagent_unconfined_tool_block;
+use crate::subagents::claims::{project_unconfined_tool_block, subagent_unconfined_tool_block};
 use crate::subagents::protocol::{
     append_subagent_inbox_message, append_subagent_outbox_message, read_subagent_inbox,
     rewind_subagent_inbox_message, take_subagent_outbox_lines,
@@ -605,6 +605,7 @@ pub(crate) fn prepare_mcp_tool_call(
     config: &AgentConfig,
     mcp_tool: &McpClientTool,
     claims_ctx: Option<&(PathBuf, String, Option<String>)>,
+    project_key: Option<&str>,
     raw_input: &Value,
 ) -> Result<Value, ToolExecResult> {
     let name = &mcp_tool.name;
@@ -620,9 +621,16 @@ pub(crate) fn prepare_mcp_tool_call(
     }
     if !mcp_tool.is_read_only()
         && let Some((dir, tid, self_id)) = claims_ctx
-        && let Some(err) = subagent_unconfined_tool_block(dir, tid, self_id.as_deref())
     {
-        return Err(ToolExecResult::refused(err));
+        if let Some(err) = subagent_unconfined_tool_block(dir, tid, self_id.as_deref()) {
+            return Err(ToolExecResult::refused(err));
+        }
+        if !config.worldline_candidate
+            && let Some(pk) = project_key
+            && let Some(err) = project_unconfined_tool_block(dir, pk, tid)
+        {
+            return Err(ToolExecResult::refused(err));
+        }
     }
     if mcp_tool_needs_approval(
         mcp_tool,

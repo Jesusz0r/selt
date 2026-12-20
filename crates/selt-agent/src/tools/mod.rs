@@ -57,6 +57,7 @@ pub struct ToolContext {
     pub current_session_id: Option<String>,
     pub provider: Option<ProviderId>,
     pub worldline_candidate: bool,
+    pub project_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

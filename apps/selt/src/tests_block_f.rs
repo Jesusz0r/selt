@@ -3125,3 +3125,274 @@ fn cli_session_close_refuses_unread_inbox_without_force_and_allows_with_force() 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn cli_project_claims_acquire_conflict_auto_claim_settle_and_close_release() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::project_claims::read_project_claims_file;
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("claims-ipc-data");
+    let proj_dir = temp_dir("claims ipc proj café");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let t1 = state.terminals.seed_demo_tab("agent", b"1\r\n");
+    let t2 = state.terminals.seed_demo_tab("agent", b"2\r\n");
+    for (tid, title) in [(&t1, "Backend"), (&t2, "Frontend")] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.title = title.into();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(format!("sess-{tid}")),
+                session_file: None,
+            };
+        }
+    }
+
+    // t1 acquires explicit claim on src/auth.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "claims_acquire",
+            "terminalId": t1,
+            "paths": ["src/auth"],
+            "reason": "Refactor auth",
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    assert!(
+        read_project_claims_file(&events_dir, &proj_key)
+            .unwrap()
+            .is_some_and(|c| c.len() == 1)
+    );
+
+    // claims_list returns t1's claim.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "claims_list",
+            "terminalId": t2,
+        }),
+        reply_tx: tx,
+    });
+    let list_resp = rx.recv().unwrap();
+    assert!(list_resp.ok);
+    assert_eq!(
+        list_resp.data.unwrap()["claims"].as_array().unwrap().len(),
+        1
+    );
+
+    // Actual escaping symlink and dangling symlink are rejected.
+    #[cfg(unix)]
+    {
+        let outside = temp_dir("claims-outside");
+        let outside_file = outside.join("secret.rs");
+        fs::write(&outside_file, "secret").unwrap();
+        let src_dir = proj_dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let _ = std::os::unix::fs::symlink(&outside_file, src_dir.join("escape_link.rs"));
+        let _ = std::os::unix::fs::symlink(
+            outside.join("nonexistent.rs"),
+            src_dir.join("dangling_link.rs"),
+        );
+
+        for bad in ["src/escape_link.rs", "src/dangling_link.rs"] {
+            let (tx, rx) = mpsc::channel();
+            state.handle_cli_command(PendingCliCommand {
+                command: json!({
+                    "type": "claims_acquire",
+                    "terminalId": t2,
+                    "paths": [bad],
+                }),
+                reply_tx: tx,
+            });
+            assert!(
+                !rx.recv().unwrap().ok,
+                "expected symlink rejection for {bad}"
+            );
+        }
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    // Malformed non-array paths on claims_release is rejected without releasing t1's claim.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "claims_release",
+            "terminalId": t1,
+            "paths": "src/auth",
+        }),
+        reply_tx: tx,
+    });
+    assert!(!rx.recv().unwrap().ok);
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .active_claim_owner_for_path(&proj_key, "src/auth/jwt.rs")
+            .is_some()
+    );
+
+    // t2 conflicts on overlapping path.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "claims_acquire",
+            "terminalId": t2,
+            "paths": ["src/auth/jwt.rs"],
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    let data = resp.data.unwrap();
+    assert_eq!(data["conflict"], true);
+    assert_eq!(data["heldByTerminalId"], t1);
+
+    // Symlink/traversal escape rejected.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "claims_acquire",
+            "terminalId": t2,
+            "paths": ["../escape.rs"],
+        }),
+        reply_tx: tx,
+    });
+    assert!(!rx.recv().unwrap().ok);
+
+    // ToolEnd auto-claims src/ui.rs for t2; AgentSettled releases auto-claim only.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t2.clone(),
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "edit".into(),
+            ok: true,
+            path: Some("src/ui.rs".into()),
+        },
+    });
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .active_claim_owner_for_path(&proj_key, "src/ui.rs")
+            .is_some_and(|c| c.owner_terminal_id == t2 && c.auto_acquired)
+    );
+
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t2.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .active_claim_owner_for_path(&proj_key, "src/ui.rs")
+            .is_none()
+    );
+    // t1 explicit claim still held.
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .active_claim_owner_for_path(&proj_key, "src/auth/jwt.rs")
+            .is_some_and(|c| c.owner_terminal_id == t1 && !c.auto_acquired)
+    );
+
+    // Exited terminal cannot acquire claims.
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t2) {
+        t.exited_code = Some(0);
+    }
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "claims_acquire",
+            "terminalId": t2,
+            "paths": ["src/other.rs"],
+        }),
+        reply_tx: tx,
+    });
+    assert!(!rx.recv().unwrap().ok);
+
+    // claims_release frees t1's explicit claim and deletes snapshot.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "claims_release",
+            "terminalId": t1,
+            "paths": ["src/auth"],
+        }),
+        reply_tx: tx,
+    });
+    let rel_resp = rx.recv().unwrap();
+    assert!(rel_resp.ok);
+    assert_eq!(rel_resp.data.unwrap()["released"], 1);
+    assert!(
+        read_project_claims_file(&events_dir, &proj_key)
+            .unwrap()
+            .is_none()
+    );
+
+    // Closing project releases any remaining claims and deletes snapshot.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "claims_acquire",
+            "terminalId": t1,
+            "paths": ["src/reopen.rs"],
+        }),
+        reply_tx: tx,
+    });
+    assert!(rx.recv().unwrap().ok);
+    state.close_project_confirmed(0);
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .list_for_project(&proj_key)
+            .is_empty()
+    );
+    assert!(
+        read_project_claims_file(&events_dir, &proj_key)
+            .unwrap()
+            .is_none()
+    );
+
+    // Crash-restart reap removes stale snapshot for a reopened project when in-memory registry is empty.
+    selt_shared::project_claims::write_project_claims_file(
+        &events_dir,
+        &proj_key,
+        &[selt_shared::project_claims::ProjectPathClaim {
+            owner_terminal_id: "term-dead".into(),
+            owner_run_id: None,
+            owner_title: "Dead".into(),
+            project_key: proj_key.clone(),
+            paths: vec!["src/stale.rs".into()],
+            reason: None,
+            acquired_at_ms: 1,
+            auto_acquired: false,
+        }],
+    )
+    .unwrap();
+    state.reap_stale_project_claims_ordered();
+    assert!(
+        read_project_claims_file(&events_dir, &proj_key)
+            .unwrap()
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

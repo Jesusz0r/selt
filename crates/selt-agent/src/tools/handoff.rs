@@ -578,6 +578,7 @@ mod tests {
             current_session_id: Some("core-src-1".into()),
             provider: Some(ProviderId::Anthropic),
             worldline_candidate: false,
+            project_key: None,
         };
         let res = run_handoff(
             &ctx_deny,
@@ -638,6 +639,7 @@ mod tests {
             current_session_id: Some("core-origin-42".into()),
             provider: Some(ProviderId::Anthropic),
             worldline_candidate: false,
+            project_key: None,
         };
         let target = CliDiscoveryTarget {
             socket_path: sock_path.clone(),
@@ -726,6 +728,7 @@ mod tests {
             current_session_id: Some("core-origin-99".into()),
             provider: Some(ProviderId::Anthropic),
             worldline_candidate: false,
+            project_key: None,
         };
         let target = CliDiscoveryTarget {
             socket_path: sock_path.clone(),

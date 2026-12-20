@@ -646,6 +646,7 @@ mod tests {
             current_session_id: None,
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
         let create_input = json!({
             "action": "create",

@@ -265,9 +265,7 @@ pub fn normalize_claim_path(raw: &str) -> Result<String, String> {
 }
 
 pub fn subagent_paths_overlap(a: &str, b: &str) -> bool {
-    a == b
-        || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
-        || b.strip_prefix(a).is_some_and(|r| r.starts_with('/'))
+    crate::project_claims::paths_overlap(a, b)
 }
 
 pub fn format_subagent_result_frame(frame: &SubagentResultFrame) -> String {

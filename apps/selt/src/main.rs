@@ -26,6 +26,7 @@ mod plan_board_panel;
 mod plan_board_workers;
 mod preview;
 mod preview_ops;
+mod project_claims_ipc;
 mod project_rail;
 mod review_diff;
 mod review_panel;

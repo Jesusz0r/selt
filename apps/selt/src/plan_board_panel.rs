@@ -19,6 +19,7 @@ use selt_runtime::plan_board::{
     is_review_task, mark_plan_progress, parse_human_board_note_input, parse_plan_tasks,
     parse_schedule_marker,
 };
+use selt_runtime::project_claims::ProjectClaimsRegistry;
 use selt_runtime::scheduler::{ScheduleRunner, format_schedule_badge};
 use selt_runtime::subagent_host::SubagentHost;
 use selt_runtime::workspace::WorkspaceManager;
@@ -141,6 +142,7 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) expanded_note_ids: HashSet<String>,
     pub(crate) new_note_input: TextEdit,
     pub(crate) subagent_host: SubagentHost,
+    pub(crate) project_claims: ProjectClaimsRegistry,
     pub(crate) scheduler: ScheduleRunner,
     pub(crate) workers: BTreeMap<String, DispatchedWorker>,
     pub(crate) agent_leases: BTreeMap<String, WriteLeaseId>,
@@ -150,6 +152,8 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) bg_session_send_rx: mpsc::Receiver<BgSessionSendOutcome>,
     pub(crate) bg_session_close_tx: mpsc::Sender<BgSessionCloseCheck>,
     pub(crate) bg_session_close_rx: mpsc::Receiver<BgSessionCloseCheck>,
+    pub(crate) bg_claims_writer_tx:
+        Option<mpsc::Sender<crate::project_claims_ipc::BgProjectClaimsOp>>,
     pub(crate) pending_approvals: Vec<SubagentApprovalRequest>,
     pub(crate) selected_approval_request_id: Option<String>,
     pub(crate) bg_approvals_rx: Option<mpsc::Receiver<Vec<SubagentApprovalRequest>>>,
@@ -179,6 +183,7 @@ impl Default for PlanBoardUiState {
             expanded_note_ids: HashSet::new(),
             new_note_input: TextEdit::new(""),
             subagent_host: default_subagent_host(),
+            project_claims: ProjectClaimsRegistry::default(),
             scheduler: ScheduleRunner::new(),
             workers: BTreeMap::new(),
             agent_leases: BTreeMap::new(),
@@ -188,6 +193,7 @@ impl Default for PlanBoardUiState {
             bg_session_send_rx,
             bg_session_close_tx,
             bg_session_close_rx,
+            bg_claims_writer_tx: None,
             pending_approvals: Vec::new(),
             selected_approval_request_id: None,
             bg_approvals_rx: None,
@@ -1005,6 +1011,92 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 );
             }
             body = body.child(card);
+        }
+    }
+
+    let project_claims = state
+        .plan_board_ui
+        .project_claims
+        .list_for_project(&active_proj);
+    if !project_claims.is_empty() {
+        body = body.child(
+            row()
+                .key("plan-claims-header")
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(format!("File Claims ({})", project_claims.len()))
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(p.text_dim),
+                ),
+        );
+        for (idx, claim) in project_claims.iter().enumerate() {
+            let proj_rel = claim.project_key.clone();
+            let tid_rel = claim.owner_terminal_id.clone();
+            let run_rel = claim.owner_run_id.clone();
+            let owner_label = if let Some(ref rid) = claim.owner_run_id {
+                format!("{} · {rid}", claim.owner_title)
+            } else {
+                claim.owner_title.clone()
+            };
+            let mut header_row = row().w_full().min_w(0.0).center_y().gap(6.0).child(
+                text(owner_label)
+                    .font(TextStyle::new(11.5, 600.0))
+                    .color(p.accent)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+            if claim.auto_acquired {
+                header_row = header_row.child(
+                    text("auto")
+                        .font(TextStyle::new(10.0, 500.0).mono())
+                        .color(p.text_dim)
+                        .shrink_by(0.0),
+                );
+            }
+            header_row = header_row.child(spacer()).child(
+                el().key(format!("plan-claim-release-{idx}"))
+                    .role("button")
+                    .label("Release file claim")
+                    .focusable(true)
+                    .size(20.0, 20.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .radius(5.0)
+                    .cursor(Cursor::Pointer)
+                    .hover(p.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.release_project_claim_from_ui(&proj_rel, &tid_rel, run_rel.as_deref());
+                    })
+                    .child(
+                        text("×")
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(p.text_dim)
+                            .a11y_hidden(),
+                    ),
+            );
+            body = body.child(
+                col()
+                    .key(format!("plan-claim-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(space::S2)
+                    .gap(3.0)
+                    .radius(radius::MD)
+                    .fill(p.bg_panel)
+                    .border(1.0, p.border)
+                    .child(header_row)
+                    .child(
+                        text(claim.paths.join(", "))
+                            .font(mono)
+                            .color(p.text_dim)
+                            .w_full()
+                            .min_w(0.0)
+                            .wrap_anywhere(),
+                    ),
+            );
         }
     }
 

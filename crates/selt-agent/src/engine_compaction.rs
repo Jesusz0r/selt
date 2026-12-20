@@ -1098,6 +1098,7 @@ mod tests {
             current_session_id: Some(sid.clone()),
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         };
 
         // First read injects the path rule; second read deduplicates it.

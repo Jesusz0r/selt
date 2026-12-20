@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
+use selt_shared::project_claims::{MAX_CLAIM_REASON_CHARS, normalize_claim_path};
 use selt_shared::session_inbox::{MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS};
 use selt_shared::session_meta::{
     derive_session_name_from_prompt, read_first_user_prompt_from_bundle, read_session_meta,
@@ -130,12 +131,31 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    props.insert(
+        "paths".to_string(),
+        ToolSchema {
+            kind: SchemaType::Array,
+            items: Some(Box::new(ToolSchema {
+                kind: SchemaType::String,
+                min_length: Some(1),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "reason".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            ..Default::default()
+        },
+    );
 
     BuiltinToolDef {
         name: SESSIONS_TOOL_NAME,
         wire_definition: json!({
             "name": SESSIONS_TOOL_NAME,
-            "description": "Inspect, message, or close existing Selt sessions/tabs, or read/post Plan Board notes/contracts in this project (does not spawn tabs: use handoff to open a tab or spawn_subagent for silent background workers). list/search/read/board_read are /plan-safe; send/board_post coordinate live tabs (board_post upserts named topics case-insensitively, appends 'general'). Use action='close' only after verifying a tab's work and confirming no follow-up fixes are needed (keep tabs open for warm context during review/fixes; running tabs require force=true).",
+            "description": "Inspect, message, or close existing Selt sessions/tabs, read/post Plan Board notes/contracts, or manage project-wide file claims (does not spawn tabs: use handoff to open a tab or spawn_subagent for silent background workers). list/search/read/board_read/claims_list are /plan-safe; send/board_post coordinate live tabs (board_post upserts named topics case-insensitively, appends 'general'). claims_acquire/claims_release reserve or release project-relative paths across live tabs. Use action='close' only after verifying a tab's work and confirming no follow-up fixes are needed (keep tabs open for warm context during review/fixes; running tabs require force=true).",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -143,7 +163,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "search", "read", "send", "board_read", "board_post", "close"]
+                        "enum": ["list", "search", "read", "send", "board_read", "board_post", "close", "claims_list", "claims_acquire", "claims_release"]
                     },
                     "session_id": {
                         "type": "string",
@@ -158,6 +178,15 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                     "force": {
                         "type": "boolean",
                         "description": "Force-close a currently running tab on action='close' (default false)."
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Project-relative file or directory paths for claims_acquire / claims_release."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional short reason when acquiring file claims."
                     },
                     "message": {
                         "type": "string",
@@ -763,6 +792,25 @@ fn run_sessions_with_options(
                 non_empty_env("SELT_TERMINAL_ID").as_deref(),
             );
         }
+        "claims_list" => {
+            return run_claims_list(cli_target, non_empty_env("SELT_TERMINAL_ID").as_deref());
+        }
+        "claims_acquire" => {
+            return run_claims_acquire(
+                ctx,
+                input,
+                cli_target,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        "claims_release" => {
+            return run_claims_release(
+                ctx,
+                input,
+                cli_target,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
         _ => {}
     }
 
@@ -1085,7 +1133,7 @@ fn run_sessions_with_options(
             ToolExecResult::ok(bound_utf8(&body, MAX_OUTPUT_BYTES))
         }
         other => ToolExecResult::refused(format!(
-            "error: unsupported sessions action '{other}' (expected list, search, read, send, close, board_read, or board_post)"
+            "error: unsupported sessions action '{other}' (expected list, search, read, send, close, board_read, board_post, claims_list, claims_acquire, or claims_release)"
         )),
     }
 }
@@ -1537,6 +1585,188 @@ fn run_sessions_close(
     }
 }
 
+fn run_claims_list(
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    let Some(target) = cli_target else {
+        return ToolExecResult::err("error: Selt desktop IPC is unavailable for claims_list");
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("type".to_string(), json!("claims_list"));
+    if let Some(tid) = env_tid {
+        payload.insert("terminalId".to_string(), json!(tid));
+    }
+    if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+        payload.insert("projectKey".to_string(), json!(pkey));
+    }
+    match send_cli_request(&target, &Value::Object(payload), SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let body = resp
+                .data
+                .map(|d| serde_json::to_string_pretty(&d).unwrap_or_default())
+                .or(resp.message)
+                .unwrap_or_else(|| "{}".to_string());
+            ToolExecResult::ok(bound_utf8(&body, MAX_OUTPUT_BYTES))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("claims_list failed (exit {})", resp.exit_code));
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn run_claims_acquire(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions claims_acquire is disabled in worldline candidates",
+        );
+    }
+    let Some(arr) = input.get("paths").and_then(Value::as_array) else {
+        return ToolExecResult::refused("error: claims_acquire requires non-empty paths array");
+    };
+    let mut paths = Vec::new();
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            return ToolExecResult::refused("error: claims_acquire paths must be strings");
+        };
+        match normalize_claim_path(raw) {
+            Ok(norm) => paths.push(norm),
+            Err(err) => return ToolExecResult::refused(format!("error: {err}")),
+        }
+    }
+    if paths.is_empty() {
+        return ToolExecResult::refused("error: claims_acquire requires at least one path");
+    }
+    let Some(target) = cli_target else {
+        return ToolExecResult::err("error: Selt desktop IPC is unavailable for claims_acquire");
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("type".to_string(), json!("claims_acquire"));
+    payload.insert("paths".to_string(), json!(paths));
+    if let Some(reason) = input
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if reason.contains('\0') {
+            return ToolExecResult::refused(
+                "error: claims_acquire reason must not contain NUL bytes",
+            );
+        }
+        if reason.chars().count() > MAX_CLAIM_REASON_CHARS {
+            return ToolExecResult::refused(format!(
+                "error: claims_acquire reason exceeds {MAX_CLAIM_REASON_CHARS} characters"
+            ));
+        }
+        payload.insert("reason".to_string(), json!(reason));
+    }
+    if let Some(tid) = env_tid {
+        payload.insert("terminalId".to_string(), json!(tid));
+        payload.insert("sourceTerminalId".to_string(), json!(tid));
+    }
+    if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+        payload.insert("projectKey".to_string(), json!(pkey));
+    }
+    match send_cli_request(&target, &Value::Object(payload), SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "File claims acquired".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("claims_acquire failed (exit {})", resp.exit_code));
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::err(format!("error: {err}{details}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn run_claims_release(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions claims_release is disabled in worldline candidates",
+        );
+    }
+    let Some(target) = cli_target else {
+        return ToolExecResult::err("error: Selt desktop IPC is unavailable for claims_release");
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("type".to_string(), json!("claims_release"));
+    if let Some(raw_val) = input.get("paths")
+        && !raw_val.is_null()
+    {
+        let Some(arr) = raw_val.as_array() else {
+            return ToolExecResult::refused("error: claims_release paths must be an array");
+        };
+        let mut paths = Vec::new();
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                return ToolExecResult::refused("error: claims_release paths must be strings");
+            };
+            match normalize_claim_path(raw) {
+                Ok(norm) => paths.push(norm),
+                Err(err) => return ToolExecResult::refused(format!("error: {err}")),
+            }
+        }
+        payload.insert("paths".to_string(), json!(paths));
+    }
+    if let Some(tid) = env_tid {
+        payload.insert("terminalId".to_string(), json!(tid));
+        payload.insert("sourceTerminalId".to_string(), json!(tid));
+    }
+    if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+        payload.insert("projectKey".to_string(), json!(pkey));
+    }
+    match send_cli_request(&target, &Value::Object(payload), SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "File claims released".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("claims_release failed (exit {})", resp.exit_code));
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1564,6 +1794,7 @@ mod tests {
             current_session_id: current.map(ToString::to_string),
             provider: None,
             worldline_candidate: false,
+            project_key: None,
         }
     }
 
@@ -2474,5 +2705,50 @@ mod tests {
         assert!(req_force["command"].get("targetTerminalId").is_none());
         assert_eq!(req_force["command"]["force"], true);
         assert!(res_force.content.contains("Closed session core-target-9"));
+    }
+
+    #[test]
+    fn claims_actions_validate_paths_and_refuse_worldline_candidate() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-claims-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut ctx = test_ctx(root.clone(), Some("sess-1"));
+        ctx.worldline_candidate = true;
+        let refused_acq = run_claims_acquire(
+            &ctx,
+            &json!({ "action": "claims_acquire", "paths": ["src/a.rs"] }),
+            None,
+            Some("term-1"),
+        );
+        assert!(refused_acq.is_error);
+        assert!(refused_acq.content.contains("worldline"));
+
+        let refused_rel = run_claims_release(
+            &ctx,
+            &json!({ "action": "claims_release" }),
+            None,
+            Some("term-1"),
+        );
+        assert!(refused_rel.is_error);
+
+        ctx.worldline_candidate = false;
+        let bad_path = run_claims_acquire(
+            &ctx,
+            &json!({ "action": "claims_acquire", "paths": ["../escape"] }),
+            None,
+            Some("term-1"),
+        );
+        assert!(bad_path.is_error);
+
+        let empty_paths = run_claims_acquire(
+            &ctx,
+            &json!({ "action": "claims_acquire", "paths": [] }),
+            None,
+            Some("term-1"),
+        );
+        assert!(empty_paths.is_error);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

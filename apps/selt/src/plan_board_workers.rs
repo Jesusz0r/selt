@@ -170,6 +170,39 @@ impl AppState {
                     "SELT_PERMISSIONS_FILE".to_string(),
                     perms_file.to_string_lossy().into_owned(),
                 );
+                if !is_worldline {
+                    extra_env.insert("SELT_PROJECT_KEY".to_string(), proj_key.clone());
+                }
+                if !is_worldline
+                    && let Ok(Some(task_file_data)) =
+                        selt_shared::subagent_wire::read_subagent_task_file(
+                            &events_dir,
+                            &ev.terminal_id,
+                            run_id,
+                        )
+                    && !task_file_data.paths.is_empty()
+                    && let Err(err) = self.plan_board_ui.project_claims.check_conflict(
+                        &proj_key,
+                        &ev.terminal_id,
+                        Some(run_id),
+                        &task_file_data.paths,
+                    )
+                {
+                    let msg = match err {
+                        selt_runtime::project_claims::AcquireClaimError::Invalid(e) => e,
+                        selt_runtime::project_claims::AcquireClaimError::Conflict(c) => {
+                            format!(
+                                "path '{}' is claimed by '{}' ({})",
+                                c.path, c.held_by_title, c.held_by_terminal_id
+                            )
+                        }
+                    };
+                    self.push_toast(
+                        ToastTone::Warning,
+                        format!("Subagent {run_id} rejected: {msg}"),
+                    );
+                    return;
+                }
                 if let Err(err) = self.plan_board_ui.subagent_host.handle_spawn(
                     &events_dir,
                     &ev.terminal_id,
@@ -184,6 +217,8 @@ impl AppState {
                         ToastTone::Warning,
                         format!("Subagent {run_id} rejected: {err}"),
                     );
+                } else if !is_worldline {
+                    self.sync_subagent_project_claims(&ev.terminal_id, &proj_key);
                 }
             }
             SidecarEventKind::SubagentCancel { run_id } => {
@@ -192,6 +227,16 @@ impl AppState {
                     run_id,
                     "cancelled by parent",
                 );
+                if let Some(proj_key) = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == ev.terminal_id)
+                    .map(|t| t.project_key.clone())
+                    && !self.worldlines.is_candidate_terminal(&ev.terminal_id)
+                {
+                    self.sync_subagent_project_claims(&ev.terminal_id, &proj_key);
+                }
             }
             SidecarEventKind::ToolEnd { name, ok, path } => {
                 if matches!(
@@ -244,6 +289,26 @@ impl AppState {
                             }
                         }
                         if *ok {
+                            if !self.worldlines.is_candidate_terminal(&ev.terminal_id)
+                                && let Some(proj) = tab_proj.as_deref()
+                            {
+                                let owner_title = self
+                                    .terminals
+                                    .tabs
+                                    .iter()
+                                    .find(|t| t.id == ev.terminal_id)
+                                    .map(|t| t.title.clone())
+                                    .unwrap_or_else(|| ev.terminal_id.clone());
+                                if self.plan_board_ui.project_claims.record_auto_claim(
+                                    proj,
+                                    &ev.terminal_id,
+                                    &owner_title,
+                                    &rel,
+                                    selt_shared::now_ms(),
+                                ) {
+                                    self.persist_project_claims(proj);
+                                }
+                            }
                             if let Some(entry) = self
                                 .plan_board_ui
                                 .board_sessions
@@ -263,6 +328,13 @@ impl AppState {
             }
             SidecarEventKind::AgentSettled { outcome, .. } => {
                 self.release_agent_lease(&ev.terminal_id);
+                let affected_claims = self
+                    .plan_board_ui
+                    .project_claims
+                    .release_auto_claims_for_terminal(&ev.terminal_id);
+                for pk in affected_claims {
+                    self.persist_project_claims(&pk);
+                }
                 let outcome_str = outcome.as_deref().unwrap_or("success");
                 let clean = outcome_str == "success";
                 let interrupted = outcome_str == "interrupted";
@@ -344,6 +416,7 @@ impl AppState {
                     SubagentHost::sweep_stale_markers(&dir);
                 }
             }
+            self.reap_stale_project_claims_ordered();
         }
 
         let settled = self
@@ -351,6 +424,16 @@ impl AppState {
             .subagent_host
             .drain_settled_notifications();
         for (parent_tid, res) in settled {
+            if let Some(proj_key) = self
+                .terminals
+                .tabs
+                .iter()
+                .find(|t| t.id == parent_tid)
+                .map(|t| t.project_key.clone())
+                && !self.worldlines.is_candidate_terminal(&parent_tid)
+            {
+                self.sync_subagent_project_claims(&parent_tid, &proj_key);
+            }
             let (tone, sound_event) = match res.outcome {
                 SubagentOutcome::Settled => (
                     ToastTone::Info,
@@ -371,6 +454,30 @@ impl AppState {
                 res,
                 Instant::now(),
             ));
+            changed = true;
+        }
+
+        let exited_claim_owners: Vec<String> = self
+            .terminals
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.exited_code.is_some()
+                    && self
+                        .plan_board_ui
+                        .project_claims
+                        .has_claims_for_terminal(&t.id)
+            })
+            .map(|t| t.id.clone())
+            .collect();
+        for tid in exited_claim_owners {
+            let affected = self
+                .plan_board_ui
+                .project_claims
+                .release_all_for_terminal(&tid);
+            for pk in affected {
+                self.persist_project_claims(&pk);
+            }
             changed = true;
         }
 
@@ -881,9 +988,15 @@ impl AppState {
         let p = PathBuf::from(raw.trim());
         if p.is_absolute()
             && let Some(root) = root
-            && let Ok(rel) = p.strip_prefix(root)
         {
-            return rel.to_string_lossy().replace('\\', "/");
+            if let Ok(rel) = p.strip_prefix(root) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+            if let Ok(canon_root) = std::fs::canonicalize(root)
+                && let Ok(rel) = p.strip_prefix(&canon_root)
+            {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
         }
         raw.trim().replace('\\', "/")
     }

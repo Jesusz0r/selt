@@ -853,6 +853,8 @@ impl AppState {
             self.plan_board_ui
                 .terminal_tool_outcomes
                 .retain(|tid, _| !closed_tids.contains(tid));
+            self.plan_board_ui.project_claims.release_project(&key);
+            self.remove_project_claims_snapshot(&key);
             self.terminals.close_project_tabs(&key);
             let closed_preview_ids: Vec<String> = self
                 .previews

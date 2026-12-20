@@ -378,6 +378,7 @@ fn tools_permissions_retry_and_anchored_projection_work_cleanly() {
         current_session_id: None,
         provider: None,
         worldline_candidate: false,
+        project_key: None,
     };
 
     assert!(!execute_builtin_tool(&ctx, "read_file", &json!({ "path": "src/a.rs" })).is_error);
