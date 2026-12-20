@@ -654,7 +654,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                             .map(str::trim)
                     })
                     .flatten()
-                    .filter(|act| matches!(*act, "send" | "board_post"));
+                    .filter(|act| matches!(*act, "send" | "board_post" | "close"));
                 if let Some(act) = sessions_mut_action {
                     if self.config.plan_mode {
                         exec_results[entry.index] = Some(ToolExecResult::refused(format!(
@@ -676,7 +676,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     }
                     if self.config.subagent.depth >= crate::subagents::MAX_SUBAGENT_DEPTH {
                         exec_results[entry.index] = Some(ToolExecResult::refused(format!(
-                            "error: sessions {act} is not available in background subagents"
+                            "error: sessions {act} is not available in background subagents; tasks needing peer/Plan Board coordination or tab management should be launched as interactive sessions via handoff"
                         )));
                         continue;
                     }

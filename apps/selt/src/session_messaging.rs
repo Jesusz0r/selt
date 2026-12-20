@@ -385,6 +385,157 @@ impl AppState {
         }
     }
 
+    pub(crate) fn handle_cli_session_close(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let target_session_id = non_empty_trimmed(
+            cmd.get("targetSessionId")
+                .or_else(|| cmd.get("target_session_id")),
+        )
+        .map(ToString::to_string);
+        let target_terminal_id = non_empty_trimmed(
+            cmd.get("targetTerminalId")
+                .or_else(|| cmd.get("target_terminal_id")),
+        )
+        .map(ToString::to_string);
+
+        if target_session_id.is_none() && target_terminal_id.is_none() {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "session_close requires targetSessionId or targetTerminalId",
+            ));
+            return;
+        }
+
+        let source_tid = non_empty_trimmed(
+            cmd.get("sourceTerminalId")
+                .or_else(|| cmd.get("source_terminal_id"))
+                .or_else(|| cmd.get("terminalId")),
+        )
+        .map(ToString::to_string);
+        let source_sid = non_empty_trimmed(
+            cmd.get("sourceSessionId")
+                .or_else(|| cmd.get("source_session_id")),
+        )
+        .map(ToString::to_string);
+        let explicit_project =
+            non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
+                .map(canonicalize_project_key);
+        let force = cmd.get("force").and_then(Value::as_bool).unwrap_or(false);
+
+        let source_tab_project = source_tid.as_deref().and_then(|stid| {
+            self.terminals
+                .tabs
+                .iter()
+                .find(|t| t.id == stid)
+                .map(|t| t.project_key.clone())
+        });
+        if source_tid.is_some() && source_tab_project.is_none() && explicit_project.is_none() {
+            let _ = pending
+                .reply_tx
+                .send(CliControlResponse::err("Source terminal not found"));
+            return;
+        }
+        let source_project = source_tab_project
+            .or(explicit_project)
+            .unwrap_or_else(|| self.active_project_key());
+
+        let target_idx = self.terminals.tabs.iter().position(|t| {
+            if t.project_key != source_project {
+                return false;
+            }
+            let tid_matches = target_terminal_id.as_deref().is_none_or(|tid| t.id == tid);
+            let sid_matches = target_session_id.as_deref().is_none_or(|sid| {
+                matches!(
+                    &t.kind,
+                    TerminalTabKind::Agent {
+                        session_id: Some(s),
+                        ..
+                    } | TerminalTabKind::ExternalCli {
+                        session_id: Some(s),
+                        ..
+                    } if s == sid
+                )
+            });
+            tid_matches && sid_matches
+        });
+        let Some(target_idx) = target_idx else {
+            let _ = pending
+                .reply_tx
+                .send(CliControlResponse::err("Target session is not open"));
+            return;
+        };
+
+        let (target_tid, target_sid, target_title, target_exited) = {
+            let target = &self.terminals.tabs[target_idx];
+            if matches!(target.kind, TerminalTabKind::Shell { .. }) {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Target terminal is a shell tab; only agent/CLI session tabs can be closed",
+                ));
+                return;
+            }
+            let target_sid = match &target.kind {
+                TerminalTabKind::Agent { session_id, .. } => session_id.clone(),
+                TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+                TerminalTabKind::Shell { .. } => None,
+            };
+            (
+                target.id.clone(),
+                target_sid,
+                target.title.clone(),
+                target.exited_code.is_some(),
+            )
+        };
+
+        if source_tid.as_deref() == Some(target_tid.as_str())
+            || (source_sid.is_some() && source_sid == target_sid)
+        {
+            let _ = pending
+                .reply_tx
+                .send(CliControlResponse::err("Cannot close your own session tab"));
+            return;
+        }
+
+        let is_running = !target_exited
+            && (self.is_terminal_busy(&target_tid)
+                || self.plan_board_ui.board_sessions.iter().any(|s| {
+                    s.terminal_id == target_tid && s.status == BoardSessionStatus::Working
+                }));
+        if is_running && !force {
+            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                "Target session '{target_title}' ({target_tid}) is still running; wait for it to finish or pass force=true to close it"
+            )));
+            return;
+        }
+
+        if source_tid.is_some() || source_sid.is_some() {
+            let target = &mut self.terminals.tabs[target_idx];
+            let matches_caller = |hp: &TerminalHandoffParent| {
+                if let Some(ref stid) = source_tid {
+                    hp.terminal_id == *stid
+                } else {
+                    source_sid.is_some() && hp.session_id == source_sid
+                }
+            };
+            if let Some(ref mut hp) = target.handoff_parent
+                && matches_caller(hp)
+            {
+                hp.notify_on_settle = false;
+            }
+            target.settle_waiters.retain(|w| !matches_caller(w));
+        }
+
+        self.close_terminal_tab_by_index(target_idx);
+
+        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+            format!("Closed session {target_title} ({target_tid})"),
+            Some(json!({
+                "closedTerminalId": target_tid,
+                "closedSessionId": target_sid,
+                "title": target_title,
+                "forced": force,
+            })),
+        ));
+    }
+
     pub(crate) fn handle_cli_session_list_live(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
         let source_tid = non_empty_trimmed(cmd.get("terminalId"));

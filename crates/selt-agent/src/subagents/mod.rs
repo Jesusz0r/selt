@@ -42,7 +42,7 @@ pub fn subagent_tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "spawn_subagent",
-            "description": "Spawn a context-fresh background subagent for an independent subtask (max 4 concurrent; spawn multiple in one turn only for parallel work). Set read_only=true for local read/search only (preserved on resume). Pass a complete brief (goal, paths, decisions, done-criteria) and paths to reserve exclusive write claims (sibling writes refused). Returns run_id only if admitted; results auto-deliver when settled (never poll). Pass resume=<settled run_id> to continue it with a follow-up brief; use message_subagent to redirect a live run.",
+            "description": "Default for silent background subtasks that integrate into your current turn (max 4 concurrent; batch in one turn for parallel work). Set read_only=true for local read/search/audit; pass paths for exclusive write claims (sibling writes refused) and a complete brief. Results auto-deliver before settle (never poll); pass resume=<run_id> to continue or message_subagent to redirect. Subagents are non-interactive and cannot message siblings or post to the Plan Board—use handoff instead when the user wants separate tabs/sessions, interactive supervision, an external CLI, or peer/Plan Board coordination.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,

@@ -2375,3 +2375,348 @@ fn board_notes_persistence_round_trips_across_app_state_instances() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn cli_session_close_refuses_self_shell_and_cross_project() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-close-guards-data");
+    let proj_dir = temp_dir("session-close-guards-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_agent = state.terminals.seed_demo_tab("agent", b"a\r\n");
+    let t_shell = state.terminals.seed_demo_tab("shell", b"s\r\n");
+    let t_other = state.terminals.seed_demo_tab("agent", b"o\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_agent) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-a".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_shell) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Shell {
+            program: "/bin/sh".into(),
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_other) {
+        t.project_key = "different-proj".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-other".into()),
+            session_file: None,
+        };
+    }
+
+    // Missing target identifiers.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_agent,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+
+    // Unknown source terminal without explicit projectKey.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": "term-missing",
+            "targetTerminalId": t_shell,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert_eq!(resp.error.as_deref(), Some("Source terminal not found"));
+
+    // Refuses closing self.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_agent,
+            "targetTerminalId": t_agent,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert_eq!(
+        resp.error.as_deref(),
+        Some("Cannot close your own session tab")
+    );
+
+    // Refuses closing self when only sourceSessionId is supplied.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceSessionId": "sess-a",
+            "targetTerminalId": t_agent,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert_eq!(
+        resp.error.as_deref(),
+        Some("Cannot close your own session tab")
+    );
+
+    // Refuses mismatched targetTerminalId + targetSessionId without closing either tab.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_agent,
+            "targetTerminalId": t_agent,
+            "targetSessionId": "sess-other",
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert_eq!(resp.error.as_deref(), Some("Target session is not open"));
+
+    // Refuses closing plain Shell tab.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_agent,
+            "targetTerminalId": t_shell,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert_eq!(
+        resp.error.as_deref(),
+        Some("Target terminal is a shell tab; only agent/CLI session tabs can be closed")
+    );
+
+    // Refuses closing cross-project tab.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_agent,
+            "targetTerminalId": t_other,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_agent));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_shell));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_other));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn cli_session_close_refuses_running_without_force_and_disarms_caller_notify_on_force() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+    use selt_shared::session_inbox::drain_session_inbox;
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-close-force-data");
+    let proj_dir = temp_dir("session-close-force-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let t_parent = state.terminals.seed_demo_tab("agent", b"p\r\n");
+    let t_child = state.terminals.seed_demo_tab("agent", b"c\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_parent) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-parent".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_child) {
+        t.project_key = proj_key.clone();
+        t.title = "Worker B".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-child".into()),
+            session_file: None,
+        };
+        t.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_parent.clone(),
+            session_id: Some("sess-parent".into()),
+            notify_on_settle: true,
+        });
+        t.settle_waiters.push(TerminalHandoffParent {
+            terminal_id: t_parent.clone(),
+            session_id: Some("sess-parent".into()),
+            notify_on_settle: true,
+        });
+    }
+
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: t_child.clone(),
+        project_key: proj_key.clone(),
+        session_id: Some("sess-child".into()),
+        title: "Worker B".into(),
+        parent_terminal_id: Some(t_parent.clone()),
+        task_text: Some("Working".into()),
+        paths: Vec::new(),
+        status: BoardSessionStatus::Working,
+        messageable: true,
+    });
+
+    // Mark t_child busy via sidecar event too.
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: t_child.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentStart {
+            run_id: Some("run-1".into()),
+        },
+    });
+
+    // Refused when force is omitted/false.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_child,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(!resp.ok);
+    assert!(
+        resp.error
+            .as_deref()
+            .is_some_and(|e| e.contains("still running") && e.contains("force=true"))
+    );
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_child));
+
+    // Succeeds with force: true and does not emit a redundant self-inbox notification.
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "terminalId": t_parent,
+            "targetSessionId": "sess-child",
+            "force": true,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    let data = resp.data.unwrap();
+    assert_eq!(data["closedTerminalId"], t_child);
+    assert_eq!(data["closedSessionId"], "sess-child");
+    assert_eq!(data["title"], "Worker B");
+    assert_eq!(data["forced"], true);
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == t_child));
+    assert!(
+        !state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .any(|s| s.terminal_id == t_child)
+    );
+    assert!(drain_session_inbox(&events_dir, &t_parent, "test").is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn cli_session_close_succeeds_for_idle_session_and_cleans_board_sessions() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-close-idle-data");
+    let proj_dir = temp_dir("session-close-idle-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_parent = state.terminals.seed_demo_tab("agent", b"p\r\n");
+    let t_done = state.terminals.seed_demo_tab("agent", b"d\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_parent) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-parent".into()),
+            session_file: None,
+        };
+    }
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_done) {
+        t.project_key = proj_key.clone();
+        t.title = "Worker Done".into();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-done".into()),
+            session_file: None,
+        };
+    }
+
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: t_done.clone(),
+        project_key: proj_key.clone(),
+        session_id: Some("sess-done".into()),
+        title: "Worker Done".into(),
+        parent_terminal_id: Some(t_parent.clone()),
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::Done,
+        messageable: true,
+    });
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_close",
+            "sourceTerminalId": t_parent,
+            "targetTerminalId": t_done,
+            "force": false,
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    let data = resp.data.unwrap();
+    assert_eq!(data["closedTerminalId"], t_done);
+    assert_eq!(data["closedSessionId"], "sess-done");
+    assert_eq!(data["title"], "Worker Done");
+    assert_eq!(data["forced"], false);
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == t_done));
+    assert!(
+        !state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .any(|s| s.terminal_id == t_done)
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

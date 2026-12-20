@@ -2000,3 +2000,123 @@ fn human_steering_resets_no_progress_hops_to_zero() {
         reqs[1]
     );
 }
+
+#[test]
+fn sessions_close_refused_in_plan_read_only_worldline_and_background_subagent() {
+    for (label, plan_mode, read_only, worldline_candidate, subagent_depth, expected_err) in [
+        (
+            "plan",
+            true,
+            false,
+            false,
+            0,
+            "/plan mode permits read-only tools only; 'sessions' close was refused",
+        ),
+        (
+            "readonly",
+            false,
+            true,
+            false,
+            0,
+            "read-only mode refuses 'sessions' close",
+        ),
+        (
+            "worldline",
+            false,
+            false,
+            true,
+            0,
+            "sessions close is disabled in worldline candidates",
+        ),
+        ("subagent", false, false, false, 1, "via handoff"),
+    ] {
+        let dir = temp_dir(&format!("sessions-close-gate-{label}"));
+        let proj = dir.join("proj");
+        let events = dir.join("events");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&events).unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: Mutex::new(VecDeque::from([
+                ModelResponse {
+                    blocks: vec![json!({
+                        "type": "tool_use",
+                        "id": "sclose_1",
+                        "name": "sessions",
+                        "input": {"action": "close", "terminal_id": "term-2"}
+                    })],
+                    stop_reason: StopReason::ToolUse,
+                    usage: ResponseUsage::default(),
+                },
+                ModelResponse {
+                    blocks: vec![json!({"type": "text", "text": "done"})],
+                    stop_reason: StopReason::EndTurn,
+                    usage: ResponseUsage::default(),
+                },
+            ])),
+            captured_prompts: Arc::clone(&captured),
+        };
+
+        let mut engine = AgentEngine::new(
+            AgentConfig {
+                provider: ProviderId::Anthropic,
+                model: "claude-sonnet-5-5".into(),
+                cwd: proj,
+                user_agents_path: None,
+                user_skill_dir: None,
+                session_id: format!("s-close-{label}"),
+                session_bundle: SessionBundle::new(dir.join("sess")),
+                sidecar: SidecarWriter::new(Some(events.clone()), Some("term-1".into()), 1),
+                effort: EffortLevel::Medium,
+                max_tokens: 1024,
+                context_window: None,
+                catalog_hints: Default::default(),
+                permission_mode: AgentPermissionMode::Always,
+                permission_rules: ProjectPermissionRules::default(),
+                plan_mode,
+                read_only,
+                worldline_candidate,
+                mcp_config_path: None,
+                mcp_auth_path: None,
+                allow_loopback_mcp: false,
+                subagent: SubagentRuntimeConfig {
+                    depth: subagent_depth,
+                    events_dir: Some(events),
+                    terminal_id: Some("term-1".into()),
+                    active_run_id: (subagent_depth > 0).then(|| "bg-1".into()),
+                    admission_timeout_ms: Some(1_000),
+                    fan_in_timeout_ms: Some(1_000),
+                },
+                approve_bash: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            transport,
+        );
+
+        let mut outcomes: BTreeMap<String, (bool, String)> = BTreeMap::new();
+        let sum = engine
+            .run_prompt("Close term-2", None, &mut |ev| {
+                if let EngineEvent::ToolEnd {
+                    call_id,
+                    ok,
+                    output,
+                    ..
+                } = ev
+                {
+                    outcomes.insert(call_id, (ok, output));
+                }
+            })
+            .unwrap();
+        assert_eq!(sum.status, "success");
+        let (close_ok, close_out) = outcomes.get("sclose_1").expect("close tool_end");
+        assert!(
+            !close_ok,
+            "{label}: expected sessions(close) to be refused, got: {close_out}"
+        );
+        assert!(
+            close_out.contains(expected_err),
+            "{label}: expected '{expected_err}' in '{close_out}'"
+        );
+    }
+}

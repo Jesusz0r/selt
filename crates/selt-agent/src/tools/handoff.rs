@@ -96,7 +96,7 @@ pub fn handoff_tool_definition() -> BuiltinToolDef {
         name: HANDOFF_TOOL_NAME,
         wire_definition: json!({
             "name": HANDOFF_TOOL_NAME,
-            "description": "Open a new interactive Selt terminal tab and hand off work to a fresh native Selt agent or external CLI (claude, codex, grok, gemini/agy, muse). By default (notify_parent=true), the child notifies this session automatically with its summary on completion. Pass focus=false when opening multiple parallel tabs, use sessions(action=\"send\") to message live tabs, and use sessions(action=\"board_read\"|\"board_post\") to share contracts/notes on the Plan Board. Use spawn_subagent for silent background subtasks.",
+            "description": "Open a visible, interactive Selt terminal tab for independent or long-running work (native Selt agent or external CLI: claude, codex, grok, gemini/agy, muse). Use when the user asks for separate tabs/sessions, wants to inspect or chat with the worker, needs an external CLI, or parallel agents must coordinate via sessions(action=\"send\"|\"board_read\"|\"board_post\"). By default (notify_parent=true) the child notifies you on completion; pass focus=false for parallel tabs. Do NOT use handoff for quick internal read/search/audit or isolated file subtasks—prefer spawn_subagent.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,

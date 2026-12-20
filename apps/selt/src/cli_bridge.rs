@@ -1072,6 +1072,9 @@ impl AppState {
             "session_send" => {
                 self.handle_cli_session_send(pending);
             }
+            "session_close" => {
+                self.handle_cli_session_close(pending);
+            }
             "session_list_live" => {
                 self.handle_cli_session_list_live(pending);
             }

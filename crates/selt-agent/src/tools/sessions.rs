@@ -123,12 +123,19 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    props.insert(
+        "force".to_string(),
+        ToolSchema {
+            kind: SchemaType::Boolean,
+            ..Default::default()
+        },
+    );
 
     BuiltinToolDef {
         name: SESSIONS_TOOL_NAME,
         wire_definition: json!({
             "name": SESSIONS_TOOL_NAME,
-            "description": "List, search, read, message live Selt sessions, or read/post shared Plan Board notes/contracts in this project (list/search/read/board_read are /plan-safe; send/board_post coordinate live sessions; board_post upserts named topics case-insensitively and appends 'general').",
+            "description": "Inspect, message, or close existing Selt sessions/tabs, or read/post Plan Board notes/contracts in this project (does not spawn tabs: use handoff to open a tab or spawn_subagent for silent background workers). list/search/read/board_read are /plan-safe; send/board_post coordinate live tabs (board_post upserts named topics case-insensitively, appends 'general'). Use action='close' only after verifying a tab's work and confirming no follow-up fixes are needed (keep tabs open for warm context during review/fixes; running tabs require force=true).",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -136,17 +143,21 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "search", "read", "send", "board_read", "board_post"]
+                        "enum": ["list", "search", "read", "send", "board_read", "board_post", "close"]
                     },
                     "session_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Session ID from list/search/handoff (read/send)."
+                        "description": "Session ID from list/search/handoff (read/send/close)."
                     },
                     "terminal_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Target live terminal ID (e.g. 'term-2') for send."
+                        "description": "Target live terminal ID (e.g. 'term-2') for send/close."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Force-close a currently running tab on action='close' (default false)."
                     },
                     "message": {
                         "type": "string",
@@ -744,6 +755,14 @@ fn run_sessions_with_options(
                 non_empty_env("SELT_TERMINAL_ID").as_deref(),
             );
         }
+        "close" => {
+            return run_sessions_close(
+                ctx,
+                input,
+                cli_target,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
         _ => {}
     }
 
@@ -1066,7 +1085,7 @@ fn run_sessions_with_options(
             ToolExecResult::ok(bound_utf8(&body, MAX_OUTPUT_BYTES))
         }
         other => ToolExecResult::refused(format!(
-            "error: unsupported sessions action '{other}' (expected list, search, read, send, board_read, or board_post)"
+            "error: unsupported sessions action '{other}' (expected list, search, read, send, close, board_read, or board_post)"
         )),
     }
 }
@@ -1407,6 +1426,111 @@ fn run_sessions_board_post(
                 .error
                 .or(resp.message)
                 .unwrap_or_else(|| format!("sessions board_post failed (exit {})", resp.exit_code));
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn run_sessions_close(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions close is disabled in worldline candidates",
+        );
+    }
+
+    let session_id = match input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sid) => {
+            if !is_valid_session_id(sid) {
+                return ToolExecResult::refused("error: invalid session_id");
+            }
+            Some(sid)
+        }
+        None => None,
+    };
+
+    let terminal_id = match input
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tid) => {
+            if !is_valid_terminal_id(tid) {
+                return ToolExecResult::refused("error: invalid terminal_id");
+            }
+            Some(tid)
+        }
+        None => None,
+    };
+
+    if session_id.is_none() && terminal_id.is_none() {
+        return ToolExecResult::refused("error: sessions close requires session_id or terminal_id");
+    }
+
+    if (session_id.is_some() && session_id == ctx.current_session_id.as_deref())
+        || (terminal_id.is_some() && terminal_id == env_tid)
+    {
+        return ToolExecResult::refused("error: cannot close the current session");
+    }
+
+    let force = input.get("force").and_then(Value::as_bool).unwrap_or(false);
+
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions close requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+
+    let mut cmd = json!({
+        "type": "session_close",
+        "force": force,
+    });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(src_tid) = env_tid {
+            obj.insert("terminalId".into(), json!(src_tid));
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(src_sid) = &ctx.current_session_id {
+            obj.insert("sourceSessionId".into(), json!(src_sid));
+        }
+        if let Some(tid) = terminal_id {
+            obj.insert("targetTerminalId".into(), json!(tid));
+        }
+        if let Some(sid) = session_id {
+            obj.insert("targetSessionId".into(), json!(sid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+
+    match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "Closed target session".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("sessions close failed (exit {})", resp.exit_code));
             ToolExecResult::err(format!("error: {err}"))
         }
         Err(err) => ToolExecResult::err(format!("error: {err}")),
@@ -2196,5 +2320,159 @@ mod tests {
         assert!(!kept.is_empty());
         assert_eq!(kept.last().unwrap()["topic"], "topic-11");
         assert_ne!(kept.first().unwrap()["topic"], "topic-0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_close_round_trips_over_ipc_and_rejects_missing_target() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-close-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut ctx = test_ctx(root, Some("core-origin"));
+        ctx.sessions_root = None;
+
+        // Missing target rejected before IPC.
+        let missing = run_sessions_close(&ctx, &json!({ "action": "close" }), None, Some("term-1"));
+        assert!(missing.is_error);
+        assert!(
+            missing
+                .content
+                .contains("requires session_id or terminal_id"),
+            "unexpected error: {}",
+            missing.content
+        );
+
+        // Self-close rejected locally before IPC (both session_id and terminal_id).
+        let self_sid = run_sessions_close(
+            &ctx,
+            &json!({ "action": "close", "session_id": "core-origin" }),
+            None,
+            Some("term-1"),
+        );
+        assert!(self_sid.is_error);
+        assert!(
+            self_sid
+                .content
+                .contains("cannot close the current session")
+        );
+
+        let self_tid = run_sessions_close(
+            &ctx,
+            &json!({ "action": "close", "terminal_id": "term-1" }),
+            None,
+            Some("term-1"),
+        );
+        assert!(self_tid.is_error);
+        assert!(
+            self_tid
+                .content
+                .contains("cannot close the current session")
+        );
+
+        // Default force: false
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_default = std::path::PathBuf::from(format!("/tmp/selt-sc-{short_id}.sock"));
+        let _ = std::fs::remove_file(&sock_default);
+        let listener_default = UnixListener::bind(&sock_default).unwrap();
+
+        let server_default = std::thread::spawn(move || {
+            let (mut stream, _) = listener_default.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "message": "Closed tab term-7",
+                "data": { "terminalId": "term-7", "closed": true }
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let target_default = CliDiscoveryTarget {
+            socket_path: sock_default.clone(),
+            token: "tok-sc-1".into(),
+        };
+        let res_default = run_sessions_close(
+            &ctx,
+            &json!({ "action": "close", "terminal_id": "term-7" }),
+            Some(target_default),
+            Some("term-1"),
+        );
+        assert!(
+            !res_default.is_error,
+            "close (default force) failed: {}",
+            res_default.content
+        );
+        let req_default = server_default.join().unwrap();
+        let _ = std::fs::remove_file(&sock_default);
+        assert_eq!(req_default["token"], "tok-sc-1");
+        assert_eq!(req_default["command"]["type"], "session_close");
+        assert_eq!(req_default["command"]["terminalId"], "term-1");
+        assert_eq!(req_default["command"]["sourceTerminalId"], "term-1");
+        assert_eq!(req_default["command"]["sourceSessionId"], "core-origin");
+        assert_eq!(req_default["command"]["targetTerminalId"], "term-7");
+        assert!(req_default["command"].get("targetSessionId").is_none());
+        assert_eq!(req_default["command"]["force"], false);
+        assert!(res_default.content.contains("Closed tab term-7"));
+
+        // Explicit force: true with session_id
+        let short_id2 = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_force = std::path::PathBuf::from(format!("/tmp/selt-scf-{short_id2}.sock"));
+        let _ = std::fs::remove_file(&sock_force);
+        let listener_force = UnixListener::bind(&sock_force).unwrap();
+
+        let server_force = std::thread::spawn(move || {
+            let (mut stream, _) = listener_force.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "message": "Closed session core-target-9"
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let target_force = CliDiscoveryTarget {
+            socket_path: sock_force.clone(),
+            token: "tok-sc-2".into(),
+        };
+        let res_force = run_sessions_close(
+            &ctx,
+            &json!({
+                "action": "close",
+                "session_id": "core-target-9",
+                "force": true
+            }),
+            Some(target_force),
+            Some("term-1"),
+        );
+        assert!(
+            !res_force.is_error,
+            "close (force=true) failed: {}",
+            res_force.content
+        );
+        let req_force = server_force.join().unwrap();
+        let _ = std::fs::remove_file(&sock_force);
+        assert_eq!(req_force["token"], "tok-sc-2");
+        assert_eq!(req_force["command"]["type"], "session_close");
+        assert_eq!(req_force["command"]["targetSessionId"], "core-target-9");
+        assert!(req_force["command"].get("targetTerminalId").is_none());
+        assert_eq!(req_force["command"]["force"], true);
+        assert!(res_force.content.contains("Closed session core-target-9"));
     }
 }
