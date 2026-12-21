@@ -31,6 +31,7 @@ One responsibility → one owner. Reuse, extend, or replace — never add a para
 - `crates/selt-terminal` — GPU terminal widget on `alacritty_terminal` + `rune` (`#![forbid(unsafe_code)]`).
 - `crates/selt-agent` — native Rust agent kernel, providers, prompt caching, OAuth/auth, MCP, skills, sessions, TUI, and `--subagent-task` (zero `rune*` deps).
 - `apps/selt` owns the Rune desktop shell (`#![forbid(unsafe_code)]`), layout composition, explorer rail, command palette, Change Review, Checks, Worldlines, and Plan Board panes. Only UI crates (`apps/selt`, `crates/selt-editor`, and `crates/selt-terminal`) may depend on `rune*`.
+- Working-tree state (such as Change Review) is owned once per working tree via `ReviewScope` (`Project(key)` vs `Terminal(tid)` for isolated Worldline candidates), never merged ad hoc across per-terminal maps. For Worldline candidate terminals, resolve filesystem roots from `tab.cwd` / `review_root_for_scope` rather than `active_root()`.
 - `apps/selt-browser-engine` — lazy out-of-process CEF (`cef-rs`) sidecar for isolated Web Preview.
 
 An owner may be a module or a directory with private helpers; its public API stays single. When a touched file exceeds 800 lines, assess extraction of cohesive responsibilities with a distinct lifecycle, test surface, or reason to change.
@@ -106,6 +107,7 @@ Run = one agent session (`agent_start` → `agent_settled`). Sidecar = JSONL per
     - `cargo fmt --all -- --check`
     - `cargo update --workspace --offline` (lockfile updates without building `target/`)
   - Run compiling checks in CI or a remote sandbox, or locally only when explicitly requested. Never claim unrun checks passed — state clearly what ran locally and what is deferred to CI.
+- **Static pre-commit check when compilation is deferred to CI:** Before committing Rust edits or tests without running `cargo check`, read the defining source file to verify every referenced struct/enum field, trait impl (e.g. `Default`), parser contract, import, and borrow lifetime — never assume them from memory. Keep test fixtures deterministic and host-independent (`git -c commit.gpgsign=false`, explicit `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env, no reliance on host CLIs or host `~/.selt`).
 - When builds/tests are run in CI, a remote sandbox, or by explicit user request:
   - `cargo test --offline -p selt-core`
   - `cargo test --offline -p selt-shared`
