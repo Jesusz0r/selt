@@ -21,7 +21,11 @@ fn is_plan_heading(line: &str) -> bool {
     } else {
         return false;
     };
-    if rest.len() < 4 || !rest[..4].eq_ignore_ascii_case("plan") {
+    if !rest
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"plan"))
+    {
         return false;
     }
     let tail = &rest[4..];
@@ -110,4 +114,41 @@ pub fn plan_list_entries(text: &str, max: usize) -> Vec<PlanListEntry> {
 
 pub fn plan_list_present(text: &str) -> bool {
     !plan_list_entries(text, 1).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_heading_parser_handles_multibyte_utf8_across_byte_4() {
+        let md = "\
+# Intro
+- 3–5 bullet thesis points
+┌──────────────────┐
+├──────────────────┤
+└──────────────────┘
+## — título
+### ┌─box
+
+## Plan
+- [ ] First task
+- [x] Done task
+";
+        let entries = plan_list_entries(md, 10);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].body, "First task");
+        assert!(!entries[0].checked);
+        assert_eq!(entries[1].body, "Done task");
+        assert!(entries[1].checked);
+
+        let table_only = "\
+┌──────────────────────────────┬──────────┐
+│ Característica               │ Boutique │
+├──────────────────────────────┼──────────┤
+│ Precio mensual               │     $299 │
+└──────────────────────────────┴──────────┘
+";
+        assert!(!plan_list_present(table_only));
+    }
 }

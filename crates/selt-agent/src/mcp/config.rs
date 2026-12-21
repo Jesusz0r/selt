@@ -452,7 +452,11 @@ pub fn format_bearer_header_value(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("bearer") {
         return Err("token cannot be empty".to_string());
     }
-    let tok = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    let tok = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"bearer "))
+    {
         trimmed[7..].trim()
     } else {
         trimmed
@@ -1022,4 +1026,25 @@ pub fn write_mcp_config_file(path: &Path, value: &Value) -> Result<(), String> {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_bearer_header_value_handles_multibyte_utf8_across_byte_7() {
+        assert_eq!(
+            format_bearer_header_value("BeArEr tok123").unwrap(),
+            "Bearer tok123"
+        );
+        assert_eq!(
+            format_bearer_header_value("───token").unwrap(),
+            "Bearer ───token"
+        );
+        assert_eq!(
+            format_bearer_header_value("abc───xyz").unwrap(),
+            "Bearer abc───xyz"
+        );
+    }
 }
