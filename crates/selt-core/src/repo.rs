@@ -278,7 +278,7 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
         if flags.is_ignored() {
             continue;
         }
-        let Some(repo_rel) = status.path().map(ToString::to_string) else {
+        let Ok(repo_rel) = status.path().map(ToString::to_string) else {
             continue;
         };
         if repo_rel.ends_with('/') || !is_safe_relative(&repo_rel) || has_git_segment(&repo_rel) {
