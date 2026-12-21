@@ -165,7 +165,7 @@ impl AppState {
                 if let Ok(ref verdict) = res {
                     let _ = EvidenceHomeStore::new(&ddir).save(verdict);
                 }
-                let _ = tx.send(res);
+                let _ = tx.send((bg_mgr, res));
                 wake();
             });
             return;
@@ -187,6 +187,27 @@ impl AppState {
     }
 
     pub(crate) fn export_worldline_bundle(&mut self, cmp_id: &str, label: WorldlineLabel) {
+        if let Some(wake) = self.bg_wake.clone() {
+            if self.worldlines_ui.busy_op.is_some() {
+                return;
+            }
+            let ddir = self.worldlines_data_dir();
+            let cid = cmp_id.to_string();
+            let (tx, rx) = mpsc::channel();
+            self.worldlines_ui.busy_op = Some("Exporting bundle…".into());
+            self.worldlines_ui.bg_op_rx = Some(rx);
+            std::thread::spawn(move || {
+                let mut mgr = WorldlineManager::new(ddir);
+                let result = mgr.export_bundle(&cid, label);
+                let _ = tx.send(WorldlineBgOutcome::ExportBundle {
+                    manager: mgr,
+                    label,
+                    result,
+                });
+                wake();
+            });
+            return;
+        }
         match self.worldlines.export_bundle(cmp_id, label) {
             Ok(dir) => {
                 let msg = format!(
@@ -343,6 +364,76 @@ impl AppState {
                             self.merge_worldlines_manager(manager);
                             self.apply_discard_worldline_result(&cmp_id, result);
                         }
+                        WorldlineBgOutcome::CompareAb {
+                            manager,
+                            cmp_id,
+                            result,
+                        } => {
+                            self.merge_worldlines_manager(manager);
+                            match result {
+                                Ok(files) => {
+                                    self.worldlines_ui.ab_diff = Some((cmp_id, files));
+                                    self.worldlines_ui.active_tab = Some(WorldlinesTab::Compare);
+                                }
+                                Err(err) => self.push_toast(
+                                    ToastTone::Error,
+                                    format!("Compare A ⇄ B failed: {err}"),
+                                ),
+                            }
+                        }
+                        WorldlineBgOutcome::ExportPatch {
+                            manager,
+                            cmp_id,
+                            label,
+                            result,
+                        } => {
+                            self.merge_worldlines_manager(manager);
+                            match result {
+                                Ok(patch) => {
+                                    let title = format!("{cmp_id} · Candidate {}", label.as_str());
+                                    let body = if patch.trim().is_empty() {
+                                        "(no changes relative to fork base)".to_string()
+                                    } else {
+                                        patch
+                                    };
+                                    self.worldlines_ui.patch_preview = Some((title, body));
+                                    self.worldlines_ui.active_tab = Some(WorldlinesTab::Compare);
+                                }
+                                Err(err) => self.push_toast(
+                                    ToastTone::Error,
+                                    format!("Export patch failed: {err}"),
+                                ),
+                            }
+                        }
+                        WorldlineBgOutcome::ExportBundle {
+                            manager,
+                            label,
+                            result,
+                        } => {
+                            self.merge_worldlines_manager(manager);
+                            match result {
+                                Ok(dir) => {
+                                    let msg = format!(
+                                        "Exported Candidate {} bundle to {}",
+                                        label.as_str(),
+                                        dir.display()
+                                    );
+                                    self.push_success_toast(msg);
+                                }
+                                Err(err) => self.push_toast(
+                                    ToastTone::Error,
+                                    format!("Bundle export failed: {err}"),
+                                ),
+                            }
+                        }
+                        WorldlineBgOutcome::SuggestCommit {
+                            manager,
+                            title,
+                            files,
+                        } => {
+                            self.merge_worldlines_manager(manager);
+                            self.open_commit_modal_for_files(title, files);
+                        }
                     }
                     changed = true;
                 }
@@ -365,13 +456,13 @@ impl AppState {
         }
         if let Some(rx) = &self.worldlines_ui.bg_evidence_rx {
             match rx.try_recv() {
-                Ok(res) => {
+                Ok((bg_mgr, res)) => {
                     self.worldlines_ui.bg_evidence_rx = None;
                     self.worldlines_ui.evaluating_cmp = None;
+                    self.merge_worldlines_manager(bg_mgr);
                     match res {
                         Ok(verdict) => {
                             let cid = verdict.comparison_id.clone();
-                            let _ = self.worldlines.refresh_comparison(&cid);
                             self.worldlines_ui
                                 .evidence_by_cmp
                                 .insert(cid.clone(), verdict);

@@ -23,15 +23,17 @@ use crate::state::{CursorPrefixCacheKey, TerminalManager, TerminalTabKind};
 use crate::theme::terminal_theme;
 
 thread_local! {
-    static ROW_MEMO_KEYS: RefCell<Vec<Rc<str>>> = const { RefCell::new(Vec::new()) };
+    static ROW_MEMO_KEYS: RefCell<std::collections::HashMap<String, Vec<Rc<str>>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
-fn row_memo_key(row_idx: usize) -> Rc<str> {
+fn row_memo_key(key_prefix: &str, row_idx: usize) -> Rc<str> {
     ROW_MEMO_KEYS.with(|cache| {
-        let mut keys = cache.borrow_mut();
+        let mut map = cache.borrow_mut();
+        let keys = map.entry(key_prefix.to_string()).or_default();
         while keys.len() <= row_idx {
             let idx = keys.len();
-            keys.push(Rc::from(format!("term-row-{idx}")));
+            keys.push(Rc::from(format!("{key_prefix}term-row-{idx}")));
         }
         Rc::clone(&keys[row_idx])
     })
@@ -754,6 +756,7 @@ pub fn terminal_pane_with_prefix<S: 'static>(
         let mut h = DefaultHasher::new();
         font_size.hash(&mut h);
         mgr.font_family.hash(&mut h);
+        rune::text::font_epoch().hash(&mut h);
         std::mem::discriminant(&term_theme.theme_id).hash(&mut h);
         term_theme.is_core_agent.hash(&mut h);
         line_h.to_bits().hash(&mut h);
@@ -768,7 +771,7 @@ pub fn terminal_pane_with_prefix<S: 'static>(
 
     let mut rows_col = col().w_full().px(12.0).py(10.0).gap(0.0);
     for (row_idx, line) in snap.lines.iter().enumerate() {
-        let row_key = row_memo_key(row_idx);
+        let row_key = row_memo_key(key_prefix, row_idx);
         let row_ver = (style_hash, line.content_hash);
         let row_el = rune::memo(row_key, row_ver, || {
             let mut t = text(Rc::clone(&line.text))
@@ -1445,5 +1448,15 @@ mod tests {
             thumb[1] >= track[1] - 0.5 && thumb[1] + thumb[3] <= track[1] + track[3] + 0.5,
             "scrollbar thumb {thumb:?} overflowed track {track:?}"
         );
+    }
+
+    #[test]
+    fn row_memo_keys_are_partitioned_by_prefix_and_reused() {
+        let agent0 = row_memo_key("", 0);
+        let shell0 = row_memo_key("shell-", 0);
+        assert_ne!(agent0.as_ref(), shell0.as_ref());
+        let shell2a = row_memo_key("shell-", 2);
+        let shell2b = row_memo_key("shell-", 2);
+        assert!(Rc::ptr_eq(&shell2a, &shell2b));
     }
 }

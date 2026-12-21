@@ -576,6 +576,9 @@ pub struct EmergencyOverflowTarget {
     pub chars: usize,
 }
 
+const MIN_EMERGENCY_STUB_CHARS: usize = 256;
+const IMAGE_BLOCK_EQUIV_CHARS: usize = 4_000;
+
 /// Sanctioned mid-turn exception (P3): pick largest unstubbed block in the failing tail turn.
 pub fn plan_emergency_overflow_stub(messages: &[ReplayMessage]) -> Option<EmergencyOverflowTarget> {
     let mut best: Option<EmergencyOverflowTarget> = None;
@@ -592,11 +595,27 @@ pub fn plan_emergency_overflow_stub(messages: &[ReplayMessage]) -> Option<Emerge
             if ty != "tool_result" || stubbed {
                 continue;
             }
-            let chars = block
-                .get("content")
-                .and_then(Value::as_str)
-                .map(|s| s.chars().count())
-                .unwrap_or(0);
+            let chars = match block.get("content") {
+                Some(Value::String(s)) => s.chars().count(),
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .map(|part| {
+                        let text_len = part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map_or(0, |s| s.chars().count());
+                        let is_image = matches!(
+                            part.get("type").and_then(Value::as_str),
+                            Some("image" | "image_url" | "input_image")
+                        );
+                        text_len + if is_image { IMAGE_BLOCK_EQUIV_CHARS } else { 0 }
+                    })
+                    .sum(),
+                _ => 0,
+            };
+            if chars < MIN_EMERGENCY_STUB_CHARS {
+                continue;
+            }
             if best.as_ref().is_none_or(|b| chars > b.chars) {
                 best = Some(EmergencyOverflowTarget {
                     sseq: msg.sseq,
@@ -607,4 +626,47 @@ pub fn plan_emergency_overflow_stub(messages: &[ReplayMessage]) -> Option<Emerge
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::MessageRole;
+
+    #[test]
+    fn emergency_overflow_stub_enforces_min_threshold_and_scores_images() {
+        let tiny = vec![ReplayMessage {
+            sseq: 1,
+            role: MessageRole::User,
+            content: ReplayContent::Blocks(vec![serde_json::json!({
+                "type": "tool_result",
+                "content": "short output"
+            })]),
+            tokens: None,
+        }];
+        assert!(plan_emergency_overflow_stub(&tiny).is_none());
+
+        let multimodal = vec![ReplayMessage {
+            sseq: 2,
+            role: MessageRole::User,
+            content: ReplayContent::Blocks(vec![
+                serde_json::json!({
+                    "type": "tool_result",
+                    "content": "x".repeat(500)
+                }),
+                serde_json::json!({
+                    "type": "tool_result",
+                    "content": [
+                        { "type": "text", "text": "screenshot" },
+                        { "type": "image", "source": { "type": "base64", "data": "AAAA" } }
+                    ]
+                }),
+            ]),
+            tokens: None,
+        }];
+        let target = plan_emergency_overflow_stub(&multimodal).expect("expected image block");
+        assert_eq!(target.sseq, 2);
+        assert_eq!(target.block_index, 1);
+        assert!(target.chars >= IMAGE_BLOCK_EQUIV_CHARS);
+    }
 }

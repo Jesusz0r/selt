@@ -22,7 +22,7 @@ impl TuiApp {
 
     pub fn collapse_streaming_thinking(&mut self) {
         let mut collapsed = false;
-        for entry in &mut self.entries {
+        for (idx, entry) in self.entries.iter_mut().enumerate() {
             if let TranscriptEntry::Thinking {
                 expanded,
                 manual_override,
@@ -34,11 +34,13 @@ impl TuiApp {
                 *streaming = false;
                 if !*manual_override && *expanded {
                     *expanded = false;
+                    self.render_cache.borrow_mut().invalidate_entry(idx);
                     collapsed = true;
                 }
             }
         }
         if collapsed {
+            self.render_cache.borrow_mut().invalidate_entry(target_idx);
             self.transcript_selection = None;
             if !self.follow.get() {
                 let mut vp = self.transcript_viewport.get();
@@ -96,6 +98,7 @@ impl TuiApp {
             }
             _ => return false,
         };
+        self.render_cache.borrow_mut().invalidate_entry(target_idx);
         self.transcript_selection = None;
 
         if vp.width > 0 && vp.height > 0 {

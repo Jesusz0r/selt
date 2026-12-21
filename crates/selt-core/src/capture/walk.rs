@@ -343,17 +343,27 @@ pub(crate) fn tree_lookup(
     rel: &str,
     leaf_kind: TreeLookupKind,
 ) -> Result<Option<FlatEntry>, String> {
+    let odb = repo
+        .odb()
+        .map_err(|error| format!("open Git object database failed: {error}"))?;
+    tree_lookup_with_odb(repo, &odb, tree_oid, rel, leaf_kind)
+}
+
+pub(crate) fn tree_lookup_with_odb(
+    repo: &Repository,
+    odb: &git2::Odb<'_>,
+    tree_oid: Oid,
+    rel: &str,
+    leaf_kind: TreeLookupKind,
+) -> Result<Option<FlatEntry>, String> {
     if !is_safe_relative(rel) || has_git_segment(rel) {
         return Err("Git tree lookup path is unsafe".to_string());
     }
     if rel.len() > PROMOTION_PATH_MAX_BYTES {
         return Err("Git tree lookup path exceeds its bounded path budget".to_string());
     }
-    let odb = repo
-        .odb()
-        .map_err(|error| format!("open Git object database failed: {error}"))?;
     let mut budget = GitTreeBudget::new();
-    let mut current = git_tree_object_bounded_with_odb(repo, &odb, tree_oid, &mut budget)?;
+    let mut current = git_tree_object_bounded_with_odb(repo, odb, tree_oid, &mut budget)?;
     let mut parts = rel.split('/').peekable();
     let mut depth = 0usize;
     while let Some(part) = parts.next() {
@@ -407,7 +417,7 @@ pub(crate) fn tree_lookup(
         if found.2 != Some(git2::ObjectType::Tree) || found.1 != 0o040000 {
             return Ok(None);
         }
-        current = git_tree_object_bounded_with_odb(repo, &odb, found.0, &mut budget)?;
+        current = git_tree_object_bounded_with_odb(repo, odb, found.0, &mut budget)?;
     }
     Ok(None)
 }

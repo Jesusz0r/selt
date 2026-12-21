@@ -117,6 +117,8 @@ pub struct GitReviewEntry {
     pub rel_path: String,
     pub status: ReviewFileStatus,
     pub head_text: Option<String>,
+    pub disk_text: Option<String>,
+    pub disk_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,10 +160,19 @@ pub fn scan_git_review_status(root: &Path) -> GitReviewSnapshot {
                         .get("headText")
                         .and_then(|v| v.as_str())
                         .map(ToString::to_string);
+                    let disk_text = item
+                        .get("diskText")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string);
+                    let disk_sha256 = Some(content_sha256_hex(
+                        disk_text.as_deref().unwrap_or("").as_bytes(),
+                    ));
                     Some(GitReviewEntry {
                         rel_path,
                         status,
                         head_text,
+                        disk_text,
+                        disk_sha256,
                     })
                 })
                 .collect()
@@ -618,27 +629,43 @@ impl TimelineReviewStore {
                 continue;
             }
             dirty_paths.insert(entry.rel_path.clone());
-            let full = project_root.join(&entry.rel_path);
-            let bytes = fs::read(&full).ok();
-            let disk_sha = content_sha256_hex(bytes.as_deref().unwrap_or(b""));
-            if rv
-                .accepted_hashes
-                .get(&entry.rel_path)
-                .is_some_and(|accepted| accepted == &disk_sha)
-            {
-                if rv.modified.remove(&entry.rel_path).is_some() {
-                    changed = true;
+            let (disk_sha, disk_text) = if let Some(precomputed_sha) = &entry.disk_sha256 {
+                if rv
+                    .accepted_hashes
+                    .get(&entry.rel_path)
+                    .is_some_and(|accepted| accepted == precomputed_sha)
+                {
+                    if rv.modified.remove(&entry.rel_path).is_some() {
+                        changed = true;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            rv.accepted_hashes.remove(&entry.rel_path);
-            let disk_text = match bytes {
-                Some(b) => match String::from_utf8(b) {
-                    Ok(s) => Some(s),
-                    Err(_) => continue,
-                },
-                None => None,
+                (precomputed_sha.clone(), entry.disk_text.clone())
+            } else {
+                let full = project_root.join(&entry.rel_path);
+                let bytes = fs::read(&full).ok();
+                let sha = content_sha256_hex(bytes.as_deref().unwrap_or(b""));
+                if rv
+                    .accepted_hashes
+                    .get(&entry.rel_path)
+                    .is_some_and(|accepted| accepted == &sha)
+                {
+                    if rv.modified.remove(&entry.rel_path).is_some() {
+                        changed = true;
+                    }
+                    continue;
+                }
+                let text = match bytes {
+                    Some(b) => match String::from_utf8(b) {
+                        Ok(s) => Some(s),
+                        Err(_) => continue,
+                    },
+                    None => None,
+                };
+                (sha, text)
             };
+            let _ = disk_sha;
+            rv.accepted_hashes.remove(&entry.rel_path);
             let git_baseline = BaselineState::from_option(entry.head_text.clone());
             let baseline = match rv.baselines.get(&entry.rel_path) {
                 Some(existing) if existing.is_known() => existing.clone(),

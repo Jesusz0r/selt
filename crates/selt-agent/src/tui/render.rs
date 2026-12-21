@@ -8,8 +8,6 @@
 //! 5. Real underline hardware cursor placed inside composer (`\x1b[4 q\x1b[<row>;<col>H\x1b[?25h`).
 
 use std::borrow::Cow;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash as _, Hasher as _};
 
 use crate::tui::composer::wrap_composer_with_cursor;
 use crate::tui::selection::{
@@ -48,9 +46,10 @@ const MAX_COMPOSER_ROWS: usize = 6;
 struct EntryCacheKey {
     kind: u8,
     entry_id: u64,
-    text_len: usize,
-    hash_a: u64,
-    hash_b: u64,
+    ptr_a: usize,
+    len_a: usize,
+    ptr_b: usize,
+    len_b: usize,
     flag_a: bool,
     flag_b: bool,
     leading_gap: bool,
@@ -58,6 +57,7 @@ struct EntryCacheKey {
 
 struct CachedEntryLines {
     key: EntryCacheKey,
+    dirty: bool,
     lines: Vec<RenderedTranscriptLine>,
 }
 
@@ -71,6 +71,12 @@ pub(crate) struct TranscriptRenderCache {
 }
 
 impl TranscriptRenderCache {
+    pub(crate) fn invalidate_entry(&mut self, idx: usize) {
+        if let Some(entry) = self.entries.get_mut(idx) {
+            entry.dirty = true;
+        }
+    }
+
     pub(crate) fn drain_front(&mut self, count: usize) -> usize {
         let n = count.min(self.entries.len());
         if n > 0 {
@@ -105,11 +111,15 @@ impl TranscriptRenderCache {
             let leading_gap =
                 visible && needs_leading_gap(prev_visible_kind, prev_visible_expanded, kind);
             let key = entry_cache_key(entry, leading_gap);
-            let hit = self.entries.get(idx).is_some_and(|c| c.key == key);
+            let hit = self
+                .entries
+                .get(idx)
+                .is_some_and(|c| !c.dirty && c.key == key);
             if !hit {
                 let rendered = render_single_entry(entry, width, thinking_visible, leading_gap);
                 let item = CachedEntryLines {
                     key,
+                    dirty: false,
                     lines: rendered,
                 };
                 if idx < self.entries.len() {
@@ -179,25 +189,6 @@ impl TranscriptRenderCache {
     }
 }
 
-fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-/// Full-content dual 64-bit hash so `TranscriptRenderCache` keys never collide on
-/// identical head/mid/tail slices or across `cap_transcript()` shifts.
-fn full_str_hashes(s: &str) -> (u64, u64) {
-    let bytes = s.as_bytes();
-    let mut h1 = DefaultHasher::new();
-    bytes.len().hash(&mut h1);
-    bytes.hash(&mut h1);
-    let h2 = fnv1a_update(0xcbf29ce484222325, bytes);
-    (h1.finish(), h2)
-}
-
 fn entry_kind_code(entry: &TranscriptEntry) -> u8 {
     match entry {
         TranscriptEntry::User { .. } => 0,
@@ -241,37 +232,33 @@ fn needs_leading_gap(prev_kind: Option<u8>, prev_expanded: bool, curr_kind: u8) 
 
 fn entry_cache_key(entry: &TranscriptEntry, leading_gap: bool) -> EntryCacheKey {
     match entry {
-        TranscriptEntry::User { text } => {
-            let (hash_a, hash_b) = full_str_hashes(text);
-            EntryCacheKey {
-                kind: 0,
-                entry_id: 0,
-                text_len: text.len(),
-                hash_a,
-                hash_b,
-                flag_a: false,
-                flag_b: false,
-                leading_gap,
-            }
-        }
+        TranscriptEntry::User { text } => EntryCacheKey {
+            kind: 0,
+            entry_id: 0,
+            ptr_a: text.as_ptr() as usize,
+            len_a: text.len(),
+            ptr_b: 0,
+            len_b: 0,
+            flag_a: false,
+            flag_b: false,
+            leading_gap,
+        },
         TranscriptEntry::Thinking {
             entry_id,
             text,
             expanded,
             ..
-        } => {
-            let (hash_a, hash_b) = full_str_hashes(text);
-            EntryCacheKey {
-                kind: 1,
-                entry_id: *entry_id,
-                text_len: text.len(),
-                hash_a,
-                hash_b,
-                flag_a: *expanded,
-                flag_b: false,
-                leading_gap,
-            }
-        }
+        } => EntryCacheKey {
+            kind: 1,
+            entry_id: *entry_id,
+            ptr_a: text.as_ptr() as usize,
+            len_a: text.len(),
+            ptr_b: 0,
+            len_b: 0,
+            flag_a: *expanded,
+            flag_b: false,
+            leading_gap,
+        },
         TranscriptEntry::Tool {
             entry_id,
             name,
@@ -280,86 +267,58 @@ fn entry_cache_key(entry: &TranscriptEntry, leading_gap: bool) -> EntryCacheKey 
             ok,
             expanded,
             ..
-        } => {
-            let mut h1 = DefaultHasher::new();
-            name.hash(&mut h1);
-            path.hash(&mut h1);
-            output.hash(&mut h1);
-            let mut h2 = 0xcbf29ce484222325u64;
-            h2 = fnv1a_update(h2, &(name.len() as u64).to_le_bytes());
-            h2 = fnv1a_update(h2, name.as_bytes());
-            if let Some(p) = path {
-                h2 = fnv1a_update(h2, &[1]);
-                h2 = fnv1a_update(h2, &(p.len() as u64).to_le_bytes());
-                h2 = fnv1a_update(h2, p.as_bytes());
-            } else {
-                h2 = fnv1a_update(h2, &[0]);
-            }
-            h2 = fnv1a_update(h2, &(output.len() as u64).to_le_bytes());
-            h2 = fnv1a_update(h2, output.as_bytes());
-            EntryCacheKey {
-                kind: 2,
-                entry_id: *entry_id,
-                text_len: output.len(),
-                hash_a: h1.finish(),
-                hash_b: h2,
-                flag_a: *expanded,
-                flag_b: *ok,
-                leading_gap,
-            }
-        }
+        } => EntryCacheKey {
+            kind: 2,
+            entry_id: *entry_id,
+            ptr_a: output.as_ptr() as usize,
+            len_a: output.len(),
+            ptr_b: path
+                .as_ref()
+                .map_or(name.as_ptr() as usize, |p| p.as_ptr() as usize),
+            len_b: name.len() ^ path.as_ref().map_or(0, |p| p.len().rotate_left(16)),
+            flag_a: *expanded,
+            flag_b: *ok,
+            leading_gap,
+        },
         TranscriptEntry::SessionMessage {
             entry_id,
             direction,
             header,
             body,
             expanded,
-        } => {
-            let mut h1 = DefaultHasher::new();
-            header.hash(&mut h1);
-            body.hash(&mut h1);
-            let mut h2 = 0xcbf29ce484222325u64;
-            h2 = fnv1a_update(h2, &(header.len() as u64).to_le_bytes());
-            h2 = fnv1a_update(h2, header.as_bytes());
-            h2 = fnv1a_update(h2, &(body.len() as u64).to_le_bytes());
-            h2 = fnv1a_update(h2, body.as_bytes());
-            EntryCacheKey {
-                kind: 5,
-                entry_id: *entry_id,
-                text_len: body.len(),
-                hash_a: h1.finish(),
-                hash_b: h2,
-                flag_a: *expanded,
-                flag_b: matches!(direction, SessionMessageDirection::Outgoing),
-                leading_gap,
-            }
-        }
-        TranscriptEntry::Assistant { text } => {
-            let (hash_a, hash_b) = full_str_hashes(text);
-            EntryCacheKey {
-                kind: 3,
-                entry_id: 0,
-                text_len: text.len(),
-                hash_a,
-                hash_b,
-                flag_a: false,
-                flag_b: false,
-                leading_gap,
-            }
-        }
-        TranscriptEntry::System { text, is_error } => {
-            let (hash_a, hash_b) = full_str_hashes(text);
-            EntryCacheKey {
-                kind: 4,
-                entry_id: 0,
-                text_len: text.len(),
-                hash_a,
-                hash_b,
-                flag_a: *is_error,
-                flag_b: false,
-                leading_gap,
-            }
-        }
+        } => EntryCacheKey {
+            kind: 5,
+            entry_id: *entry_id,
+            ptr_a: body.as_ptr() as usize,
+            len_a: body.len(),
+            ptr_b: header.as_ptr() as usize,
+            len_b: header.len(),
+            flag_a: *expanded,
+            flag_b: matches!(direction, SessionMessageDirection::Outgoing),
+            leading_gap,
+        },
+        TranscriptEntry::Assistant { text } => EntryCacheKey {
+            kind: 3,
+            entry_id: 0,
+            ptr_a: text.as_ptr() as usize,
+            len_a: text.len(),
+            ptr_b: 0,
+            len_b: 0,
+            flag_a: false,
+            flag_b: false,
+            leading_gap,
+        },
+        TranscriptEntry::System { text, is_error } => EntryCacheKey {
+            kind: 4,
+            entry_id: 0,
+            ptr_a: text.as_ptr() as usize,
+            len_a: text.len(),
+            ptr_b: 0,
+            len_b: 0,
+            flag_a: *is_error,
+            flag_b: false,
+            leading_gap,
+        },
     }
 }
 

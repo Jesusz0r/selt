@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -133,10 +133,12 @@ pub struct SidecarEvent {
 #[derive(Default)]
 struct TailCursor {
     generation: u64,
+    path: PathBuf,
     offset: u64,
     partial: Vec<u8>,
     dropping_oversized_line: bool,
     file: Option<File>,
+    last_stat_check: Option<Instant>,
     #[cfg(unix)]
     file_id: Option<(u64, u64)>,
 }
@@ -147,6 +149,7 @@ impl TailCursor {
         self.partial.clear();
         self.dropping_oversized_line = false;
         self.file = None;
+        self.last_stat_check = None;
         #[cfg(unix)]
         {
             self.file_id = None;
@@ -157,6 +160,7 @@ impl TailCursor {
 pub struct SidecarTailer {
     events_dir: Option<PathBuf>,
     cursors: BTreeMap<String, TailCursor>,
+    read_buf: Vec<u8>,
 }
 
 impl SidecarTailer {
@@ -164,6 +168,7 @@ impl SidecarTailer {
         Self {
             events_dir,
             cursors: BTreeMap::new(),
+            read_buf: vec![0u8; 64 * 1024],
         }
     }
 
@@ -236,14 +241,21 @@ impl SidecarTailer {
     }
 
     pub fn register_terminal(&mut self, terminal_id: &str, generation: u64) {
+        let path = self
+            .events_dir
+            .as_ref()
+            .map(|d| d.join(format!("{terminal_id}.jsonl")))
+            .unwrap_or_default();
         self.cursors.insert(
             terminal_id.to_string(),
             TailCursor {
                 generation,
+                path,
                 offset: 0,
                 partial: Vec::new(),
                 dropping_oversized_line: false,
                 file: None,
+                last_stat_check: None,
                 #[cfg(unix)]
                 file_id: None,
             },
@@ -255,18 +267,22 @@ impl SidecarTailer {
     }
 
     pub fn poll(&mut self) -> Vec<SidecarEvent> {
-        let Some(dir) = &self.events_dir else {
+        let SidecarTailer {
+            events_dir,
+            cursors,
+            read_buf,
+        } = self;
+        if events_dir.is_none() {
             return Vec::new();
-        };
+        }
 
         let mut events = Vec::new();
-        let mut read_buf = vec![0u8; 64 * 1024];
-        for (terminal_id, cursor) in &mut self.cursors {
-            let path = dir.join(format!("{terminal_id}.jsonl"));
+        for (terminal_id, cursor) in cursors.iter_mut() {
+            let path = &cursor.path;
 
             // Open lazily if we don't currently hold an active handle.
             if cursor.file.is_none() {
-                let Ok(mut file) = File::open(&path) else {
+                let Ok(mut file) = File::open(path) else {
                     continue;
                 };
                 #[cfg(unix)]
@@ -320,15 +336,26 @@ impl SidecarTailer {
                 }
             }
 
-            // Only check stat/inode rotation or truncation when at EOF (zero extra syscalls while streaming).
+            if saw_data {
+                cursor.last_stat_check = None;
+            }
+
+            // Throttle stat/inode rotation or truncation checks when idle at EOF.
             if !saw_data && !needs_reopen {
+                let should_stat = cursor
+                    .last_stat_check
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+                if !should_stat {
+                    continue;
+                }
+                cursor.last_stat_check = Some(Instant::now());
                 let truncated = cursor
                     .file
                     .as_ref()
                     .and_then(|f| f.metadata().ok())
                     .is_some_and(|m| m.len() < cursor.offset);
                 #[cfg(unix)]
-                let rotated = match fs::metadata(&path) {
+                let rotated = match fs::metadata(path) {
                     Ok(path_meta) => cursor.file_id != Some((path_meta.dev(), path_meta.ino())),
                     Err(_) => true,
                 };
@@ -336,13 +363,14 @@ impl SidecarTailer {
                 let rotated = !path.exists();
 
                 if truncated || rotated {
+                    let reopen_path = cursor.path.clone();
                     cursor.reset_stream();
-                    if let Ok(mut file) = File::open(&path) {
+                    if let Ok(mut file) = File::open(&reopen_path) {
                         #[cfg(unix)]
                         {
                             cursor.file_id = file.metadata().ok().map(|m| (m.dev(), m.ino()));
                         }
-                        if let Ok(n) = file.read(&mut read_buf)
+                        if let Ok(n) = file.read(read_buf)
                             && n > 0
                         {
                             cursor.offset += n as u64;
@@ -360,6 +388,7 @@ impl SidecarTailer {
                 }
             } else if needs_reopen {
                 cursor.file = None;
+                cursor.last_stat_check = None;
                 #[cfg(unix)]
                 {
                     cursor.file_id = None;

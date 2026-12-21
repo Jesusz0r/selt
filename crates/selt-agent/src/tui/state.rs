@@ -468,6 +468,8 @@ impl TuiApp {
                 }) = self.entries.last_mut()
                 {
                     text.push_str(delta);
+                    let last_idx = self.entries.len() - 1;
+                    self.render_cache.borrow_mut().invalidate_entry(last_idx);
                 } else {
                     let entry_id = self.alloc_entry_id();
                     self.entries.push(TranscriptEntry::Thinking {
@@ -486,6 +488,8 @@ impl TuiApp {
                 self.collapse_streaming_thinking();
                 if let Some(TranscriptEntry::Assistant { text }) = self.entries.last_mut() {
                     text.push_str(delta);
+                    let last_idx = self.entries.len() - 1;
+                    self.render_cache.borrow_mut().invalidate_entry(last_idx);
                 } else {
                     self.entries.push(TranscriptEntry::Assistant {
                         text: delta.clone(),
@@ -544,6 +548,7 @@ impl TuiApp {
                 {
                     *e_ok = *ok;
                     *output = formatted;
+                    self.render_cache.borrow_mut().invalidate_entry(i);
                 }
             }
             EngineEvent::SessionMessageSent {
@@ -582,6 +587,7 @@ impl TuiApp {
                         body: body.clone(),
                         expanded: false,
                     };
+                    self.render_cache.borrow_mut().invalidate_entry(i);
                 } else {
                     let entry_id = self.alloc_entry_id();
                     self.entries.push(TranscriptEntry::SessionMessage {

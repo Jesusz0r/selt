@@ -94,21 +94,28 @@ pub(crate) fn looks_like_inline_dollar_math(inner: &str) -> bool {
     inner.len() == 1 && bytes[0].is_ascii_alphabetic()
 }
 
+const MAX_MATH_DEPTH: usize = 32;
+
 /// Convert a LaTeX math body (outer delimiters already stripped) into clean,
 /// readable Unicode text. Multi-line output uses `\n`.
 pub(crate) fn format_latex_math(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
-    let mut parser = MathParser {
-        chars: &chars,
-        i: 0,
-    };
-    let rendered = parser.parse_until(None);
+    let rendered = format_slice(&chars, 0);
     normalize_math_lines(&rendered)
+}
+
+fn format_slice(chars: &[char], depth: usize) -> String {
+    if depth >= MAX_MATH_DEPTH {
+        return chars.iter().collect();
+    }
+    let mut parser = MathParser { chars, i: 0, depth };
+    parser.parse_until(None)
 }
 
 struct MathParser<'a> {
     chars: &'a [char],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> MathParser<'a> {
@@ -142,22 +149,28 @@ impl<'a> MathParser<'a> {
                 }
                 '{' => {
                     self.i += 1;
-                    let inner = self.parse_until(Some('}'));
-                    out.push_str(&inner);
+                    if self.depth >= MAX_MATH_DEPTH {
+                        out.push('{');
+                    } else {
+                        self.depth += 1;
+                        let inner = self.parse_until(Some('}'));
+                        self.depth -= 1;
+                        out.push_str(&inner);
+                    }
                 }
                 '}' => {
                     self.i += 1;
                 }
                 '^' => {
                     self.i += 1;
-                    let arg = self.read_arg_raw();
-                    let formatted = format_latex_math(&arg).replace('\n', " ");
+                    let arg = self.read_arg_slice();
+                    let formatted = format_slice(arg, self.depth + 1).replace('\n', " ");
                     out.push_str(&format_superscript(&formatted));
                 }
                 '_' => {
                     self.i += 1;
-                    let arg = self.read_arg_raw();
-                    let formatted = format_latex_math(&arg).replace('\n', " ");
+                    let arg = self.read_arg_slice();
+                    let formatted = format_slice(arg, self.depth + 1).replace('\n', " ");
                     out.push_str(&format_subscript(&formatted));
                 }
                 '&' => {
@@ -195,7 +208,7 @@ impl<'a> MathParser<'a> {
                     // Optional vertical spacing `\\[4pt]`
                     self.skip_spaces();
                     if self.peek() == Some('[') {
-                        let _ = self.read_bracket_raw();
+                        let _ = self.read_bracket_slice();
                     }
                     out.push('\n');
                 }
@@ -219,7 +232,7 @@ impl<'a> MathParser<'a> {
             "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" | "limits"
             | "nolimits" | "notag" | "nonumber" => {}
             "begin" | "end" => {
-                let _env = self.read_arg_raw();
+                let _env = self.read_arg_slice();
                 push_newline_if_needed(out);
             }
             "left" | "right" | "middle" | "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr"
@@ -230,26 +243,34 @@ impl<'a> MathParser<'a> {
                 }
             }
             "frac" | "dfrac" | "tfrac" | "cfrac" => {
-                let num_raw = self.read_arg_raw();
-                let den_raw = self.read_arg_raw();
-                let num = format_latex_math(&num_raw).replace('\n', " ");
-                let den = format_latex_math(&den_raw).replace('\n', " ");
-                if is_tiny_atom(&num) && is_tiny_atom(&den) {
+                let num_raw = self.read_arg_slice();
+                let den_raw = self.read_arg_slice();
+                let num = format_slice(num_raw, self.depth + 1).replace('\n', " ");
+                let den = format_slice(den_raw, self.depth + 1).replace('\n', " ");
+                let num = num.trim();
+                let den = den.trim();
+                if is_tiny_atom(num) && is_tiny_atom(den) {
                     out.push_str(&format!("{num}/{den}"));
                 } else {
-                    let n = wrap_if_compound(&num);
-                    let d = wrap_if_compound(&den);
+                    let n = wrap_if_compound(num);
+                    let d = wrap_if_compound(den);
                     out.push_str(&format!("{n} / {d}"));
                 }
             }
             "sqrt" => {
                 self.skip_spaces();
                 let index = if self.peek() == Some('[') {
-                    Some(format_latex_math(&self.read_bracket_raw()).replace('\n', " "))
+                    Some(
+                        format_slice(self.read_bracket_slice(), self.depth + 1)
+                            .replace('\n', " ")
+                            .trim()
+                            .to_string(),
+                    )
                 } else {
                     None
                 };
-                let body = format_latex_math(&self.read_arg_raw()).replace('\n', " ");
+                let body = format_slice(self.read_arg_slice(), self.depth + 1).replace('\n', " ");
+                let body = body.trim();
                 if let Some(idx) = index {
                     if let Some(sup) = try_to_superscript(&idx) {
                         out.push_str(&sup);
@@ -257,24 +278,28 @@ impl<'a> MathParser<'a> {
                         out.push_str(&idx);
                     }
                     out.push_str(&format!("√({body})"));
-                } else if is_tiny_atom(&body) {
+                } else if is_tiny_atom(body) {
                     out.push_str(&format!("√{body}"));
                 } else {
                     out.push_str(&format!("√({body})"));
                 }
             }
             "text" | "textrm" | "textbf" | "textit" | "textsf" | "texttt" | "mbox" | "hbox" => {
-                let inner = self.read_arg_raw();
-                out.push_str(&unescape_text_arg(&inner));
+                let inner = self.read_arg_slice();
+                out.push_str(&unescape_text_arg_slice(inner));
             }
             "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathtt" | "mathcal" | "mathbb"
             | "mathfrak" | "operatorname" => {
-                let inner = self.read_arg_raw();
-                out.push_str(&format_latex_math(&inner).replace('\n', " "));
+                let inner = self.read_arg_slice();
+                out.push_str(
+                    format_slice(inner, self.depth + 1)
+                        .replace('\n', " ")
+                        .trim(),
+                );
             }
             "boxed" => {
-                let inner = format_latex_math(&self.read_arg_raw()).replace('\n', " ");
-                out.push_str(&format!("[{inner}]"));
+                let inner = format_slice(self.read_arg_slice(), self.depth + 1).replace('\n', " ");
+                out.push_str(&format!("[{}]", inner.trim()));
             }
             _ => {
                 if let Some(sym) = latex_symbol(&cmd) {
@@ -289,21 +314,19 @@ impl<'a> MathParser<'a> {
         }
     }
 
-    fn read_arg_raw(&mut self) -> String {
+    fn read_arg_slice(&mut self) -> &'a [char] {
         self.skip_spaces();
         let Some(ch) = self.peek() else {
-            return String::new();
+            return &[];
         };
         if ch == '{' {
             self.i += 1;
+            let start = self.i;
+            let mut end = self.chars.len();
             let mut depth = 1usize;
-            let mut out = String::new();
             while let Some(c) = self.next() {
                 if c == '\\' {
-                    out.push(c);
-                    if let Some(escaped) = self.next() {
-                        out.push(escaped);
-                    }
+                    let _ = self.next();
                     continue;
                 }
                 if c == '{' {
@@ -311,50 +334,52 @@ impl<'a> MathParser<'a> {
                 } else if c == '}' {
                     depth -= 1;
                     if depth == 0 {
+                        end = self.i - 1;
                         break;
                     }
                 }
-                out.push(c);
             }
-            return out;
+            return &self.chars[start..end];
         }
         if ch == '\\' {
+            let start = self.i;
             self.i += 1;
-            let mut out = String::from("\\");
             if let Some(next_c) = self.peek() {
                 if next_c.is_ascii_alphabetic() {
                     while matches!(self.peek(), Some(c) if c.is_ascii_alphabetic()) {
-                        out.push(self.next().unwrap());
+                        self.i += 1;
                     }
                 } else {
-                    out.push(self.next().unwrap());
+                    self.i += 1;
                 }
             }
-            return out;
+            return &self.chars[start..self.i];
         }
+        let start = self.i;
         self.i += 1;
-        ch.to_string()
+        &self.chars[start..self.i]
     }
 
-    fn read_bracket_raw(&mut self) -> String {
+    fn read_bracket_slice(&mut self) -> &'a [char] {
         if self.peek() != Some('[') {
-            return String::new();
+            return &[];
         }
         self.i += 1;
+        let start = self.i;
+        let mut end = self.chars.len();
         let mut depth = 1usize;
-        let mut out = String::new();
         while let Some(c) = self.next() {
             if c == '[' {
                 depth += 1;
             } else if c == ']' {
                 depth -= 1;
                 if depth == 0 {
+                    end = self.i - 1;
                     break;
                 }
             }
-            out.push(c);
         }
-        out
+        &self.chars[start..end]
     }
 }
 
@@ -370,18 +395,21 @@ fn push_newline_if_needed(out: &mut String) {
     }
 }
 
-fn unescape_text_arg(raw: &str) -> String {
+fn unescape_text_arg_slice(raw: &[char]) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut i = 0usize;
+    while i < raw.len() {
+        let c = raw[i];
         if c == '\\'
-            && let Some(&next) = chars.peek()
+            && let Some(&next) = raw.get(i + 1)
             && matches!(next, '$' | '%' | '_' | '&' | '#' | '{' | '}' | ' ')
         {
-            out.push(chars.next().unwrap());
+            out.push(next);
+            i += 2;
             continue;
         }
         out.push(c);
+        i += 1;
     }
     out
 }
@@ -816,5 +844,21 @@ mod tests {
         assert_eq!(format_latex_math("x^{}"), "x^");
         assert_eq!(format_latex_math("x_"), "x_");
         assert_eq!(format_latex_math("x_{}"), "x_");
+    }
+
+    #[test]
+    fn deeply_nested_math_terminates_without_overflow() {
+        let braces = format!("{}x{}", "{".repeat(500), "}".repeat(500));
+        let rendered = format_latex_math(&braces);
+        assert!(rendered.contains('x'));
+
+        let mut frac = "x".to_string();
+        for _ in 0..200 {
+            frac = format!(r"\frac{{1}}{{{frac}}}");
+        }
+        let frac_rendered = format_latex_math(&frac);
+        assert!(frac_rendered.contains("1 /") || frac_rendered.contains("1/"));
+        assert_eq!(format_latex_math(r"\frac{a+b}{c}"), "(a+b) / c");
+        assert_eq!(format_latex_math(r"\sqrt[3]{8}"), "³√(8)");
     }
 }

@@ -14,7 +14,7 @@ use crate::util::{
 use crate::{
     GitTreeBudget, PROMOTION_DIRECTORY_MAX_DEPTH, PROMOTION_PATH_MAX_BYTES, READ_BLOB_MAX_BYTES,
     TreeLookupKind, git_blob_bytes_bounded, git_blob_size_bounded, git_tree_entry_path,
-    git_tree_object_bounded, tree_lookup,
+    git_tree_object_bounded, tree_lookup, tree_lookup_with_odb,
 };
 
 pub(crate) fn op_git_head(req: &Value) -> Result<Value, String> {
@@ -202,6 +202,15 @@ pub(crate) fn op_repo_status(req: &Value) -> Result<Value, String> {
     let root = PathBuf::from(s(req, "root")?);
     let repo = open_repo(&root)?;
     let statuses = repo.statuses(None).map_err(|e| e.to_string())?;
+    let odb = if head_tree.is_some() {
+        Some(
+            repo.odb()
+                .map_err(|e| format!("repo-review-status odb failed: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     let mut changes: Vec<Value> = Vec::new();
     for status in statuses.iter() {
         let path = require_utf8_git_path(status.path(), "status")?;
@@ -269,6 +278,15 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
         .unwrap_or(DEFAULT_LIMIT)
         .min(MAX_LIMIT);
 
+    let odb = if head_tree.is_some() {
+        Some(
+            repo.odb()
+                .map_err(|e| format!("repo-review-status odb failed: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     let mut changes: Vec<Value> = Vec::new();
     for status in statuses.iter() {
         if changes.len() >= limit {
@@ -301,8 +319,14 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
 
         let raw_kind = status_flags_to_kind(flags);
 
-        let head_text = if let Some(tree) = head_tree.as_ref() {
-            match tree_lookup(&repo, tree.id(), &repo_rel, TreeLookupKind::RegularFile) {
+        let head_text = if let (Some(tree), Some(odb)) = (head_tree.as_ref(), odb.as_ref()) {
+            match tree_lookup_with_odb(
+                &repo,
+                odb,
+                tree.id(),
+                &repo_rel,
+                TreeLookupKind::RegularFile,
+            ) {
                 Ok(Some((_, oid))) => {
                     let Ok(bytes) = git_blob_bytes_bounded(
                         &repo,
@@ -324,11 +348,11 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
             None
         };
 
-        let kind = if raw_kind == "deleted" {
+        let (kind, disk_text) = if raw_kind == "deleted" {
             if head_text.is_none() {
                 continue;
             }
-            "deleted"
+            ("deleted", None)
         } else {
             let full = root.join(&rel_path);
             if full.is_dir() {
@@ -343,20 +367,22 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
             let Ok(bytes) = fs::read(&full) else {
                 continue;
             };
-            if std::str::from_utf8(&bytes).is_err() {
+            let Ok(text) = String::from_utf8(bytes) else {
                 continue;
-            }
-            if head_text.is_some() {
+            };
+            let k = if head_text.is_some() {
                 "modified"
             } else {
                 "created"
-            }
+            };
+            (k, Some(text))
         };
 
         changes.push(json!({
             "relPath": rel_path,
             "status": kind,
             "headText": head_text,
+            "diskText": disk_text,
         }));
     }
 
@@ -384,6 +410,15 @@ pub(crate) fn op_repo_diff(req: &Value) -> Result<Value, String> {
     let diff = repo
         .diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)
         .map_err(|e| e.to_string())?;
+    let odb = if head_tree.is_some() {
+        Some(
+            repo.odb()
+                .map_err(|e| format!("repo-review-status odb failed: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     let mut changes: Vec<Value> = Vec::new();
     for delta in diff.deltas() {
         use git2::Delta;
@@ -847,7 +882,7 @@ mod tests {
         assert_eq!(unborn["isRepo"], json!(true));
         assert_eq!(
             unborn["changes"],
-            json!([{ "relPath": "unborn.txt", "status": "created", "headText": null }])
+            json!([{ "relPath": "unborn.txt", "status": "created", "headText": null, "diskText": "draft\n" }])
         );
 
         fs::create_dir_all(root.join("src")).unwrap();
@@ -874,9 +909,9 @@ mod tests {
         assert_eq!(
             status["changes"],
             json!([
-                { "relPath": "src/del.rs", "status": "deleted", "headText": "pub fn gone() {}\n" },
-                { "relPath": "src/mod.rs", "status": "modified", "headText": "pub fn v() -> i32 { 1 }\n" },
-                { "relPath": "sub/new.rs", "status": "created", "headText": null },
+                { "relPath": "src/del.rs", "status": "deleted", "headText": "pub fn gone() {}\n", "diskText": null },
+                { "relPath": "src/mod.rs", "status": "modified", "headText": "pub fn v() -> i32 { 1 }\n", "diskText": "pub fn v() -> i32 { 2 }\n" },
+                { "relPath": "sub/new.rs", "status": "created", "headText": null, "diskText": "pub const N: i32 = 7;\n" },
             ])
         );
     }
@@ -938,6 +973,7 @@ mod tests {
                 "relPath": "dir_turned_file",
                 "status": "created",
                 "headText": null,
+                "diskText": "now a file\n",
             })),
             "expected dir_turned_file as created: {changes:?}"
         );
@@ -946,6 +982,7 @@ mod tests {
                 "relPath": "normal.rs",
                 "status": "modified",
                 "headText": "v0\n",
+                "diskText": "v1\n",
             })),
             "expected normal.rs as modified: {changes:?}"
         );
@@ -954,6 +991,7 @@ mod tests {
                 "relPath": "unstaged_readded.rs",
                 "status": "modified",
                 "headText": "head\n",
+                "diskText": "edited\n",
             })),
             "expected unstaged_readded.rs as modified with HEAD text: {changes:?}"
         );

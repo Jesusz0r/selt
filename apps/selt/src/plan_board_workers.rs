@@ -543,21 +543,33 @@ impl AppState {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        let has_active_subagent_source = self.plan_board_ui.subagent_host.active_count() > 0
+            || !self.plan_board_ui.pending_approvals.is_empty()
+            || self.terminals.tabs.iter().any(|t| {
+                self.terminals
+                    .activity
+                    .activity_for(&t.id)
+                    .is_some_and(|a| a.run_active)
+            });
         let poll_approvals = self.plan_board_ui.bg_approvals_rx.is_none()
-            && self
-                .plan_board_ui
-                .last_approval_poll
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+            && match self.plan_board_ui.last_approval_poll {
+                None => true,
+                Some(t) => has_active_subagent_source && t.elapsed() >= Duration::from_millis(250),
+            };
         if poll_approvals {
             self.plan_board_ui.last_approval_poll = Some(Instant::now());
             if let Some(dir) = self.terminals.events_dir().cloned() {
                 if let Some(wake) = self.bg_wake.clone() {
                     let (tx, rx) = mpsc::channel();
+                    let prev = self.plan_board_ui.pending_approvals.clone();
                     self.plan_board_ui.bg_approvals_rx = Some(rx);
                     std::thread::spawn(move || {
                         let next = list_pending_approvals(&dir, None);
+                        let changed = next != prev;
                         let _ = tx.send(next);
-                        wake();
+                        if changed {
+                            wake();
+                        }
                     });
                 } else {
                     let next = list_pending_approvals(&dir, None);

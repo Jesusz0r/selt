@@ -23,7 +23,8 @@ use capture::{
     git_tree_entry_path, git_tree_object_bounded, git_tree_object_bounded_with_odb,
     materialize_state_bound, nested_from_flat, op_apply_state, op_capture, op_capture_incremental,
     op_template, open_store, publish_transaction_ref, resolve_tree, state_entries,
-    sync_exact_transaction_ref, tree_lookup, validate_transaction_ref, write_nested_tree_for_ref,
+    sync_exact_transaction_ref, tree_lookup, tree_lookup_with_odb, validate_transaction_ref,
+    write_nested_tree_for_ref,
 };
 mod copy;
 mod promotion_files;

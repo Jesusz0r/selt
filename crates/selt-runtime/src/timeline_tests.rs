@@ -571,11 +571,15 @@ fn review_scope_shares_project_state_and_reconciles_git_snapshots() {
                 rel_path: "src/shared.rs".into(),
                 status: ReviewFileStatus::Modified,
                 head_text: Some("pub fn v() -> i32 { 1 }\n".into()),
+                disk_text: None,
+                disk_sha256: None,
             },
             GitReviewEntry {
                 rel_path: "src/ext.rs".into(),
                 status: ReviewFileStatus::Modified,
                 head_text: Some("pub const E: i32 = 1;\n".into()),
+                disk_text: None,
+                disk_sha256: None,
             },
         ],
     };
@@ -655,6 +659,8 @@ fn tool_end_without_tool_start_does_not_fabricate_created_and_yields_to_git_head
             rel_path: "tracked.rs".into(),
             status: ReviewFileStatus::Modified,
             head_text: Some("fn v0() {}\n".into()),
+            disk_text: None,
+            disk_sha256: None,
         }],
     };
     assert!(store.reconcile_git_snapshot(&scope, &root, &snap));

@@ -286,7 +286,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
     let agent_home_dir = default_auth_path().and_then(|p| p.parent().map(Path::to_path_buf));
     let permission_rules = selt_agent::tui::load_project_permission_rules(&cwd);
     let mem_cwd = cwd.clone();
-    let mut engine = AgentEngine::new(
+    let mut engine = AgentEngine::new_with_memory(
         AgentConfig {
             provider,
             model,
@@ -313,12 +313,10 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
             cancel: Arc::new(AtomicBool::new(false)),
         },
         client,
-    )
-    .with_preferences_path(selt_agent::prefs::default_preferences_path())
-    .with_memory_config(
         selt_agent::prefs::default_memory_root(),
         selt_agent::prefs::resolve_project_key_for_cwd(&mem_cwd, false),
-    );
+    )
+    .with_preferences_path(selt_agent::prefs::default_preferences_path());
 
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
         let _ = engine.replay_existing();
@@ -668,7 +666,7 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
         protocol_override: Some(protocol),
         ..Default::default()
     };
-    let mut engine = AgentEngine::new(
+    let mut engine = AgentEngine::new_with_memory(
         AgentConfig {
             provider,
             model: task.model.clone(),
@@ -706,12 +704,10 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             cancel,
         },
         client,
-    )
-    .with_preferences_path(selt_agent::prefs::default_preferences_path())
-    .with_memory_config(
         selt_agent::prefs::default_memory_root(),
         selt_agent::prefs::resolve_project_key_for_cwd(Path::new(&task.cwd), false),
-    );
+    )
+    .with_preferences_path(selt_agent::prefs::default_preferences_path());
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
         let _ = engine.replay_existing();
     }

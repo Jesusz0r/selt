@@ -373,7 +373,7 @@ fn build_engine_for_route(
         .map(|lim| lim.clamp(4_096, 32_768))
         .unwrap_or(16_384);
 
-    let mut engine = AgentEngine::new(
+    let mut engine = AgentEngine::new_with_memory(
         AgentConfig {
             provider,
             model,
@@ -411,12 +411,10 @@ fn build_engine_for_route(
             cancel,
         },
         client,
-    )
-    .with_preferences_path(crate::prefs::default_preferences_path())
-    .with_memory_config(
         crate::prefs::default_memory_root(),
         crate::prefs::resolve_project_key_for_cwd(&opts.cwd, false),
-    );
+    )
+    .with_preferences_path(crate::prefs::default_preferences_path());
     engine.steering = steering.clone();
     engine.mid_turn_inbox = mid_turn_inbox.clone();
     engine.set_live_permission_sync(live_permissions.mode, live_permissions.rules_dirty);

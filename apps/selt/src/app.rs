@@ -1017,7 +1017,13 @@ impl AppState {
                 if !affected_roots.contains(&ev.project_root) {
                     affected_roots.push(ev.project_root.clone());
                 }
-                if active.as_ref() == Some(&ev.project_root) {
+                if active.as_ref() == Some(&ev.project_root)
+                    && self
+                        .editor
+                        .tabs
+                        .iter()
+                        .any(|t| !t.read_only && t.rel_path == ev.rel_path)
+                {
                     if let Ok(text) =
                         WorkspaceManager::read_text_file(&ev.project_root, &ev.rel_path)
                     {
@@ -1293,7 +1299,7 @@ impl AppState {
             if mutated || any_settled {
                 self.refresh_git_review_status();
             }
-            if mutated || !sidecar_events.is_empty() {
+            if mutated {
                 self.refresh_review_hunks();
             }
             self.poll_exited_handoff_children();

@@ -315,14 +315,26 @@ pub fn decode_permission_mode(raw: u8) -> AgentPermissionMode {
 
 impl<T: ProviderTransport> AgentEngine<T> {
     pub fn new(config: AgentConfig, transport: T) -> Self {
+        Self::new_with_memory(config, transport, None, None)
+    }
+
+    /// Construct an engine and build frozen Zone 1 exactly once with optional persistent memory roots.
+    pub fn new_with_memory(
+        config: AgentConfig,
+        transport: T,
+        memory_root: Option<PathBuf>,
+        memory_project_key: Option<String>,
+    ) -> Self {
         let frozen = build_frozen_system(&FrontMatterOpts {
             cwd: config.cwd.clone(),
             user_agents_path: config.user_agents_path.clone(),
             user_skill_dir: config.user_skill_dir.clone(),
             date_override: None,
             include_probes: true,
-            memory_root: None,
-            project_key: None,
+            memory_root: memory_root.clone(),
+            project_key: (!config.worldline_candidate)
+                .then(|| memory_project_key.clone())
+                .flatten(),
         });
         let scope = SessionToolScope {
             worldline_candidate: config.worldline_candidate,
@@ -372,8 +384,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
             permission_rules_dirty: None,
             open_preview_tabs: Vec::new(),
             preferences_path: None,
-            memory_root: None,
-            memory_project_key: None,
+            memory_root,
+            memory_project_key,
         }
     }
 
@@ -405,6 +417,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.system_hash = sha256_hex(frozen.system.as_bytes());
         self.system = frozen.system;
         self.allow_paths = frozen.allow_paths;
+        self.skills = frozen.skills;
         self
     }
 
@@ -791,9 +804,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             let mut summary_usage: Option<(u64, u64)> = None;
             let provider = self.config.provider;
             let session_model = self.config.model.clone();
-            let configured_summary_model =
-                crate::prefs::load_app_preferences_from(self.preferences_path.as_deref())
-                    .summary_model;
+            let preferences_path = self.preferences_path.clone();
             let hints = self.config.catalog_hints.clone();
             let sid = self.config.session_id.clone();
             let cancel_ref = &self.config.cancel;
@@ -816,6 +827,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 cwd: Some(&self.config.cwd),
             };
             let mut summarizer = |evicted: &[ReplayMessage], inventory: &FileInventory| {
+                let configured_summary_model =
+                    crate::prefs::load_app_preferences_from(preferences_path.as_deref())
+                        .summary_model;
                 let (text, s_in, s_out, _used_model) = summarize_evicted_with_transport(
                     transport_ref,
                     provider,

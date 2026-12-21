@@ -63,6 +63,27 @@ pub(crate) enum WorldlineBgOutcome {
         cmp_id: String,
         result: Result<(), String>,
     },
+    CompareAb {
+        manager: WorldlineManager,
+        cmp_id: String,
+        result: Result<Vec<WorldlineChangedFile>, String>,
+    },
+    ExportPatch {
+        manager: WorldlineManager,
+        cmp_id: String,
+        label: WorldlineLabel,
+        result: Result<String, String>,
+    },
+    ExportBundle {
+        manager: WorldlineManager,
+        label: WorldlineLabel,
+        result: Result<PathBuf, String>,
+    },
+    SuggestCommit {
+        manager: WorldlineManager,
+        title: String,
+        files: Vec<selt_runtime::commit_message::CommitDiffFile>,
+    },
 }
 
 pub(crate) struct WorldlinesUiState {
@@ -82,7 +103,8 @@ pub(crate) struct WorldlinesUiState {
     pub(crate) busy_op: Option<String>,
     pub(crate) pending_promote_lease: Option<WriteLeaseId>,
     pub(crate) bg_op_rx: Option<mpsc::Receiver<WorldlineBgOutcome>>,
-    pub(crate) bg_evidence_rx: Option<mpsc::Receiver<Result<EvidenceVerdict, String>>>,
+    pub(crate) bg_evidence_rx:
+        Option<mpsc::Receiver<(WorldlineManager, Result<EvidenceVerdict, String>)>>,
     pub(crate) bg_retention_rx: Option<mpsc::Receiver<crate::bg_ops::BgSearchResult>>,
     pub(crate) recovery_notified: bool,
 }
@@ -283,6 +305,27 @@ impl AppState {
     }
 
     pub(crate) fn compare_worldline_ab(&mut self, cmp_id: &str) {
+        if let Some(wake) = self.bg_wake.clone() {
+            if self.worldlines_ui.busy_op.is_some() {
+                return;
+            }
+            let ddir = self.worldlines_data_dir();
+            let cid = cmp_id.to_string();
+            let (tx, rx) = mpsc::channel();
+            self.worldlines_ui.busy_op = Some("Comparing A ⇄ B…".into());
+            self.worldlines_ui.bg_op_rx = Some(rx);
+            std::thread::spawn(move || {
+                let mut mgr = WorldlineManager::new(ddir);
+                let result = mgr.diff_ab(&cid);
+                let _ = tx.send(WorldlineBgOutcome::CompareAb {
+                    manager: mgr,
+                    cmp_id: cid,
+                    result,
+                });
+                wake();
+            });
+            return;
+        }
         match self.worldlines.diff_ab(cmp_id) {
             Ok(files) => {
                 self.worldlines_ui.ab_diff = Some((cmp_id.to_string(), files));
@@ -300,58 +343,59 @@ impl AppState {
         comparison_id: &str,
         label: WorldlineLabel,
     ) {
-        let _ = self.worldlines.refresh_comparison(comparison_id);
-        let Some(cmp) = self.worldlines.comparison(comparison_id).cloned() else {
+        if let Some(wake) = self.bg_wake.clone() {
+            if self.worldlines_ui.busy_op.is_some() {
+                return;
+            }
+            let ddir = self.worldlines_data_dir();
+            let cid = comparison_id.to_string();
+            let (tx, rx) = mpsc::channel();
+            self.worldlines_ui.busy_op = Some("Preparing commit diff…".into());
+            self.worldlines_ui.bg_op_rx = Some(rx);
+            std::thread::spawn(move || {
+                let mut mgr = WorldlineManager::new(ddir);
+                let _ = mgr.refresh_comparison(&cid);
+                let files = collect_commit_diff_files(&mgr, &cid, label);
+                let _ = tx.send(WorldlineBgOutcome::SuggestCommit {
+                    manager: mgr,
+                    title: format!("Candidate {}", label.as_str()),
+                    files,
+                });
+                wake();
+            });
             return;
-        };
-        let cand = match label {
-            WorldlineLabel::A => &cmp.candidate_a,
-            WorldlineLabel::B => &cmp.candidate_b,
-        };
-        let files: Vec<selt_runtime::commit_message::CommitDiffFile> = cand
-            .changed_files
-            .iter()
-            .map(|f| {
-                let before = self
-                    .worldlines
-                    .read_state_file(comparison_id, &cmp.base_state_id, &f.rel_path)
-                    .ok()
-                    .flatten()
-                    .or_else(|| {
-                        selt_runtime::workspace::WorkspaceManager::read_text_file(
-                            &cmp.primary_root,
-                            &f.rel_path,
-                        )
-                        .ok()
-                    });
-                let after = selt_runtime::workspace::WorkspaceManager::read_text_file(
-                    &cand.root,
-                    &f.rel_path,
-                )
-                .ok();
-                let status = match f.status {
-                    WorldlineFileStatus::Created => {
-                        selt_runtime::commit_message::CommitFileStatus::Created
-                    }
-                    WorldlineFileStatus::Modified => {
-                        selt_runtime::commit_message::CommitFileStatus::Modified
-                    }
-                    WorldlineFileStatus::Deleted => {
-                        selt_runtime::commit_message::CommitFileStatus::Deleted
-                    }
-                };
-                selt_runtime::commit_message::CommitDiffFile {
-                    rel_path: f.rel_path.clone(),
-                    before,
-                    after,
-                    status,
-                }
-            })
-            .collect();
+        }
+        let _ = self.worldlines.refresh_comparison(comparison_id);
+        let files = collect_commit_diff_files(&self.worldlines, comparison_id, label);
+        if files.is_empty() && self.worldlines.comparison(comparison_id).is_none() {
+            return;
+        }
         self.open_commit_modal_for_files(format!("Candidate {}", label.as_str()), files);
     }
 
     pub(crate) fn export_worldline_patch(&mut self, cmp_id: &str, label: WorldlineLabel) {
+        if let Some(wake) = self.bg_wake.clone() {
+            if self.worldlines_ui.busy_op.is_some() {
+                return;
+            }
+            let ddir = self.worldlines_data_dir();
+            let cid = cmp_id.to_string();
+            let (tx, rx) = mpsc::channel();
+            self.worldlines_ui.busy_op = Some("Exporting patch…".into());
+            self.worldlines_ui.bg_op_rx = Some(rx);
+            std::thread::spawn(move || {
+                let mut mgr = WorldlineManager::new(ddir);
+                let result = mgr.export_patch(&cid, label);
+                let _ = tx.send(WorldlineBgOutcome::ExportPatch {
+                    manager: mgr,
+                    cmp_id: cid,
+                    label,
+                    result,
+                });
+                wake();
+            });
+            return;
+        }
         match self.worldlines.export_patch(cmp_id, label) {
             Ok(patch) => {
                 let title = format!("{cmp_id} · Candidate {}", label.as_str());
@@ -1534,4 +1578,54 @@ fn apply_moment_files_to_comparison(
     }
     mgr.refresh_comparison(&cmp.id)?;
     Ok(())
+}
+
+fn collect_commit_diff_files(
+    mgr: &WorldlineManager,
+    comparison_id: &str,
+    label: WorldlineLabel,
+) -> Vec<selt_runtime::commit_message::CommitDiffFile> {
+    let Some(cmp) = mgr.comparison(comparison_id).cloned() else {
+        return Vec::new();
+    };
+    let cand = match label {
+        WorldlineLabel::A => &cmp.candidate_a,
+        WorldlineLabel::B => &cmp.candidate_b,
+    };
+    cand.changed_files
+        .iter()
+        .map(|f| {
+            let before = mgr
+                .read_state_file(comparison_id, &cmp.base_state_id, &f.rel_path)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    selt_runtime::workspace::WorkspaceManager::read_text_file(
+                        &cmp.primary_root,
+                        &f.rel_path,
+                    )
+                    .ok()
+                });
+            let after =
+                selt_runtime::workspace::WorkspaceManager::read_text_file(&cand.root, &f.rel_path)
+                    .ok();
+            let status = match f.status {
+                WorldlineFileStatus::Created => {
+                    selt_runtime::commit_message::CommitFileStatus::Created
+                }
+                WorldlineFileStatus::Modified => {
+                    selt_runtime::commit_message::CommitFileStatus::Modified
+                }
+                WorldlineFileStatus::Deleted => {
+                    selt_runtime::commit_message::CommitFileStatus::Deleted
+                }
+            };
+            selt_runtime::commit_message::CommitDiffFile {
+                rel_path: f.rel_path.clone(),
+                before,
+                after,
+                status,
+            }
+        })
+        .collect()
 }
