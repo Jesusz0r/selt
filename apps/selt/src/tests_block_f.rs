@@ -2898,6 +2898,13 @@ fn cli_session_close_refuses_idle_tab_with_pending_subagent_approval_or_wakeup_w
                 session_id: Some(sid.into()),
                 session_file: None,
             };
+            if *tid == t_child {
+                t.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
+                    terminal_id: t_parent.clone(),
+                    session_id: Some("sess-parent".into()),
+                    notify_on_settle: false,
+                });
+            }
         }
     }
 
@@ -3027,6 +3034,11 @@ fn cli_session_close_guards_live_external_cli_with_unknown_activity() {
             program: "claude".into(),
             session_id: Some("ext-1".into()),
         };
+        t.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
+            terminal_id: t_parent.clone(),
+            session_id: Some("sess-parent".into()),
+            notify_on_settle: false,
+        });
     }
     if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_ext_done) {
         t.project_key = proj_key.clone();
@@ -3134,6 +3146,13 @@ fn cli_session_close_refuses_unread_inbox_without_force_and_allows_with_force() 
                 session_id: Some(sid.into()),
                 session_file: None,
             };
+            if *tid == t_child {
+                t.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
+                    terminal_id: t_parent.clone(),
+                    session_id: Some("sess-parent".into()),
+                    notify_on_settle: false,
+                });
+            }
         }
     }
 
@@ -3201,6 +3220,11 @@ fn cli_session_close_refuses_unread_inbox_without_force_and_allows_with_force() 
             session_id: Some("sess-forced".into()),
             session_file: None,
         };
+        t.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
+            terminal_id: t_parent.clone(),
+            session_id: Some("sess-parent".into()),
+            notify_on_settle: false,
+        });
     }
     append_session_inbox_message(&events_dir, &t_forced, &msg).unwrap();
 
@@ -3217,6 +3241,184 @@ fn cli_session_close_refuses_unread_inbox_without_force_and_allows_with_force() 
     let resp = rx.recv().unwrap();
     assert!(resp.ok, "unexpected error: {:?}", resp.error);
     assert!(!state.terminals.tabs.iter().any(|t| t.id == t_forced));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn cli_session_close_enforces_primary_protection_and_descendant_ownership() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-close-owner-data");
+    let proj_dir = temp_dir("session-close-owner-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let p1 = state.terminals.seed_demo_tab("P1", b"p1\r\n");
+    let p2 = state.terminals.seed_demo_tab("P2", b"p2\r\n");
+    let c1 = state.terminals.seed_demo_tab("C1", b"c1\r\n");
+    let c2 = state.terminals.seed_demo_tab("C2", b"c2\r\n");
+    let g1 = state.terminals.seed_demo_tab("G1", b"g1\r\n");
+    let p2_child = state.terminals.seed_demo_tab("P2C", b"p2c\r\n");
+    let orphan = state.terminals.seed_demo_tab("Orphan", b"o\r\n");
+
+    for (tid, sid, parent) in [
+        (&p1, "sess-p1", None),
+        (&p2, "sess-p2", None),
+        (&c1, "sess-c1", Some((&p1, "sess-p1"))),
+        (&c2, "sess-c2", Some((&p1, "sess-p1"))),
+        (&g1, "sess-g1", Some((&c1, "sess-c1"))),
+        (&p2_child, "sess-p2c", Some((&p2, "sess-p2"))),
+        (&orphan, "sess-orphan", Some((&p1, "sess-gone"))),
+    ] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+            if let Some((ptid, psid)) = parent {
+                t.handoff_parent = Some(TerminalHandoffParent {
+                    terminal_id: if *tid == orphan {
+                        "term-gone".into()
+                    } else {
+                        ptid.clone()
+                    },
+                    session_id: Some(psid.into()),
+                    notify_on_settle: false,
+                });
+            }
+        }
+    }
+
+    let send_close = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // 1. Child cannot close primary parent (even with force: true).
+    let r = send_close(
+        &mut state,
+        json!({
+            "type": "session_close",
+            "sourceTerminalId": c1,
+            "targetTerminalId": p1,
+            "force": true,
+        }),
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error
+            .as_deref()
+            .is_some_and(|e| e.contains("primary session"))
+    );
+
+    // 2. Primary P1 cannot close another primary P2 (even with force: true).
+    let r = send_close(
+        &mut state,
+        json!({
+            "type": "session_close",
+            "sourceTerminalId": p1,
+            "targetTerminalId": p2,
+            "force": true,
+        }),
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error
+            .as_deref()
+            .is_some_and(|e| e.contains("primary session"))
+    );
+
+    // 3. Sibling C1 cannot close sibling C2 (even with force: true).
+    let r = send_close(
+        &mut state,
+        json!({
+            "type": "session_close",
+            "sourceTerminalId": c1,
+            "targetTerminalId": c2,
+            "force": true,
+        }),
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error
+            .as_deref()
+            .is_some_and(|e| e.contains("descendant sub-sessions"))
+    );
+
+    // 4. Primary P1 cannot close P2's child while P2 is open (even with force: true).
+    let r = send_close(
+        &mut state,
+        json!({
+            "type": "session_close",
+            "sourceTerminalId": p1,
+            "targetTerminalId": p2_child,
+            "force": true,
+        }),
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error
+            .as_deref()
+            .is_some_and(|e| e.contains("descendant sub-sessions"))
+    );
+
+    // 5. Missing caller identifiers fail closed.
+    let r = send_close(
+        &mut state,
+        json!({
+            "type": "session_close",
+            "projectKey": proj_key,
+            "targetTerminalId": c2,
+        }),
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error
+            .as_deref()
+            .is_some_and(|e| e.contains("caller session ownership"))
+    );
+
+    // 6. Primary P1 CAN close its grandchild (G1 -> C1 -> P1).
+    let r = send_close(
+        &mut state,
+        json!({
+            "type": "session_close",
+            "sourceTerminalId": p1,
+            "targetTerminalId": g1,
+        }),
+    );
+    assert!(r.ok, "unexpected error: {:?}", r.error);
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == g1));
+
+    // 7. Primary P1 CAN close an orphaned sub-session whose parent terminal is no longer open.
+    let r = send_close(
+        &mut state,
+        json!({
+            "type": "session_close",
+            "sourceTerminalId": p1,
+            "targetTerminalId": orphan,
+        }),
+    );
+    assert!(r.ok, "unexpected error: {:?}", r.error);
+    assert!(!state.terminals.tabs.iter().any(|t| t.id == orphan));
+
+    assert!(state.terminals.tabs.iter().any(|t| t.id == p1));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == p2));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == c1));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == c2));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == p2_child));
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

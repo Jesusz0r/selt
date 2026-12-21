@@ -22,6 +22,6 @@ description: Choose subagents vs interactive sessions/tabs, coordinate via Plan 
 ## Tab closure lifecycle
 
 - **Keep tabs open while reviewing or fixing.** Leave handed-off tabs open during code review, verification, and potential follow-up rounds so they retain warm context.
-- **Close only after verification.** Call `sessions(action="close", terminal_id="..." | session_id="...")` only after the tab's work is verified and no follow-up fixes are needed.
+- **Close only after verification.** Call `sessions(action="close", terminal_id="..." | session_id="...")` only after the tab's work is verified and no follow-up fixes are needed. Agents may only close their own descendant sub-sessions (or orphaned sub-sessions from a primary session); primary sessions are user-owned and cannot be closed by agents.
 - **Reserve `force=true` for cancellations.** Never pass `force=true` on a healthy running worker unless you are intentionally cancelling or aborting it.
 - **Clean up obsolete notes when wrapping up.** Delete stale Plan Board notes with `sessions(action="board_delete")` when finishing a workflow (Selt also auto-cleans agent-authored notes once all sessions in the project finish).

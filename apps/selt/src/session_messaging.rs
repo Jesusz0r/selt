@@ -1,6 +1,7 @@
 //! Cross-session live messaging, handoff-completion notifications, and async
 //! late-subagent wakeup delivery into `<events_dir>/inbox-<terminal_id>/`.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -520,6 +521,15 @@ impl AppState {
             return;
         }
 
+        if let Some(reason) = self.session_close_ownership_error(
+            target_idx,
+            source_tid.as_deref(),
+            source_sid.as_deref(),
+        ) {
+            let _ = pending.reply_tx.send(CliControlResponse::err(reason));
+            return;
+        }
+
         if !force {
             if let Some(reason) = self.session_close_active_reason(target_idx) {
                 let _ = pending.reply_tx.send(CliControlResponse::err(reason));
@@ -566,6 +576,97 @@ impl AppState {
             force,
             pending.reply_tx,
         );
+    }
+
+    fn session_parent_terminal_id(&self, terminal_id: &str, project_key: &str) -> Option<String> {
+        self.plan_board_ui
+            .board_sessions
+            .iter()
+            .find(|s| s.project_key == project_key && s.terminal_id == terminal_id)
+            .and_then(|m| m.parent_terminal_id.clone())
+            .or_else(|| {
+                self.terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == terminal_id && t.project_key == project_key)
+                    .and_then(|t| t.handoff_parent.as_ref().map(|p| p.terminal_id.clone()))
+            })
+            .filter(|pid| !pid.is_empty() && pid != terminal_id)
+    }
+
+    fn session_close_ownership_error(
+        &self,
+        target_idx: usize,
+        source_tid: Option<&str>,
+        source_sid: Option<&str>,
+    ) -> Option<String> {
+        let target = &self.terminals.tabs[target_idx];
+        let target_project = target.project_key.as_str();
+        let Some(first_parent) = self.session_parent_terminal_id(&target.id, target_project) else {
+            return Some(format!(
+                "Cannot close primary session '{}' ({}); only child sub-sessions can be closed by agents",
+                target.title, target.id
+            ));
+        };
+
+        let caller_tid = source_tid.map(ToString::to_string).or_else(|| {
+            let sid = source_sid?;
+            self.terminals.tabs.iter().find_map(|t| {
+                if t.project_key != target_project {
+                    return None;
+                }
+                let matches = matches!(
+                    &t.kind,
+                    TerminalTabKind::Agent {
+                        session_id: Some(s),
+                        ..
+                    } | TerminalTabKind::ExternalCli {
+                        session_id: Some(s),
+                        ..
+                    } if s == sid
+                );
+                matches.then(|| t.id.clone())
+            })
+        });
+        let Some(caller_tid) = caller_tid else {
+            return Some(
+                "Cannot verify caller session ownership; specify sourceTerminalId or sourceSessionId to close a child sub-session"
+                    .to_string(),
+            );
+        };
+
+        let mut visited = HashSet::new();
+        visited.insert(target.id.clone());
+        let mut cur = first_parent;
+        let mut root_ancestor = cur.clone();
+        while visited.insert(cur.clone()) {
+            if cur == caller_tid {
+                return None;
+            }
+            root_ancestor = cur.clone();
+            if let Some(next_parent) = self.session_parent_terminal_id(&cur, target_project) {
+                cur = next_parent;
+            } else {
+                break;
+            }
+        }
+
+        let caller_is_live_primary = self.terminals.tabs.iter().any(|t| {
+            t.id == caller_tid && t.project_key == target_project && t.exited_code.is_none()
+        }) && self
+            .session_parent_terminal_id(&caller_tid, target_project)
+            .is_none();
+        let root_ancestor_open = self.terminals.tabs.iter().any(|t| {
+            t.id == root_ancestor && t.project_key == target_project && t.exited_code.is_none()
+        });
+        if caller_is_live_primary && !root_ancestor_open {
+            return None;
+        }
+
+        Some(format!(
+            "Cannot close session '{}' ({}): agents may only close their own descendant sub-sessions (or orphaned sub-sessions from a primary session)",
+            target.title, target.id
+        ))
     }
 
     fn session_close_active_reason(&self, target_idx: usize) -> Option<String> {
@@ -660,6 +761,15 @@ impl AppState {
             let _ = check
                 .reply_tx
                 .send(CliControlResponse::err("Cannot close your own session tab"));
+            return;
+        }
+
+        if let Some(reason) = self.session_close_ownership_error(
+            target_idx,
+            check.source_tid.as_deref(),
+            check.source_sid.as_deref(),
+        ) {
+            let _ = check.reply_tx.send(CliControlResponse::err(reason));
             return;
         }
 
