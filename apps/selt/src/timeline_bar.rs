@@ -113,7 +113,7 @@ fn timeline_dot_context_menu(
 }
 
 pub(crate) fn format_event_label(ev: &TimelineEvent) -> String {
-    match &ev.kind {
+    let base = match &ev.kind {
         TimelineEventKind::AgentStart { .. } => "run started".to_string(),
         TimelineEventKind::AgentSettled { outcome } => match outcome.as_deref() {
             Some(o) if !o.is_empty() => format!("settled ({o})"),
@@ -127,6 +127,10 @@ pub(crate) fn format_event_label(ev: &TimelineEvent) -> String {
             }
         }
         TimelineEventKind::DiskChange { rel_path } => format!("disk {rel_path}"),
+    };
+    match ev.source_label.as_deref().map(str::trim) {
+        Some(src) if !src.is_empty() => format!("{base} · {src}"),
+        _ => base,
     }
 }
 
@@ -358,6 +362,8 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
             .a11y_hidden();
             if is_sel {
                 mark = mark.border(1.0, p.text);
+            } else if ev.source_label.is_some() {
+                mark = mark.border(1.0, p.accent.alpha(0.65));
             }
             group = group.child(
                 el().key(format!("timeline-dot-{seq}"))
@@ -497,6 +503,61 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
 }
 
 impl AppState {
+    pub(crate) fn ancestor_timeline_parents(&self, terminal_id: &str) -> Vec<String> {
+        if self.worldlines.is_candidate_terminal(terminal_id) {
+            return Vec::new();
+        }
+        let Some(proj_key) = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == terminal_id)
+            .map(|t| t.project_key.clone())
+        else {
+            return Vec::new();
+        };
+        let mut ancestors = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(terminal_id.to_string());
+        let mut cur = terminal_id.to_string();
+        while let Some(parent_tid) = self.session_parent_terminal_id(&cur, &proj_key) {
+            if !visited.insert(parent_tid.clone()) {
+                break;
+            }
+            let is_open_same_project_non_candidate = self.terminals.tabs.iter().any(|t| {
+                t.id == parent_tid
+                    && t.project_key == proj_key
+                    && !self.worldlines.is_candidate_terminal(&t.id)
+            });
+            if is_open_same_project_non_candidate {
+                ancestors.push(parent_tid.clone());
+            }
+            cur = parent_tid;
+        }
+        ancestors
+    }
+
+    pub(crate) fn record_delegated_timeline_edit(
+        &mut self,
+        child_tid: &str,
+        source_label: &str,
+        project_root: &std::path::Path,
+        tool_name: &str,
+        raw_path: &str,
+        ok: bool,
+    ) {
+        for parent_tid in self.ancestor_timeline_parents(child_tid) {
+            self.timeline.record_delegated_file_change(
+                &parent_tid,
+                source_label,
+                project_root,
+                tool_name,
+                raw_path,
+                ok,
+            );
+        }
+    }
+
     pub(crate) fn open_timeline_snapshot(&mut self, terminal_id: &str, seq: u64) {
         self.timeline_ui.selected_seq = Some(seq);
         let Some(ev) = self.timeline.event_by_seq(terminal_id, seq).cloned() else {

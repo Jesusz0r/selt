@@ -472,6 +472,36 @@ impl AppState {
                 .map(|t| t.project_key.clone())
                 && !self.worldlines.is_candidate_terminal(&parent_tid)
             {
+                if !res.touched.is_empty()
+                    && let Some(root) = self
+                        .workspace
+                        .projects()
+                        .iter()
+                        .find(|p| p.storage_key == proj_key)
+                        .map(|p| p.root.clone())
+                        .or_else(|| {
+                            self.terminals
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == parent_tid && !t.cwd.as_os_str().is_empty())
+                                .map(|t| t.cwd.clone())
+                        })
+                {
+                    let mut targets = vec![parent_tid.clone()];
+                    targets.extend(self.ancestor_timeline_parents(&parent_tid));
+                    for target_tid in &targets {
+                        for touched_path in &res.touched {
+                            self.timeline.record_delegated_file_change(
+                                target_tid,
+                                &res.run_id,
+                                &root,
+                                "edit",
+                                touched_path,
+                                true,
+                            );
+                        }
+                    }
+                }
                 self.sync_subagent_project_claims(&parent_tid, &proj_key);
                 self.refresh_git_review_status();
             }

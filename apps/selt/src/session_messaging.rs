@@ -587,7 +587,11 @@ impl AppState {
         );
     }
 
-    fn session_parent_terminal_id(&self, terminal_id: &str, project_key: &str) -> Option<String> {
+    pub(crate) fn session_parent_terminal_id(
+        &self,
+        terminal_id: &str,
+        project_key: &str,
+    ) -> Option<String> {
         self.plan_board_ui
             .board_sessions
             .iter()

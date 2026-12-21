@@ -5608,3 +5608,104 @@ fn desktop_usage_rollup_sums_handoff_children_preserves_on_close_and_sends_usage
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn delegated_timeline_dots_propagate_to_ancestors_and_survive_child_close() {
+    use selt_runtime::timeline::TimelineEventKind;
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+
+    let data_dir = temp_dir("delegated-tl-data");
+    let proj_dir = temp_dir("delegated-tl-proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::write(proj_dir.join("src/a.rs"), "v0\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_leader = state.terminals.seed_demo_tab("leader", b"leader\r\n");
+    let t_child = state.terminals.seed_demo_tab("sub-worker", b"child\r\n");
+    let t_grand = state.terminals.seed_demo_tab("grand-worker", b"grand\r\n");
+
+    for (tid, sid) in [
+        (&t_leader, "sess-leader"),
+        (&t_child, "sess-child"),
+        (&t_grand, "sess-grand"),
+    ] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.project_key = proj_key.clone();
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+    if let Some(child) = state.terminals.tabs.iter_mut().find(|t| t.id == t_child) {
+        child.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_leader.clone(),
+            session_id: Some("sess-leader".into()),
+            notify_on_settle: true,
+        });
+    }
+    if let Some(grand) = state.terminals.tabs.iter_mut().find(|t| t.id == t_grand) {
+        grand.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_child.clone(),
+            session_id: Some("sess-child".into()),
+            notify_on_settle: true,
+        });
+    }
+
+    assert_eq!(
+        state.ancestor_timeline_parents(&t_grand),
+        vec![t_child.clone(), t_leader.clone()]
+    );
+
+    // Child edit propagates to leader timeline with attribution label and snapshot.
+    fs::write(proj_dir.join("src/a.rs"), "v1\n").unwrap();
+    state.record_delegated_timeline_edit(
+        &t_child,
+        "sub-worker",
+        &proj_dir,
+        "edit_file",
+        "src/a.rs",
+        true,
+    );
+
+    let leader_evs = state.timeline.events_for(&t_leader);
+    assert_eq!(leader_evs.len(), 1);
+    assert_eq!(leader_evs[0].source_label.as_deref(), Some("sub-worker"));
+    assert_eq!(leader_evs[0].snapshot_content.as_deref(), Some("v1\n"));
+    assert!(matches!(
+        &leader_evs[0].kind,
+        TimelineEventKind::Tool {
+            rel_path: Some(p),
+            ok: true,
+            ..
+        } if p == "src/a.rs"
+    ));
+    let label = crate::timeline_bar::format_event_label(leader_evs[0]);
+    assert!(label.contains("sub-worker"), "unexpected label: {label}");
+
+    // Grandchild propagates through child to leader.
+    fs::write(proj_dir.join("src/a.rs"), "v2\n").unwrap();
+    state.record_delegated_timeline_edit(&t_grand, "bg-1", &proj_dir, "edit", "src/a.rs", true);
+    let child_evs = state.timeline.events_for(&t_child);
+    assert_eq!(child_evs.len(), 1);
+    assert_eq!(child_evs[0].source_label.as_deref(), Some("bg-1"));
+    assert_eq!(child_evs[0].snapshot_content.as_deref(), Some("v2\n"));
+
+    let final_evs = state.timeline.events_for(&t_leader);
+    assert_eq!(final_evs.len(), 2);
+    assert_eq!(final_evs[1].source_label.as_deref(), Some("bg-1"));
+    assert_eq!(final_evs[1].snapshot_content.as_deref(), Some("v2\n"));
+
+    // Closing the child tab must leave delegated dots intact on the leader timeline.
+    state.terminals.tabs.retain(|t| t.id != t_child);
+    let after_close = state.timeline.events_for(&t_leader);
+    assert_eq!(after_close.len(), 2);
+    assert_eq!(after_close[0].source_label.as_deref(), Some("sub-worker"));
+    assert_eq!(after_close[1].source_label.as_deref(), Some("bg-1"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

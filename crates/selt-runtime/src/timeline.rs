@@ -51,6 +51,8 @@ pub struct TimelineEvent {
     pub kind: TimelineEventKind,
     pub snapshot_content: Option<String>,
     pub state_id: Option<String>,
+    /// Optional attribution for delegated edits (child sub-session title or `bg-N` run id).
+    pub source_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,6 +364,10 @@ fn compute_event_state_id(ev: &TimelineEvent) -> String {
     hasher.update(b"\0");
     if let Some(snap) = &ev.snapshot_content {
         hasher.update(snap.as_bytes());
+    }
+    if let Some(label) = ev.source_label.as_deref() {
+        hasher.update(b"\0src:");
+        hasher.update(label.as_bytes());
     }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(16);
@@ -741,6 +747,7 @@ impl TimelineReviewStore {
                     },
                     snapshot_content: None,
                     state_id: None,
+                    source_label: None,
                 });
             }
             SidecarEventKind::ToolStart { name, path } => {
@@ -853,6 +860,7 @@ impl TimelineReviewStore {
                     },
                     snapshot_content: snapshot,
                     state_id: None,
+                    source_label: None,
                 });
             }
             SidecarEventKind::AgentSettled { outcome, .. } => {
@@ -880,10 +888,124 @@ impl TimelineReviewStore {
                     },
                     snapshot_content: None,
                     state_id: None,
+                    source_label: None,
                 });
             }
             _ => {}
         }
+    }
+
+    /// Record a file change performed by a delegated child sub-session or background subagent
+    /// onto a parent terminal's timeline strip, upgrading any unattributed watcher dot in place.
+    pub fn record_delegated_file_change(
+        &mut self,
+        parent_terminal_id: &str,
+        source_label: &str,
+        project_root: &Path,
+        tool_name: &str,
+        raw_path: &str,
+        ok: bool,
+    ) -> bool {
+        if !is_mutating_tool(tool_name) {
+            return false;
+        }
+        let Some(rel_path) = normalize_project_rel(project_root, raw_path) else {
+            return false;
+        };
+        let clean_label = source_label.trim();
+        let clean_label = if clean_label.is_empty() {
+            "sub-session"
+        } else {
+            clean_label
+        };
+        let now = now_ms();
+        let snapshot = read_bounded_utf8(&project_root.join(&rel_path));
+        let scope = self.scope_for_terminal(parent_terminal_id);
+        if ok {
+            let rv = self.review_scopes.entry(scope.clone()).or_default();
+            let baseline = rv
+                .baselines
+                .entry(rel_path.clone())
+                .or_insert(BaselineState::Unknown)
+                .clone();
+            update_modified_entry(rv, &rel_path, baseline, snapshot.clone(), now);
+        }
+        let st = self
+            .by_terminal
+            .entry(parent_terminal_id.to_string())
+            .or_default();
+        let rv_baseline = self
+            .review_scopes
+            .get(&scope)
+            .and_then(|rv| rv.baselines.get(&rel_path))
+            .and_then(|b| match b {
+                BaselineState::Created => Some(None),
+                BaselineState::Existing(s) => Some(Some(s.clone())),
+                BaselineState::Unknown => None,
+            });
+        let prev_snapshot = st
+            .last_snapshot_by_path
+            .get(&rel_path)
+            .cloned()
+            .or(rv_baseline);
+        let watcher_dup = st.events.back().is_some_and(|last| {
+            last.source_label.is_none()
+                && matches!(
+                    &last.kind,
+                    TimelineEventKind::DiskChange { rel_path: p } if p == &rel_path
+                )
+                && (last.snapshot_content == snapshot
+                    || now.saturating_sub(last.timestamp_ms) < TOOL_CHANGE_DEDUP_MS)
+        });
+        st.last_tool_at.insert(rel_path.clone(), now);
+        st.record_last_snapshot(rel_path.clone(), snapshot.clone());
+        if watcher_dup && let Some(last) = st.events.back_mut() {
+            last.timestamp_ms = now;
+            last.kind = TimelineEventKind::Tool {
+                name: tool_name.to_string(),
+                rel_path: Some(rel_path),
+                ok,
+            };
+            last.snapshot_content = snapshot;
+            last.source_label = Some(clean_label.to_string());
+            last.state_id = Some(compute_event_state_id(last));
+            return true;
+        }
+        if prev_snapshot.as_ref() == Some(&snapshot) {
+            return false;
+        }
+        if ok
+            && let Some(last) = st.events.back_mut()
+            && last.source_label.as_deref() == Some(clean_label)
+            && matches!(
+                &last.kind,
+                TimelineEventKind::Tool { rel_path: Some(p), ok: true, .. } if p == &rel_path
+            )
+        {
+            last.timestamp_ms = now;
+            last.kind = TimelineEventKind::Tool {
+                name: tool_name.to_string(),
+                rel_path: Some(rel_path),
+                ok,
+            };
+            last.snapshot_content = snapshot;
+            last.state_id = Some(compute_event_state_id(last));
+            return true;
+        }
+        st.push_event(TimelineEvent {
+            seq: 0,
+            timestamp_ms: now,
+            terminal_id: parent_terminal_id.to_string(),
+            kind: TimelineEventKind::Tool {
+                name: tool_name.to_string(),
+                rel_path: Some(rel_path),
+                ok,
+            },
+            snapshot_content: snapshot,
+            state_id: None,
+            source_label: Some(clean_label.to_string()),
+        });
+        true
     }
 
     /// Record a filesystem watcher change while an agent run is active.
@@ -964,6 +1086,7 @@ impl TimelineReviewStore {
             kind: TimelineEventKind::DiskChange { rel_path: norm },
             snapshot_content: snapshot,
             state_id: None,
+            source_label: None,
         });
     }
 

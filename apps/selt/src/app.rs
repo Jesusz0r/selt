@@ -1281,6 +1281,29 @@ impl AppState {
                     })
                     .or_else(|| active_root.clone());
                 self.timeline.record_sidecar_event(term_root.as_deref(), ev);
+                if let selt_runtime::sidecar::SidecarEventKind::ToolEnd {
+                    ref name,
+                    ok,
+                    path: Some(ref raw_path),
+                } = ev.kind
+                    && let Some(root) = term_root.as_deref()
+                {
+                    let child_label = self
+                        .terminals
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == ev.terminal_id)
+                        .map(|t| t.title.clone())
+                        .unwrap_or_else(|| ev.terminal_id.clone());
+                    self.record_delegated_timeline_edit(
+                        &ev.terminal_id,
+                        &child_label,
+                        root,
+                        name,
+                        raw_path,
+                        ok,
+                    );
+                }
                 self.handle_sidecar_workflow_event(ev);
             }
             for proj_key in dirty_rosters {

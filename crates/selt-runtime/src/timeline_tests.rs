@@ -711,3 +711,97 @@ fn accept_while_mutating_tool_in_flight_preserves_baseline_anchor() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn delegated_file_change_upgrades_watcher_folds_same_source_and_restores_snapshot() {
+    let root = temp_root("delegated-timeline");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "v0\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    store.capture_baseline_if_missing("parent", &root, "src/a.rs");
+
+    // Non-mutating tool and traversal path are ignored.
+    assert!(!store.record_delegated_file_change(
+        "parent",
+        "worker-a",
+        &root,
+        "read_file",
+        "src/a.rs",
+        true,
+    ));
+    assert!(!store.record_delegated_file_change(
+        "parent",
+        "worker-a",
+        &root,
+        "edit_file",
+        "../outside.rs",
+        true,
+    ));
+    assert!(store.events_for("parent").is_empty());
+
+    // Watcher fires before delegated attribution arrives -> upgraded in place.
+    fs::write(root.join("src/a.rs"), "v1\n").unwrap();
+    store.record_disk_change("parent", &root, "src/a.rs");
+    assert_eq!(store.events_for("parent").len(), 1);
+    assert!(matches!(
+        store.events_for("parent")[0].kind,
+        TimelineEventKind::DiskChange { .. }
+    ));
+
+    assert!(store.record_delegated_file_change(
+        "parent",
+        "worker-a",
+        &root,
+        "edit_file",
+        "src/a.rs",
+        true,
+    ));
+    let evs1 = store.events_for("parent");
+    assert_eq!(evs1.len(), 1);
+    assert_eq!(evs1[0].source_label.as_deref(), Some("worker-a"));
+    assert_eq!(evs1[0].snapshot_content.as_deref(), Some("v1\n"));
+    assert!(matches!(
+        &evs1[0].kind,
+        TimelineEventKind::Tool {
+            name,
+            rel_path: Some(p),
+            ok: true,
+        } if name == "edit_file" && p == "src/a.rs"
+    ));
+
+    // Consecutive edit on same file from same delegated source folds into one dot.
+    fs::write(root.join("src/a.rs"), "v2\n").unwrap();
+    assert!(store.record_delegated_file_change(
+        "parent",
+        "worker-a",
+        &root,
+        "edit_file",
+        "src/a.rs",
+        true,
+    ));
+    let evs2 = store.events_for("parent");
+    assert_eq!(evs2.len(), 1);
+    assert_eq!(evs2[0].snapshot_content.as_deref(), Some("v2\n"));
+    let seq_v2 = evs2[0].seq;
+    let state_v2 = evs2[0].state_id.clone();
+
+    // Edit from a distinct delegated source (`bg-1`) preserves a separate dot.
+    fs::write(root.join("src/a.rs"), "v3\n").unwrap();
+    assert!(store.record_delegated_file_change("parent", "bg-1", &root, "edit", "src/a.rs", true,));
+    let evs3 = store.events_for("parent");
+    assert_eq!(evs3.len(), 2);
+    assert_eq!(evs3[1].source_label.as_deref(), Some("bg-1"));
+    assert_eq!(evs3[1].snapshot_content.as_deref(), Some("v3\n"));
+    assert_ne!(evs3[1].state_id, state_v2);
+
+    // Snapshot restore works on delegated dots.
+    let (rel, restored) = store
+        .restore_event_snapshot("parent", &root, seq_v2)
+        .unwrap();
+    assert_eq!(rel, "src/a.rs");
+    assert_eq!(restored, "v2\n");
+    assert_eq!(fs::read_to_string(root.join("src/a.rs")).unwrap(), "v2\n");
+
+    let _ = fs::remove_dir_all(&root);
+}
