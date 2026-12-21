@@ -1212,8 +1212,8 @@ mod tests {
 
         let root = temp_dir("compact-in-memory");
         let bundle = SessionBundle::new(root.join("sess"));
-        let mut seq = 1u64;
-        for i in 0..12 {
+        for i in 0u64..12 {
+            let seq = i + 1;
             let text = format!("turn {i} marker_{i} {}", "word ".repeat(80));
             bundle
                 .append_record(&StoredSessionRecord::Message {
@@ -1230,7 +1230,6 @@ mod tests {
                     },
                 })
                 .unwrap();
-            seq += 1;
         }
         let mut app = TuiApp::new(TuiSessionConfig {
             provider: None,
