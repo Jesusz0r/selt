@@ -519,7 +519,7 @@ fn timeline_coalesces_inflight_watcher_races_failed_edits_same_file_edits_and_em
 
 #[test]
 fn review_scope_shares_project_state_and_reconciles_git_snapshots() {
-    let root = temp_dir("timeline-review-scope");
+    let root = temp_root("timeline-review-scope");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("src/shared.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
 

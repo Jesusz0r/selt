@@ -180,33 +180,32 @@ impl AppState {
                         &events_dir.join(task_fname),
                     )
                     && !task_file_data.paths.is_empty()
-                    && let Err(err) = self.plan_board_ui.project_claims.check_conflict(
+                {
+                    if let Err(err) = self.plan_board_ui.project_claims.check_conflict(
                         &proj_key,
                         &ev.terminal_id,
                         Some(run_id),
                         &task_file_data.paths,
-                    )
-                {
-                    let msg = match err {
-                        selt_runtime::project_claims::AcquireClaimError::Invalid(e) => e,
-                        selt_runtime::project_claims::AcquireClaimError::Conflict(c) => {
-                            format!(
-                                "path '{}' is claimed by '{}' ({})",
-                                c.path, c.held_by_title, c.held_by_terminal_id
-                            )
-                        }
-                    };
-                    self.push_toast(
-                        ToastTone::Warning,
-                        format!("Subagent {run_id} rejected: {msg}"),
-                    );
-                    return;
-                }
-                if !is_worldline {
+                    ) {
+                        let msg = match err {
+                            selt_runtime::project_claims::AcquireClaimError::Invalid(e) => e,
+                            selt_runtime::project_claims::AcquireClaimError::Conflict(c) => {
+                                format!(
+                                    "path '{}' is claimed by '{}' ({})",
+                                    c.path, c.held_by_title, c.held_by_terminal_id
+                                )
+                            }
+                        };
+                        self.push_toast(
+                            ToastTone::Warning,
+                            format!("Subagent {run_id} rejected: {msg}"),
+                        );
+                        return;
+                    }
                     let scope = selt_runtime::timeline::ReviewScope::Project(
                         selt_shared::project_keys::canonicalize_project_key(&proj_key),
                     );
-                    for path in &task_file.paths {
+                    for path in &task_file_data.paths {
                         self.timeline
                             .capture_baseline_for_scope(&scope, &root, path);
                     }
