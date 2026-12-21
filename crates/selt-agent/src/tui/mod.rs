@@ -3,6 +3,7 @@
 pub mod auth_flow;
 pub mod commands;
 pub mod composer;
+mod flowchart;
 pub mod interactions;
 mod math;
 pub mod mcp_ops;

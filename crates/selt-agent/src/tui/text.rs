@@ -1218,12 +1218,35 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3
 }
 
+fn push_code_fence_lines(
+    lines: &mut Vec<RenderedTranscriptLine>,
+    raw_lines: &[String],
+    limit: usize,
+) {
+    for raw_line in raw_lines {
+        let wrapped = wrap_plain_cols(raw_line, limit.saturating_sub(2));
+        let last_idx = wrapped.len().saturating_sub(1);
+        for (idx, part) in wrapped.into_iter().enumerate() {
+            lines.push(RenderedTranscriptLine {
+                text: format!("  {CYAN}{part}{RESET}"),
+                wrap_kind: if idx < last_idx {
+                    LineWrapKind::SoftDirect
+                } else {
+                    LineWrapKind::Hard
+                },
+                continuation_prefix_cols: if idx > 0 { 2 } else { 0 },
+            });
+        }
+    }
+}
+
 /// Render sanitized assistant markdown into wrapped, styled terminal lines with wrap metadata.
 pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedTranscriptLine> {
     let clean = sanitize_terminal_text(raw);
     let limit = max_w.max(12);
     let mut lines: Vec<RenderedTranscriptLine> = Vec::new();
     let mut in_fence = false;
+    let mut diagram_buf: Option<(String, Vec<String>)> = None;
     let mut in_math: Option<MathBlockDelim> = None;
     let mut math_buf: Vec<String> = Vec::new();
 
@@ -1243,31 +1266,45 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
             in_fence = !in_fence;
             if in_fence {
                 let tag = lang.trim();
-                let label = if tag.is_empty() {
-                    "───".to_string()
+                if tag.eq_ignore_ascii_case("mermaid") || tag.eq_ignore_ascii_case("flowchart") {
+                    diagram_buf = Some((tag.to_string(), Vec::new()));
                 } else {
-                    format!("─── {tag} ───")
-                };
-                lines.push(RenderedTranscriptLine::hard(format!("{DIM}{label}{RESET}")));
+                    let label = if tag.is_empty() {
+                        "───".to_string()
+                    } else {
+                        format!("─── {tag} ───")
+                    };
+                    lines.push(RenderedTranscriptLine::hard(format!("{DIM}{label}{RESET}")));
+                }
+            } else if let Some((tag, buf)) = diagram_buf.take() {
+                if let Some(diagram_lines) =
+                    crate::tui::flowchart::render_mermaid_flowchart(&buf.join("\n"), limit)
+                {
+                    lines.push(RenderedTranscriptLine::hard(format!(
+                        "{DIM}─── flowchart ───{RESET}"
+                    )));
+                    for dline in diagram_lines {
+                        lines.push(RenderedTranscriptLine::hard(dline));
+                    }
+                    lines.push(RenderedTranscriptLine::hard(format!("{DIM}───{RESET}")));
+                } else {
+                    lines.push(RenderedTranscriptLine::hard(format!(
+                        "{DIM}─── {tag} ───{RESET}"
+                    )));
+                    push_code_fence_lines(&mut lines, &buf, limit);
+                    lines.push(RenderedTranscriptLine::hard(format!("{DIM}───{RESET}")));
+                }
             } else {
                 lines.push(RenderedTranscriptLine::hard(format!("{DIM}───{RESET}")));
             }
             continue;
         }
         if in_fence {
-            let wrapped = wrap_plain_cols(raw_line, limit.saturating_sub(2));
-            let last_idx = wrapped.len().saturating_sub(1);
-            for (idx, part) in wrapped.into_iter().enumerate() {
-                lines.push(RenderedTranscriptLine {
-                    text: format!("  {CYAN}{part}{RESET}"),
-                    wrap_kind: if idx < last_idx {
-                        LineWrapKind::SoftDirect
-                    } else {
-                        LineWrapKind::Hard
-                    },
-                    continuation_prefix_cols: if idx > 0 { 2 } else { 0 },
-                });
+            if let Some((_, buf)) = &mut diagram_buf {
+                buf.push(raw_line.to_string());
+                continue;
             }
+            push_code_fence_lines(&mut lines, &[raw_line.to_string()], limit);
             continue;
         }
         if let Some(delim) = in_math {
@@ -1391,6 +1428,12 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
                 continuation_prefix_cols: 0,
             });
         }
+    }
+    if let Some((tag, buf)) = diagram_buf.take() {
+        lines.push(RenderedTranscriptLine::hard(format!(
+            "{DIM}─── {tag} ───{RESET}"
+        )));
+        push_code_fence_lines(&mut lines, &buf, limit);
     }
     if in_math.is_some() && !math_buf.is_empty() {
         push_display_math_lines(&mut lines, &math_buf.join("\n"), limit);
@@ -1786,5 +1829,32 @@ mod tests {
         assert_eq!(find_unescaped_double_dollar(r"\\\$$", false), None);
         assert_eq!(find_unescaped_double_dollar(r"x \$$ y $$", false), Some(8));
         assert_eq!(find_unescaped_double_dollar("x `$$` y $$", true), None);
+    }
+
+    #[test]
+    fn markdown_renders_mermaid_flowchart_and_falls_back_cleanly() {
+        let md = "```mermaid\nflowchart TD\n  A[Start] --> B{OK?}\n  B -->|yes| C(Done)\n```";
+        let rendered = render_markdown_lines(md, 80).join("\n");
+        let plain = crate::tui::selection::strip_ansi(&rendered);
+        assert!(plain.contains("─── flowchart ───"));
+        assert!(plain.contains("Start"));
+        assert!(plain.contains("OK?"));
+        assert!(plain.contains("Done"));
+        assert!(plain.contains('▼'));
+        assert!(plain.contains('╭'));
+
+        // Unclosed streaming mermaid fence renders raw code without crashing.
+        let streaming = "```mermaid\nflowchart TD\n  A[Start] --> B[Next]";
+        let stream_plain =
+            crate::tui::selection::strip_ansi(&render_markdown_lines(streaming, 80).join("\n"));
+        assert!(stream_plain.contains("─── mermaid ───"));
+        assert!(stream_plain.contains("A[Start] --> B[Next]"));
+
+        // Unsupported Mermaid diagram type falls back to raw cyan code fence.
+        let seq = "```mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n```";
+        let seq_plain =
+            crate::tui::selection::strip_ansi(&render_markdown_lines(seq, 80).join("\n"));
+        assert!(seq_plain.contains("─── mermaid ───"));
+        assert!(seq_plain.contains("Alice->>Bob: Hello"));
     }
 }
