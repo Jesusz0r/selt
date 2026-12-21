@@ -23,6 +23,7 @@ fn stop_when_orphaned() {
 }
 
 fn main() {
+    selt_shared::crash_log::install_panic_hook("selt-core", env!("CARGO_PKG_VERSION"));
     stop_when_orphaned();
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

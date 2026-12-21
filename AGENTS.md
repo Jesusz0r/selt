@@ -26,6 +26,7 @@ One responsibility → one owner. Reuse, extend, or replace — never add a para
 - `crates/selt-shared/src/project_keys.rs` — only per-project storage key registry (`ProjectKeyRegistry`, `sanitize_session_dir`). Never derive project storage keys ad hoc.
 - `crates/selt-shared/src/permissions.rs` — canonical permission modes and allow-rule normalizers.
 - `crates/selt-shared/src/commands.rs` — canonical command registry (`COMMAND_DEFINITIONS`) and shortcut defaults.
+- `crates/selt-shared/src/crash_log.rs` — canonical panic/crash report writer (`install_panic_hook`, `write_crash_report_to_dir`) persisting private rotated logs in `~/.selt/app/logs`.
 - `crates/selt-runtime` — workspace file I/O & tree, `notify` watcher, write leases, draft store, quick-open/content search, JSON-RPC stdio LSP client, PTY terminal lifecycle (`portable-pty`), JSONL sidecar tailer, `agent-activity` reducer, Session Timeline, Verify/sandbox, Worldlines, Plan Board, subagent supervisor, Session Search, commit message drafting, session retention, CLI PATH installer, and preview host bridge (zero `rune*` deps).
 - `crates/selt-editor` — GPU code editor, diff view, media previews (image/PDF), and canonical Selt palettes (`crates/selt-editor/src/kit.rs`, re-exported by `apps/selt/src/theme.rs`) on `rune-kit-core` (`#![forbid(unsafe_code)]`).
 - `crates/selt-terminal` — GPU terminal widget on `alacritty_terminal` + `rune` (`#![forbid(unsafe_code)]`).

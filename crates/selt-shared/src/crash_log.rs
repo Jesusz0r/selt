@@ -125,7 +125,7 @@ pub fn write_crash_report_to_dir(
     let pid = std::process::id();
     let seq = CRASH_SEQ.fetch_add(1, Ordering::Relaxed);
     let ts = now_ms();
-    let file_name = format!("crash-{clean_component}-{ts}-{pid}-{seq}.log");
+    let file_name = format!("crash-{clean_component}-{ts:016}-{pid}-{seq:06}.log");
     let path = dir.join(file_name);
 
     let mut opts = OpenOptions::new();
@@ -202,6 +202,7 @@ mod tests {
         let unrelated = dir.join("notes.txt");
         fs::write(&unrelated, "keep me").unwrap();
 
+        let mut first_path = None;
         let mut last_path = None;
         for i in 0..30 {
             let report = format_crash_report(
@@ -214,9 +215,14 @@ mod tests {
                 &format!("boom {i}"),
                 "stack trace",
             );
-            last_path = Some(write_crash_report_to_dir(&dir, "selt", &report).unwrap());
+            let written = write_crash_report_to_dir(&dir, "selt", &report).unwrap();
+            if i == 0 {
+                first_path = Some(written.clone());
+            }
+            last_path = Some(written);
         }
 
+        let first_path = first_path.unwrap();
         let last_path = last_path.unwrap();
         let content = fs::read_to_string(&last_path).unwrap();
         assert!(content.contains("Selt Crash Report"));
@@ -243,6 +249,8 @@ mod tests {
             })
             .collect();
         assert_eq!(crash_files.len(), MAX_CRASH_LOGS);
+        assert!(!first_path.exists());
+        assert!(last_path.exists());
         assert!(unrelated.exists());
 
         let _ = fs::remove_dir_all(&dir);
