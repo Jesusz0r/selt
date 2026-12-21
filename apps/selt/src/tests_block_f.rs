@@ -1610,10 +1610,11 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.open_project_dir(&proj_dir).unwrap();
     let proj_key = state.active_project_key();
+    let t_root = state.terminals.seed_demo_tab("root", b"root\r\n");
     let tid = state.terminals.seed_demo_tab("agent", b"worker\r\n");
     let tid2 = state.terminals.seed_demo_tab("agent2", b"sibling\r\n");
     for t in &mut state.terminals.tabs {
-        if t.id == tid || t.id == tid2 {
+        if t.id == t_root || t.id == tid || t.id == tid2 {
             t.project_key = proj_key.clone();
             t.kind = TerminalTabKind::Agent {
                 session_id: Some(format!("sess-{}", t.id)),
@@ -1627,7 +1628,7 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
         project_key: proj_key.clone(),
         session_id: Some("sess-w".into()),
         title: "Worker".into(),
-        parent_terminal_id: None,
+        parent_terminal_id: Some(t_root.clone()),
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Working,
@@ -1638,7 +1639,7 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
         project_key: proj_key,
         session_id: Some("sess-s".into()),
         title: "Sibling".into(),
-        parent_terminal_id: None,
+        parent_terminal_id: Some(t_root.clone()),
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Working,
@@ -1683,10 +1684,11 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
     assert_eq!(entry.paths, vec!["src/api.rs".to_string()]);
     assert_eq!(entry.status, BoardSessionStatus::Done);
 
-    // Clear done closes the finished worker tab while keeping the still-working sibling open.
+    // Clear done closes the finished worker tab while keeping the still-working sibling and primary root open.
     state.clear_finished_board_sessions();
     assert!(!state.terminals.tabs.iter().any(|t| t.id == tid));
     assert!(state.terminals.tabs.iter().any(|t| t.id == tid2));
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_root));
     assert!(
         !state
             .plan_board_ui
@@ -1725,14 +1727,13 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
             .any(|s| s.terminal_id == tid2 && s.status == BoardSessionStatus::Done)
     );
 
-    // Clear done clears and closes tid2 as well.
+    // Clear done closes tid2 while preserving the primary root session.
     state.clear_finished_board_sessions();
     assert!(state.plan_board_ui.board_sessions.is_empty());
-    assert!(
-        state
-            .effective_board_sessions_for_project(&active_proj)
-            .is_empty()
-    );
+    let remaining = state.effective_board_sessions_for_project(&active_proj);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].terminal_id, t_root);
+    assert!(state.terminals.tabs.iter().any(|t| t.id == t_root));
     assert!(!state.terminals.tabs.iter().any(|t| t.id == tid));
     assert!(!state.terminals.tabs.iter().any(|t| t.id == tid2));
 
@@ -4004,8 +4005,17 @@ fn clear_done_button_closes_finished_tabs_and_cleans_session_artifacts() {
     let proj_key = state.active_project_key();
 
     let t_main = state.terminals.seed_demo_tab("Main", b"m\r\n");
+    let t_main2 = state.terminals.seed_demo_tab("Main 2", b"m2\r\n");
     let t_done1 = state.terminals.seed_demo_tab("Done 1", b"d1\r\n");
     let t_work = state.terminals.seed_demo_tab("Working", b"w\r\n");
+
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_main2) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some(format!("sess-{t_main2}")),
+            session_file: None,
+        };
+    }
 
     for (tid, status, is_child) in [
         (&t_main, BoardSessionStatus::Done, false),
@@ -4085,7 +4095,7 @@ fn clear_done_button_closes_finished_tabs_and_cleans_session_artifacts() {
         "old exchange",
     ));
 
-    // First click closes finished sessions (t_main, t_done1) while keeping t_work open.
+    // First click closes only finished sub-session (t_done1) while keeping primaries (t_main, t_main2) and working child (t_work) open.
     let mut rt = test_runtime_with(state);
     rt.update(|s, _| s.open_plan_board_on_tab(crate::plan_board_panel::PlanBoardTab::Sessions));
     rt.frame(1.0 / 60.0);
@@ -4093,13 +4103,18 @@ fn clear_done_button_closes_finished_tabs_and_cleans_session_artifacts() {
     rt.click("plan-sessions-clear-done");
     rt.frame(1.0 / 60.0);
 
-    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_main));
+    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_main));
+    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_main2));
     assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_done1));
     assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_work));
     let visible = rt.state.effective_board_sessions_for_project(&proj_key);
-    assert_eq!(visible.len(), 1);
-    assert_eq!(visible[0].terminal_id, t_work);
-    assert_eq!(visible[0].status, BoardSessionStatus::Working);
+    assert_eq!(visible.len(), 3);
+    let visible_ids: Vec<&str> = visible.iter().map(|s| s.terminal_id.as_str()).collect();
+    assert_eq!(
+        visible_ids,
+        vec![t_main.as_str(), t_main2.as_str(), t_work.as_str()]
+    );
+    assert_eq!(visible[2].status, BoardSessionStatus::Working);
     assert!(rt.state.plan_board_ui.peer_exchanges.is_empty());
     let remaining_note_ids: Vec<&str> = rt
         .state
@@ -4110,7 +4125,7 @@ fn clear_done_button_closes_finished_tabs_and_cleans_session_artifacts() {
         .collect();
     assert_eq!(remaining_note_ids, vec!["note-work", "note-human"]);
 
-    // Mark t_work Done and click Clear done again; t_work closes and its note is removed while human note remains.
+    // Mark t_work Done and click Clear done again; t_work closes and its note is removed while both primary sessions and human note remain.
     rt.update(|s, _| {
         if let Some(entry) = s
             .plan_board_ui
@@ -4125,14 +4140,17 @@ fn clear_done_button_closes_finished_tabs_and_cleans_session_artifacts() {
     rt.click("plan-sessions-clear-done");
     rt.frame(1.0 / 60.0);
 
-    assert!(rt.state.terminals.tabs.is_empty());
-    assert!(
-        rt.state
-            .effective_board_sessions_for_project(&proj_key)
-            .is_empty()
-    );
+    assert!(!rt.state.terminals.tabs.iter().any(|t| t.id == t_work));
+    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_main));
+    assert!(rt.state.terminals.tabs.iter().any(|t| t.id == t_main2));
+    let remaining_sessions = rt.state.effective_board_sessions_for_project(&proj_key);
+    let remaining_ids: Vec<&str> = remaining_sessions
+        .iter()
+        .map(|s| s.terminal_id.as_str())
+        .collect();
+    assert_eq!(remaining_ids, vec![t_main.as_str(), t_main2.as_str()]);
     assert!(rt.find("plan-sessions-clear-done").is_none());
-    assert!(rt.find("plan-sessions-empty").is_some());
+    assert!(rt.find("plan-sessions-tree").is_some());
     let remaining_note_ids: Vec<&str> = rt
         .state
         .plan_board_ui

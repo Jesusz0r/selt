@@ -565,9 +565,7 @@ fn render_sessions_tab(
     message_count: usize,
     p: SeltPalette,
 ) -> El {
-    let has_finished = sessions
-        .iter()
-        .any(|s| s.status != BoardSessionStatus::Working);
+    let has_clearable = sessions.iter().any(|s| state.can_clear_board_session(s));
     let mut header_row = row()
         .key("plan-sessions-header")
         .w_full()
@@ -575,7 +573,7 @@ fn render_sessions_tab(
         .gap(8.0)
         .child(section_label("SESSION TREE", p))
         .child(spacer());
-    if has_finished {
+    if has_clearable {
         header_row = header_row.child(action_pill(
             "plan-sessions-clear-done",
             "Clear done",

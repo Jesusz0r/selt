@@ -12,7 +12,6 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use rune::TextEdit;
-use selt_runtime::activity::ActivityStatus;
 use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::plan_board::{
@@ -780,15 +779,7 @@ impl AppState {
                 .find(|s| s.project_key == project_key && s.terminal_id == tab.id);
             let status = if let Some(entry) = meta {
                 entry.status
-            } else if self
-                .terminals
-                .activity
-                .activity_for(&tab.id)
-                .is_some_and(|a| {
-                    a.run_active
-                        || matches!(a.status, ActivityStatus::Working | ActivityStatus::Blocked)
-                })
-            {
+            } else if self.is_terminal_busy(&tab.id) {
                 BoardSessionStatus::Working
             } else {
                 BoardSessionStatus::Done
@@ -975,42 +966,47 @@ impl AppState {
         changed
     }
 
+    pub(crate) fn can_clear_board_session(&self, entry: &BoardSessionEntry) -> bool {
+        entry.status != BoardSessionStatus::Working
+            && entry
+                .parent_terminal_id
+                .as_deref()
+                .is_some_and(|pid| !pid.is_empty() && pid != entry.terminal_id)
+            && !self.is_terminal_busy(&entry.terminal_id)
+    }
+
     pub(crate) fn clear_finished_board_sessions(&mut self) {
         let proj = self.active_project_key();
         let mut finished_tids: Vec<String> = Vec::new();
         for s in self.effective_board_sessions_for_project(&proj) {
-            if s.status != BoardSessionStatus::Working
-                && !self.is_terminal_busy(&s.terminal_id)
-                && !finished_tids.contains(&s.terminal_id)
-            {
+            if self.can_clear_board_session(&s) && !finished_tids.contains(&s.terminal_id) {
                 finished_tids.push(s.terminal_id);
             }
         }
         for s in &self.plan_board_ui.board_sessions {
             if s.project_key == proj
-                && s.status != BoardSessionStatus::Working
-                && !self.is_terminal_busy(&s.terminal_id)
+                && self.can_clear_board_session(s)
                 && !finished_tids.contains(&s.terminal_id)
             {
                 finished_tids.push(s.terminal_id.clone());
             }
         }
 
-        for tid in finished_tids {
+        for tid in &finished_tids {
             if let Some(idx) = self
                 .terminals
                 .tabs
                 .iter()
-                .position(|t| t.id == tid && t.project_key == proj)
-                && !self.is_terminal_busy(&tid)
+                .position(|t| t.id == *tid && t.project_key == proj)
+                && !self.is_terminal_busy(tid)
             {
                 self.close_terminal_tab_by_index(idx);
             }
         }
 
-        self.plan_board_ui
-            .board_sessions
-            .retain(|s| s.project_key != proj || s.status == BoardSessionStatus::Working);
+        self.plan_board_ui.board_sessions.retain(|s| {
+            s.project_key != proj || !finished_tids.iter().any(|tid| tid == &s.terminal_id)
+        });
     }
 
     pub(crate) fn remove_board_note(&mut self, note_id: &str) {
