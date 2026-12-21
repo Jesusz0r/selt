@@ -474,20 +474,36 @@ fn settings_memories_lists_switches_scope_expands_deletes_and_clears() {
     assert!(rt.find("memory-body-0").is_none());
 
     // Expand project memory body.
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in("settings-body", "memory-toggle-0");
+    });
+    rt.frame(1.0 / 60.0);
     rt.click("memory-toggle-0");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("memory-body-0").is_some());
 
     // Remove project memory.
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in("settings-body", "memory-remove-0");
+    });
+    rt.frame(1.0 / 60.0);
     rt.click("memory-remove-0");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.settings_memories.project_memories.is_empty());
     assert!(rt.find("settings-memories-empty").is_some());
 
     // Switch to User scope and clear via 2-step confirmation.
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in("settings-body", "memory-scope-user");
+    });
+    rt.frame(1.0 / 60.0);
     rt.click("memory-scope-user");
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.settings_memories.user_memories.len(), 1);
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in("settings-body", "memory-clear-all");
+    });
+    rt.frame(1.0 / 60.0);
     rt.click("memory-clear-all");
     rt.frame(1.0 / 60.0);
     assert_eq!(
