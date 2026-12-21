@@ -16,17 +16,16 @@ pub(crate) struct ActivityUiState {
 
 impl AppState {
     pub(crate) fn activity_accept_all_files(&mut self) {
-        let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) else {
-            return;
-        };
-        let _ = self.timeline.accept_all_files(&tid);
+        let scope = self.review_scope_for_ui();
+        let root = self.review_root_for_scope(&scope);
+        self.timeline.accept_all_in_scope(&scope, root.as_deref());
         self.activity_ui.confirm_clear_files = false;
         self.review_ui.active_path = None;
         if self
             .review_ui
             .undo_revert
             .as_ref()
-            .is_some_and(|u| u.terminal_id == tid)
+            .is_some_and(|u| u.scope == scope)
         {
             self.review_ui.undo_revert = None;
         }
@@ -35,12 +34,10 @@ impl AppState {
     }
 
     pub(crate) fn activity_revert_all_files_step(&mut self) {
-        let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) else {
-            return;
-        };
+        let scope = self.review_scope_for_ui();
         let files: Vec<String> = self
             .timeline
-            .modified_files(&tid)
+            .modified_files_for_scope(&scope)
             .into_iter()
             .map(|f| f.rel_path.clone())
             .collect();
@@ -59,7 +56,7 @@ impl AppState {
             );
             return;
         }
-        let Some(root) = self.active_root() else {
+        let Some(root) = self.review_root_for_scope(&scope) else {
             self.activity_ui.confirm_clear_files = false;
             return;
         };
@@ -74,7 +71,10 @@ impl AppState {
         let mut reverted = 0usize;
         let mut failed = 0usize;
         for rel in files {
-            match self.timeline.revert_file_checked(&tid, &root, &rel, None) {
+            match self
+                .timeline
+                .revert_file_checked_in_scope(&scope, &root, &rel, None)
+            {
                 Ok(_) => {
                     if let Ok(disk_now) =
                         selt_runtime::workspace::WorkspaceManager::read_text_file(&root, &rel)
@@ -94,7 +94,7 @@ impl AppState {
         self.activity_ui.confirm_clear_files = false;
         self.review_ui.active_path = self
             .timeline
-            .modified_files(&tid)
+            .modified_files_for_scope(&scope)
             .first()
             .map(|f| f.rel_path.clone());
         self.refresh_tree();
@@ -102,7 +102,7 @@ impl AppState {
             .review_ui
             .undo_revert
             .as_ref()
-            .is_some_and(|u| u.terminal_id == tid)
+            .is_some_and(|u| u.scope == scope)
         {
             self.review_ui.undo_revert = None;
         }

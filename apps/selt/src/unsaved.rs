@@ -94,7 +94,10 @@ impl AppState {
         if self.workspace.set_active(idx) {
             self.swap_editor_for_active_project();
             self.refresh_detected_verify_command();
+            self.sync_terminal_review_scopes();
             self.refresh_active_branch();
+            self.refresh_git_review_status();
+            self.refresh_review_hunks();
             self.refresh_tree();
             self.refresh_project_permissions();
             crate::terminal_chooser::sync_terminals_for_active_project(self);
@@ -919,7 +922,10 @@ impl AppState {
         self.workspace.close_project(idx);
         self.swap_editor_for_active_project();
         self.sync_watcher_roots();
+        self.sync_terminal_review_scopes();
         self.refresh_active_branch();
+        self.refresh_git_review_status();
+        self.refresh_review_hunks();
         self.refresh_tree();
         crate::terminal_chooser::sync_terminals_for_active_project(self);
         self.persist_preferences_if_healthy();

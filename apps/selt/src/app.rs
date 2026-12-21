@@ -33,7 +33,7 @@ use selt_shared::preferences::{AppPreferences, SoundEvent, default_app_preferenc
 use selt_terminal::state::{TerminalLayout, TerminalManager};
 
 use crate::activity_pane::ActivityUiState;
-use crate::bg_ops::{AsyncPreviewRpcTable, AsyncTreeHub, BgDraftWriter};
+use crate::bg_ops::{AsyncPreviewRpcTable, AsyncReviewHub, AsyncTreeHub, BgDraftWriter};
 use crate::checks_panel::ChecksUiState;
 use crate::commit_modal::CommitModalState;
 use crate::context_menu::ContextMenuState;
@@ -145,6 +145,7 @@ pub(crate) struct AppState {
     pub(crate) active_branch: Option<String>,
     pub(crate) cached_tree: Vec<TreeNode>,
     pub(crate) bg_tree: AsyncTreeHub,
+    pub(crate) bg_review: AsyncReviewHub,
     pub(crate) explorer_scroll_y: f32,
     pub(crate) explorer_viewport_h: f32,
     pub(crate) explorer_filter: TextEdit,
@@ -302,6 +303,7 @@ impl AppState {
             active_branch: None,
             cached_tree: Vec::new(),
             bg_tree: AsyncTreeHub::default(),
+            bg_review: AsyncReviewHub::default(),
             explorer_scroll_y: 0.0,
             explorer_viewport_h: 600.0,
             explorer_filter: TextEdit::new(""),
@@ -782,7 +784,9 @@ impl AppState {
             }
         }
         self.sync_watcher_roots();
+        self.sync_terminal_review_scopes();
         self.refresh_active_branch();
+        self.refresh_git_review_status();
         self.refresh_tree();
         if let Some(project) = self.workspace.active_project() {
             let key = project.storage_key.clone();
@@ -1009,6 +1013,7 @@ impl AppState {
             .map(ProjectWatcher::drain_events)
             .unwrap_or_default();
         if !fs_events.is_empty() {
+            self.sync_terminal_review_scopes();
             let active = self.active_root();
             let mut affected_roots: Vec<PathBuf> = Vec::new();
             for ev in fs_events {
@@ -1052,6 +1057,7 @@ impl AppState {
                 }
             }
             self.refresh_tree();
+            self.refresh_git_review_status();
             self.refresh_review_hunks();
             self.verify.invalidate_for_roots(
                 &affected_roots,
@@ -1095,6 +1101,12 @@ impl AppState {
         {
             self.cached_tree = nodes;
             self.clamp_explorer_scroll();
+            changed = true;
+        }
+        if let Some((scope, root, snap)) = self.bg_review.poll()
+            && self.timeline.reconcile_git_snapshot(&scope, &root, &snap)
+        {
+            self.refresh_review_hunks();
             changed = true;
         }
         if self.explorer_content.poll_bg() {
@@ -1196,11 +1208,19 @@ impl AppState {
             changed = true;
         }
         if self.terminals.poll() {
+            self.sync_terminal_review_scopes();
             let active_root = self.active_root();
             let mut mutated = false;
+            let mut any_settled = false;
             let mut dirty_rosters: HashSet<String> = HashSet::new();
             let sidecar_events = self.terminals.take_sidecar_events();
             for ev in &sidecar_events {
+                if matches!(
+                    ev.kind,
+                    selt_runtime::sidecar::SidecarEventKind::AgentSettled { .. }
+                ) {
+                    any_settled = true;
+                }
                 if let selt_runtime::sidecar::SidecarEventKind::SessionTitle { ref title, custom } =
                     ev.kind
                     && let Some(proj_key) = self.terminals.apply_tab_title(
@@ -1244,6 +1264,11 @@ impl AppState {
                     .iter()
                     .find(|t| t.id == ev.terminal_id)
                     .and_then(|tab| {
+                        if self.worldlines.is_candidate_terminal(&tab.id)
+                            && !tab.cwd.as_os_str().is_empty()
+                        {
+                            return Some(tab.cwd.clone());
+                        }
                         self.workspace
                             .projects()
                             .iter()
@@ -1267,6 +1292,9 @@ impl AppState {
                 if !self.is_terminal_focused(&tid) {
                     self.dispatch_sound_alert(SoundEvent::TerminalBell);
                 }
+            }
+            if mutated || any_settled {
+                self.refresh_git_review_status();
             }
             if mutated || !sidecar_events.is_empty() {
                 self.refresh_review_hunks();

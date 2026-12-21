@@ -186,6 +186,16 @@ pub(crate) fn op_ls_tracked(req: &Value) -> Result<Value, String> {
 
 // ------------------------------------------------- candidate repo queries --
 
+fn status_flags_to_kind(flags: git2::Status) -> &'static str {
+    if flags.is_wt_deleted() || (flags.is_index_deleted() && !flags.is_wt_new()) {
+        "deleted"
+    } else if flags.is_wt_new() || flags.is_index_new() {
+        "created"
+    } else {
+        "modified"
+    }
+}
+
 /// The working-directory status of a candidate repo: staged, unstaged,
 /// and untracked changes as porcelain would report them.
 pub(crate) fn op_repo_status(req: &Value) -> Result<Value, String> {
@@ -196,13 +206,7 @@ pub(crate) fn op_repo_status(req: &Value) -> Result<Value, String> {
     for status in statuses.iter() {
         let path = require_utf8_git_path(status.path(), "status")?;
         let flags = status.status();
-        let kind = if flags.is_wt_deleted() || flags.is_index_deleted() {
-            "deleted"
-        } else if flags.is_wt_new() || flags.is_index_new() {
-            "created"
-        } else {
-            "modified"
-        };
+        let kind = status_flags_to_kind(flags);
         changes.push(json!({ "relPath": path, "status": kind }));
     }
     changes.sort_by(|x, y| {
@@ -212,6 +216,150 @@ pub(crate) fn op_repo_status(req: &Value) -> Result<Value, String> {
             .cmp(y.get("relPath").and_then(Value::as_str).unwrap_or(""))
     });
     Ok(json!({ "changes": changes }))
+}
+
+/// Fast single-open working-tree status + bounded UTF-8 `HEAD` baselines for Change Review.
+/// Returns `{ "isRepo": false, "changes": [] }` for non-Git directories.
+pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
+    const DEFAULT_LIMIT: usize = 200;
+    const MAX_LIMIT: usize = 500;
+    const MAX_TEXT_BYTES: usize = 512 * 1024;
+
+    let root = PathBuf::from(s(req, "root")?);
+    let root = normalize_system_alias_path(&root, "repository root")
+        .map_err(|err| format!("repo-review-status failed: {err}"))?;
+    let repo = match Repository::open_ext(&root, RepositoryOpenFlags::empty(), None::<&str>) {
+        Ok(repo) => repo,
+        Err(err) if err.code() == ErrorCode::NotFound && !git_marker_present(&root)? => {
+            return Ok(json!({ "isRepo": false, "changes": [] }));
+        }
+        Err(err) => return Err(format!("repo-review-status failed: {err}")),
+    };
+    let workdir = repo
+        .workdir()
+        .map(canonical_git_workdir)
+        .transpose()?
+        .map(PathBuf::from);
+    let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let prefix = workdir
+        .as_deref()
+        .and_then(|wd| canonical_root.strip_prefix(wd).ok())
+        .filter(|p| !p.as_os_str().is_empty());
+
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .renames_head_to_index(false);
+    let statuses = repo
+        .statuses(Some(&mut opts))
+        .map_err(|e| format!("repo-review-status failed: {e}"))?;
+    let head_tree = match repo.head() {
+        Ok(head) => Some(
+            head.peel_to_tree()
+                .map_err(|e| format!("repo-review-status head tree failed: {e}"))?,
+        ),
+        Err(err) if err.code() == ErrorCode::UnbornBranch => None,
+        Err(err) => return Err(format!("repo-review-status head failed: {err}")),
+    };
+
+    let limit = req
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_LIMIT)
+        .min(MAX_LIMIT);
+
+    let mut changes: Vec<Value> = Vec::new();
+    for status in statuses.iter() {
+        if changes.len() >= limit {
+            break;
+        }
+        let flags = status.status();
+        if flags.is_ignored() {
+            continue;
+        }
+        let repo_rel = require_utf8_git_path(status.path(), "status")?;
+        if repo_rel.ends_with('/') || !is_safe_relative(&repo_rel) || has_git_segment(&repo_rel) {
+            continue;
+        }
+        let rel_path = if let Some(pfx) = prefix {
+            let Ok(stripped) = std::path::Path::new(&repo_rel).strip_prefix(pfx) else {
+                continue;
+            };
+            let Some(s) = stripped.to_str() else {
+                continue;
+            };
+            if s.is_empty() {
+                continue;
+            }
+            s.replace('\\', "/")
+        } else {
+            repo_rel.clone()
+        };
+
+        let kind = status_flags_to_kind(flags);
+
+        let head_text = if let Some(tree) = head_tree.as_ref() {
+            match tree_lookup(&repo, tree.id(), &repo_rel, TreeLookupKind::Blob)? {
+                Some((_, oid)) => {
+                    let size = git_blob_size_bounded(&repo, oid, &format!("blob {repo_rel}"))?;
+                    if size > MAX_TEXT_BYTES as u64 {
+                        continue;
+                    }
+                    let bytes = git_blob_bytes_bounded(
+                        &repo,
+                        oid,
+                        MAX_TEXT_BYTES as u64,
+                        &format!("blob {repo_rel}"),
+                    )?;
+                    match String::from_utf8(bytes) {
+                        Ok(text) => Some(text),
+                        Err(_) => continue,
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        if kind == "deleted" {
+            if head_text.is_none() {
+                continue;
+            }
+        } else {
+            let full = root.join(&rel_path);
+            if full.is_dir() {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.len() > MAX_TEXT_BYTES as u64 {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&full) else {
+                continue;
+            };
+            if std::str::from_utf8(&bytes).is_err() {
+                continue;
+            }
+        }
+
+        changes.push(json!({
+            "relPath": rel_path,
+            "status": kind,
+            "headText": head_text,
+        }));
+    }
+
+    changes.sort_by(|x, y| {
+        x.get("relPath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(y.get("relPath").and_then(Value::as_str).unwrap_or(""))
+    });
+    Ok(json!({ "isRepo": true, "changes": changes }))
 }
 
 /// The committed changes between two commits of a candidate repo.
@@ -676,5 +824,52 @@ mod tests {
         let detached = super::op_git_branch(&json!({ "root": root })).expect("detached head");
         let expected_prefix: String = oid.to_string().chars().take(7).collect();
         assert_eq!(detached["branch"], json!(expected_prefix));
+    }
+
+    #[test]
+    fn repo_review_status_reports_non_repo_unborn_modified_created_and_deleted() {
+        let non_repo = TestTempDir::new("review-status-non-repo");
+        let resp = super::op_repo_review_status(&json!({ "root": non_repo.path() })).unwrap();
+        assert_eq!(resp, json!({ "isRepo": false, "changes": [] }));
+
+        let fixture = TestTempDir::new("review-status-repo");
+        let root = fixture.path();
+        let repo = Repository::init(root).expect("init repo");
+        fs::write(root.join("unborn.txt"), "draft\n").unwrap();
+        let unborn = super::op_repo_review_status(&json!({ "root": root })).unwrap();
+        assert_eq!(unborn["isRepo"], json!(true));
+        assert_eq!(
+            unborn["changes"],
+            json!([{ "relPath": "unborn.txt", "status": "created", "headText": null }])
+        );
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/mod.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        fs::write(root.join("src/del.rs"), "pub fn gone() {}\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("unborn.txt")).unwrap();
+        index.add_path(Path::new("src/mod.rs")).unwrap();
+        index.add_path(Path::new("src/del.rs")).unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Selt", "dev@selt.local").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        fs::write(root.join("src/mod.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        fs::remove_file(root.join("src/del.rs")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/new.rs"), "pub const N: i32 = 7;\n").unwrap();
+
+        let status = super::op_repo_review_status(&json!({ "root": root })).unwrap();
+        assert_eq!(status["isRepo"], json!(true));
+        assert_eq!(
+            status["changes"],
+            json!([
+                { "relPath": "src/del.rs", "status": "deleted", "headText": "pub fn gone() {}\n" },
+                { "relPath": "src/mod.rs", "status": "modified", "headText": "pub fn v() -> i32 { 1 }\n" },
+                { "relPath": "sub/new.rs", "status": "created", "headText": null },
+            ])
+        );
     }
 }

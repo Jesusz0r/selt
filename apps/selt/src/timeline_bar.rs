@@ -189,7 +189,9 @@ fn timeline_step_btn(
 pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
     let tid = state.terminals.active_tab()?.id.clone();
     let events = state.timeline.events_for(&tid);
-    let mod_count = state.timeline.modified_count(&tid);
+    let mod_count = state
+        .timeline
+        .modified_count_for_scope(&state.active_review_scope());
     if events.is_empty() && mod_count == 0 {
         return None;
     }
@@ -601,7 +603,7 @@ impl AppState {
                         .find(|f| f.rel_path == prev_rel)
                         .and_then(|f| f.baseline.clone());
                     self.review_ui.undo_revert = Some(crate::review_panel::UndoRevertBanner {
-                        terminal_id: terminal_id.to_string(),
+                        scope: self.timeline.scope_for_terminal(terminal_id),
                         rel_path: prev_rel,
                         content: prev_content,
                         baseline,

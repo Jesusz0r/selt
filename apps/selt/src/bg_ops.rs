@@ -15,6 +15,7 @@ use selt_runtime::preview::AsyncPreviewRpcId;
 use selt_runtime::search::{ContentMatch, content_search, list_project_files};
 use selt_runtime::session_retention::{RetentionPolicy, RetentionReport, SessionRetentionOwner};
 use selt_runtime::session_search::{SessionHit, search_sessions};
+use selt_runtime::timeline::{GitReviewSnapshot, ReviewScope, scan_git_review_status};
 use selt_runtime::workspace::{TreeNode, scan_tree};
 use selt_shared::web_preview::PreviewGetProperty;
 
@@ -208,6 +209,61 @@ impl AsyncTreeHub {
                 Ok((gen_id, key, nodes)) => {
                     if gen_id == self.generation {
                         latest = Some((key, nodes));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.rx = None;
+        }
+        latest
+    }
+}
+
+/// Off-UI-thread Git working-tree review scanner with monotonic generation filtering.
+#[derive(Default)]
+pub(crate) struct AsyncReviewHub {
+    generation: u64,
+    rx: Option<mpsc::Receiver<(u64, ReviewScope, PathBuf, GitReviewSnapshot)>>,
+}
+
+impl AsyncReviewHub {
+    pub(crate) fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.rx = None;
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        scope: ReviewScope,
+        root: PathBuf,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let snapshot = scan_git_review_status(&root);
+            let _ = tx.send((generation, scope, root, snapshot));
+            waker();
+        });
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<(ReviewScope, PathBuf, GitReviewSnapshot)> {
+        let rx = self.rx.as_ref()?;
+        let mut latest = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok((gen_id, scope, root, snapshot)) => {
+                    if gen_id == self.generation {
+                        latest = Some((scope, root, snapshot));
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,

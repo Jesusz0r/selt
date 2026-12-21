@@ -516,3 +516,90 @@ fn timeline_coalesces_inflight_watcher_races_failed_edits_same_file_edits_and_em
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn review_scope_shares_project_state_and_reconciles_git_snapshots() {
+    let root = temp_dir("timeline-review-scope");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/shared.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    let proj_scope = ReviewScope::Project("proj-1".into());
+    store.bind_terminal_scope("root-term", proj_scope.clone());
+    store.bind_terminal_scope("child-term", proj_scope.clone());
+
+    // Child edits src/shared.rs; root sees the same single-owner project scope.
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "child-term".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolStart {
+                name: "edit_file".into(),
+                path: Some("src/shared.rs".into()),
+            },
+        },
+    );
+    fs::write(root.join("src/shared.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "child-term".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/shared.rs".into()),
+            },
+        },
+    );
+    assert_eq!(store.modified_count_for_scope(&proj_scope), 1);
+    assert_eq!(store.modified_count("root-term"), 1);
+
+    // Closing the child tab clears its timeline dots but preserves the project review state.
+    store.remove_terminal("child-term");
+    assert!(store.events_for("child-term").is_empty());
+    assert_eq!(store.modified_count_for_scope(&proj_scope), 1);
+
+    // Git snapshot adds an external edit, keeps accepted files hidden until re-edited,
+    // and clears files once no longer dirty in Git (e.g. external commit).
+    fs::write(root.join("src/ext.rs"), "pub const E: i32 = 2;\n").unwrap();
+    let snap = GitReviewSnapshot {
+        is_repo: true,
+        changes: vec![
+            GitReviewEntry {
+                rel_path: "src/shared.rs".into(),
+                status: ReviewFileStatus::Modified,
+                head_text: Some("pub fn v() -> i32 { 1 }\n".into()),
+            },
+            GitReviewEntry {
+                rel_path: "src/ext.rs".into(),
+                status: ReviewFileStatus::Modified,
+                head_text: Some("pub const E: i32 = 1;\n".into()),
+            },
+        ],
+    };
+    assert!(store.reconcile_git_snapshot(&proj_scope, &root, &snap));
+    assert_eq!(store.modified_count_for_scope(&proj_scope), 2);
+
+    // Accept src/ext.rs: stays hidden across identical Git snapshot polls.
+    store.accept_file_in_scope(&proj_scope, Some(&root), "src/ext.rs");
+    assert_eq!(store.modified_count_for_scope(&proj_scope), 1);
+    assert!(!store.reconcile_git_snapshot(&proj_scope, &root, &snap));
+    assert_eq!(store.modified_count_for_scope(&proj_scope), 1);
+
+    // Re-editing src/ext.rs re-surfaces it immediately.
+    fs::write(root.join("src/ext.rs"), "pub const E: i32 = 3;\n").unwrap();
+    assert!(store.reconcile_git_snapshot(&proj_scope, &root, &snap));
+    assert_eq!(store.modified_count_for_scope(&proj_scope), 2);
+
+    // External commit (empty Git dirty list) clears git-backed entries cleanly.
+    let clean = GitReviewSnapshot {
+        is_repo: true,
+        changes: Vec::new(),
+    };
+    assert!(store.reconcile_git_snapshot(&proj_scope, &root, &clean));
+    assert_eq!(store.modified_count_for_scope(&proj_scope), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}

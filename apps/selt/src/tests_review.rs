@@ -244,3 +244,158 @@ fn review_diff_long_lines_scroll_horizontally_within_pane_bounds() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn review_shares_project_scope_across_subsessions_and_preserves_diffs_on_child_close() {
+    let data_dir = temp_dir("review-scope-subsession-data");
+    let proj_dir = temp_dir("review-scope-subsession-proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::write(proj_dir.join("src/sub.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let _tid_root = state.terminals.seed_demo_tab("root-agent", b"ready\r\n");
+    let tid_child = state.terminals.seed_demo_tab("sub-agent", b"working\r\n");
+    state.terminals.activate_tab(0);
+    state.sync_terminal_review_scopes();
+
+    // Child sub-session edits src/sub.rs; root sees it through the single project ReviewScope.
+    state.timeline.record_sidecar_event(
+        Some(&proj_dir),
+        &SidecarEvent {
+            terminal_id: tid_child.clone(),
+            generation: 1,
+            kind: SidecarEventKind::ToolStart {
+                name: "edit_file".into(),
+                path: Some("src/sub.rs".into()),
+            },
+        },
+    );
+    fs::write(proj_dir.join("src/sub.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+    state.timeline.record_sidecar_event(
+        Some(&proj_dir),
+        &SidecarEvent {
+            terminal_id: tid_child.clone(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/sub.rs".into()),
+            },
+        },
+    );
+
+    let scope = state.active_review_scope();
+    assert_eq!(state.timeline.modified_count_for_scope(&scope), 1);
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("right-rail-review-count").is_some());
+    assert!(rt.presented("timeline-review-btn").is_some());
+
+    // Open Review while focused on the root tab.
+    rt.click("right-rail-review");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("review-pane").is_some());
+    assert!(rt.presented("review-hunk-0").is_some());
+
+    // Closing the finished child sub-session keeps the project diff intact.
+    rt.update(|s, _| s.close_terminal_tab_by_index(1));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .timeline
+            .modified_count_for_scope(&rt.state.active_review_scope()),
+        1
+    );
+    assert!(rt.presented("review-pane").is_some());
+    assert!(rt.presented("review-hunk-0").is_some());
+
+    // Reverting restores disk content and clears the project review count.
+    rt.click("review-revert");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        fs::read_to_string(proj_dir.join("src/sub.rs")).unwrap(),
+        "pub fn v() -> i32 { 1 }\n"
+    );
+    assert_eq!(
+        rt.state
+            .timeline
+            .modified_count_for_scope(&rt.state.active_review_scope()),
+        0
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn review_discovers_git_working_tree_changes_and_respects_accept_until_reedited() {
+    use std::process::Command;
+
+    let data_dir = temp_dir("review-git-data");
+    let proj_dir = temp_dir("review-git-proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::write(proj_dir.join("src/app.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&proj_dir)
+            .env("GIT_AUTHOR_NAME", "Selt")
+            .env("GIT_AUTHOR_EMAIL", "dev@selt.local")
+            .env("GIT_COMMITTER_NAME", "Selt")
+            .env("GIT_COMMITTER_EMAIL", "dev@selt.local")
+            .output()
+            .expect("run git fixture");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    };
+    git(&["init"]);
+    git(&["add", "."]);
+    git(&["-c", "commit.gpgsign=false", "commit", "-m", "init"]);
+
+    // Modify file outside Selt before opening the project.
+    fs::write(proj_dir.join("src/app.rs"), "pub fn v() -> i32 { 7 }\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let scope = state.active_review_scope();
+    assert_eq!(state.timeline.modified_count_for_scope(&scope), 1);
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("right-rail-review-count").is_some());
+
+    // Open Review and accept the file; refreshing Git status must keep it hidden.
+    rt.click("right-rail-review");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("review-hunk-0").is_some());
+    rt.click("review-accept");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .timeline
+            .modified_count_for_scope(&rt.state.active_review_scope()),
+        0
+    );
+    rt.update(|s, _| s.refresh_git_review_status());
+    assert_eq!(
+        rt.state
+            .timeline
+            .modified_count_for_scope(&rt.state.active_review_scope()),
+        0
+    );
+
+    // Editing the file again immediately re-surfaces it in Review.
+    fs::write(proj_dir.join("src/app.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
+    rt.update(|s, _| s.refresh_git_review_status());
+    assert_eq!(
+        rt.state
+            .timeline
+            .modified_count_for_scope(&rt.state.active_review_scope()),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

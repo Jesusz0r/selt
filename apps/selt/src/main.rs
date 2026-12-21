@@ -336,6 +336,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                     selt_runtime::os_notify::refresh_os_notification_status();
                 }
                 cleared_toast = s.clear_focused_toasts();
+                if !prev {
+                    s.refresh_git_review_status();
+                }
             }
             let mut focused_terminal = false;
             if focused && hooks::terminal_accepts_ime(s) && !s.has_focused_text_input() {

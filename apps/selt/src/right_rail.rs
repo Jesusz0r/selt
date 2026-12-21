@@ -193,9 +193,9 @@ pub(crate) fn right_rail(
     let plan_dot = plan_working.then_some(p.accent);
 
     let active_tid = state.terminals.active_tab().map(|t| t.id.as_str());
-    let mod_count = active_tid
-        .map(|tid| state.timeline.modified_count(tid))
-        .unwrap_or(0);
+    let mod_count = state
+        .timeline
+        .modified_count_for_scope(&state.active_review_scope());
     let review_label = if mod_count > 0 {
         format!("Review · {mod_count} modified")
     } else {

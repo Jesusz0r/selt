@@ -237,16 +237,7 @@ impl AppState {
                 self.open_plan_board_panel();
             }
             RightPane::Review => {
-                if self.terminals.active_tab().is_some() {
-                    self.open_review_for_active_terminal();
-                } else {
-                    self.set_terminal_fullscreen(false);
-                    self.set_right_pane(RightPane::Review);
-                    self.review_ui.snapshot_view = None;
-                    self.review_ui.terminal_id = None;
-                    self.review_ui.active_path = None;
-                    self.active_pane = ActivePane::Editor;
-                }
+                self.open_review_for_active_terminal();
             }
             RightPane::Checks => {
                 self.open_checks_panel();
@@ -544,10 +535,16 @@ impl AppState {
                 self.persist_project_claims(&pk);
             }
             self.release_agent_lease(&tid);
+            self.sync_terminal_review_scopes();
+            let is_worldline_tab = self.worldlines.is_candidate_terminal(&tid);
             self.timeline.remove_terminal(&tid);
             self.verify.remove_terminal(&tid);
             if self.review_ui.terminal_id.as_deref() == Some(tid.as_str()) {
-                self.close_review_pane();
+                if is_worldline_tab {
+                    self.close_review_pane();
+                } else {
+                    self.review_ui.terminal_id = None;
+                }
             }
             if let Some(inbox_dir) = self
                 .terminals
@@ -566,6 +563,9 @@ impl AppState {
             }
         }
         self.terminals.close_tab(idx);
+        if self.right_pane == RightPane::Review {
+            self.refresh_review_hunks();
+        }
         if was_agent_or_cli
             && !notified_parent
             && let Some(ref proj_key) = closed_proj_key

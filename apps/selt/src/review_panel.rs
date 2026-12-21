@@ -4,10 +4,14 @@
 //! buttons, whole-file Accept / Revert with 1-click Undo banner, file switcher
 //! pills, and read-only timeline moment snapshot inspection.
 
+use std::path::PathBuf;
+
 use rune::tok::{TextStyle, radius};
 use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use selt_runtime::commit_message::{CommitDiffFile, CommitFileStatus};
-use selt_runtime::timeline::{ReviewFileStatus, content_sha256_hex};
+use selt_runtime::timeline::{
+    ReviewFileStatus, ReviewScope, content_sha256_hex, scan_git_review_status,
+};
 use selt_runtime::workspace::WorkspaceManager;
 use selt_shared::review_hunk::{ReviewHunkSpec, ReviewHunkView};
 
@@ -18,7 +22,7 @@ use crate::timeline_bar::SnapshotPreview;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UndoRevertBanner {
-    pub(crate) terminal_id: String,
+    pub(crate) scope: ReviewScope,
     pub(crate) rel_path: String,
     pub(crate) content: String,
     pub(crate) baseline: Option<String>,
@@ -65,6 +69,83 @@ impl Default for ReviewUiState {
 }
 
 impl AppState {
+    pub(crate) fn sync_terminal_review_scopes(&mut self) {
+        let bindings: Vec<(String, ReviewScope)> = self
+            .terminals
+            .tabs
+            .iter()
+            .map(|tab| {
+                let scope = if self.worldlines.is_candidate_terminal(&tab.id) {
+                    ReviewScope::Terminal(tab.id.clone())
+                } else {
+                    ReviewScope::Project(selt_shared::project_keys::canonicalize_project_key(
+                        &tab.project_key,
+                    ))
+                };
+                (tab.id.clone(), scope)
+            })
+            .collect();
+        for (tid, scope) in bindings {
+            self.timeline.bind_terminal_scope(&tid, scope);
+        }
+    }
+
+    pub(crate) fn active_review_scope(&self) -> ReviewScope {
+        if let Some(active) = self.terminals.active_tab() {
+            if self.worldlines.is_candidate_terminal(&active.id) {
+                return ReviewScope::Terminal(active.id.clone());
+            }
+            if !self.timeline.has_bound_scope(&active.id) {
+                let legacy = ReviewScope::Terminal(active.id.clone());
+                if self.timeline.modified_count_for_scope(&legacy) > 0 {
+                    return legacy;
+                }
+            }
+        }
+        ReviewScope::Project(selt_shared::project_keys::canonicalize_project_key(
+            &self.active_project_key(),
+        ))
+    }
+
+    pub(crate) fn review_scope_for_ui(&self) -> ReviewScope {
+        if let Some(tid) = self.review_ui.terminal_id.as_deref()
+            && self.worldlines.is_candidate_terminal(tid)
+        {
+            return ReviewScope::Terminal(tid.to_string());
+        }
+        self.active_review_scope()
+    }
+
+    pub(crate) fn review_root_for_scope(&self, scope: &ReviewScope) -> Option<PathBuf> {
+        if let ReviewScope::Terminal(tid) = scope
+            && self.worldlines.is_candidate_terminal(tid)
+            && let Some(tab) = self.terminals.tabs.iter().find(|t| t.id == *tid)
+            && !tab.cwd.as_os_str().is_empty()
+        {
+            return Some(tab.cwd.clone());
+        }
+        self.active_root()
+    }
+
+    pub(crate) fn refresh_git_review_status(&mut self) {
+        let scope = self.active_review_scope();
+        let Some(root) = self.review_root_for_scope(&scope) else {
+            self.bg_review.cancel();
+            return;
+        };
+        if !root.is_dir() {
+            return;
+        }
+        if let Some(wake) = self.bg_wake.clone() {
+            self.bg_review.dispatch(scope, root, wake);
+        } else {
+            let snap = scan_git_review_status(&root);
+            if self.timeline.reconcile_git_snapshot(&scope, &root, &snap) {
+                self.refresh_review_hunks();
+            }
+        }
+    }
+
     pub(crate) fn refresh_review_hunks(&mut self) {
         self.review_ui.cached_hunks.clear();
         self.review_ui.cached_baseline.clear();
@@ -74,15 +155,8 @@ impl AppState {
         if self.right_pane != RightPane::Review || self.review_ui.snapshot_view.is_some() {
             return;
         }
-        let Some(tid) = self
-            .review_ui
-            .terminal_id
-            .clone()
-            .or_else(|| self.terminals.active_tab().map(|t| t.id.clone()))
-        else {
-            return;
-        };
-        let files = self.timeline.modified_files(&tid);
+        let scope = self.review_scope_for_ui();
+        let files = self.timeline.modified_files_for_scope(&scope);
         let active_path = self
             .review_ui
             .active_path
@@ -90,11 +164,12 @@ impl AppState {
             .filter(|ap| files.iter().any(|f| f.rel_path == *ap))
             .or_else(|| files.first().map(|f| f.rel_path.clone()));
         self.review_ui.active_path = active_path.clone();
-        let (Some(rel), Some(root)) = (active_path.as_deref(), self.active_root()) else {
+        let (Some(rel), Some(root)) = (active_path.as_deref(), self.review_root_for_scope(&scope))
+        else {
             self.review_ui.active_hunk_idx = 0;
             return;
         };
-        match self.timeline.hunks_for_file(&tid, &root, rel) {
+        match self.timeline.hunks_for_scope(&scope, &root, rel) {
             Ok((base, cur, hunks)) => {
                 self.review_ui.cached_disk_hash = Some(content_sha256_hex(cur.as_bytes()));
                 self.review_ui.cached_baseline = base;
@@ -146,36 +221,29 @@ impl AppState {
     }
 
     pub(crate) fn hide_review_pane_if_empty(&mut self) {
-        let has_matching_undo =
-            self.review_ui.undo_revert.as_ref().is_some_and(|u| {
-                self.review_ui.terminal_id.as_deref() == Some(u.terminal_id.as_str())
-            });
+        let scope = self.review_scope_for_ui();
+        let has_matching_undo = self
+            .review_ui
+            .undo_revert
+            .as_ref()
+            .is_some_and(|u| u.scope == scope);
         if self.right_pane != RightPane::Review
             || self.review_ui.snapshot_view.is_some()
             || has_matching_undo
         {
             return;
         }
-        let has_files = self
-            .review_ui
-            .terminal_id
-            .as_deref()
-            .is_some_and(|tid| !self.timeline.modified_files(tid).is_empty());
-        if !has_files {
+        if self.timeline.modified_count_for_scope(&scope) == 0 {
             self.close_review_pane();
             self.pending_focus_terminal = true;
         }
     }
 
     pub(crate) fn open_review_for_active_terminal(&mut self) {
-        let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) else {
-            self.push_toast(
-                crate::notifications::ToastTone::Warning,
-                "No active terminal to review",
-            );
-            return;
-        };
-        let files = self.timeline.modified_files(&tid);
+        self.sync_terminal_review_scopes();
+        let tid = self.terminals.active_tab().map(|t| t.id.clone());
+        let scope = self.active_review_scope();
+        let files = self.timeline.modified_files_for_scope(&scope);
         let first_path = files.first().map(|f| f.rel_path.clone());
         let keep_active = self
             .review_ui
@@ -187,10 +255,11 @@ impl AppState {
         self.review_ui.snapshot_view = None;
         self.review_ui.snapshot_scroll_x = 0.0;
         self.review_ui.snapshot_scroll_y = 0.0;
-        self.review_ui.terminal_id = Some(tid);
+        self.review_ui.terminal_id = tid;
         self.review_ui.active_path = keep_active.or(first_path);
         self.terminal_fullscreen = false;
         self.active_pane = ActivePane::Editor;
+        self.refresh_git_review_status();
         self.refresh_review_hunks();
     }
 
@@ -201,20 +270,13 @@ impl AppState {
     }
 
     pub(crate) fn suggest_commit_for_active_review(&mut self) {
-        let Some(tid) = self
-            .review_ui
-            .terminal_id
-            .clone()
-            .or_else(|| self.terminals.active_tab().map(|t| t.id.clone()))
-        else {
-            return;
-        };
-        let Some(root) = self.active_root() else {
+        let scope = self.review_scope_for_ui();
+        let Some(root) = self.review_root_for_scope(&scope) else {
             return;
         };
         let files: Vec<CommitDiffFile> = self
             .timeline
-            .modified_files(&tid)
+            .modified_files_for_scope(&scope)
             .into_iter()
             .map(|f| {
                 let after = WorkspaceManager::read_text_file(&root, &f.rel_path).ok();
@@ -235,16 +297,16 @@ impl AppState {
     }
 
     pub(crate) fn review_accept_active_file(&mut self) {
-        let (Some(tid), Some(path)) = (
-            self.review_ui.terminal_id.clone(),
-            self.review_ui.active_path.clone(),
-        ) else {
+        let Some(path) = self.review_ui.active_path.clone() else {
             return;
         };
-        self.timeline.accept_file(&tid, &path);
+        let scope = self.review_scope_for_ui();
+        let root = self.review_root_for_scope(&scope);
+        self.timeline
+            .accept_file_in_scope(&scope, root.as_deref(), &path);
         self.review_ui.active_path = self
             .timeline
-            .modified_files(&tid)
+            .modified_files_for_scope(&scope)
             .first()
             .map(|f| f.rel_path.clone());
         self.refresh_review_hunks();
@@ -252,11 +314,11 @@ impl AppState {
     }
 
     pub(crate) fn review_revert_active_file(&mut self) {
-        let (Some(tid), Some(path), Some(root)) = (
-            self.review_ui.terminal_id.clone(),
-            self.review_ui.active_path.clone(),
-            self.active_root(),
-        ) else {
+        let Some(path) = self.review_ui.active_path.clone() else {
+            return;
+        };
+        let scope = self.review_scope_for_ui();
+        let Some(root) = self.review_root_for_scope(&scope) else {
             return;
         };
         let lease = match self.leases.acquire(&root, "review") {
@@ -267,9 +329,12 @@ impl AppState {
             }
         };
         let expected_hash = self.review_ui.cached_disk_hash.clone();
-        let res = self
-            .timeline
-            .revert_file_checked(&tid, &root, &path, expected_hash.as_deref());
+        let res = self.timeline.revert_file_checked_in_scope(
+            &scope,
+            &root,
+            &path,
+            expected_hash.as_deref(),
+        );
         self.leases.release(&lease);
         match res {
             Ok(outcome) => {
@@ -282,14 +347,14 @@ impl AppState {
                 let baseline = outcome.baseline;
                 self.review_ui.undo_revert =
                     outcome.previous_disk.map(|content| UndoRevertBanner {
-                        terminal_id: tid.clone(),
+                        scope: scope.clone(),
                         rel_path: outcome.rel_path,
                         content,
                         baseline,
                     });
                 self.review_ui.active_path = self
                     .timeline
-                    .modified_files(&tid)
+                    .modified_files_for_scope(&scope)
                     .first()
                     .map(|f| f.rel_path.clone());
                 self.refresh_review_hunks();
@@ -303,8 +368,10 @@ impl AppState {
     }
 
     pub(crate) fn review_undo_last_revert(&mut self) {
-        let (Some(undo), Some(root)) = (self.review_ui.undo_revert.clone(), self.active_root())
-        else {
+        let Some(undo) = self.review_ui.undo_revert.clone() else {
+            return;
+        };
+        let Some(root) = self.review_root_for_scope(&undo.scope) else {
             return;
         };
         let lease = match self.leases.acquire(&root, "review-undo") {
@@ -319,13 +386,15 @@ impl AppState {
         match write_res {
             Ok(()) => {
                 self.review_ui.undo_revert = None;
-                self.timeline.restore_reverted_file(
-                    &undo.terminal_id,
+                self.timeline.restore_reverted_file_in_scope(
+                    &undo.scope,
                     &undo.rel_path,
                     undo.baseline,
                     &undo.content,
                 );
-                self.review_ui.terminal_id = Some(undo.terminal_id);
+                if let ReviewScope::Terminal(tid) = &undo.scope {
+                    self.review_ui.terminal_id = Some(tid.clone());
+                }
                 self.review_ui.active_path = Some(undo.rel_path.clone());
                 self.editor.apply_disk_change(&undo.rel_path, &undo.content);
                 self.refresh_tree();
@@ -339,20 +408,23 @@ impl AppState {
     }
 
     pub(crate) fn review_accept_hunk(&mut self, hunk: ReviewHunkSpec) {
-        let (Some(tid), Some(path), Some(root)) = (
-            self.review_ui.terminal_id.clone(),
-            self.review_ui.active_path.clone(),
-            self.active_root(),
-        ) else {
+        let Some(path) = self.review_ui.active_path.clone() else {
+            return;
+        };
+        let scope = self.review_scope_for_ui();
+        let Some(root) = self.review_root_for_scope(&scope) else {
             return;
         };
         let disk = WorkspaceManager::read_text_file(&root, &path).unwrap_or_default();
-        match self.timeline.accept_hunk(&tid, &path, &disk, &hunk) {
+        match self
+            .timeline
+            .accept_hunk_in_scope(&scope, &path, &disk, &hunk)
+        {
             Ok(out) => {
                 if out.fully_accepted {
                     self.review_ui.active_path = self
                         .timeline
-                        .modified_files(&tid)
+                        .modified_files_for_scope(&scope)
                         .first()
                         .map(|f| f.rel_path.clone());
                 }
@@ -367,11 +439,11 @@ impl AppState {
     }
 
     pub(crate) fn review_revert_hunk(&mut self, hunk: ReviewHunkSpec) {
-        let (Some(tid), Some(path), Some(root)) = (
-            self.review_ui.terminal_id.clone(),
-            self.review_ui.active_path.clone(),
-            self.active_root(),
-        ) else {
+        let Some(path) = self.review_ui.active_path.clone() else {
+            return;
+        };
+        let scope = self.review_scope_for_ui();
+        let Some(root) = self.review_root_for_scope(&scope) else {
             return;
         };
         let disk = WorkspaceManager::read_text_file(&root, &path).unwrap_or_default();
@@ -382,7 +454,9 @@ impl AppState {
                 return;
             }
         };
-        let res = self.timeline.revert_hunk(&tid, &root, &path, &disk, &hunk);
+        let res = self
+            .timeline
+            .revert_hunk_in_scope(&scope, &root, &path, &disk, &hunk);
         self.leases.release(&lease);
         match res {
             Ok(out) => {
@@ -395,7 +469,7 @@ impl AppState {
                 if out.fully_reverted {
                     self.review_ui.active_path = self
                         .timeline
-                        .modified_files(&tid)
+                        .modified_files_for_scope(&scope)
                         .first()
                         .map(|f| f.rel_path.clone());
                 }
@@ -577,13 +651,8 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         );
     }
 
-    let tid = state
-        .review_ui
-        .terminal_id
-        .clone()
-        .or_else(|| state.terminals.active_tab().map(|t| t.id.clone()))
-        .unwrap_or_default();
-    let files = state.timeline.modified_files(&tid);
+    let scope = state.review_scope_for_ui();
+    let files = state.timeline.modified_files_for_scope(&scope);
     let active_path = state
         .review_ui
         .active_path

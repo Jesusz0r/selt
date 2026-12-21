@@ -202,6 +202,15 @@ impl AppState {
                     );
                     return;
                 }
+                if !is_worldline {
+                    let scope = selt_runtime::timeline::ReviewScope::Project(
+                        selt_shared::project_keys::canonicalize_project_key(&proj_key),
+                    );
+                    for path in &task_file.paths {
+                        self.timeline
+                            .capture_baseline_for_scope(&scope, &root, path);
+                    }
+                }
                 if let Err(err) = self.plan_board_ui.subagent_host.handle_spawn(
                     &events_dir,
                     &ev.terminal_id,
@@ -443,6 +452,7 @@ impl AppState {
                 && !self.worldlines.is_candidate_terminal(&parent_tid)
             {
                 self.sync_subagent_project_claims(&parent_tid, &proj_key);
+                self.refresh_git_review_status();
             }
             if res.outcome == SubagentOutcome::Failed {
                 let detail = res.error.as_deref().unwrap_or("Subagent exited with error");
