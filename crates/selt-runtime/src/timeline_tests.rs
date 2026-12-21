@@ -879,7 +879,7 @@ fn delegated_multi_file_subagent_survives_watcher_burst_coalescing_and_parent_se
             generation: 1,
             kind: SidecarEventKind::AgentSettled {
                 outcome: Some("success".into()),
-                run_id: None,
+                critical_class: None,
             },
         },
     );
