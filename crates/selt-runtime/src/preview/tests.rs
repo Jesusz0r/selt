@@ -1468,3 +1468,71 @@ fn sidecar_crash_recovery_recreates_sessions() {
     drop(srv);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agent_screenshot_and_dom_work_while_preview_pane_is_hidden() {
+    let srv = spawn_test_http_server();
+    let port = srv.port;
+    let dir = temp_dir("hidden-wake");
+    let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+
+    let open = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/"),
+        preview_id: None,
+        project_id: Some("proj-hidden".into()),
+        clear_errors: false,
+        new_tab: false,
+    });
+    assert!(open.ok, "open failed: {:?}", open.error);
+    let pid = open.preview_id.unwrap();
+
+    // Hide/minimize the Browser pane.
+    mgr.sync_tab_visibility(false);
+    assert_eq!(mgr.tab_visibility_state(&pid), Some((false, true)));
+    let before_gen = mgr.session_by_id(&pid).unwrap().frame_generation;
+
+    // Submit async Screenshot while hidden -> wakes render visibility muted until frame arrives.
+    let rpc_id = mgr
+        .submit_agent_rpc(
+            PreviewAgentRequest::Screenshot {
+                selector: None,
+                rect: None,
+                format: None,
+                preview_id: Some(pid.clone()),
+                full_scale: false,
+            },
+            Some("proj-hidden"),
+            None,
+            None,
+        )
+        .expect("hidden screenshot should wait asynchronously for a fresh frame");
+    assert_eq!(mgr.tab_visibility_state(&pid), Some((true, true)));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut done = None;
+    while Instant::now() < deadline {
+        let _ = mgr.poll_detailed();
+        let completed = mgr.poll_completed_agent_rpcs();
+        if let Some((id, resp)) = completed.into_iter().find(|(id, _)| *id == rpc_id) {
+            done = Some((id, resp));
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (_, resp) = done.expect("hidden async screenshot should complete");
+    assert!(resp.ok, "hidden screenshot failed: {:?}", resp.error);
+    let after_gen = mgr.session_by_id(&pid).unwrap().frame_generation;
+    assert!(
+        after_gen > before_gen,
+        "hidden tab must repaint a fresh frame (before={before_gen}, after={after_gen})"
+    );
+    assert_eq!(
+        mgr.tab_visibility_state(&pid),
+        Some((false, true)),
+        "hidden tab must return to hidden & muted after RPC completes"
+    );
+
+    drop(mgr);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}

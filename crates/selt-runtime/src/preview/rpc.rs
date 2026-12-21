@@ -11,6 +11,7 @@ use crate::preview::manager::{AsyncPreviewRpcId, ScreenshotOutput};
 use crate::terminal::WakeCallback;
 
 pub(crate) const DEFAULT_SIDECAR_WAIT: Duration = Duration::from_secs(12);
+pub(crate) const HIDDEN_REPAINT_WAIT: Duration = Duration::from_millis(1500);
 const DEFAULT_CONDITIONAL_WAIT_MS: u64 = 20_000;
 const WAIT_TIMEOUT_MARGIN_MS: u64 = 3_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 65_000;
@@ -60,6 +61,7 @@ pub(crate) enum PendingRpcKind {
         format: Option<ScreenshotFormat>,
         full_scale: bool,
         expected_origin: Option<String>,
+        min_frame_gen: Option<u64>,
     },
     ScreenshotWaitRect {
         request_id: String,

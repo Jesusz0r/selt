@@ -29,7 +29,8 @@ use crate::preview::codec::{
     DEFAULT_JPEG_QUALITY, checked_rgba_len, crop_rgba, downscale_rgba, encode_jpeg, encode_png,
 };
 use crate::preview::rpc::{
-    DEFAULT_SIDECAR_WAIT, DeadlineWaker, PendingAgentRpc, PendingRpcKind, derive_dom_timeout,
+    DEFAULT_SIDECAR_WAIT, DeadlineWaker, HIDDEN_REPAINT_WAIT, PendingAgentRpc, PendingRpcKind,
+    derive_dom_timeout,
 };
 use crate::preview::sidecar::{
     BrowserEngineProcess, SidecarRecv, is_profile_active_or_stopping, profile_cache_lock,
@@ -131,6 +132,7 @@ pub struct WebPreviewManager {
     applied_logical_sizes: HashMap<String, (u32, u32)>,
     applied_scale_millis: HashMap<String, u32>,
     pane_visible: bool,
+    sync_agent_awake_id: Option<String>,
     tab_visibility: HashMap<String, (bool, bool)>,
     zoom_levels: HashMap<String, i32>,
 }
@@ -189,6 +191,7 @@ impl WebPreviewManager {
             applied_logical_sizes: HashMap::new(),
             applied_scale_millis: HashMap::new(),
             pane_visible: false,
+            sync_agent_awake_id: None,
             tab_visibility: HashMap::new(),
             zoom_levels: HashMap::new(),
         }
@@ -287,6 +290,7 @@ impl WebPreviewManager {
         if self.pending_rpcs.is_empty() {
             self.deadline_waker.clear();
         }
+        self.sync_tab_visibility(self.pane_visible);
     }
 
     pub fn has_pending_agent_rpcs(&self) -> bool {
@@ -314,6 +318,40 @@ impl WebPreviewManager {
         });
     }
 
+    fn has_active_agent_rpc_for(&self, preview_id: &str) -> bool {
+        self.sync_agent_awake_id.as_deref() == Some(preview_id)
+            || self
+                .pending_rpcs
+                .iter()
+                .any(|r| r.preview_id == preview_id && !r.is_encoding())
+    }
+
+    fn is_tab_render_visible(&self, preview_id: &str) -> bool {
+        self.tab_visibility
+            .get(preview_id)
+            .map(|&(v, _)| v)
+            .unwrap_or_else(|| {
+                self.pane_visible
+                    && self
+                        .active_session()
+                        .is_some_and(|s| s.state.preview_id == preview_id)
+            })
+    }
+
+    fn with_sync_agent_awake<T>(&mut self, preview_id: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.sync_agent_awake_id.replace(preview_id.to_string());
+        self.sync_tab_visibility(self.pane_visible);
+        let res = f(self);
+        self.sync_agent_awake_id = prev;
+        self.sync_tab_visibility(self.pane_visible);
+        res
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tab_visibility_state(&self, preview_id: &str) -> Option<(bool, bool)> {
+        self.tab_visibility.get(preview_id).copied()
+    }
+
     pub fn sync_tab_visibility(&mut self, pane_visible: bool) {
         self.pane_visible = pane_visible;
         if self.process.is_none() {
@@ -325,8 +363,9 @@ impl WebPreviewManager {
             .iter()
             .filter_map(|s| {
                 let pid = &s.state.preview_id;
-                let visible = pane_visible && active_id.as_deref() == Some(pid.as_str());
-                let muted = !visible;
+                let ui_visible = pane_visible && active_id.as_deref() == Some(pid.as_str());
+                let visible = ui_visible || self.has_active_agent_rpc_for(pid);
+                let muted = !ui_visible;
                 (self.tab_visibility.get(pid) != Some(&(visible, muted)))
                     .then(|| (pid.clone(), visible, muted))
             })
@@ -1148,6 +1187,9 @@ impl WebPreviewManager {
         self.applied_scale_millis.remove(&removed_id);
         self.viewport_applied_seq.remove(&removed_id);
         self.tab_visibility.remove(&removed_id);
+        if self.sync_agent_awake_id.as_deref() == Some(removed_id.as_str()) {
+            self.sync_agent_awake_id = None;
+        }
         self.zoom_levels.remove(&removed_id);
         self.fail_pending_rpcs_for_preview(&removed_id, "Preview session was closed");
         if let Some(paths) = self.mapped_paths_by_session.remove(&removed_id) {
@@ -1191,6 +1233,7 @@ impl WebPreviewManager {
             self.pending_dom.clear();
             self.pending_dom_order.clear();
             self.tab_visibility.clear();
+            self.sync_agent_awake_id = None;
             self.sidecar_crashed = false;
             self.sidecar_crash_message = None;
             // Tear down sidecar cleanly when no preview remains open.
@@ -1252,6 +1295,7 @@ impl WebPreviewManager {
         self.pending_dom.clear();
         self.pending_dom_order.clear();
         self.tab_visibility.clear();
+        self.sync_agent_awake_id = None;
         self.viewport_applied_seq.clear();
         self.applied_logical_sizes.clear();
         self.applied_scale_millis.clear();
@@ -1987,7 +2031,9 @@ impl WebPreviewManager {
                     Ok(id) => id,
                     Err(resp) => return resp,
                 };
-                self.wait_until_settled(&target_id, DEFAULT_SIDECAR_WAIT);
+                self.with_sync_agent_awake(&target_id.clone(), |mgr| {
+                    mgr.wait_until_settled(&target_id, DEFAULT_SIDECAR_WAIT);
+                });
                 self.status_response_for_terminal(&target_id, tid, None)
             }
             PreviewAgentRequest::Reload {
@@ -2008,7 +2054,9 @@ impl WebPreviewManager {
                 if let Err(err) = self.reload(&id) {
                     return PreviewAgentResponse::err(err);
                 }
-                self.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                self.with_sync_agent_awake(&id.clone(), |mgr| {
+                    mgr.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                });
                 self.status_response_for_terminal(&id, tid, None)
             }
             PreviewAgentRequest::Status {
@@ -2032,7 +2080,9 @@ impl WebPreviewManager {
                     return PreviewAgentResponse::err(err);
                 }
                 let (w, h) = self.logical_viewport_size(&id);
-                self.wait_for_viewport_applied(&id, w, h, start_seq, DEFAULT_SIDECAR_WAIT);
+                self.with_sync_agent_awake(&id.clone(), |mgr| {
+                    mgr.wait_for_viewport_applied(&id, w, h, start_seq, DEFAULT_SIDECAR_WAIT);
+                });
                 self.status_response_for_terminal(&id, tid, None)
             }
             PreviewAgentRequest::Close { preview_id, all } => {
@@ -2053,33 +2103,47 @@ impl WebPreviewManager {
                     Ok(id) => id,
                     Err(err) => return PreviewAgentResponse::err(err),
                 };
-                self.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
-                let crop_rect = if let Some(sel) = selector {
-                    match self.run_dom_action_with_origin(
+                let needs_fresh_frame = self.process.is_some() && !self.is_tab_render_visible(&id);
+                let min_frame_gen = needs_fresh_frame.then(|| {
+                    self.session_by_id(&id)
+                        .map(|s| s.frame_generation)
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                });
+                let wait = if needs_fresh_frame && self.is_session_settled(&id) {
+                    HIDDEN_REPAINT_WAIT
+                } else {
+                    DEFAULT_SIDECAR_WAIT
+                };
+                self.with_sync_agent_awake(&id.clone(), |mgr| {
+                    mgr.wait_until_settled_with_frame(&id, min_frame_gen, wait);
+                    let crop_rect = if let Some(sel) = selector {
+                        match mgr.run_dom_action_with_origin(
+                            &id,
+                            PreviewDomAction::Rect { selector: sel },
+                            norm_origin.as_deref(),
+                        ) {
+                            Ok(data) => {
+                                serde_json::from_value::<WebPreviewRect>(data["rect"].clone()).ok()
+                            }
+                            Err(err) => return PreviewAgentResponse::err(err),
+                        }
+                    } else {
+                        rect
+                    };
+                    let (resolved_fmt, keep_full) =
+                        resolve_agent_screenshot_options(format, full_scale);
+                    match mgr.screenshot_with_scale(
                         &id,
-                        PreviewDomAction::Rect { selector: sel },
+                        crop_rect,
+                        resolved_fmt,
+                        keep_full,
                         norm_origin.as_deref(),
                     ) {
-                        Ok(data) => {
-                            serde_json::from_value::<WebPreviewRect>(data["rect"].clone()).ok()
-                        }
-                        Err(err) => return PreviewAgentResponse::err(err),
+                        Ok(out) => screenshot_response(out),
+                        Err(err) => PreviewAgentResponse::err(err),
                     }
-                } else {
-                    rect
-                };
-                let (resolved_fmt, keep_full) =
-                    resolve_agent_screenshot_options(format, full_scale);
-                match self.screenshot_with_scale(
-                    &id,
-                    crop_rect,
-                    resolved_fmt,
-                    keep_full,
-                    norm_origin.as_deref(),
-                ) {
-                    Ok(out) => screenshot_response(out),
-                    Err(err) => PreviewAgentResponse::err(err),
-                }
+                })
             }
             PreviewAgentRequest::Back { preview_id } => {
                 let id = match self.resolve_id_for_project_and_terminal(
@@ -2093,7 +2157,9 @@ impl WebPreviewManager {
                 if let Err(err) = self.back(&id) {
                     return PreviewAgentResponse::err(err);
                 }
-                self.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                self.with_sync_agent_awake(&id.clone(), |mgr| {
+                    mgr.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                });
                 self.status_response_for_terminal(&id, tid, None)
             }
             PreviewAgentRequest::Forward { preview_id } => {
@@ -2108,7 +2174,9 @@ impl WebPreviewManager {
                 if let Err(err) = self.forward(&id) {
                     return PreviewAgentResponse::err(err);
                 }
-                self.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                self.with_sync_agent_awake(&id.clone(), |mgr| {
+                    mgr.wait_until_settled(&id, DEFAULT_SIDECAR_WAIT);
+                });
                 self.status_response_for_terminal(&id, tid, None)
             }
             PreviewAgentRequest::Logs {
@@ -2160,6 +2228,7 @@ impl WebPreviewManager {
             kind,
         });
         self.deadline_waker.arm(deadline, self.waker.as_ref());
+        self.sync_tab_visibility(self.pane_visible);
         id
     }
 
@@ -2354,7 +2423,8 @@ impl WebPreviewManager {
                 let id = self
                     .resolve_id_for_project_and_terminal(preview_id.as_deref(), project_scope, tid)
                     .map_err(PreviewAgentResponse::err)?;
-                if self.is_session_settled(&id) {
+                let needs_fresh_frame = self.process.is_some() && !self.is_tab_render_visible(&id);
+                if !needs_fresh_frame && self.is_session_settled(&id) {
                     if let Some(sel) = selector {
                         let (request_id, timeout) = self
                             .dispatch_dom_action(
@@ -2391,16 +2461,28 @@ impl WebPreviewManager {
                         PendingRpcKind::ScreenshotEncoding { rx },
                     ));
                 }
+                let min_frame_gen = needs_fresh_frame.then(|| {
+                    self.session_by_id(&id)
+                        .map(|s| s.frame_generation)
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                });
+                let wait = if needs_fresh_frame && self.is_session_settled(&id) {
+                    HIDDEN_REPAINT_WAIT
+                } else {
+                    DEFAULT_SIDECAR_WAIT
+                };
                 Ok(self.enqueue_pending_rpc(
                     id,
                     tid,
-                    DEFAULT_SIDECAR_WAIT,
+                    wait,
                     PendingRpcKind::ScreenshotWaitSettled {
                         selector,
                         rect,
                         format,
                         full_scale,
                         expected_origin: norm_origin,
+                        min_frame_gen,
                     },
                 ))
             }
@@ -2513,8 +2595,15 @@ impl WebPreviewManager {
                     format,
                     full_scale,
                     expected_origin,
+                    min_frame_gen,
                 } => {
-                    if self.is_session_settled(&rpc.preview_id) || timed_out {
+                    let frame_ready = match min_frame_gen {
+                        Some(req_gen) => self
+                            .session_by_id(&rpc.preview_id)
+                            .is_some_and(|s| s.frame_generation >= req_gen),
+                        None => true,
+                    };
+                    if (self.is_session_settled(&rpc.preview_id) && frame_ready) || timed_out {
                         if let Some(sel) = selector {
                             match self.dispatch_dom_action(
                                 &rpc.preview_id,
@@ -2584,6 +2673,7 @@ impl WebPreviewManager {
                                 format,
                                 full_scale,
                                 expected_origin,
+                                min_frame_gen,
                             },
                         });
                     }
@@ -2695,6 +2785,7 @@ impl WebPreviewManager {
         } else {
             self.deadline_waker.clear();
         }
+        self.sync_tab_visibility(self.pane_visible);
     }
 
     fn fail_pending_rpcs_for_preview(&mut self, preview_id: &str, message: &str) {
@@ -2713,6 +2804,7 @@ impl WebPreviewManager {
         if self.pending_rpcs.is_empty() {
             self.deadline_waker.clear();
         }
+        self.sync_tab_visibility(self.pane_visible);
         if failed_any && let Some(wake) = self.waker.as_ref() {
             wake();
         }
@@ -2734,6 +2826,7 @@ impl WebPreviewManager {
         if self.pending_rpcs.is_empty() {
             self.deadline_waker.clear();
         }
+        self.sync_tab_visibility(self.pane_visible);
         if failed_any && let Some(wake) = self.waker.as_ref() {
             wake();
         }
@@ -3001,10 +3094,23 @@ impl WebPreviewManager {
     }
 
     fn wait_until_settled(&mut self, preview_id: &str, timeout: Duration) {
+        self.wait_until_settled_with_frame(preview_id, None, timeout);
+    }
+
+    fn wait_until_settled_with_frame(
+        &mut self,
+        preview_id: &str,
+        min_frame_gen: Option<u64>,
+        timeout: Duration,
+    ) {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             let connected = self.pump_once(Duration::from_millis(20));
-            if self.is_session_settled(preview_id) {
+            let frame_ready = min_frame_gen.is_none_or(|req| {
+                self.session_by_id(preview_id)
+                    .is_some_and(|s| s.frame_generation >= req)
+            });
+            if self.is_session_settled(preview_id) && frame_ready {
                 return;
             }
             if !connected {
@@ -3139,7 +3245,10 @@ impl WebPreviewManager {
             Ok(id) => id,
             Err(err) => return PreviewAgentResponse::err(err),
         };
-        match self.run_dom_action_with_origin(&id, action, expected_origin) {
+        let awake_id = id.clone();
+        match self.with_sync_agent_awake(&awake_id, |mgr| {
+            mgr.run_dom_action_with_origin(&id, action, expected_origin)
+        }) {
             Ok(data) => PreviewAgentResponse::ok(id, data),
             Err(err) => PreviewAgentResponse::err(err),
         }
@@ -4904,6 +5013,46 @@ mod unit_tests {
         mgr.recent_crashes.clear();
         mgr.auto_restart_blocked = false;
         assert!(!mgr.is_crash_loop_blocked());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_tab_wakes_muted_during_pending_agent_rpc_and_rehides_on_completion() {
+        let dir = std::env::temp_dir().join(format!("selt-mgr-wake-{}", uuid::Uuid::new_v4()));
+        let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+        let pid = mgr.seed_demo_preview("proj-wake", "http://127.0.0.1:3000/", "Demo");
+        assert!(!mgr.has_active_agent_rpc_for(&pid));
+        assert!(!mgr.is_tab_render_visible(&pid));
+
+        // Synchronous guard toggles awake flag cleanly and restores afterward.
+        let saw_awake = mgr.with_sync_agent_awake(&pid, |m| m.has_active_agent_rpc_for(&pid));
+        assert!(saw_awake);
+        assert!(!mgr.has_active_agent_rpc_for(&pid));
+
+        // Pending DOM/ScreenshotWaitSettled RPC keeps the tab awake; ScreenshotEncoding does not.
+        let rpc_id = mgr.enqueue_pending_rpc(
+            pid.clone(),
+            None,
+            DEFAULT_SIDECAR_WAIT,
+            PendingRpcKind::WaitDom {
+                request_id: "req-1".into(),
+            },
+        );
+        assert!(mgr.has_active_agent_rpc_for(&pid));
+        mgr.cancel_agent_rpc(rpc_id);
+        assert!(!mgr.has_active_agent_rpc_for(&pid));
+
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let enc_id = mgr.enqueue_pending_rpc(
+            pid.clone(),
+            None,
+            DEFAULT_SIDECAR_WAIT,
+            PendingRpcKind::ScreenshotEncoding { rx },
+        );
+        assert!(!mgr.has_active_agent_rpc_for(&pid));
+        mgr.cancel_agent_rpc(enc_id);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

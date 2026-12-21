@@ -473,9 +473,19 @@ impl BrowserBackend for LocalHttpBackend {
                     page.settled_events(&preview_id)
                 }
             }
+            BrowserEngineCommand::SetTabVisibility {
+                preview_id,
+                visible,
+                ..
+            } => {
+                if visible && let Some(page) = self.pages.get(&preview_id) {
+                    vec![page.render_frame_event(&preview_id)]
+                } else {
+                    Vec::new()
+                }
+            }
             BrowserEngineCommand::Stop { .. }
             | BrowserEngineCommand::CommitText { .. }
-            | BrowserEngineCommand::SetTabVisibility { .. }
             | BrowserEngineCommand::SetZoom { .. }
             | BrowserEngineCommand::Shutdown => Vec::new(),
         }
