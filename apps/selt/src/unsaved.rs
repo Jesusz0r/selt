@@ -90,7 +90,7 @@ impl AppState {
             .unwrap_or_else(|| GENERAL_WORKSPACE_KEY.to_string())
     }
 
-    pub(crate) fn refresh_after_project_switch(&mut self) {
+    pub(crate) fn refresh_after_project_switch(&mut self, restore_roster: bool) {
         self.sync_terminal_review_scopes();
         self.refresh_detected_verify_command();
         if self.active_root().is_some() {
@@ -105,7 +105,13 @@ impl AppState {
         self.refresh_settings_memories();
         self.plan_board_ui.source_file = None;
         self.plan_board_ui.tasks.clear();
-        crate::terminal_chooser::sync_terminals_for_active_project(self);
+        if restore_roster {
+            crate::terminal_chooser::sync_terminals_for_active_project(self);
+        } else {
+            let key = crate::terminal_chooser::active_roster_key(self);
+            self.terminals.set_active_project(key.clone());
+            self.shells.set_active_project(key);
+        }
         self.refresh_review_hunks();
         if self.right_pane == RightPane::PlanBoard {
             self.refresh_plan_board();
@@ -117,7 +123,7 @@ impl AppState {
     pub(crate) fn select_project_index(&mut self, idx: usize) {
         if self.workspace.set_active(idx) {
             self.swap_editor_for_active_project();
-            self.refresh_after_project_switch();
+            self.refresh_after_project_switch(true);
             self.persist_preferences_if_healthy();
         }
     }
@@ -126,7 +132,7 @@ impl AppState {
         self.workspace.clear_active();
         self.swap_editor_for_active_project();
         self.show_explorer = false;
-        self.refresh_after_project_switch();
+        self.refresh_after_project_switch(true);
         self.persist_preferences_if_healthy();
     }
 
@@ -972,7 +978,7 @@ impl AppState {
         self.workspace.close_project(idx);
         self.swap_editor_for_active_project_discarding(closed_key.as_deref());
         self.sync_watcher_roots();
-        self.refresh_after_project_switch();
+        self.refresh_after_project_switch(true);
         self.persist_preferences_if_healthy();
     }
 }

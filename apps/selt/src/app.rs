@@ -786,7 +786,7 @@ impl AppState {
             }
         }
         self.sync_watcher_roots();
-        self.refresh_after_project_switch();
+        self.refresh_after_project_switch(false);
         if let Some(project) = self.workspace.active_project() {
             let key = project.storage_key.clone();
             let root = project.root.clone();
