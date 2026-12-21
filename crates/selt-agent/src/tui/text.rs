@@ -1218,25 +1218,19 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3
 }
 
-fn push_code_fence_lines(
-    lines: &mut Vec<RenderedTranscriptLine>,
-    raw_lines: &[String],
-    limit: usize,
-) {
-    for raw_line in raw_lines {
-        let wrapped = wrap_plain_cols(raw_line, limit.saturating_sub(2));
-        let last_idx = wrapped.len().saturating_sub(1);
-        for (idx, part) in wrapped.into_iter().enumerate() {
-            lines.push(RenderedTranscriptLine {
-                text: format!("  {CYAN}{part}{RESET}"),
-                wrap_kind: if idx < last_idx {
-                    LineWrapKind::SoftDirect
-                } else {
-                    LineWrapKind::Hard
-                },
-                continuation_prefix_cols: if idx > 0 { 2 } else { 0 },
-            });
-        }
+fn push_code_fence_line(lines: &mut Vec<RenderedTranscriptLine>, raw_line: &str, limit: usize) {
+    let wrapped = wrap_plain_cols(raw_line, limit.saturating_sub(2));
+    let last_idx = wrapped.len().saturating_sub(1);
+    for (idx, part) in wrapped.into_iter().enumerate() {
+        lines.push(RenderedTranscriptLine {
+            text: format!("  {CYAN}{part}{RESET}"),
+            wrap_kind: if idx < last_idx {
+                LineWrapKind::SoftDirect
+            } else {
+                LineWrapKind::Hard
+            },
+            continuation_prefix_cols: if idx > 0 { 2 } else { 0 },
+        });
     }
 }
 
@@ -1291,7 +1285,9 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
                     lines.push(RenderedTranscriptLine::hard(format!(
                         "{DIM}─── {tag} ───{RESET}"
                     )));
-                    push_code_fence_lines(&mut lines, &buf, limit);
+                    for line in &buf {
+                        push_code_fence_line(&mut lines, line, limit);
+                    }
                     lines.push(RenderedTranscriptLine::hard(format!("{DIM}───{RESET}")));
                 }
             } else {
@@ -1304,7 +1300,7 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
                 buf.push(raw_line.to_string());
                 continue;
             }
-            push_code_fence_lines(&mut lines, &[raw_line.to_string()], limit);
+            push_code_fence_line(&mut lines, raw_line, limit);
             continue;
         }
         if let Some(delim) = in_math {
@@ -1433,7 +1429,9 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
         lines.push(RenderedTranscriptLine::hard(format!(
             "{DIM}─── {tag} ───{RESET}"
         )));
-        push_code_fence_lines(&mut lines, &buf, limit);
+        for line in &buf {
+            push_code_fence_line(&mut lines, line, limit);
+        }
     }
     if in_math.is_some() && !math_buf.is_empty() {
         push_display_math_lines(&mut lines, &math_buf.join("\n"), limit);
