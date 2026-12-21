@@ -970,6 +970,73 @@ impl AppState {
                 let is_active_project = target_project == active_project;
                 let effective_focus = focus && is_active_project;
 
+                if let Some(ref stid) = source_tid
+                    && self.session_handoff_depth(stid, &target_project) >= 1
+                {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        "Nested handoff sessions are disabled (max depth 1); coordinate with your parent session or sibling tabs instead.",
+                    ));
+                    return;
+                }
+                if source_tid.is_some()
+                    && self.live_handoff_child_count(&target_project)
+                        >= selt_runtime::plan_board::MAX_LIVE_HANDOFF_WORKERS
+                {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "Handoff worker cap reached ({} live child workers in this project); wait for an existing worker to finish before spawning another.",
+                        selt_runtime::plan_board::MAX_LIVE_HANDOFF_WORKERS
+                    )));
+                    return;
+                }
+                const MAX_HANDOFF_PATHS: usize = 8;
+                let mut handoff_paths: Vec<String> = Vec::new();
+                if let Some(raw_paths) = pending.command.get("paths").and_then(Value::as_array) {
+                    if raw_paths.len() > MAX_HANDOFF_PATHS {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                            "handoff paths accepts at most {MAX_HANDOFF_PATHS} entries"
+                        )));
+                        return;
+                    }
+                    for raw in raw_paths {
+                        let Some(s) = raw.as_str() else {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(
+                                "handoff paths entries must be strings",
+                            ));
+                            return;
+                        };
+                        match selt_shared::project_claims::normalize_claim_path(s) {
+                            Ok(norm) => {
+                                if !handoff_paths.contains(&norm) {
+                                    handoff_paths.push(norm);
+                                }
+                            }
+                            Err(err) => {
+                                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                                return;
+                            }
+                        }
+                    }
+                }
+                if !handoff_paths.is_empty()
+                    && let Err(err) = self.plan_board_ui.project_claims.check_conflict(
+                        &target_project,
+                        "__pending_handoff__",
+                        None,
+                        &handoff_paths,
+                    )
+                {
+                    let msg = match err {
+                        selt_runtime::project_claims::AcquireClaimError::Invalid(e) => e,
+                        selt_runtime::project_claims::AcquireClaimError::Conflict(c) => format!(
+                            "Claim conflict on '{}' held by '{}' ({})",
+                            c.path, c.held_by_title, c.held_by_terminal_id
+                        ),
+                    };
+                    let _ = pending.reply_tx.send(CliControlResponse::err(msg));
+                    return;
+                }
+                let source_tid_for_notify = source_tid.clone();
+
                 if matches!(target.as_str(), "agent" | "selt" | "core") {
                     let (eff_provider, eff_model, eff_effort) = self
                         .resolve_delegated_handoff_overrides(
@@ -1001,6 +1068,43 @@ impl AppState {
                         },
                     ) {
                         Ok((term_id, session_id)) => {
+                            let resolved_title = tab_title.as_deref().unwrap_or("Agent · Handoff");
+                            if !handoff_paths.is_empty() {
+                                if self
+                                    .acquire_project_claims_for_terminal(
+                                        &target_project,
+                                        &term_id,
+                                        resolved_title,
+                                        &handoff_paths,
+                                        Some("handoff paths".to_string()),
+                                    )
+                                    .is_ok()
+                                {
+                                    self.persist_project_claims(&target_project);
+                                }
+                                if let Some(entry) = self
+                                    .plan_board_ui
+                                    .board_sessions
+                                    .iter_mut()
+                                    .find(|s| s.terminal_id == term_id)
+                                {
+                                    for p in &handoff_paths {
+                                        if !entry.paths.contains(p) {
+                                            entry.paths.push(p.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref ptid) = source_tid_for_notify {
+                                self.notify_existing_handoff_siblings(
+                                    &target_project,
+                                    ptid,
+                                    &term_id,
+                                    Some(&session_id),
+                                    resolved_title,
+                                    &handoff_paths,
+                                );
+                            }
                             if effective_focus {
                                 self.pending_focus_terminal = true;
                             }
@@ -1017,6 +1121,7 @@ impl AppState {
                                     "title": tab_title,
                                     "focused": effective_focus,
                                     "notifyParent": notify_parent,
+                                    "paths": handoff_paths,
                                 })),
                             ));
                         }
@@ -1094,6 +1199,15 @@ impl AppState {
             }
             "plan_board_delete" => {
                 self.handle_cli_plan_board_delete(pending);
+            }
+            "plan_task_add" => {
+                self.handle_cli_plan_task_add(pending);
+            }
+            "plan_task_claim_next" => {
+                self.handle_cli_plan_task_claim_next(pending);
+            }
+            "plan_task_wait" => {
+                self.handle_cli_plan_task_wait(pending);
             }
             "plan_task_claim" => {
                 self.handle_cli_plan_task_claim(pending);

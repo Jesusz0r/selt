@@ -29,8 +29,10 @@ fn plan_sidecar_extraction_merges_github_tasks_and_enforces_review_and_batch_dis
 
     // Pre-existing external GitHub task must survive `/plan` replacement.
     state.plan_board_ui.tasks.push(PlanTask {
+        id: None,
         text: "GitHub #42: update `src/b.rs`".into(),
         paths: vec!["src/b.rs".into()],
+        depends_on: Vec::new(),
         state: PlanTaskState::Pending,
         model: None,
         worker_id: None,
@@ -667,7 +669,6 @@ fn subagent_spawn_works_in_general_workspace_without_open_project() {
 
 #[test]
 fn handoff_child_settle_notifies_parent_once_with_summary_and_sibling_count() {
-    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 
@@ -779,7 +780,6 @@ fn handoff_child_settle_notifies_parent_once_with_summary_and_sibling_count() {
 
 #[test]
 fn handoff_child_unexpected_exit_notifies_parent_via_poll_exited() {
-    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 
@@ -831,7 +831,6 @@ fn cli_session_send_enforces_guards_and_arms_notify_on_done() {
     use std::sync::mpsc;
 
     use selt_runtime::cli_server::PendingCliCommand;
-    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::TerminalTabKind;
     use serde_json::json;
@@ -1107,7 +1106,6 @@ fn cli_session_list_live_filters_by_project_and_reports_busy_exited_parent() {
 fn async_subagent_wakeup_delivers_when_result_file_exists_and_skips_when_consumed() {
     use std::time::Instant;
 
-    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_shared::subagent_wire::{
         SUBAGENT_RESULT_VERSION, SubagentOutcome, SubagentResultFile, subagent_result_file_name,
@@ -1261,7 +1259,6 @@ fn multi_waiter_notify_on_done_delivers_to_parent_and_peer() {
     use std::sync::mpsc;
 
     use selt_runtime::cli_server::PendingCliCommand;
-    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
     use serde_json::json;
@@ -1400,7 +1397,6 @@ fn plan_board_post_and_read_upsert_isolate_broadcast_and_render() {
 
     use selt_runtime::cli_server::PendingCliCommand;
     use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
-    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::TerminalTabKind;
     use serde_json::json;
@@ -1455,6 +1451,7 @@ fn plan_board_post_and_read_upsert_isolate_broadcast_and_render() {
         task_text: Some("Build signup form".into()),
         paths: vec!["src/signup.tsx".into()],
         status: BoardSessionStatus::Working,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
     state.plan_board_ui.board_sessions.push(BoardSessionEntry {
@@ -1466,6 +1463,7 @@ fn plan_board_post_and_read_upsert_isolate_broadcast_and_render() {
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Working,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
 
@@ -1586,7 +1584,6 @@ fn plan_board_post_and_read_upsert_isolate_broadcast_and_render() {
 
 #[test]
 fn submit_human_board_note_parses_topic_and_broadcasts_hop_zero() {
-    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::TerminalTabKind;
 
@@ -1713,6 +1710,7 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Working,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
     state.plan_board_ui.board_sessions.push(BoardSessionEntry {
@@ -1724,6 +1722,7 @@ fn board_sessions_track_tool_end_paths_and_agent_settled_status() {
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Working,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
 
@@ -1983,6 +1982,7 @@ fn plan_board_post_skips_unchanged_broadcast_and_targets_working_peers() {
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Working,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
     state.plan_board_ui.board_sessions.push(BoardSessionEntry {
@@ -1994,6 +1994,7 @@ fn plan_board_post_skips_unchanged_broadcast_and_targets_working_peers() {
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Done,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
 
@@ -2114,11 +2115,14 @@ fn close_terminal_tab_cleans_board_state_and_resets_active_tasks() {
         task_text: Some("Build feature".into()),
         paths: Vec::new(),
         status: BoardSessionStatus::Working,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
     state.plan_board_ui.tasks.push(PlanTask {
+        id: None,
         text: "Build feature".into(),
         paths: vec!["src/lib.rs".into()],
+        depends_on: Vec::new(),
         state: PlanTaskState::Active,
         model: None,
         worker_id: Some(format!("{tid}:w1")),
@@ -2201,6 +2205,7 @@ fn agent_start_transitions_done_board_session_back_to_working() {
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Done,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
 
@@ -2532,8 +2537,10 @@ fn tool_end_cross_project_isolation_does_not_mark_active_project_task() {
         t.project_key = "other-project-key".into();
     }
     state.plan_board_ui.tasks.push(PlanTask {
+        id: None,
         text: "Update `src/shared.rs`".into(),
         paths: vec!["src/shared.rs".into()],
+        depends_on: Vec::new(),
         state: PlanTaskState::Pending,
         model: None,
         worker_id: None,
@@ -2811,6 +2818,7 @@ fn cli_session_close_refuses_running_without_force_and_disarms_caller_notify_on_
         task_text: Some("Working".into()),
         paths: Vec::new(),
         status: BoardSessionStatus::Working,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
 
@@ -2917,6 +2925,7 @@ fn cli_session_close_succeeds_for_idle_session_and_cleans_board_sessions() {
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Done,
+        waiting_on_tasks: Vec::new(),
         messageable: true,
     });
 
@@ -3140,6 +3149,7 @@ fn cli_session_close_guards_live_external_cli_with_unknown_activity() {
         task_text: None,
         paths: Vec::new(),
         status: BoardSessionStatus::Done,
+        waiting_on_tasks: Vec::new(),
         messageable: false,
     });
 
@@ -4117,6 +4127,7 @@ fn collab_auto_cleanup_clears_agent_notes_preserving_human_notes_and_sessions() 
             task_text: None,
             paths: Vec::new(),
             status: BoardSessionStatus::Working,
+            waiting_on_tasks: Vec::new(),
             messageable: true,
         });
     }
@@ -4328,6 +4339,7 @@ fn clear_done_button_closes_finished_tabs_and_cleans_session_artifacts() {
             task_text: None,
             paths: Vec::new(),
             status,
+            waiting_on_tasks: Vec::new(),
             messageable: true,
         });
     }
@@ -4689,6 +4701,7 @@ fn plan_board_messages_and_tasks_can_be_deleted_and_cleared_individually_and_in_
             task_text: None,
             paths: Vec::new(),
             status: selt_runtime::plan_board::BoardSessionStatus::Working,
+            waiting_on_tasks: Vec::new(),
             messageable: true,
         });
 
@@ -4753,6 +4766,520 @@ fn plan_board_messages_and_tasks_can_be_deleted_and_cleared_individually_and_in_
     assert!(md_after_all.contains("Intro prose stays."));
     assert!(md_after_all.contains("Outro prose stays."));
     assert!(!md_after_all.contains("Keep task"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn plan_board_dag_add_claim_next_wait_and_auto_unblock() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::BoardSessionStatus;
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("dag-lifecycle-data");
+    let proj_dir = temp_dir("dag-lifecycle-proj");
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t1 = state.terminals.seed_demo_tab("agent", b"w1\r\n");
+    let t2 = state.terminals.seed_demo_tab("agent", b"w2\r\n");
+    let t3 = state.terminals.seed_demo_tab("agent", b"w3\r\n");
+    for (tid, sid) in [(&t1, "s1"), (&t2, "s2"), (&t3, "s3")] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // 1. Cycle refusal
+    let cycle_resp = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": t1,
+            "tasks": [
+                { "id": "a", "text": "Task A", "dependsOn": ["b"] },
+                { "id": "b", "text": "Task B", "dependsOn": ["a"] },
+            ],
+        }),
+    );
+    assert!(!cycle_resp.ok);
+
+    // 2. Valid DAG with parallelWidth = 2
+    let add_resp = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": t1,
+            "replace": true,
+            "tasks": [
+                { "id": "api", "text": "Build API", "paths": ["src/api.rs"] },
+                { "id": "ui", "text": "Build UI", "paths": ["src/ui.rs"] },
+                { "id": "wire", "text": "Wire API and UI", "paths": ["src/main.rs"], "dependsOn": ["api", "ui"] },
+            ],
+        }),
+    );
+    assert!(add_resp.ok, "{:?}", add_resp.error);
+    let add_data = add_resp.data.unwrap();
+    assert_eq!(add_data["readyCount"].as_u64(), Some(2));
+    assert_eq!(add_data["parallelWidth"].as_u64(), Some(2));
+    assert_eq!(add_data["recommendedWorkers"].as_u64(), Some(2));
+
+    // 3. t1 and t2 claim the two ready tasks; t3 gets blockers
+    let c1 = send_cmd(
+        &mut state,
+        json!({ "type": "plan_task_claim_next", "sourceTerminalId": t1, "sourceSessionId": "s1" }),
+    );
+    assert!(c1.ok);
+    assert_eq!(c1.data.as_ref().unwrap()["claimed"].as_bool(), Some(true));
+    assert_eq!(
+        c1.data.as_ref().unwrap()["task"]["id"].as_str(),
+        Some("api")
+    );
+
+    let c2 = send_cmd(
+        &mut state,
+        json!({ "type": "plan_task_claim_next", "sourceTerminalId": t2, "sourceSessionId": "s2" }),
+    );
+    assert!(c2.ok);
+    assert_eq!(c2.data.as_ref().unwrap()["claimed"].as_bool(), Some(true));
+    assert_eq!(c2.data.as_ref().unwrap()["task"]["id"].as_str(), Some("ui"));
+
+    let c3 = send_cmd(
+        &mut state,
+        json!({ "type": "plan_task_claim_next", "sourceTerminalId": t3, "sourceSessionId": "s3" }),
+    );
+    assert!(c3.ok);
+    let c3_data = c3.data.unwrap();
+    assert_eq!(c3_data["claimed"].as_bool(), Some(false));
+    assert_eq!(c3_data["allDone"].as_bool(), Some(false));
+    assert_eq!(c3_data["remainingOpen"].as_u64(), Some(3));
+    assert_eq!(c3_data["blockers"].as_array().unwrap().len(), 2);
+
+    // 4. t3 waits on ["api", "ui"] -> enters StandBy
+    let w_resp = send_cmd(
+        &mut state,
+        json!({ "type": "plan_task_wait", "sourceTerminalId": t3, "sourceSessionId": "s3", "taskIds": ["api", "ui"] }),
+    );
+    assert!(w_resp.ok, "{:?}", w_resp.error);
+    assert_eq!(
+        w_resp.data.as_ref().unwrap()["standBy"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .find(|s| s.terminal_id == t3)
+            .unwrap()
+            .status,
+        BoardSessionStatus::StandBy
+    );
+
+    // Completing only "api" keeps t3 in StandBy (still waiting on "ui")
+    let done_api = send_cmd(
+        &mut state,
+        json!({ "type": "plan_task_complete", "sourceTerminalId": t1, "taskId": "api", "outcome": "done" }),
+    );
+    assert!(done_api.ok, "{:?}", done_api.error);
+    assert!(
+        done_api.data.as_ref().unwrap()["unblockedTerminals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .find(|s| s.terminal_id == t3)
+            .unwrap()
+            .status,
+        BoardSessionStatus::StandBy
+    );
+
+    // Completing "ui" wakes t3 with TaskUnblocked
+    let done_ui = send_cmd(
+        &mut state,
+        json!({ "type": "plan_task_complete", "sourceTerminalId": t2, "taskId": "ui", "outcome": "done" }),
+    );
+    assert!(done_ui.ok, "{:?}", done_ui.error);
+    let unblocked = done_ui.data.as_ref().unwrap()["unblockedTerminals"]
+        .as_array()
+        .unwrap();
+    assert_eq!(unblocked.len(), 1);
+    assert_eq!(unblocked[0].as_str(), Some(t3.as_str()));
+    assert_eq!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .find(|s| s.terminal_id == t3)
+            .unwrap()
+            .status,
+        BoardSessionStatus::Working
+    );
+    let msgs = drain_session_inbox(&events_dir, &t3, "test");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].kind, SessionInboxKind::TaskUnblocked);
+    assert_eq!(msgs[0].topic.as_deref(), Some("ui"));
+    assert_eq!(msgs[0].hop, 0);
+
+    // alreadyDone race guard: waiting on completed tasks returns alreadyDone=true
+    let w_done = send_cmd(
+        &mut state,
+        json!({ "type": "plan_task_wait", "sourceTerminalId": t3, "taskIds": ["api", "ui"] }),
+    );
+    assert!(w_done.ok);
+    assert_eq!(
+        w_done.data.as_ref().unwrap()["standBy"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        w_done.data.as_ref().unwrap()["alreadyDone"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        w_done.data.as_ref().unwrap()["readyCount"].as_u64(),
+        Some(1)
+    );
+
+    // Verify project_has_active_collaboration stays true while t3 is active/StandBy
+    assert!(state.project_has_active_collaboration(&proj_key));
+
+    // Verify plan_task_add(replace=true) removes replaced task lines from PLAN.md on disk
+    fs::write(
+        proj_dir.join("PLAN.md"),
+        "## Plan\n- [ ] Obsolete task [id:old]\n",
+    )
+    .unwrap();
+    state.plan_board_ui.tasks.clear();
+    state.refresh_plan_board();
+    assert_eq!(state.plan_board_ui.tasks.len(), 1);
+    let rep_resp = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": t1,
+            "replace": true,
+            "tasks": [{ "id": "fresh", "text": "Fresh task" }],
+        }),
+    );
+    assert!(rep_resp.ok, "{:?}", rep_resp.error);
+    let md_after_replace = fs::read_to_string(proj_dir.join("PLAN.md")).unwrap();
+    assert!(!md_after_replace.contains("Obsolete task"));
+    assert!(md_after_replace.contains("Fresh task [id:fresh]"));
+    state.refresh_plan_board();
+    assert_eq!(state.plan_board_ui.tasks.len(), 1);
+    assert_eq!(state.plan_board_ui.tasks[0].id.as_deref(), Some("fresh"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn standby_session_preserved_by_cleanup_clear_and_handoff_settle() {
+    use selt_runtime::plan_board::{
+        BoardNote, BoardNoteKind, BoardSessionEntry, BoardSessionStatus,
+    };
+    use selt_terminal::state::TerminalHandoffParent;
+
+    let data_dir = temp_dir("standby-preserve-data");
+    let proj_dir = temp_dir("standby-preserve-proj");
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_parent = state.terminals.seed_demo_tab("agent", b"parent\r\n");
+    let t_child = state.terminals.seed_demo_tab("agent", b"child\r\n");
+    for (tid, sid) in [(&t_parent, "sp"), (&t_child, "sc")] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_child) {
+        tab.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_parent.clone(),
+            session_id: Some("sp".into()),
+            notify_on_settle: true,
+        });
+    }
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: t_child.clone(),
+        project_key: proj_key.clone(),
+        session_id: Some("sc".into()),
+        title: "StandBy Worker".into(),
+        parent_terminal_id: Some(t_parent.clone()),
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::StandBy,
+        waiting_on_tasks: vec!["api".into()],
+        messageable: true,
+    });
+    state.plan_board_ui.board_notes.push(BoardNote {
+        id: "n-sb".into(),
+        project_key: proj_key.clone(),
+        topic: "contract".into(),
+        body: "keep me".into(),
+        kind: Some(BoardNoteKind::Contract),
+        revision: 1,
+        author_terminal_id: Some(t_child.clone()),
+        author_session_id: Some("sc".into()),
+        author_title: Some("StandBy Worker".into()),
+        updated_at_ms: 1,
+    });
+
+    let child_entry = state
+        .plan_board_ui
+        .board_sessions
+        .iter()
+        .find(|s| s.terminal_id == t_child)
+        .unwrap()
+        .clone();
+    assert!(!state.can_clear_board_session(&child_entry));
+    assert!(!state.maybe_cleanup_finished_project_collaboration(&proj_key));
+    assert_eq!(state.plan_board_ui.board_notes.len(), 1);
+
+    // Success settle while StandBy keeps StandBy and does NOT disarm notify_on_settle.
+    assert!(!state.notify_handoff_parent_if_armed(&t_child, "success"));
+    assert_eq!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .find(|s| s.terminal_id == t_child)
+            .unwrap()
+            .status,
+        BoardSessionStatus::StandBy
+    );
+    assert!(
+        state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == t_child)
+            .unwrap()
+            .handoff_parent
+            .as_ref()
+            .unwrap()
+            .notify_on_settle
+    );
+
+    // Non-success settle transitions to Failed and clears waiting_on_tasks.
+    let _ = state.notify_handoff_parent_if_armed(&t_child, "error");
+    let after_err = state
+        .plan_board_ui
+        .board_sessions
+        .iter()
+        .find(|s| s.terminal_id == t_child)
+        .unwrap();
+    assert_eq!(after_err.status, BoardSessionStatus::Failed);
+    assert!(after_err.waiting_on_tasks.is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn handoff_guardrails_depth_cap_child_cap_and_path_conflict() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_terminal::state::TerminalHandoffParent;
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("handoff-guardrails-data");
+    let proj_dir = temp_dir("handoff-guardrails-proj");
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_root = state.terminals.seed_demo_tab("agent", b"root\r\n");
+    let t_child1 = state.terminals.seed_demo_tab("agent", b"c1\r\n");
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_root) {
+        tab.project_key = proj_key.clone();
+        tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+            session_id: Some("root-s".into()),
+            session_file: None,
+        };
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_child1) {
+        tab.project_key = proj_key.clone();
+        tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+            session_id: Some("c1-s".into()),
+            session_file: None,
+        };
+        tab.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_root.clone(),
+            session_id: None,
+            notify_on_settle: true,
+        });
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // Depth cap: child attempting nested handoff is rejected.
+    let nested = send_cmd(
+        &mut state,
+        json!({
+            "type": "handoff",
+            "target": "agent",
+            "terminalId": t_child1,
+            "prompt": "spawn grandchild",
+        }),
+    );
+    assert!(!nested.ok);
+    assert!(nested.error.unwrap_or_default().contains("max depth 1"));
+
+    // Path conflict before spawn.
+    state
+        .acquire_project_claims_for_terminal(
+            &proj_key,
+            &t_child1,
+            "Child 1",
+            &["src/shared.rs".to_string()],
+            None,
+        )
+        .unwrap();
+    let conflict = send_cmd(
+        &mut state,
+        json!({
+            "type": "handoff",
+            "target": "agent",
+            "terminalId": t_root,
+            "prompt": "edit shared",
+            "paths": ["src/shared.rs"],
+        }),
+    );
+    assert!(!conflict.ok);
+    assert!(
+        conflict.error.unwrap_or_default().contains("conflict"),
+        "expected conflict error"
+    );
+
+    // Live child cap: fill up to MAX_LIVE_HANDOFF_WORKERS, next handoff is rejected.
+    let missing = selt_runtime::plan_board::MAX_LIVE_HANDOFF_WORKERS
+        .saturating_sub(state.live_handoff_child_count(&proj_key));
+    for i in 0..missing {
+        let cid = state.terminals.seed_demo_tab("agent", b"child\r\n");
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == cid) {
+            tab.project_key = proj_key.clone();
+            tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                session_id: Some(format!("cap-child-{i}")),
+                session_file: None,
+            };
+            tab.handoff_parent = Some(TerminalHandoffParent {
+                terminal_id: t_root.clone(),
+                session_id: None,
+                notify_on_settle: true,
+            });
+        }
+    }
+    assert_eq!(
+        state.live_handoff_child_count(&proj_key),
+        selt_runtime::plan_board::MAX_LIVE_HANDOFF_WORKERS
+    );
+    let capped = send_cmd(
+        &mut state,
+        json!({
+            "type": "handoff",
+            "target": "agent",
+            "terminalId": t_root,
+            "prompt": "one too many",
+        }),
+    );
+    assert!(!capped.ok);
+    assert!(capped.error.unwrap_or_default().contains("cap reached"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn plan_board_post_targeted_notify_terminals() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::session_inbox::drain_session_inbox;
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("board-targeted-data");
+    let proj_dir = temp_dir("board-targeted-proj");
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+    state.open_project_dir(&proj_dir).unwrap();
+
+    let t_author = state.terminals.seed_demo_tab("agent", b"author\r\n");
+    let t_target = state.terminals.seed_demo_tab("agent", b"target\r\n");
+    let t_other = state.terminals.seed_demo_tab("agent", b"other\r\n");
+    for (tid, sid) in [(&t_author, "sa"), (&t_target, "st"), (&t_other, "so")] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t_author,
+            "topic": "api-contract",
+            "kind": "contract",
+            "message": "GET /health -> 200",
+            "broadcast": false,
+            "notifyTerminals": [t_target],
+        }),
+        reply_tx: tx,
+    });
+    let resp = rx.recv().unwrap();
+    assert!(resp.ok, "{:?}", resp.error);
+    let notified = resp.data.unwrap()["notifiedTerminals"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(notified.len(), 1);
+    assert_eq!(notified[0].as_str(), Some(t_target.as_str()));
+
+    assert_eq!(drain_session_inbox(&events_dir, &t_target, "test").len(), 1);
+    assert!(drain_session_inbox(&events_dir, &t_other, "test").is_empty());
+    assert!(drain_session_inbox(&events_dir, &t_author, "test").is_empty());
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

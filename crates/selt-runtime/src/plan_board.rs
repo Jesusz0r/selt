@@ -14,6 +14,9 @@ pub const MAX_PLAN_TASKS: usize = 20;
 pub const MAX_PATHS_PER_TASK: usize = 5;
 pub const MAX_PLAN_TASK_TEXT: usize = 500;
 pub const MAX_DISPATCH_WORKERS: usize = 3;
+pub const MAX_TASK_ID_CHARS: usize = 32;
+pub const MAX_TASK_DEPS: usize = 8;
+pub const MAX_LIVE_HANDOFF_WORKERS: usize = 4;
 pub const MIN_SCHEDULE_INTERVAL_MS: u64 = 5 * 60_000;
 pub const SCHEDULE_TICK_MS: u64 = 60_000;
 
@@ -88,6 +91,10 @@ pub struct PlanTask {
     pub reviewer_terminal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,9 +230,95 @@ pub fn looks_like_path(token: &str) -> bool {
     false
 }
 
+pub fn normalize_task_id(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return Err("plan task id must not be empty".to_string());
+    }
+    if norm.contains('\0') {
+        return Err("plan task id must not contain NUL bytes".to_string());
+    }
+    if norm.chars().count() > MAX_TASK_ID_CHARS {
+        return Err(format!(
+            "plan task id exceeds {MAX_TASK_ID_CHARS} characters"
+        ));
+    }
+    if !norm
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "plan task id '{norm}' must contain only ASCII letters, digits, '-', or '_'"
+        ));
+    }
+    Ok(norm)
+}
+
+fn dag_marker_strip_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\[(?:id|after):[^\]]*\]").expect("valid regex"))
+}
+
+fn dag_id_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\[id:([^\]]+)\]").expect("valid regex"))
+}
+
+fn dag_after_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\[after:([^\]]+)\]").expect("valid regex"))
+}
+
+pub fn strip_plan_task_dag_markers(body: &str) -> String {
+    dag_marker_strip_re()
+        .replace_all(body, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_task_dag_markers(body: &str) -> (String, Option<String>, Vec<String>) {
+    let id = dag_id_re()
+        .captures(body)
+        .and_then(|cap| cap.get(1))
+        .and_then(|m| normalize_task_id(m.as_str()).ok());
+
+    let mut seen_deps = BTreeSet::new();
+    let mut depends_on = Vec::new();
+    for cap in dag_after_re().captures_iter(body) {
+        if let Some(m) = cap.get(1) {
+            for part in m.as_str().split(',') {
+                if depends_on.len() >= MAX_TASK_DEPS {
+                    break;
+                }
+                if let Ok(dep) = normalize_task_id(part)
+                    && seen_deps.insert(dep.clone())
+                {
+                    depends_on.push(dep);
+                }
+            }
+        }
+    }
+
+    let clean_text = strip_plan_task_dag_markers(body);
+    (clean_text, id, depends_on)
+}
+
+pub fn format_plan_task_markdown_body(task: &PlanTask) -> String {
+    let mut out = task.text.trim().to_string();
+    if let Some(id) = task.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(" [id:{id}]"));
+    }
+    if !task.depends_on.is_empty() {
+        out.push_str(&format!(" [after:{}]", task.depends_on.join(",")));
+    }
+    out
+}
+
 pub fn extract_task_paths(body: &str, cwd: Option<&Path>) -> Vec<String> {
+    let without_dag = dag_marker_strip_re().replace_all(body, " ");
     let re = Regex::new(r"(?i)@model\s+\S+").expect("valid regex");
-    let stripped = re.replace_all(body, " ");
+    let stripped = re.replace_all(&without_dag, " ");
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for tok in stripped.split_whitespace() {
@@ -248,8 +341,9 @@ pub fn parse_plan_tasks(text: &str, cwd: Option<&Path>) -> Vec<PlanTask> {
         }
         let model = parse_plan_model_marker(&entry.body);
         let paths = extract_task_paths(&entry.body, cwd);
+        let (clean_text, id, depends_on) = parse_task_dag_markers(&entry.body);
         tasks.push(PlanTask {
-            text: entry.body,
+            text: clean_text,
             paths,
             state: if entry.checked {
                 PlanTaskState::Done
@@ -266,6 +360,8 @@ pub fn parse_plan_tasks(text: &str, cwd: Option<&Path>) -> Vec<PlanTask> {
             owner_session_id: None,
             reviewer_terminal_id: None,
             blocked_reason: None,
+            id,
+            depends_on,
         });
     }
     tasks
@@ -446,6 +542,423 @@ pub fn resolve_plan_task_index(
     Err("provide task_index or task_text".to_string())
 }
 
+pub fn resolve_plan_task_selector(
+    tasks: &[PlanTask],
+    task_index: Option<usize>,
+    task_id: Option<&str>,
+    task_text: Option<&str>,
+) -> Result<usize, String> {
+    if let Some(idx) = task_index {
+        if idx >= tasks.len() {
+            return Err(format!("plan task index {idx} is out of range"));
+        }
+        return Ok(idx);
+    }
+    if let Some(raw_id) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = normalize_task_id(raw_id)?;
+        return tasks
+            .iter()
+            .position(|t| {
+                t.id.as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&norm))
+            })
+            .ok_or_else(|| format!("plan task id '{norm}' is not on the plan board"));
+    }
+    if let Some(text) = task_text.map(str::trim).filter(|s| !s.is_empty()) {
+        return tasks
+            .iter()
+            .position(|t| t.text.trim() == text)
+            .ok_or_else(|| "that task is not on the plan board".to_string());
+    }
+    Err("provide task_index, task_id, or task_text".to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewPlanTaskSpec {
+    pub text: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanTaskBlocker {
+    pub task_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub task_text: String,
+    pub blocked_by_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session_id: Option<String>,
+}
+
+pub fn validate_plan_dag(tasks: &[PlanTask]) -> Result<(), String> {
+    let mut id_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        if let Some(raw_id) = task.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = raw_id.to_ascii_lowercase();
+            if id_to_idx.insert(norm.clone(), idx).is_some() {
+                return Err(format!("duplicate plan task id '{norm}'"));
+            }
+        }
+    }
+
+    let n = tasks.len();
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (idx, task) in tasks.iter().enumerate() {
+        let mut seen_edges = BTreeSet::new();
+        for dep in &task.depends_on {
+            let dep_norm = dep.trim().to_ascii_lowercase();
+            let Some(&dep_idx) = id_to_idx.get(&dep_norm) else {
+                return Err(format!("plan task depends on unknown id '{dep}'"));
+            };
+            if dep_idx == idx {
+                return Err(format!("plan task '{dep_norm}' cannot depend on itself"));
+            }
+            if seen_edges.insert(dep_idx) {
+                dependents[dep_idx].push(idx);
+                indegree[idx] += 1;
+            }
+        }
+    }
+
+    let mut queue: std::collections::VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &deg)| (deg == 0).then_some(idx))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited += 1;
+        for &v in &dependents[u] {
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+
+    if visited < n {
+        let cycle_idx = indegree.iter().position(|&d| d > 0).unwrap_or(0);
+        let label = tasks[cycle_idx]
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("#{cycle_idx}"));
+        return Err(format!(
+            "plan task dependency cycle detected involving '{label}'"
+        ));
+    }
+
+    Ok(())
+}
+
+pub fn task_dependencies_satisfied(tasks: &[PlanTask], idx: usize) -> bool {
+    let Some(task) = tasks.get(idx) else {
+        return false;
+    };
+    task.depends_on.iter().all(|dep| {
+        tasks.iter().any(|t| {
+            t.id.as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(dep))
+                && t.state == PlanTaskState::Done
+        })
+    })
+}
+
+pub fn compute_dag_parallel_width(tasks: &[PlanTask]) -> usize {
+    let mut id_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        if let Some(raw_id) = task.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            id_to_idx.entry(raw_id.to_ascii_lowercase()).or_insert(idx);
+        }
+    }
+
+    let mut memo: Vec<Option<usize>> = vec![None; tasks.len()];
+    let mut visiting = vec![false; tasks.len()];
+
+    fn wave_of(
+        idx: usize,
+        tasks: &[PlanTask],
+        id_to_idx: &BTreeMap<String, usize>,
+        memo: &mut [Option<usize>],
+        visiting: &mut [bool],
+    ) -> usize {
+        if let Some(w) = memo[idx] {
+            return w;
+        }
+        if visiting[idx] {
+            return 0;
+        }
+        visiting[idx] = true;
+        let mut max_dep_wave: Option<usize> = None;
+        for dep in &tasks[idx].depends_on {
+            let dep_norm = dep.trim().to_ascii_lowercase();
+            let Some(&dep_idx) = id_to_idx.get(&dep_norm) else {
+                continue;
+            };
+            if tasks[dep_idx].state == PlanTaskState::Done {
+                continue;
+            }
+            let dep_wave = wave_of(dep_idx, tasks, id_to_idx, memo, visiting);
+            max_dep_wave = Some(max_dep_wave.map_or(dep_wave, |cur| cur.max(dep_wave)));
+        }
+        visiting[idx] = false;
+        let wave = max_dep_wave.map_or(0, |w| w + 1);
+        memo[idx] = Some(wave);
+        wave
+    }
+
+    let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        if task.state == PlanTaskState::Done {
+            continue;
+        }
+        let w = wave_of(idx, tasks, &id_to_idx, &mut memo, &mut visiting);
+        *counts.entry(w).or_insert(0) += 1;
+    }
+    counts.into_values().max().unwrap_or(0)
+}
+
+pub fn ready_plan_task_indices(tasks: &[PlanTask]) -> Vec<usize> {
+    tasks
+        .iter()
+        .enumerate()
+        .filter(|(idx, task)| {
+            task.state == PlanTaskState::Pending
+                && task.worker_id.is_none()
+                && task.owner_terminal_id.is_none()
+                && task_dependencies_satisfied(tasks, *idx)
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+pub fn blocking_dependencies_for_pending_tasks(tasks: &[PlanTask]) -> Vec<PlanTaskBlocker> {
+    let mut out = Vec::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        if task.state != PlanTaskState::Pending
+            || task.worker_id.is_some()
+            || task.owner_terminal_id.is_some()
+        {
+            continue;
+        }
+        for dep in &task.depends_on {
+            let dep_found = tasks.iter().enumerate().find(|(_, t)| {
+                t.id.as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(dep))
+            });
+            if let Some((_, dep_task)) = dep_found
+                && dep_task.state == PlanTaskState::Done
+            {
+                continue;
+            }
+            out.push(PlanTaskBlocker {
+                task_index: idx,
+                task_id: task.id.clone(),
+                task_text: task.text.clone(),
+                blocked_by_id: dep.clone(),
+                blocked_by_index: dep_found.map(|(i, _)| i),
+                owner_terminal_id: dep_found.and_then(|(_, t)| t.owner_terminal_id.clone()),
+                owner_session_id: dep_found.and_then(|(_, t)| t.owner_session_id.clone()),
+            });
+        }
+    }
+    out
+}
+
+pub fn add_plan_tasks(
+    existing: &mut Vec<PlanTask>,
+    specs: &[NewPlanTaskSpec],
+    cwd: Option<&Path>,
+    replace: bool,
+) -> Result<Vec<usize>, String> {
+    if specs.is_empty() {
+        return Err("plan_add requires at least one task".to_string());
+    }
+
+    let mut candidate: Vec<PlanTask> = if replace {
+        existing
+            .iter()
+            .filter(|t| t.source.is_some())
+            .cloned()
+            .collect()
+    } else {
+        existing.clone()
+    };
+
+    if candidate.len() + specs.len() > MAX_PLAN_TASKS {
+        return Err(format!(
+            "plan board exceeds maximum of {MAX_PLAN_TASKS} tasks"
+        ));
+    }
+
+    let mut reserved_ids: BTreeSet<String> = candidate
+        .iter()
+        .filter_map(|t| t.id.as_deref().map(|s| s.trim().to_ascii_lowercase()))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    struct ParsedPlanTaskSpec {
+        text: String,
+        id: Option<String>,
+        paths: Vec<String>,
+        depends_on: Vec<String>,
+        model: Option<String>,
+    }
+
+    let mut parsed_specs: Vec<ParsedPlanTaskSpec> = Vec::with_capacity(specs.len());
+
+    for spec in specs {
+        if spec.text.contains('\0') {
+            return Err("plan task text must not contain NUL bytes".to_string());
+        }
+        let trimmed = spec.text.trim();
+        if trimmed.is_empty() {
+            return Err("plan task text must not be empty".to_string());
+        }
+        if trimmed.len() > MAX_PLAN_TASK_TEXT {
+            return Err(format!(
+                "plan task text exceeds {MAX_PLAN_TASK_TEXT} characters"
+            ));
+        }
+        let (clean_text, inline_id, inline_deps) = parse_task_dag_markers(trimmed);
+        if clean_text.is_empty() {
+            return Err("plan task text must not be empty".to_string());
+        }
+
+        let explicit_id = match spec.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(normalize_task_id(raw)?),
+            None => inline_id,
+        };
+        if let Some(ref id) = explicit_id
+            && !reserved_ids.insert(id.clone())
+        {
+            return Err(format!("duplicate plan task id '{id}'"));
+        }
+
+        let mut seen_deps = BTreeSet::new();
+        let mut deps = Vec::new();
+        for raw_dep in spec
+            .depends_on
+            .iter()
+            .map(String::as_str)
+            .chain(inline_deps.iter().map(String::as_str))
+        {
+            if raw_dep.trim().is_empty() {
+                continue;
+            }
+            let norm = normalize_task_id(raw_dep)?;
+            if seen_deps.insert(norm.clone()) {
+                if deps.len() >= MAX_TASK_DEPS {
+                    return Err(format!(
+                        "plan task exceeds maximum of {MAX_TASK_DEPS} dependencies"
+                    ));
+                }
+                deps.push(norm);
+            }
+        }
+
+        let mut seen_paths = BTreeSet::new();
+        let mut paths = Vec::new();
+        for raw_path in &spec.paths {
+            if raw_path.contains('\0') {
+                return Err("plan task path must not contain NUL bytes".to_string());
+            }
+            let clean = clean_plan_path_token(raw_path.trim(), cwd);
+            if !clean.is_empty() && seen_paths.insert(clean.clone()) {
+                paths.push(clean);
+                if paths.len() >= MAX_PATHS_PER_TASK {
+                    break;
+                }
+            }
+        }
+        if paths.len() < MAX_PATHS_PER_TASK {
+            for extracted in extract_task_paths(trimmed, cwd) {
+                if seen_paths.insert(extracted.clone()) {
+                    paths.push(extracted);
+                    if paths.len() >= MAX_PATHS_PER_TASK {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let model = spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| parse_plan_model_marker(trimmed));
+
+        parsed_specs.push(ParsedPlanTaskSpec {
+            text: clean_text,
+            id: explicit_id,
+            paths,
+            depends_on: deps,
+            model,
+        });
+    }
+
+    let mut next_auto_num = 1usize;
+    let mut added_indices = Vec::with_capacity(parsed_specs.len());
+    for spec in parsed_specs {
+        let ParsedPlanTaskSpec {
+            text,
+            id: explicit_id,
+            paths,
+            depends_on,
+            model,
+        } = spec;
+        let id = match explicit_id {
+            Some(id) => id,
+            None => loop {
+                let cand = format!("t{next_auto_num}");
+                next_auto_num += 1;
+                if reserved_ids.insert(cand.clone()) {
+                    break cand;
+                }
+            },
+        };
+        let idx = candidate.len();
+        candidate.push(PlanTask {
+            text,
+            paths,
+            state: PlanTaskState::Pending,
+            model,
+            worker_id: None,
+            claimed: None,
+            candidate: None,
+            source: None,
+            dispatch_result: None,
+            owner_terminal_id: None,
+            owner_session_id: None,
+            reviewer_terminal_id: None,
+            blocked_reason: None,
+            id: Some(id),
+            depends_on,
+        });
+        added_indices.push(idx);
+    }
+
+    validate_plan_dag(&candidate)?;
+    *existing = candidate;
+    Ok(added_indices)
+}
+
 pub fn validate_claim_plan_task(
     tasks: &[PlanTask],
     idx: usize,
@@ -467,6 +980,29 @@ pub fn validate_claim_plan_task(
         && existing_owner != owner_terminal_id
     {
         return Err(format!("plan task is already owned by '{existing_owner}'"));
+    }
+    if !task_dependencies_satisfied(tasks, idx) {
+        let incomplete: Vec<String> = task
+            .depends_on
+            .iter()
+            .filter_map(|dep| {
+                let dep_task = tasks.iter().find(|t| {
+                    t.id.as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(dep))
+                });
+                if dep_task.is_some_and(|t| t.state == PlanTaskState::Done) {
+                    return None;
+                }
+                match dep_task.and_then(|t| t.owner_terminal_id.as_deref()) {
+                    Some(owner) => Some(format!("{dep} (owner: {owner})")),
+                    None => Some(dep.clone()),
+                }
+            })
+            .collect();
+        return Err(format!(
+            "plan task is blocked by incomplete dependencies: {}",
+            incomplete.join(", ")
+        ));
     }
     Ok(())
 }
@@ -613,15 +1149,36 @@ pub fn complete_plan_task<'a>(
 pub fn preserve_task_collab_metadata(next_tasks: &mut [PlanTask], previous: &[PlanTask]) {
     let mut used = vec![false; previous.len()];
     for next in next_tasks.iter_mut() {
-        let needle = next.text.trim();
-        let Some((prev_idx, prev)) = previous
-            .iter()
-            .enumerate()
-            .find(|(i, p)| !used[*i] && p.text.trim() == needle)
-        else {
+        let matched = next
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|next_id| {
+                previous.iter().enumerate().find(|(i, p)| {
+                    !used[*i]
+                        && p.id
+                            .as_deref()
+                            .is_some_and(|prev_id| prev_id.eq_ignore_ascii_case(next_id))
+                })
+            })
+            .or_else(|| {
+                let needle = next.text.trim();
+                previous
+                    .iter()
+                    .enumerate()
+                    .find(|(i, p)| !used[*i] && p.text.trim() == needle)
+            });
+        let Some((prev_idx, prev)) = matched else {
             continue;
         };
         used[prev_idx] = true;
+        if next.id.is_none() && prev.id.is_some() {
+            next.id = prev.id.clone();
+        }
+        if next.depends_on.is_empty() && !prev.depends_on.is_empty() {
+            next.depends_on = prev.depends_on.clone();
+        }
         next.owner_terminal_id = prev.owner_terminal_id.clone();
         next.owner_session_id = prev.owner_session_id.clone();
         next.reviewer_terminal_id = prev.reviewer_terminal_id.clone();
@@ -825,6 +1382,7 @@ impl std::fmt::Display for BoardNoteUpsertError {
 #[serde(rename_all = "lowercase")]
 pub enum BoardSessionStatus {
     Working,
+    StandBy,
     Done,
     Failed,
 }
@@ -850,6 +1408,8 @@ pub struct BoardSessionEntry {
     pub status: BoardSessionStatus,
     #[serde(default = "default_true")]
     pub messageable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on_tasks: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1082,7 +1642,10 @@ pub fn format_board_peers_context(
         .iter()
         .filter(|s| {
             s.project_key == project_key
-                && s.status == BoardSessionStatus::Working
+                && matches!(
+                    s.status,
+                    BoardSessionStatus::Working | BoardSessionStatus::StandBy
+                )
                 && s.messageable
                 && Some(s.terminal_id.as_str()) != exclude_terminal_id
         })
@@ -1137,6 +1700,16 @@ pub fn format_board_peers_context(
             let paths: Vec<String> = peer.paths.iter().map(|p| format!("`{p}`")).collect();
             line.push_str(&format!(" [paths: {}]", paths.join(", ")));
         }
+        if peer.status == BoardSessionStatus::StandBy {
+            if !peer.waiting_on_tasks.is_empty() {
+                line.push_str(&format!(
+                    " (stand-by waiting: {})",
+                    peer.waiting_on_tasks.join(", ")
+                ));
+            } else {
+                line.push_str(" (stand-by)");
+            }
+        }
         lines.push(line);
     }
 
@@ -1158,6 +1731,12 @@ pub fn format_board_peers_context(
                 PlanTaskState::Done => "done",
             };
             let mut extra = String::new();
+            if let Some(id) = task.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                extra.push_str(&format!(" [id:{id}]"));
+            }
+            if !task.depends_on.is_empty() {
+                extra.push_str(&format!(" [after:{}]", task.depends_on.join(",")));
+            }
             if let Some(otid) = task.owner_terminal_id.as_deref() {
                 extra.push_str(&format!(" (owner: {otid})"));
             }
@@ -1351,6 +1930,8 @@ mod tests {
             owner_session_id: None,
             reviewer_terminal_id: None,
             blocked_reason: None,
+            id: None,
+            depends_on: Vec::new(),
         }
     }
 
@@ -1648,6 +2229,7 @@ mod tests {
                 paths: vec!["a.rs".to_string()],
                 status: BoardSessionStatus::Working,
                 messageable: true,
+                waiting_on_tasks: Vec::new(),
             },
             BoardSessionEntry {
                 terminal_id: "term-unmessageable".to_string(),
@@ -1659,6 +2241,7 @@ mod tests {
                 paths: vec![],
                 status: BoardSessionStatus::Working,
                 messageable: false,
+                waiting_on_tasks: Vec::new(),
             },
             BoardSessionEntry {
                 terminal_id: "term-done".to_string(),
@@ -1670,6 +2253,7 @@ mod tests {
                 paths: vec![],
                 status: BoardSessionStatus::Done,
                 messageable: true,
+                waiting_on_tasks: Vec::new(),
             },
             BoardSessionEntry {
                 terminal_id: "term-other-proj".to_string(),
@@ -1681,6 +2265,7 @@ mod tests {
                 paths: vec![],
                 status: BoardSessionStatus::Working,
                 messageable: true,
+                waiting_on_tasks: Vec::new(),
             },
         ];
         assert!(format_board_peers_context(&sessions, &[], &[], "p1", Some("term-self")).is_none());
@@ -1699,6 +2284,7 @@ mod tests {
                 paths: vec!["apps/selt/src/ui.rs".to_string()],
                 status: BoardSessionStatus::Working,
                 messageable: true,
+                waiting_on_tasks: Vec::new(),
             },
             BoardSessionEntry {
                 terminal_id: "term-muted".to_string(),
@@ -1710,6 +2296,7 @@ mod tests {
                 paths: vec![],
                 status: BoardSessionStatus::Working,
                 messageable: false,
+                waiting_on_tasks: Vec::new(),
             },
         ];
         let mut notes = Vec::new();
@@ -1973,5 +2560,170 @@ mod tests {
             .unwrap();
         assert_eq!(done.state, PlanTaskState::Done);
         assert!(done.blocked_reason.is_none());
+    }
+
+    #[test]
+    fn dag_add_validate_cycles_missing_deps_and_parallel_width() {
+        let mut tasks = Vec::new();
+        let added = add_plan_tasks(
+            &mut tasks,
+            &[
+                NewPlanTaskSpec {
+                    text: "Define API in src/api.rs".to_string(),
+                    id: None,
+                    paths: vec![],
+                    depends_on: vec![],
+                    model: None,
+                },
+                NewPlanTaskSpec {
+                    text: "Implement backend".to_string(),
+                    id: Some("BE".to_string()),
+                    paths: vec!["src/be.rs".to_string()],
+                    depends_on: vec!["t2".to_string()],
+                    model: None,
+                },
+                NewPlanTaskSpec {
+                    text: "Implement frontend".to_string(),
+                    id: Some("fe".to_string()),
+                    paths: vec!["src/fe.rs".to_string()],
+                    depends_on: vec!["t2".to_string()],
+                    model: None,
+                },
+                NewPlanTaskSpec {
+                    text: "Wire integration".to_string(),
+                    id: Some("t1".to_string()),
+                    paths: vec![],
+                    depends_on: vec!["be".to_string(), "fe".to_string()],
+                    model: None,
+                },
+            ],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(added, vec![0, 1, 2, 3]);
+        // Auto-assigned id skipped reserved explicit "t1".
+        assert_eq!(tasks[0].id.as_deref(), Some("t2"));
+        assert_eq!(tasks[0].paths, vec!["src/api.rs"]);
+        assert_eq!(tasks[1].id.as_deref(), Some("be"));
+        assert_eq!(tasks[2].id.as_deref(), Some("fe"));
+        assert_eq!(tasks[3].id.as_deref(), Some("t1"));
+        assert_eq!(compute_dag_parallel_width(&tasks), 2);
+        assert_eq!(ready_plan_task_indices(&tasks), vec![0]);
+
+        let blockers = blocking_dependencies_for_pending_tasks(&tasks);
+        assert_eq!(blockers.len(), 4);
+        assert!(blockers.iter().any(|b| b.task_id.as_deref() == Some("be")
+            && b.blocked_by_id == "t2"
+            && b.blocked_by_index == Some(0)));
+
+        // Claiming blocked task fails naming incomplete dependency.
+        let claim_err = validate_claim_plan_task(&tasks, 1, "term-2").unwrap_err();
+        assert!(claim_err.contains("t2"));
+
+        // Completing root unblocks be & fe.
+        claim_plan_task(&mut tasks, 0, "term-1", Some("sess-1")).unwrap();
+        let claim_err_owned = validate_claim_plan_task(&tasks, 1, "term-2").unwrap_err();
+        assert!(claim_err_owned.contains("term-1"));
+        complete_plan_task(&mut tasks, 0, "term-1", PlanTaskCompleteOutcome::Done, None).unwrap();
+        assert_eq!(ready_plan_task_indices(&tasks), vec![1, 2]);
+        assert_eq!(compute_dag_parallel_width(&tasks), 2);
+
+        // Missing dependency rejected atomically without mutating existing.
+        let before_len = tasks.len();
+        let missing_err = add_plan_tasks(
+            &mut tasks,
+            &[NewPlanTaskSpec {
+                text: "Bad task".to_string(),
+                id: Some("bad".to_string()),
+                paths: vec![],
+                depends_on: vec!["nonexistent".to_string()],
+                model: None,
+            }],
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("unknown id"));
+        assert_eq!(tasks.len(), before_len);
+
+        // Cycle rejected by validate_plan_dag.
+        let mut a = sample_task("A", &[]);
+        a.state = PlanTaskState::Pending;
+        a.id = Some("a".to_string());
+        a.depends_on = vec!["b".to_string()];
+        let mut b = sample_task("B", &[]);
+        b.state = PlanTaskState::Pending;
+        b.id = Some("b".to_string());
+        b.depends_on = vec!["a".to_string()];
+        let cycle_err = validate_plan_dag(&[a, b]).unwrap_err();
+        assert!(cycle_err.contains("cycle"));
+
+        // Parallel width: linear = 1, 3 parallel roots = 3.
+        let mut lin_a = sample_task("L1", &[]);
+        lin_a.state = PlanTaskState::Pending;
+        lin_a.id = Some("l1".to_string());
+        let mut lin_b = sample_task("L2", &[]);
+        lin_b.state = PlanTaskState::Pending;
+        lin_b.id = Some("l2".to_string());
+        lin_b.depends_on = vec!["l1".to_string()];
+        let mut lin_c = sample_task("L3", &[]);
+        lin_c.state = PlanTaskState::Pending;
+        lin_c.id = Some("l3".to_string());
+        lin_c.depends_on = vec!["l2".to_string()];
+        assert_eq!(compute_dag_parallel_width(&[lin_a, lin_b, lin_c]), 1);
+
+        let mut p1 = sample_task("P1", &[]);
+        p1.state = PlanTaskState::Pending;
+        let mut p2 = sample_task("P2", &[]);
+        p2.state = PlanTaskState::Pending;
+        let mut p3 = sample_task("P3", &[]);
+        p3.state = PlanTaskState::Pending;
+        assert_eq!(compute_dag_parallel_width(&[p1, p2, p3]), 3);
+    }
+
+    #[test]
+    fn dag_markdown_markers_round_trip_and_context_rendering() {
+        let md = concat!(
+            "## Plan\n",
+            "- [ ] Design schema in `src/schema.rs` [id:schema]\n",
+            "- [ ] Build service in `src/service.rs` [id:svc] [after:schema]\n",
+        );
+        let parsed = parse_plan_tasks(md, None);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "Design schema in `src/schema.rs`");
+        assert_eq!(parsed[0].id.as_deref(), Some("schema"));
+        assert_eq!(parsed[0].paths, vec!["src/schema.rs"]);
+        assert!(parsed[0].depends_on.is_empty());
+
+        assert_eq!(parsed[1].text, "Build service in `src/service.rs`");
+        assert_eq!(parsed[1].id.as_deref(), Some("svc"));
+        assert_eq!(parsed[1].depends_on, vec!["schema"]);
+        assert_eq!(parsed[1].paths, vec!["src/service.rs"]);
+
+        assert_eq!(
+            format_plan_task_markdown_body(&parsed[1]),
+            "Build service in `src/service.rs` [id:svc] [after:schema]"
+        );
+        assert_eq!(
+            strip_plan_task_dag_markers("Build API [ID:t1] [AFTER:t0]"),
+            "Build API"
+        );
+
+        let sessions = vec![BoardSessionEntry {
+            terminal_id: "term-2".to_string(),
+            project_key: "p1".to_string(),
+            session_id: Some("sess-2".to_string()),
+            title: "Standby worker".to_string(),
+            parent_terminal_id: None,
+            task_text: None,
+            paths: vec![],
+            status: BoardSessionStatus::StandBy,
+            messageable: true,
+            waiting_on_tasks: vec!["schema".to_string()],
+        }];
+        let ctx = format_board_peers_context(&sessions, &[], &parsed, "p1", None).unwrap();
+        assert!(ctx.contains("(stand-by waiting: schema)"));
+        assert!(ctx.contains("[id:svc] [after:schema]"));
     }
 }

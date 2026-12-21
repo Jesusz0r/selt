@@ -5,19 +5,38 @@ description: Choose subagents vs interactive sessions/tabs, coordinate via Plan 
 
 # Multi-Agent Coordination
 
-## Choosing the right tool
+## Level 0 → 1 → 2 Escalation Ladder
 
-| Need | Tool | Key behavior |
-| --- | --- | --- |
-| Silent background subtask integrated into your current turn (read/search/audit or isolated file edits) | `spawn_subagent` | Max 4 concurrent; batch in one turn for parallel work. Use `read_only=true` for research/audits and `paths` for exclusive write claims. Results auto-deliver before settle; never poll. Non-interactive and cannot message siblings or post to the Plan Board. |
-| Separate visible terminal tab, interactive user supervision, native Selt core agent (`target="agent"`, default), external CLI (`claude`, `codex`, `grok`, `gemini`/`agy`, `muse`), or peer/Plan Board coordination | `handoff` | Opens an interactive Selt tab. Defaults to Selt's native core agent (`target="agent"`), which supports live `sessions(action="send")` and Plan Board (`board_read`/`board_post`) coordination; external CLIs are non-messageable. Pass `focus=false` for parallel tabs. Defaults to `notify_parent=true` so the child reports back on completion. |
-| Inspect, message, coordinate, or close existing sessions/tabs | `sessions` | `list`/`search`/`read`/`board_read` are `/plan`-safe. `send` and `board_post` coordinate live native Selt core agent tabs (`target="agent"`). `close` retires a finished tab. Does not spawn new tabs. |
+| Level | When to use | Tool | Key behavior |
+| --- | --- | --- | --- |
+| **Level 0 — Do it directly** | 1–2 file reads/greps, small local edits, or strictly sequential steps you can finish faster in the current turn | Built-in tools | Zero cold-cache startup overhead and no inter-session coordination cost. Default choice for simple work. |
+| **Level 1 — Silent background subagent** | Parallel read/search/audit or isolated file edits that integrate back into your current turn without sibling coordination | `spawn_subagent` | Max 4 concurrent; batch in one turn for parallel work. Cold cache + parent waits for results before settle (never poll). Use `read_only=true` for research/audits and `paths` for exclusive write claims. Cannot message siblings or post to the Plan Board. |
+| **Level 2 — Interactive worker tabs + Plan Board** | User asks for separate tabs/sessions, needs an external CLI (`claude`, `codex`, `grok`, `gemini`/`agy`, `muse`), or a multi-layer feature has parallelizable branches (`parallel_width >= 2`) needing sibling coordination | `handoff` + `sessions` | Opens visible Selt tabs. Default `target="agent"` supports live `sessions(action="send")`, Plan Board tasks (`plan_add`, `plan_claim_next`, `plan_wait`, `plan_complete`), and notes (`board_read`/`board_post`). Pass `focus=false` for parallel workers and optional `paths` for upfront file claims. |
 
-## Coordinating parallel tabs
+## Worker Sizing Rule
 
-1. **Publish shared contracts on the Plan Board.** Use `sessions(action="board_post", topic="contract:METHOD /path", message="...")` to record API shapes, schemas, or ownership decisions. Named topics upsert case-insensitively; `general` appends.
-2. **Read before integrating.** Workers call `sessions(action="board_read")` to stay aligned with sibling contracts before editing shared boundaries.
-3. **Send targeted follow-ups directly.** Use `sessions(action="send", session_id="...", message="...")` (or `terminal_id`) for one-to-one redirects, review feedback, or follow-up fixes. Do not send empty acknowledgments.
+- Compute `parallel_width` = maximum number of independent, non-overlapping Plan Board branches that can execute concurrently (disjoint write paths, no unmet `depends_on`).
+- Skip Plan Board orchestration when `parallel_width < 2` unless explicitly requested.
+- Spawn at most `min(4, parallel_width)` parallel worker tabs via `handoff(focus=false, paths=[...])`.
+
+## Standard Multi-Worker Loop
+
+1. **Orchestrator seeds tasks:** Call `sessions(action="plan_add", tasks=[{ id, text, paths, depends_on, model? }], replace=...)`.
+2. **Orchestrator launches workers:** Spawn `min(4, parallel_width)` tabs with `handoff(target="agent", focus=false, paths=[...], prompt="...")`.
+3. **Worker claims next ready task:** Call `sessions(action="plan_claim_next")` to atomically claim an unblocked task.
+4. **Worker reads contracts:** Call `sessions(action="board_read")` before editing shared boundaries to stay aligned with sibling contracts.
+5. **Implement & verify:** Make scoped edits within claimed paths and run relevant checks.
+6. **Publish shared contracts:** Call `sessions(action="board_post", kind="contract", topic="contract:METHOD /path", message="...", notify_terminals=[...])` to record API shapes, schemas, or ownership decisions. Named topics upsert case-insensitively; `general` appends.
+7. **Complete or loop:** Call `sessions(action="plan_complete", task_id="...", outcome="done")` (or `task_index`/`task_text`). Repeat from step 3 while ready tasks remain.
+
+## StandBy Protocol (`plan_wait`)
+
+When a worker or orchestrator cannot proceed until specific Plan Board tasks finish:
+
+1. Call `sessions(action="plan_wait", task_ids=["..."], reason="...")` to register an explicit wait dependency.
+2. Notify the blocking peer directly if action is needed via `sessions(action="send", terminal_id="..." | session_id="...", message="...")` (no empty acknowledgments).
+3. Conclude your turn cleanly (idle turn — never poll in a loop).
+4. Resume automatically when the host delivers the `TaskUnblocked` wakeup.
 
 ## Tab closure lifecycle
 

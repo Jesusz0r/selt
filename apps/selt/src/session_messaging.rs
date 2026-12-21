@@ -9,9 +9,13 @@ use std::time::{Duration, Instant};
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::cli_server::{CliControlResponse, PendingCliCommand};
 use selt_runtime::plan_board::{
-    BoardNote, BoardNoteKind, BoardNoteUpsertError, BoardSessionStatus, MAX_BOARD_NOTE_BODY_CHARS,
-    PlanTaskCompleteOutcome, claim_plan_task, complete_plan_task, delete_board_note,
-    resolve_plan_task_index, submit_plan_task_review, upsert_board_note, validate_claim_plan_task,
+    BoardNote, BoardNoteKind, BoardNoteUpsertError, BoardSessionEntry, BoardSessionStatus,
+    MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_SESSION_PATHS, MAX_LIVE_HANDOFF_WORKERS, MAX_TASK_DEPS,
+    NewPlanTaskSpec, PlanTask, PlanTaskCompleteOutcome, PlanTaskState, add_plan_tasks,
+    blocking_dependencies_for_pending_tasks, claim_plan_task, complete_plan_task,
+    compute_dag_parallel_width, delete_board_note, normalize_task_id, ready_plan_task_indices,
+    resolve_plan_task_selector, submit_plan_task_review, upsert_board_note,
+    validate_claim_plan_task,
 };
 use selt_runtime::project_claims::AcquireClaimError;
 use selt_shared::project_keys::canonicalize_project_key;
@@ -69,6 +73,12 @@ fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+struct PlanTaskSelector<'a> {
+    index: Option<usize>,
+    id: Option<&'a str>,
+    text: Option<&'a str>,
 }
 
 impl AppState {
@@ -593,6 +603,115 @@ impl AppState {
             .filter(|pid| !pid.is_empty() && pid != terminal_id)
     }
 
+    pub(crate) fn session_handoff_depth(&self, terminal_id: &str, project_key: &str) -> usize {
+        let mut depth = 0usize;
+        let mut visited = HashSet::new();
+        visited.insert(terminal_id.to_string());
+        let mut cur = terminal_id.to_string();
+        while let Some(parent) = self.session_parent_terminal_id(&cur, project_key) {
+            if !visited.insert(parent.clone()) {
+                break;
+            }
+            depth += 1;
+            cur = parent;
+        }
+        depth
+    }
+
+    pub(crate) fn live_handoff_child_count(&self, project_key: &str) -> usize {
+        self.terminals
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.project_key == project_key
+                    && t.exited_code.is_none()
+                    && !matches!(t.kind, TerminalTabKind::Shell { .. })
+                    && self
+                        .session_parent_terminal_id(&t.id, project_key)
+                        .is_some()
+            })
+            .count()
+    }
+
+    pub(crate) fn notify_existing_handoff_siblings(
+        &mut self,
+        project_key: &str,
+        parent_tid: &str,
+        new_tid: &str,
+        new_sid: Option<&str>,
+        new_title: &str,
+        new_paths: &[String],
+    ) {
+        if self.is_collab_paused(project_key) {
+            return;
+        }
+        let Some(events_dir) = self.terminals.events_dir().cloned() else {
+            return;
+        };
+        let sibling_tids: Vec<String> = self
+            .terminals
+            .tabs
+            .iter()
+            .filter(|t| {
+                if t.project_key != project_key
+                    || t.exited_code.is_some()
+                    || t.id == new_tid
+                    || !matches!(t.kind, TerminalTabKind::Agent { .. })
+                {
+                    return false;
+                }
+                if self
+                    .session_parent_terminal_id(&t.id, project_key)
+                    .as_deref()
+                    != Some(parent_tid)
+                {
+                    return false;
+                }
+                self.plan_board_ui.board_sessions.iter().any(|s| {
+                    s.project_key == project_key
+                        && s.terminal_id == t.id
+                        && matches!(
+                            s.status,
+                            BoardSessionStatus::Working | BoardSessionStatus::StandBy
+                        )
+                }) || self.is_terminal_busy(&t.id)
+            })
+            .map(|t| t.id.clone())
+            .collect();
+        if sibling_tids.is_empty() {
+            return;
+        }
+        let paths_desc = if new_paths.is_empty() {
+            "none".to_string()
+        } else {
+            new_paths.join(", ")
+        };
+        let sid_desc = new_sid.unwrap_or("pending");
+        let body = format!(
+            "New sibling worker started: {new_title} (terminalId={new_tid}, sessionId={sid_desc}, paths=[{paths_desc}]). Coordinate via Plan Board notes or session_send."
+        );
+        let mut msg = SessionInboxMessage::new(SessionInboxKind::BoardNote, body);
+        msg.topic = Some("peer-roster".to_string());
+        msg.from_terminal_id = None;
+        msg.from_session_id = None;
+        msg.from_title = Some("Selt".to_string());
+        msg.hop = 0;
+
+        let deliver = move || {
+            for tid in sibling_tids {
+                let _ = append_session_inbox_message(&events_dir, &tid, &msg);
+            }
+        };
+        if self.bg_wake.is_some() {
+            self.arm_collab_grace(project_key);
+            let _ = std::thread::Builder::new()
+                .name("selt-peer-roster".into())
+                .spawn(deliver);
+        } else {
+            deliver();
+        }
+    }
+
     fn session_close_ownership_error(
         &self,
         target_idx: usize,
@@ -675,6 +794,17 @@ impl AppState {
         }
         let target_tid = &target.id;
         let target_title = &target.title;
+        let is_standing_by = self
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .any(|s| s.terminal_id == *target_tid && s.status == BoardSessionStatus::StandBy);
+        if is_standing_by {
+            return Some(format!(
+                "Target session '{target_title}' ({target_tid}) is standing by waiting on dependencies; wait for it to finish or pass force=true to close it"
+            ));
+        }
+
         let is_running =
             self.is_terminal_busy(target_tid)
                 || self.plan_board_ui.board_sessions.iter().any(|s| {
@@ -908,6 +1038,38 @@ impl AppState {
         broadcast: bool,
         is_human_post: bool,
     ) -> Result<(BoardNote, Vec<String>, bool), BoardNoteUpsertError> {
+        self.post_plan_board_note_for_project_with_targets(
+            project_key,
+            topic,
+            message,
+            kind,
+            expected_revision,
+            author_terminal_id,
+            author_session_id,
+            author_title,
+            hop,
+            broadcast,
+            is_human_post,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn post_plan_board_note_for_project_with_targets(
+        &mut self,
+        project_key: &str,
+        topic: Option<&str>,
+        message: &str,
+        kind: Option<BoardNoteKind>,
+        expected_revision: Option<u64>,
+        author_terminal_id: Option<&str>,
+        author_session_id: Option<&str>,
+        author_title: Option<&str>,
+        hop: u8,
+        broadcast: bool,
+        is_human_post: bool,
+        notify_terminals: Option<&[String]>,
+    ) -> Result<(BoardNote, Vec<String>, bool), BoardNoteUpsertError> {
         if broadcast && hop > MAX_NO_PROGRESS_HOPS {
             return Err(BoardNoteUpsertError::Invalid(format!(
                 "hop limit exceeded ({hop}/{MAX_NO_PROGRESS_HOPS})"
@@ -941,11 +1103,13 @@ impl AppState {
         if changed {
             self.persist_board_notes_for_project(project_key);
         }
+        let has_explicit_targets = notify_terminals.is_some_and(|list| !list.is_empty());
+        let should_notify = broadcast || has_explicit_targets;
         let broadcast_suppressed =
-            changed && broadcast && !is_human_post && self.is_collab_paused(project_key);
+            changed && should_notify && !is_human_post && self.is_collab_paused(project_key);
         let mut notified_tids = Vec::new();
         if changed
-            && broadcast
+            && should_notify
             && !broadcast_suppressed
             && let Some(events_dir) = self.terminals.events_dir().cloned()
         {
@@ -972,12 +1136,21 @@ impl AppState {
                     {
                         return false;
                     }
+                    if let Some(explicit) = notify_terminals
+                        && !explicit.is_empty()
+                    {
+                        return explicit.iter().any(|id| id == &t.id);
+                    }
                     if is_human_post {
                         true
                     } else {
                         let is_working = self.is_terminal_busy(&t.id)
                             || self.plan_board_ui.board_sessions.iter().any(|s| {
-                                s.terminal_id == t.id && s.status == BoardSessionStatus::Working
+                                s.terminal_id == t.id
+                                    && matches!(
+                                        s.status,
+                                        BoardSessionStatus::Working | BoardSessionStatus::StandBy
+                                    )
                             });
                         let is_related = if let Some(atid) = author_terminal_id {
                             let target_parent_tid =
@@ -1246,8 +1419,20 @@ impl AppState {
             .or(explicit_project)
             .unwrap_or_else(|| self.active_project_key());
         let source_title = source_tab_info.as_ref().map(|(_, title)| title.clone());
+        let notify_terminals: Option<Vec<String>> = cmd
+            .get("notifyTerminals")
+            .or_else(|| cmd.get("notify_terminals"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            });
 
-        match self.post_plan_board_note_for_project(
+        match self.post_plan_board_note_for_project_with_targets(
             &source_project,
             topic,
             message,
@@ -1259,6 +1444,7 @@ impl AppState {
             hop,
             broadcast,
             false,
+            notify_terminals.as_deref(),
         ) {
             Ok((stored, notified, broadcast_suppressed)) => {
                 let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
@@ -1415,16 +1601,419 @@ impl AppState {
         ))
     }
 
-    fn parse_plan_task_selector(cmd: &Value) -> Result<(Option<usize>, Option<&str>), String> {
-        let task_index = match cmd.get("taskIndex").or_else(|| cmd.get("task_index")) {
+    fn parse_plan_task_selector(cmd: &Value) -> Result<PlanTaskSelector<'_>, String> {
+        let index = match cmd.get("taskIndex").or_else(|| cmd.get("task_index")) {
             None | Some(Value::Null) => None,
             Some(v) => match v.as_u64() {
                 Some(n) => Some(n as usize),
                 None => return Err("taskIndex must be a non-negative integer".to_string()),
             },
         };
-        let task_text = non_empty_trimmed(cmd.get("taskText").or_else(|| cmd.get("task_text")));
-        Ok((task_index, task_text))
+        let id = non_empty_trimmed(cmd.get("taskId").or_else(|| cmd.get("task_id")));
+        let text = non_empty_trimmed(cmd.get("taskText").or_else(|| cmd.get("task_text")));
+        Ok(PlanTaskSelector { index, id, text })
+    }
+
+    fn mark_board_session_working_on_task(
+        &mut self,
+        project_key: &str,
+        terminal_id: &str,
+        session_id: Option<&str>,
+        title: &str,
+        task: &PlanTask,
+    ) {
+        if let Some(entry) = self
+            .plan_board_ui
+            .board_sessions
+            .iter_mut()
+            .find(|s| s.project_key == project_key && s.terminal_id == terminal_id)
+        {
+            entry.status = BoardSessionStatus::Working;
+            entry.waiting_on_tasks.clear();
+            entry.task_text = Some(task.text.clone());
+            for p in &task.paths {
+                if entry.paths.len() >= MAX_BOARD_SESSION_PATHS {
+                    break;
+                }
+                if !entry.paths.iter().any(|existing| existing == p) {
+                    entry.paths.push(p.clone());
+                }
+            }
+        } else {
+            let parent_tid = self.session_parent_terminal_id(terminal_id, project_key);
+            self.plan_board_ui.board_sessions.push(BoardSessionEntry {
+                terminal_id: terminal_id.to_string(),
+                project_key: project_key.to_string(),
+                session_id: session_id.map(ToString::to_string),
+                title: title.to_string(),
+                parent_terminal_id: parent_tid,
+                task_text: Some(task.text.clone()),
+                paths: task
+                    .paths
+                    .iter()
+                    .take(MAX_BOARD_SESSION_PATHS)
+                    .cloned()
+                    .collect(),
+                status: BoardSessionStatus::Working,
+                waiting_on_tasks: Vec::new(),
+                messageable: true,
+            });
+        }
+    }
+
+    pub(crate) fn handle_cli_plan_task_add(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let (_source_tid, _source_sid, _source_project, _source_title) =
+            match self.resolve_plan_task_caller(cmd, "plan_task_add") {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            };
+        let replace = cmd.get("replace").and_then(Value::as_bool).unwrap_or(false);
+        if !replace && self.plan_board_ui.tasks.is_empty() {
+            self.refresh_plan_board();
+        }
+        let replaced_texts: Vec<String> = if replace {
+            self.plan_board_ui
+                .tasks
+                .iter()
+                .filter(|t| t.source.is_none())
+                .map(|t| t.text.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let Some(raw_tasks) = cmd.get("tasks").and_then(Value::as_array) else {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "plan_task_add requires a tasks array",
+            ));
+            return;
+        };
+        let mut specs = Vec::with_capacity(raw_tasks.len());
+        for (i, item) in raw_tasks.iter().enumerate() {
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if text.is_empty() {
+                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                    "tasks[{i}].text must not be empty"
+                )));
+                return;
+            }
+            let id = non_empty_trimmed(item.get("id")).map(ToString::to_string);
+            let paths = item
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let depends_on = item
+                .get("dependsOn")
+                .or_else(|| item.get("depends_on"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let model = non_empty_trimmed(item.get("model")).map(ToString::to_string);
+            specs.push(NewPlanTaskSpec {
+                text: text.to_string(),
+                id,
+                paths,
+                depends_on,
+                model,
+            });
+        }
+
+        let root = self.active_root();
+        let added_indices = match add_plan_tasks(
+            &mut self.plan_board_ui.tasks,
+            &specs,
+            root.as_deref(),
+            replace,
+        ) {
+            Ok(indices) => indices,
+            Err(err) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                return;
+            }
+        };
+        self.sync_plan_scheduler();
+        if replace && !replaced_texts.is_empty() {
+            let removed_refs: Vec<&str> = replaced_texts.iter().map(String::as_str).collect();
+            self.persist_plan_file_with_removed(&removed_refs);
+        } else {
+            self.persist_plan_file();
+        }
+        let ready_count = ready_plan_task_indices(&self.plan_board_ui.tasks).len();
+        let parallel_width = compute_dag_parallel_width(&self.plan_board_ui.tasks);
+        let recommended_workers = parallel_width.min(MAX_LIVE_HANDOFF_WORKERS);
+        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+            format!("Added {} plan task(s)", added_indices.len()),
+            Some(json!({
+                "addedIndices": added_indices,
+                "tasks": self.plan_board_ui.tasks,
+                "readyCount": ready_count,
+                "parallelWidth": parallel_width,
+                "recommendedWorkers": recommended_workers,
+            })),
+        ));
+    }
+
+    pub(crate) fn handle_cli_plan_task_claim_next(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let (source_tid, source_sid, source_project, source_title) =
+            match self.resolve_plan_task_caller(cmd, "plan_task_claim_next") {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            };
+        if self.plan_board_ui.tasks.is_empty() {
+            self.refresh_plan_board();
+        }
+        let ready_indices = ready_plan_task_indices(&self.plan_board_ui.tasks);
+        for idx in ready_indices {
+            if validate_claim_plan_task(&self.plan_board_ui.tasks, idx, &source_tid).is_err() {
+                continue;
+            }
+            let task_paths = self.plan_board_ui.tasks[idx].paths.clone();
+            let acquired_claim = if !task_paths.is_empty() {
+                match self.acquire_project_claims_for_terminal(
+                    &source_project,
+                    &source_tid,
+                    &source_title,
+                    &task_paths,
+                    Some(format!("plan task #{idx}")),
+                ) {
+                    Ok(claim) => Some(claim),
+                    Err(AcquireClaimError::Conflict(_)) => continue,
+                    Err(AcquireClaimError::Invalid(err)) => {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let task_snapshot = match claim_plan_task(
+                &mut self.plan_board_ui.tasks,
+                idx,
+                &source_tid,
+                source_sid.as_deref(),
+            ) {
+                Ok(t) => t.clone(),
+                Err(_) => {
+                    if !task_paths.is_empty() {
+                        let _ = self.release_project_claims_for_terminal(
+                            &source_project,
+                            &source_tid,
+                            Some(&task_paths),
+                        );
+                    }
+                    continue;
+                }
+            };
+            self.mark_board_session_working_on_task(
+                &source_project,
+                &source_tid,
+                source_sid.as_deref(),
+                &source_title,
+                &task_snapshot,
+            );
+            let ok_resp = CliControlResponse::ok_msg(
+                format!("Claimed plan task #{}: {}", idx + 1, task_snapshot.text),
+                Some(json!({
+                    "claimed": true,
+                    "taskIndex": idx,
+                    "task": task_snapshot,
+                    "claim": acquired_claim,
+                })),
+            );
+            if acquired_claim.is_some() {
+                self.persist_project_claims_with_reply(&source_project, pending.reply_tx, ok_resp);
+            } else {
+                let _ = pending.reply_tx.send(ok_resp);
+            }
+            return;
+        }
+
+        let all_done = !self.plan_board_ui.tasks.is_empty()
+            && self
+                .plan_board_ui
+                .tasks
+                .iter()
+                .all(|t| t.state == PlanTaskState::Done);
+        let remaining_open = self
+            .plan_board_ui
+            .tasks
+            .iter()
+            .filter(|t| t.state != PlanTaskState::Done)
+            .count();
+        let blockers: Vec<Value> =
+            blocking_dependencies_for_pending_tasks(&self.plan_board_ui.tasks)
+                .into_iter()
+                .map(|b| {
+                    json!({
+                        "taskIndex": b.task_index,
+                        "taskId": b.task_id,
+                        "taskText": b.task_text,
+                        "blockedById": b.blocked_by_id,
+                        "blockedByIndex": b.blocked_by_index,
+                        "ownerTerminalId": b.owner_terminal_id,
+                        "ownerSessionId": b.owner_session_id,
+                    })
+                })
+                .collect();
+        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+            if all_done {
+                "All plan tasks are done".to_string()
+            } else {
+                "No ready plan task available".to_string()
+            },
+            Some(json!({
+                "claimed": false,
+                "allDone": all_done,
+                "remainingOpen": remaining_open,
+                "blockers": blockers,
+            })),
+        ));
+    }
+
+    pub(crate) fn handle_cli_plan_task_wait(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let (source_tid, source_sid, source_project, source_title) =
+            match self.resolve_plan_task_caller(cmd, "plan_task_wait") {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            };
+        if self.plan_board_ui.tasks.is_empty() {
+            self.refresh_plan_board();
+        }
+        let Some(raw_ids) = cmd
+            .get("taskIds")
+            .or_else(|| cmd.get("task_ids"))
+            .and_then(Value::as_array)
+        else {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "plan_task_wait requires taskIds array",
+            ));
+            return;
+        };
+        if raw_ids.is_empty() || raw_ids.len() > MAX_TASK_DEPS {
+            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                "taskIds must contain between 1 and {MAX_TASK_DEPS} task IDs"
+            )));
+            return;
+        }
+        let mut normalized_ids = Vec::with_capacity(raw_ids.len());
+        for raw in raw_ids {
+            let Some(s) = raw.as_str() else {
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::err("taskIds entries must be strings"));
+                return;
+            };
+            let norm = match normalize_task_id(s) {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            };
+            if !normalized_ids.contains(&norm) {
+                normalized_ids.push(norm);
+            }
+        }
+
+        let mut pending_wait_ids = Vec::new();
+        let mut blocking_owners = Vec::new();
+        for id in &normalized_ids {
+            let Some((idx, task)) = self.plan_board_ui.tasks.iter().enumerate().find(|(_, t)| {
+                t.id.as_deref()
+                    .is_some_and(|tid| tid.eq_ignore_ascii_case(id))
+            }) else {
+                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                    "Unknown plan task ID '{id}'"
+                )));
+                return;
+            };
+            if task.state != PlanTaskState::Done {
+                pending_wait_ids.push(id.clone());
+                blocking_owners.push(json!({
+                    "taskId": id,
+                    "taskIndex": idx,
+                    "taskText": task.text,
+                    "ownerTerminalId": task.owner_terminal_id,
+                    "ownerSessionId": task.owner_session_id,
+                }));
+            }
+        }
+
+        if pending_wait_ids.is_empty() {
+            let ready_count = ready_plan_task_indices(&self.plan_board_ui.tasks).len();
+            let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                "All requested tasks are already done",
+                Some(json!({
+                    "standBy": false,
+                    "alreadyDone": true,
+                    "readyCount": ready_count,
+                })),
+            ));
+            return;
+        }
+
+        if let Some(entry) = self
+            .plan_board_ui
+            .board_sessions
+            .iter_mut()
+            .find(|s| s.project_key == source_project && s.terminal_id == source_tid)
+        {
+            entry.status = BoardSessionStatus::StandBy;
+            entry.waiting_on_tasks = pending_wait_ids.clone();
+        } else {
+            let parent_tid = self.session_parent_terminal_id(&source_tid, &source_project);
+            self.plan_board_ui.board_sessions.push(BoardSessionEntry {
+                terminal_id: source_tid,
+                project_key: source_project,
+                session_id: source_sid,
+                title: source_title,
+                parent_terminal_id: parent_tid,
+                task_text: None,
+                paths: Vec::new(),
+                status: BoardSessionStatus::StandBy,
+                waiting_on_tasks: pending_wait_ids.clone(),
+                messageable: true,
+            });
+        }
+
+        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+            format!("Standing by for task(s): {}", pending_wait_ids.join(", ")),
+            Some(json!({
+                "standBy": true,
+                "waitingOnTasks": pending_wait_ids,
+                "blockingOwners": blocking_owners,
+            })),
+        ));
     }
 
     pub(crate) fn handle_cli_plan_task_claim(&mut self, pending: PendingCliCommand) {
@@ -1437,7 +2026,11 @@ impl AppState {
                     return;
                 }
             };
-        let (task_index, task_text) = match Self::parse_plan_task_selector(cmd) {
+        let PlanTaskSelector {
+            index: task_index,
+            id: task_id,
+            text: task_text,
+        } = match Self::parse_plan_task_selector(cmd) {
             Ok(v) => v,
             Err(err) => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(err));
@@ -1447,7 +2040,12 @@ impl AppState {
         if self.plan_board_ui.tasks.is_empty() {
             self.refresh_plan_board();
         }
-        let idx = match resolve_plan_task_index(&self.plan_board_ui.tasks, task_index, task_text) {
+        let idx = match resolve_plan_task_selector(
+            &self.plan_board_ui.tasks,
+            task_index,
+            task_id,
+            task_text,
+        ) {
             Ok(i) => i,
             Err(err) => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(err));
@@ -1524,6 +2122,13 @@ impl AppState {
                 "claim": acquired_claim,
             })),
         );
+        self.mark_board_session_working_on_task(
+            &source_project,
+            &source_tid,
+            source_sid.as_deref(),
+            &source_title,
+            &task_snapshot,
+        );
         if acquired_claim.is_some() {
             self.persist_project_claims_with_reply(&source_project, pending.reply_tx, ok_resp);
         } else {
@@ -1541,7 +2146,11 @@ impl AppState {
                     return;
                 }
             };
-        let (task_index, task_text) = match Self::parse_plan_task_selector(cmd) {
+        let PlanTaskSelector {
+            index: task_index,
+            id: task_id,
+            text: task_text,
+        } = match Self::parse_plan_task_selector(cmd) {
             Ok(v) => v,
             Err(err) => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(err));
@@ -1602,7 +2211,12 @@ impl AppState {
         if self.plan_board_ui.tasks.is_empty() {
             self.refresh_plan_board();
         }
-        let idx = match resolve_plan_task_index(&self.plan_board_ui.tasks, task_index, task_text) {
+        let idx = match resolve_plan_task_selector(
+            &self.plan_board_ui.tasks,
+            task_index,
+            task_id,
+            task_text,
+        ) {
             Ok(i) => i,
             Err(err) => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(err));
@@ -1691,7 +2305,11 @@ impl AppState {
                     return;
                 }
             };
-        let (task_index, task_text) = match Self::parse_plan_task_selector(cmd) {
+        let PlanTaskSelector {
+            index: task_index,
+            id: task_id,
+            text: task_text,
+        } = match Self::parse_plan_task_selector(cmd) {
             Ok(v) => v,
             Err(err) => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(err));
@@ -1730,7 +2348,12 @@ impl AppState {
         if self.plan_board_ui.tasks.is_empty() {
             self.refresh_plan_board();
         }
-        let idx = match resolve_plan_task_index(&self.plan_board_ui.tasks, task_index, task_text) {
+        let idx = match resolve_plan_task_selector(
+            &self.plan_board_ui.tasks,
+            task_index,
+            task_id,
+            task_text,
+        ) {
             Ok(i) => i,
             Err(err) => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(err));
@@ -1752,6 +2375,7 @@ impl AppState {
         };
 
         let mut notified_owner = false;
+        let mut unblocked_terminals: Vec<String> = Vec::new();
         match outcome {
             PlanTaskCompleteOutcome::Done => {
                 if !task_snapshot.paths.is_empty()
@@ -1765,6 +2389,76 @@ impl AppState {
                 }
                 self.persist_plan_file();
                 self.sync_plan_scheduler();
+                if let Some(ref completed_id) = task_snapshot.id {
+                    let mut wake_tids = Vec::new();
+                    for entry in &mut self.plan_board_ui.board_sessions {
+                        if entry.project_key != source_project
+                            || entry.status != BoardSessionStatus::StandBy
+                        {
+                            continue;
+                        }
+                        let before = entry.waiting_on_tasks.len();
+                        entry.waiting_on_tasks.retain(|id| id != completed_id);
+                        if entry.waiting_on_tasks.len() < before
+                            && entry.waiting_on_tasks.is_empty()
+                        {
+                            let is_live_agent = self.terminals.tabs.iter().any(|t| {
+                                t.id == entry.terminal_id
+                                    && t.project_key == source_project
+                                    && t.exited_code.is_none()
+                                    && matches!(t.kind, TerminalTabKind::Agent { .. })
+                            });
+                            if is_live_agent {
+                                entry.status = BoardSessionStatus::Working;
+                                wake_tids.push(entry.terminal_id.clone());
+                            }
+                        }
+                    }
+                    if !wake_tids.is_empty() {
+                        unblocked_terminals = wake_tids.clone();
+                        if let Some(events_dir) = self.terminals.events_dir().cloned() {
+                            let contract_topics: Vec<String> = self
+                                .plan_board_ui
+                                .board_notes
+                                .iter()
+                                .filter(|n| {
+                                    n.project_key == source_project
+                                        && n.kind == Some(BoardNoteKind::Contract)
+                                })
+                                .map(|n| n.topic.clone())
+                                .collect();
+                            let contracts_suffix = if contract_topics.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\nContract notes on board: {}", contract_topics.join(", "))
+                            };
+                            let body = format!(
+                                "Task [{completed_id}] completed: {}{contracts_suffix}",
+                                task_snapshot.text
+                            );
+                            let mut msg =
+                                SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
+                            msg.hop = 0;
+                            msg.topic = Some(completed_id.clone());
+                            msg.from_terminal_id = Some(source_tid.clone());
+                            msg.from_session_id = source_sid.clone();
+                            msg.from_title = Some(source_title.clone());
+                            let deliver = move || {
+                                for tid in wake_tids {
+                                    let _ = append_session_inbox_message(&events_dir, &tid, &msg);
+                                }
+                            };
+                            if self.bg_wake.is_some() {
+                                self.arm_collab_grace(&source_project);
+                                let _ = std::thread::Builder::new()
+                                    .name("selt-task-unblocked".into())
+                                    .spawn(deliver);
+                            } else {
+                                deliver();
+                            }
+                        }
+                    }
+                }
                 self.sync_attention_and_notifications();
             }
             PlanTaskCompleteOutcome::Reopen => {
@@ -1833,6 +2527,7 @@ impl AppState {
                 "outcome": outcome_str,
                 "task": task_snapshot,
                 "notifiedOwner": notified_owner,
+                "unblockedTerminals": unblocked_terminals,
             })),
         ));
     }
@@ -1848,11 +2543,15 @@ impl AppState {
             .iter_mut()
             .find(|s| s.terminal_id == child_tid)
         {
+            if outcome == "success" && entry.status == BoardSessionStatus::StandBy {
+                return false;
+            }
             entry.status = if outcome == "success" {
                 BoardSessionStatus::Done
             } else {
                 BoardSessionStatus::Failed
             };
+            entry.waiting_on_tasks.clear();
         }
 
         let Some(child_idx) = self.terminals.tabs.iter().position(|t| t.id == child_tid) else {

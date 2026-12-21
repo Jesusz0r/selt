@@ -204,6 +204,10 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .iter()
         .filter(|s| s.status == BoardSessionStatus::Working)
         .count();
+    let standby_sessions = project_sessions
+        .iter()
+        .filter(|s| s.status == BoardSessionStatus::StandBy)
+        .count();
     let done_sessions = project_sessions
         .iter()
         .filter(|s| s.status == BoardSessionStatus::Done)
@@ -231,12 +235,16 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         if working_sessions > 0 {
             parts.push(format!("{working_sessions} working"));
         }
+        if standby_sessions > 0 {
+            parts.push(format!("{standby_sessions} stand-by"));
+        }
         parts.join(" · ")
     } else if !project_sessions.is_empty() {
-        let mut parts = vec![
-            format!("{working_sessions} working"),
-            format!("{done_sessions} done"),
-        ];
+        let mut parts = vec![format!("{working_sessions} working")];
+        if standby_sessions > 0 {
+            parts.push(format!("{standby_sessions} stand-by"));
+        }
+        parts.push(format!("{done_sessions} done"));
         if failed_sessions > 0 {
             parts.push(format!("{failed_sessions} failed"));
         }
@@ -608,8 +616,12 @@ fn render_sessions_tab(
                 roots.push(i);
             }
         }
-        // Working roots first for clear visual hierarchy.
-        roots.sort_by_key(|&i| sessions[i].status != BoardSessionStatus::Working);
+        // Working and StandBy roots first for clear visual hierarchy.
+        roots.sort_by_key(|&i| match sessions[i].status {
+            BoardSessionStatus::Working => 0u8,
+            BoardSessionStatus::StandBy => 1u8,
+            BoardSessionStatus::Done | BoardSessionStatus::Failed => 2u8,
+        });
 
         let mut tree = hairline_container(p).key("plan-sessions-tree");
         let mut visited: HashSet<usize> = HashSet::new();
@@ -832,6 +844,7 @@ fn render_session_row(
 
     let (status_word, status_color) = match sess.status {
         BoardSessionStatus::Working => ("Working", p.accent),
+        BoardSessionStatus::StandBy => ("Stand-by", p.yellow),
         BoardSessionStatus::Done => ("Done", p.green),
         BoardSessionStatus::Failed => ("Failed", p.red),
     };
@@ -843,6 +856,12 @@ fn render_session_row(
             .shrink_by(0.0)
             .fill(p.accent)
             .a11y_hidden(),
+        BoardSessionStatus::StandBy => el().shrink_by(0.0).child(
+            text("◌")
+                .font(TextStyle::new(12.0, 600.0))
+                .color(p.yellow)
+                .a11y_hidden(),
+        ),
         BoardSessionStatus::Done => el().shrink_by(0.0).child(
             text("✓")
                 .font(TextStyle::new(12.0, 600.0))
@@ -943,7 +962,18 @@ fn render_session_row(
         );
     }
 
-    if is_working || sess.status == BoardSessionStatus::Failed {
+    if is_working
+        || matches!(
+            sess.status,
+            BoardSessionStatus::StandBy | BoardSessionStatus::Failed
+        )
+    {
+        let pill_text =
+            if sess.status == BoardSessionStatus::StandBy && !sess.waiting_on_tasks.is_empty() {
+                format!("Stand-by · {}", sess.waiting_on_tasks.join(", "))
+            } else {
+                status_word.to_string()
+            };
         top = top.child(
             el().key(format!("plan-session-status-{key_idx}"))
                 .px(8.0)
@@ -952,7 +982,7 @@ fn render_session_row(
                 .shrink_by(0.0)
                 .fill(status_color.alpha(0.14))
                 .child(
-                    text(status_word)
+                    text(pill_text)
                         .font(TextStyle::new(12.0, 500.0))
                         .color(status_color)
                         .a11y_hidden(),
@@ -1900,6 +1930,12 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
             );
 
         let mut meta_parts = Vec::new();
+        if let Some(ref tid) = task.id {
+            meta_parts.push(tid.clone());
+        }
+        if !task.depends_on.is_empty() {
+            meta_parts.push(format!("after: {}", task.depends_on.join(", ")));
+        }
         if !task.paths.is_empty() {
             meta_parts.push(task.paths.join(", "));
         }
@@ -2042,14 +2078,35 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
             );
         }
 
+        let deps_satisfied =
+            selt_runtime::plan_board::task_dependencies_satisfied(&state.plan_board_ui.tasks, idx);
         let right_ctl = if task.state == PlanTaskState::Pending {
-            action_pill(
-                format!("plan-task-dispatch-{idx}"),
-                "Dispatch",
-                ButtonStyle::Secondary,
-                p,
-                move |s| s.dispatch_plan_task(idx),
-            )
+            if deps_satisfied {
+                action_pill(
+                    format!("plan-task-dispatch-{idx}"),
+                    "Dispatch",
+                    ButtonStyle::Secondary,
+                    p,
+                    move |s| s.dispatch_plan_task(idx),
+                )
+            } else {
+                el().key(format!("plan-task-dispatch-{idx}"))
+                    .role("button")
+                    .label("Waiting on dependencies")
+                    .h(22.0)
+                    .px(8.0)
+                    .w_fit()
+                    .shrink_by(0.0)
+                    .center()
+                    .radius(999.0)
+                    .fill(p.yellow.alpha(0.12))
+                    .child(
+                        text("Waiting")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(p.yellow)
+                            .a11y_hidden(),
+                    )
+            }
         } else {
             let (label, fg, bg) = match task.state {
                 PlanTaskState::Active => ("Running", p.accent, p.accent.alpha(0.14)),

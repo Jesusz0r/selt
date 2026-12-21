@@ -206,12 +206,114 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    props.insert(
+        "task_id".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "task_ids".to_string(),
+        ToolSchema {
+            kind: SchemaType::Array,
+            items: Some(Box::new(ToolSchema {
+                kind: SchemaType::String,
+                min_length: Some(1),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    let mut task_item_props = BTreeMap::new();
+    task_item_props.insert(
+        "text".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    task_item_props.insert(
+        "id".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    task_item_props.insert(
+        "paths".to_string(),
+        ToolSchema {
+            kind: SchemaType::Array,
+            items: Some(Box::new(ToolSchema {
+                kind: SchemaType::String,
+                min_length: Some(1),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    task_item_props.insert(
+        "depends_on".to_string(),
+        ToolSchema {
+            kind: SchemaType::Array,
+            items: Some(Box::new(ToolSchema {
+                kind: SchemaType::String,
+                min_length: Some(1),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    task_item_props.insert(
+        "model".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "tasks".to_string(),
+        ToolSchema {
+            kind: SchemaType::Array,
+            items: Some(Box::new(ToolSchema {
+                kind: SchemaType::Object,
+                additional_properties: Some(false),
+                required: vec!["text".to_string()],
+                properties: task_item_props,
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "replace".to_string(),
+        ToolSchema {
+            kind: SchemaType::Boolean,
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "notify_terminals".to_string(),
+        ToolSchema {
+            kind: SchemaType::Array,
+            items: Some(Box::new(ToolSchema {
+                kind: SchemaType::String,
+                min_length: Some(1),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
 
     BuiltinToolDef {
         name: SESSIONS_TOOL_NAME,
         wire_definition: json!({
             "name": SESSIONS_TOOL_NAME,
-            "description": "Inspect, message, or close existing Selt sessions/tabs, read/post/delete Plan Board notes/contracts (with optional kind and expected_revision CAS), coordinate multi-session Plan Board tasks (plan_claim, plan_submit_review, plan_complete), or manage project-wide file claims (does not spawn tabs: use handoff to open a tab or spawn_subagent for silent background workers). list/search/read/board_read/claims_list are /plan-safe; mutating actions coordinate live tabs.",
+            "description": "Inspect, message, or close existing Selt sessions/tabs, read/post/delete Plan Board notes/contracts (with optional kind and expected_revision CAS), coordinate multi-session Plan Board tasks (plan_add, plan_claim, plan_claim_next, plan_wait, plan_submit_review, plan_complete), or manage project-wide file claims (does not spawn tabs: use handoff to open a tab or spawn_subagent for silent background workers). Skip Plan Board orchestration for simple or sequential tasks; use plan_add/plan_claim_next/plan_wait for multi-layer features with parallel branches (parallel_width >= 2) or when requested. list/search/read/board_read/claims_list are /plan-safe; mutating actions coordinate live tabs.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -219,7 +321,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "search", "read", "send", "board_read", "board_post", "board_delete", "close", "claims_list", "claims_acquire", "claims_release", "plan_claim", "plan_submit_review", "plan_complete"]
+                        "enum": ["list", "search", "read", "send", "board_read", "board_post", "board_delete", "close", "claims_list", "claims_acquire", "claims_release", "plan_add", "plan_claim", "plan_claim_next", "plan_wait", "plan_submit_review", "plan_complete"]
                     },
                     "note_id": {
                         "type": "string",
@@ -244,7 +346,42 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                     "task_text": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Exact Plan Board task text (alternative to task_index)."
+                        "description": "Exact Plan Board task text (alternative to task_id/task_index)."
+                    },
+                    "task_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Stable Plan Board task ID (alternative to task_index/task_text)."
+                    },
+                    "task_ids": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Plan Board task IDs to wait on for plan_wait (1..=8)."
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["text"],
+                            "properties": {
+                                "text": { "type": "string", "minLength": 1 },
+                                "id": { "type": "string", "minLength": 1 },
+                                "paths": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                                "depends_on": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                                "model": { "type": "string", "minLength": 1 }
+                            }
+                        },
+                        "description": "Plan Board tasks to append or replace for plan_add (1..=20)."
+                    },
+                    "replace": {
+                        "type": "boolean",
+                        "description": "When true on plan_add, replace existing Plan Board tasks instead of appending."
+                    },
+                    "notify_terminals": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Optional specific live terminal IDs to notify on board_post (max 16)."
                     },
                     "reviewer_terminal_id": {
                         "type": "string",
@@ -884,8 +1021,31 @@ fn run_sessions_with_options(
                 non_empty_env("SELT_TERMINAL_ID").as_deref(),
             );
         }
+        "plan_add" => {
+            return run_sessions_plan_add(
+                ctx,
+                input,
+                cli_target,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
         "plan_claim" => {
             return run_sessions_plan_claim(
+                ctx,
+                input,
+                cli_target,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        "plan_claim_next" => {
+            return run_sessions_plan_claim_next(
+                ctx,
+                cli_target,
+                non_empty_env("SELT_TERMINAL_ID").as_deref(),
+            );
+        }
+        "plan_wait" => {
+            return run_sessions_plan_wait(
                 ctx,
                 input,
                 cli_target,
@@ -1259,7 +1419,7 @@ fn run_sessions_with_options(
             ToolExecResult::ok(bound_utf8(&body, MAX_OUTPUT_BYTES))
         }
         other => ToolExecResult::refused(format!(
-            "error: unsupported sessions action '{other}' (expected list, search, read, send, close, board_read, board_post, claims_list, claims_acquire, or claims_release)"
+            "error: unsupported sessions action '{other}' (expected list, search, read, send, close, board_read, board_post, board_delete, claims_list, claims_acquire, claims_release, plan_add, plan_claim, plan_claim_next, plan_wait, plan_submit_review, or plan_complete)"
         )),
     }
 }
@@ -1591,6 +1751,39 @@ fn run_sessions_board_post(
         None => None,
     };
 
+    let notify_terminals = match input.get("notify_terminals") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(raw_val) => {
+            let Some(arr) = raw_val.as_array() else {
+                return ToolExecResult::refused(
+                    "error: sessions board_post notify_terminals must be an array of terminal IDs",
+                );
+            };
+            if arr.len() > 16 {
+                return ToolExecResult::refused(
+                    "error: sessions board_post notify_terminals exceeds 16 entries",
+                );
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(tid) = item.as_str().map(str::trim) else {
+                    return ToolExecResult::refused(
+                        "error: sessions board_post notify_terminals entries must be strings",
+                    );
+                };
+                if !is_valid_terminal_id(tid) {
+                    return ToolExecResult::refused(format!(
+                        "error: invalid terminal_id '{tid}' in notify_terminals"
+                    ));
+                }
+                if !out.iter().any(|existing: &String| existing == tid) {
+                    out.push(tid.to_string());
+                }
+            }
+            out
+        }
+    };
+
     let Some(target) = cli_target else {
         return ToolExecResult::err(
             "error: sessions board_post requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
@@ -1609,6 +1802,9 @@ fn run_sessions_board_post(
         }
         if let Some(k) = kind {
             obj.insert("kind".into(), json!(k));
+        }
+        if !notify_terminals.is_empty() {
+            obj.insert("notifyTerminals".into(), json!(notify_terminals));
         }
         if let Some(rev) = input.get("expected_revision").and_then(Value::as_u64) {
             obj.insert("expectedRevision".into(), json!(rev));
@@ -1724,14 +1920,25 @@ fn insert_plan_task_selector(
     obj: &mut serde_json::Map<String, Value>,
     input: &Value,
 ) -> Result<(), String> {
+    let task_id = input
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let task_index = input.get("task_index").and_then(Value::as_u64);
     let task_text = input
         .get("task_text")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if task_index.is_none() && task_text.is_none() {
-        return Err("provide task_index or task_text".to_string());
+    if task_id.is_none() && task_index.is_none() && task_text.is_none() {
+        return Err("provide task_id, task_index, or task_text".to_string());
+    }
+    if let Some(id) = task_id {
+        if id.contains('\0') {
+            return Err("task_id must not contain NUL bytes".to_string());
+        }
+        obj.insert("taskId".into(), json!(id));
     }
     if let Some(idx) = task_index {
         obj.insert("taskIndex".into(), json!(idx));
@@ -1740,6 +1947,316 @@ fn insert_plan_task_selector(
         obj.insert("taskText".into(), json!(txt));
     }
     Ok(())
+}
+
+fn run_sessions_plan_add(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions plan_add is disabled in worldline candidates",
+        );
+    }
+    let Some(arr) = input.get("tasks").and_then(Value::as_array) else {
+        return ToolExecResult::refused(
+            "error: sessions plan_add requires a non-empty tasks array",
+        );
+    };
+    if arr.is_empty() || arr.len() > 20 {
+        return ToolExecResult::refused("error: sessions plan_add tasks must contain 1..=20 items");
+    }
+    let mut normalized_tasks = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(task_obj) = item.as_object() else {
+            return ToolExecResult::refused(format!(
+                "error: sessions plan_add task[{idx}] must be an object"
+            ));
+        };
+        let text = task_obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if text.is_empty() {
+            return ToolExecResult::refused(format!(
+                "error: sessions plan_add task[{idx}] requires non-empty text"
+            ));
+        }
+        if text.contains('\0') {
+            return ToolExecResult::refused(format!(
+                "error: sessions plan_add task[{idx}] text must not contain NUL bytes"
+            ));
+        }
+        let mut out_task = serde_json::Map::new();
+        out_task.insert("text".to_string(), json!(text));
+
+        if let Some(id_val) = task_obj.get("id") {
+            let Some(id) = id_val.as_str().map(str::trim) else {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] id must be a string"
+                ));
+            };
+            if id.is_empty() || id.contains('\0') {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] id must be non-empty without NUL bytes"
+                ));
+            }
+            out_task.insert("id".to_string(), json!(id));
+        }
+        if let Some(paths_val) = task_obj.get("paths") {
+            let Some(paths_arr) = paths_val.as_array() else {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] paths must be an array of strings"
+                ));
+            };
+            let mut paths = Vec::with_capacity(paths_arr.len());
+            for p in paths_arr {
+                let Some(raw) = p.as_str() else {
+                    return ToolExecResult::refused(format!(
+                        "error: sessions plan_add task[{idx}] paths entries must be strings"
+                    ));
+                };
+                match normalize_claim_path(raw) {
+                    Ok(norm) => {
+                        if !paths.contains(&norm) {
+                            paths.push(norm);
+                        }
+                    }
+                    Err(err) => return ToolExecResult::refused(format!("error: {err}")),
+                }
+            }
+            out_task.insert("paths".to_string(), json!(paths));
+        }
+        if let Some(deps_val) = task_obj.get("depends_on") {
+            let Some(deps_arr) = deps_val.as_array() else {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] depends_on must be an array of strings"
+                ));
+            };
+            let mut deps = Vec::with_capacity(deps_arr.len());
+            for d in deps_arr {
+                let Some(dep) = d.as_str().map(str::trim) else {
+                    return ToolExecResult::refused(format!(
+                        "error: sessions plan_add task[{idx}] depends_on entries must be strings"
+                    ));
+                };
+                if dep.is_empty() || dep.contains('\0') {
+                    return ToolExecResult::refused(format!(
+                        "error: sessions plan_add task[{idx}] depends_on entries must be non-empty without NUL bytes"
+                    ));
+                }
+                if !deps.iter().any(|existing: &String| existing == dep) {
+                    deps.push(dep.to_string());
+                }
+            }
+            out_task.insert("depends_on".to_string(), json!(deps));
+        }
+        if let Some(model_val) = task_obj.get("model") {
+            let Some(model) = model_val.as_str().map(str::trim) else {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] model must be a string"
+                ));
+            };
+            if model.is_empty() || model.contains('\0') {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] model must be non-empty without NUL bytes"
+                ));
+            }
+            out_task.insert("model".to_string(), json!(model));
+        }
+        normalized_tasks.push(Value::Object(out_task));
+    }
+
+    let replace = input
+        .get("replace")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions plan_add requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+    let mut cmd = json!({
+        "type": "plan_task_add",
+        "tasks": normalized_tasks,
+        "replace": replace,
+    });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(src_tid) = env_tid {
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(src_sid) = &ctx.current_session_id {
+            obj.insert("sourceSessionId".into(), json!(src_sid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+    match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "Added plan tasks".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("sessions plan_add failed (exit {})", resp.exit_code));
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn run_sessions_plan_claim_next(
+    ctx: &ToolContext,
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions plan_claim_next is disabled in worldline candidates",
+        );
+    }
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions plan_claim_next requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+    let mut cmd = json!({ "type": "plan_task_claim_next" });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(src_tid) = env_tid {
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(src_sid) = &ctx.current_session_id {
+            obj.insert("sourceSessionId".into(), json!(src_sid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+    match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "Claimed next plan task".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp.error.or(resp.message).unwrap_or_else(|| {
+                format!("sessions plan_claim_next failed (exit {})", resp.exit_code)
+            });
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
+}
+
+fn run_sessions_plan_wait(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+    env_tid: Option<&str>,
+) -> ToolExecResult {
+    if ctx.worldline_candidate {
+        return ToolExecResult::refused(
+            "error: sessions plan_wait is disabled in worldline candidates",
+        );
+    }
+    let Some(arr) = input.get("task_ids").and_then(Value::as_array) else {
+        return ToolExecResult::refused(
+            "error: sessions plan_wait requires a non-empty task_ids array",
+        );
+    };
+    if arr.is_empty() || arr.len() > 8 {
+        return ToolExecResult::refused(
+            "error: sessions plan_wait task_ids must contain 1..=8 items",
+        );
+    }
+    let mut task_ids = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.as_str().map(str::trim) else {
+            return ToolExecResult::refused(
+                "error: sessions plan_wait task_ids entries must be strings",
+            );
+        };
+        if id.is_empty() || id.contains('\0') {
+            return ToolExecResult::refused(
+                "error: sessions plan_wait task_ids entries must be non-empty without NUL bytes",
+            );
+        }
+        if !task_ids.iter().any(|existing: &String| existing == id) {
+            task_ids.push(id.to_string());
+        }
+    }
+    let reason = input
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if reason.is_some_and(|r| r.contains('\0')) {
+        return ToolExecResult::refused(
+            "error: sessions plan_wait reason must not contain NUL bytes",
+        );
+    }
+
+    let Some(target) = cli_target else {
+        return ToolExecResult::err(
+            "error: sessions plan_wait requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
+        );
+    };
+    let mut cmd = json!({
+        "type": "plan_task_wait",
+        "taskIds": task_ids,
+    });
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(r) = reason {
+            obj.insert("reason".into(), json!(r));
+        }
+        if let Some(src_tid) = env_tid {
+            obj.insert("sourceTerminalId".into(), json!(src_tid));
+        }
+        if let Some(src_sid) = &ctx.current_session_id {
+            obj.insert("sourceSessionId".into(), json!(src_sid));
+        }
+        if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+            obj.insert("projectKey".into(), json!(pkey));
+        }
+    }
+    match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let msg = resp
+                .message
+                .unwrap_or_else(|| "Registered plan task wait".to_string());
+            let details = resp
+                .data
+                .map(|d| format!("\n{}", serde_json::to_string(&d).unwrap_or_default()))
+                .unwrap_or_default();
+            ToolExecResult::ok(format!("{msg}{details}"))
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("sessions plan_wait failed (exit {})", resp.exit_code));
+            ToolExecResult::err(format!("error: {err}"))
+        }
+        Err(err) => ToolExecResult::err(format!("error: {err}")),
+    }
 }
 
 fn run_sessions_plan_claim(
@@ -3353,6 +3870,295 @@ mod tests {
         );
         assert!(hop_guard.is_error);
         assert!(hop_guard.content.contains("Loop guard"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collab_phase4_actions_validate_task_id_plan_add_wait_and_notify_terminals() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-p4-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut ctx = test_ctx(root.clone(), Some("sess-p4"));
+
+        // Selector accepts task_id and refuses missing/NUL.
+        let mut sel_obj = serde_json::Map::new();
+        insert_plan_task_selector(&mut sel_obj, &json!({ "task_id": "t-api" })).unwrap();
+        assert_eq!(sel_obj.get("taskId"), Some(&json!("t-api")));
+        assert!(insert_plan_task_selector(&mut sel_obj, &json!({})).is_err());
+        assert!(insert_plan_task_selector(&mut sel_obj, &json!({ "task_id": "bad\0id" })).is_err());
+
+        // Worldline refusal for new actions.
+        ctx.worldline_candidate = true;
+        assert!(
+            run_sessions_plan_add(
+                &ctx,
+                &json!({ "action": "plan_add", "tasks": [{ "text": "Build API" }] }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        assert!(run_sessions_plan_claim_next(&ctx, None, Some("term-1")).is_error);
+        assert!(
+            run_sessions_plan_wait(
+                &ctx,
+                &json!({ "action": "plan_wait", "task_ids": ["t-1"] }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+
+        ctx.worldline_candidate = false;
+        // plan_add validation.
+        assert!(
+            run_sessions_plan_add(
+                &ctx,
+                &json!({ "action": "plan_add", "tasks": [] }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        let too_many_tasks: Vec<Value> = (0..21)
+            .map(|i| json!({ "text": format!("T{i}") }))
+            .collect();
+        assert!(
+            run_sessions_plan_add(
+                &ctx,
+                &json!({ "action": "plan_add", "tasks": too_many_tasks }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        assert!(
+            run_sessions_plan_add(
+                &ctx,
+                &json!({ "action": "plan_add", "tasks": [{ "text": "   " }] }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        assert!(
+            run_sessions_plan_add(
+                &ctx,
+                &json!({ "action": "plan_add", "tasks": [{ "text": "A", "paths": ["../bad"] }] }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+
+        // plan_wait validation.
+        assert!(
+            run_sessions_plan_wait(
+                &ctx,
+                &json!({ "action": "plan_wait", "task_ids": [] }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        let too_many_wait: Vec<String> = (0..9).map(|i| format!("t-{i}")).collect();
+        assert!(
+            run_sessions_plan_wait(
+                &ctx,
+                &json!({ "action": "plan_wait", "task_ids": too_many_wait }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        assert!(
+            run_sessions_plan_wait(
+                &ctx,
+                &json!({ "action": "plan_wait", "task_ids": ["t-\0"] }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+
+        // board_post notify_terminals validation.
+        assert!(
+            run_sessions_board_post(
+                &ctx,
+                &json!({ "action": "board_post", "message": "hi", "notify_terminals": ["../bad"] }),
+                None,
+                0,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        let too_many_notify: Vec<String> = (0..17).map(|i| format!("term-{i}")).collect();
+        assert!(
+            run_sessions_board_post(
+                &ctx,
+                &json!({ "action": "board_post", "message": "hi", "notify_terminals": too_many_notify }),
+                None,
+                0,
+                Some("term-1"),
+            )
+            .is_error
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collab_phase4_actions_send_expected_ipc_payloads() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        fn spawn_one_shot(prefix: &str, reply: Value) -> (PathBuf, std::thread::JoinHandle<Value>) {
+            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let sock = std::path::PathBuf::from(format!("/tmp/selt-{prefix}-{short_id}.sock"));
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let env: Value = serde_json::from_str(line.trim()).unwrap();
+                writeln!(stream, "{reply}").unwrap();
+                let _ = stream.flush();
+                env
+            });
+            (sock, handle)
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-p4-ipc-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ctx = test_ctx(root.clone(), Some("sess-p4"));
+
+        // plan_add
+        let (sock_add, srv_add) = spawn_one_shot(
+            "p4-add",
+            json!({ "ok": true, "exitCode": 0, "message": "Added 1 task" }),
+        );
+        let res_add = run_sessions_plan_add(
+            &ctx,
+            &json!({
+                "action": "plan_add",
+                "replace": true,
+                "tasks": [{
+                    "id": "t-api",
+                    "text": "Implement API",
+                    "paths": ["./src/api.rs"],
+                    "depends_on": ["t-core"],
+                    "model": "openai/gpt-5.4"
+                }]
+            }),
+            Some(CliDiscoveryTarget {
+                socket_path: sock_add.clone(),
+                token: "tok-add".into(),
+            }),
+            Some("term-1"),
+        );
+        assert!(!res_add.is_error, "plan_add failed: {}", res_add.content);
+        let env_add = srv_add.join().unwrap();
+        let _ = std::fs::remove_file(&sock_add);
+        assert_eq!(env_add["command"]["type"], "plan_task_add");
+        assert_eq!(env_add["command"]["replace"], true);
+        assert_eq!(env_add["command"]["sourceTerminalId"], "term-1");
+        assert_eq!(env_add["command"]["sourceSessionId"], "sess-p4");
+        assert_eq!(env_add["command"]["tasks"][0]["id"], "t-api");
+        assert_eq!(
+            env_add["command"]["tasks"][0]["paths"],
+            json!(["src/api.rs"])
+        );
+        assert_eq!(
+            env_add["command"]["tasks"][0]["depends_on"],
+            json!(["t-core"])
+        );
+
+        // plan_claim_next
+        let (sock_next, srv_next) = spawn_one_shot(
+            "p4-next",
+            json!({ "ok": true, "exitCode": 0, "message": "Claimed t-api" }),
+        );
+        let res_next = run_sessions_plan_claim_next(
+            &ctx,
+            Some(CliDiscoveryTarget {
+                socket_path: sock_next.clone(),
+                token: "tok-next".into(),
+            }),
+            Some("term-2"),
+        );
+        assert!(
+            !res_next.is_error,
+            "plan_claim_next failed: {}",
+            res_next.content
+        );
+        let env_next = srv_next.join().unwrap();
+        let _ = std::fs::remove_file(&sock_next);
+        assert_eq!(env_next["command"]["type"], "plan_task_claim_next");
+        assert_eq!(env_next["command"]["sourceTerminalId"], "term-2");
+        assert_eq!(env_next["command"]["sourceSessionId"], "sess-p4");
+
+        // plan_wait
+        let (sock_wait, srv_wait) = spawn_one_shot(
+            "p4-wait",
+            json!({ "ok": true, "exitCode": 0, "message": "Waiting on t-api" }),
+        );
+        let res_wait = run_sessions_plan_wait(
+            &ctx,
+            &json!({
+                "action": "plan_wait",
+                "task_ids": ["t-api", "t-api", "t-ui"],
+                "reason": "Need contract"
+            }),
+            Some(CliDiscoveryTarget {
+                socket_path: sock_wait.clone(),
+                token: "tok-wait".into(),
+            }),
+            Some("term-3"),
+        );
+        assert!(!res_wait.is_error, "plan_wait failed: {}", res_wait.content);
+        let env_wait = srv_wait.join().unwrap();
+        let _ = std::fs::remove_file(&sock_wait);
+        assert_eq!(env_wait["command"]["type"], "plan_task_wait");
+        assert_eq!(env_wait["command"]["taskIds"], json!(["t-api", "t-ui"]));
+        assert_eq!(env_wait["command"]["reason"], "Need contract");
+        assert_eq!(env_wait["command"]["sourceTerminalId"], "term-3");
+
+        // board_post with notify_terminals
+        let (sock_bp, srv_bp) = spawn_one_shot(
+            "p4-bp",
+            json!({ "ok": true, "exitCode": 0, "message": "Posted" }),
+        );
+        let res_bp = run_sessions_board_post(
+            &ctx,
+            &json!({
+                "action": "board_post",
+                "topic": "contract:api",
+                "kind": "contract",
+                "message": "POST /items -> 201",
+                "notify_terminals": ["term-2", "term-2", "term-3"]
+            }),
+            Some(CliDiscoveryTarget {
+                socket_path: sock_bp.clone(),
+                token: "tok-bp".into(),
+            }),
+            0,
+            Some("term-1"),
+        );
+        assert!(!res_bp.is_error, "board_post failed: {}", res_bp.content);
+        let env_bp = srv_bp.join().unwrap();
+        let _ = std::fs::remove_file(&sock_bp);
+        assert_eq!(
+            env_bp["command"]["notifyTerminals"],
+            json!(["term-2", "term-3"])
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

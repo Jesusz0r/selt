@@ -803,7 +803,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
                                 | "close"
                                 | "claims_acquire"
                                 | "claims_release"
+                                | "plan_add"
                                 | "plan_claim"
+                                | "plan_claim_next"
+                                | "plan_wait"
                                 | "plan_submit_review"
                                 | "plan_complete"
                         )

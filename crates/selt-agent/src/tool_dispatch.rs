@@ -360,7 +360,10 @@ pub fn plan_tool_waves_with_read_only(
                         | "close"
                         | "claims_acquire"
                         | "claims_release"
+                        | "plan_add"
                         | "plan_claim"
+                        | "plan_claim_next"
+                        | "plan_wait"
                         | "plan_submit_review"
                         | "plan_complete"
                 )

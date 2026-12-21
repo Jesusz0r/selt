@@ -758,6 +758,7 @@ pub(crate) fn spawn_external_cli_handoff(
                 task_text: None,
                 paths: Vec::new(),
                 status: selt_runtime::plan_board::BoardSessionStatus::Working,
+                waiting_on_tasks: Vec::new(),
                 messageable: false,
             });
     }
@@ -1370,6 +1371,7 @@ impl AppState {
                         task_text: None,
                         paths: Vec::new(),
                         status: selt_runtime::plan_board::BoardSessionStatus::Working,
+                        waiting_on_tasks: Vec::new(),
                         messageable: true,
                     },
                 );

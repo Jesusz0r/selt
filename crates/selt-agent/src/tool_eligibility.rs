@@ -50,6 +50,12 @@ pub fn is_host_tool_available(name: &str) -> bool {
     )
 }
 
+/// Omit `sessions` in depth >= 1 background subagents when desktop IPC is unavailable
+/// so child runs do not waste schema tokens on actions that fail with SELT_CLI_SOCK missing.
+pub fn subagent_omits_tool(name: &str, depth: u32, ipc_available: bool) -> bool {
+    depth >= crate::subagents::MAX_SUBAGENT_DEPTH && !ipc_available && name == "sessions"
+}
+
 /// Process-stable omissions including `read_only` subagent schema filtering (omits refused
 /// write/shell/UI/network tools from declared schemas so read-only runs save schema tokens).
 pub fn session_omits_tool_for_mode(name: &str, scope: SessionToolScope, read_only: bool) -> bool {
@@ -97,5 +103,14 @@ mod tests {
             false
         ));
         assert!(is_host_tool_available_with("bash", true, true, true));
+    }
+
+    #[test]
+    fn subagent_omits_sessions_without_ipc_at_max_depth() {
+        assert!(subagent_omits_tool("sessions", 1, false));
+        assert!(subagent_omits_tool("sessions", 2, false));
+        assert!(!subagent_omits_tool("sessions", 1, true));
+        assert!(!subagent_omits_tool("sessions", 0, false));
+        assert!(!subagent_omits_tool("read_file", 1, false));
     }
 }

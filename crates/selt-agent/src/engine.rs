@@ -60,7 +60,7 @@ use crate::subagents::{
 use crate::tool_dispatch::{
     ToolDispatchCall, ToolSchema, plan_tool_waves_with_read_only, provider_tool_admission_error,
 };
-use crate::tool_eligibility::{SessionToolScope, session_omits_tool_for_mode};
+use crate::tool_eligibility::{SessionToolScope, session_omits_tool_for_mode, subagent_omits_tool};
 use crate::tools::{BashApprovalHook, BuiltinToolDef, ToolExecResult, builtin_tool_definitions};
 use crate::trace::{DEFAULT_TRACE_RETENTION_CAP, TraceToolOutcome, TraceWriter};
 
@@ -342,7 +342,14 @@ impl<T: ProviderTransport> AgentEngine<T> {
         };
         let builtin_defs: Vec<BuiltinToolDef> = builtin_tool_definitions()
             .into_iter()
-            .filter(|def| !session_omits_tool_for_mode(def.name, scope, config.read_only))
+            .filter(|def| {
+                !session_omits_tool_for_mode(def.name, scope, config.read_only)
+                    && !subagent_omits_tool(
+                        def.name,
+                        config.subagent.depth,
+                        crate::tools::preview::is_preview_available(),
+                    )
+            })
             .collect();
         let system_hash = sha256_hex(frozen.system.as_bytes());
         let trace_dir = config.session_bundle.bundle_dir().join("traces");

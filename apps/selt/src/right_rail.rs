@@ -180,16 +180,17 @@ pub(crate) fn right_rail(
         .any(|t| t.project_key == active_proj && t.exited_code.is_none())
         .then_some(p.green);
 
-    let plan_working = state
+    let plan_working = state.plan_board_ui.board_sessions.iter().any(|s| {
+        s.project_key == active_proj
+            && matches!(
+                s.status,
+                BoardSessionStatus::Working | BoardSessionStatus::StandBy
+            )
+    }) || state
         .plan_board_ui
-        .board_sessions
+        .tasks
         .iter()
-        .any(|s| s.project_key == active_proj && s.status == BoardSessionStatus::Working)
-        || state
-            .plan_board_ui
-            .tasks
-            .iter()
-            .any(|t| matches!(t.state, PlanTaskState::Active | PlanTaskState::Review));
+        .any(|t| matches!(t.state, PlanTaskState::Active | PlanTaskState::Review));
     let plan_dot = plan_working.then_some(p.accent);
 
     let active_tid = state.terminals.active_tab().map(|t| t.id.as_str());

@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use selt_shared::permissions::AgentPermissionMode;
+use selt_shared::project_claims::normalize_claim_path;
 use serde_json::{Value, json};
 
 use crate::auth::{AuthStore, default_auth_path};
@@ -20,6 +21,7 @@ const HANDOFF_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PROMPT_CHARS: usize = 16_000;
 const MAX_TITLE_CHARS: usize = 60;
 const MAX_MODEL_CHARS: usize = 128;
+const MAX_HANDOFF_PATHS: usize = 8;
 
 const ALLOWED_EFFORTS: &[&str] = &["off", "low", "medium", "high", "max"];
 
@@ -33,6 +35,7 @@ pub struct ParsedHandoffRequest {
     pub title: Option<String>,
     pub focus: bool,
     pub notify_parent: bool,
+    pub paths: Vec<String>,
 }
 
 pub fn handoff_tool_definition() -> BuiltinToolDef {
@@ -91,12 +94,24 @@ pub fn handoff_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    props.insert(
+        "paths".to_string(),
+        ToolSchema {
+            kind: SchemaType::Array,
+            items: Some(Box::new(ToolSchema {
+                kind: SchemaType::String,
+                min_length: Some(1),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
 
     BuiltinToolDef {
         name: HANDOFF_TOOL_NAME,
         wire_definition: json!({
             "name": HANDOFF_TOOL_NAME,
-            "description": "Open a visible, interactive Selt terminal tab for independent or long-running work (native Selt agent or external CLI: claude, codex, grok, gemini/agy, muse). Use when the user asks for separate tabs/sessions, wants to inspect or chat with the worker, needs an external CLI, or parallel agents must coordinate via sessions(action=\"send\"|\"board_read\"|\"board_post\"). By default (notify_parent=true) the child notifies you on completion; pass focus=false for parallel tabs. Do NOT use handoff for quick internal read/search/audit or isolated file subtasks—prefer spawn_subagent.",
+            "description": "Open a visible, interactive Selt terminal tab for independent or long-running work (native Selt agent or external CLI: claude, codex, grok, gemini/agy, muse). Default to doing simple or strictly sequential work directly in the current session. Use handoff ONLY when the user asks for separate tabs/sessions, needs an external CLI, or a multi-layer feature has parallelizable Plan Board branches (parallel_width >= 2) needing sibling coordination via sessions(action=\"send\"|\"board_read\"|\"board_post\"). Pass focus=false for parallel worker tabs and optional paths for upfront project file claims. By default (notify_parent=true) the child notifies you on completion.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -134,6 +149,11 @@ pub fn handoff_tool_definition() -> BuiltinToolDef {
                     "notify_parent": {
                         "type": "boolean",
                         "description": "Notify this session automatically when the handed-off session finishes (default true)."
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Optional project-relative file or directory paths (max 8) to claim upfront for the handed-off worker."
                     }
                 }
             }
@@ -283,6 +303,28 @@ pub fn parse_handoff_request(
         .get("notify_parent")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let paths = match obj.get("paths") {
+        None => Vec::new(),
+        Some(raw_val) => {
+            let Some(arr) = raw_val.as_array() else {
+                return Err("handoff paths must be an array of strings".to_string());
+            };
+            if arr.len() > MAX_HANDOFF_PATHS {
+                return Err(format!("handoff paths exceeds {MAX_HANDOFF_PATHS} entries"));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(raw) = item.as_str() else {
+                    return Err("handoff paths must be strings".to_string());
+                };
+                let norm = normalize_claim_path(raw)?;
+                if !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+            out
+        }
+    };
 
     Ok(ParsedHandoffRequest {
         target,
@@ -293,6 +335,7 @@ pub fn parse_handoff_request(
         title,
         focus,
         notify_parent,
+        paths,
     })
 }
 
@@ -422,6 +465,9 @@ fn run_handoff_with_target(
         }
         if let Some(t) = &req.title {
             obj.insert("title".into(), json!(t));
+        }
+        if !req.paths.is_empty() {
+            obj.insert("paths".into(), json!(req.paths));
         }
         if let Some(sid) = &ctx.current_session_id {
             obj.insert("sourceSessionId".into(), json!(sid));
@@ -756,6 +802,100 @@ mod tests {
         assert!(
             res.content
                 .contains("summarize the handoff briefly for the user and conclude this turn.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_validates_normalizes_and_forwards_paths() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let parsed = parse_handoff_request(
+            &json!({
+                "prompt": "Implement API slice",
+                "target": "agent",
+                "focus": false,
+                "paths": ["./src/api.rs", "src\\api.rs", "crates/core/"]
+            }),
+            Some(ProviderId::Anthropic),
+        )
+        .unwrap();
+        assert!(!parsed.focus);
+        assert_eq!(parsed.paths, vec!["src/api.rs", "crates/core"]);
+
+        // Rejects non-array, non-string, invalid traversal, and >8 entries.
+        assert!(
+            parse_handoff_request(&json!({ "prompt": "x", "paths": "src/a.rs" }), None).is_err()
+        );
+        assert!(parse_handoff_request(&json!({ "prompt": "x", "paths": [123] }), None).is_err());
+        assert!(
+            parse_handoff_request(&json!({ "prompt": "x", "paths": ["../escape.rs"] }), None)
+                .is_err()
+        );
+        let too_many: Vec<String> = (0..9).map(|i| format!("src/f{i}.rs")).collect();
+        assert!(parse_handoff_request(&json!({ "prompt": "x", "paths": too_many }), None).is_err());
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::path::PathBuf::from(format!("/tmp/selt-ho-paths-{short_id}.sock"));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "message": "Opened new Selt agent session (term-11)"
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let ctx = ToolContext {
+            cwd: std::env::temp_dir(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: Some("core-origin-55".into()),
+            provider: Some(ProviderId::Anthropic),
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+        let target = CliDiscoveryTarget {
+            socket_path: sock_path.clone(),
+            token: "tok-handoff-3".into(),
+        };
+        let res = run_handoff_with_target(
+            &ctx,
+            &json!({
+                "prompt": "Work on backend slice",
+                "target": "agent",
+                "focus": false,
+                "paths": ["./src/api.rs", "src/models/"]
+            }),
+            Some(target),
+        );
+        assert!(!res.is_error, "handoff failed: {}", res.content);
+        let received = server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        assert_eq!(received["command"]["focus"], false);
+        assert_eq!(
+            received["command"]["paths"],
+            json!(["src/api.rs", "src/models"])
         );
     }
 }

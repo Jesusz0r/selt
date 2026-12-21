@@ -104,6 +104,7 @@ impl AppState {
                     .find(|s| s.terminal_id == ev.terminal_id)
                 {
                     entry.status = BoardSessionStatus::Working;
+                    entry.waiting_on_tasks.clear();
                 }
             }
             SidecarEventKind::Plan { text } => {

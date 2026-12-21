@@ -1460,8 +1460,10 @@ fn unified_notifications_dedup_preview_handoff_schedule_and_dispatch_os_targets(
     }
     assert_eq!(rt.state.verify.info_for(&tid_bg).state, VerifyState::Fail);
     rt.state.plan_board_ui.tasks.push(PlanTask {
+        id: None,
         text: "Fix failing check".into(),
         paths: Vec::new(),
+        depends_on: Vec::new(),
         state: PlanTaskState::Active,
         model: None,
         worker_id: None,

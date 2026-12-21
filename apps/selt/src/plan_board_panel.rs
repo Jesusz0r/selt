@@ -16,8 +16,9 @@ use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::plan_board::{
     BoardNote, BoardNoteKind, BoardNotesStore, BoardSessionEntry, BoardSessionStatus, PlanTask,
-    PlanTaskState, mark_plan_progress, parse_human_board_note_input, parse_plan_tasks,
-    preserve_task_collab_metadata,
+    PlanTaskState, format_plan_task_markdown_body, mark_plan_progress,
+    parse_human_board_note_input, parse_plan_tasks, preserve_task_collab_metadata,
+    strip_plan_task_dag_markers,
 };
 use selt_runtime::project_claims::ProjectClaimsRegistry;
 use selt_runtime::scheduler::ScheduleRunner;
@@ -47,7 +48,10 @@ fn update_plan_markdown_preserving_prose(
             } else {
                 " "
             };
-            md.push_str(&format!("- [{box_ch}] {}\n", task.text));
+            md.push_str(&format!(
+                "- [{box_ch}] {}\n",
+                format_plan_task_markdown_body(task)
+            ));
         }
         return md;
     }
@@ -72,11 +76,13 @@ fn update_plan_markdown_preserving_prose(
                 .or_else(|| rest.strip_prefix("[X] "))
                 .unwrap_or(rest)
                 .trim();
-            if let Some((tidx, task)) = tasks
-                .iter()
-                .enumerate()
-                .find(|(i, t)| !matched[*i] && t.text.trim() == body)
-            {
+            let stripped_body = strip_plan_task_dag_markers(body);
+            if let Some((tidx, task)) = tasks.iter().enumerate().find(|(i, t)| {
+                !matched[*i]
+                    && (t.text.trim() == body
+                        || format_plan_task_markdown_body(t) == body
+                        || t.text.trim() == stripped_body)
+            }) {
                 matched[tidx] = true;
                 last_task_line = Some(lines.len());
                 let box_ch = if task.state == PlanTaskState::Done {
@@ -84,8 +90,14 @@ fn update_plan_markdown_preserving_prose(
                 } else {
                     " "
                 };
-                line = format!("{indent}- [{box_ch}] {}", task.text);
-            } else if removed_texts.iter().any(|r| r.trim() == body) {
+                line = format!(
+                    "{indent}- [{box_ch}] {}",
+                    format_plan_task_markdown_body(task)
+                );
+            } else if removed_texts
+                .iter()
+                .any(|r| r.trim() == body || r.trim() == stripped_body)
+            {
                 continue;
             }
         }
@@ -100,7 +112,10 @@ fn update_plan_markdown_preserving_prose(
             } else {
                 " "
             };
-            new_lines.push(format!("- [{box_ch}] {}", task.text));
+            new_lines.push(format!(
+                "- [{box_ch}] {}",
+                format_plan_task_markdown_body(task)
+            ));
         }
     }
     if !new_lines.is_empty() {
@@ -795,6 +810,7 @@ impl AppState {
                 task_text: meta.and_then(|m| m.task_text.clone()),
                 paths: meta.map(|m| m.paths.clone()).unwrap_or_default(),
                 status,
+                waiting_on_tasks: meta.map(|m| m.waiting_on_tasks.clone()).unwrap_or_default(),
                 messageable,
             });
         }
@@ -875,11 +891,21 @@ impl AppState {
         {
             return true;
         }
-        if self
-            .plan_board_ui
-            .board_sessions
-            .iter()
-            .any(|s| s.project_key == project_key && s.status == BoardSessionStatus::Working)
+        if self.plan_board_ui.board_sessions.iter().any(|s| {
+            s.project_key == project_key
+                && matches!(
+                    s.status,
+                    BoardSessionStatus::Working | BoardSessionStatus::StandBy
+                )
+        }) {
+            return true;
+        }
+        if project_key == self.active_project_key()
+            && self
+                .plan_board_ui
+                .tasks
+                .iter()
+                .any(|t| matches!(t.state, PlanTaskState::Active | PlanTaskState::Review))
         {
             return true;
         }
@@ -967,11 +993,13 @@ impl AppState {
     }
 
     pub(crate) fn can_clear_board_session(&self, entry: &BoardSessionEntry) -> bool {
-        entry.status != BoardSessionStatus::Working
-            && entry
-                .parent_terminal_id
-                .as_deref()
-                .is_some_and(|pid| !pid.is_empty() && pid != entry.terminal_id)
+        !matches!(
+            entry.status,
+            BoardSessionStatus::Working | BoardSessionStatus::StandBy
+        ) && entry
+            .parent_terminal_id
+            .as_deref()
+            .is_some_and(|pid| !pid.is_empty() && pid != entry.terminal_id)
             && !self.is_terminal_busy(&entry.terminal_id)
     }
 

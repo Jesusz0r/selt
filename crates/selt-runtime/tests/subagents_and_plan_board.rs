@@ -286,6 +286,8 @@ fn plan_board_parsing_dispatch_selection_and_finalization() {
         owner_session_id: None,
         reviewer_terminal_id: None,
         blocked_reason: None,
+        id: None,
+        depends_on: Vec::new(),
     };
     let merged = merge_plan_with_external_tasks(vec![tasks[0].clone()], &[gh_task], 50);
     assert_eq!(merged.len(), 2);

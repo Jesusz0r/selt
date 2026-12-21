@@ -36,7 +36,7 @@ pub fn subagent_tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "spawn_subagent",
-            "description": "Default for silent background subtasks that integrate into your current turn (max 4 concurrent; batch in one turn for parallel work). Set read_only=true for local read/search/audit; pass paths for exclusive write claims (sibling writes refused) and a complete brief. Results auto-deliver before settle (never poll); pass resume=<run_id> to continue or message_subagent to redirect. Subagents are non-interactive and cannot message siblings or post to the Plan Board—use handoff instead when the user wants separate tabs/sessions, interactive supervision, an external CLI, or peer/Plan Board coordination.",
+            "description": "Default for silent background subtasks that integrate into your current turn (max 4 concurrent; batch in one turn for parallel work). Do NOT spawn for 1-2 file reads/greps, small local edits, or sequential steps you can finish faster directly—each subagent starts with a cold cache and your parent turn must wait for it. Set read_only=true for local read/search/audit; pass paths for exclusive write claims (sibling writes refused) and a complete brief. Results auto-deliver before settle (never poll); pass resume=<run_id> to continue or message_subagent to redirect. Subagents are non-interactive and cannot message siblings or post to the Plan Board—use handoff instead when the user wants separate tabs/sessions, interactive supervision, an external CLI, or peer/Plan Board coordination.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,

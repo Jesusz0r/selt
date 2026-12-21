@@ -37,6 +37,7 @@ pub enum SessionInboxKind {
     HandoffCompleted,
     SubagentCompleted,
     BoardNote,
+    TaskUnblocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,7 +392,7 @@ fn normalized_topic(msg: &SessionInboxMessage) -> Option<&str> {
 /// - Human `BoardNote` (`hop == 0`, `from_terminal_id.is_none()`) resets hops to `0`.
 /// - `SessionMessage` takes `hops.max(msg.hop)`, capped at `MAX_NO_PROGRESS_HOPS`.
 /// - Agent `BoardNote` (`from_terminal_id.is_some()`) increments hops by 1, capped at `MAX_NO_PROGRESS_HOPS`.
-/// - `HandoffCompleted` and `SubagentCompleted` leave hops unchanged.
+/// - `HandoffCompleted`, `SubagentCompleted`, and `TaskUnblocked` leave hops unchanged.
 pub fn apply_inbox_batch_hop(current_hops: u8, msgs: &[SessionInboxMessage]) -> u8 {
     let mut hops = current_hops;
     for msg in msgs {
@@ -407,7 +408,8 @@ pub fn apply_inbox_batch_hop(current_hops: u8, msgs: &[SessionInboxMessage]) -> 
             }
             SessionInboxKind::BoardNote
             | SessionInboxKind::HandoffCompleted
-            | SessionInboxKind::SubagentCompleted => {}
+            | SessionInboxKind::SubagentCompleted
+            | SessionInboxKind::TaskUnblocked => {}
         }
     }
     hops
@@ -448,6 +450,10 @@ pub fn format_inbox_card_header(msg: &SessionInboxMessage) -> String {
                 None => format!("Plan Board from {label}"),
             }
         }
+        SessionInboxKind::TaskUnblocked => match normalized_topic(msg) {
+            Some(topic) => format!("Task unblocked: {topic}"),
+            None => "Plan Board task unblocked".to_string(),
+        },
     }
 }
 
@@ -460,6 +466,7 @@ fn is_inbox_section_header_line(line: &str) -> bool {
         || line.starts_with("[Plan Board note: "))
         && line.contains(" | session="))
         || (line.starts_with("[Subagent result (async): ") && line.contains(" | outcome="))
+        || (line.starts_with("[Task unblocked: ") && line.contains(" | "))
 }
 
 fn strip_outer_quotes(s: &str) -> &str {
@@ -526,6 +533,14 @@ fn parse_inbox_section_header(line: &str) -> String {
         }
         return format!("Plan Board from {from}");
     }
+    if let Some(rest) = inner.strip_prefix("Task unblocked: ") {
+        let topic = strip_outer_quotes(rest.split(" | ").next().unwrap_or("").trim());
+        return if !topic.is_empty() {
+            format!("Task unblocked: {topic}")
+        } else {
+            "Plan Board task unblocked".to_string()
+        };
+    }
     inner.to_string()
 }
 
@@ -533,6 +548,7 @@ fn is_inbox_instruction_footer(line: &str) -> bool {
     line.starts_with("Reply with sessions(action=\"send\", ")
         || line.starts_with("Use sessions(action=\"read\", ")
         || line.starts_with("This is an informational update; ")
+        || line.starts_with("Call sessions(action=\"board_read\") to inspect published contracts")
 }
 
 /// Parse persisted [`format_inbox_messages_for_prompt`] output back into `(header, body)` pairs
@@ -605,6 +621,13 @@ pub fn format_inbox_system_notice(msg: &SessionInboxMessage) -> String {
                 None => format!("← Plan Board from {label}: {preview}"),
             }
         }
+        SessionInboxKind::TaskUnblocked => {
+            let preview = collapsed_preview(&msg.body, NOTICE_PREVIEW_MAX_CHARS);
+            match normalized_topic(msg) {
+                Some(topic) => format!("← Task unblocked [{topic}]: {preview}"),
+                None => format!("← Task unblocked: {preview}"),
+            }
+        }
     }
 }
 
@@ -615,6 +638,7 @@ pub fn is_session_inbox_prompt_text(text: &str) -> bool {
         || text.starts_with("[Message from session ")
         || text.starts_with("[Subagent result (async): ")
         || text.starts_with("[Plan Board note: ")
+        || text.starts_with("[Task unblocked: ")
 }
 
 /// Format one or more inbox messages into a single user-role prompt string.
@@ -655,6 +679,13 @@ pub fn format_inbox_messages_for_prompt(msgs: &[SessionInboxMessage]) -> String 
                 let sender = sender_label(msg);
                 format!(
                     "[Plan Board note: \"{topic}\" | from=\"{sender}\" | session={sid} | terminal={tid}]\n{}\nThis is an informational update; do NOT post an acknowledgment back. Use sessions(action=\"board_read\") to view all shared notes/contracts or sessions(action=\"board_post\", ...) only to publish new substantive updates.",
+                    msg.body
+                )
+            }
+            SessionInboxKind::TaskUnblocked => {
+                let topic = normalized_topic(msg).unwrap_or("plan");
+                format!(
+                    "[Task unblocked: \"{topic}\" | from=\"{title}\" | session={sid} | terminal={tid}]\n{}\nCall sessions(action=\"board_read\") to inspect published contracts and sessions(action=\"plan_claim_next\") to claim the next ready task.",
                     msg.body
                 )
             }
@@ -1026,6 +1057,7 @@ mod tests {
             SessionInboxKind::SessionMessage,
             SessionInboxKind::SubagentCompleted,
             SessionInboxKind::BoardNote,
+            SessionInboxKind::TaskUnblocked,
         ];
         for kind in kinds {
             let msg = SessionInboxMessage::new(kind, "payload");
@@ -1065,7 +1097,14 @@ mod tests {
         board.from_session_id = Some("sess-fe".to_string());
         board.from_terminal_id = Some("term-4".to_string());
 
-        let msgs = [dm, handoff, sub, board];
+        let mut unblocked =
+            SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, "Task t2 is ready.");
+        unblocked.topic = Some("t2".to_string());
+        unblocked.from_title = Some("Backend".to_string());
+        unblocked.from_session_id = Some("sess-be".to_string());
+        unblocked.from_terminal_id = Some("term-2".to_string());
+
+        let msgs = [dm, handoff, sub, board, unblocked];
         let prompt = format_inbox_messages_for_prompt(&msgs);
         let parsed = parse_inbox_prompt_sections(&prompt);
         let expected: Vec<(String, String)> = msgs
@@ -1073,6 +1112,52 @@ mod tests {
             .map(|m| (format_inbox_card_header(m), m.body.clone()))
             .collect();
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn task_unblocked_formats_notices_and_exempts_hops() {
+        let mut msg = SessionInboxMessage::new(
+            SessionInboxKind::TaskUnblocked,
+            "Dependency t1 done.\nReady to start.",
+        );
+        msg.topic = Some("t2".to_string());
+        msg.from_title = Some("Core worker".to_string());
+        msg.from_session_id = Some("sess-1".to_string());
+        msg.from_terminal_id = Some("term-1".to_string());
+        msg.hop = MAX_NO_PROGRESS_HOPS;
+
+        assert_eq!(apply_inbox_batch_hop(2, std::slice::from_ref(&msg)), 2);
+        assert_eq!(format_inbox_card_header(&msg), "Task unblocked: t2");
+        assert_eq!(
+            format_inbox_system_notice(&msg),
+            "← Task unblocked [t2]: Dependency t1 done. Ready to start."
+        );
+        let prompt = format_inbox_messages_for_prompt(&[msg]);
+        assert!(is_session_inbox_prompt_text(&prompt));
+        assert!(prompt.contains(
+            "[Task unblocked: \"t2\" | from=\"Core worker\" | session=sess-1 | terminal=term-1]"
+        ));
+        assert!(prompt.contains("Call sessions(action=\"board_read\") to inspect published contracts and sessions(action=\"plan_claim_next\") to claim the next ready task."));
+        assert_eq!(
+            parse_inbox_prompt_sections(&prompt),
+            vec![(
+                "Task unblocked: t2".to_string(),
+                "Dependency t1 done.\nReady to start.".to_string()
+            )]
+        );
+
+        let untitled = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, "Ready.");
+        assert_eq!(
+            format_inbox_card_header(&untitled),
+            "Plan Board task unblocked"
+        );
+        assert_eq!(
+            format_inbox_system_notice(&untitled),
+            "← Task unblocked: Ready."
+        );
+        let untitled_prompt = format_inbox_messages_for_prompt(&[untitled]);
+        assert!(is_session_inbox_prompt_text(&untitled_prompt));
+        assert!(untitled_prompt.contains("[Task unblocked: \"plan\" | "));
     }
 
     #[test]
