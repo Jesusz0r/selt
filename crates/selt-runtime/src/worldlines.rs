@@ -9,10 +9,10 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::now_ms;
 use selt_shared::review_hunk::compute_review_hunks;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -839,11 +839,4 @@ fn dir_identity_json(path: &Path) -> Result<Value, String> {
         let _ = meta;
         Err("Worldlines descriptor binding requires Unix metadata".to_string())
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }

@@ -367,6 +367,32 @@ wrap_render_handler! {
             let len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
             // SAFETY: CEF guarantees `buffer` points to `width * height * 4` BGRA bytes for this callback.
             let bgra = unsafe { std::slice::from_raw_parts(buffer, len) };
+            let (clamped, clamped_len, overflowed) = if type_ == PaintElementType::VIEW {
+                let mut clamped = [[0u32; 4]; MAX_TRACKED_DIRTY_RECTS];
+                let mut clamped_len = 0usize;
+                let mut overflowed = false;
+                if let Some(rects) = dirty_rects {
+                    for r in rects {
+                        let x0 = (r.x.max(0) as u32).min(w);
+                        let y0 = (r.y.max(0) as u32).min(h);
+                        let x1 = (r.x.saturating_add(r.width).max(0) as u32).min(w);
+                        let y1 = (r.y.saturating_add(r.height).max(0) as u32).min(h);
+                        if x1 > x0 && y1 > y0 {
+                            if clamped_len < MAX_TRACKED_DIRTY_RECTS {
+                                clamped[clamped_len] = [x0, y0, x1 - x0, y1 - y0];
+                                clamped_len += 1;
+                            } else {
+                                overflowed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                (clamped, clamped_len, overflowed)
+            } else {
+                ([[0u32; 4]; MAX_TRACKED_DIRTY_RECTS], 0, false)
+            };
+
             let Ok(mut shared) = self.shared.lock() else {
                 return;
             };
@@ -390,26 +416,6 @@ wrap_render_handler! {
                 return;
             }
 
-            let mut clamped = [[0u32; 4]; MAX_TRACKED_DIRTY_RECTS];
-            let mut clamped_len = 0usize;
-            let mut overflowed = false;
-            if let Some(rects) = dirty_rects {
-                for r in rects {
-                    let x0 = (r.x.max(0) as u32).min(w);
-                    let y0 = (r.y.max(0) as u32).min(h);
-                    let x1 = (r.x.saturating_add(r.width).max(0) as u32).min(w);
-                    let y1 = (r.y.saturating_add(r.height).max(0) as u32).min(h);
-                    if x1 > x0 && y1 > y0 {
-                        if clamped_len < MAX_TRACKED_DIRTY_RECTS {
-                            clamped[clamped_len] = [x0, y0, x1 - x0, y1 - y0];
-                            clamped_len += 1;
-                        } else {
-                            overflowed = true;
-                            break;
-                        }
-                    }
-                }
-            }
             let rect_slice = if overflowed {
                 &[][..]
             } else {

@@ -7,9 +7,10 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::now_ms;
+pub(crate) use selt_shared::reject_symlinks_under_root;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -188,13 +189,6 @@ impl RunRegistry {
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 pub fn save_comparison_manifest(
     worlds_root: &Path,
     cmp: &WorldlineComparison,
@@ -289,26 +283,6 @@ pub fn check_mine_conflicts(
         })
         .map(|item| item.rel_path.clone())
         .collect()
-}
-
-/// Reject any symlink component (ancestor directory or final path) under `root`.
-pub(crate) fn reject_symlinks_under_root(root: &Path, validated_rel: &Path) -> Result<(), String> {
-    let mut cur = root.to_path_buf();
-    for comp in validated_rel.components() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "Refusing to traverse or overwrite symlink during promotion: {}",
-                    cur.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Ok(())
 }
 
 /// Stage a crash-safe promotion journal and pre-promotion backups before mutating `primary_root`.

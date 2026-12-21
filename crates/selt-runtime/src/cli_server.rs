@@ -98,16 +98,7 @@ struct CliRequestEnvelope {
     command: Value,
 }
 
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+pub use selt_shared::constant_time_eq;
 
 fn parse_file_line_col(raw: &str) -> (String, Option<usize>, Option<usize>) {
     if Path::new(raw).exists() {

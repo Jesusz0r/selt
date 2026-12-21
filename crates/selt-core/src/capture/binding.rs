@@ -505,12 +505,40 @@ pub(crate) fn preload_cached_blobs(
     _capture_root: &CaptureRoot,
     oids: &HashSet<Oid>,
     store: &Repository,
+    max_file_bytes: u64,
+    max_new_blob_bytes: u64,
 ) -> Result<HashMap<Oid, Vec<u8>>, String> {
     if oids.is_empty() {
         return Ok(HashMap::new());
     }
+    let odb = source
+        .repo
+        .odb()
+        .map_err(|error| format!("open source object database failed: {error}"))?;
     let mut blobs = HashMap::with_capacity(oids.len());
+    let mut preloaded_bytes = 0u64;
     for oid in oids {
+        let (obj_len, obj_kind) = odb
+            .read_header(*oid)
+            .map_err(|error| format!("cached source blob {oid} header unavailable: {error}"))?;
+        if obj_kind != git2::ObjectType::Blob {
+            return Err(format!("cached source object {oid} is not a blob"));
+        }
+        let obj_len_u64 = u64::try_from(obj_len)
+            .map_err(|_| format!("cached source blob {oid} size does not fit u64"))?;
+        if obj_len_u64 > max_file_bytes {
+            return Err(format!(
+                "cached source blob {oid} exceeds the {max_file_bytes} file byte budget"
+            ));
+        }
+        preloaded_bytes = preloaded_bytes
+            .checked_add(obj_len_u64)
+            .ok_or("preloaded blob byte accounting overflow")?;
+        if preloaded_bytes > max_new_blob_bytes {
+            return Err(format!(
+                "cached source blobs exceed the {max_new_blob_bytes} new-blob byte budget"
+            ));
+        }
         let blob = source
             .repo
             .find_blob(*oid)

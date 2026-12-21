@@ -326,13 +326,13 @@ fn run_probe_command(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) if Instant::now() >= deadline => {
-                crate::terminal::kill_process_group(pid, false);
+                let _ = selt_shared::kill_process_group(pid, false);
                 let grace_deadline = Instant::now() + PROBE_KILL_GRACE;
                 loop {
                     match child.try_wait() {
                         Ok(Some(_)) | Err(_) => break,
                         Ok(None) if Instant::now() >= grace_deadline => {
-                            crate::terminal::kill_process_group(pid, true);
+                            let _ = selt_shared::kill_process_group(pid, true);
                             let _ = child.wait();
                             break;
                         }

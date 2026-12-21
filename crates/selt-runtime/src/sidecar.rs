@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use selt_shared::is_pid_alive;
 use serde_json::Value;
 
 const MAX_READ_BYTES_PER_POLL: usize = 256 * 1024;
@@ -21,26 +22,6 @@ const MAX_PARTIAL_LINE_BYTES: usize = 512 * 1024;
 fn sidecar_file_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn is_producer_pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        if pid == 0 {
-            return false;
-        }
-        let Ok(p) = libc::pid_t::try_from(pid) else {
-            return true;
-        };
-        // SAFETY: `kill(pid, 0)` only checks process existence/permission.
-        let rc = unsafe { libc::kill(p, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
 }
 
 fn last_producer_pid(path: &Path) -> Option<u32> {
@@ -230,7 +211,7 @@ impl SidecarTailer {
             if !is_old {
                 continue;
             }
-            if last_producer_pid(&path).is_some_and(is_producer_pid_alive) {
+            if last_producer_pid(&path).is_some_and(is_pid_alive) {
                 continue;
             }
             if fs::remove_file(&path).is_ok() {

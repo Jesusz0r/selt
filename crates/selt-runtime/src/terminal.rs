@@ -327,26 +327,6 @@ pub fn sanitize_child_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
     finalize_sanitized_env(env, extra)
 }
 
-pub(crate) fn kill_process_group(pid: u32, force: bool) {
-    #[cfg(unix)]
-    {
-        if let Ok(pgid) = libc::pid_t::try_from(pid)
-            && pgid > 0
-        {
-            let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-            // SAFETY: `libc::kill` with a strictly positive negated pid targets only that
-            // child process group (never 0 or -1).
-            unsafe {
-                libc::kill(-pgid, sig);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (pid, force);
-    }
-}
-
 pub struct PtySession {
     master: Option<Box<dyn MasterPty + Send>>,
     writer_tx: Option<mpsc::SyncSender<Vec<u8>>>,
@@ -605,7 +585,7 @@ impl PtySession {
         self.writer_tx.take();
         if !self.exited.load(Ordering::Acquire) {
             if let Some(pid) = self.pid {
-                kill_process_group(pid, false);
+                let _ = selt_shared::kill_process_group(pid, false);
             }
             if let Some(killer) = self.killer.as_mut() {
                 let _ = killer.kill();
@@ -632,7 +612,7 @@ impl Drop for PtySession {
                 }
                 if !exited.load(Ordering::Acquire) {
                     if let Some(pid) = pid {
-                        kill_process_group(pid, true);
+                        let _ = selt_shared::kill_process_group(pid, true);
                     }
                     if let Some(mut killer) = killer {
                         let _ = killer.kill();

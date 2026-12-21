@@ -7,9 +7,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::now_ms;
 use selt_shared::review_hunk::compute_review_hunks;
 use serde::{Deserialize, Serialize};
 
@@ -148,13 +149,6 @@ impl Default for EvidenceEvalOptions {
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// Evaluate both Candidate A and Candidate B across all 6 adapters and rank them
 /// according to `profile`.
 pub fn evaluate_worldline_evidence(
@@ -275,25 +269,17 @@ fn run_verify_adapter(cand_root: &Path, opts: &EvidenceEvalOptions) -> VerifyEvi
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Ok(mut child) = cmd.spawn() {
-            let deadline = Instant::now() + run_timeout;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => {
-                        if st.success() {
-                            passes += 1;
-                        }
-                        break;
-                    }
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
-                    Err(_) => break,
-                }
-            }
+        crate::process_cleanup::set_process_group(&mut cmd);
+        if let Ok(mut child) = cmd.spawn()
+            && let Some(st) = crate::process_cleanup::wait_child_reaping_group(
+                &mut child,
+                run_timeout,
+                None,
+                Duration::from_millis(25),
+            )
+            && st.success()
+        {
+            passes += 1;
         }
     }
     VerifyEvidence {
@@ -320,32 +306,20 @@ fn run_benchmark_adapter(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::process_cleanup::set_process_group(&mut cmd);
         let mut child = cmd.spawn().ok()?;
-        let stdout_pipe = child.stdout.take();
-        let reader = std::thread::spawn(move || {
-            use std::io::Read as _;
-            let mut buf = Vec::new();
-            if let Some(pipe) = stdout_pipe {
-                let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
-            }
-            buf
-        });
-        let deadline = Instant::now() + sample_timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return None;
-                }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                Err(_) => {
-                    let _ = reader.join();
-                    return None;
-                }
-            }
+        let reader = child
+            .stdout
+            .take()
+            .map(|pipe| crate::process_cleanup::spawn_bounded_pipe_reader(pipe, 64 * 1024))?;
+        let Some(status) = crate::process_cleanup::wait_child_reaping_group(
+            &mut child,
+            sample_timeout,
+            None,
+            Duration::from_millis(20),
+        ) else {
+            let _ = reader.join();
+            return None;
         };
         let stdout_bytes = reader.join().ok()?;
         if !status.success() {

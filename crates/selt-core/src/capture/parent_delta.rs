@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -16,10 +17,10 @@ use git2::{IndexEntry, Oid, Repository, StatusOptions};
 use serde_json::{Value, json};
 
 use crate::test_hooks::pause_at_hook;
-use crate::util::{has_git_segment, is_safe_relative, now_ms, oid_ext, store_owns_oid};
+use crate::util::{has_git_segment, is_safe_relative, now_ms, oid_ext, stat_at, store_owns_oid};
 use crate::{FileIdentity, StoreObjectTransaction, TREE_MAP_CACHE_SIZE, write_blob};
 
-use super::binding::{BoundSourceRepository, CaptureRoot, preload_cached_blobs};
+use super::binding::{AnchoredPath, BoundSourceRepository, CaptureRoot, preload_cached_blobs};
 use super::hash::hash_path;
 use super::ops_capture::stat_cached_entry;
 use super::refs::{commit_tree, fail_before_state_ref, update_state_ref};
@@ -162,7 +163,7 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
         flat.remove(path);
     }
     let index_write = source.index_write_time()?;
-    let mut accepted: Vec<(String, u32, Oid)> = Vec::new();
+    let mut accepted: Vec<(AnchoredPath, u32, Oid)> = Vec::new();
     for (path, mode, oid) in index_blobs {
         // Like the full walk, a domain path absent from disk is not captured.
         let Some(anchored) = capture_fs.resolve_cached(&path, &mut dir_cache)? else {
@@ -176,7 +177,7 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
         match stat_cached_entry(anchored.identity, entry, max_file_bytes, index_write) {
             Some((cached_mode, cached_oid)) if cached_mode == mode && cached_oid == oid => {
                 if parent_map.get(&path) != Some(&(mode, oid)) {
-                    accepted.push((path, mode, oid));
+                    accepted.push((anchored, mode, oid));
                 }
             }
             _ => hashes.push(path),
@@ -192,21 +193,41 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
             preload_oids.insert(oid);
         }
     }
-    let cached_blobs = preload_cached_blobs(source, capture_fs, &preload_oids, store)?;
+    let cached_blobs = preload_cached_blobs(
+        source,
+        capture_fs,
+        &preload_oids,
+        store,
+        max_file_bytes,
+        max_new_blob_bytes,
+    )?;
     source.verify(capture_fs)?;
 
     let mut object_transaction = StoreObjectTransaction::new(store_dir, req);
     let mut new_blob_bytes = 0u64;
     let mut fresh: HashMap<String, CacheEntry> = HashMap::new();
     let recorded_at = now_pair();
-    for (path, mode, oid) in accepted {
+    for (anchored, mode, oid) in accepted {
+        let path = anchored.rel_path.clone();
         if owned_oids.contains(&oid) {
-            git_blob_size_bounded(
+            let owned_len = git_blob_size_bounded(
                 store,
                 oid,
                 max_file_bytes,
                 &format!("cached store blob {path}"),
             )?;
+            if owned_len != anchored.identity.len {
+                return Err(format!(
+                    "cached store blob {path} size mismatch against live file identity"
+                ));
+            }
+            let current = stat_at(anchored.parent.as_raw_fd(), &anchored.leaf)
+                .map_err(|e| format!("stat cached file {path} failed: {e}"))?;
+            if current != anchored.identity {
+                return Err(format!(
+                    "file {path} changed concurrently during cached capture"
+                ));
+            }
             flat.insert(path, (mode, oid));
             continue;
         }
@@ -218,6 +239,18 @@ pub(crate) fn try_parent_status_delta(input: ParentDelta<'_>) -> Result<Value, S
         if cached_len > max_file_bytes {
             return Err(format!(
                 "cached source blob {oid} exceeds the {max_file_bytes} file byte budget"
+            ));
+        }
+        if cached_len != anchored.identity.len {
+            return Err(format!(
+                "cached source blob {path} size mismatch against live file identity"
+            ));
+        }
+        let current = stat_at(anchored.parent.as_raw_fd(), &anchored.leaf)
+            .map_err(|e| format!("stat cached file {path} failed: {e}"))?;
+        if current != anchored.identity {
+            return Err(format!(
+                "file {path} changed concurrently during cached capture"
             ));
         }
         let (owned_oid, new_bytes) = write_blob(

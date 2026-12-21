@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::now_ms;
 use selt_shared::subagent_wire::{
     MAX_SUBAGENT_TOUCHED, SUBAGENT_RESULT_PREFIX, SubagentClaimSet, SubagentOutcome,
     SubagentResultFile, SubagentTaskFile, commit_subagent_admission, is_valid_run_id,
@@ -24,13 +25,6 @@ pub const SUBAGENT_MAX_ATTEMPTS: usize = 3;
 pub const SUBAGENT_STDOUT_CAP_BYTES: usize = 256 * 1024;
 pub const SUBAGENT_STDERR_CAP_BYTES: usize = 8 * 1024;
 const MAX_SETTLED_RUNS: usize = 256;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 #[derive(Debug, Clone)]
 pub struct SubagentHostConfig {
@@ -391,7 +385,7 @@ impl SubagentHost {
             subagent_settling_file_name(parent_tid, run_id).as_deref(),
         );
         if let Some(pid) = pid_opt {
-            crate::terminal::kill_process_group(pid, true);
+            let _ = selt_shared::kill_process_group(pid, true);
         }
         true
     }
@@ -668,7 +662,7 @@ fn run_supervised_child(
             .map(|e| spawn_tail_reader(e, SUBAGENT_STDERR_CAP_BYTES));
 
         if killed_before_publish {
-            crate::terminal::kill_process_group(child_id, true);
+            let _ = selt_shared::kill_process_group(child_id, true);
             let _ = child.kill();
         }
         // Block directly in `wait()` instead of 50 Hz `try_wait()` polling;
@@ -680,7 +674,7 @@ fn run_supervised_child(
         if killed.load(Ordering::Acquire) {
             // Reap any surviving grandchildren in the child's process group so
             // inherited stdout/stderr pipes close immediately before joining readers.
-            crate::terminal::kill_process_group(child_id, true);
+            let _ = selt_shared::kill_process_group(child_id, true);
         }
         let stdout = h_out.and_then(|h| h.join().ok()).unwrap_or_default();
         let stderr = h_err.and_then(|h| h.join().ok()).unwrap_or_default();

@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{Ordering, compiler_fence};
 
 use base64::Engine as _;
 use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::zeroize_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -37,16 +37,6 @@ pub struct SecretMeta {
     pub created_at_ms: u64,
 }
 
-fn volatile_zero_bytes(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        // SAFETY: `b` points to an initialized, aligned, uniquely owned byte in `bytes`.
-        unsafe {
-            core::ptr::write_volatile(b, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
 struct SecretEntry {
     meta: SecretMeta,
     value: String,
@@ -55,7 +45,7 @@ struct SecretEntry {
 impl Drop for SecretEntry {
     fn drop(&mut self) {
         let mut bytes = std::mem::take(&mut self.value).into_bytes();
-        volatile_zero_bytes(&mut bytes);
+        zeroize_bytes(&mut bytes);
     }
 }
 
@@ -69,7 +59,7 @@ impl Drop for SecretRedactorInner {
     fn drop(&mut self) {
         for (needle, _) in &mut self.pairs {
             let mut bytes = std::mem::take(needle).into_bytes();
-            volatile_zero_bytes(&mut bytes);
+            zeroize_bytes(&mut bytes);
         }
     }
 }
@@ -142,7 +132,7 @@ impl Drop for SecretVault {
     fn drop(&mut self) {
         for tombstone in &mut self.redaction_tombstones {
             let mut bytes = std::mem::take(tombstone).into_bytes();
-            volatile_zero_bytes(&mut bytes);
+            zeroize_bytes(&mut bytes);
         }
     }
 }
@@ -318,7 +308,7 @@ impl SecretVault {
         if !self.redaction_tombstones.iter().any(|t| t == raw) {
             while self.redaction_tombstones.len() >= MAX_REDACTION_TOMBSTONES {
                 let mut evicted = self.redaction_tombstones.remove(0).into_bytes();
-                volatile_zero_bytes(&mut evicted);
+                zeroize_bytes(&mut evicted);
             }
             self.redaction_tombstones.push(raw.to_string());
         }
@@ -350,7 +340,7 @@ impl SecretVault {
         pairs.dedup_by(|a, b| {
             if a.0 == b.0 {
                 let mut bytes = std::mem::take(&mut a.0).into_bytes();
-                volatile_zero_bytes(&mut bytes);
+                zeroize_bytes(&mut bytes);
                 true
             } else {
                 false

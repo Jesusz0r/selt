@@ -11,9 +11,10 @@ use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::{is_pid_alive, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -402,29 +403,6 @@ fn remove_session_descriptor_bound(sessions_root: &Path, entry: &SessionEntryMet
     }
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(p) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        if p <= 0 {
-            return false;
-        }
-        // SAFETY: `libc::kill(pid, 0)` performs a liveness check without sending a signal.
-        let rc = unsafe { libc::kill(p, 0) };
-        if rc == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
 fn sanitize_session_id(raw: &str) -> Result<String, String> {
     let clean = raw.trim();
     if clean.is_empty()
@@ -436,13 +414,6 @@ fn sanitize_session_id(raw: &str) -> Result<String, String> {
         return Err("invalid session id".to_string());
     }
     Ok(clean.to_string())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn dir_stats(path: &Path) -> (u64, u64, bool) {

@@ -337,7 +337,14 @@ pub(crate) fn op_capture(req: &Value) -> Result<Value, String> {
     } else {
         preload_oids = cached_oids;
     }
-    let cached_blobs = preload_cached_blobs(&source, &capture_fs, &preload_oids, &store)?;
+    let cached_blobs = preload_cached_blobs(
+        &source,
+        &capture_fs,
+        &preload_oids,
+        &store,
+        max_file_bytes,
+        max_new_blob_bytes,
+    )?;
     source.verify(&capture_fs)?;
 
     // No source Git operation occurs after this point.  Delay transaction

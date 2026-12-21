@@ -37,7 +37,7 @@ use crate::providers::{ProviderId, provider_definition, provider_protocol};
 use crate::reclaim::{ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
 use crate::session::{
     MessageRole, ReplayContent, ReplayMessage, SessionBundle, SessionRevisionKind,
-    StoredSessionRecord,
+    StoredSessionRecord, apply_revision_in_memory,
 };
 use crate::tui::state::{TranscriptEntry, TuiApp};
 
@@ -173,7 +173,7 @@ pub fn persist_route_settings(
     model: &str,
     effort: EffortLevel,
 ) -> Result<(), String> {
-    let last_seq = bundle.replay(None).map(|r| r.last_seq).unwrap_or(0);
+    let last_seq = bundle.last_storage_seq()?;
     let model_ref = provider.map(|p| format!("{}/{model}", p.as_str()));
     bundle.append_record(&StoredSessionRecord::Settings {
         storage_seq: last_seq + 1,
@@ -184,7 +184,7 @@ pub fn persist_route_settings(
 
 /// Ensure the session bundle records the active `provider/model` and `effort`.
 ///
-/// Idempotent: skips appending when the replayed session already matches both
+/// Idempotent: skips appending when the persisted session already matches both
 /// values, or when no provider is configured.
 pub fn ensure_route_settings_persisted(
     bundle: &SessionBundle,
@@ -196,14 +196,14 @@ pub fn ensure_route_settings_persisted(
         return Ok(());
     };
     let expected_model_ref = format!("{}/{model}", provider.as_str());
-    let replayed = bundle.replay(None).unwrap_or_default();
-    if replayed.model.as_deref() == Some(expected_model_ref.as_str())
-        && replayed.effort.as_deref() == Some(effort.as_str())
+    let (last_seq, current_model, current_effort) = bundle.last_route_settings()?;
+    if current_model.as_deref() == Some(expected_model_ref.as_str())
+        && current_effort.as_deref() == Some(effort.as_str())
     {
         return Ok(());
     }
     bundle.append_record(&StoredSessionRecord::Settings {
-        storage_seq: replayed.last_seq + 1,
+        storage_seq: last_seq + 1,
         effort: effort.as_str().to_string(),
         model: Some(expected_model_ref),
     })
@@ -575,7 +575,7 @@ pub fn apply_resume_session(app: &mut TuiApp, bundle: &SessionBundle, stamp_ms: 
 }
 
 pub fn run_compact_session(app: &mut TuiApp, bundle: &SessionBundle) {
-    let replayed = match bundle.replay(None) {
+    let mut replayed = match bundle.replay(None) {
         Ok(r) => r,
         Err(e) => {
             app.push_system(format!("(compact failed: {e})"), true);
@@ -600,14 +600,19 @@ pub fn run_compact_session(app: &mut TuiApp, bundle: &SessionBundle) {
     if !picks.is_empty() {
         reclaimed = picks.len();
         let receipt = build_reclaim_receipt(format!("compact-{next_seq}"), &picks);
+        let revision = SessionRevisionKind::Prune {
+            revision_id: receipt.revision_id,
+            targets: receipt.targets,
+        };
         if let Err(e) = bundle.append_record(&StoredSessionRecord::Revision {
             storage_seq: next_seq,
-            revision: SessionRevisionKind::Prune {
-                revision_id: receipt.revision_id,
-                targets: receipt.targets,
-            },
+            revision: revision.clone(),
         }) {
             app.push_system(format!("(storage failed: {e})"), true);
+            return;
+        }
+        if let Err(e) = apply_revision_in_memory(&mut replayed.messages, next_seq, &revision) {
+            app.push_system(format!("(compact failed: {e})"), true);
             return;
         }
         next_seq += 1;
@@ -620,34 +625,46 @@ pub fn run_compact_session(app: &mut TuiApp, bundle: &SessionBundle) {
         app.estimated_context_tokens,
         true,
     ) {
-        let summary = format!(
-            "Compacted {} earlier messages (~{} tokens).",
-            plan.evict_count, plan.estimated_evicted_tokens
-        );
+        let serialized =
+            crate::compaction::serialize_for_summary(&replayed.messages[..plan.evict_count], 2_000);
+        let summary = if serialized.is_empty() {
+            format!(
+                "Compacted {} earlier messages (~{} tokens).",
+                plan.evict_count, plan.estimated_evicted_tokens
+            )
+        } else {
+            format!(
+                "Compacted {} earlier messages (~{} tokens).\n{serialized}",
+                plan.evict_count, plan.estimated_evicted_tokens
+            )
+        };
         let mut msg = build_handoff_message(&summary, &plan.inventory, next_seq);
         if let ReplayContent::Text(ref body) = msg.content {
             msg.tokens = Some(estimate_tokens(body));
         }
+        let revision = SessionRevisionKind::Summarize {
+            evicted: plan.evict_count,
+            message: msg,
+        };
         if let Err(e) = bundle.append_record(&StoredSessionRecord::Revision {
             storage_seq: next_seq,
-            revision: SessionRevisionKind::Summarize {
-                evicted: plan.evict_count,
-                message: msg,
-            },
+            revision: revision.clone(),
         }) {
             app.push_system(format!("(storage failed: {e})"), true);
+            return;
+        }
+        if let Err(e) = apply_revision_in_memory(&mut replayed.messages, next_seq, &revision) {
+            app.push_system(format!("(compact failed: {e})"), true);
             return;
         }
         summarized = true;
     }
 
-    if let Ok(updated) = bundle.replay(None) {
-        app.estimated_context_tokens = updated
-            .messages
-            .iter()
-            .map(estimate_message_tokens)
-            .sum::<u64>();
-    }
+    app.estimated_context_tokens = replayed
+        .messages
+        .iter()
+        .map(estimate_message_tokens)
+        .sum::<u64>();
     crate::tools::fs_tools::clear_injected_path_rules(None, Some(&app.cwd));
 
     let mut note = "(compacted".to_string();
@@ -851,7 +868,7 @@ pub fn persist_bang_to_session(
     command: &str,
     output: &str,
 ) -> Result<(), String> {
-    let last_seq = bundle.replay(None).map(|r| r.last_seq).unwrap_or(0);
+    let last_seq = bundle.last_storage_seq()?;
     let seq = last_seq + 1;
     let body = bang_command_context(command, output);
     bundle.append_record(&StoredSessionRecord::Message {

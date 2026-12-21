@@ -460,6 +460,17 @@ mod unix_mmap {
             copy_rgba_rects(dst, src, width, height, rects);
             Ok(())
         }
+
+        /// Writes directly into the mapped SHM buffer without an intermediate frame copy.
+        pub fn write_in_place<F: FnOnce(&mut [u8])>(
+            &mut self,
+            needed: usize,
+            f: F,
+        ) -> io::Result<()> {
+            let dst = self.ensure_capacity(needed)?;
+            f(dst);
+            Ok(())
+        }
     }
 
     impl Drop for MappedFrameWriter {
@@ -680,6 +691,17 @@ mod fallback_io {
                 .saturating_mul(4);
             self.buf.resize(total, 0);
             copy_rgba_rects(&mut self.buf, src, width, height, rects);
+            std::fs::write(&self.path, &self.buf)
+        }
+
+        /// Writes directly into the staging buffer and flushes to disk without an extra frame copy.
+        pub fn write_in_place<F: FnOnce(&mut [u8])>(
+            &mut self,
+            needed: usize,
+            f: F,
+        ) -> io::Result<()> {
+            self.buf.resize(needed, 0);
+            f(&mut self.buf);
             std::fs::write(&self.path, &self.buf)
         }
     }

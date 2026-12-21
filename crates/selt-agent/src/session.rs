@@ -627,6 +627,46 @@ impl SessionBundle {
         Ok(0)
     }
 
+    /// Fast read of the latest `(last_storage_seq, model, effort)` persisted on disk
+    /// without replaying every message record into memory.
+    pub fn last_route_settings(&self) -> Result<(u64, Option<String>, Option<String>), String> {
+        let mut last_seq = self.last_storage_seq()?;
+        let mut model: Option<String> = None;
+        let mut effort: Option<String> = None;
+        let segments = self.list_segments()?;
+        for seg in segments.iter().rev() {
+            let file = File::open(seg)
+                .map_err(|e| format!("failed to open segment {}: {e}", seg.display()))?;
+            let mut buf = Vec::new();
+            std::io::BufReader::new(file)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed to read segment {}: {e}", seg.display()))?;
+            let text = String::from_utf8_lossy(&buf);
+            for line in text.lines().rev() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !trimmed.contains("\"settings\"") {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if val.get("type").and_then(Value::as_str) != Some("settings") {
+                    continue;
+                }
+                if let Some(seq) = val.get("storageSeq").and_then(Value::as_u64) {
+                    last_seq = last_seq.max(seq);
+                }
+                model = val.get("model").and_then(Value::as_str).map(String::from);
+                effort = val.get("effort").and_then(Value::as_str).map(String::from);
+                return Ok((last_seq, model, effort));
+            }
+        }
+        Ok((last_seq, model, effort))
+    }
+
     pub fn replay(&self, through_seq: Option<u64>) -> Result<ReplayedSession, String> {
         let mut messages: Vec<ReplayMessage> = Vec::new();
         let mut seen_revisions: BTreeSet<String> = BTreeSet::new();
@@ -1321,6 +1361,46 @@ mod tests {
             })
             .expect_err("oversized base64 blob must be rejected");
         assert!(err.contains("exceeds session blob limit"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_route_settings_reads_latest_settings_and_tail_seq() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-session-route-settings-{}-{}",
+            std::process::id(),
+            selt_shared::now_ms()
+        ));
+        let bundle = SessionBundle::new(&dir);
+        assert_eq!(bundle.last_route_settings().unwrap(), (0, None, None));
+
+        bundle
+            .append_record(&StoredSessionRecord::Settings {
+                storage_seq: 1,
+                effort: "medium".to_string(),
+                model: Some("anthropic/claude-sonnet-4".to_string()),
+            })
+            .unwrap();
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: 2,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Text("hello".to_string()),
+                    sseq: 2,
+                    tokens: Some(2),
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            bundle.last_route_settings().unwrap(),
+            (
+                2,
+                Some("anthropic/claude-sonnet-4".to_string()),
+                Some("medium".to_string())
+            )
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

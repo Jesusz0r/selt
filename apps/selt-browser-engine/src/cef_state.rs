@@ -820,48 +820,22 @@ impl SharedState {
                 && slot_dirty_px.saturating_mul(100)
                     < total_px.saturating_mul(PARTIAL_EVENT_AREA_PCT);
             let res = if let Some((dst_x0, dst_y0, prect)) = popup_geom {
-                if sess.composite_rgba.len() != sess.latest_rgba.len() {
-                    sess.composite_rgba.resize(sess.latest_rgba.len(), 0);
-                }
-                if write_slot_partial {
-                    copy_rgba_rects(
-                        &mut sess.composite_rgba,
-                        &sess.latest_rgba,
-                        w,
-                        h,
-                        &sess.slot_dirty_rects[slot],
-                    );
-                    overlay_popup_rgba(
-                        &mut sess.composite_rgba,
-                        w,
-                        &sess.popup_rgba,
-                        sess.popup_w,
-                        dst_x0,
-                        dst_y0,
-                        prect,
-                    );
-                    sess.mapped_slots[slot].as_mut().unwrap().write_rects(
-                        w,
-                        h,
-                        &sess.composite_rgba,
-                        &sess.slot_dirty_rects[slot],
-                    )
-                } else {
-                    sess.composite_rgba.copy_from_slice(&sess.latest_rgba);
-                    overlay_popup_rgba(
-                        &mut sess.composite_rgba,
-                        w,
-                        &sess.popup_rgba,
-                        sess.popup_w,
-                        dst_x0,
-                        dst_y0,
-                        prect,
-                    );
-                    sess.mapped_slots[slot]
-                        .as_mut()
-                        .unwrap()
-                        .write_full(&sess.composite_rgba)
-                }
+                let needed = sess.latest_rgba.len();
+                let latest = &sess.latest_rgba;
+                let popup = &sess.popup_rgba;
+                let popup_w = sess.popup_w;
+                let slot_rects = &sess.slot_dirty_rects[slot];
+                sess.mapped_slots[slot]
+                    .as_mut()
+                    .unwrap()
+                    .write_in_place(needed, |dst| {
+                        if write_slot_partial {
+                            copy_rgba_rects(dst, latest, w, h, slot_rects);
+                        } else {
+                            dst.copy_from_slice(latest);
+                        }
+                        overlay_popup_rgba(dst, w, popup, popup_w, dst_x0, dst_y0, prect);
+                    })
             } else if write_slot_partial {
                 sess.mapped_slots[slot].as_mut().unwrap().write_rects(
                     w,

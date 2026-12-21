@@ -8,13 +8,13 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+use selt_shared::now_ms;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -647,8 +647,7 @@ fn run_verify_blocking(
     for (k, v) in crate::terminal::sanitize_child_env(&[]) {
         builder.env(k, v);
     }
-    #[cfg(unix)]
-    builder.process_group(0);
+    crate::process_cleanup::set_process_group(&mut builder);
 
     let mut child = match builder.spawn() {
         Ok(c) => c,
@@ -679,12 +678,12 @@ fn run_verify_blocking(
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
-            terminate_process_group(&mut child);
+            crate::process_cleanup::kill_group_and_reap(&mut child);
             break None;
         }
         if started.elapsed() >= timeout {
             timed_out = true;
-            terminate_process_group(&mut child);
+            crate::process_cleanup::kill_group_and_reap(&mut child);
             break None;
         }
         match child.try_wait() {
@@ -758,30 +757,6 @@ fn read_tail_bounded<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Vec<u
         }
     }
     ring.into_iter().collect()
-}
-
-fn terminate_process_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        if let Ok(pid) = libc::pid_t::try_from(child.id())
-            && pid > 0
-        {
-            // SAFETY: `libc::kill` with negative pid signals the child's process group
-            // created via `CommandExt::process_group(0)`.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

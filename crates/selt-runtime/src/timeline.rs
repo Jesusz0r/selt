@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use selt_shared::durable_write::durable_atomic_write;
 use selt_shared::review_hunk::{
     HunkDirection, ReviewHunkSpec, ReviewHunkView, apply_hunk_replacement, compute_review_hunks,
 };
+use selt_shared::{now_ms, reject_symlinks_under_root};
 use sha2::{Digest, Sha256};
 
 use crate::sidecar::{SidecarEvent, SidecarEventKind};
@@ -1064,7 +1064,7 @@ impl TimelineReviewStore {
         hunk: &ReviewHunkSpec,
     ) -> Result<HunkRevertOutcome, String> {
         let validated = validate_rel_path(rel_path).map_err(|e| e.to_string())?;
-        reject_symlinks_under(project_root, &validated)?;
+        reject_symlinks_under_root(project_root, &validated)?;
         let full = project_root.join(&validated);
         let rv = self
             .review_scopes
@@ -1279,7 +1279,7 @@ impl TimelineReviewStore {
             .snapshot_content
             .ok_or_else(|| format!("Timeline #{seq} has no file snapshot to restore"))?;
         let validated = validate_rel_path(&rel_path).map_err(|e| e.to_string())?;
-        reject_symlinks_under(project_root, &validated)?;
+        reject_symlinks_under_root(project_root, &validated)?;
         self.capture_baseline_if_missing(terminal_id, project_root, &rel_path);
         let full = project_root.join(&validated);
         if let Some(parent) = full.parent() {
@@ -1309,7 +1309,7 @@ impl TimelineReviewStore {
         expected_disk_sha: Option<&str>,
     ) -> Result<FileRevertOutcome, String> {
         let validated = validate_rel_path(rel_path).map_err(|e| e.to_string())?;
-        reject_symlinks_under(project_root, &validated)?;
+        reject_symlinks_under_root(project_root, &validated)?;
         let full = project_root.join(&validated);
         let (previous_disk, disk_bytes) = read_verified_file(&full)?;
         if let Some(expected) = expected_disk_sha {
@@ -1410,25 +1410,6 @@ fn normalize_project_rel(project_root: &Path, raw: &str) -> Option<String> {
     Some(s)
 }
 
-fn reject_symlinks_under(project_root: &Path, validated_rel: &Path) -> Result<(), String> {
-    let mut cur = project_root.to_path_buf();
-    for comp in validated_rel.components() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "Refusing to traverse or overwrite symlink: {}",
-                    cur.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Ok(())
-}
-
 fn read_verified_file(path: &Path) -> Result<(Option<String>, Option<Vec<u8>>), String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -1480,13 +1461,6 @@ fn read_bounded_utf8(path: &Path) -> Option<String> {
         return None;
     }
     fs::read_to_string(path).ok()
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

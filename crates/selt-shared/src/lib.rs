@@ -115,6 +115,45 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Compares two byte slices in constant time with respect to their contents.
+///
+/// Returns `false` immediately when lengths differ.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Rejects any symlink component (ancestor directory or final path) under `root`.
+///
+/// Stops at the first `NotFound` component so callers can validate creation targets.
+pub fn reject_symlinks_under_root(
+    root: &std::path::Path,
+    validated_rel: &std::path::Path,
+) -> Result<(), String> {
+    let mut cur = root.to_path_buf();
+    for comp in validated_rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing to traverse or overwrite symlink: {}",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +194,31 @@ mod tests {
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
         assert!(!is_pid_alive(u32::MAX));
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes_and_lengths() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"short"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlinks_under_root_blocks_symlink_and_allows_missing_leaf() {
+        let base =
+            std::env::temp_dir().join(format!("selt-shared-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("target");
+        std::fs::write(&target, b"ok").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(reject_symlinks_under_root(&base, std::path::Path::new("target")).is_ok());
+        assert!(reject_symlinks_under_root(&base, std::path::Path::new("missing/file.rs")).is_ok());
+        assert!(reject_symlinks_under_root(&base, std::path::Path::new("link")).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -173,32 +173,8 @@ pub(crate) fn wait_for_profile_shutdown(cache_dir: Option<&Path>) {
     }
 }
 
-/// Non-reaping child exit probe on Unix using `waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)`.
-/// Keeps the zombie alive until `kill_process_group` completes so the PID cannot be recycled first.
 #[cfg(unix)]
-fn child_has_exited_unreaped(pid: u32) -> bool {
-    let id = libc::id_t::from(pid);
-    // SAFETY: `siginfo_t` is POD; POSIX `waitid` requires zeroing so `si_pid == 0` when no child exited.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: Peeks exit status of `pid` without reaping it.
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            id,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if rc == 0 {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let si_pid = unsafe { info.si_pid() };
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let si_pid = info.si_pid;
-        si_pid != 0
-    } else {
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
-    }
-}
+use crate::process_cleanup::child_has_exited_unreaped;
 
 pub(crate) enum SidecarRecv {
     Event(BrowserEngineEvent),
