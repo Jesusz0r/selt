@@ -11,6 +11,34 @@ use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::explorer::NewEntryKind;
 use crate::palette::{PaletteItem, PaletteMode};
 
+pub(crate) struct TerminalCleanupInfo {
+    pub(crate) tid: String,
+    pub(crate) project_key: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) session_file: Option<std::path::PathBuf>,
+}
+
+impl TerminalCleanupInfo {
+    pub(crate) fn from_tab(tab: &selt_terminal::state::TerminalTab) -> Self {
+        let (session_id, session_file) = match &tab.kind {
+            selt_terminal::state::TerminalTabKind::Agent {
+                session_id,
+                session_file,
+            } => (session_id.clone(), session_file.clone()),
+            selt_terminal::state::TerminalTabKind::ExternalCli { session_id, .. } => {
+                (session_id.clone(), None)
+            }
+            selt_terminal::state::TerminalTabKind::Shell { .. } => (None, None),
+        };
+        Self {
+            tid: tab.id.clone(),
+            project_key: tab.project_key.clone(),
+            session_id,
+            session_file,
+        }
+    }
+}
+
 impl AppState {
     pub(crate) fn save_all_files(&mut self) {
         let Some(project) = self.workspace.active_project() else {
@@ -66,6 +94,7 @@ impl AppState {
         let next = !self.terminal_fullscreen;
         if next {
             self.show_terminal = true;
+            self.preview_expanded_hid_terminal = false;
             self.active_pane = ActivePane::Terminal;
             if matches!(
                 self.active_modal,
@@ -434,135 +463,160 @@ impl AppState {
         }
     }
 
+    pub(crate) fn activate_terminal_tab(&mut self, idx: usize) {
+        let clicked_id = self.terminals.tabs.get(idx).map(|t| t.id.as_str());
+        if self.terminals.tab_rename.is_open()
+            && self.terminals.tab_rename.target_tab_id.as_deref() != clicked_id
+        {
+            self.terminals.cancel_tab_rename();
+        }
+        self.terminals.activate_tab(idx);
+        self.timeline_ui.selected_seq = None;
+        self.timeline_ui.replaying = false;
+        if let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone()) {
+            self.terminals.activity.clear_failure(&tid);
+            self.clear_toasts_for_terminal(&tid);
+            self.review_ui.terminal_id = self.worldlines.is_candidate_terminal(&tid).then_some(tid);
+        } else {
+            self.review_ui.terminal_id = None;
+        }
+        self.refresh_detected_verify_command();
+        if self.right_pane == RightPane::Review {
+            self.refresh_review_hunks();
+        }
+    }
+
+    pub(crate) fn cleanup_terminal_resources(
+        &mut self,
+        info: &TerminalCleanupInfo,
+        persist_claims: bool,
+        notify_handoff_parent: bool,
+    ) -> bool {
+        let tid = &info.tid;
+        let claim_info = info.session_id.as_ref().and_then(|sid| {
+            self.session_claim_root(info.session_file.as_deref())
+                .map(|root| (root, sid.clone()))
+        });
+        if let Some((root, sid)) = claim_info {
+            selt_runtime::session_retention::SessionRetentionOwner::new(root).release_claim(&sid);
+        }
+        if let Some(srv) = &self.hook_server {
+            srv.revoke(tid);
+        }
+        let notified_parent = if notify_handoff_parent {
+            self.notify_handoff_parent_if_armed(tid, "closed")
+        } else {
+            false
+        };
+        self.plan_board_ui.expanded_session_file_ids.remove(tid);
+        self.plan_board_ui
+            .board_sessions
+            .retain(|s| s.terminal_id != *tid);
+        self.remove_session_peer_exchanges(tid);
+        self.remove_session_board_notes(&info.project_key, tid, info.session_id.as_deref());
+        self.plan_board_ui
+            .pending_approvals
+            .retain(|r| r.parent_terminal_id != *tid);
+        self.plan_board_ui
+            .pending_async_subagent_wakeups
+            .retain(|(ptid, _, _)| ptid != tid);
+        let worker_prefix = format!("{tid}:");
+        let removed_wids: Vec<String> = self
+            .plan_board_ui
+            .workers
+            .keys()
+            .filter(|wid| wid.starts_with(&worker_prefix))
+            .cloned()
+            .collect();
+        for wid in &removed_wids {
+            self.plan_board_ui.workers.remove(wid);
+        }
+        if !removed_wids.is_empty() {
+            for task in &mut self.plan_board_ui.tasks {
+                if task
+                    .worker_id
+                    .as_deref()
+                    .is_some_and(|wid| removed_wids.iter().any(|r| r == wid))
+                {
+                    task.worker_id = None;
+                    task.claimed = None;
+                    if task.state == selt_runtime::plan_board::PlanTaskState::Active {
+                        task.state = selt_runtime::plan_board::PlanTaskState::Pending;
+                    }
+                }
+            }
+        }
+        for task in &mut self.plan_board_ui.tasks {
+            if task.owner_terminal_id.as_deref() == Some(tid.as_str()) {
+                task.owner_terminal_id = None;
+                task.owner_session_id = None;
+                if task.state == selt_runtime::plan_board::PlanTaskState::Active {
+                    task.state = selt_runtime::plan_board::PlanTaskState::Pending;
+                    task.blocked_reason = None;
+                }
+            }
+            if task.reviewer_terminal_id.as_deref() == Some(tid.as_str()) {
+                task.reviewer_terminal_id = None;
+            }
+        }
+        self.plan_board_ui
+            .recent_session_sends
+            .retain(|(src, dst, _, _)| src != tid && dst != tid);
+        self.plan_board_ui.terminal_tool_outcomes.remove(tid);
+        self.plan_board_ui
+            .subagent_host
+            .kill_owner_runs(tid, "parent terminal closed");
+        let affected_claim_projects = self
+            .plan_board_ui
+            .project_claims
+            .release_all_for_terminal(tid);
+        if persist_claims {
+            for pk in affected_claim_projects {
+                self.persist_project_claims(&pk);
+            }
+        }
+        self.release_agent_lease(tid);
+        let is_worldline_tab = self.worldlines.is_candidate_terminal(tid);
+        self.timeline.remove_terminal(tid);
+        self.verify.remove_terminal(tid);
+        if self.review_ui.terminal_id.as_deref() == Some(tid.as_str()) {
+            if is_worldline_tab {
+                self.close_review_pane();
+            } else {
+                self.review_ui.terminal_id = None;
+            }
+        }
+        if let Some(inbox_dir) = self
+            .terminals
+            .events_dir()
+            .and_then(|dir| selt_shared::session_inbox::session_inbox_dir(dir, tid))
+        {
+            if self.bg_wake.is_some() {
+                let _ = std::thread::Builder::new()
+                    .name("selt-inbox-cleanup".to_string())
+                    .spawn(move || {
+                        let _ = std::fs::remove_dir_all(inbox_dir);
+                    });
+            } else {
+                let _ = std::fs::remove_dir_all(inbox_dir);
+            }
+        }
+        notified_parent
+    }
+
     pub(crate) fn close_terminal_tab_by_index(&mut self, idx: usize) {
         let closed_proj_key = self.terminals.tabs.get(idx).map(|t| t.project_key.clone());
         let was_agent_or_cli = self.terminals.tabs.get(idx).is_some_and(|t| {
             !matches!(t.kind, selt_terminal::state::TerminalTabKind::Shell { .. })
         });
-        let mut notified_parent = false;
-        if let Some(tab) = self.terminals.tabs.get(idx) {
-            let tid = tab.id.clone();
-            let closed_sid = match &tab.kind {
-                selt_terminal::state::TerminalTabKind::Agent { session_id, .. } => {
-                    session_id.clone()
-                }
-                selt_terminal::state::TerminalTabKind::ExternalCli { session_id, .. } => {
-                    session_id.clone()
-                }
-                selt_terminal::state::TerminalTabKind::Shell { .. } => None,
-            };
-            let claim_info = match &tab.kind {
-                selt_terminal::state::TerminalTabKind::Agent {
-                    session_id: Some(sid),
-                    session_file,
-                } => self
-                    .session_claim_root(session_file.as_deref())
-                    .map(|root| (root, sid.clone())),
-                _ => None,
-            };
-            if let Some((root, sid)) = claim_info {
-                selt_runtime::session_retention::SessionRetentionOwner::new(root)
-                    .release_claim(&sid);
-            }
-            if let Some(srv) = &self.hook_server {
-                srv.revoke(&tid);
-            }
-            notified_parent = self.notify_handoff_parent_if_armed(&tid, "closed");
-            self.plan_board_ui.expanded_session_file_ids.remove(&tid);
-            self.plan_board_ui
-                .board_sessions
-                .retain(|s| s.terminal_id != tid);
-            self.remove_session_peer_exchanges(&tid);
-            if let Some(ref proj_key) = closed_proj_key {
-                self.remove_session_board_notes(proj_key, &tid, closed_sid.as_deref());
-            }
-            self.plan_board_ui
-                .pending_approvals
-                .retain(|r| r.parent_terminal_id != tid);
-            self.plan_board_ui
-                .pending_async_subagent_wakeups
-                .retain(|(ptid, _, _)| ptid != &tid);
-            let worker_prefix = format!("{tid}:");
-            let removed_wids: Vec<String> = self
-                .plan_board_ui
-                .workers
-                .keys()
-                .filter(|wid| wid.starts_with(&worker_prefix))
-                .cloned()
-                .collect();
-            for wid in &removed_wids {
-                self.plan_board_ui.workers.remove(wid);
-            }
-            if !removed_wids.is_empty() {
-                for task in &mut self.plan_board_ui.tasks {
-                    if task
-                        .worker_id
-                        .as_deref()
-                        .is_some_and(|wid| removed_wids.iter().any(|r| r == wid))
-                    {
-                        task.worker_id = None;
-                        task.claimed = None;
-                        if task.state == selt_runtime::plan_board::PlanTaskState::Active {
-                            task.state = selt_runtime::plan_board::PlanTaskState::Pending;
-                        }
-                    }
-                }
-            }
-            for task in &mut self.plan_board_ui.tasks {
-                if task.owner_terminal_id.as_deref() == Some(tid.as_str()) {
-                    task.owner_terminal_id = None;
-                    task.owner_session_id = None;
-                    if task.state == selt_runtime::plan_board::PlanTaskState::Active {
-                        task.state = selt_runtime::plan_board::PlanTaskState::Pending;
-                        task.blocked_reason = None;
-                    }
-                }
-                if task.reviewer_terminal_id.as_deref() == Some(tid.as_str()) {
-                    task.reviewer_terminal_id = None;
-                }
-            }
-            self.plan_board_ui
-                .recent_session_sends
-                .retain(|(src, dst, _, _)| src != &tid && dst != &tid);
-            self.plan_board_ui.terminal_tool_outcomes.remove(&tid);
-            self.plan_board_ui
-                .subagent_host
-                .kill_owner_runs(&tid, "parent terminal closed");
-            let affected_claim_projects = self
-                .plan_board_ui
-                .project_claims
-                .release_all_for_terminal(&tid);
-            for pk in affected_claim_projects {
-                self.persist_project_claims(&pk);
-            }
-            self.release_agent_lease(&tid);
+        let notified_parent = if let Some(tab) = self.terminals.tabs.get(idx) {
+            let info = TerminalCleanupInfo::from_tab(tab);
+            let notified = self.cleanup_terminal_resources(&info, true, true);
             self.sync_terminal_review_scopes();
-            let is_worldline_tab = self.worldlines.is_candidate_terminal(&tid);
-            self.timeline.remove_terminal(&tid);
-            self.verify.remove_terminal(&tid);
-            if self.review_ui.terminal_id.as_deref() == Some(tid.as_str()) {
-                if is_worldline_tab {
-                    self.close_review_pane();
-                } else {
-                    self.review_ui.terminal_id = None;
-                }
-            }
-            if let Some(inbox_dir) = self
-                .terminals
-                .events_dir()
-                .and_then(|dir| selt_shared::session_inbox::session_inbox_dir(dir, &tid))
-            {
-                if self.bg_wake.is_some() {
-                    let _ = std::thread::Builder::new()
-                        .name("selt-inbox-cleanup".to_string())
-                        .spawn(move || {
-                            let _ = std::fs::remove_dir_all(inbox_dir);
-                        });
-                } else {
-                    let _ = std::fs::remove_dir_all(inbox_dir);
-                }
-            }
-        }
+            notified
+        } else {
+            false
+        };
         self.terminals.close_tab(idx);
         if self.right_pane == RightPane::Review {
             self.refresh_review_hunks();

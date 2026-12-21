@@ -867,3 +867,59 @@ fn explorer_context_menu_new_copy_paste_duplicate_rename_and_delete() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
 }
+
+#[test]
+fn close_project_does_not_reinsert_and_preview_expand_is_per_project() {
+    let data_dir = temp_dir("batch2-data");
+    let proj_a = temp_dir("batch2-proj-a");
+    let proj_b = temp_dir("batch2-proj-b");
+    fs::write(proj_a.join("shared.rs"), "fn a() {}\n").unwrap();
+    fs::write(proj_b.join("shared.rs"), "fn b() {}\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_a).unwrap();
+    let key_a = state.active_editor_key();
+    state.open_file("shared.rs", false);
+    state.set_right_pane(RightPane::Preview);
+    state.toggle_preview_expand();
+    assert!(!state.show_terminal);
+    assert!(state.preview_expanded_hid_terminal);
+
+    // Switching to project B restores terminal visibility instead of leaking A's expanded Preview.
+    state.open_project_dir(&proj_b).unwrap();
+    let key_b = state.active_editor_key();
+    assert!(state.show_terminal);
+    assert!(!state.preview_expanded_hid_terminal);
+    state.open_file("shared.rs", false);
+
+    // Primary editor guard ignores writes targeting a different root (e.g. a Worldline candidate).
+    state.sync_primary_editor_after_disk_write(&proj_a, "shared.rs", Some("fn clobbered() {}\n"));
+    if let selt_editor::model::EditorContent::Code { edit, .. } =
+        &state.editor.active_tab().unwrap().content
+    {
+        assert_eq!(edit.text, "fn b() {}\n");
+    } else {
+        panic!("expected code tab");
+    }
+
+    // Closing active project B must NOT re-insert it into project_editors or project_ui.
+    let idx_b = state
+        .workspace
+        .projects()
+        .iter()
+        .position(|p| p.storage_key == key_b)
+        .unwrap();
+    state.close_project_confirmed(idx_b);
+    assert!(!state.project_editors.contains_key(&key_b));
+    assert!(!state.project_ui.contains_key(&key_b));
+
+    // Switching back to A restores A's expanded Preview state cleanly.
+    assert_eq!(state.active_editor_key(), key_a);
+    assert_eq!(state.right_pane, RightPane::Preview);
+    assert!(state.preview_expanded_hid_terminal);
+    assert!(!state.show_terminal);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_a);
+    let _ = fs::remove_dir_all(&proj_b);
+}

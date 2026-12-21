@@ -786,10 +786,7 @@ impl AppState {
             }
         }
         self.sync_watcher_roots();
-        self.sync_terminal_review_scopes();
-        self.refresh_active_branch();
-        self.refresh_git_review_status();
-        self.refresh_tree();
+        self.refresh_after_project_switch();
         if let Some(project) = self.workspace.active_project() {
             let key = project.storage_key.clone();
             let root = project.root.clone();
@@ -797,8 +794,6 @@ impl AppState {
                 writer.flush_sync();
             }
             let drafts = self.drafts.load_drafts(&key);
-            self.terminals.set_active_project(key.clone());
-            self.shells.set_active_project(key);
             for (rel_path, content) in drafts {
                 if validate_rel_path(&rel_path).is_err() {
                     continue;

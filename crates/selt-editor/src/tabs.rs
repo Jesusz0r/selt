@@ -156,6 +156,7 @@ impl EditorState {
                 self.tabs[existing_idx].is_preview = false;
             }
             self.active = Some(existing_idx);
+            self.refresh_find_matches_if_open();
             return existing_idx;
         }
 
@@ -189,18 +190,21 @@ impl EditorState {
         if preview && let Some(prev_idx) = self.tabs.iter().position(|t| t.is_preview && !t.dirty) {
             self.tabs[prev_idx] = tab;
             self.active = Some(prev_idx);
+            self.refresh_find_matches_if_open();
             return prev_idx;
         }
 
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
         self.active = Some(idx);
+        self.refresh_find_matches_if_open();
         idx
     }
 
     pub fn open_image(&mut self, rel_path: &str, bytes: Vec<u8>) -> usize {
         if let Some(existing_idx) = self.tabs.iter().position(|t| t.rel_path == rel_path) {
             self.active = Some(existing_idx);
+            self.refresh_find_matches_if_open();
             return existing_idx;
         }
         let image = self.image_cache.load(bytes);
@@ -219,12 +223,14 @@ impl EditorState {
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
         self.active = Some(idx);
+        self.refresh_find_matches_if_open();
         idx
     }
 
     pub fn open_pdf(&mut self, rel_path: &str, bytes: Vec<u8>) -> usize {
         if let Some(existing_idx) = self.tabs.iter().position(|t| t.rel_path == rel_path) {
             self.active = Some(existing_idx);
+            self.refresh_find_matches_if_open();
             return existing_idx;
         }
         let id = self.alloc_id();
@@ -301,6 +307,7 @@ impl EditorState {
             let _ = tx.send(result);
             waker();
         });
+        self.refresh_find_matches_if_open();
         idx
     }
 
@@ -492,6 +499,7 @@ impl EditorState {
         for tab in &mut self.tabs {
             if tab.rel_path == rel_path
                 && let EditorContent::Code {
+                    edit,
                     saved_text,
                     show_diff,
                     diff_state,
@@ -499,11 +507,16 @@ impl EditorState {
                 } = &mut tab.content
             {
                 *saved_text = saved_content.to_string();
-                tab.dirty = false;
+                tab.dirty = edit.text != *saved_text;
                 tab.disk_conflict = false;
                 tab.is_preview = false;
                 if *show_diff {
-                    diff_state.set_files(Vec::new());
+                    if tab.dirty {
+                        let file_diff = FileDiff::from_texts(&tab.rel_path, saved_text, &edit.text);
+                        diff_state.set_files(vec![file_diff]);
+                    } else {
+                        diff_state.set_files(Vec::new());
+                    }
                 }
             }
         }
@@ -608,6 +621,7 @@ impl EditorState {
         let item = self.tabs.remove(from);
         self.tabs.insert(to, item);
         self.active = Some(to);
+        self.refresh_find_matches_if_open();
     }
 
     pub fn dirty_paths(&self) -> Vec<String> {
@@ -752,6 +766,7 @@ impl EditorState {
         } else {
             Some(self.active.unwrap_or(0).min(self.tabs.len() - 1))
         };
+        self.refresh_find_matches_if_open();
         closed
     }
 
@@ -828,6 +843,7 @@ impl EditorState {
     }
 
     pub fn step_find(&mut self, forward: bool) {
+        self.recompute_find_matches(false);
         if self.find_matches.is_empty() {
             self.find_index = None;
             return;
@@ -850,7 +866,12 @@ impl EditorState {
         let Some(&(start, end)) = self.find_matches.get(idx) else {
             return;
         };
-        if let Some(edit) = self.active_text_edit_any_mut() {
+        if let Some(edit) = self.active_text_edit_any_mut()
+            && start <= end
+            && end <= edit.text.len()
+            && edit.text.is_char_boundary(start)
+            && edit.text.is_char_boundary(end)
+        {
             edit.set_selection(start, end);
         }
     }
@@ -1241,5 +1262,51 @@ mod tests {
         // Subsequent project switches calling set_waker keep waker_attached true without wiping cache.
         st.set_waker(Arc::new(|| {}));
         assert!(st.waker_attached);
+    }
+
+    #[test]
+    fn mark_saved_preserves_dirty_when_buffer_edited_during_save() {
+        let mut st = EditorState::default();
+        st.open_text("a.rs", "v0", false);
+        *st.active_text_edit_any_mut().unwrap() = TextEdit::new("v1");
+        st.sync_dirty_after_edit();
+        assert!(st.active_tab().unwrap().dirty);
+        // Simulate an edit arriving while the save for "v1" is in flight.
+        *st.active_text_edit_any_mut().unwrap() = TextEdit::new("v2");
+        st.sync_dirty_after_edit();
+        st.mark_saved("a.rs", "v1");
+        assert!(st.active_tab().unwrap().dirty);
+        if let EditorContent::Code { saved_text, .. } = &st.active_tab().unwrap().content {
+            assert_eq!(saved_text, "v1");
+        } else {
+            panic!("expected code tab");
+        }
+        st.mark_saved("a.rs", "v2");
+        assert!(!st.active_tab().unwrap().dirty);
+    }
+
+    #[test]
+    fn find_matches_refresh_on_open_move_close_under_and_step_find() {
+        let mut st = EditorState::default();
+        st.open_text("dir/a.txt", "needle one", false);
+        st.find_input = TextEdit::new("needle");
+        st.open_find();
+        assert_eq!(st.find_matches, vec![(0, 6)]);
+
+        st.open_text("b.txt", "xx needle yy needle", false);
+        assert_eq!(st.find_matches, vec![(3, 9), (13, 19)]);
+
+        st.move_tab(1, 0);
+        assert_eq!(st.find_matches, vec![(3, 9), (13, 19)]);
+
+        st.close_paths_under("dir");
+        assert_eq!(st.active_tab().unwrap().rel_path, "b.txt");
+        assert_eq!(st.find_matches, vec![(3, 9), (13, 19)]);
+
+        // Edit active tab directly and ensure step_find recomputes safely.
+        *st.active_text_edit_any_mut().unwrap() = TextEdit::new("z needle");
+        st.sync_dirty_after_edit();
+        st.step_find(true);
+        assert_eq!(st.find_matches, vec![(2, 8)]);
     }
 }

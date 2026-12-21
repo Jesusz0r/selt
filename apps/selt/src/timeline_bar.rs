@@ -564,7 +564,8 @@ impl AppState {
     }
 
     pub(crate) fn restore_timeline_moment(&mut self, terminal_id: &str, seq: u64) {
-        let Some(root) = self.active_root() else {
+        let scope = self.timeline.scope_for_terminal(terminal_id);
+        let Some(root) = self.review_root_for_scope(&scope) else {
             return;
         };
         let prev_snapshot = self
@@ -609,8 +610,8 @@ impl AppState {
                         baseline,
                     });
                 }
-                self.editor.apply_disk_change(&rel_path, &content);
-                self.refresh_tree();
+                self.sync_primary_editor_after_disk_write(&root, &rel_path, Some(&content));
+                self.refresh_tree_if_primary_root(&root);
                 self.refresh_review_hunks();
                 self.push_success_toast(format!("Restored {rel_path} to timeline #{seq}"));
             }
@@ -644,40 +645,7 @@ impl AppState {
             }
         }
 
-        let prev_ids: std::collections::HashSet<String> = self
-            .worldlines
-            .comparisons()
-            .into_iter()
-            .map(|c| c.id.clone())
-            .collect();
-        self.fork_worldline_for_active_project_through(Some(seq));
-
-        if !moment_files.is_empty()
-            && let Some(new_cmp) = self
-                .worldlines
-                .comparisons()
-                .into_iter()
-                .find(|c| !prev_ids.contains(&c.id))
-                .cloned()
-        {
-            for cand_root in [&new_cmp.candidate_a.root, &new_cmp.candidate_b.root] {
-                for (rel, content) in &moment_files {
-                    let target = cand_root.join(rel);
-                    match content {
-                        Some(text) => {
-                            if let Some(parent) = target.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            let _ = std::fs::write(&target, text);
-                        }
-                        None => {
-                            let _ = std::fs::remove_file(&target);
-                        }
-                    }
-                }
-            }
-            let _ = self.worldlines.refresh_comparison(&new_cmp.id);
-        }
+        self.fork_worldline_for_active_project_through(Some(seq), moment_files);
     }
 
     pub(crate) fn step_timeline_selection(&mut self, delta: isize) -> bool {

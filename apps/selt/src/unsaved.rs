@@ -32,6 +32,7 @@ pub(crate) struct ProjectUiState {
     pub(crate) preview_errors_note_input: TextEdit,
     pub(crate) preview_errors_open: bool,
     pub(crate) preview_drawer_filter: TextEdit,
+    pub(crate) preview_expanded_hid_terminal: bool,
 }
 
 impl Default for ProjectUiState {
@@ -49,6 +50,7 @@ impl Default for ProjectUiState {
             preview_errors_note_input: TextEdit::new(""),
             preview_errors_open: false,
             preview_drawer_filter: TextEdit::new(""),
+            preview_expanded_hid_terminal: false,
         }
     }
 }
@@ -88,28 +90,34 @@ impl AppState {
             .unwrap_or_else(|| GENERAL_WORKSPACE_KEY.to_string())
     }
 
+    pub(crate) fn refresh_after_project_switch(&mut self) {
+        self.sync_terminal_review_scopes();
+        self.refresh_detected_verify_command();
+        if self.active_root().is_some() {
+            self.refresh_active_branch();
+            self.refresh_git_review_status();
+            self.refresh_tree();
+        } else {
+            self.active_branch = None;
+            self.cached_tree.clear();
+        }
+        self.refresh_project_permissions();
+        self.refresh_settings_memories();
+        self.plan_board_ui.source_file = None;
+        self.plan_board_ui.tasks.clear();
+        crate::terminal_chooser::sync_terminals_for_active_project(self);
+        self.refresh_review_hunks();
+        if self.right_pane == RightPane::PlanBoard {
+            self.refresh_plan_board();
+        }
+    }
+
     /// Swap `self.editor` and per-project Files/Preview UI state with the newly active project
     /// so tabs, explorer filter/folders, and web previews never leak across projects.
     pub(crate) fn select_project_index(&mut self, idx: usize) {
         if self.workspace.set_active(idx) {
             self.swap_editor_for_active_project();
-            self.refresh_detected_verify_command();
-            self.sync_terminal_review_scopes();
-            self.refresh_active_branch();
-            self.refresh_git_review_status();
-            self.refresh_review_hunks();
-            self.refresh_tree();
-            self.refresh_project_permissions();
-            self.refresh_settings_memories();
-            crate::terminal_chooser::sync_terminals_for_active_project(self);
-            self.plan_board_ui.source_file = None;
-            self.plan_board_ui.tasks.clear();
-            if self.right_pane == RightPane::Review {
-                self.refresh_review_hunks();
-            }
-            if self.right_pane == RightPane::PlanBoard {
-                self.refresh_plan_board();
-            }
+            self.refresh_after_project_switch();
             self.persist_preferences_if_healthy();
         }
     }
@@ -118,11 +126,7 @@ impl AppState {
         self.workspace.clear_active();
         self.swap_editor_for_active_project();
         self.show_explorer = false;
-        self.active_branch = None;
-        self.cached_tree.clear();
-        self.plan_board_ui.source_file = None;
-        self.plan_board_ui.tasks.clear();
-        crate::terminal_chooser::sync_terminals_for_active_project(self);
+        self.refresh_after_project_switch();
         self.persist_preferences_if_healthy();
     }
 
@@ -256,23 +260,38 @@ impl AppState {
     }
 
     pub(crate) fn swap_editor_for_active_project(&mut self) {
+        self.swap_editor_for_active_project_discarding(None);
+    }
+
+    pub(crate) fn swap_editor_for_active_project_discarding(&mut self, discard_key: Option<&str>) {
         let next_key = self.active_editor_key();
         self.ensure_board_notes_loaded_for_project(&next_key);
         if self.editor_project_key == next_key {
             self.set_preview_active_project(next_key);
             return;
         }
+        if let Some(dk) = discard_key {
+            self.project_editors.remove(dk);
+            self.project_ui.remove(dk);
+        }
         let prev_key = std::mem::replace(&mut self.editor_project_key, next_key.clone());
+        let discard_prev = discard_key == Some(prev_key.as_str());
         let mut next_editor = self.project_editors.remove(&next_key).unwrap_or_default();
         if let Some(wake) = self.bg_wake.clone() {
             next_editor.set_waker(wake);
         }
         let prev_editor = std::mem::replace(&mut self.editor, next_editor);
-        self.project_editors.insert(prev_key.clone(), prev_editor);
+        if !discard_prev {
+            self.project_editors.insert(prev_key.clone(), prev_editor);
+        }
         let _ = self.editor.poll_background();
 
         let next_ui = self.project_ui.remove(&next_key).unwrap_or_default();
         self.schedules_ui.blur_inputs();
+        let prev_hid_terminal = std::mem::replace(
+            &mut self.preview_expanded_hid_terminal,
+            next_ui.preview_expanded_hid_terminal,
+        );
         let prev_ui = ProjectUiState {
             show_explorer: std::mem::replace(&mut self.show_explorer, next_ui.show_explorer),
             right_pane: std::mem::replace(&mut self.right_pane, next_ui.right_pane),
@@ -307,8 +326,19 @@ impl AppState {
                 &mut self.preview_drawer_filter,
                 next_ui.preview_drawer_filter,
             ),
+            preview_expanded_hid_terminal: prev_hid_terminal,
         };
-        self.project_ui.insert(prev_key, prev_ui);
+        if !discard_prev {
+            self.project_ui.insert(prev_key, prev_ui);
+        }
+        if prev_hid_terminal {
+            self.show_terminal = true;
+        }
+        if self.preview_expanded_hid_terminal && self.right_pane == RightPane::Preview {
+            self.show_terminal = false;
+        } else {
+            self.preview_expanded_hid_terminal = false;
+        }
         self.review_ui.terminal_id = None;
         self.review_ui.active_path = None;
         self.review_ui.snapshot_view = None;
@@ -830,18 +860,49 @@ impl AppState {
     }
 
     pub(crate) fn close_project_confirmed(&mut self, idx: usize) {
+        let closed_key = self
+            .workspace
+            .projects()
+            .get(idx)
+            .map(|p| p.storage_key.clone());
         if let Some(proj) = self.workspace.projects().get(idx).cloned() {
             let key = proj.storage_key.clone();
             for rel in self.dirty_paths_for_project_key(&key) {
                 self.clear_draft_ordered(&key, &rel);
             }
-            let closed_tids: HashSet<String> = self
+            let closed_terminals: Vec<crate::commands::TerminalCleanupInfo> = self
                 .terminals
                 .tabs
                 .iter()
                 .filter(|t| t.project_key == key)
-                .map(|t| t.id.clone())
+                .map(crate::commands::TerminalCleanupInfo::from_tab)
                 .collect();
+            for info in &closed_terminals {
+                self.cleanup_terminal_resources(info, false, false);
+            }
+            let lsp_closed_docs: Vec<(String, String)> = {
+                let editor_ref = if self.editor_project_key == key {
+                    Some(&self.editor)
+                } else {
+                    self.project_editors.get(&key)
+                };
+                editor_ref
+                    .map(|ed| {
+                        ed.tabs
+                            .iter()
+                            .filter_map(|t| match &t.content {
+                                EditorContent::Code { language, .. } => {
+                                    Some((t.rel_path.clone(), language.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            for (rel, lang) in lsp_closed_docs {
+                self.lsp.did_close(&proj.root, &rel, &lang);
+            }
             self.plan_board_ui
                 .board_sessions
                 .retain(|s| s.project_key != key);
@@ -855,19 +916,6 @@ impl AppState {
             self.plan_board_ui
                 .peer_exchanges
                 .retain(|e| e.project_key != key);
-            self.plan_board_ui.workers.retain(|wid, _| {
-                !closed_tids
-                    .iter()
-                    .any(|tid| wid.starts_with(&format!("{tid}:")))
-            });
-            self.plan_board_ui
-                .recent_session_sends
-                .retain(|(src, dst, _, _)| {
-                    !closed_tids.contains(src) && !closed_tids.contains(dst)
-                });
-            self.plan_board_ui
-                .terminal_tool_outcomes
-                .retain(|tid, _| !closed_tids.contains(tid));
             self.plan_board_ui.project_claims.release_project(&key);
             self.remove_project_claims_snapshot(&key);
             self.terminals.close_project_tabs(&key);
@@ -903,6 +951,7 @@ impl AppState {
                 self.editor = EditorState::default();
                 self.show_explorer = false;
                 self.right_pane = RightPane::None;
+                self.preview_expanded_hid_terminal = false;
                 self.schedules_ui.blur_inputs();
                 self.expanded_dirs.clear();
                 self.explorer_scroll_y = 0.0;
@@ -921,16 +970,9 @@ impl AppState {
                 .retain(|_, w| w.storage_key != key);
         }
         self.workspace.close_project(idx);
-        self.swap_editor_for_active_project();
+        self.swap_editor_for_active_project_discarding(closed_key.as_deref());
         self.sync_watcher_roots();
-        self.sync_terminal_review_scopes();
-        self.refresh_active_branch();
-        self.refresh_git_review_status();
-        self.refresh_review_hunks();
-        self.refresh_tree();
-        self.refresh_project_permissions();
-        self.refresh_settings_memories();
-        crate::terminal_chooser::sync_terminals_for_active_project(self);
+        self.refresh_after_project_switch();
         self.persist_preferences_if_healthy();
     }
 }

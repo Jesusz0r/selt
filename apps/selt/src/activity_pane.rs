@@ -76,13 +76,9 @@ impl AppState {
                 .revert_file_checked_in_scope(&scope, &root, &rel, None)
             {
                 Ok(_) => {
-                    if let Ok(disk_now) =
-                        selt_runtime::workspace::WorkspaceManager::read_text_file(&root, &rel)
-                    {
-                        self.editor.apply_disk_change(&rel, &disk_now);
-                    } else {
-                        self.apply_editor_disk_deleted(&rel);
-                    }
+                    let disk_now =
+                        selt_runtime::workspace::WorkspaceManager::read_text_file(&root, &rel).ok();
+                    self.sync_primary_editor_after_disk_write(&root, &rel, disk_now.as_deref());
                     reverted += 1;
                 }
                 Err(_) => {
@@ -97,7 +93,7 @@ impl AppState {
             .modified_files_for_scope(&scope)
             .first()
             .map(|f| f.rel_path.clone());
-        self.refresh_tree();
+        self.refresh_tree_if_primary_root(&root);
         if self
             .review_ui
             .undo_revert

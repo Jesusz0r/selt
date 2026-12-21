@@ -179,10 +179,14 @@ impl AppState {
     }
 
     pub(crate) fn fork_worldline_for_active_project(&mut self) {
-        self.fork_worldline_for_active_project_through(None);
+        self.fork_worldline_for_active_project_through(None, std::collections::BTreeMap::new());
     }
 
-    pub(crate) fn fork_worldline_for_active_project_through(&mut self, through_seq: Option<u64>) {
+    pub(crate) fn fork_worldline_for_active_project_through(
+        &mut self,
+        through_seq: Option<u64>,
+        moment_files: std::collections::BTreeMap<String, Option<String>>,
+    ) {
         if self.worldlines_ui.busy_op.is_some() {
             return;
         }
@@ -201,7 +205,17 @@ impl AppState {
             self.worldlines_ui.bg_op_rx = Some(rx);
             std::thread::spawn(move || {
                 let mut mgr = WorldlineManager::new(ddir);
-                let result = mgr.fork_comparison(&root, active_session.as_deref(), through_seq);
+                let result = mgr
+                    .fork_comparison(&root, active_session.as_deref(), through_seq)
+                    .and_then(|cmp| {
+                        if moment_files.is_empty() {
+                            return Ok(cmp);
+                        }
+                        apply_moment_files_to_comparison(&mut mgr, &cmp, &moment_files)?;
+                        mgr.comparison(&cmp.id)
+                            .cloned()
+                            .ok_or_else(|| "forked worldline missing after refresh".to_string())
+                    });
                 let _ = tx.send(WorldlineBgOutcome::Fork {
                     manager: mgr,
                     result,
@@ -210,10 +224,20 @@ impl AppState {
             });
             return;
         }
-        match self
+        let result = self
             .worldlines
             .fork_comparison(&root, active_session.as_deref(), through_seq)
-        {
+            .and_then(|cmp| {
+                if moment_files.is_empty() {
+                    return Ok(cmp);
+                }
+                apply_moment_files_to_comparison(&mut self.worldlines, &cmp, &moment_files)?;
+                self.worldlines
+                    .comparison(&cmp.id)
+                    .cloned()
+                    .ok_or_else(|| "forked worldline missing after refresh".to_string())
+            });
+        match result {
             Ok(_cmp) => {
                 self.worldlines_ui.composer_open = false;
                 self.worldlines_ui.active_tab = Some(WorldlinesTab::Pairs);
@@ -532,7 +556,7 @@ impl AppState {
                 .iter()
                 .position(|t| t.id == existing_tid && t.exited_code.is_none())
         {
-            self.terminals.activate_tab(tab_idx);
+            self.activate_terminal_tab(tab_idx);
             self.show_terminal = true;
             self.active_pane = ActivePane::Terminal;
             return;
@@ -1481,4 +1505,33 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         .child(header)
         .child(subtabs)
         .child(body)
+}
+
+fn apply_moment_files_to_comparison(
+    mgr: &mut WorldlineManager,
+    cmp: &selt_runtime::worldlines::WorldlineComparison,
+    moment_files: &std::collections::BTreeMap<String, Option<String>>,
+) -> Result<(), String> {
+    for cand_root in [&cmp.candidate_a.root, &cmp.candidate_b.root] {
+        for (rel, content) in moment_files {
+            let validated =
+                selt_runtime::workspace::validate_rel_path(rel).map_err(|e| e.to_string())?;
+            let target = cand_root.join(validated);
+            match content {
+                Some(text) => {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&target, text).map_err(|e| e.to_string())?;
+                }
+                None => match std::fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                },
+            }
+        }
+    }
+    mgr.refresh_comparison(&cmp.id)?;
+    Ok(())
 }

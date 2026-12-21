@@ -44,9 +44,19 @@ impl Default for ChecksUiState {
 }
 
 impl AppState {
+    fn verify_root_for_active_terminal(&self) -> Option<std::path::PathBuf> {
+        if let Some(tid) = self.terminals.active_tab().map(|t| t.id.as_str()) {
+            let scope = self.timeline.scope_for_terminal(tid);
+            if let Some(root) = self.review_root_for_scope(&scope) {
+                return Some(root);
+            }
+        }
+        self.active_root()
+    }
+
     pub(crate) fn refresh_detected_verify_command(&mut self) {
         self.checks_ui.detected_label = self
-            .active_root()
+            .verify_root_for_active_terminal()
             .and_then(|root| detect_test_command(&root))
             .map(|c| c.label);
     }
@@ -75,7 +85,7 @@ impl AppState {
             );
             return;
         };
-        let Some(root) = self.active_root() else {
+        let Some(root) = self.verify_root_for_active_terminal() else {
             self.push_toast(
                 crate::notifications::ToastTone::Warning,
                 "Open a project folder before running Verify",

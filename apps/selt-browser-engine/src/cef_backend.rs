@@ -150,13 +150,6 @@ wrap_cookie_visitor! {
     }
 }
 
-fn clamp_scale_for_dims(w: u32, h: u32, scale: f32) -> f32 {
-    let s = scale.clamp(1.0, 4.0);
-    let max_dim = w.max(h).max(1) as f32;
-    let limit = (MAX_FRAMEBUFFER_DIM as f32 / max_dim).max(1.0);
-    s.min(limit)
-}
-
 fn mouse_button_mapping(button: PreviewMouseButton) -> (MouseButtonType, u32) {
     match button {
         PreviewMouseButton::Left => (MouseButtonType::LEFT, EVENTFLAG_LEFT_MOUSE_BUTTON),
@@ -486,9 +479,9 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                     sess.custom_size = Some((cw, ch));
                 }
                 if let Some(sm) = scale_millis {
-                    let (ew, eh) = sess.effective_dimensions();
-                    sess.device_scale_factor = clamp_scale_for_dims(ew, eh, sm as f32 / 1000.0);
+                    sess.host_scale_factor = (sm as f32 / 1000.0).clamp(1.0, 4.0);
                 }
+                sess.recompute_device_scale();
                 if private {
                     guard
                         .private_contexts
@@ -807,19 +800,23 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
             preview_id,
             viewport,
         } => {
-            let browser = {
+            let (browser, scale_changed) = {
                 let Ok(mut s) = shared.lock() else {
                     return false;
                 };
                 if let Some(sess) = s.sessions.get_mut(&preview_id) {
                     sess.viewport = viewport;
+                    let sc = sess.recompute_device_scale();
                     sess.pending_viewport_applied = true;
-                    sess.browser.clone()
+                    (sess.browser.clone(), sc)
                 } else {
-                    None
+                    (None, false)
                 }
             };
             if let Some(host) = browser.and_then(|b| b.host()) {
+                if scale_changed {
+                    host.notify_screen_info_changed();
+                }
                 host.was_resized();
                 host.invalidate(PaintElementType::VIEW);
             }
@@ -840,18 +837,10 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                 let res = if let Some(sess) = s.sessions.get_mut(&preview_id) {
                     let prev_size = sess.custom_size;
                     sess.custom_size = Some((w, h));
-                    let next_scale =
-                        scale_millis.map(|m| clamp_scale_for_dims(w, h, m as f32 / 1000.0));
-                    let sc = if let Some(scale) = next_scale {
-                        let changed = (sess.device_scale_factor - scale).abs() > 0.01;
-                        sess.device_scale_factor = scale;
-                        changed
-                    } else {
-                        let clamped = clamp_scale_for_dims(w, h, sess.device_scale_factor);
-                        let changed = (sess.device_scale_factor - clamped).abs() > 0.01;
-                        sess.device_scale_factor = clamped;
-                        changed
-                    };
+                    if let Some(m) = scale_millis {
+                        sess.host_scale_factor = (m as f32 / 1000.0).clamp(1.0, 4.0);
+                    }
+                    let sc = sess.recompute_device_scale();
                     let size_changed =
                         prev_size != Some((w, h)) && sess.viewport == WebPreviewViewport::Desktop;
                     if sc || size_changed {

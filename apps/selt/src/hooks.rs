@@ -306,17 +306,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         }),
         on_activate_tab: Rc::new(|s, idx, tx| {
             s.active_pane = ActivePane::Terminal;
-            let clicked_id = s.terminals.tabs.get(idx).map(|t| t.id.as_str());
-            if s.terminals.tab_rename.is_open()
-                && s.terminals.tab_rename.target_tab_id.as_deref() != clicked_id
-            {
-                s.terminals.cancel_tab_rename();
-            }
-            s.terminals.activate_tab(idx);
-            if let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone()) {
-                s.terminals.activity.clear_failure(&tid);
-                s.clear_toasts_for_terminal(&tid);
-            }
+            s.activate_terminal_tab(idx);
             if !s.terminals.tab_rename.is_open() {
                 s.focus_terminal_if_visible(tx);
             }

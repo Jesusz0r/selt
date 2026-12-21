@@ -184,6 +184,7 @@ pub(crate) struct CefSessionState {
     pub(crate) inspect: bool,
     pub(crate) viewport: WebPreviewViewport,
     pub(crate) custom_size: Option<(u32, u32)>,
+    pub(crate) host_scale_factor: f32,
     pub(crate) device_scale_factor: f32,
     pub(crate) pending_url: Option<String>,
     pub(crate) requested_url: Option<String>,
@@ -288,6 +289,15 @@ fn overlay_popup_rgba(
     }
 }
 
+pub(crate) fn clamp_scale_for_dims(w: u32, h: u32, scale: f32) -> f32 {
+    let s = scale.clamp(1.0, 4.0);
+    let max_dim = w.max(h).max(1) as f32;
+    // Subtract 1px headroom before dividing (clamped >= 1.0) so float rounding never
+    // produces a 4097px framebuffer that `on_paint` would drop.
+    let limit = ((MAX_FRAMEBUFFER_DIM.saturating_sub(1)) as f32 / max_dim).max(1.0);
+    s.min(limit)
+}
+
 impl CefSessionState {
     pub(crate) fn new(project_id: String, viewport: WebPreviewViewport, private: bool) -> Self {
         Self {
@@ -298,6 +308,7 @@ impl CefSessionState {
             inspect: false,
             viewport,
             custom_size: None,
+            host_scale_factor: 1.0,
             device_scale_factor: 1.0,
             pending_url: None,
             requested_url: None,
@@ -340,6 +351,14 @@ impl CefSessionState {
             last_frame_sent: Instant::now() - FRAME_MIN_INTERVAL,
             closed: false,
         }
+    }
+
+    pub(crate) fn recompute_device_scale(&mut self) -> bool {
+        let (ew, eh) = self.effective_dimensions();
+        let next = clamp_scale_for_dims(ew, eh, self.host_scale_factor);
+        let changed = (self.device_scale_factor - next).abs() > 0.01;
+        self.device_scale_factor = next;
+        changed
     }
 
     pub(crate) fn effective_dimensions(&self) -> (u32, u32) {
@@ -1348,5 +1367,27 @@ mod tests {
 
         shared.sessions.remove(pid);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_scale_and_recompute_keep_framebuffer_within_max_dim() {
+        let mut sess = CefSessionState::new("p".into(), WebPreviewViewport::Mobile, false);
+        sess.host_scale_factor = 2.0;
+        sess.recompute_device_scale();
+        assert!((sess.device_scale_factor - 2.0).abs() < 0.01);
+
+        // Large desktop canvas clamps scale below 2.0 so ceil(dim * scale) <= MAX_FRAMEBUFFER_DIM.
+        sess.viewport = WebPreviewViewport::Desktop;
+        sess.custom_size = Some((2400, 1400));
+        let changed = sess.recompute_device_scale();
+        assert!(changed);
+        let (ew, eh) = sess.effective_dimensions();
+        assert!((ew as f32 * sess.device_scale_factor).ceil() as u32 <= MAX_FRAMEBUFFER_DIM);
+        assert!((eh as f32 * sess.device_scale_factor).ceil() as u32 <= MAX_FRAMEBUFFER_DIM);
+
+        // Shrinking back restores full host DPI.
+        sess.custom_size = Some((1200, 800));
+        assert!(sess.recompute_device_scale());
+        assert!((sess.device_scale_factor - 2.0).abs() < 0.01);
     }
 }

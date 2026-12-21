@@ -89,6 +89,7 @@ impl EditorState {
             self.tabs[existing_idx].read_only = true;
             self.tabs[existing_idx].dirty = false;
             self.active = Some(existing_idx);
+            self.refresh_find_matches_if_open();
             return existing_idx;
         }
         let language = language_for_path(language_hint).to_string();
@@ -115,6 +116,7 @@ impl EditorState {
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
         self.active = Some(idx);
+        self.refresh_find_matches_if_open();
         idx
     }
 }

@@ -107,7 +107,8 @@ impl AppState {
         }
         self.last_preview_draft = Some(draft.clone());
         self.terminals.send_paste(&draft);
-        self.terminal_fullscreen = false;
+        self.set_terminal_fullscreen(false);
+        self.preview_expanded_hid_terminal = false;
         self.show_terminal = true;
         self.active_pane = ActivePane::Terminal;
         self.close_github_modal();

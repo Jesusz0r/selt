@@ -648,7 +648,11 @@ impl WebPreviewManager {
         }
         let id_num = NEXT_PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
         let preview_id = format!("preview-{id_num}");
-        self.ensure_sidecar()?;
+        if !self.is_sidecar_running() && !self.sessions.is_empty() {
+            self.ensure_sidecar_and_recreate_sessions()?;
+        } else {
+            self.ensure_sidecar()?;
+        }
 
         let viewport = WebPreviewViewport::Desktop;
         let initial_dims = if self.canvas_span[0] >= 100.0 && self.canvas_span[1] >= 100.0 {
@@ -668,6 +672,14 @@ impl WebPreviewManager {
             height: initial_dims.map(|(_, h, _)| h),
             scale_millis: initial_dims.map(|(_, _, s)| s),
         })?;
+        if let Err(err) = self.send_cmd(&BrowserEngineCommand::Navigate {
+            preview_id: preview_id.clone(),
+            url: validated.url.clone(),
+            nav_seq: 1,
+        }) {
+            let _ = self.send_cmd(&BrowserEngineCommand::CloseSession { preview_id });
+            return Err(err);
+        }
         if let Some((w, h, scale_millis)) = initial_dims {
             self.desktop_logical_sizes
                 .insert(preview_id.clone(), (w, h));
@@ -676,14 +688,6 @@ impl WebPreviewManager {
             self.applied_scale_millis
                 .insert(preview_id.clone(), scale_millis);
             self.last_desktop_resize = Some((preview_id.clone(), w, h, scale_millis));
-        }
-        if let Err(err) = self.send_cmd(&BrowserEngineCommand::Navigate {
-            preview_id: preview_id.clone(),
-            url: validated.url.clone(),
-            nav_seq: 1,
-        }) {
-            let _ = self.send_cmd(&BrowserEngineCommand::CloseSession { preview_id });
-            return Err(err);
         }
 
         self.sessions.push(PreviewSession {

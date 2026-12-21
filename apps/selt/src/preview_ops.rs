@@ -343,7 +343,7 @@ impl AppState {
             );
             return;
         };
-        self.terminals.activate_tab(tab_idx);
+        self.activate_terminal_tab(tab_idx);
         match export.png_bytes {
             Ok(Some(png)) => {
                 if let Err(err) = crate::terminal_images::stage_preview_image(self, &tab_id, &png) {
@@ -393,7 +393,7 @@ impl AppState {
             return;
         };
         let draft = self.secret_vault.redact_str(&raw_draft);
-        self.terminals.activate_tab(tab_idx);
+        self.activate_terminal_tab(tab_idx);
         self.terminals.send_paste(&draft);
         self.last_preview_draft = Some(draft);
         self.preview_errors_note_input.replace_text("");

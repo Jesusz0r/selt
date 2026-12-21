@@ -313,6 +313,27 @@ impl AppState {
         self.hide_review_pane_if_empty();
     }
 
+    pub(crate) fn sync_primary_editor_after_disk_write(
+        &mut self,
+        root: &std::path::Path,
+        rel_path: &str,
+        disk_now: Option<&str>,
+    ) {
+        if self.active_root().as_deref() != Some(root) {
+            return;
+        }
+        match disk_now {
+            Some(text) => self.editor.apply_disk_change(rel_path, text),
+            None => self.apply_editor_disk_deleted(rel_path),
+        }
+    }
+
+    pub(crate) fn refresh_tree_if_primary_root(&mut self, root: &std::path::Path) {
+        if self.active_root().as_deref() == Some(root) {
+            self.refresh_tree();
+        }
+    }
+
     pub(crate) fn review_revert_active_file(&mut self) {
         let Some(path) = self.review_ui.active_path.clone() else {
             return;
@@ -338,12 +359,9 @@ impl AppState {
         self.leases.release(&lease);
         match res {
             Ok(outcome) => {
-                if let Ok(disk_now) = WorkspaceManager::read_text_file(&root, &path) {
-                    self.editor.apply_disk_change(&path, &disk_now);
-                } else {
-                    self.apply_editor_disk_deleted(&path);
-                }
-                self.refresh_tree();
+                let disk_now = WorkspaceManager::read_text_file(&root, &path).ok();
+                self.sync_primary_editor_after_disk_write(&root, &path, disk_now.as_deref());
+                self.refresh_tree_if_primary_root(&root);
                 let baseline = outcome.baseline;
                 self.review_ui.undo_revert =
                     outcome.previous_disk.map(|content| UndoRevertBanner {
@@ -396,8 +414,12 @@ impl AppState {
                     self.review_ui.terminal_id = Some(tid.clone());
                 }
                 self.review_ui.active_path = Some(undo.rel_path.clone());
-                self.editor.apply_disk_change(&undo.rel_path, &undo.content);
-                self.refresh_tree();
+                self.sync_primary_editor_after_disk_write(
+                    &root,
+                    &undo.rel_path,
+                    Some(&undo.content),
+                );
+                self.refresh_tree_if_primary_root(&root);
                 self.refresh_review_hunks();
             }
             Err(err) => self.push_toast(
@@ -460,12 +482,15 @@ impl AppState {
         self.leases.release(&lease);
         match res {
             Ok(out) => {
-                if out.fully_reverted && WorkspaceManager::read_text_file(&root, &path).is_err() {
-                    self.apply_editor_disk_deleted(&path);
+                let disk_now = if out.fully_reverted
+                    && WorkspaceManager::read_text_file(&root, &path).is_err()
+                {
+                    None
                 } else {
-                    self.editor.apply_disk_change(&path, &out.next_disk);
-                }
-                self.refresh_tree();
+                    Some(out.next_disk.as_str())
+                };
+                self.sync_primary_editor_after_disk_write(&root, &path, disk_now);
+                self.refresh_tree_if_primary_root(&root);
                 if out.fully_reverted {
                     self.review_ui.active_path = self
                         .timeline

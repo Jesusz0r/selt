@@ -166,7 +166,7 @@ pub(crate) fn open_popup_tab_session(
         if s.sessions.len() >= MAX_OPEN_PREVIEWS {
             unused_ctx = Some(ctx);
             None
-        } else if let Some((project_id, p_private, scale, custom_size)) = s
+        } else if let Some((project_id, p_private, host_scale, custom_size)) = s
             .sessions
             .get(parent_preview_id)
             .filter(|p| p.browser_gen == parent_browser_gen && p.private == private)
@@ -174,7 +174,7 @@ pub(crate) fn open_popup_tab_session(
                 (
                     p.project_id.clone(),
                     p.private,
-                    p.device_scale_factor,
+                    p.host_scale_factor,
                     p.custom_size,
                 )
             })
@@ -187,8 +187,9 @@ pub(crate) fn open_popup_tab_session(
             let mut sess =
                 CefSessionState::new(project_id.clone(), WebPreviewViewport::Desktop, p_private);
             sess.nav_seq = 1;
-            sess.device_scale_factor = scale;
+            sess.host_scale_factor = host_scale;
             sess.custom_size = custom_size;
+            sess.recompute_device_scale();
             sess.context = Some(ctx.clone());
             sess.pending_url = Some(url.to_string());
             sess.requested_url = Some(url.to_string());
@@ -931,7 +932,7 @@ wrap_life_span_handler! {
                     if s.sessions.len() >= MAX_OPEN_PREVIEWS {
                         return 1;
                     }
-                    let Some((project_id, private, scale, ctx, parent_is_external)) = s
+                    let Some((project_id, private, host_scale, ctx, parent_is_external)) = s
                         .sessions
                         .get(self.preview_id.as_ref())
                         .filter(|p| p.browser_gen == self.browser_gen)
@@ -939,7 +940,7 @@ wrap_life_span_handler! {
                             (
                                 p.project_id.clone(),
                                 p.private,
-                                p.device_scale_factor,
+                                p.host_scale_factor,
                                 p.context.clone(),
                                 session_is_external(p, live_frame_ext),
                             )
@@ -961,7 +962,7 @@ wrap_life_span_handler! {
                     let mut sess = CefSessionState::new(project_id.clone(), WebPreviewViewport::Desktop, private);
                     sess.nav_seq = 1;
                     sess.opener_is_external = parent_is_external;
-                    sess.device_scale_factor = scale;
+                    sess.host_scale_factor = host_scale;
                     if let Some(pf) = popup_features {
                         let pw = if pf.width_set != 0 && pf.width > 0 {
                             (pf.width as u32).clamp(320, 1920)
@@ -977,6 +978,7 @@ wrap_life_span_handler! {
                     } else {
                         sess.custom_size = Some((640, 720));
                     }
+                    sess.recompute_device_scale();
                     sess.context = ctx;
                     if valid_url != "about:blank" {
                         sess.requested_url = Some(valid_url.clone());
