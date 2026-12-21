@@ -1,0 +1,136 @@
+name: blaze-experiment
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Blaze release channel"
+        required: false
+        default: stable
+        type: choice
+        options:
+          - stable
+          - canary
+
+permissions:
+  contents: read
+
+jobs:
+  blaze-macos:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Cache Blaze store
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.blaze/store
+          key: blaze-macos-15-${{ runner.arch }}-${{ inputs.channel || 'stable' }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            blaze-macos-15-${{ runner.arch }}-${{ inputs.channel || 'stable' }}-
+
+      - name: Install Blaze
+        run: |
+          set -euo pipefail
+          CHANNEL="${{ inputs.channel || 'stable' }}"
+          curl -fsSL https://ix.dev/blaze | sh -s -- --channel "$CHANNEL" --no-completions --no-man
+          echo "$HOME/.blaze/bin" >> "$GITHUB_PATH"
+          "$HOME/.blaze/bin/blaze" --version
+          "$HOME/.blaze/bin/blaze" toolchain || true
+
+      - name: Probe workspace crates with Blaze
+        run: |
+          set -uo pipefail
+          BLAZE="$HOME/.blaze/bin/blaze"
+          CRATES=(
+            selt-shared
+            selt-browser-engine
+            selt-agent
+            selt-core
+            selt-runtime
+            selt-editor
+            selt-terminal
+            selt
+          )
+
+          now_ms() {
+            python3 -c 'import time; print(int(time.time() * 1000))'
+          }
+
+          {
+            echo "## Blaze compatibility matrix (\`macos-15\`, channel: \`${{ inputs.channel || 'stable' }}\`)"
+            echo ""
+            echo "| Crate | \`blaze check\` | Check ms | \`blaze test\` | Test ms | First error |"
+            echo "| :--- | :---: | ---: | :---: | ---: | :--- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "SUMMARY_HEADER: crate | check | check_ms | test | test_ms | first_error"
+          SHARED_TEST_OK=0
+
+          for crate in "${CRATES[@]}"; do
+            test_args=(-p "$crate")
+            if [ "$crate" = "selt-core" ]; then
+              # Matches lint.yml on macOS (path_utf8 requires Linux non-UTF-8 filesystem).
+              test_args=(-p "$crate" --lib)
+            fi
+
+            check_log="/tmp/blaze-check-${crate}.log"
+            t0="$(now_ms)"
+            if "$BLAZE" check -p "$crate" >"$check_log" 2>&1; then
+              check_status="PASS"
+              check_err=""
+            else
+              check_status="FAIL"
+              check_err="$(tail -n 20 "$check_log" | grep -iE 'error|fail|unsupported|panic|cannot' | head -n 1 || tail -n 1 "$check_log")"
+            fi
+            t1="$(now_ms)"
+            check_ms=$((t1 - t0))
+
+            test_log="/tmp/blaze-test-${crate}.log"
+            t2="$(now_ms)"
+            if "$BLAZE" test "${test_args[@]}" >"$test_log" 2>&1; then
+              test_status="PASS"
+              test_err=""
+              if [ "$crate" = "selt-shared" ]; then
+                SHARED_TEST_OK=1
+              fi
+            else
+              test_status="FAIL"
+              test_err="$(tail -n 20 "$test_log" | grep -iE 'error|fail|unsupported|panic|cannot' | head -n 1 || tail -n 1 "$test_log")"
+            fi
+            t3="$(now_ms)"
+            test_ms=$((t3 - t2))
+
+            first_err="${check_err:-$test_err}"
+            first_err="$(printf '%s' "$first_err" | tr '\r\n|' '   ' | cut -c1-140)"
+
+            row="SUMMARY_ROW: ${crate} | ${check_status} | ${check_ms} | ${test_status} | ${test_ms} | ${first_err}"
+            echo "$row"
+            echo "| \`${crate}\` | ${check_status} | ${check_ms} | ${test_status} | ${test_ms} | ${first_err:-—} |" >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$check_status" = "FAIL" ]; then
+              echo "--- LAST 40 LINES: blaze check -p ${crate} ---"
+              tail -n 40 "$check_log"
+            fi
+            if [ "$test_status" = "FAIL" ]; then
+              echo "--- LAST 40 LINES: blaze test ${test_args[*]} ---"
+              tail -n 40 "$test_log"
+            fi
+          done
+
+          if [ "$SHARED_TEST_OK" -eq 1 ]; then
+            t0="$(now_ms)"
+            if "$BLAZE" test -p selt-shared >/tmp/blaze-warm-shared.log 2>&1; then
+              t1="$(now_ms)"
+              warm_ms=$((t1 - t0))
+              echo "WARM_BENCH: selt-shared test warm=${warm_ms}ms"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "Warm incremental \`blaze test -p selt-shared\`: **${warm_ms} ms**" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "WARM_BENCH: selt-shared test warm=FAIL"
+            fi
+          fi
+
+          rm -f /tmp/blaze-check-*.log /tmp/blaze-test-*.log /tmp/blaze-warm-shared.log
+          exit 0
