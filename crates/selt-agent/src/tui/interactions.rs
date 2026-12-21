@@ -40,7 +40,6 @@ impl TuiApp {
             }
         }
         if collapsed {
-            self.render_cache.borrow_mut().invalidate_entry(target_idx);
             self.transcript_selection = None;
             if !self.follow.get() {
                 let mut vp = self.transcript_viewport.get();

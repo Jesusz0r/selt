@@ -24,4 +24,5 @@ pub(crate) use walk::{
     GitTreeBudget, TreeLookupKind, git_blob_bytes_bounded, git_blob_bytes_bounded_with_odb,
     git_blob_size_bounded, git_tree_entry_path, git_tree_object_bounded,
     git_tree_object_bounded_with_odb, resolve_tree, state_entries, tree_lookup,
+    tree_lookup_with_odb,
 };

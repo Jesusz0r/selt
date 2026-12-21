@@ -202,15 +202,6 @@ pub(crate) fn op_repo_status(req: &Value) -> Result<Value, String> {
     let root = PathBuf::from(s(req, "root")?);
     let repo = open_repo(&root)?;
     let statuses = repo.statuses(None).map_err(|e| e.to_string())?;
-    let odb = if head_tree.is_some() {
-        Some(
-            repo.odb()
-                .map_err(|e| format!("repo-review-status odb failed: {e}"))?,
-        )
-    } else {
-        None
-    };
-
     let mut changes: Vec<Value> = Vec::new();
     for status in statuses.iter() {
         let path = require_utf8_git_path(status.path(), "status")?;
@@ -410,15 +401,6 @@ pub(crate) fn op_repo_diff(req: &Value) -> Result<Value, String> {
     let diff = repo
         .diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)
         .map_err(|e| e.to_string())?;
-    let odb = if head_tree.is_some() {
-        Some(
-            repo.odb()
-                .map_err(|e| format!("repo-review-status odb failed: {e}"))?,
-        )
-    } else {
-        None
-    };
-
     let mut changes: Vec<Value> = Vec::new();
     for delta in diff.deltas() {
         use git2::Delta;
