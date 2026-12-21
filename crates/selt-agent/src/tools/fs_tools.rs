@@ -127,6 +127,11 @@ pub(super) fn confine_existing_path(
     };
     let canon =
         fs::canonicalize(&joined).map_err(|e| format!("error: cannot resolve '{}': {e}", raw))?;
+    if is_blocked_selt_internal_path(&canon) {
+        return Err(format!(
+            "error: refused to access protected Selt internal path '{raw}'"
+        ));
+    }
     if is_under_root(&canon, &root) {
         return Ok((root, canon));
     }
@@ -145,6 +150,11 @@ pub(super) fn confine_write_path(
     if !is_under_root(&norm, &root) {
         return Err(format!("error: write path '{raw}' is outside project root"));
     }
+    if is_blocked_selt_internal_path(&norm) {
+        return Err(format!(
+            "error: refused to write protected Selt internal path '{raw}'"
+        ));
+    }
     if let Ok(rel) = norm.strip_prefix(&root)
         && is_sensitive_path(&rel.to_string_lossy())
     {
@@ -153,15 +163,20 @@ pub(super) fn confine_write_path(
             rel.display()
         ));
     }
-    // Verify deepest existing ancestor canonicalizes inside project root (no symlink escape).
+    // Verify deepest existing ancestor canonicalizes inside project root (no symlink escape),
+    // and re-check sensitivity/internal guards against the canonicalized target path.
     let mut probe = norm.as_path();
-    while !probe.exists() {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !probe.exists() && fs::symlink_metadata(probe).is_err() {
         let Some(parent) = probe.parent() else {
             break;
         };
+        if let Some(name) = probe.file_name() {
+            tail.push(name.to_os_string());
+        }
         probe = parent;
     }
-    if probe.exists() {
+    let canon_target = if probe.exists() {
         let canon_probe = fs::canonicalize(probe)
             .map_err(|e| format!("error: cannot verify parent directory: {e}"))?;
         if !is_under_root(&canon_probe, &root) {
@@ -169,8 +184,39 @@ pub(super) fn confine_write_path(
                 "error: write path '{raw}' escapes project root via symlink"
             ));
         }
+        let mut rebuilt = canon_probe;
+        for seg in tail.into_iter().rev() {
+            rebuilt.push(seg);
+        }
+        rebuilt
+    } else if let Ok(meta) = fs::symlink_metadata(probe)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "error: refusing write through dangling symlink '{raw}'"
+        ));
+    } else {
+        norm
+    };
+    if !is_under_root(&canon_target, &root) {
+        return Err(format!(
+            "error: write path '{raw}' escapes project root via symlink"
+        ));
     }
-    Ok((root, norm))
+    if is_blocked_selt_internal_path(&canon_target) {
+        return Err(format!(
+            "error: refused to write protected Selt internal path '{raw}'"
+        ));
+    }
+    if let Ok(rel) = canon_target.strip_prefix(&root)
+        && is_sensitive_path(&rel.to_string_lossy())
+    {
+        return Err(format!(
+            "error: refusing write to sensitive path '{}'",
+            rel.display()
+        ));
+    }
+    Ok((root, canon_target))
 }
 
 fn read_bounded_text(
@@ -392,7 +438,10 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let mut truncated = false;
     let walker = WalkBuilder::new(&search_root)
         .hidden(false)
-        .filter_entry(|e| e.depth() == 0 || e.file_name() != OsStr::new(".git"))
+        .filter_entry(|e| {
+            e.depth() == 0
+                || (e.file_name() != OsStr::new(".git") && !is_blocked_selt_internal_path(e.path()))
+        })
         .build();
     'walk: for (visits, entry) in walker.flatten().enumerate() {
         if visits >= MAX_GREP_VISITS || started.elapsed() >= SEARCH_WALL_BUDGET {
@@ -409,7 +458,7 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         let Ok(canon) = fs::canonicalize(p) else {
             continue;
         };
-        if !is_under_root(&canon, &root) {
+        if !is_under_root(&canon, &root) || is_blocked_selt_internal_path(&canon) {
             continue;
         }
         let rel = canon
@@ -536,7 +585,10 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let mut matched = Vec::new();
     for (visits, entry) in WalkBuilder::new(&walk_start)
         .hidden(false)
-        .filter_entry(|e| e.depth() == 0 || e.file_name() != OsStr::new(".git"))
+        .filter_entry(|e| {
+            e.depth() == 0
+                || (e.file_name() != OsStr::new(".git") && !is_blocked_selt_internal_path(e.path()))
+        })
         .build()
         .flatten()
         .enumerate()
@@ -551,7 +603,7 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         let Ok(canon) = fs::canonicalize(p) else {
             continue;
         };
-        if !is_under_root(&canon, &root) {
+        if !is_under_root(&canon, &root) || is_blocked_selt_internal_path(&canon) {
             continue;
         }
         let Ok(rel_base) = canon.strip_prefix(&base_dir) else {
@@ -1348,13 +1400,85 @@ mod tests {
                 "resolve_read_path should block {rel} inside root"
             );
             assert!(
+                confine_existing_path(&ctx, rel, true).is_err(),
+                "confine_existing_path should block {rel} inside root"
+            );
+            assert!(
+                confine_write_path(&ctx, rel).is_err(),
+                "confine_write_path should block {rel} inside root"
+            );
+            assert!(
                 resolve_attachable_tag(&root, rel, true).is_none(),
                 "resolve_attachable_tag should block {rel} inside root"
             );
         }
+        let grep_sensitive = run_grep(&ctx, &serde_json::json!({ "pattern": "sensitive" }));
+        assert!(
+            grep_sensitive.content.starts_with(GREP_NO_MATCHES_PREFIX),
+            "grep leaked internal files: {}",
+            grep_sensitive.content
+        );
+        let grep_ok = run_grep(&ctx, &serde_json::json!({ "pattern": "hello" }));
+        assert!(grep_ok.content.contains("README.md"));
+        let glob_all = run_glob(&ctx, &serde_json::json!({ "pattern": "**/*" }));
+        assert_eq!(glob_all.content.trim(), "README.md");
+
         assert!(resolve_read_path(&ctx, "README.md").is_ok());
         assert!(resolve_attachable_tag(&root, "README.md", true).is_some());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confine_write_path_blocks_in_repo_symlinks_to_sensitive_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "selt-symlink-write-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(dir.join("sub/.netrc"), "machine x\n").unwrap();
+
+        symlink(dir.join(".git/hooks"), dir.join("hooks_link")).unwrap();
+        symlink(dir.join(".env"), dir.join("env_link")).unwrap();
+        symlink(dir.join("sub/.netrc"), dir.join("sub_netrc_link")).unwrap();
+        // Dangling symlink pointing to an `.env` file that does not exist yet.
+        symlink(dir.join("sub/.env"), dir.join("dangling_env_link")).unwrap();
+
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: std::collections::BTreeSet::new(),
+            protected_paths: std::collections::BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+
+        for rel in [
+            "hooks_link/pre-commit",
+            "env_link",
+            "sub_netrc_link",
+            "dangling_env_link",
+        ] {
+            assert!(
+                confine_write_path(&ctx, rel).is_err(),
+                "expected confine_write_path to reject {rel}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

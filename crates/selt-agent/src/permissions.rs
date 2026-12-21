@@ -284,12 +284,12 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
     let lower = norm.trim_start_matches("./").to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
     has_path_segment(&lower, ".git")
-        || lower == ".gitmodules"
+        || base == ".gitmodules"
         || has_path_segment(&lower, ".husky")
         || base == ".env"
         || base.starts_with(".env.")
         || base == ".npmrc"
-        || lower == ".netrc"
+        || base == ".netrc"
         || has_path_segment(&lower, ".ssh")
         || has_path_segment(&lower, ".aws")
 }
@@ -512,5 +512,13 @@ mod tests {
         assert!(!is_blocked_selt_internal_path(Path::new(
             "/Users/dev/project/fixtures/auth.json"
         )));
+    }
+
+    #[test]
+    fn sensitive_path_matches_nested_netrc_and_gitmodules() {
+        assert!(is_sensitive_path(".netrc"));
+        assert!(is_sensitive_path("sub/.netrc"));
+        assert!(is_sensitive_path(".gitmodules"));
+        assert!(is_sensitive_path("sub/.gitmodules"));
     }
 }

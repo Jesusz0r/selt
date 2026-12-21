@@ -297,7 +297,7 @@ impl AppState {
             review_ui: ReviewUiState::default(),
             verify: VerifyManager::new(),
             checks_ui: ChecksUiState::default(),
-            worldlines: WorldlineManager::new(data_dir.clone()),
+            worldlines: WorldlineManager::open_with_recovery(data_dir.clone()),
             worldlines_ui: WorldlinesUiState::default(),
             plan_board_ui,
             schedules_ui: SchedulesUiState::default(),

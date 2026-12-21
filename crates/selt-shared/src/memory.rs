@@ -222,16 +222,35 @@ pub fn detect_secret_in_memory(title: &str, summary: &str, content: &str) -> Opt
             search_from = start;
         }
         for tok in hay.split(|c: char| {
-            c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | '(' | '[' | ']')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '`'
+                        | ','
+                        | ';'
+                        | ')'
+                        | '('
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '='
+                        | ':'
+                        | '&'
+                        | '?'
+                        | '/'
+                        | '<'
+                        | '>'
+                )
         }) {
-            let t = tok.trim_matches(|c: char| c == ':' || c == '=');
-            if t.is_empty() {
+            if tok.is_empty() {
                 continue;
             }
-            if is_known_token_shape(t) {
+            if is_known_token_shape(tok) {
                 return Some("API token or credential");
             }
-            if is_jwt_shape(t) {
+            if is_jwt_shape(tok) {
                 return Some("JWT token");
             }
         }
@@ -863,6 +882,21 @@ mod tests {
             )
             .is_some()
         );
+        for leaked in [
+            "OPENAI_API_KEY=sk-1234567890abcdefghijklmnop",
+            "GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop",
+            "AWS_ACCESS_KEY_ID=AKIA1234567890ABCDEF",
+            "token:sk-ant-api03-abcdefghijklmnopqrst",
+            "https://api.example.com/v1?key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWx",
+            "{\"jwt\":\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.abcdefgh\"}",
+        ] {
+            assert!(
+                detect_secret_in_memory("t", "s", leaked).is_some(),
+                "expected secret rejection for: {leaked}"
+            );
+        }
+        assert!(detect_secret_in_memory("t", "s", "OPENAI_API_KEY=$OPENAI_API_KEY").is_none());
+        assert!(detect_secret_in_memory("t", "s", "https://example.com/api/v1").is_none());
     }
 
     #[test]

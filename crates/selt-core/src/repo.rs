@@ -278,7 +278,9 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
         if flags.is_ignored() {
             continue;
         }
-        let repo_rel = require_utf8_git_path(status.path(), "status")?;
+        let Some(repo_rel) = status.path().map(ToString::to_string) else {
+            continue;
+        };
         if repo_rel.ends_with('/') || !is_safe_relative(&repo_rel) || has_git_segment(&repo_rel) {
             continue;
         }
@@ -297,11 +299,11 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
             repo_rel.clone()
         };
 
-        let kind = status_flags_to_kind(flags);
+        let raw_kind = status_flags_to_kind(flags);
 
         let head_text = if let Some(tree) = head_tree.as_ref() {
-            match tree_lookup(&repo, tree.id(), &repo_rel, TreeLookupKind::Blob)? {
-                Some((_, oid)) => {
+            match tree_lookup(&repo, tree.id(), &repo_rel, TreeLookupKind::RegularFile) {
+                Ok(Some((_, oid))) => {
                     let Ok(bytes) = git_blob_bytes_bounded(
                         &repo,
                         oid,
@@ -315,16 +317,18 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
                         Err(_) => continue,
                     }
                 }
-                None => None,
+                Ok(None) => None,
+                Err(_) => continue,
             }
         } else {
             None
         };
 
-        if kind == "deleted" {
+        let kind = if raw_kind == "deleted" {
             if head_text.is_none() {
                 continue;
             }
+            "deleted"
         } else {
             let full = root.join(&rel_path);
             if full.is_dir() {
@@ -342,7 +346,12 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
             if std::str::from_utf8(&bytes).is_err() {
                 continue;
             }
-        }
+            if head_text.is_some() {
+                "modified"
+            } else {
+                "created"
+            }
+        };
 
         changes.push(json!({
             "relPath": rel_path,
@@ -869,6 +878,84 @@ mod tests {
                 { "relPath": "src/mod.rs", "status": "modified", "headText": "pub fn v() -> i32 { 1 }\n" },
                 { "relPath": "sub/new.rs", "status": "created", "headText": null },
             ])
+        );
+    }
+
+    #[test]
+    fn repo_review_status_handles_dir_to_file_symlink_delete_and_index_deleted_wt_new() {
+        let fixture = TestTempDir::new("review-status-edge");
+        let root = fixture.path();
+        let repo = Repository::init(root).expect("init repo");
+        let sig = git2::Signature::now("Selt", "dev@selt.local").unwrap();
+
+        fs::create_dir_all(root.join("dir_turned_file")).unwrap();
+        fs::write(root.join("dir_turned_file/inner.txt"), "inner\n").unwrap();
+        fs::write(root.join("normal.rs"), "v0\n").unwrap();
+        fs::write(root.join("unstaged_readded.rs"), "head\n").unwrap();
+
+        let mut index = repo.index().unwrap();
+        index
+            .add_path(Path::new("dir_turned_file/inner.txt"))
+            .unwrap();
+        index.add_path(Path::new("normal.rs")).unwrap();
+        index.add_path(Path::new("unstaged_readded.rs")).unwrap();
+        index.write().unwrap();
+
+        // Add a tracked symlink (`0o120000`) directly into the HEAD tree.
+        let base_tree_id = index.write_tree().unwrap();
+        let base_tree = repo.find_tree(base_tree_id).unwrap();
+        let symlink_blob = repo.blob(b"../secret.txt").unwrap();
+        let mut tb = repo.treebuilder(Some(&base_tree)).unwrap();
+        tb.insert("link.txt", symlink_blob, 0o120000).unwrap();
+        let head_tree_id = tb.write().unwrap();
+        let head_tree = repo.find_tree(head_tree_id).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &head_tree, &[])
+            .unwrap();
+        index.read_tree(&head_tree).unwrap();
+        index.write().unwrap();
+
+        // 1. Replace tracked directory with regular file.
+        fs::remove_dir_all(root.join("dir_turned_file")).unwrap();
+        fs::write(root.join("dir_turned_file"), "now a file\n").unwrap();
+        // 2. Normal modification.
+        fs::write(root.join("normal.rs"), "v1\n").unwrap();
+        // 3. Remove tracked symlink from index/worktree (`headText` must not expose target).
+        index.remove_path(Path::new("link.txt")).unwrap();
+        // 4. INDEX_DELETED | WT_NEW: removed from index, edited file still on disk.
+        index.remove_path(Path::new("unstaged_readded.rs")).unwrap();
+        index.write().unwrap();
+        fs::write(root.join("unstaged_readded.rs"), "edited\n").unwrap();
+
+        let status = super::op_repo_review_status(&json!({ "root": root })).unwrap();
+        assert_eq!(status["isRepo"], json!(true));
+        let changes = status["changes"].as_array().unwrap();
+        assert!(
+            changes.iter().all(|c| c["relPath"] != json!("link.txt")),
+            "deleted symlink must not be emitted: {changes:?}"
+        );
+        assert!(
+            changes.contains(&json!({
+                "relPath": "dir_turned_file",
+                "status": "created",
+                "headText": null,
+            })),
+            "expected dir_turned_file as created: {changes:?}"
+        );
+        assert!(
+            changes.contains(&json!({
+                "relPath": "normal.rs",
+                "status": "modified",
+                "headText": "v0\n",
+            })),
+            "expected normal.rs as modified: {changes:?}"
+        );
+        assert!(
+            changes.contains(&json!({
+                "relPath": "unstaged_readded.rs",
+                "status": "modified",
+                "headText": "head\n",
+            })),
+            "expected unstaged_readded.rs as modified with HEAD text: {changes:?}"
         );
     }
 }

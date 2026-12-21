@@ -51,7 +51,45 @@ pub struct PromotionJournal {
     pub merged_tree: String,
     pub phase: PromotionPhase,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
     pub entries: Vec<PromotionJournalEntry>,
+}
+
+/// Exclusive advisory lock guarding Worldline promotions and startup recovery for one `worlds_root`.
+pub struct PromotionLockGuard {
+    _file: fs::File,
+}
+
+/// Attempt to acquire an exclusive non-blocking lock on `<worlds_root>/.promotion.lock`.
+/// Returns `Ok(None)` when another promotion or recovery already holds the lock.
+pub fn try_lock_promotions(worlds_root: &Path) -> Result<Option<PromotionLockGuard>, String> {
+    fs::create_dir_all(worlds_root).map_err(|e| e.to_string())?;
+    let lock_path = worlds_root.join(".promotion.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: `file` is an open file descriptor owned by this scope; `flock` only locks the fd.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                return Ok(None);
+            }
+            return Err(format!("failed to lock promotions: {err}"));
+        }
+    }
+    Ok(Some(PromotionLockGuard { _file: file }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,6 +379,7 @@ pub fn stage_promotion_journal(
         merged_tree: merged_tree.to_string(),
         phase: PromotionPhase::Staged,
         created_at_ms: now_ms(),
+        owner_pid: Some(std::process::id()),
         entries,
     };
     write_promotion_journal(worlds_root, &journal)?;
@@ -434,6 +473,12 @@ pub fn rollback_promotion_journal(
 /// Scan `<worlds_root>/*/promotion-journal.json` on startup and roll back any
 /// interrupted `Staged` / `Applying` promotion crash-safely.
 pub fn recover_interrupted_promotions(worlds_root: &Path) -> Vec<PromotionRecoveryReport> {
+    if !worlds_root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(Some(_promo_lock)) = try_lock_promotions(worlds_root) else {
+        return Vec::new();
+    };
     let Ok(rd) = fs::read_dir(worlds_root) else {
         return Vec::new();
     };
@@ -448,6 +493,9 @@ pub fn recover_interrupted_promotions(worlds_root: &Path) -> Vec<PromotionRecove
         };
         match journal.phase {
             PromotionPhase::Staged | PromotionPhase::Applying => {
+                if journal.owner_pid.is_some_and(selt_shared::is_pid_alive) {
+                    continue;
+                }
                 // Treat every entry as potentially touched when recovering after an unclean crash.
                 for e in &mut journal.entries {
                     e.applied = true;

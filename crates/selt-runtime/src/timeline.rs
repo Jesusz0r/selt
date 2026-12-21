@@ -173,10 +173,41 @@ pub fn scan_git_review_status(root: &Path) -> GitReviewSnapshot {
 const MAX_LAST_SNAPSHOT_ENTRIES: usize = 256;
 const MAX_LAST_SNAPSHOT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BaselineState {
+    /// Confirmed absent before the edit (pre-edit `NotFound` or untracked in Git).
+    Created,
+    /// Confirmed pre-edit / `HEAD` text content.
+    Existing(String),
+    /// Mutated without a verified pre-edit baseline (must not fabricate `Created`,
+    /// yields to Git `HEAD` on reconcile, and refuses destructive revert).
+    Unknown,
+}
+
+impl BaselineState {
+    fn from_option(opt: Option<String>) -> Self {
+        match opt {
+            Some(text) => Self::Existing(text),
+            None => Self::Created,
+        }
+    }
+
+    fn to_option(&self) -> Option<String> {
+        match self {
+            Self::Existing(text) => Some(text.clone()),
+            Self::Created | Self::Unknown => None,
+        }
+    }
+
+    fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
 #[derive(Default)]
 struct ReviewScopeState {
-    /// `rel_path -> Some(pre_run_text)` or `None` if file did not exist pre-run.
-    baselines: BTreeMap<String, Option<String>>,
+    /// `rel_path -> pre-run baseline state`.
+    baselines: BTreeMap<String, BaselineState>,
     modified: BTreeMap<String, ReviewedFile>,
     /// `rel_path -> disk_sha256` explicitly accepted by the user so Git polling keeps
     /// accepted files hidden until edited again or committed.
@@ -350,10 +381,18 @@ fn disk_sha256_or_empty(path: &Path) -> String {
     }
 }
 
-fn classify_review_status(baseline: &Option<String>, current: &Option<String>) -> ReviewFileStatus {
+fn baseline_matches_snapshot(baseline: &BaselineState, snapshot: &Option<String>) -> bool {
+    match (baseline, snapshot) {
+        (BaselineState::Created, None) => true,
+        (BaselineState::Existing(b), Some(s)) => b == s,
+        _ => false,
+    }
+}
+
+fn classify_review_status(baseline: &BaselineState, current: &Option<String>) -> ReviewFileStatus {
     match (baseline, current) {
-        (None, Some(_)) => ReviewFileStatus::Created,
-        (Some(_), None) => ReviewFileStatus::Deleted,
+        (BaselineState::Created, Some(_)) => ReviewFileStatus::Created,
+        (BaselineState::Existing(_), None) => ReviewFileStatus::Deleted,
         _ => ReviewFileStatus::Modified,
     }
 }
@@ -361,12 +400,12 @@ fn classify_review_status(baseline: &Option<String>, current: &Option<String>) -
 fn update_modified_entry(
     rv: &mut ReviewScopeState,
     rel_path: &str,
-    baseline: Option<String>,
+    baseline: BaselineState,
     snapshot: Option<String>,
     now: u64,
 ) {
     let status = classify_review_status(&baseline, &snapshot);
-    if baseline.as_deref() == snapshot.as_deref() {
+    if baseline_matches_snapshot(&baseline, &snapshot) {
         rv.modified.remove(rel_path);
         rv.git_backed_paths.remove(rel_path);
     } else {
@@ -376,7 +415,7 @@ fn update_modified_entry(
             ReviewedFile {
                 rel_path: rel_path.to_string(),
                 status,
-                baseline,
+                baseline: baseline.to_option(),
                 last_modified_ms: now,
             },
         );
@@ -404,15 +443,24 @@ impl TimelineReviewStore {
         {
             let target = self.review_scopes.entry(scope).or_default();
             for (rel, base) in old.baselines {
-                target.baselines.entry(rel).or_insert(base);
+                match target.baselines.get(&rel) {
+                    Some(existing) if existing.is_known() => {}
+                    Some(_) if !base.is_known() => {}
+                    _ => {
+                        target.baselines.insert(rel, base);
+                    }
+                }
             }
             for (rel, mut file) in old.modified {
-                let earliest = target
-                    .baselines
-                    .entry(rel.clone())
-                    .or_insert_with(|| file.baseline.clone())
-                    .clone();
-                file.baseline = earliest;
+                let earliest = match target.baselines.get(&rel) {
+                    Some(existing) if existing.is_known() => existing.clone(),
+                    _ => {
+                        let candidate = BaselineState::from_option(file.baseline.clone());
+                        target.baselines.insert(rel.clone(), candidate.clone());
+                        candidate
+                    }
+                };
+                file.baseline = earliest.to_option();
                 target
                     .modified
                     .entry(rel)
@@ -528,10 +576,10 @@ impl TimelineReviewStore {
             return;
         };
         let rv = self.review_scopes.entry(scope.clone()).or_default();
-        if rv.baselines.contains_key(&norm) {
+        if rv.baselines.get(&norm).is_some_and(BaselineState::is_known) {
             return;
         }
-        let baseline = read_bounded_utf8(&project_root.join(&norm));
+        let baseline = capture_disk_baseline(&project_root.join(&norm));
         rv.baselines.insert(norm, baseline);
     }
 
@@ -591,12 +639,16 @@ impl TimelineReviewStore {
                 },
                 None => None,
             };
-            let baseline = rv
-                .baselines
-                .entry(entry.rel_path.clone())
-                .or_insert_with(|| entry.head_text.clone())
-                .clone();
-            if baseline.as_deref() == disk_text.as_deref() {
+            let git_baseline = BaselineState::from_option(entry.head_text.clone());
+            let baseline = match rv.baselines.get(&entry.rel_path) {
+                Some(existing) if existing.is_known() => existing.clone(),
+                _ => {
+                    rv.baselines
+                        .insert(entry.rel_path.clone(), git_baseline.clone());
+                    git_baseline
+                }
+            };
+            if baseline_matches_snapshot(&baseline, &disk_text) {
                 if rv.modified.remove(&entry.rel_path).is_some() {
                     changed = true;
                 }
@@ -604,17 +656,18 @@ impl TimelineReviewStore {
                 continue;
             }
             let status = classify_review_status(&baseline, &disk_text);
+            let baseline_opt = baseline.to_option();
             let preserve_existing = rv
                 .modified
                 .get(&entry.rel_path)
-                .is_some_and(|cur| cur.status == status && cur.baseline == baseline);
+                .is_some_and(|cur| cur.status == status && cur.baseline == baseline_opt);
             if !preserve_existing {
                 rv.modified.insert(
                     entry.rel_path.clone(),
                     ReviewedFile {
                         rel_path: entry.rel_path.clone(),
                         status,
-                        baseline,
+                        baseline: baseline_opt,
                         last_modified_ms: now,
                     },
                 );
@@ -704,7 +757,12 @@ impl TimelineReviewStore {
                 let rv_baseline = rel_path.as_deref().and_then(|rel| {
                     self.review_scopes
                         .get(&scope)
-                        .and_then(|rv| rv.baselines.get(rel).cloned())
+                        .and_then(|rv| rv.baselines.get(rel))
+                        .and_then(|b| match b {
+                            BaselineState::Created => Some(None),
+                            BaselineState::Existing(s) => Some(Some(s.clone())),
+                            BaselineState::Unknown => None,
+                        })
                 });
                 let prev_snapshot = rel_path
                     .as_deref()
@@ -715,7 +773,11 @@ impl TimelineReviewStore {
                 }
                 if *ok && let Some(rel) = rel_path.as_deref() {
                     let rv = self.review_scopes.entry(scope).or_default();
-                    let baseline = rv.baselines.entry(rel.to_string()).or_insert(None).clone();
+                    let baseline = rv
+                        .baselines
+                        .entry(rel.to_string())
+                        .or_insert(BaselineState::Unknown)
+                        .clone();
                     update_modified_entry(rv, rel, baseline, snapshot.clone(), now);
                 }
                 // Suppress noise dots when disk content did not change on a tracked project.
@@ -828,7 +890,7 @@ impl TimelineReviewStore {
         if st.last_snapshot_by_path.get(&norm) == Some(&snapshot) {
             return;
         }
-        let was_tracked_text = matches!(existing_baseline, Some(Some(_)))
+        let was_tracked_text = matches!(existing_baseline, Some(BaselineState::Existing(_)))
             || matches!(st.last_snapshot_by_path.get(&norm), Some(Some(_)));
         if snapshot.is_none() && !was_tracked_text {
             st.record_last_snapshot(norm, None);
@@ -921,15 +983,16 @@ impl TimelineReviewStore {
             .review_scopes
             .get_mut(scope)
             .ok_or_else(|| "no review state for scope".to_string())?;
-        let current_baseline = rv
-            .baselines
-            .get(rel_path)
-            .and_then(|b| b.as_deref())
-            .unwrap_or("");
+        let current_baseline = match rv.baselines.get(rel_path) {
+            Some(BaselineState::Existing(s)) => s.as_str(),
+            _ => "",
+        };
         let next_baseline =
             apply_hunk_replacement(current_baseline, disk_text, hunk, HunkDirection::Accept)?;
-        rv.baselines
-            .insert(rel_path.to_string(), Some(next_baseline.clone()));
+        rv.baselines.insert(
+            rel_path.to_string(),
+            BaselineState::Existing(next_baseline.clone()),
+        );
         if next_baseline == disk_text {
             rv.modified.remove(rel_path);
             rv.accepted_hashes.insert(
@@ -980,12 +1043,19 @@ impl TimelineReviewStore {
             .review_scopes
             .get_mut(scope)
             .ok_or_else(|| "no review state for scope".to_string())?;
-        let baseline_opt = rv
+        let (was_created, baseline) = match rv
             .baselines
             .get(rel_path)
-            .ok_or_else(|| "no baseline captured for this file".to_string())?;
-        let was_created = baseline_opt.is_none();
-        let baseline = baseline_opt.as_deref().unwrap_or("");
+            .ok_or_else(|| "no baseline captured for this file".to_string())?
+        {
+            BaselineState::Created => (true, ""),
+            BaselineState::Existing(text) => (false, text.as_str()),
+            BaselineState::Unknown => {
+                return Err(format!(
+                    "cannot revert hunk in {rel_path}: pre-edit baseline is unknown"
+                ));
+            }
+        };
         let next_disk = apply_hunk_replacement(baseline, disk_text, hunk, HunkDirection::Revert)?;
         rv.accepted_hashes.remove(rel_path);
         if was_created && next_disk.is_empty() {
@@ -1031,6 +1101,20 @@ impl TimelineReviewStore {
         self.revert_hunk_in_scope(&scope, project_root, rel_path, disk_text, hunk)
     }
 
+    fn in_flight_paths_for_scope(&self, scope: &ReviewScope) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for (tid, st) in &self.by_terminal {
+            if self.scope_for_terminal(tid) == *scope {
+                for (rel, count) in &st.in_flight_mutating {
+                    if *count > 0 {
+                        out.insert(rel.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Accept all current changes in `rel_path` inside `scope`.
     pub fn accept_file_in_scope(
         &mut self,
@@ -1038,15 +1122,25 @@ impl TimelineReviewStore {
         project_root: Option<&Path>,
         rel_path: &str,
     ) {
+        let in_flight = self.in_flight_paths_for_scope(scope);
         if let Some(rv) = self.review_scopes.get_mut(scope) {
             if let Some(root) = project_root {
                 rv.accepted_hashes.insert(
                     rel_path.to_string(),
                     disk_sha256_or_empty(&root.join(rel_path)),
                 );
+                if in_flight.contains(rel_path) {
+                    rv.baselines.insert(
+                        rel_path.to_string(),
+                        capture_disk_baseline(&root.join(rel_path)),
+                    );
+                } else {
+                    rv.baselines.remove(rel_path);
+                }
+            } else if !in_flight.contains(rel_path) {
+                rv.baselines.remove(rel_path);
             }
             rv.modified.remove(rel_path);
-            rv.baselines.remove(rel_path);
         }
         self.clear_last_snapshot_for_scope(scope, Some(rel_path));
     }
@@ -1063,6 +1157,7 @@ impl TimelineReviewStore {
         scope: &ReviewScope,
         project_root: Option<&Path>,
     ) -> usize {
+        let in_flight = self.in_flight_paths_for_scope(scope);
         let count = if let Some(rv) = self.review_scopes.get_mut(scope) {
             let count = rv.modified.len();
             if let Some(root) = project_root {
@@ -1071,9 +1166,15 @@ impl TimelineReviewStore {
                     let sha = disk_sha256_or_empty(&root.join(&rel));
                     rv.accepted_hashes.insert(rel, sha);
                 }
+                rv.baselines.retain(|k, _| in_flight.contains(k.as_str()));
+                for rel in &in_flight {
+                    rv.baselines
+                        .insert(rel.clone(), capture_disk_baseline(&root.join(rel)));
+                }
+            } else {
+                rv.baselines.retain(|k, _| in_flight.contains(k.as_str()));
             }
             rv.modified.clear();
-            rv.baselines.clear();
             count
         } else {
             0
@@ -1104,8 +1205,9 @@ impl TimelineReviewStore {
             rv.git_backed_paths.remove(rel_path);
             return;
         }
-        let status = classify_review_status(&baseline, &Some(restored_content.to_string()));
-        rv.baselines.insert(rel_path.to_string(), baseline.clone());
+        let state = BaselineState::from_option(baseline.clone());
+        let status = classify_review_status(&state, &Some(restored_content.to_string()));
+        rv.baselines.insert(rel_path.to_string(), state);
         rv.modified.insert(
             rel_path.to_string(),
             ReviewedFile {
@@ -1196,24 +1298,33 @@ impl TimelineReviewStore {
             .review_scopes
             .get_mut(scope)
             .ok_or_else(|| "no review state for scope".to_string())?;
-        let baseline = rv
+        let baseline_state = rv
             .baselines
             .get(rel_path)
             .cloned()
             .ok_or_else(|| format!("no baseline captured for {rel_path}"))?;
-        match &baseline {
-            Some(orig) => {
+        let baseline = match &baseline_state {
+            BaselineState::Existing(orig) => {
                 if let Some(parent) = full.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 durable_atomic_write(&full, orig.as_bytes()).map_err(|e| e.to_string())?;
+                Some(orig.clone())
             }
-            None => match fs::remove_file(&full) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
-            },
-        }
+            BaselineState::Created => {
+                match fs::remove_file(&full) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+                None
+            }
+            BaselineState::Unknown => {
+                return Err(format!(
+                    "cannot revert {rel_path}: pre-edit baseline is unknown"
+                ));
+            }
+        };
         rv.baselines.remove(rel_path);
         rv.modified.remove(rel_path);
         rv.accepted_hashes.remove(rel_path);
@@ -1320,6 +1431,20 @@ fn read_verified_file(path: &Path) -> Result<(Option<String>, Option<Vec<u8>>), 
         None
     };
     Ok((text, Some(bytes)))
+}
+
+fn capture_disk_baseline(path: &Path) -> BaselineState {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BaselineState::Created,
+        Err(_) => return BaselineState::Unknown,
+    };
+    if !meta.file_type().is_file() || meta.len() as usize > MAX_SNAPSHOT_BYTES {
+        return BaselineState::Unknown;
+    }
+    fs::read_to_string(path)
+        .map(BaselineState::Existing)
+        .unwrap_or(BaselineState::Unknown)
 }
 
 fn read_bounded_utf8(path: &Path) -> Option<String> {

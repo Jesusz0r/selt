@@ -603,3 +603,105 @@ fn review_scope_shares_project_state_and_reconciles_git_snapshots() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tool_end_without_tool_start_does_not_fabricate_created_and_yields_to_git_head() {
+    let root = temp_root("unknown-baseline");
+    let file = root.join("tracked.rs");
+    fs::write(&file, "fn v1() {}\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    // ToolEnd arrives without a preceding ToolStart baseline capture.
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("tracked.rs".into()),
+            },
+        },
+    );
+    let reviewed = store.reviewed_file("term-1", "tracked.rs").unwrap();
+    assert_eq!(reviewed.status, ReviewFileStatus::Modified);
+
+    // Must refuse destructive revert while baseline is unknown.
+    let err = store
+        .revert_file("term-1", &root, "tracked.rs")
+        .unwrap_err();
+    assert!(err.contains("unknown"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "fn v1() {}\n");
+
+    let hunks = compute_review_hunks("", "fn v1() {}\n");
+    let hunk_err = store
+        .revert_hunk(
+            "term-1",
+            &root,
+            "tracked.rs",
+            "fn v1() {}\n",
+            &hunks[0].spec,
+        )
+        .unwrap_err();
+    assert!(hunk_err.contains("unknown"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "fn v1() {}\n");
+
+    // Git reconcile supplies the real HEAD baseline so revert restores v0 cleanly.
+    let scope = store.scope_for_terminal("term-1");
+    let snap = GitReviewSnapshot {
+        is_repo: true,
+        changes: vec![GitReviewEntry {
+            rel_path: "tracked.rs".into(),
+            status: ReviewFileStatus::Modified,
+            head_text: Some("fn v0() {}\n".into()),
+        }],
+    };
+    assert!(store.reconcile_git_snapshot(&scope, &root, &snap));
+    store.revert_file("term-1", &root, "tracked.rs").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "fn v0() {}\n");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn accept_while_mutating_tool_in_flight_preserves_baseline_anchor() {
+    let root = temp_root("accept-inflight");
+    let file = root.join("app.rs");
+    fs::write(&file, "v0\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    let scope = store.scope_for_terminal("term-1");
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolStart {
+                name: "edit_file".into(),
+                path: Some("app.rs".into()),
+            },
+        },
+    );
+    store.accept_file_in_scope(&scope, Some(&root), "app.rs");
+    fs::write(&file, "v1\n").unwrap();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "term-1".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("app.rs".into()),
+            },
+        },
+    );
+
+    let reviewed = store.reviewed_file("term-1", "app.rs").unwrap();
+    assert_eq!(reviewed.status, ReviewFileStatus::Modified);
+    store.revert_file("term-1", &root, "app.rs").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "v0\n");
+
+    let _ = fs::remove_dir_all(&root);
+}

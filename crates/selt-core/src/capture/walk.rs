@@ -327,6 +327,7 @@ pub(crate) fn state_entries(
 #[derive(Clone, Copy)]
 pub(crate) enum TreeLookupKind {
     Blob,
+    RegularFile,
     Tree,
 }
 
@@ -377,17 +378,31 @@ pub(crate) fn tree_lookup(
             None => return Ok(None),
         };
         if parts.peek().is_none() {
-            let expected_kind = match leaf_kind {
-                TreeLookupKind::Blob => git2::ObjectType::Blob,
-                TreeLookupKind::Tree => git2::ObjectType::Tree,
+            return match leaf_kind {
+                TreeLookupKind::Blob => {
+                    if found.2 != Some(git2::ObjectType::Blob) {
+                        Err("Git tree lookup leaf is not a blob".to_string())
+                    } else {
+                        Ok(Some((found.1, found.0)))
+                    }
+                }
+                TreeLookupKind::RegularFile => {
+                    if found.2 == Some(git2::ObjectType::Blob)
+                        && matches!(found.1, 0o100644 | 0o100755)
+                    {
+                        Ok(Some((found.1, found.0)))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                TreeLookupKind::Tree => {
+                    if found.2 != Some(git2::ObjectType::Tree) {
+                        Ok(None)
+                    } else {
+                        Ok(Some((found.1, found.0)))
+                    }
+                }
             };
-            if found.2 != Some(expected_kind) {
-                return match leaf_kind {
-                    TreeLookupKind::Blob => Err("Git tree lookup leaf is not a blob".to_string()),
-                    TreeLookupKind::Tree => Ok(None),
-                };
-            }
-            return Ok(Some((found.1, found.0)));
         }
         if found.2 != Some(git2::ObjectType::Tree) || found.1 != 0o040000 {
             return Ok(None);

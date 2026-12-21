@@ -91,6 +91,30 @@ pub fn kill_process_group(_pid: u32, _force: bool) -> std::io::Result<()> {
     ))
 }
 
+/// Returns `true` if a process with `pid` currently exists on this host.
+pub fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(p) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if p <= 0 {
+            return false;
+        }
+        // SAFETY: `libc::kill(p, 0)` checks process existence without sending a signal.
+        let rc = unsafe { libc::kill(p, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +148,12 @@ mod tests {
         assert_eq!(truncate_utf8("áéíóú", 3), "á");
         assert_eq!(truncate_utf8("abc", 0), "");
         assert_eq!(truncate_utf8("abc", 10), "abc");
+    }
+
+    #[test]
+    fn is_pid_alive_checks_current_and_invalid_pids() {
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
     }
 }

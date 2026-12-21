@@ -23,8 +23,8 @@ use crate::worldline_journal::{
     PromotionPhase, PromotionRecoveryReport, RunRegistry, WorldlineRunRecord, check_mine_conflicts,
     finalize_promotion_journal, load_persisted_comparisons, preserve_candidate_mode,
     recover_interrupted_promotions, reject_symlinks_under_root, rollback_promotion_journal,
-    save_comparison_manifest, stage_promotion_journal, write_export_bundle_to_disk,
-    write_promotion_journal,
+    save_comparison_manifest, stage_promotion_journal, try_lock_promotions,
+    write_export_bundle_to_disk, write_promotion_journal,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -151,9 +151,24 @@ pub struct WorldlineManager {
 }
 
 impl WorldlineManager {
+    /// Load persisted comparisons and run registry without triggering promotion recovery.
+    /// Background workers should always use this constructor so live promotions are untouched.
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::load_inner(data_dir, false)
+    }
+
+    /// Startup constructor that recovers any interrupted promotion journals before loading state.
+    pub fn open_with_recovery(data_dir: PathBuf) -> Self {
+        Self::load_inner(data_dir, true)
+    }
+
+    fn load_inner(data_dir: PathBuf, recover: bool) -> Self {
         let worlds_root = data_dir.join("worlds");
-        let recovery_reports = recover_interrupted_promotions(&worlds_root);
+        let recovery_reports = if recover {
+            recover_interrupted_promotions(&worlds_root)
+        } else {
+            Vec::new()
+        };
         let mut comparisons = BTreeMap::new();
         for cmp in load_persisted_comparisons(&worlds_root) {
             comparisons.insert(cmp.id.clone(), cmp);
@@ -557,6 +572,9 @@ impl WorldlineManager {
             }
         }
 
+        let _promo_lock = try_lock_promotions(&self.worlds_root)?.ok_or_else(|| {
+            "Another Worldline promotion or recovery is already in progress".to_string()
+        })?;
         let mut journal =
             stage_promotion_journal(&self.worlds_root, &cmp, label, &merged_tree, &applied)?;
         journal.phase = PromotionPhase::Applying;

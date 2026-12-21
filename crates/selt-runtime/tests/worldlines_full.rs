@@ -189,6 +189,7 @@ fn interrupted_promotion_journal_recovers_on_startup_and_challenge_registers_run
         merged_tree: "deadbeef".into(),
         phase: PromotionPhase::Applying,
         created_at_ms: 100,
+        owner_pid: None,
         entries: vec![PromotionJournalEntry {
             rel_path: "app.rs".into(),
             status: WorldlineFileStatus::Modified,
@@ -253,6 +254,84 @@ fn promote_rejects_ancestor_symlink_in_primary_root() {
     assert!(!outside_dir.join("nested.txt").exists());
 
     for d in [data_dir, repo_dir, outside_dir] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn worker_manager_new_and_locked_or_live_pid_journal_are_not_rolled_back() {
+    use selt_runtime::worldline_journal::try_lock_promotions;
+
+    let data_dir = temp_dir("lock-data");
+    let repo_dir = temp_dir("lock-repo");
+    fs::write(repo_dir.join("app.rs"), "fn original() {}\n").unwrap();
+    init_git_repo(&repo_dir);
+
+    let mut mgr = WorldlineManager::new(data_dir.clone());
+    let cmp = mgr.fork_comparison(&repo_dir, None, None).unwrap();
+    let worlds_root = data_dir.join("worlds");
+    let backup_dir = worlds_root.join(&cmp.id).join("promotion-backups");
+    fs::create_dir_all(&backup_dir).unwrap();
+    let backup_path = backup_dir.join("entry-0.bak");
+    fs::write(&backup_path, "fn original() {}\n").unwrap();
+    fs::write(repo_dir.join("app.rs"), "IN_FLIGHT_WRITE").unwrap();
+
+    let journal_path = worlds_root.join(&cmp.id).join("promotion-journal.json");
+    let make_journal = |owner_pid: Option<u32>| PromotionJournal {
+        version: 1,
+        comparison_id: cmp.id.clone(),
+        label: WorldlineLabel::A,
+        primary_root: fs::canonicalize(&repo_dir).unwrap(),
+        merged_tree: "deadbeef".into(),
+        phase: PromotionPhase::Applying,
+        created_at_ms: 100,
+        owner_pid,
+        entries: vec![PromotionJournalEntry {
+            rel_path: "app.rs".into(),
+            status: WorldlineFileStatus::Modified,
+            existed_before: true,
+            backup_path: Some(backup_path.clone()),
+            applied: true,
+        }],
+    };
+    write_promotion_journal(&worlds_root, &make_journal(None)).unwrap();
+
+    // 1. Background worker `WorldlineManager::new` must NOT roll back active journals.
+    let mut worker_mgr = WorldlineManager::new(data_dir.clone());
+    assert!(worker_mgr.take_recovery_reports().is_empty());
+    assert!(journal_path.exists());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("app.rs")).unwrap(),
+        "IN_FLIGHT_WRITE"
+    );
+
+    // 2. While promotion lock is held, recovery skips immediately.
+    let lock = try_lock_promotions(&worlds_root).unwrap().unwrap();
+    assert!(recover_interrupted_promotions(&worlds_root).is_empty());
+    assert!(journal_path.exists());
+    drop(lock);
+
+    // 3. While owner_pid is alive, recovery leaves the journal untouched.
+    write_promotion_journal(&worlds_root, &make_journal(Some(std::process::id()))).unwrap();
+    assert!(recover_interrupted_promotions(&worlds_root).is_empty());
+    assert!(journal_path.exists());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("app.rs")).unwrap(),
+        "IN_FLIGHT_WRITE"
+    );
+
+    // 4. Unlocked journal with no live owner_pid recovers on `open_with_recovery`.
+    write_promotion_journal(&worlds_root, &make_journal(None)).unwrap();
+    let mut startup_mgr = WorldlineManager::open_with_recovery(data_dir.clone());
+    let reports = startup_mgr.take_recovery_reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].action, "rolled-back");
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("app.rs")).unwrap(),
+        "fn original() {}\n"
+    );
+
+    for d in [data_dir, repo_dir] {
         let _ = fs::remove_dir_all(d);
     }
 }
