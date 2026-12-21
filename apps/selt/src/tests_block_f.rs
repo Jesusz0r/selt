@@ -5668,7 +5668,6 @@ fn delegated_timeline_dots_propagate_to_ancestors_and_survive_child_close() {
         &proj_dir,
         "edit_file",
         "src/a.rs",
-        true,
     );
 
     let leader_evs = state.timeline.events_for(&t_leader);
@@ -5688,7 +5687,7 @@ fn delegated_timeline_dots_propagate_to_ancestors_and_survive_child_close() {
 
     // Grandchild propagates through child to leader.
     fs::write(proj_dir.join("src/a.rs"), "v2\n").unwrap();
-    state.record_delegated_timeline_edit(&t_grand, "bg-1", &proj_dir, "edit", "src/a.rs", true);
+    state.record_delegated_timeline_edit(&t_grand, "bg-1", &proj_dir, "edit", "src/a.rs");
     let child_evs = state.timeline.events_for(&t_child);
     assert_eq!(child_evs.len(), 1);
     assert_eq!(child_evs[0].source_label.as_deref(), Some("bg-1"));
@@ -5699,13 +5698,123 @@ fn delegated_timeline_dots_propagate_to_ancestors_and_survive_child_close() {
     assert_eq!(final_evs[1].source_label.as_deref(), Some("bg-1"));
     assert_eq!(final_evs[1].snapshot_content.as_deref(), Some("v2\n"));
 
+    // Settled subagent edits propagate to parent and ancestors.
+    fs::write(proj_dir.join("src/a.rs"), "v3\n").unwrap();
+    fs::write(proj_dir.join("src/b.rs"), "b1\n").unwrap();
+    let sub_res = selt_shared::subagent_wire::SubagentResultFile {
+        version: selt_shared::subagent_wire::SUBAGENT_RESULT_VERSION,
+        run_id: "bg-7".into(),
+        outcome: selt_shared::subagent_wire::SubagentOutcome::Settled,
+        result: "ok".into(),
+        error: None,
+        flags: Vec::new(),
+        touched: vec!["src/a.rs".into(), "src/b.rs".into()],
+        settled_at: 100,
+        usage: None,
+    };
+    assert!(state.record_settled_subagent_timeline_edits(&t_child, &sub_res));
+    assert!(
+        state
+            .timeline
+            .events_for(&t_child)
+            .iter()
+            .any(|ev| ev.source_label.as_deref() == Some("bg-7"))
+    );
+    assert!(
+        state
+            .timeline
+            .events_for(&t_leader)
+            .iter()
+            .filter(|ev| ev.source_label.as_deref() == Some("bg-7"))
+            .count()
+            == 2
+    );
+
     // Closing the child tab must leave delegated dots intact on the leader timeline.
     state.terminals.tabs.retain(|t| t.id != t_child);
     let after_close = state.timeline.events_for(&t_leader);
-    assert_eq!(after_close.len(), 2);
+    assert_eq!(after_close.len(), 4);
     assert_eq!(after_close[0].source_label.as_deref(), Some("sub-worker"));
     assert_eq!(after_close[1].source_label.as_deref(), Some("bg-1"));
+    assert_eq!(after_close[2].source_label.as_deref(), Some("bg-7"));
+    assert_eq!(after_close[3].source_label.as_deref(), Some("bg-7"));
 
+    // Worldline candidate stays isolated: its own `bg-cand` edit uses candidate cwd and never leaks.
+    let cand_dir = temp_dir("delegated-tl-cand");
+    fs::create_dir_all(cand_dir.join("src")).unwrap();
+    fs::write(cand_dir.join("src/c.rs"), "c1\n").unwrap();
+    let t_cand = state.terminals.seed_demo_tab("cand-a", b"cand\r\n");
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_cand) {
+        tab.project_key = proj_key.clone();
+        tab.cwd = cand_dir.clone();
+        tab.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_leader.clone(),
+            session_id: Some("sess-leader".into()),
+            notify_on_settle: true,
+        });
+    }
+    state
+        .worldlines
+        .seed_demo_comparison(selt_runtime::worldlines::WorldlineComparison {
+            id: "wl-test-isolation".into(),
+            primary_root: proj_dir.clone(),
+            source_git_dir: proj_dir.join(".git"),
+            object_format: "sha1".into(),
+            store_dir: cand_dir.clone(),
+            store_lifecycle: serde_json::Map::new(),
+            base_state_id: "base".into(),
+            candidate_a: selt_runtime::worldlines::CandidateInfo {
+                label: selt_runtime::worldlines::WorldlineLabel::A,
+                root: cand_dir.clone(),
+                session_dir: None,
+                head_state_id: "head-a".into(),
+                terminal_id: Some(t_cand.clone()),
+                changed_files: Vec::new(),
+            },
+            candidate_b: selt_runtime::worldlines::CandidateInfo {
+                label: selt_runtime::worldlines::WorldlineLabel::B,
+                root: proj_dir.clone(),
+                session_dir: None,
+                head_state_id: "head-b".into(),
+                terminal_id: None,
+                changed_files: Vec::new(),
+            },
+            created_at_ms: 0,
+            promoted: None,
+            challenge_prompt: None,
+        });
+    assert!(state.ancestor_timeline_parents(&t_cand).is_empty());
+    assert_eq!(state.terminal_project_root(&t_cand), Some(cand_dir.clone()));
+    let cand_res = selt_shared::subagent_wire::SubagentResultFile {
+        version: selt_shared::subagent_wire::SUBAGENT_RESULT_VERSION,
+        run_id: "bg-cand".into(),
+        outcome: selt_shared::subagent_wire::SubagentOutcome::Settled,
+        result: "ok".into(),
+        error: None,
+        flags: Vec::new(),
+        touched: vec!["src/c.rs".into()],
+        settled_at: 101,
+        usage: None,
+    };
+    assert!(state.record_settled_subagent_timeline_edits(&t_cand, &cand_res));
+    assert_eq!(
+        state
+            .timeline
+            .events_for(&t_cand)
+            .iter()
+            .filter(|ev| ev.source_label.as_deref() == Some("bg-cand"))
+            .count(),
+        1
+    );
+    assert!(
+        state
+            .timeline
+            .events_for(&t_leader)
+            .iter()
+            .all(|ev| ev.source_label.as_deref() != Some("bg-cand"))
+    );
+
+    let _ = fs::remove_dir_all(&cand_dir);
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }

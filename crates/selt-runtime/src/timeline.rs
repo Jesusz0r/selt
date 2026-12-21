@@ -299,6 +299,76 @@ impl TerminalTimelineState {
         self.last_tool_at.clear();
     }
 
+    fn last_tool_snapshot_for_path(&self, rel_path: &str) -> Option<&Option<String>> {
+        self.events.iter().rev().find_map(|ev| match &ev.kind {
+            TimelineEventKind::Tool {
+                rel_path: Some(p), ..
+            } if p == rel_path => Some(&ev.snapshot_content),
+            _ => None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_tool_event(
+        &mut self,
+        terminal_id: &str,
+        tool_name: &str,
+        rel_path: Option<String>,
+        ok: bool,
+        snapshot: Option<String>,
+        source_label: Option<&str>,
+        now: u64,
+    ) {
+        if let Some(rel) = rel_path.as_deref()
+            && let Some(idx) =
+                find_unattributed_watcher_dup_index(&self.events, rel, &snapshot, now)
+            && let Some(ev) = self.events.get_mut(idx)
+        {
+            ev.timestamp_ms = now;
+            ev.kind = TimelineEventKind::Tool {
+                name: tool_name.to_string(),
+                rel_path,
+                ok,
+            };
+            ev.snapshot_content = snapshot;
+            ev.source_label = source_label.map(ToString::to_string);
+            ev.state_id = Some(compute_event_state_id(ev));
+            return;
+        }
+        if ok
+            && let Some(rel) = rel_path.as_deref()
+            && let Some(last) = self.events.back_mut()
+            && last.source_label.as_deref() == source_label
+            && matches!(
+                &last.kind,
+                TimelineEventKind::Tool { rel_path: Some(p), ok: true, .. } if p == rel
+            )
+        {
+            last.timestamp_ms = now;
+            last.kind = TimelineEventKind::Tool {
+                name: tool_name.to_string(),
+                rel_path,
+                ok,
+            };
+            last.snapshot_content = snapshot;
+            last.state_id = Some(compute_event_state_id(last));
+            return;
+        }
+        self.push_event(TimelineEvent {
+            seq: 0,
+            timestamp_ms: now,
+            terminal_id: terminal_id.to_string(),
+            kind: TimelineEventKind::Tool {
+                name: tool_name.to_string(),
+                rel_path,
+                ok,
+            },
+            snapshot_content: snapshot,
+            state_id: None,
+            source_label: source_label.map(ToString::to_string),
+        });
+    }
+
     fn push_event(&mut self, mut ev: TimelineEvent) -> u64 {
         self.next_seq += 1;
         ev.seq = self.next_seq;
@@ -312,6 +382,30 @@ impl TerminalTimelineState {
         self.events.push_back(ev);
         seq
     }
+}
+
+fn find_unattributed_watcher_dup_index(
+    events: &VecDeque<TimelineEvent>,
+    rel_path: &str,
+    snapshot: &Option<String>,
+    now: u64,
+) -> Option<usize> {
+    for (idx, ev) in events.iter().enumerate().rev() {
+        if matches!(ev.kind, TimelineEventKind::AgentStart { .. }) {
+            break;
+        }
+        if ev.source_label.is_none()
+            && matches!(
+                &ev.kind,
+                TimelineEventKind::DiskChange { rel_path: p } if p == rel_path
+            )
+            && (&ev.snapshot_content == snapshot
+                || now.saturating_sub(ev.timestamp_ms) < TOOL_CHANGE_DEDUP_MS)
+        {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Deterministic SHA-256 hex digest for fail-closed review revert guards.
@@ -727,6 +821,37 @@ impl TimelineReviewStore {
         changed || rv.modified.len() != prev_len
     }
 
+    fn review_baseline_snapshot(
+        &self,
+        scope: &ReviewScope,
+        rel_path: &str,
+    ) -> Option<Option<String>> {
+        self.review_scopes
+            .get(scope)
+            .and_then(|rv| rv.baselines.get(rel_path))
+            .and_then(|b| match b {
+                BaselineState::Created => Some(None),
+                BaselineState::Existing(s) => Some(Some(s.clone())),
+                BaselineState::Unknown => None,
+            })
+    }
+
+    fn record_review_scope_mutation(
+        &mut self,
+        scope: ReviewScope,
+        rel_path: &str,
+        snapshot: Option<String>,
+        now: u64,
+    ) {
+        let rv = self.review_scopes.entry(scope).or_default();
+        let baseline = rv
+            .baselines
+            .entry(rel_path.to_string())
+            .or_insert(BaselineState::Unknown)
+            .clone();
+        update_modified_entry(rv, rel_path, baseline, snapshot, now);
+    }
+
     /// Record a structured sidecar event from an agent terminal.
     pub fn record_sidecar_event(&mut self, project_root: Option<&Path>, event: &SidecarEvent) {
         let now = now_ms();
@@ -775,6 +900,12 @@ impl TimelineReviewStore {
                     (Some(root), Some(rel)) => read_bounded_utf8(&root.join(rel)),
                     _ => None,
                 };
+                let rv_baseline = rel_path
+                    .as_deref()
+                    .and_then(|rel| self.review_baseline_snapshot(&scope, rel));
+                if *ok && let Some(rel) = rel_path.as_deref() {
+                    self.record_review_scope_mutation(scope, rel, snapshot.clone(), now);
+                }
                 let st = self
                     .by_terminal
                     .entry(event.terminal_id.clone())
@@ -788,15 +919,8 @@ impl TimelineReviewStore {
                         *count -= 1;
                     }
                 }
-                let rv_baseline = rel_path.as_deref().and_then(|rel| {
-                    self.review_scopes
-                        .get(&scope)
-                        .and_then(|rv| rv.baselines.get(rel))
-                        .and_then(|b| match b {
-                            BaselineState::Created => Some(None),
-                            BaselineState::Existing(s) => Some(Some(s.clone())),
-                            BaselineState::Unknown => None,
-                        })
+                let has_watcher_dup = rel_path.as_deref().is_some_and(|rel| {
+                    find_unattributed_watcher_dup_index(&st.events, rel, &snapshot, now).is_some()
                 });
                 let prev_snapshot = rel_path
                     .as_deref()
@@ -805,17 +929,9 @@ impl TimelineReviewStore {
                     st.last_tool_at.insert(rel.to_string(), now);
                     st.record_last_snapshot(rel.to_string(), snapshot.clone());
                 }
-                if *ok && let Some(rel) = rel_path.as_deref() {
-                    let rv = self.review_scopes.entry(scope).or_default();
-                    let baseline = rv
-                        .baselines
-                        .entry(rel.to_string())
-                        .or_insert(BaselineState::Unknown)
-                        .clone();
-                    update_modified_entry(rv, rel, baseline, snapshot.clone(), now);
-                }
-                // Suppress noise dots when disk content did not change on a tracked project.
-                if project_root.is_some() {
+                // Suppress noise dots when disk content did not change on a tracked project
+                // (unless upgrading an unattributed watcher dot).
+                if project_root.is_some() && !has_watcher_dup {
                     if !*ok && (rel_path.is_none() || prev_snapshot.as_ref() == Some(&snapshot)) {
                         return;
                     }
@@ -823,45 +939,7 @@ impl TimelineReviewStore {
                         return;
                     }
                 }
-                // Fold watcher-before-ToolEnd duplicates or consecutive edits to the same file.
-                if let Some(rel) = rel_path.as_deref()
-                    && let Some(last) = st.events.back_mut()
-                {
-                    let watcher_dup = matches!(
-                        &last.kind,
-                        TimelineEventKind::DiskChange { rel_path: p } if p == rel
-                    ) && (last.snapshot_content == snapshot
-                        || now.saturating_sub(last.timestamp_ms) < TOOL_CHANGE_DEDUP_MS);
-                    let same_file_tool = *ok
-                        && matches!(
-                            &last.kind,
-                            TimelineEventKind::Tool { rel_path: Some(p), ok: true, .. } if p == rel
-                        );
-                    if watcher_dup || same_file_tool {
-                        last.timestamp_ms = now;
-                        last.kind = TimelineEventKind::Tool {
-                            name: name.clone(),
-                            rel_path: Some(rel.to_string()),
-                            ok: *ok,
-                        };
-                        last.snapshot_content = snapshot;
-                        last.state_id = Some(compute_event_state_id(last));
-                        return;
-                    }
-                }
-                st.push_event(TimelineEvent {
-                    seq: 0,
-                    timestamp_ms: now,
-                    terminal_id: event.terminal_id.clone(),
-                    kind: TimelineEventKind::Tool {
-                        name: name.clone(),
-                        rel_path,
-                        ok: *ok,
-                    },
-                    snapshot_content: snapshot,
-                    state_id: None,
-                    source_label: None,
-                });
+                st.upsert_tool_event(&event.terminal_id, name, rel_path, *ok, snapshot, None, now);
             }
             SidecarEventKind::AgentSettled { outcome, .. } => {
                 let st = self
@@ -895,8 +973,9 @@ impl TimelineReviewStore {
         }
     }
 
-    /// Record a file change performed by a delegated child sub-session or background subagent
-    /// onto a parent terminal's timeline strip, upgrading any unattributed watcher dot in place.
+    /// Record a completed file change performed by a delegated child sub-session or background
+    /// subagent onto a parent terminal's timeline strip, upgrading any unattributed watcher dot
+    /// in place.
     pub fn record_delegated_file_change(
         &mut self,
         parent_terminal_id: &str,
@@ -904,7 +983,6 @@ impl TimelineReviewStore {
         project_root: &Path,
         tool_name: &str,
         raw_path: &str,
-        ok: bool,
     ) -> bool {
         if !is_mutating_tool(tool_name) {
             return false;
@@ -921,90 +999,32 @@ impl TimelineReviewStore {
         let now = now_ms();
         let snapshot = read_bounded_utf8(&project_root.join(&rel_path));
         let scope = self.scope_for_terminal(parent_terminal_id);
-        if ok {
-            let rv = self.review_scopes.entry(scope.clone()).or_default();
-            let baseline = rv
-                .baselines
-                .entry(rel_path.clone())
-                .or_insert(BaselineState::Unknown)
-                .clone();
-            update_modified_entry(rv, &rel_path, baseline, snapshot.clone(), now);
-        }
+        let rv_baseline = self.review_baseline_snapshot(&scope, &rel_path);
+        self.record_review_scope_mutation(scope, &rel_path, snapshot.clone(), now);
         let st = self
             .by_terminal
             .entry(parent_terminal_id.to_string())
             .or_default();
-        let rv_baseline = self
-            .review_scopes
-            .get(&scope)
-            .and_then(|rv| rv.baselines.get(&rel_path))
-            .and_then(|b| match b {
-                BaselineState::Created => Some(None),
-                BaselineState::Existing(s) => Some(Some(s.clone())),
-                BaselineState::Unknown => None,
-            });
-        let prev_snapshot = st
-            .last_snapshot_by_path
-            .get(&rel_path)
+        let has_watcher_dup =
+            find_unattributed_watcher_dup_index(&st.events, &rel_path, &snapshot, now).is_some();
+        let prev_tool_snapshot = st
+            .last_tool_snapshot_for_path(&rel_path)
             .cloned()
             .or(rv_baseline);
-        let watcher_dup = st.events.back().is_some_and(|last| {
-            last.source_label.is_none()
-                && matches!(
-                    &last.kind,
-                    TimelineEventKind::DiskChange { rel_path: p } if p == &rel_path
-                )
-                && (last.snapshot_content == snapshot
-                    || now.saturating_sub(last.timestamp_ms) < TOOL_CHANGE_DEDUP_MS)
-        });
         st.last_tool_at.insert(rel_path.clone(), now);
         st.record_last_snapshot(rel_path.clone(), snapshot.clone());
-        if watcher_dup && let Some(last) = st.events.back_mut() {
-            last.timestamp_ms = now;
-            last.kind = TimelineEventKind::Tool {
-                name: tool_name.to_string(),
-                rel_path: Some(rel_path),
-                ok,
-            };
-            last.snapshot_content = snapshot;
-            last.source_label = Some(clean_label.to_string());
-            last.state_id = Some(compute_event_state_id(last));
-            return true;
-        }
-        if prev_snapshot.as_ref() == Some(&snapshot) {
+        if !has_watcher_dup && prev_tool_snapshot.as_ref() == Some(&snapshot) {
             return false;
         }
-        if ok
-            && let Some(last) = st.events.back_mut()
-            && last.source_label.as_deref() == Some(clean_label)
-            && matches!(
-                &last.kind,
-                TimelineEventKind::Tool { rel_path: Some(p), ok: true, .. } if p == &rel_path
-            )
-        {
-            last.timestamp_ms = now;
-            last.kind = TimelineEventKind::Tool {
-                name: tool_name.to_string(),
-                rel_path: Some(rel_path),
-                ok,
-            };
-            last.snapshot_content = snapshot;
-            last.state_id = Some(compute_event_state_id(last));
-            return true;
-        }
-        st.push_event(TimelineEvent {
-            seq: 0,
-            timestamp_ms: now,
-            terminal_id: parent_terminal_id.to_string(),
-            kind: TimelineEventKind::Tool {
-                name: tool_name.to_string(),
-                rel_path: Some(rel_path),
-                ok,
-            },
-            snapshot_content: snapshot,
-            state_id: None,
-            source_label: Some(clean_label.to_string()),
-        });
+        st.upsert_tool_event(
+            parent_terminal_id,
+            tool_name,
+            Some(rel_path),
+            true,
+            snapshot,
+            Some(clean_label),
+            now,
+        );
         true
     }
 

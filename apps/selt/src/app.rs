@@ -1262,28 +1262,12 @@ impl AppState {
                     mutated = true;
                 }
                 let term_root = self
-                    .terminals
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == ev.terminal_id)
-                    .and_then(|tab| {
-                        if self.worldlines.is_candidate_terminal(&tab.id)
-                            && !tab.cwd.as_os_str().is_empty()
-                        {
-                            return Some(tab.cwd.clone());
-                        }
-                        self.workspace
-                            .projects()
-                            .iter()
-                            .find(|p| p.storage_key == tab.project_key)
-                            .map(|p| p.root.clone())
-                            .or_else(|| (!tab.cwd.as_os_str().is_empty()).then(|| tab.cwd.clone()))
-                    })
+                    .terminal_project_root(&ev.terminal_id)
                     .or_else(|| active_root.clone());
                 self.timeline.record_sidecar_event(term_root.as_deref(), ev);
                 if let selt_runtime::sidecar::SidecarEventKind::ToolEnd {
                     ref name,
-                    ok,
+                    ok: true,
                     path: Some(ref raw_path),
                 } = ev.kind
                     && let Some(root) = term_root.as_deref()
@@ -1301,7 +1285,6 @@ impl AppState {
                         root,
                         name,
                         raw_path,
-                        ok,
                     );
                 }
                 self.handle_sidecar_workflow_event(ev);

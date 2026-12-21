@@ -503,6 +503,25 @@ pub(crate) fn timeline_strip(state: &AppState, p: SeltPalette) -> Option<El> {
 }
 
 impl AppState {
+    pub(crate) fn terminal_project_root(&self, terminal_id: &str) -> Option<std::path::PathBuf> {
+        self.terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == terminal_id)
+            .and_then(|tab| {
+                if self.worldlines.is_candidate_terminal(&tab.id) && !tab.cwd.as_os_str().is_empty()
+                {
+                    return Some(tab.cwd.clone());
+                }
+                self.workspace
+                    .projects()
+                    .iter()
+                    .find(|p| p.storage_key == tab.project_key)
+                    .map(|p| p.root.clone())
+                    .or_else(|| (!tab.cwd.as_os_str().is_empty()).then(|| tab.cwd.clone()))
+            })
+    }
+
     pub(crate) fn ancestor_timeline_parents(&self, terminal_id: &str) -> Vec<String> {
         if self.worldlines.is_candidate_terminal(terminal_id) {
             return Vec::new();
@@ -544,7 +563,6 @@ impl AppState {
         project_root: &std::path::Path,
         tool_name: &str,
         raw_path: &str,
-        ok: bool,
     ) {
         for parent_tid in self.ancestor_timeline_parents(child_tid) {
             self.timeline.record_delegated_file_change(
@@ -553,9 +571,36 @@ impl AppState {
                 project_root,
                 tool_name,
                 raw_path,
-                ok,
             );
         }
+    }
+
+    pub(crate) fn record_settled_subagent_timeline_edits(
+        &mut self,
+        parent_tid: &str,
+        res: &selt_shared::subagent_wire::SubagentResultFile,
+    ) -> bool {
+        if res.touched.is_empty() {
+            return false;
+        }
+        let Some(root) = self.terminal_project_root(parent_tid) else {
+            return false;
+        };
+        let mut targets = vec![parent_tid.to_string()];
+        targets.extend(self.ancestor_timeline_parents(parent_tid));
+        let mut recorded = false;
+        for target_tid in &targets {
+            for touched_path in &res.touched {
+                recorded |= self.timeline.record_delegated_file_change(
+                    target_tid,
+                    &res.run_id,
+                    &root,
+                    "edit",
+                    touched_path,
+                );
+            }
+        }
+        recorded
     }
 
     pub(crate) fn open_timeline_snapshot(&mut self, terminal_id: &str, seq: u64) {

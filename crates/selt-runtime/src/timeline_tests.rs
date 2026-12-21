@@ -728,7 +728,6 @@ fn delegated_file_change_upgrades_watcher_folds_same_source_and_restores_snapsho
         &root,
         "read_file",
         "src/a.rs",
-        true,
     ));
     assert!(!store.record_delegated_file_change(
         "parent",
@@ -736,7 +735,6 @@ fn delegated_file_change_upgrades_watcher_folds_same_source_and_restores_snapsho
         &root,
         "edit_file",
         "../outside.rs",
-        true,
     ));
     assert!(store.events_for("parent").is_empty());
 
@@ -755,7 +753,6 @@ fn delegated_file_change_upgrades_watcher_folds_same_source_and_restores_snapsho
         &root,
         "edit_file",
         "src/a.rs",
-        true,
     ));
     let evs1 = store.events_for("parent");
     assert_eq!(evs1.len(), 1);
@@ -778,7 +775,6 @@ fn delegated_file_change_upgrades_watcher_folds_same_source_and_restores_snapsho
         &root,
         "edit_file",
         "src/a.rs",
-        true,
     ));
     let evs2 = store.events_for("parent");
     assert_eq!(evs2.len(), 1);
@@ -788,7 +784,7 @@ fn delegated_file_change_upgrades_watcher_folds_same_source_and_restores_snapsho
 
     // Edit from a distinct delegated source (`bg-1`) preserves a separate dot.
     fs::write(root.join("src/a.rs"), "v3\n").unwrap();
-    assert!(store.record_delegated_file_change("parent", "bg-1", &root, "edit", "src/a.rs", true,));
+    assert!(store.record_delegated_file_change("parent", "bg-1", &root, "edit", "src/a.rs"));
     let evs3 = store.events_for("parent");
     assert_eq!(evs3.len(), 2);
     assert_eq!(evs3[1].source_label.as_deref(), Some("bg-1"));
@@ -802,6 +798,124 @@ fn delegated_file_change_upgrades_watcher_folds_same_source_and_restores_snapsho
     assert_eq!(rel, "src/a.rs");
     assert_eq!(restored, "v2\n");
     assert_eq!(fs::read_to_string(root.join("src/a.rs")).unwrap(), "v2\n");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn parent_own_edit_after_delegated_edit_does_not_overwrite_or_inherit_source_label() {
+    let root = temp_root("parent-after-delegated");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "v0\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    store.capture_baseline_if_missing("parent", &root, "src/a.rs");
+
+    fs::write(root.join("src/a.rs"), "v1\n").unwrap();
+    assert!(store.record_delegated_file_change(
+        "parent",
+        "worker-a",
+        &root,
+        "edit_file",
+        "src/a.rs",
+    ));
+
+    fs::write(root.join("src/a.rs"), "v2\n").unwrap();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "parent".into(),
+            generation: 1,
+            kind: SidecarEventKind::ToolEnd {
+                name: "edit_file".into(),
+                ok: true,
+                path: Some("src/a.rs".into()),
+            },
+        },
+    );
+
+    let evs = store.events_for("parent");
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].source_label.as_deref(), Some("worker-a"));
+    assert_eq!(evs[0].snapshot_content.as_deref(), Some("v1\n"));
+    assert_eq!(evs[1].source_label, None);
+    assert_eq!(evs[1].snapshot_content.as_deref(), Some("v2\n"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn delegated_multi_file_subagent_survives_watcher_burst_coalescing_and_parent_settle() {
+    let root = temp_root("delegated-burst-settle");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "v0a\n").unwrap();
+    fs::write(root.join("src/b.rs"), "v0b\n").unwrap();
+
+    let mut store = TimelineReviewStore::new();
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "parent".into(),
+            generation: 1,
+            kind: SidecarEventKind::AgentStart {
+                run_id: Some("run-1".into()),
+            },
+        },
+    );
+    store.capture_baseline_if_missing("parent", &root, "src/a.rs");
+    store.capture_baseline_if_missing("parent", &root, "src/b.rs");
+
+    // Watcher fires for both files inside CHANGE_BURST_MS, coalescing `a.rs` into `b.rs`.
+    fs::write(root.join("src/a.rs"), "v1a\n").unwrap();
+    store.record_disk_change("parent", &root, "src/a.rs");
+    fs::write(root.join("src/b.rs"), "v1b\n").unwrap();
+    store.record_disk_change("parent", &root, "src/b.rs");
+
+    // Parent settles before bg-1 finishes.
+    store.record_sidecar_event(
+        Some(&root),
+        &SidecarEvent {
+            terminal_id: "parent".into(),
+            generation: 1,
+            kind: SidecarEventKind::AgentSettled {
+                outcome: Some("success".into()),
+                run_id: None,
+            },
+        },
+    );
+
+    assert!(store.record_delegated_file_change("parent", "bg-1", &root, "edit", "src/a.rs"));
+    assert!(store.record_delegated_file_change("parent", "bg-1", &root, "edit", "src/b.rs"));
+
+    let evs = store.events_for("parent");
+    assert!(
+        evs.iter()
+            .all(|ev| !matches!(ev.kind, TimelineEventKind::DiskChange { .. })),
+        "no DiskChange dot should remain after delegated attribution: {evs:?}"
+    );
+    let delegated: Vec<_> = evs
+        .iter()
+        .filter(|ev| ev.source_label.as_deref() == Some("bg-1"))
+        .collect();
+    assert_eq!(delegated.len(), 2);
+    assert!(matches!(
+        &delegated[0].kind,
+        TimelineEventKind::Tool {
+            rel_path: Some(p),
+            ok: true,
+            ..
+        } if p == "src/b.rs"
+    ));
+    assert_eq!(delegated[0].snapshot_content.as_deref(), Some("v1b\n"));
+    assert!(matches!(
+        &delegated[1].kind,
+        TimelineEventKind::Tool {
+            rel_path: Some(p),
+            ok: true,
+            ..
+        } if p == "src/a.rs"
+    ));
+    assert_eq!(delegated[1].snapshot_content.as_deref(), Some("v1a\n"));
 
     let _ = fs::remove_dir_all(&root);
 }
