@@ -302,16 +302,14 @@ pub(crate) fn op_repo_review_status(req: &Value) -> Result<Value, String> {
         let head_text = if let Some(tree) = head_tree.as_ref() {
             match tree_lookup(&repo, tree.id(), &repo_rel, TreeLookupKind::Blob)? {
                 Some((_, oid)) => {
-                    let size = git_blob_size_bounded(&repo, oid, &format!("blob {repo_rel}"))?;
-                    if size > MAX_TEXT_BYTES as u64 {
-                        continue;
-                    }
-                    let bytes = git_blob_bytes_bounded(
+                    let Ok(bytes) = git_blob_bytes_bounded(
                         &repo,
                         oid,
                         MAX_TEXT_BYTES as u64,
                         &format!("blob {repo_rel}"),
-                    )?;
+                    ) else {
+                        continue;
+                    };
                     match String::from_utf8(bytes) {
                         Ok(text) => Some(text),
                         Err(_) => continue,
