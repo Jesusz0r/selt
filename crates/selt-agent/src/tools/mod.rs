@@ -8,6 +8,7 @@ pub mod fs_edit;
 pub(crate) mod fs_instructions;
 pub mod fs_tools;
 pub mod handoff;
+pub mod memory;
 pub mod net;
 pub mod preview;
 pub mod schedule;
@@ -59,6 +60,7 @@ pub struct ToolContext {
     pub provider: Option<ProviderId>,
     pub worldline_candidate: bool,
     pub project_key: Option<String>,
+    pub memory_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,6 +516,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
         browser::browser_tool_definition(),
         desktop::desktop_tool_definition(),
         sessions::sessions_tool_definition(),
+        memory::memory_tool_definition(),
         handoff::handoff_tool_definition(),
         schedule::schedule_tool_definition(),
         secret::secret_tool_definition(),
@@ -534,6 +537,7 @@ pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> Too
         "browser" => browser::run_browser(ctx, input),
         "desktop" => desktop::run_desktop(ctx, input),
         "sessions" => sessions::run_sessions(ctx, input),
+        "memory" => memory::run_memory(ctx, input),
         "handoff" => handoff::run_handoff(ctx, input),
         "schedule" => schedule::run_schedule(ctx, input),
         "secret" => secret::run_secret(ctx, input),

@@ -424,6 +424,7 @@ impl AppState {
         self.refresh_cli_install_status();
         self.refresh_mcp_inventory();
         self.refresh_project_permissions();
+        self.refresh_settings_memories();
         self.refresh_companion_status();
         if self.settings_tab == crate::settings::SettingsTab::AgentAlerts {
             self.refresh_authenticated_model_catalogs(false);

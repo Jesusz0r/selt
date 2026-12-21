@@ -261,6 +261,8 @@ fn engine_fans_in_settled_subagent_results_and_tui_renders_sub_badge() {
         user_skill_dir: None,
         date_override: None,
         include_probes: false,
+        memory_root: None,
+        project_key: None,
     });
     let mut app = TuiApp::new(TuiSessionConfig {
         provider: Some(ProviderId::Anthropic),

@@ -354,6 +354,8 @@ fn front_matter_determinism_and_skill_rule_caps() {
         user_skill_dir: Some(home.join(".agents/skills")),
         date_override: Some("2026-12-14".to_string()),
         include_probes: false,
+        memory_root: None,
+        project_key: None,
     };
     let a = build_frozen_system(&opts);
     let b = build_frozen_system(&opts);
@@ -546,6 +548,8 @@ fn skills_override_nested_and_instruction_caps_and_v0180_session_jsonl() {
         user_skill_dir: Some(user_skills),
         date_override: Some("2026-12-14".to_string()),
         include_probes: false,
+        memory_root: None,
+        project_key: None,
     });
     assert_eq!(
         frozen.diagnostics.user_instructions,

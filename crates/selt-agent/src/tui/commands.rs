@@ -71,6 +71,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "List discovered skills or load <name>",
     },
     SlashCommand {
+        name: "/memory",
+        description: "Inspect or manage saved memories (/memory [show|delete|clear])",
+    },
+    SlashCommand {
         name: "/plan",
         description: "Toggle read-only /plan execution gate",
     },
@@ -763,6 +767,18 @@ pub fn execute_slash_command(
             SlashOutcome::ResumeSession
         }
         "/mcp" => execute_mcp_command(app, raw, auth_store, project_root),
+        "/memory" => {
+            let Some(mem_root) = crate::prefs::default_memory_root() else {
+                app.push_system("(cannot locate memory directory)", true);
+                return SlashOutcome::Handled;
+            };
+            let pkey = crate::prefs::resolve_project_key_for_cwd(project_root, false);
+            match execute_memory_slash_command(args, &mem_root, pkey.as_deref()) {
+                Ok(msg) => app.push_system(msg, false),
+                Err(err) => app.push_system(err, true),
+            }
+            SlashOutcome::Handled
+        }
         other => {
             if let Some(rest) = raw.trim().strip_prefix('/')
                 && let Some((skill, req)) = find_matching_skill(&app.skills, rest)
@@ -775,6 +791,92 @@ pub fn execute_slash_command(
             );
             SlashOutcome::Handled
         }
+    }
+}
+
+/// Execute `/memory [show|delete|clear]` against `memory_root` and `project_key`.
+pub fn execute_memory_slash_command(
+    args: &[&str],
+    memory_root: &Path,
+    project_key: Option<&str>,
+) -> Result<String, String> {
+    use selt_shared::memory::{
+        MemoryScope, clear_memories, delete_memory, list_memories, read_memory,
+    };
+
+    if args.is_empty() || args[0] == "list" {
+        let scope_filter = match args.get(1).copied() {
+            Some(raw) => Some(
+                MemoryScope::parse(raw)
+                    .ok_or_else(|| format!("Invalid scope '{raw}' (use 'user' or 'project')."))?,
+            ),
+            None => None,
+        };
+        let entries = list_memories(memory_root, scope_filter, project_key);
+        if entries.is_empty() {
+            return Ok("No saved memories.".to_string());
+        }
+        let mut lines = vec![format!("Saved memories ({}):", entries.len())];
+        for e in entries {
+            lines.push(format!(
+                "  [{}] {} — {} ({})",
+                e.scope.as_str(),
+                e.slug,
+                e.title,
+                e.summary
+            ));
+        }
+        return Ok(lines.join("\n"));
+    }
+
+    match args[0] {
+        "show" => {
+            let (Some(scope_raw), Some(slug)) = (args.get(1).copied(), args.get(2).copied()) else {
+                return Err("Usage: /memory show <user|project> <slug>".to_string());
+            };
+            let scope = MemoryScope::parse(scope_raw)
+                .ok_or_else(|| format!("Invalid scope '{scope_raw}' (use 'user' or 'project')."))?;
+            let entry = read_memory(memory_root, scope, project_key, slug)?;
+            Ok(format!(
+                "[{}] {} — {}\n{}\n\n{}",
+                entry.scope.as_str(),
+                entry.slug,
+                entry.title,
+                entry.summary,
+                entry.content
+            ))
+        }
+        "delete" | "rm" => {
+            let (Some(scope_raw), Some(slug)) = (args.get(1).copied(), args.get(2).copied()) else {
+                return Err("Usage: /memory delete <user|project> <slug>".to_string());
+            };
+            let scope = MemoryScope::parse(scope_raw)
+                .ok_or_else(|| format!("Invalid scope '{scope_raw}' (use 'user' or 'project')."))?;
+            let removed = delete_memory(memory_root, scope, project_key, slug)?;
+            if removed {
+                Ok(format!(
+                    "Deleted [{}] memory '{slug}'. (Index refreshes on next session or /clear.)",
+                    scope.as_str()
+                ))
+            } else {
+                Ok(format!("No [{}] memory named '{slug}'.", scope.as_str()))
+            }
+        }
+        "clear" => {
+            let Some(scope_raw) = args.get(1).copied() else {
+                return Err("Usage: /memory clear <user|project>".to_string());
+            };
+            let scope = MemoryScope::parse(scope_raw)
+                .ok_or_else(|| format!("Invalid scope '{scope_raw}' (use 'user' or 'project')."))?;
+            let removed = clear_memories(memory_root, scope, project_key)?;
+            Ok(format!(
+                "Cleared {removed} [{}] memory entries. (Index refreshes on next session or /clear.)",
+                scope.as_str()
+            ))
+        }
+        other => Err(format!(
+            "Unknown /memory subcommand '{other}'. Usage: /memory [list|show|delete|clear]"
+        )),
     }
 }
 
@@ -1035,6 +1137,93 @@ mod tests {
         );
         assert_eq!(handoff_app.session_title.as_deref(), Some("PKCE Handoff"));
         assert!(handoff_app.session_title_custom);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_slash_command_and_zone1_index_work() {
+        use crate::front_matter::{FrontMatterOpts, build_frozen_system};
+        use selt_shared::memory::{MemorySaveInput, MemoryScope, save_memory};
+
+        let root = temp_dir("memory");
+        let mem_root = root.join("memories");
+        let pkey = "demo-proj";
+
+        assert_eq!(
+            execute_memory_slash_command(&[], &mem_root, Some(pkey)).unwrap(),
+            "No saved memories."
+        );
+
+        let opts = FrontMatterOpts {
+            cwd: root.clone(),
+            user_agents_path: None,
+            user_skill_dir: None,
+            date_override: Some("2026-01-01".to_string()),
+            include_probes: false,
+            memory_root: Some(mem_root.clone()),
+            project_key: Some(pkey.to_string()),
+        };
+        let frozen_empty = build_frozen_system(&opts);
+        assert!(!frozen_empty.section_bytes.contains_key("memory_index"));
+        assert!(!frozen_empty.system.contains("<memory_index"));
+
+        save_memory(
+            &mem_root,
+            Some(pkey),
+            &MemorySaveInput {
+                scope: MemoryScope::User,
+                slug: "tone".to_string(),
+                title: "Concise Spanish".to_string(),
+                summary: "Reply concisely in Spanish.".to_string(),
+                content: "Prefer concise Spanish replies with direct links.".to_string(),
+            },
+        )
+        .unwrap();
+        save_memory(
+            &mem_root,
+            Some(pkey),
+            &MemorySaveInput {
+                scope: MemoryScope::Project,
+                slug: "deploy-cmd".to_string(),
+                title: "Deploy command".to_string(),
+                summary: "Deploy via CI release tag.".to_string(),
+                content: "Never run local cargo build; use lint.yml first.".to_string(),
+            },
+        )
+        .unwrap();
+
+        let frozen = build_frozen_system(&opts);
+        assert!(frozen.section_bytes.contains_key("memory_index"));
+        assert!(frozen.system.contains("<memory_index>"));
+        assert!(frozen.system.contains("slug=\"tone\""));
+        assert!(frozen.system.contains("slug=\"deploy-cmd\""));
+
+        let listed = execute_memory_slash_command(&[], &mem_root, Some(pkey)).unwrap();
+        assert!(listed.contains("[user] tone"));
+        assert!(listed.contains("[project] deploy-cmd"));
+
+        let shown =
+            execute_memory_slash_command(&["show", "project", "deploy-cmd"], &mem_root, Some(pkey))
+                .unwrap();
+        assert!(shown.contains("Never run local cargo build; use lint.yml first."));
+
+        let deleted = execute_memory_slash_command(
+            &["delete", "project", "deploy-cmd"],
+            &mem_root,
+            Some(pkey),
+        )
+        .unwrap();
+        assert!(deleted.contains("Deleted [project] memory 'deploy-cmd'"));
+
+        let cleared =
+            execute_memory_slash_command(&["clear", "user"], &mem_root, Some(pkey)).unwrap();
+        assert!(cleared.contains("Cleared 1 [user] memory entries"));
+
+        assert_eq!(
+            execute_memory_slash_command(&[], &mem_root, Some(pkey)).unwrap(),
+            "No saved memories."
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

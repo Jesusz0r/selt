@@ -5,21 +5,56 @@ use std::path::{Path, PathBuf};
 use selt_shared::preferences::{
     AppPreferences, default_app_preferences, normalize_app_preferences,
 };
+use selt_shared::project_keys::{
+    ProjectKeyRegistry, canonicalize_project_key, sanitize_session_dir,
+};
 
 use crate::providers::ProviderId;
 
-/// Resolve the active app's `preferences.json` path without touching host state when unset.
-pub fn default_preferences_path() -> Option<PathBuf> {
+/// Resolve the active app's data directory (`$SELT_DATA_DIR` or `$HOME/.selt/app`).
+pub fn default_app_data_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("SELT_DATA_DIR").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(dir).join("preferences.json"));
+        return Some(PathBuf::from(dir));
     }
     let home = std::env::var_os("HOME").filter(|s| !s.is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join(".selt")
-            .join("app")
-            .join("preferences.json"),
-    )
+    Some(PathBuf::from(home).join(".selt").join("app"))
+}
+
+/// Resolve the active app's `preferences.json` path without touching host state when unset.
+pub fn default_preferences_path() -> Option<PathBuf> {
+    default_app_data_dir().map(|d| d.join("preferences.json"))
+}
+
+/// Resolve the active app's persistent memory root (`<data_dir>/memories`).
+pub fn default_memory_root() -> Option<PathBuf> {
+    default_app_data_dir().map(|d| d.join("memories"))
+}
+
+/// Resolve the canonical `project_key` for `cwd`.
+///
+/// Prefers `SELT_PROJECT_KEY` when launched from Selt Desktop; otherwise uses the
+/// app's `ProjectKeyRegistry` (read-only `lookup_key` unless `create_if_missing` is true).
+pub fn resolve_project_key_for_cwd(cwd: &Path, create_if_missing: bool) -> Option<String> {
+    if let Ok(raw) = std::env::var("SELT_PROJECT_KEY")
+        && !raw.trim().is_empty()
+    {
+        return Some(canonicalize_project_key(raw.trim()));
+    }
+    let canon = std::fs::canonicalize(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if let Some(data_dir) = default_app_data_dir() {
+        let registry = ProjectKeyRegistry::new(data_dir.join("project-keys.json"));
+        if create_if_missing {
+            if let Ok(key) = registry.key_for(&canon) {
+                return Some(key);
+            }
+        } else if let Some(key) = registry.lookup_key(&canon) {
+            return Some(key);
+        }
+    }
+    Some(sanitize_session_dir(&canon))
 }
 
 /// Load and normalize `AppPreferences` from `path`, returning defaults when absent or invalid.

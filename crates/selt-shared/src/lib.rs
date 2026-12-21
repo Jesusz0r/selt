@@ -5,6 +5,7 @@ pub mod commands;
 pub mod durable_write;
 pub mod fsync;
 pub mod github_ref;
+pub mod memory;
 pub mod permissions;
 pub mod plan_task;
 pub mod preferences;

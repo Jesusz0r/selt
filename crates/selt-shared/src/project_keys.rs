@@ -108,13 +108,13 @@ fn lock_path_for(path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-struct FileLockGuard {
+pub(crate) struct FileLockGuard {
     file: fs::File,
 }
 
 #[cfg(unix)]
 impl FileLockGuard {
-    fn acquire(lock_path: &Path) -> io::Result<Self> {
+    pub(crate) fn acquire(lock_path: &Path) -> io::Result<Self> {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -153,11 +153,11 @@ impl Drop for FileLockGuard {
 }
 
 #[cfg(not(unix))]
-struct FileLockGuard;
+pub(crate) struct FileLockGuard;
 
 #[cfg(not(unix))]
 impl FileLockGuard {
-    fn acquire(_lock_path: &Path) -> io::Result<Self> {
+    pub(crate) fn acquire(_lock_path: &Path) -> io::Result<Self> {
         Ok(Self)
     }
 }
@@ -182,6 +182,19 @@ impl ProjectKeyRegistry {
             file,
             state: Mutex::new(RegistryState::Unloaded),
         }
+    }
+
+    /// Read-only lookup returning an already-claimed storage key for `canonical_root`
+    /// without creating or modifying `project-keys.json`.
+    pub fn lookup_key(&self, canonical_root: &str) -> Option<String> {
+        let raw = fs::read_to_string(&self.file).ok()?;
+        let parsed: ClaimsFile = serde_json::from_str(&raw).ok()?;
+        parsed
+            .claims
+            .0
+            .into_iter()
+            .find(|(_, owner)| owner == canonical_root)
+            .map(|(key, _)| key)
     }
 
     /// Returns the durable storage key for `canonical_root`, claiming one if absent.

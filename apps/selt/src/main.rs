@@ -41,6 +41,7 @@ mod settings;
 mod settings_companion;
 mod settings_mcp;
 mod settings_mcp_ops;
+mod settings_memories;
 mod settings_models;
 mod settings_sounds;
 mod settings_tabs;

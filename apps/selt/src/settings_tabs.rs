@@ -864,7 +864,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
         .gap(18.0)
         .child(section_heading(
             "Agent & Alerts",
-            "Models, permissions, allow rules, notifications, and alert sounds.",
+            "Models, permissions, allow rules, saved memories, notifications, and alert sounds.",
             p,
         ))
         .child(crate::settings_models::agent_models_section(state, p))
@@ -877,6 +877,7 @@ pub(crate) fn agent_alerts_tab(state: &AppState, p: SeltPalette) -> El {
                 .child(perm_pills),
         )
         .child(rules_box)
+        .child(crate::settings_memories::agent_memories_section(state, p))
         .child(
             col()
                 .key("settings-agent-behavior-section")

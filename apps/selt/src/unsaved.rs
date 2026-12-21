@@ -100,6 +100,7 @@ impl AppState {
             self.refresh_review_hunks();
             self.refresh_tree();
             self.refresh_project_permissions();
+            self.refresh_settings_memories();
             crate::terminal_chooser::sync_terminals_for_active_project(self);
             self.plan_board_ui.source_file = None;
             self.plan_board_ui.tasks.clear();
@@ -927,6 +928,8 @@ impl AppState {
         self.refresh_git_review_status();
         self.refresh_review_hunks();
         self.refresh_tree();
+        self.refresh_project_permissions();
+        self.refresh_settings_memories();
         crate::terminal_chooser::sync_terminals_for_active_project(self);
         self.persist_preferences_if_healthy();
     }

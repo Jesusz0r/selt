@@ -74,12 +74,16 @@ fn print_help() {
 
 fn run_prefix_measure(dir: PathBuf) {
     let (user_agents_path, user_skill_dir) = default_user_paths();
+    let memory_root = selt_agent::prefs::default_memory_root();
+    let project_key = selt_agent::prefs::resolve_project_key_for_cwd(&dir, false);
     let frozen = build_frozen_system(&FrontMatterOpts {
         cwd: dir,
         user_agents_path,
         user_skill_dir,
         date_override: None,
         include_probes: false,
+        memory_root,
+        project_key,
     });
     println!("System UTF-8 bytes: {}", frozen.system.len());
     for section in [
@@ -88,6 +92,7 @@ fn run_prefix_measure(dir: PathBuf) {
         "user_instructions",
         "skill_index",
         "project_instructions",
+        "memory_index",
     ] {
         let bytes = frozen.section_bytes.get(section).copied().unwrap_or(0);
         println!("  {section}: {bytes}");
@@ -102,12 +107,33 @@ fn run_prefix_measure(dir: PathBuf) {
 
 fn run_doctor(dir: PathBuf) {
     let (user_agents_path, user_skill_dir) = default_user_paths();
+    let memory_root = selt_agent::prefs::default_memory_root();
+    let project_key = selt_agent::prefs::resolve_project_key_for_cwd(&dir, false);
+    let (memories_user, memories_project) = match memory_root.as_deref() {
+        Some(root) => (
+            selt_shared::memory::list_memories(
+                root,
+                Some(selt_shared::memory::MemoryScope::User),
+                None,
+            )
+            .len(),
+            selt_shared::memory::list_memories(
+                root,
+                Some(selt_shared::memory::MemoryScope::Project),
+                project_key.as_deref(),
+            )
+            .len(),
+        ),
+        None => (0, 0),
+    };
     let frozen = build_frozen_system(&FrontMatterOpts {
         cwd: dir,
         user_agents_path,
         user_skill_dir,
         date_override: None,
         include_probes: false,
+        memory_root,
+        project_key,
     });
     println!("selt-agent doctor:");
     println!(
@@ -124,6 +150,8 @@ fn run_doctor(dir: PathBuf) {
     );
     println!("  skills_omitted: {}", frozen.diagnostics.skills_omitted);
     println!("  scan_capped: {}", frozen.diagnostics.scan_capped);
+    println!("  memories_user: {memories_user}");
+    println!("  memories_project: {memories_project}");
 }
 
 fn run_print_prompt(args: &[String]) -> ExitCode {
@@ -257,6 +285,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| env::temp_dir().join(format!("selt-agent-print-{session_id}")));
     let agent_home_dir = default_auth_path().and_then(|p| p.parent().map(Path::to_path_buf));
     let permission_rules = selt_agent::tui::load_project_permission_rules(&cwd);
+    let mem_cwd = cwd.clone();
     let mut engine = AgentEngine::new(
         AgentConfig {
             provider,
@@ -285,7 +314,11 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
         },
         client,
     )
-    .with_preferences_path(selt_agent::prefs::default_preferences_path());
+    .with_preferences_path(selt_agent::prefs::default_preferences_path())
+    .with_memory_config(
+        selt_agent::prefs::default_memory_root(),
+        selt_agent::prefs::resolve_project_key_for_cwd(&mem_cwd, false),
+    );
 
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
         let _ = engine.replay_existing();
@@ -674,7 +707,11 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
         },
         client,
     )
-    .with_preferences_path(selt_agent::prefs::default_preferences_path());
+    .with_preferences_path(selt_agent::prefs::default_preferences_path())
+    .with_memory_config(
+        selt_agent::prefs::default_memory_root(),
+        selt_agent::prefs::resolve_project_key_for_cwd(Path::new(&task.cwd), false),
+    );
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
         let _ = engine.replay_existing();
     }

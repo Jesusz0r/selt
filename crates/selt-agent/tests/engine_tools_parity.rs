@@ -279,6 +279,7 @@ fn bash_captures_tail_and_separates_stderr() {
         provider: None,
         worldline_candidate: false,
         project_key: None,
+        memory_root: None,
     };
     let res = execute_builtin_tool(
         &ctx,
@@ -343,6 +344,7 @@ fn fs_edit_enforces_claims_mine_crlf_fuzzy_atomic_batch_and_read_contract() {
         provider: None,
         worldline_candidate: false,
         project_key: None,
+        memory_root: None,
     };
 
     let denied_claim = execute_builtin_tool(

@@ -293,6 +293,8 @@ pub struct AgentEngine<T: ProviderTransport> {
     permission_rules_dirty: Option<Arc<AtomicBool>>,
     open_preview_tabs: Vec<String>,
     pub(crate) preferences_path: Option<PathBuf>,
+    pub(crate) memory_root: Option<PathBuf>,
+    pub(crate) memory_project_key: Option<String>,
 }
 
 pub fn encode_permission_mode(mode: AgentPermissionMode) -> u8 {
@@ -319,6 +321,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
             user_skill_dir: config.user_skill_dir.clone(),
             date_override: None,
             include_probes: true,
+            memory_root: None,
+            project_key: None,
         });
         let scope = SessionToolScope {
             worldline_candidate: config.worldline_candidate,
@@ -368,11 +372,39 @@ impl<T: ProviderTransport> AgentEngine<T> {
             permission_rules_dirty: None,
             open_preview_tabs: Vec::new(),
             preferences_path: None,
+            memory_root: None,
+            memory_project_key: None,
         }
     }
 
     pub fn with_preferences_path(mut self, path: Option<PathBuf>) -> Self {
         self.preferences_path = path;
+        self
+    }
+
+    /// Configure persistent `user`/`project` memory roots before starting turns,
+    /// rebuilding frozen Zone 1 once so `<memory_index>` stays cache-stable per session.
+    pub fn with_memory_config(
+        mut self,
+        memory_root: Option<PathBuf>,
+        project_key: Option<String>,
+    ) -> Self {
+        self.memory_root = memory_root;
+        self.memory_project_key = project_key;
+        let frozen = build_frozen_system(&FrontMatterOpts {
+            cwd: self.config.cwd.clone(),
+            user_agents_path: self.config.user_agents_path.clone(),
+            user_skill_dir: self.config.user_skill_dir.clone(),
+            date_override: None,
+            include_probes: true,
+            memory_root: self.memory_root.clone(),
+            project_key: (!self.config.worldline_candidate)
+                .then(|| self.memory_project_key.clone())
+                .flatten(),
+        });
+        self.system_hash = sha256_hex(frozen.system.as_bytes());
+        self.system = frozen.system;
+        self.allow_paths = frozen.allow_paths;
         self
     }
 

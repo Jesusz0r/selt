@@ -55,7 +55,7 @@ impl SettingsTab {
                     Self::AgentAlerts,
                     "settings-tab-agent",
                     "Agent & Alerts",
-                    "model models summary compact compaction subagent delegated effort permissions allow rules thinking auto open notifications alerts sound sounds audio chime ping bell mute",
+                    "model models summary compact compaction subagent delegated effort permissions allow rules memory memories remember thinking auto open notifications alerts sound sounds audio chime ping bell mute",
                 ),
                 (
                     Self::Mcp,
@@ -160,6 +160,7 @@ impl SettingsTab {
             }
             Self::AgentAlerts => {
                 s.refresh_project_permissions();
+                s.refresh_settings_memories();
                 s.refresh_authenticated_model_catalogs(false);
             }
             Self::Remote => s.refresh_companion_status(),

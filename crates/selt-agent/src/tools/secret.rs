@@ -773,6 +773,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
         let input = json!({
             "action": "capture_preview",

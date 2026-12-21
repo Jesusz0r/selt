@@ -284,6 +284,7 @@ fn sibling_claims_block_fs_writes_mcp_and_macos_bash_sandbox() {
         provider: None,
         worldline_candidate: false,
         project_key: None,
+        memory_root: None,
     };
     let denied = execute_builtin_tool(
         &ctx,
@@ -2161,6 +2162,7 @@ fn project_claims_block_edit_write_and_bash_across_tabs_and_exempt_worldline() {
         provider: None,
         worldline_candidate: false,
         project_key: Some("pk-e2e".into()),
+        memory_root: None,
     };
 
     // term-2 cannot edit or write inside term-1's claimed directory.

@@ -933,6 +933,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
         let r1 = run_read_file(
             &ctx,
@@ -1074,6 +1075,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
 
         let env_res = run_read_file(&ctx, &serde_json::json!({ "path": ".env" }));
@@ -1123,6 +1125,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
 
         // `glob: "*.rs"` matches nested `src/nested/deep.rs`, skips `.git/`, and caps at 8 hits.
@@ -1193,6 +1196,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
 
         let results: Vec<ToolExecResult> = std::thread::scope(|s| {
@@ -1260,6 +1264,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
 
         let no_lock = run_grep(
@@ -1334,6 +1339,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
 
         for rel in rel_files {

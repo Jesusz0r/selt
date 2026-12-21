@@ -356,6 +356,8 @@ fn tui_supports_ctrl_r_ctrl_p_osc8_entry_fold_and_pending_images() {
         user_skill_dir: None,
         date_override: None,
         include_probes: false,
+        memory_root: None,
+        project_key: None,
     })
     .diagnostics;
     let mut app = TuiApp::new(TuiSessionConfig {

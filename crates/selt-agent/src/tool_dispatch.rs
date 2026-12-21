@@ -10,7 +10,7 @@ use crate::hash::stable_json;
 pub const TOOL_CONCURRENCY: usize = 4;
 pub const READ_TOOL_CONCURRENCY: usize = 8;
 pub const SUBAGENT_SPAWN_BATCH_CAP: usize = 4;
-pub const READ_TOOLS: [&str; 5] = ["read_file", "grep", "glob", "fetch", "sessions"];
+pub const READ_TOOLS: [&str; 6] = ["read_file", "grep", "glob", "fetch", "sessions", "memory"];
 pub const FILE_WRITE_TOOLS: [&str; 3] = ["write_file", "edit", "edit_file"];
 pub const TOOL_CALL_ARGUMENT_ERROR: &str =
     "provider protocol error: tool call arguments must be a JSON object";
@@ -365,7 +365,17 @@ pub fn plan_tool_waves_with_read_only(
                         | "plan_complete"
                 )
             );
-        let is_read = (!is_sessions_mutating && READ_TOOLS.contains(&call.name.as_str()))
+        let is_memory_mutating = call.name == "memory"
+            && matches!(
+                call.input
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim),
+                Some("save" | "delete")
+            );
+        let is_read = (!is_sessions_mutating
+            && !is_memory_mutating
+            && READ_TOOLS.contains(&call.name.as_str()))
             || extra_read_only.contains(call.name.as_str());
         if is_read {
             flush_writes(&mut writes, &mut write_targets, &mut waves);
@@ -644,5 +654,41 @@ mod tests {
                 reuse_result: false,
             }]
         );
+    }
+
+    #[test]
+    fn memory_save_acts_as_serial_barrier_and_clears_read_reuse() {
+        let calls = vec![
+            ToolDispatchCall {
+                id: "1".to_string(),
+                name: "memory".to_string(),
+                input: json!({ "action": "list" }),
+            },
+            ToolDispatchCall {
+                id: "2".to_string(),
+                name: "memory".to_string(),
+                input: json!({
+                    "action": "save",
+                    "scope": "user",
+                    "slug": "rule-a",
+                    "title": "Rule A",
+                    "summary": "Summary A",
+                    "content": "Body A"
+                }),
+            },
+            ToolDispatchCall {
+                id: "3".to_string(),
+                name: "memory".to_string(),
+                input: json!({ "action": "list" }),
+            },
+        ];
+
+        let waves = plan_tool_waves(&calls).unwrap();
+        assert_eq!(waves.len(), 3);
+        assert_eq!(waves[0][0].index, 0);
+        assert_eq!(waves[1][0].index, 1);
+        assert_eq!(waves[2][0].index, 2);
+        assert_eq!(waves[2][0].duplicate_of, None);
+        assert!(!waves[2][0].reuse_result);
     }
 }

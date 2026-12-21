@@ -579,6 +579,7 @@ mod tests {
             provider: Some(ProviderId::Anthropic),
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
         let res = run_handoff(
             &ctx_deny,
@@ -640,6 +641,7 @@ mod tests {
             provider: Some(ProviderId::Anthropic),
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
         let target = CliDiscoveryTarget {
             socket_path: sock_path.clone(),
@@ -729,6 +731,7 @@ mod tests {
             provider: Some(ProviderId::Anthropic),
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
         let target = CliDiscoveryTarget {
             socket_path: sock_path.clone(),

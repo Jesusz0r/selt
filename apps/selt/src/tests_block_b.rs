@@ -424,3 +424,81 @@ fn github_intake_modal_imports_checklist_to_plan_board_and_commit_modal_edits_an
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj);
 }
+
+#[test]
+fn settings_memories_lists_switches_scope_expands_deletes_and_clears() {
+    use selt_shared::memory::{MemorySaveInput, MemoryScope, save_memory};
+
+    let data_dir = temp_dir("blockb-memories-data");
+    let proj = temp_dir("blockb-memories-proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj).unwrap();
+    let proj_key = state.active_project_key();
+    let mem_root = data_dir.join("memories");
+
+    save_memory(
+        &mem_root,
+        Some(&proj_key),
+        &MemorySaveInput {
+            scope: MemoryScope::Project,
+            slug: "proj-rule".into(),
+            title: "Project Rule".into(),
+            summary: "Use ReviewScope for diffs".into(),
+            content: "Project body details.".into(),
+        },
+    )
+    .unwrap();
+    save_memory(
+        &mem_root,
+        None,
+        &MemorySaveInput {
+            scope: MemoryScope::User,
+            slug: "user-rule".into(),
+            title: "User Rule".into(),
+            summary: "Prefer Spanish responses".into(),
+            content: "User body details.".into(),
+        },
+    )
+    .unwrap();
+
+    state.set_active_modal(ActiveModal::Settings);
+    state.settings_tab = SettingsTab::AgentAlerts;
+    state.refresh_settings_memories();
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-memories-box").is_some());
+    assert!(rt.find("memory-item-0").is_some());
+    assert!(rt.find("memory-body-0").is_none());
+
+    // Expand project memory body.
+    rt.click("memory-toggle-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("memory-body-0").is_some());
+
+    // Remove project memory.
+    rt.click("memory-remove-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.settings_memories.project_memories.is_empty());
+    assert!(rt.find("settings-memories-empty").is_some());
+
+    // Switch to User scope and clear via 2-step confirmation.
+    rt.click("memory-scope-user");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.settings_memories.user_memories.len(), 1);
+    rt.click("memory-clear-all");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.settings_memories.confirm_clear,
+        Some(MemoryScope::User)
+    );
+    assert_eq!(rt.state.settings_memories.user_memories.len(), 1);
+    rt.click("memory-clear-all");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.settings_memories.user_memories.is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}

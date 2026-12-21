@@ -290,6 +290,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         }
     }
 
@@ -323,6 +324,8 @@ mod tests {
             user_skill_dir: None,
             date_override: Some("2026-12-20".to_string()),
             include_probes: false,
+            memory_root: None,
+            project_key: None,
         };
         let frozen_before = build_frozen_system(&opts);
 

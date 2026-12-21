@@ -658,7 +658,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
             current_session_id: Some(self.config.session_id.clone()),
             provider: Some(self.config.provider),
             worldline_candidate: self.config.worldline_candidate,
-            project_key,
+            project_key: project_key.or_else(|| {
+                (!self.config.worldline_candidate)
+                    .then(|| self.memory_project_key.clone())
+                    .flatten()
+            }),
+            memory_root: self.memory_root.clone(),
         };
 
         let mut steered_now: Vec<String> = Vec::new();
@@ -830,6 +835,41 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     }
                     runnable_session_sends.push((entry.index, input_obj));
                     continue;
+                }
+                let memory_mut_action = (name == "memory")
+                    .then(|| {
+                        input_obj
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                    })
+                    .flatten()
+                    .filter(|act| matches!(*act, "save" | "delete"));
+                if let Some(act) = memory_mut_action {
+                    if self.config.plan_mode {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                            "error: /plan mode permits read-only tools only; 'memory' {act} was refused"
+                        )));
+                        continue;
+                    }
+                    if self.config.read_only {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                            "error: read-only mode refuses 'memory' {act}"
+                        )));
+                        continue;
+                    }
+                    if self.config.worldline_candidate {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                            "error: memory {act} is disabled in worldline candidates"
+                        )));
+                        continue;
+                    }
+                    if self.config.subagent.depth >= crate::subagents::MAX_SUBAGENT_DEPTH {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(format!(
+                            "error: memory {act} is restricted to primary interactive sessions; background subagents may read/search memories only"
+                        )));
+                        continue;
+                    }
                 }
                 if matches!(
                     name.as_str(),
@@ -1381,6 +1421,7 @@ mod tests {
             provider: Some(ProviderId::Anthropic),
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
         let r1 = execute_builtin_tool(&tool_ctx, "read_file", &json!({ "path": "src/lib.rs" }));
         assert!(r1.content.contains("<path_rule "));

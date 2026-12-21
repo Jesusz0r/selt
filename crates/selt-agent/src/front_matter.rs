@@ -79,6 +79,8 @@ pub struct FrontMatterOpts {
     pub user_skill_dir: Option<PathBuf>,
     pub date_override: Option<String>,
     pub include_probes: bool,
+    pub memory_root: Option<PathBuf>,
+    pub project_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +359,18 @@ pub fn build_frozen_system(opts: &FrontMatterOpts) -> FrozenSystem {
         allow_paths.insert(canon_proj_agents);
         let wrapped = format!("<project_instructions>\n{text}\n</project_instructions>");
         push_section("project_instructions", wrapped);
+    }
+
+    if let Some(memory_root) = &opts.memory_root {
+        let entries =
+            selt_shared::memory::list_memories(memory_root, None, opts.project_key.as_deref());
+        let index = selt_shared::memory::format_memory_index(
+            &entries,
+            selt_shared::memory::MEMORY_INDEX_CAP_BYTES,
+        );
+        if !index.text.is_empty() {
+            push_section("memory_index", index.text);
+        }
     }
 
     FrozenSystem {

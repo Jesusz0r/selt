@@ -142,6 +142,8 @@ pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
         user_skill_dir: opts.user_skill_dir.clone(),
         date_override: None,
         include_probes: false,
+        memory_root: crate::prefs::default_memory_root(),
+        project_key: crate::prefs::resolve_project_key_for_cwd(&opts.cwd, false),
     });
     let bundle = SessionBundle::new(&opts.session_bundle_dir);
 

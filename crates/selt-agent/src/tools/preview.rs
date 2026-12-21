@@ -1626,6 +1626,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
         let target = CliDiscoveryTarget {
             socket_path: sock,
@@ -1908,6 +1909,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
         let denied = run_preview_with_target(
             &deny_ctx,
@@ -2007,6 +2009,7 @@ mod tests {
             provider: None,
             worldline_candidate: false,
             project_key: None,
+            memory_root: None,
         };
 
         let res = run_preview_with_target(
