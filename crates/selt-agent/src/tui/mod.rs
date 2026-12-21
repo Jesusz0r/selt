@@ -162,7 +162,7 @@ pub fn run_interactive_tui(opts: InteractiveLaunchOpts) -> Result<(), String> {
     app.thinking_visible = !opts.hide_thinking;
 
     if opts.resume {
-        ops::apply_resume_session(&mut app, &bundle, now_ms());
+        ops::apply_resume_session(&mut app, &bundle, selt_shared::now_ms());
     } else if app.provider.is_none() {
         app.composer = "/login".to_string();
         app.cursor_chars = app.composer.chars().count();
@@ -1036,7 +1036,7 @@ fn run_tui_loop(
                                     true,
                                 );
                             } else {
-                                ops::apply_resume_session(app, bundle, now_ms());
+                                ops::apply_resume_session(app, bundle, selt_shared::now_ms());
                                 if let Some((title, custom)) =
                                     ops::load_session_title_into_app(app, bundle, None)
                                 {
@@ -1211,13 +1211,6 @@ fn forward_stdin_bytes<R: io::Read>(mut reader: R, key_tx: mpsc::Sender<LoopEven
             Err(_) => break,
         }
     }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

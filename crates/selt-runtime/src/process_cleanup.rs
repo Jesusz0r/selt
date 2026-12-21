@@ -86,15 +86,71 @@ pub(crate) fn wait_child_reaping_group(
     }
 }
 
-/// Spawns a background thread that reads up to `max_bytes` from `reader` and
-/// returns the captured prefix bytes.
+/// Spawns a background thread that captures up to `max_bytes` from `reader` and
+/// drains any remaining bytes until EOF so verbose children never block or hit `SIGPIPE`.
 pub(crate) fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
-    reader: R,
+    mut reader: R,
     max_bytes: usize,
 ) -> JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = reader.take(max_bytes as u64).read_to_end(&mut buf);
+        let _ = reader.by_ref().take(max_bytes as u64).read_to_end(&mut buf);
+        let mut scratch = [0u8; 4096];
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         buf
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_bounded_pipe_reader_caps_output_and_drains_remainder() {
+        let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        let expected = payload[..128].to_vec();
+        let cursor = std::io::Cursor::new(payload);
+        let got = spawn_bounded_pipe_reader(cursor, 128).join().unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_child_reaping_group_kills_on_timeout_and_cancel() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30"]);
+        set_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        assert!(
+            wait_child_reaping_group(
+                &mut child,
+                Duration::from_millis(50),
+                None,
+                Duration::from_millis(10)
+            )
+            .is_none()
+        );
+
+        let mut cmd2 = Command::new("/bin/sh");
+        cmd2.args(["-c", "sleep 30"]);
+        set_process_group(&mut cmd2);
+        let mut child2 = cmd2.spawn().unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(
+            wait_child_reaping_group(
+                &mut child2,
+                Duration::from_secs(10),
+                Some(&cancel),
+                Duration::from_millis(10),
+            )
+            .is_none()
+        );
+    }
 }

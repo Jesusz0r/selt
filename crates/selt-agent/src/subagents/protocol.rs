@@ -4,7 +4,8 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use selt_shared::now_ms;
 
 use selt_shared::subagent_wire::{
     BoundedRead, MAX_SUBAGENT_INBOX_MSGS, MAX_SUBAGENT_MESSAGE_CHARS,
@@ -12,13 +13,6 @@ use selt_shared::subagent_wire::{
     subagent_inbox_file_name, subagent_outbox_file_name,
 };
 use serde::{Deserialize, Serialize};
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentInboxMessage {

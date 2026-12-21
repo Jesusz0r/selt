@@ -629,39 +629,92 @@ impl SessionBundle {
 
     /// Fast read of the latest `(last_storage_seq, model, effort)` persisted on disk
     /// without replaying every message record into memory.
+    ///
+    /// Matches `SessionBundle::replay` semantics:
+    /// - `last_seq` is the highest `storageSeq` across valid records.
+    /// - `effort` comes from the newest `Settings` record.
+    /// - `model` comes from the newest `Settings` record where `model` is `Some(...)`.
     pub fn last_route_settings(&self) -> Result<(u64, Option<String>, Option<String>), String> {
-        let mut last_seq = self.last_storage_seq()?;
+        const TAIL_WINDOW_BYTES: u64 = 65_536;
+        let mut last_seq = 0u64;
         let mut model: Option<String> = None;
         let mut effort: Option<String> = None;
         let segments = self.list_segments()?;
-        for seg in segments.iter().rev() {
-            let file = File::open(seg)
-                .map_err(|e| format!("failed to open segment {}: {e}", seg.display()))?;
-            let mut buf = Vec::new();
-            std::io::BufReader::new(file)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("failed to read segment {}: {e}", seg.display()))?;
-            let text = String::from_utf8_lossy(&buf);
+
+        let scan_bytes = |bytes: &[u8],
+                          last_seq: &mut u64,
+                          model: &mut Option<String>,
+                          effort: &mut Option<String>| {
+            let text = String::from_utf8_lossy(bytes);
             for line in text.lines().rev() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if !trimmed.contains("\"settings\"") {
-                    continue;
-                }
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                if *last_seq == 0
+                    && let Some(seq) = val.get("storageSeq").and_then(Value::as_u64)
+                {
+                    *last_seq = seq;
+                }
                 if val.get("type").and_then(Value::as_str) != Some("settings") {
                     continue;
                 }
-                if let Some(seq) = val.get("storageSeq").and_then(Value::as_u64) {
-                    last_seq = last_seq.max(seq);
+                if effort.is_none() {
+                    *effort = val.get("effort").and_then(Value::as_str).map(String::from);
                 }
-                model = val.get("model").and_then(Value::as_str).map(String::from);
-                effort = val.get("effort").and_then(Value::as_str).map(String::from);
+                if model.is_none() {
+                    *model = val.get("model").and_then(Value::as_str).map(String::from);
+                }
+                if *last_seq > 0 && effort.is_some() && model.is_some() {
+                    break;
+                }
+            }
+        };
+
+        for seg in segments.iter().rev() {
+            let mut file = File::open(seg)
+                .map_err(|e| format!("failed to open segment {}: {e}", seg.display()))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| format!("failed to stat segment {}: {e}", seg.display()))?
+                .len();
+            if file_len == 0 {
+                continue;
+            }
+            let tail_start = file_len.saturating_sub(TAIL_WINDOW_BYTES);
+            file.seek(SeekFrom::Start(tail_start))
+                .map_err(|e| format!("failed to seek segment {}: {e}", seg.display()))?;
+            let mut buf = Vec::with_capacity((file_len - tail_start) as usize);
+            file.read_to_end(&mut buf)
+                .map_err(|e| format!("failed to read segment {}: {e}", seg.display()))?;
+            let slice = if tail_start > 0 {
+                match buf.iter().position(|&b| b == b'\n') {
+                    Some(pos) => &buf[pos + 1..],
+                    None => &[],
+                }
+            } else {
+                &buf[..]
+            };
+            scan_bytes(slice, &mut last_seq, &mut model, &mut effort);
+            if last_seq > 0 && effort.is_some() && model.is_some() {
                 return Ok((last_seq, model, effort));
+            }
+            if tail_start > 0 {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("failed to rewind segment {}: {e}", seg.display()))?;
+                let mut full = Vec::with_capacity(file_len as usize);
+                file.read_to_end(&mut full)
+                    .map_err(|e| format!("failed to read segment {}: {e}", seg.display()))?;
+                // Scan only the prefix before `tail_start` plus the dropped partial line
+                // already covered? Re-scanning full is safe because `effort`/`model`/`last_seq`
+                // are only set when still unset (`None`/`0`).
+                scan_bytes(&full, &mut last_seq, &mut model, &mut effort);
+                if last_seq > 0 && effort.is_some() && model.is_some() {
+                    return Ok((last_seq, model, effort));
+                }
             }
         }
         Ok((last_seq, model, effort))
@@ -1399,6 +1452,29 @@ mod tests {
                 2,
                 Some("anthropic/claude-sonnet-4".to_string()),
                 Some("medium".to_string())
+            )
+        );
+
+        // Later Settings with `model: None` must preserve the earlier model and update effort,
+        // matching `SessionBundle::replay` 1:1.
+        bundle
+            .append_record(&StoredSessionRecord::Settings {
+                storage_seq: 3,
+                effort: "high".to_string(),
+                model: None,
+            })
+            .unwrap();
+        let replayed = bundle.replay(None).unwrap();
+        assert_eq!(
+            bundle.last_route_settings().unwrap(),
+            (replayed.last_seq, replayed.model, replayed.effort)
+        );
+        assert_eq!(
+            bundle.last_route_settings().unwrap(),
+            (
+                3,
+                Some("anthropic/claude-sonnet-4".to_string()),
+                Some("high".to_string())
             )
         );
 

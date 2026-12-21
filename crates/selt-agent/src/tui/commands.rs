@@ -724,13 +724,11 @@ pub fn execute_slash_command(
             ) {
                 app.choice = None;
             }
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
+            let stamp = selt_shared::now_ms();
             match bundle.archive_current(stamp) {
                 Ok(_) => {
                     app.entries.clear();
+                    app.render_cache.borrow_mut().clear();
                     app.transcript_selection = None;
                     app.tokens_in = 0;
                     app.tokens_out = 0;

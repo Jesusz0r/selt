@@ -7,7 +7,6 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use git2::{ObjectFormat, Oid, Repository, RepositoryOpenFlags};
 use serde_json::Value;
@@ -17,12 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::PROMOTION_PATH_MAX_BYTES;
 use crate::store::FileIdentity;
 
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub(crate) use selt_shared::now_ms;
 
 pub(crate) fn s(v: &Value, key: &str) -> Result<String, String> {
     v.get(key)

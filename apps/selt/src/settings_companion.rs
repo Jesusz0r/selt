@@ -1,14 +1,13 @@
 //! Remote Companion Settings tab & live pairing bridge
 //! (`v0.1.80:electron/companion-server.ts` + Settings pairing UI).
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use rune::tok::{TextStyle, radius, type_};
 use rune::{Align, El, TextEdit, col, row, spacer, text, text_input};
 use selt_runtime::companion::{
     CompanionApprovalItem, CompanionAttentionPayload, CompanionBindMode, CompanionCommand,
     CompanionProjectBrief, CompanionServer, CompanionStatus, CompanionTerminalBrief,
 };
+use selt_shared::now_ms;
 use selt_shared::preferences::CompanionBindMode as PrefCompanionBindMode;
 use selt_terminal::state::TerminalTabKind;
 
@@ -50,13 +49,6 @@ fn runtime_to_pref_bind(mode: CompanionBindMode) -> PrefCompanionBindMode {
         CompanionBindMode::Loopback => PrefCompanionBindMode::Loopback,
         CompanionBindMode::Tailscale => PrefCompanionBindMode::Tailscale,
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 impl AppState {

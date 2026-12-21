@@ -619,12 +619,14 @@ pub fn run_compact_session(app: &mut TuiApp, bundle: &SessionBundle) {
     }
 
     let mut summarized = false;
-    if let Some(plan) = plan_summarization_span(
-        &replayed.messages,
-        app.context_window,
-        app.estimated_context_tokens,
-        true,
-    ) {
+    let current_tokens = replayed
+        .messages
+        .iter()
+        .map(estimate_message_tokens)
+        .sum::<u64>();
+    if let Some(plan) =
+        plan_summarization_span(&replayed.messages, app.context_window, current_tokens, true)
+    {
         let serialized =
             crate::compaction::serialize_for_summary(&replayed.messages[..plan.evict_count], 2_000);
         let summary = if serialized.is_empty() {
@@ -1200,6 +1202,82 @@ mod tests {
 
         let third = run_read_file(&ctx, &serde_json::json!({ "path": "src/lib.rs" }));
         assert!(third.content.contains("COMPACT_RULE_BODY"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_compact_session_updates_tokens_in_memory_and_serializes_handoff() {
+        use crate::tui::state::TuiSessionConfig;
+
+        let root = temp_dir("compact-in-memory");
+        let bundle = SessionBundle::new(root.join("sess"));
+        let mut seq = 1u64;
+        for i in 0..12 {
+            let text = format!("turn {i} marker_{i} {}", "word ".repeat(80));
+            bundle
+                .append_record(&StoredSessionRecord::Message {
+                    storage_seq: seq,
+                    message: ReplayMessage {
+                        role: if i % 2 == 0 {
+                            MessageRole::User
+                        } else {
+                            MessageRole::Assistant
+                        },
+                        content: ReplayContent::Text(text.clone()),
+                        sseq: seq,
+                        tokens: Some(estimate_tokens(&text)),
+                    },
+                })
+                .unwrap();
+            seq += 1;
+        }
+        let mut app = TuiApp::new(TuiSessionConfig {
+            provider: None,
+            model: "test-model".to_string(),
+            cwd: root.clone(),
+            effort: EffortLevel::Medium,
+            context_window: 1_200,
+            permission_mode: AgentPermissionMode::Always,
+            plan_mode: false,
+            diagnostics: FrontMatterDiagnostics {
+                skills_discovered: 0,
+                skills_omitted: 0,
+                scan_capped: false,
+                user_instructions: crate::front_matter::InstructionLoad::NotLoaded,
+                project_instructions: crate::front_matter::InstructionLoad::NotLoaded,
+            },
+            skills: Vec::new(),
+        });
+        let initial_tokens = bundle
+            .replay(None)
+            .unwrap()
+            .messages
+            .iter()
+            .map(estimate_message_tokens)
+            .sum::<u64>();
+        app.estimated_context_tokens = initial_tokens;
+
+        run_compact_session(&mut app, &bundle);
+
+        let after = bundle.replay(None).unwrap();
+        let disk_tokens = after
+            .messages
+            .iter()
+            .map(estimate_message_tokens)
+            .sum::<u64>();
+        assert_eq!(app.estimated_context_tokens, disk_tokens);
+        assert!(disk_tokens < initial_tokens);
+        if let Some(first) = after.messages.first()
+            && let ReplayContent::Text(ref body) = first.content
+        {
+            assert!(
+                body.contains("marker_0"),
+                "expected serialized excerpt in handoff: {body}"
+            );
+        } else {
+            panic!("expected compacted handoff message");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

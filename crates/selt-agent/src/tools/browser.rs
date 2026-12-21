@@ -366,17 +366,8 @@ pub fn is_browser_available() -> bool {
     resolve_binary("SELT_AGENT_BROWSER_BIN", "agent-browser").is_some()
 }
 
-#[cfg(unix)]
 fn kill_process_group(child: &mut Child) {
-    let pid = child.id();
-    if pid > 1 {
-        let _ = selt_shared::kill_process_group(pid, true);
-    }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(child: &mut Child) {
+    let _ = selt_shared::kill_process_group(child.id(), true);
     let _ = child.kill();
 }
 

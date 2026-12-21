@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+use selt_shared::now_ms;
 
 use selt_runtime::plan_board::{
     BoardSessionStatus, MAX_BOARD_SESSION_PATHS, MAX_DISPATCH_WORKERS, MAX_PLAN_TASKS, PlanTask,
@@ -52,13 +54,6 @@ pub(crate) fn resolve_core_agent_binary() -> PathBuf {
 
 pub(crate) fn default_subagent_host() -> SubagentHost {
     SubagentHost::new(SubagentHostConfig::new(resolve_core_agent_binary()))
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 impl AppState {
@@ -311,7 +306,7 @@ impl AppState {
                                     &ev.terminal_id,
                                     &owner_title,
                                     &rel,
-                                    selt_shared::now_ms(),
+                                    now_ms(),
                                 ) {
                                     self.persist_project_claims(proj);
                                 }

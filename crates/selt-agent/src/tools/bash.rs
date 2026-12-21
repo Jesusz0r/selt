@@ -124,21 +124,8 @@ fn join_with_budget(handle: Option<std::thread::JoinHandle<()>>, budget: Duratio
     }
 }
 
-#[cfg(unix)]
 fn kill_process_group(child: &mut Child) {
-    let pid = child.id();
-    if pid > 0 {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(child: &mut Child) {
+    let _ = selt_shared::kill_process_group(child.id(), true);
     let _ = child.kill();
 }
 

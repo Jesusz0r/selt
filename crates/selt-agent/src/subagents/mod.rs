@@ -6,7 +6,8 @@ pub mod protocol;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use selt_shared::now_ms;
 
 use selt_shared::permissions::AgentPermissionMode;
 pub use selt_shared::subagent_wire::{
@@ -30,13 +31,6 @@ use crate::catalog::parse_model_ref;
 use crate::models::{EffortLevel, clamp_effort, supported_effort_levels};
 use crate::providers::{ProviderId, ProviderProtocol, provider_protocol};
 use crate::tool_dispatch::{SchemaType, ToolSchema};
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 pub fn subagent_tool_defs() -> Vec<Value> {
     vec![

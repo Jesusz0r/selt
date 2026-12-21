@@ -870,4 +870,28 @@ mod tests {
             .expect("foreign shm URI must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
+
+    #[test]
+    fn write_in_place_writes_rgba_bytes_readable_by_reader() {
+        let fallback = std::env::temp_dir().join(format!(
+            "selt-preview-shm-inplace-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&fallback);
+        let mut writer = MappedFrameWriter::open_ram(&fallback, "inplace.rgba", 64).unwrap();
+        let expected: Vec<u8> = (0u8..64).collect();
+        writer
+            .write_in_place(expected.len(), |dst| {
+                dst.copy_from_slice(&expected);
+            })
+            .unwrap();
+        let path = writer.path().to_path_buf();
+        let mut reader = MappedFrameReader::open(&path, expected.len()).unwrap();
+        assert_eq!(reader.slice(expected.len()).unwrap(), expected.as_slice());
+
+        drop(reader);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&fallback);
+    }
 }

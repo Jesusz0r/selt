@@ -71,6 +71,10 @@ pub(crate) struct TranscriptRenderCache {
 }
 
 impl TranscriptRenderCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub(crate) fn invalidate_entry(&mut self, idx: usize) {
         if let Some(entry) = self.entries.get_mut(idx) {
             entry.dirty = true;

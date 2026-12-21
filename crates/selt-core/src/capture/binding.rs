@@ -642,4 +642,47 @@ mod tests {
             "expected ancestor symlink error, got {err}"
         );
     }
+
+    #[test]
+    fn preload_cached_blobs_enforces_file_and_total_budgets() {
+        use super::{BoundSourceRepository, preload_cached_blobs};
+        use git2::{ObjectFormat, Repository};
+        use serde_json::json;
+        use std::collections::HashSet;
+
+        let dir = TestTempDir::new("preload-budget");
+        let work_dir = dir.join("work");
+        let store_dir = dir.join("store.git");
+        let source_repo = Repository::init(&work_dir).expect("init source repo");
+        let store_repo = Repository::init_bare(&store_dir).expect("init store repo");
+        let oid_a = source_repo.blob(&[b'a'; 100]).expect("blob a");
+        let oid_b = source_repo.blob(&[b'b'; 100]).expect("blob b");
+
+        let capture_root = CaptureRoot::open(&work_dir).expect("capture root");
+        let bound = BoundSourceRepository::open(
+            &json!({}),
+            &capture_root,
+            source_repo.path(),
+            ObjectFormat::Sha1,
+        )
+        .expect("bind source repo");
+        let mut oids = HashSet::new();
+        oids.insert(oid_a);
+        oids.insert(oid_b);
+
+        // Within both budgets: succeeds.
+        let loaded = preload_cached_blobs(&bound, &capture_root, &oids, &store_repo, 100, 200)
+            .expect("within budget");
+        assert_eq!(loaded.len(), 2);
+
+        // Single-file budget exceeded.
+        let err_file = preload_cached_blobs(&bound, &capture_root, &oids, &store_repo, 99, 500)
+            .expect_err("file budget exceeded");
+        assert!(err_file.contains("file byte budget"), "{err_file}");
+
+        // Cumulative total budget exceeded.
+        let err_total = preload_cached_blobs(&bound, &capture_root, &oids, &store_repo, 100, 150)
+            .expect_err("total budget exceeded");
+        assert!(err_total.contains("new-blob byte budget"), "{err_total}");
+    }
 }
