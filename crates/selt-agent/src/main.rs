@@ -879,6 +879,7 @@ fn run_complete(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    selt_shared::crash_log::install_panic_hook("selt-agent", env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == "--subagent-task") {
         let path = args.get(pos + 1).map(String::as_str).unwrap_or("");

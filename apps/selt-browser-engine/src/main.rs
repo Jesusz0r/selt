@@ -88,6 +88,7 @@ fn run_local_main() -> std::io::Result<()> {
 }
 
 fn main() -> std::io::Result<()> {
+    selt_shared::crash_log::install_panic_hook("selt-browser-engine", env!("CARGO_PKG_VERSION"));
     #[cfg(feature = "cef")]
     {
         cef_backend::run_cef_main()

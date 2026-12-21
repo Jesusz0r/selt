@@ -887,6 +887,7 @@ fn handle_app_quit(state: &mut AppState, _tx: &mut Tx) {
 }
 
 fn main() {
+    selt_shared::crash_log::install_panic_hook("selt", env!("CARGO_PKG_VERSION"));
     if let Some(code) = cli_bridge::maybe_run_cli_subcommand() {
         std::process::exit(code);
     }
