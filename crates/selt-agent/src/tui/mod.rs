@@ -394,6 +394,7 @@ fn run_tui_loop(
                     keys.extend(decoder.push_bytes(&chunk));
                 }
                 LoopEvent::Bg(msg) => {
+                    let msg = *msg;
                     needs_redraw = true;
                     match msg {
                         BgWorkerMsg::EngineEvent(ev) => {
@@ -563,6 +564,8 @@ fn run_tui_loop(
                                     if summary.last_call_cost_usd.is_some() {
                                         app.last_call_cost_usd = summary.last_call_cost_usd;
                                     }
+                                    app.session_usage = summary.session_usage;
+                                    app.delegated_workers = summary.delegated_workers;
                                     if summary.status != "success" {
                                         let crit = summary.critical_class.unwrap_or_default();
                                         app.push_system(

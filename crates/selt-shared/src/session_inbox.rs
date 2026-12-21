@@ -62,6 +62,8 @@ pub struct SessionInboxMessage {
     #[serde(default)]
     pub hop: u8,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::UsageTotals>,
 }
 
 impl SessionInboxMessage {
@@ -82,6 +84,7 @@ impl SessionInboxMessage {
             body: body.into(),
             hop: 0,
             created_at,
+            usage: None,
         }
     }
 }

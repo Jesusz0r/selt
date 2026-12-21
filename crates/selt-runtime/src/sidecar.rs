@@ -92,6 +92,7 @@ pub enum SidecarEventKind {
         model: Option<String>,
         thinking_level: Option<String>,
         usage: Option<String>,
+        usage_totals: Option<selt_shared::usage::UsageTotals>,
         permissions: Option<String>,
     },
     SessionReady {
@@ -528,6 +529,10 @@ fn parse_line(terminal_id: &str, expected_generation: u64, line: &str) -> Option
             model: str_field("model"),
             thinking_level: str_field("thinkingLevel").or_else(|| str_field("thinking_level")),
             usage: str_field("usage"),
+            usage_totals: obj
+                .get("usageTotals")
+                .or_else(|| obj.get("usage_totals"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
             permissions: str_field("permissions"),
         },
         "session_ready" => SidecarEventKind::SessionReady {

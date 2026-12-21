@@ -477,6 +477,7 @@ pub(crate) fn record_child_outbox_turn(config: &AgentConfig, text: &str) {
 /// Wait for active background subagents to settle and fan their results into a
 /// follow-up user turn so the parent synthesizes child work before settling.
 /// Breaks early if mid-task user steering arrives so the parent can respond immediately.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_and_fan_in_subagents(
     config: &AgentConfig,
     registry: &mut SubagentRegistry,
@@ -484,6 +485,7 @@ pub(crate) fn wait_and_fan_in_subagents(
     next_seq: &mut u64,
     history: &mut Vec<ReplayMessage>,
     outbox_seen: &mut BTreeMap<String, u64>,
+    settled_usages: &mut Vec<(String, selt_shared::usage::UsageTotals)>,
     on_progress: &mut dyn FnMut(String),
 ) -> Result<bool, String> {
     let (Some(dir), Some(tid)) = (
@@ -581,6 +583,11 @@ pub(crate) fn wait_and_fan_in_subagents(
     }
     let mut sections = vec!["[Subagent results]".to_string()];
     for run in pending {
+        if let Some(usage) = run.usage
+            && !usage.is_empty()
+        {
+            settled_usages.push((run.id.clone(), usage));
+        }
         if !timed_out_ids.contains(&run.id) {
             consume_subagent_result_file(dir, tid, &run.id);
             outbox_seen.remove(&run.id);
@@ -810,6 +817,7 @@ mod tests {
                 &mut next_seq,
                 &mut history,
                 &mut outbox_seen,
+                &mut Vec::new(),
                 &mut |_| {},
             )
             .unwrap();
@@ -836,6 +844,7 @@ mod tests {
                 &mut next_seq,
                 &mut history,
                 &mut outbox_seen,
+                &mut Vec::new(),
                 &mut |_| {},
             )
             .unwrap();
@@ -876,6 +885,7 @@ mod tests {
                 &mut next_seq,
                 &mut history,
                 &mut outbox_seen,
+                &mut Vec::new(),
                 &mut |_| {},
             )
             .unwrap();
@@ -908,6 +918,7 @@ mod tests {
                 &mut next_seq,
                 &mut history,
                 &mut outbox_seen,
+                &mut Vec::new(),
                 &mut |_| {},
             )
             .unwrap();
@@ -977,6 +988,7 @@ mod tests {
             &mut next_seq,
             &mut history,
             &mut outbox_seen,
+            &mut Vec::new(),
             &mut |_| {},
         )
         .unwrap();
@@ -1055,6 +1067,7 @@ mod tests {
             &mut next_seq,
             &mut history,
             &mut outbox_seen,
+            &mut Vec::new(),
             &mut |line| progress.push(line),
         )
         .unwrap();

@@ -91,6 +91,8 @@ pub struct SubagentResultFile {
     pub touched: Vec<String>,
     #[serde(default)]
     pub settled_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::UsageTotals>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +128,8 @@ pub struct SubagentResultFrame {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::UsageTotals>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

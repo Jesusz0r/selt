@@ -339,9 +339,28 @@ pub(crate) fn status_bar(state: &AppState, attention: usize, p: SeltPalette) -> 
 
     let usage_line = active_tab
         .filter(|t| matches!(t.kind, TerminalTabKind::Agent { .. }))
-        .and_then(|t| state.terminals.activity.activity_for(&t.id))
-        .and_then(|a| a.usage.as_deref())
-        .and_then(format_footer_usage);
+        .and_then(|t| {
+            let base = state
+                .terminals
+                .activity
+                .activity_for(&t.id)
+                .and_then(|a| a.usage.as_deref())
+                .and_then(format_footer_usage);
+            let (totals, handoff_children) = state.effective_usage_totals_for_terminal(&t.id);
+            let cost_part = totals.format_cost_label().map(|label| {
+                if handoff_children > 0 {
+                    format!("{label} (+{handoff_children}w)")
+                } else {
+                    label
+                }
+            });
+            match (base, cost_part) {
+                (Some(b), Some(c)) => Some(format!("{b} · {c}")),
+                (Some(b), None) => Some(b),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            }
+        });
 
     let mut bar = row()
         .key("status-bar")

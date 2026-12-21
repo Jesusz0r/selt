@@ -505,6 +505,7 @@ fn engine_spawn_subagent_message_subagent_and_child_inbox_e2e() {
                     flags: Vec::new(),
                     touched: Vec::new(),
                     settled_at: 1,
+                    usage: None,
                 };
                 write_subagent_result_file(&ev_bg, "term-parent", &res_file).unwrap();
                 break;
@@ -771,6 +772,7 @@ fn spawn_subagent_rejects_unknown_schema_keys_and_batches_parallel_spawns() {
                         flags: Vec::new(),
                         touched: Vec::new(),
                         settled_at: 1,
+                        usage: None,
                     };
                     write_subagent_result_file(&ev_bg, "term-batch", &rf).unwrap();
                 }
@@ -938,6 +940,7 @@ fn live_child_outbox_surfaces_through_engine_subagent_progress_event() {
                     flags: Vec::new(),
                     touched: Vec::new(),
                     settled_at: 1,
+                    usage: None,
                 };
                 write_subagent_result_file(&ev_bg, "term-prog", &rf).unwrap();
                 break;

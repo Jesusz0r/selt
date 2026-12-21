@@ -180,6 +180,17 @@ impl SidecarWriter {
         usage: Option<&str>,
         permissions: Option<&str>,
     ) {
+        self.emit_agent_settings_with_usage(model, thinking_level, usage, None, permissions);
+    }
+
+    pub fn emit_agent_settings_with_usage(
+        &self,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        usage: Option<&str>,
+        usage_totals: Option<&selt_shared::usage::UsageTotals>,
+        permissions: Option<&str>,
+    ) {
         let mut obj = serde_json::Map::new();
         obj.insert("type".into(), json!("agent_settings"));
         if let Some(m) = model {
@@ -190,6 +201,12 @@ impl SidecarWriter {
         }
         if let Some(u) = usage {
             obj.insert("usage".into(), json!(u));
+        }
+        if let Some(totals) = usage_totals
+            && !totals.is_empty()
+            && let Ok(val) = serde_json::to_value(totals)
+        {
+            obj.insert("usageTotals".into(), val);
         }
         if let Some(p) = permissions {
             obj.insert("permissions".into(), json!(p));

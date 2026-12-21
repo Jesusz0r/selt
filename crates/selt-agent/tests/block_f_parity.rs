@@ -162,6 +162,7 @@ fn engine_fans_in_settled_subagent_results_and_tui_renders_sub_badge() {
                         flags: Vec::new(),
                         touched: vec!["src/parser.rs".into()],
                         settled_at: created_at + 50,
+                        usage: None,
                     },
                 )
                 .unwrap();

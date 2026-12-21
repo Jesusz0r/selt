@@ -305,6 +305,10 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) agent_leases: BTreeMap<String, WriteLeaseId>,
     pub(crate) terminal_tool_outcomes: BTreeMap<String, BTreeMap<String, bool>>,
     pub(crate) recent_session_sends: VecDeque<(String, String, u64, Instant)>,
+    pub(crate) delegated_usage_by_parent: std::collections::HashMap<
+        String,
+        std::collections::BTreeMap<String, selt_shared::usage::UsageTotals>,
+    >,
     pub(crate) bg_session_send_tx: mpsc::Sender<BgSessionSendOutcome>,
     pub(crate) bg_session_send_rx: mpsc::Receiver<BgSessionSendOutcome>,
     pub(crate) bg_session_close_tx: mpsc::Sender<BgSessionCloseCheck>,
@@ -357,6 +361,7 @@ impl Default for PlanBoardUiState {
             agent_leases: BTreeMap::new(),
             terminal_tool_outcomes: BTreeMap::new(),
             recent_session_sends: VecDeque::new(),
+            delegated_usage_by_parent: std::collections::HashMap::new(),
             bg_session_send_tx,
             bg_session_send_rx,
             bg_session_close_tx,

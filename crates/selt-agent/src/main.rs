@@ -527,6 +527,7 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
                     ok: false,
                     result: None,
                     error: Some(err),
+                    usage: None,
                 },
                 2,
             );
@@ -537,6 +538,7 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             ok: false,
             result: None,
             error: Some(format!("unsupported provider '{}'", task.provider)),
+            usage: None,
         });
     };
     let Some(auth_path) = default_auth_path() else {
@@ -544,6 +546,7 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             ok: false,
             result: None,
             error: Some("HOME not set; cannot locate auth store".into()),
+            usage: None,
         });
     };
     let store = AuthStore::new(auth_path);
@@ -555,6 +558,7 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
                 ok: false,
                 result: None,
                 error: Some(e),
+                usage: None,
             });
         }
     };
@@ -727,6 +731,8 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             print!("{t}");
         }
     });
+    let child_usage = engine.tab_usage_totals();
+    let usage = (!child_usage.is_empty()).then_some(child_usage);
     if is_temp_bundle {
         let _ = std::fs::remove_dir_all(&bundle_dir);
     }
@@ -736,16 +742,19 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             ok: true,
             result: Some(truncate_utf8(&sum.final_text, MAX_SUBAGENT_RESULT_CHARS)),
             error: None,
+            usage,
         }),
         Ok(sum) => emit_subagent_frame(SubagentResultFrame {
             ok: false,
             result: None,
             error: Some(format!("settled: {}", sum.status)),
+            usage,
         }),
         Err(err) => emit_subagent_frame(SubagentResultFrame {
             ok: false,
             result: None,
             error: Some(err),
+            usage,
         }),
     }
 }

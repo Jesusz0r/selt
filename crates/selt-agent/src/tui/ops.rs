@@ -554,6 +554,8 @@ pub fn apply_resume_session(app: &mut TuiApp, bundle: &SessionBundle, stamp_ms: 
                 .iter()
                 .map(estimate_message_tokens)
                 .sum::<u64>();
+            app.session_usage = replayed.combined_usage_totals();
+            app.delegated_workers = replayed.delegated_worker_count();
             app.push_system(
                 format!(
                     "Resumed session ({} stored messages).",

@@ -23,6 +23,34 @@ pub enum AcquireClaimError {
     Conflict(ProjectClaimConflict),
 }
 
+fn is_conflict_exempt(
+    existing: &ProjectPathClaim,
+    owner_terminal_id: &str,
+    owner_run_id: Option<&str>,
+) -> bool {
+    if existing.owner_terminal_id != owner_terminal_id {
+        return false;
+    }
+    if existing.owner_run_id.as_deref() == owner_run_id {
+        return true;
+    }
+    // A background subagent is permitted to operate within its own parent's tab-level claim.
+    // The parent is already prevented from mutating paths held by a running child via
+    // `subagent_mutation_block`, while sibling subagents and other tabs still conflict.
+    owner_run_id.is_some() && existing.owner_run_id.is_none()
+}
+
+fn validate_and_normalize_paths(raw_paths: &[String]) -> Result<Vec<String>, AcquireClaimError> {
+    let mut normalized = Vec::new();
+    for raw in raw_paths {
+        let rel = normalize_claim_path(raw).map_err(AcquireClaimError::Invalid)?;
+        if !normalized.contains(&rel) {
+            normalized.push(rel);
+        }
+    }
+    Ok(normalized)
+}
+
 #[derive(Debug, Default)]
 pub struct ProjectClaimsRegistry {
     by_project: BTreeMap<String, Vec<ProjectPathClaim>>,
@@ -33,28 +61,18 @@ impl ProjectClaimsRegistry {
         Self::default()
     }
 
-    pub fn check_conflict(
+    fn first_conflict_with(
         &self,
         project_key: &str,
-        owner_terminal_id: &str,
-        owner_run_id: Option<&str>,
-        raw_paths: &[String],
+        normalized: &[String],
+        exempt: impl Fn(&ProjectPathClaim) -> bool,
     ) -> Result<(), AcquireClaimError> {
-        let mut normalized = Vec::new();
-        for raw in raw_paths {
-            let rel = normalize_claim_path(raw).map_err(AcquireClaimError::Invalid)?;
-            if !normalized.contains(&rel) {
-                normalized.push(rel);
-            }
-        }
         let Some(entries) = self.by_project.get(project_key) else {
             return Ok(());
         };
-        for rel in &normalized {
+        for rel in normalized {
             for existing in entries {
-                if existing.owner_terminal_id == owner_terminal_id
-                    && existing.owner_run_id.as_deref() == owner_run_id
-                {
+                if exempt(existing) {
                     continue;
                 }
                 if let Some(hit) = existing.paths.iter().find(|p| paths_overlap(rel, p)) {
@@ -69,6 +87,113 @@ impl ProjectClaimsRegistry {
             }
         }
         Ok(())
+    }
+
+    pub fn check_conflict(
+        &self,
+        project_key: &str,
+        owner_terminal_id: &str,
+        owner_run_id: Option<&str>,
+        raw_paths: &[String],
+    ) -> Result<(), AcquireClaimError> {
+        let normalized = validate_and_normalize_paths(raw_paths)?;
+        self.first_conflict_with(project_key, &normalized, |existing| {
+            is_conflict_exempt(existing, owner_terminal_id, owner_run_id)
+        })
+    }
+
+    /// Check conflicts for a new `handoff` child tab being delegated by `delegator_terminal_id`.
+    /// Tab-level claims `(delegator, None)` are exempt (they will be transferred), while live
+    /// subagents `(delegator, Some(run_id))` and all other terminals still conflict.
+    pub fn check_conflict_for_handoff(
+        &self,
+        project_key: &str,
+        delegator_terminal_id: Option<&str>,
+        raw_paths: &[String],
+    ) -> Result<(), AcquireClaimError> {
+        let normalized = validate_and_normalize_paths(raw_paths)?;
+        self.first_conflict_with(project_key, &normalized, |existing| {
+            delegator_terminal_id.is_some_and(|dt| {
+                existing.owner_terminal_id == dt && existing.owner_run_id.is_none()
+            })
+        })
+    }
+
+    /// Transfer overlapping tab-level claims from `delegator_terminal_id` (if any) to a newly
+    /// spawned `handoff` child tab, validating conflicts and caps BEFORE mutating anything.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_for_handoff(
+        &mut self,
+        project_key: &str,
+        delegator_terminal_id: Option<&str>,
+        child_terminal_id: &str,
+        child_title: &str,
+        raw_paths: &[String],
+        reason: Option<String>,
+        now_ms: u64,
+    ) -> Result<(ProjectPathClaim, Vec<String>), AcquireClaimError> {
+        if raw_paths.is_empty() {
+            return Err(AcquireClaimError::Invalid(
+                "at least one path is required".to_string(),
+            ));
+        }
+        self.check_conflict_for_handoff(project_key, delegator_terminal_id, raw_paths)?;
+        let normalized = validate_and_normalize_paths(raw_paths)?;
+        if normalized.len() > MAX_CLAIMS_PER_OWNER {
+            return Err(AcquireClaimError::Invalid(format!(
+                "cannot claim more than {MAX_CLAIMS_PER_OWNER} paths per owner"
+            )));
+        }
+
+        // Snapshot existing project claims so a failed cap check never drops delegator paths.
+        let prev_entries = self.by_project.get(project_key).cloned();
+        let mut carved = Vec::new();
+        if let Some(dt) = delegator_terminal_id
+            && let Some(entries) = self.by_project.get_mut(project_key)
+        {
+            for existing in entries.iter_mut() {
+                if existing.owner_terminal_id == dt && existing.owner_run_id.is_none() {
+                    let mut keep = Vec::with_capacity(existing.paths.len());
+                    for p in existing.paths.drain(..) {
+                        if normalized.iter().any(|n| paths_overlap(&p, n)) {
+                            if !carved.contains(&p) {
+                                carved.push(p);
+                            }
+                        } else {
+                            keep.push(p);
+                        }
+                    }
+                    existing.paths = keep;
+                }
+            }
+            entries.retain(|e| !e.paths.is_empty());
+            if entries.is_empty() {
+                self.by_project.remove(project_key);
+            }
+        }
+
+        match self.acquire_explicit(
+            project_key,
+            child_terminal_id,
+            None,
+            child_title,
+            raw_paths,
+            reason,
+            now_ms,
+        ) {
+            Ok(claim) => Ok((claim, carved)),
+            Err(err) => {
+                match prev_entries {
+                    Some(prev) => {
+                        self.by_project.insert(project_key.to_string(), prev);
+                    }
+                    None => {
+                        self.by_project.remove(project_key);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -87,35 +212,13 @@ impl ProjectClaimsRegistry {
                 "at least one path is required".to_string(),
             ));
         }
-        let mut normalized = Vec::new();
-        for raw in raw_paths {
-            let rel = normalize_claim_path(raw).map_err(AcquireClaimError::Invalid)?;
-            if !normalized.contains(&rel) {
-                normalized.push(rel);
-            }
-        }
+        let normalized = validate_and_normalize_paths(raw_paths)?;
 
         // Validate conflicts, per-owner cap, and project cap BEFORE mutating anything.
+        self.first_conflict_with(project_key, &normalized, |existing| {
+            is_conflict_exempt(existing, owner_terminal_id, owner_run_id)
+        })?;
         if let Some(entries) = self.by_project.get(project_key) {
-            for rel in &normalized {
-                for existing in entries {
-                    if existing.owner_terminal_id == owner_terminal_id
-                        && existing.owner_run_id.as_deref() == owner_run_id
-                    {
-                        continue;
-                    }
-                    if let Some(hit) = existing.paths.iter().find(|p| paths_overlap(rel, p)) {
-                        return Err(AcquireClaimError::Conflict(ProjectClaimConflict {
-                            path: hit.clone(),
-                            held_by_terminal_id: existing.owner_terminal_id.clone(),
-                            held_by_run_id: existing.owner_run_id.clone(),
-                            held_by_title: existing.owner_title.clone(),
-                            auto_acquired: existing.auto_acquired,
-                        }));
-                    }
-                }
-            }
-
             let remaining_auto_count: usize = entries
                 .iter()
                 .filter(|e| {
@@ -579,5 +682,121 @@ mod tests {
         // Clearing subagent claims removes the entry cleanly.
         assert!(reg.replace_subagent_claims("p1", "term-1", "Main", &[], 3));
         assert!(reg.list_for_project("p1").is_empty());
+    }
+
+    #[test]
+    fn subagent_is_allowed_within_own_parent_claim_but_blocked_by_sibling_or_other_tab() {
+        let mut reg = ProjectClaimsRegistry::new();
+        reg.acquire_explicit(
+            "p1",
+            "term-1",
+            None,
+            "Leader",
+            &["packages/client".to_string()],
+            Some("plan task #2".to_string()),
+            1,
+        )
+        .unwrap();
+
+        // Child subagent of term-1 may run inside term-1's tab-level claim.
+        assert!(
+            reg.check_conflict(
+                "p1",
+                "term-1",
+                Some("bg-1"),
+                &["packages/client".to_string()]
+            )
+            .is_ok()
+        );
+        // Another terminal (or its subagent) still conflicts with term-1.
+        assert!(
+            reg.check_conflict(
+                "p1",
+                "term-2",
+                Some("bg-2"),
+                &["packages/client/sdk.ts".to_string()]
+            )
+            .is_err()
+        );
+
+        // Once sibling bg-1 is running with its claim, sibling bg-2 conflicts with bg-1.
+        assert!(reg.replace_subagent_claims(
+            "p1",
+            "term-1",
+            "Leader",
+            &[SubagentClaimSet {
+                run_id: "bg-1".to_string(),
+                paths: vec!["packages/client".to_string()],
+            }],
+            2,
+        ));
+        assert!(matches!(
+            reg.check_conflict("p1", "term-1", Some("bg-2"), &["packages/client/ui.ts".to_string()]),
+            Err(AcquireClaimError::Conflict(c)) if c.held_by_run_id.as_deref() == Some("bg-1")
+        ));
+    }
+
+    #[test]
+    fn handoff_delegation_transfers_parent_claim_to_child_and_still_blocks_sibling_subagent_or_other_tab()
+     {
+        let mut reg = ProjectClaimsRegistry::new();
+        reg.acquire_explicit(
+            "p1",
+            "term-1",
+            None,
+            "Leader",
+            &["packages/client".to_string(), "DESIGN.md".to_string()],
+            Some("plan".to_string()),
+            1,
+        )
+        .unwrap();
+
+        // Delegating packages/client from term-1 to term-2 succeeds and carves it out of term-1.
+        let (child_claim, carved) = reg
+            .acquire_for_handoff(
+                "p1",
+                Some("term-1"),
+                "term-2",
+                "Worker",
+                &["packages/client".to_string()],
+                Some("handoff paths".to_string()),
+                2,
+            )
+            .unwrap();
+        assert_eq!(child_claim.owner_terminal_id, "term-2");
+        assert_eq!(carved, vec!["packages/client".to_string()]);
+        assert_eq!(
+            reg.active_claim_owner_for_path("p1", "packages/client/sdk.ts")
+                .map(|c| c.owner_terminal_id.as_str()),
+            Some("term-2")
+        );
+        // Unrelated path remains with term-1.
+        assert_eq!(
+            reg.active_claim_owner_for_path("p1", "DESIGN.md")
+                .map(|c| c.owner_terminal_id.as_str()),
+            Some("term-1")
+        );
+
+        // Third tab trying to handoff packages/client is blocked.
+        assert!(
+            reg.check_conflict_for_handoff("p1", Some("term-3"), &["packages/client".to_string()])
+                .is_err()
+        );
+
+        // Live subagent of term-1 still blocks term-1 from handing off its active path.
+        assert!(reg.replace_subagent_claims(
+            "p1",
+            "term-1",
+            "Leader",
+            &[SubagentClaimSet {
+                run_id: "bg-1".to_string(),
+                paths: vec!["tests/comments.test.ts".to_string()],
+            }],
+            3,
+        ));
+        assert!(matches!(
+            reg.check_conflict_for_handoff("p1", Some("term-1"), &["tests/comments.test.ts".to_string()]),
+            Err(AcquireClaimError::Conflict(c)) if c.held_by_run_id.as_deref() == Some("bg-1")
+        ));
     }
 }

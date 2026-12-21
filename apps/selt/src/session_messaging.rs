@@ -2646,6 +2646,12 @@ impl AppState {
             return false;
         };
 
+        let child_usage_totals = self
+            .terminals
+            .activity
+            .activity_for(child_tid)
+            .and_then(|a| a.usage_totals);
+        let primary_tid_for_usage = primary_tid.clone();
         let child_tid_owned = child_tid.to_string();
         let child_title_for_msg = child_title.clone();
         let outcome_owned = outcome.to_string();
@@ -2666,6 +2672,10 @@ impl AppState {
                 msg.from_title = Some(child_title_for_msg.clone());
                 msg.outcome = Some(outcome_owned.clone());
                 msg.remaining_siblings = remaining_siblings;
+                // Only roll up child usage to the primary handoff parent, never to peer waiters.
+                if primary_tid_for_usage.as_deref() == Some(recipient_tid.as_str()) {
+                    msg.usage = child_usage_totals;
+                }
                 let _ = append_session_inbox_message(&events_dir, &recipient_tid, &msg);
             }
         };
@@ -2848,6 +2858,7 @@ impl AppState {
                 msg.from_session_id = Some(res.run_id.clone());
                 msg.from_title = Some(format!("subagent {}", res.run_id));
                 msg.outcome = Some(res.outcome.as_str().to_string());
+                msg.usage = res.usage;
                 let _ = append_session_inbox_message(&events_dir, &parent_tid, &msg);
             };
             if self.bg_wake.is_some() {
@@ -2860,5 +2871,31 @@ impl AppState {
             }
         }
         self.plan_board_ui.pending_async_subagent_wakeups = still_pending;
+    }
+
+    /// Combine a tab's own+subagent usage totals with all live or closed `handoff` children
+    /// tracked under it. Returns `(merged_totals, handoff_child_count)`.
+    pub(crate) fn effective_usage_totals_for_terminal(
+        &self,
+        terminal_id: &str,
+    ) -> (selt_shared::usage::UsageTotals, usize) {
+        let mut total = self
+            .terminals
+            .activity
+            .activity_for(terminal_id)
+            .and_then(|a| a.usage_totals)
+            .unwrap_or_default();
+        let mut child_count = 0usize;
+        if let Some(children) = self
+            .plan_board_ui
+            .delegated_usage_by_parent
+            .get(terminal_id)
+        {
+            child_count = children.len();
+            for u in children.values() {
+                total.merge_from(u);
+            }
+        }
+        (total, child_count)
     }
 }

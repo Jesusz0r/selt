@@ -120,6 +120,14 @@ pub enum StoredSessionRecord {
         #[serde(flatten)]
         revision: SessionRevisionKind,
     },
+    #[serde(rename = "usage")]
+    Usage {
+        #[serde(rename = "storageSeq")]
+        storage_seq: u64,
+        scope: String,
+        key: String,
+        totals: selt_shared::usage::UsageTotals,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,6 +159,26 @@ pub struct ReplayedSession {
     pub model: Option<String>,
     pub last_seq: u64,
     pub recovered_orphan_tool_calls: Vec<String>,
+    pub own_usage: selt_shared::usage::UsageTotals,
+    pub subagent_usage: BTreeMap<String, selt_shared::usage::UsageTotals>,
+    pub handoff_usage: BTreeMap<String, selt_shared::usage::UsageTotals>,
+}
+
+impl ReplayedSession {
+    pub fn combined_usage_totals(&self) -> selt_shared::usage::UsageTotals {
+        let mut total = self.own_usage;
+        for u in self.subagent_usage.values() {
+            total.merge_from(u);
+        }
+        for u in self.handoff_usage.values() {
+            total.merge_from(u);
+        }
+        total
+    }
+
+    pub fn delegated_worker_count(&self) -> usize {
+        self.subagent_usage.len() + self.handoff_usage.len()
+    }
 }
 
 /// Format an executable stub string carrying recovery metadata.
@@ -725,6 +753,9 @@ impl SessionBundle {
         let mut seen_revisions: BTreeSet<String> = BTreeSet::new();
         let mut effort: Option<String> = None;
         let mut model: Option<String> = None;
+        let mut own_usage = selt_shared::usage::UsageTotals::default();
+        let mut subagent_usage: BTreeMap<String, selt_shared::usage::UsageTotals> = BTreeMap::new();
+        let mut handoff_usage: BTreeMap<String, selt_shared::usage::UsageTotals> = BTreeMap::new();
         let mut last_seq = 0u64;
 
         'segments: for seg_path in self.list_segments()? {
@@ -783,6 +814,18 @@ impl SessionBundle {
                         }
                         apply_revision_in_memory(&mut messages, seq, &revision)?;
                     }
+                    StoredSessionRecord::Usage {
+                        scope, key, totals, ..
+                    } => match scope.as_str() {
+                        "own" => own_usage = totals,
+                        "subagent" => {
+                            subagent_usage.insert(key, totals);
+                        }
+                        "handoff" => {
+                            handoff_usage.insert(key, totals);
+                        }
+                        _ => {}
+                    },
                 }
             }
         }
@@ -812,6 +855,9 @@ impl SessionBundle {
             model,
             last_seq,
             recovered_orphan_tool_calls: recovered,
+            own_usage,
+            subagent_usage,
+            handoff_usage,
         })
     }
 
@@ -1134,7 +1180,8 @@ fn record_seq(record: &StoredSessionRecord) -> u64 {
         StoredSessionRecord::Checkpoint { storage_seq }
         | StoredSessionRecord::Settings { storage_seq, .. }
         | StoredSessionRecord::Message { storage_seq, .. }
-        | StoredSessionRecord::Revision { storage_seq, .. } => *storage_seq,
+        | StoredSessionRecord::Revision { storage_seq, .. }
+        | StoredSessionRecord::Usage { storage_seq, .. } => *storage_seq,
     }
 }
 
@@ -1477,6 +1524,59 @@ mod tests {
                 Some("high".to_string())
             )
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_restores_own_subagent_and_handoff_usage_idempotently() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-replay-usage-rollup-{}-{}",
+            std::process::id(),
+            selt_shared::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = SessionBundle::new(dir.clone());
+
+        let mut own1 = selt_shared::usage::UsageTotals::default();
+        own1.record_turn(1_000, 0, 0, 100, Some(0.01));
+        let mut own2 = own1;
+        own2.record_turn(500, 200, 0, 50, Some(0.005));
+
+        let mut sub = selt_shared::usage::UsageTotals::default();
+        sub.record_turn(2_000, 0, 0, 200, Some(0.02));
+
+        let mut handoff = selt_shared::usage::UsageTotals::default();
+        handoff.record_turn(3_000, 0, 0, 300, Some(0.03));
+
+        for (seq, scope, key, totals) in [
+            (1, "own", "self", own1),
+            (2, "subagent", "bg-1", sub),
+            (3, "subagent", "bg-1", sub),
+            (4, "handoff", "sess-h1", handoff),
+            (5, "handoff", "sess-h1", handoff),
+            (6, "own", "self", own2),
+        ] {
+            bundle
+                .append_record(&StoredSessionRecord::Usage {
+                    storage_seq: seq,
+                    scope: scope.to_string(),
+                    key: key.to_string(),
+                    totals,
+                })
+                .unwrap();
+        }
+
+        let replayed = bundle.replay(None).unwrap();
+        assert_eq!(replayed.own_usage, own2);
+        assert_eq!(replayed.subagent_usage.len(), 1);
+        assert_eq!(replayed.handoff_usage.len(), 1);
+        assert_eq!(replayed.delegated_worker_count(), 2);
+
+        let combined = replayed.combined_usage_totals();
+        assert_eq!(combined.input_tokens, 6_500);
+        assert_eq!(combined.output_tokens, 650);
+        assert_eq!(combined.cost_nano_usd, Some(65_000_000));
 
         let _ = fs::remove_dir_all(&dir);
     }

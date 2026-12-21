@@ -315,6 +315,7 @@ pub struct SubagentRun {
     pub error: Option<String>,
     pub flags: Vec<String>,
     pub result_delivered: bool,
+    pub usage: Option<selt_shared::usage::UsageTotals>,
     pub created_at: u64,
 }
 
@@ -539,6 +540,7 @@ impl SubagentRegistry {
             error: None,
             flags: Vec::new(),
             result_delivered: false,
+            usage: None,
             created_at: now_ms(),
         };
         self.next_id += 1;
@@ -552,6 +554,17 @@ impl SubagentRegistry {
         result: &str,
         outcome: SubagentOutcome,
         error: Option<&str>,
+    ) -> Result<SubagentRun, String> {
+        self.settle_run_with_usage(run_id, result, outcome, error, None)
+    }
+
+    pub fn settle_run_with_usage(
+        &mut self,
+        run_id: &str,
+        result: &str,
+        outcome: SubagentOutcome,
+        error: Option<&str>,
+        usage: Option<selt_shared::usage::UsageTotals>,
     ) -> Result<SubagentRun, String> {
         let pos = self
             .runs
@@ -575,6 +588,7 @@ impl SubagentRegistry {
         };
         run.result = Some(scanned.text);
         run.flags = scanned.flags;
+        run.usage = usage;
         run.error = if outcome == SubagentOutcome::Settled {
             None
         } else {
@@ -716,9 +730,13 @@ pub fn reconcile_subagent_runs(
         let Ok(Some(file)) = read_subagent_result_file(events_dir, parent_tid, &run_id) else {
             continue;
         };
-        if let Ok(done) =
-            registry.settle_run(&run_id, &file.result, file.outcome, file.error.as_deref())
-        {
+        if let Ok(done) = registry.settle_run_with_usage(
+            &run_id,
+            &file.result,
+            file.outcome,
+            file.error.as_deref(),
+            file.usage,
+        ) {
             if let Some(name) = subagent_result_file_name(parent_tid, &run_id) {
                 let _ = std::fs::remove_file(events_dir.join(name));
             }
@@ -858,6 +876,7 @@ mod tests {
             flags: Vec::new(),
             touched: Vec::new(),
             settled_at: now_ms(),
+            usage: None,
         };
         write_subagent_result_file(&dir, tid, &res).unwrap();
         let result_path = dir.join(subagent_result_file_name(tid, &run.id).unwrap());

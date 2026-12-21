@@ -18,6 +18,7 @@ pub mod session_meta;
 pub mod subagent_approval;
 pub mod subagent_wire;
 pub mod tty;
+pub mod usage;
 pub mod web_preview;
 
 /// Canonical UTF-8 byte-budget truncation that never splits a multi-byte character.

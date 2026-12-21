@@ -267,14 +267,12 @@ impl AppState {
         Ok((source_tid, source_project, source_title))
     }
 
-    pub(crate) fn acquire_project_claims_for_terminal(
-        &mut self,
+    fn validate_claim_paths_under_project(
+        &self,
         project_key: &str,
-        owner_tid: &str,
-        owner_title: &str,
+        terminal_id: &str,
         raw_paths: &[String],
-        reason: Option<String>,
-    ) -> Result<ProjectPathClaim, AcquireClaimError> {
+    ) -> Result<(), AcquireClaimError> {
         let project_root = self
             .workspace
             .projects()
@@ -285,7 +283,7 @@ impl AppState {
                 self.terminals
                     .tabs
                     .iter()
-                    .find(|t| t.id == owner_tid && !t.cwd.as_os_str().is_empty())
+                    .find(|t| t.id == terminal_id && !t.cwd.as_os_str().is_empty())
                     .map(|t| t.cwd.clone())
             });
         if let Some(ref root) = project_root {
@@ -294,11 +292,44 @@ impl AppState {
                 stays_under_root(root, &rel).map_err(AcquireClaimError::Invalid)?;
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn acquire_project_claims_for_terminal(
+        &mut self,
+        project_key: &str,
+        owner_tid: &str,
+        owner_title: &str,
+        raw_paths: &[String],
+        reason: Option<String>,
+    ) -> Result<ProjectPathClaim, AcquireClaimError> {
+        self.validate_claim_paths_under_project(project_key, owner_tid, raw_paths)?;
         self.plan_board_ui.project_claims.acquire_explicit(
             project_key,
             owner_tid,
             None,
             owner_title,
+            raw_paths,
+            reason,
+            now_ms(),
+        )
+    }
+
+    pub(crate) fn acquire_project_claims_for_handoff(
+        &mut self,
+        project_key: &str,
+        delegator_tid: Option<&str>,
+        child_tid: &str,
+        child_title: &str,
+        raw_paths: &[String],
+        reason: Option<String>,
+    ) -> Result<(ProjectPathClaim, Vec<String>), AcquireClaimError> {
+        self.validate_claim_paths_under_project(project_key, child_tid, raw_paths)?;
+        self.plan_board_ui.project_claims.acquire_for_handoff(
+            project_key,
+            delegator_tid,
+            child_tid,
+            child_title,
             raw_paths,
             reason,
             now_ms(),

@@ -501,6 +501,7 @@ fn subagent_spawn_inherits_parent_terminal_always_permissions_and_project_rules_
             model: Some("openai/gpt-5.4".into()),
             thinking_level: Some("medium".into()),
             usage: None,
+            usage_totals: None,
             permissions: Some("always".into()),
         },
     });
@@ -605,6 +606,7 @@ fn subagent_spawn_works_in_general_workspace_without_open_project() {
             model: Some("openai/gpt-5.4".into()),
             thinking_level: Some("medium".into()),
             usage: None,
+            usage_totals: None,
             permissions: Some("always".into()),
         },
     });
@@ -1137,6 +1139,7 @@ fn async_subagent_wakeup_delivers_when_result_file_exists_and_skips_when_consume
         flags: Vec::new(),
         touched: vec!["src/lib.rs".into()],
         settled_at: 100,
+        usage: None,
     };
     write_subagent_result_file(&events_dir, &parent_tid, &res1).unwrap();
     state.plan_board_ui.pending_async_subagent_wakeups.push((
@@ -1166,6 +1169,7 @@ fn async_subagent_wakeup_delivers_when_result_file_exists_and_skips_when_consume
         flags: Vec::new(),
         touched: Vec::new(),
         settled_at: 200,
+        usage: None,
     };
     state.plan_board_ui.pending_async_subagent_wakeups.push((
         parent_tid.clone(),
@@ -1188,6 +1192,7 @@ fn async_subagent_wakeup_delivers_when_result_file_exists_and_skips_when_consume
         flags: Vec::new(),
         touched: Vec::new(),
         settled_at: 300,
+        usage: None,
     };
     write_subagent_result_file(&events_dir, &parent_tid, &res3).unwrap();
     let res3_path = events_dir.join(subagent_result_file_name(&parent_tid, "bg-3").unwrap());
@@ -3043,6 +3048,7 @@ fn cli_session_close_refuses_idle_tab_with_pending_subagent_approval_or_wakeup_w
             flags: Vec::new(),
             touched: Vec::new(),
             settled_at: 100,
+            usage: None,
         },
         Instant::now(),
     ));
@@ -5280,6 +5286,324 @@ fn plan_board_post_targeted_notify_terminals() {
     assert_eq!(drain_session_inbox(&events_dir, &t_target, "test").len(), 1);
     assert!(drain_session_inbox(&events_dir, &t_other, "test").is_empty());
     assert!(drain_session_inbox(&events_dir, &t_author, "test").is_empty());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn subagent_rejection_writes_decision_file_and_parent_claim_allows_own_child_and_handoff() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::subagent_wire::{
+        SubagentDecisionRead, SubagentTaskFile, read_subagent_decision_file,
+        write_subagent_task_file,
+    };
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("claim-delegation-data");
+    let proj_dir = temp_dir("claim-delegation-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_leader = state.terminals.seed_demo_tab("agent", b"leader\r\n");
+    let t_other = state.terminals.seed_demo_tab("agent", b"other\r\n");
+    for (tid, sid) in [(&t_leader, "sess-leader"), (&t_other, "sess-other")] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.project_key = proj_key.clone();
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    // Leader holds an explicit claim on packages/client (e.g., from plan_claim).
+    state
+        .acquire_project_claims_for_terminal(
+            &proj_key,
+            &t_leader,
+            "Bench Leader",
+            &["packages/client".to_string()],
+            Some("plan task #2".to_string()),
+        )
+        .unwrap();
+
+    // 1. Leader's own subagent bg-1 passes check_conflict within its parent's claim.
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .check_conflict(
+                &proj_key,
+                &t_leader,
+                Some("bg-1"),
+                &["packages/client".to_string()],
+            )
+            .is_ok()
+    );
+
+    // 2. Other tab's subagent bg-2 on packages/client is rejected immediately WITH a decision file.
+    let task_file = SubagentTaskFile {
+        version: 1,
+        run_id: "bg-2".to_string(),
+        task: "Edit client".to_string(),
+        brief: "Edit client".to_string(),
+        cwd: proj_dir.to_string_lossy().into_owned(),
+        depth: 1,
+        read_only: false,
+        provider: "opencode-go".to_string(),
+        model: "deepseek-v4.1-flash".to_string(),
+        protocol: "openai-responses".to_string(),
+        effort: "high".to_string(),
+        permission_mode: "always".to_string(),
+        paths: vec!["packages/client".to_string()],
+        user_requested: false,
+        parent_terminal_id: t_other.clone(),
+        created_at: 12345,
+        resume_run_id: None,
+    };
+    let task_fname = write_subagent_task_file(&events_dir, &task_file).unwrap();
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t_other.clone(),
+        generation: 1,
+        kind: SidecarEventKind::SubagentSpawn {
+            run_id: "bg-2".to_string(),
+            task_file: task_fname,
+            user_requested: false,
+        },
+    });
+    match read_subagent_decision_file(&events_dir, &t_other, "bg-2", Some(12345)) {
+        SubagentDecisionRead::Rejected(reason) => {
+            assert!(
+                reason.contains("packages/client"),
+                "unexpected rejection reason: {reason}"
+            );
+        }
+        other => panic!("expected Rejected decision file, got {other:?}"),
+    }
+
+    // 3. Leader handing off packages/client passes conflict check and transfers claim to child tab;
+    //    other tab attempting handoff on packages/client is rejected with Claim conflict.
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .check_conflict_for_handoff(
+                &proj_key,
+                Some(&t_leader),
+                &["packages/client".to_string()],
+            )
+            .is_ok()
+    );
+    let child_tid = state.terminals.seed_demo_tab("agent", b"child\r\n");
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == child_tid) {
+        tab.project_key = proj_key.clone();
+        tab.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-child".into()),
+            session_file: None,
+        };
+    }
+    let (_, carved) = state
+        .acquire_project_claims_for_handoff(
+            &proj_key,
+            Some(&t_leader),
+            &child_tid,
+            "Client Worker",
+            &["packages/client".to_string()],
+            Some("handoff paths".to_string()),
+        )
+        .unwrap();
+    assert_eq!(carved, vec!["packages/client".to_string()]);
+    assert_eq!(
+        state
+            .plan_board_ui
+            .project_claims
+            .active_claim_owner_for_path(&proj_key, "packages/client/sdk.ts")
+            .map(|c| c.owner_terminal_id.as_str()),
+        Some(child_tid.as_str())
+    );
+
+    let (tx2, rx2) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "handoff",
+            "target": "agent",
+            "prompt": "Conflicting handoff",
+            "terminalId": t_other,
+            "cwd": proj_dir.to_string_lossy(),
+            "focus": false,
+            "paths": ["packages/client"],
+        }),
+        reply_tx: tx2,
+    });
+    let resp2 = rx2.recv().unwrap();
+    assert!(!resp2.ok);
+    assert!(
+        resp2
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Claim conflict"),
+        "expected claim conflict, got {:?}",
+        resp2.error
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn desktop_usage_rollup_sums_handoff_children_preserves_on_close_and_sends_usage_to_primary_only() {
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_shared::usage::UsageTotals;
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use std::time::Instant;
+
+    let data_dir = temp_dir("usage-rollup-data");
+    let proj_dir = temp_dir("usage-rollup-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_leader = state.terminals.seed_demo_tab("agent", b"leader\r\n");
+    let t_child = state.terminals.seed_demo_tab("agent", b"child\r\n");
+    let t_peer = state.terminals.seed_demo_tab("agent", b"peer\r\n");
+    for (tid, sid) in [
+        (&t_leader, "sess-leader"),
+        (&t_child, "sess-child"),
+        (&t_peer, "sess-peer"),
+    ] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.project_key = proj_key.clone();
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+    if let Some(child) = state.terminals.tabs.iter_mut().find(|t| t.id == t_child) {
+        child.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_leader.clone(),
+            session_id: Some("sess-leader".into()),
+            notify_on_settle: true,
+        });
+        child.settle_waiters.push(TerminalHandoffParent {
+            terminal_id: t_peer.clone(),
+            session_id: Some("sess-peer".into()),
+            notify_on_settle: true,
+        });
+    }
+
+    let mut leader_usage = UsageTotals::default();
+    leader_usage.record_turn(1_000, 0, 0, 200, Some(0.01));
+    let mut child_usage = UsageTotals::default();
+    child_usage.record_turn(2_000, 500, 0, 400, Some(0.025));
+
+    let ev_leader = SidecarEvent {
+        terminal_id: t_leader.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettings {
+            model: Some("opencode-go/deepseek-v4.1-flash".into()),
+            thinking_level: Some("high".into()),
+            usage: None,
+            usage_totals: Some(leader_usage),
+            permissions: None,
+        },
+    };
+    state.terminals.activity.apply_sidecar_event(&ev_leader);
+    state.handle_sidecar_workflow_event(&ev_leader);
+
+    let ev_child = SidecarEvent {
+        terminal_id: t_child.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettings {
+            model: Some("openrouter/meta/muse-ember-1.1".into()),
+            thinking_level: Some("high".into()),
+            usage: None,
+            usage_totals: Some(child_usage),
+            permissions: None,
+        },
+    };
+    state.terminals.activity.apply_sidecar_event(&ev_child);
+    state.handle_sidecar_workflow_event(&ev_child);
+
+    let (combined, children) = state.effective_usage_totals_for_terminal(&t_leader);
+    assert_eq!(children, 1);
+    assert_eq!(combined.input_tokens, 3_000);
+    assert_eq!(combined.output_tokens, 600);
+    assert_eq!(combined.cost_nano_usd, Some(35_000_000));
+
+    // Settling notifies primary parent WITH usage, and peer waiter WITHOUT usage.
+    assert!(state.notify_handoff_parent_if_armed(&t_child, "success"));
+    let leader_msgs = drain_session_inbox(&events_dir, &t_leader, "test");
+    assert_eq!(leader_msgs.len(), 1);
+    assert_eq!(leader_msgs[0].kind, SessionInboxKind::HandoffCompleted);
+    assert_eq!(leader_msgs[0].usage, Some(child_usage));
+
+    let peer_msgs = drain_session_inbox(&events_dir, &t_peer, "test");
+    assert_eq!(peer_msgs.len(), 1);
+    assert_eq!(peer_msgs[0].kind, SessionInboxKind::HandoffCompleted);
+    assert_eq!(peer_msgs[0].usage, None);
+
+    // Async subagent wakeup preserves usage on SubagentCompleted inbox message.
+    let mut sub_usage = UsageTotals::default();
+    sub_usage.record_turn(500, 0, 0, 120, Some(0.003));
+    let sub_res = selt_shared::subagent_wire::SubagentResultFile {
+        version: selt_shared::subagent_wire::SUBAGENT_RESULT_VERSION,
+        run_id: "bg-9".into(),
+        outcome: selt_shared::subagent_wire::SubagentOutcome::Settled,
+        result: "ok".into(),
+        error: None,
+        flags: Vec::new(),
+        touched: Vec::new(),
+        settled_at: 100,
+        usage: Some(sub_usage),
+    };
+    selt_shared::subagent_wire::write_subagent_result_file(&events_dir, &t_leader, &sub_res)
+        .unwrap();
+    state.plan_board_ui.pending_async_subagent_wakeups.push((
+        t_leader.clone(),
+        sub_res,
+        Instant::now(),
+    ));
+    state.poll_pending_async_subagent_wakeups();
+    let sub_msgs = drain_session_inbox(&events_dir, &t_leader, "test");
+    assert_eq!(sub_msgs.len(), 1);
+    assert_eq!(sub_msgs[0].kind, SessionInboxKind::SubagentCompleted);
+    assert_eq!(sub_msgs[0].usage, Some(sub_usage));
+
+    // Even after child tab is removed, leader still retains child's rolled-up spend.
+    state.terminals.tabs.retain(|t| t.id != t_child);
+    let (after_close, children_after) = state.effective_usage_totals_for_terminal(&t_leader);
+    assert_eq!(children_after, 1);
+    assert_eq!(after_close.cost_nano_usd, Some(35_000_000));
+
+    // Verify status bar renders the rolled-up cost label with the handoff worker count.
+    assert_eq!(after_close.format_cost_label().as_deref(), Some("$0.035"));
+    if let Some(pos) = state.terminals.tabs.iter().position(|t| t.id == t_leader) {
+        state.terminals.active = Some(pos);
+    }
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::view,
+        (1200.0, 720.0),
+        rune::Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.presented("status-usage").is_some(),
+        "status-usage should render for active leader tab with rolled-up cost"
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

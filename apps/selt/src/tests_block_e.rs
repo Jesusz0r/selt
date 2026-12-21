@@ -304,6 +304,7 @@ fn activity_tabs_files_two_click_clear_and_review_open() {
                 model: Some("openai/gpt-5.4".into()),
                 thinking_level: Some("medium".into()),
                 usage: Some("tokens 12.4k in/1.8k out · cache last 94% · context ~24.2k/272k 9% · last $0.0042".into()),
+                usage_totals: None,
                 permissions: None,
             },
         });
@@ -370,6 +371,7 @@ fn status_bar_stays_non_overlapping_at_narrow_960px_with_full_usage() {
             usage: Some(
                 "tokens 1.9M in/45.6k out · cache last 98% · recent10 92% · session 94% · context ~118.4k/272k 44% · last $0.0769 · session $3.01 · summary 2 · flips 1".into(),
             ),
+            usage_totals: None,
             permissions: None,
         },
     });

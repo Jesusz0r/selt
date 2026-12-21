@@ -570,6 +570,7 @@ impl AppState {
             .plan_board_ui
             .project_claims
             .release_all_for_terminal(tid);
+        self.plan_board_ui.delegated_usage_by_parent.remove(tid);
         if persist_claims {
             for pk in affected_claim_projects {
                 self.persist_project_claims(&pk);

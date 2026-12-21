@@ -1018,12 +1018,14 @@ impl AppState {
                     }
                 }
                 if !handoff_paths.is_empty()
-                    && let Err(err) = self.plan_board_ui.project_claims.check_conflict(
-                        &target_project,
-                        "__pending_handoff__",
-                        None,
-                        &handoff_paths,
-                    )
+                    && let Err(err) = self
+                        .plan_board_ui
+                        .project_claims
+                        .check_conflict_for_handoff(
+                            &target_project,
+                            source_tid.as_deref(),
+                            &handoff_paths,
+                        )
                 {
                     let msg = match err {
                         selt_runtime::project_claims::AcquireClaimError::Invalid(e) => e,
@@ -1070,16 +1072,24 @@ impl AppState {
                         Ok((term_id, session_id)) => {
                             let resolved_title = tab_title.as_deref().unwrap_or("Agent · Handoff");
                             if !handoff_paths.is_empty() {
-                                if self
-                                    .acquire_project_claims_for_terminal(
-                                        &target_project,
-                                        &term_id,
-                                        resolved_title,
-                                        &handoff_paths,
-                                        Some("handoff paths".to_string()),
-                                    )
-                                    .is_ok()
-                                {
+                                if let Ok((_, carved)) = self.acquire_project_claims_for_handoff(
+                                    &target_project,
+                                    source_tid_for_notify.as_deref(),
+                                    &term_id,
+                                    resolved_title,
+                                    &handoff_paths,
+                                    Some("handoff paths".to_string()),
+                                ) {
+                                    if !carved.is_empty()
+                                        && let Some(ref ptid) = source_tid_for_notify
+                                        && let Some(parent_entry) = self
+                                            .plan_board_ui
+                                            .board_sessions
+                                            .iter_mut()
+                                            .find(|s| s.terminal_id == *ptid)
+                                    {
+                                        parent_entry.paths.retain(|p| !carved.contains(p));
+                                    }
                                     self.persist_project_claims(&target_project);
                                 }
                                 if let Some(entry) = self

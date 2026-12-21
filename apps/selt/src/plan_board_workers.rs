@@ -192,6 +192,13 @@ impl AppState {
                                 )
                             }
                         };
+                        selt_runtime::subagent_host::SubagentHost::reject_spawn(
+                            &events_dir,
+                            &ev.terminal_id,
+                            run_id,
+                            task_file_data.created_at,
+                            &msg,
+                        );
                         self.push_toast(
                             ToastTone::Warning,
                             format!("Subagent {run_id} rejected: {msg}"),
@@ -367,8 +374,27 @@ impl AppState {
             SidecarEventKind::AgentSettings {
                 model,
                 thinking_level,
+                usage_totals,
                 ..
             } => {
+                if let Some(totals) = usage_totals
+                    && !totals.is_empty()
+                    && let Some(tab) = self.terminals.tabs.iter().find(|t| t.id == ev.terminal_id)
+                    && let Some(ref hp) = tab.handoff_parent
+                {
+                    let child_key = match &tab.kind {
+                        selt_terminal::state::TerminalTabKind::Agent {
+                            session_id: Some(sid),
+                            ..
+                        } if !sid.trim().is_empty() => sid.clone(),
+                        _ => ev.terminal_id.clone(),
+                    };
+                    self.plan_board_ui
+                        .delegated_usage_by_parent
+                        .entry(hp.terminal_id.clone())
+                        .or_default()
+                        .insert(child_key, *totals);
+                }
                 let mut prefs_dirty = false;
                 if let Some(raw_model) = model.as_deref().map(str::trim)
                     && let Some((prov, leaf)) = raw_model.split_once('/')

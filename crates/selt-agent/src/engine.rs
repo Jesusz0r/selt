@@ -205,6 +205,8 @@ pub struct RunSummary {
     pub last_turn_context_tokens: Option<u64>,
     pub cache_share: Option<f64>,
     pub last_call_cost_usd: Option<f64>,
+    pub session_usage: selt_shared::usage::UsageTotals,
+    pub delegated_workers: usize,
     pub elapsed_ms: u64,
     pub recent10_share: Option<f64>,
     pub unexpected_flips: u64,
@@ -283,6 +285,9 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub(crate) trace_writer: TraceWriter,
     pub(crate) trace_turn_seq: u64,
     pub(crate) last_turn_cost_usd: Option<f64>,
+    pub(crate) own_usage: selt_shared::usage::UsageTotals,
+    pub(crate) subagent_usage: BTreeMap<String, selt_shared::usage::UsageTotals>,
+    pub(crate) handoff_usage: BTreeMap<String, selt_shared::usage::UsageTotals>,
     pub(crate) last_billed_input: Option<u64>,
     last_turn_at: Option<Instant>,
     last_cache_fingerprint: Option<CacheTurnFingerprint>,
@@ -381,6 +386,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
             trace_writer: TraceWriter::new(trace_dir, DEFAULT_TRACE_RETENTION_CAP),
             trace_turn_seq,
             last_turn_cost_usd: None,
+            own_usage: selt_shared::usage::UsageTotals::default(),
+            subagent_usage: BTreeMap::new(),
+            handoff_usage: BTreeMap::new(),
             last_billed_input: None,
             last_turn_at: None,
             last_cache_fingerprint: None,
@@ -465,10 +473,106 @@ impl<T: ProviderTransport> AgentEngine<T> {
     /// Reconcile any `SubagentCompleted` inbox messages delivered asynchronously by the host
     /// so `subagent_registry` never retains zombie `Active` runs whose `result.json` was
     /// already consumed into the session inbox.
+    pub fn own_usage(&self) -> selt_shared::usage::UsageTotals {
+        self.own_usage
+    }
+
+    pub fn tab_usage_totals(&self) -> selt_shared::usage::UsageTotals {
+        let mut total = self.own_usage;
+        for u in self.subagent_usage.values() {
+            total.merge_from(u);
+        }
+        total
+    }
+
+    pub fn combined_usage_totals(&self) -> selt_shared::usage::UsageTotals {
+        let mut total = self.tab_usage_totals();
+        for u in self.handoff_usage.values() {
+            total.merge_from(u);
+        }
+        total
+    }
+
+    pub fn delegated_worker_count(&self) -> usize {
+        self.subagent_usage.len() + self.handoff_usage.len()
+    }
+
+    fn persist_usage_record(
+        &mut self,
+        scope: &str,
+        key: &str,
+        totals: selt_shared::usage::UsageTotals,
+    ) {
+        let storage_seq = self.next_seq;
+        self.next_seq += 1;
+        let _ = self
+            .config
+            .session_bundle
+            .append_record(&StoredSessionRecord::Usage {
+                storage_seq,
+                scope: scope.to_string(),
+                key: key.to_string(),
+                totals,
+            });
+    }
+
+    fn emit_tab_agent_settings(&self, status_usage: Option<&str>) {
+        let full_model = format!("{}/{}", self.config.provider.as_str(), self.config.model);
+        let tab_totals = self.tab_usage_totals();
+        self.config.sidecar.emit_agent_settings_with_usage(
+            Some(&full_model),
+            Some(self.config.effort.as_str()),
+            status_usage,
+            (!tab_totals.is_empty()).then_some(&tab_totals),
+            Some(self.config.permission_mode.as_str()),
+        );
+    }
+
+    pub fn record_subagent_usage(&mut self, run_id: &str, usage: selt_shared::usage::UsageTotals) {
+        if usage.is_empty() || self.subagent_usage.get(run_id) == Some(&usage) {
+            return;
+        }
+        self.subagent_usage.insert(run_id.to_string(), usage);
+        self.persist_usage_record("subagent", run_id, usage);
+        self.emit_tab_agent_settings(None);
+    }
+
+    pub fn record_handoff_usage(&mut self, key: &str, usage: selt_shared::usage::UsageTotals) {
+        if usage.is_empty() || self.handoff_usage.get(key) == Some(&usage) {
+            return;
+        }
+        self.handoff_usage.insert(key.to_string(), usage);
+        self.persist_usage_record("handoff", key, usage);
+    }
+
+    pub fn ingest_inbox_usage(&mut self, msgs: &[SessionInboxMessage]) {
+        for msg in msgs {
+            let Some(usage) = msg.usage else {
+                continue;
+            };
+            match msg.kind {
+                SessionInboxKind::SubagentCompleted => {
+                    let key = msg.from_session_id.as_deref().unwrap_or(&msg.id);
+                    self.record_subagent_usage(key, usage);
+                }
+                SessionInboxKind::HandoffCompleted => {
+                    let key = msg
+                        .from_session_id
+                        .as_deref()
+                        .or(msg.from_terminal_id.as_deref())
+                        .unwrap_or(&msg.id);
+                    self.record_handoff_usage(key, usage);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn reconcile_completed_subagent_inbox_messages(
         &mut self,
         msgs: &[SessionInboxMessage],
     ) -> usize {
+        self.ingest_inbox_usage(msgs);
         let mut reconciled = 0usize;
         for msg in msgs {
             if msg.kind != SessionInboxKind::SubagentCompleted {
@@ -549,6 +653,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 })?;
         }
         self.history = replayed.messages;
+        self.own_usage = replayed.own_usage;
+        self.subagent_usage = replayed.subagent_usage;
+        self.handoff_usage = replayed.handoff_usage;
         self.next_seq = replayed.last_seq + 1;
         let trace_dir = self.config.session_bundle.bundle_dir().join("traces");
         self.trace_turn_seq = self
@@ -995,15 +1102,17 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &response.usage,
             );
             self.last_turn_cost_usd = turn_cost.usd;
+            self.own_usage.record_turn(
+                total_in.unwrap_or(0),
+                response.usage.cache_read_tokens.unwrap_or(0),
+                response.usage.cache_write_tokens.unwrap_or(0),
+                response.usage.output_tokens,
+                turn_cost.usd,
+            );
+            self.persist_usage_record("own", "self", self.own_usage);
             let status_usage = self.usage_tracker.format_status_usage(&self.flip_tally);
             self.sync_live_permission_mode();
-            let full_model = format!("{}/{}", self.config.provider.as_str(), self.config.model);
-            self.config.sidecar.emit_agent_settings(
-                Some(&full_model),
-                Some(self.config.effort.as_str()),
-                Some(&status_usage),
-                Some(self.config.permission_mode.as_str()),
-            );
+            self.emit_tab_agent_settings(Some(&status_usage));
 
             // Bounded recovery for mid-stream interruptions and text-only empty/intent-only attempts.
             // Never persists truncated `stream_interrupted` output into `SessionBundle` or settles `"success"`.
@@ -1198,15 +1307,21 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     }
                 }
                 let had_active_subagents = !self.subagent_registry.active_runs().is_empty();
-                if wait_and_fan_in_subagents(
+                let mut settled_usages = Vec::new();
+                let fan_in_continued = wait_and_fan_in_subagents(
                     &self.config,
                     &mut self.subagent_registry,
                     &self.steering,
                     &mut self.next_seq,
                     &mut self.history,
                     &mut self.subagent_outbox_seen,
+                    &mut settled_usages,
                     &mut |line| on_event(EngineEvent::SubagentProgress(line)),
-                )? {
+                )?;
+                for (run_id, usage) in settled_usages {
+                    self.record_subagent_usage(&run_id, usage);
+                }
+                if fan_in_continued {
                     on_event(EngineEvent::SubagentCount(
                         self.subagent_registry.active_runs().len(),
                     ));
@@ -1505,6 +1620,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
             last_turn_context_tokens: self.last_billed_input,
             cache_share: self.usage_tracker.session_share(),
             last_call_cost_usd: self.last_turn_cost_usd,
+            session_usage: self.combined_usage_totals(),
+            delegated_workers: self.delegated_worker_count(),
             elapsed_ms: run_started.elapsed().as_millis() as u64,
             recent10_share: self.usage_tracker.recent10_share(),
             unexpected_flips: self.flip_tally.unexpected_flips,
@@ -1904,6 +2021,92 @@ mod tests {
             engine.subagent_registry.get(&run.id).unwrap().state,
             SubagentRunState::Settled
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_rollup_idempotent_across_subagent_and_handoff_and_excludes_handoff_from_sidecar_totals()
+     {
+        let root =
+            std::env::temp_dir().join(format!("selt-engine-usage-rollup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundle_dir = root.join("bundle");
+        let events_dir = root.join("events");
+        let cwd = root.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&events_dir).unwrap();
+
+        let make_engine = || {
+            AgentEngine::new(
+                AgentConfig {
+                    provider: ProviderId::OpenAi,
+                    model: "gpt-5.4".to_string(),
+                    cwd: cwd.clone(),
+                    user_agents_path: None,
+                    user_skill_dir: None,
+                    session_id: "sess-parent".to_string(),
+                    session_bundle: SessionBundle::new(bundle_dir.clone()),
+                    sidecar: SidecarWriter::new(
+                        Some(events_dir.clone()),
+                        Some("term-1".to_string()),
+                        1,
+                    ),
+                    effort: EffortLevel::Medium,
+                    max_tokens: 1024,
+                    context_window: Some(128_000),
+                    catalog_hints: CatalogRouteHints::default(),
+                    permission_mode: AgentPermissionMode::Always,
+                    permission_rules: Default::default(),
+                    plan_mode: false,
+                    read_only: false,
+                    worldline_candidate: false,
+                    mcp_config_path: None,
+                    mcp_auth_path: None,
+                    allow_loopback_mcp: false,
+                    subagent: SubagentRuntimeConfig::default(),
+                    approve_bash: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                },
+                ScriptedTransport::new(Vec::new()),
+            )
+        };
+
+        let mut engine = make_engine();
+        engine.own_usage.record_turn(1_000, 200, 0, 100, Some(0.01));
+        engine.persist_usage_record("own", "self", engine.own_usage);
+
+        let mut sub_usage = selt_shared::usage::UsageTotals::default();
+        sub_usage.record_turn(2_000, 500, 0, 300, Some(0.02));
+        // Duplicate calls with same run_id must be idempotent.
+        engine.record_subagent_usage("bg-1", sub_usage);
+        engine.record_subagent_usage("bg-1", sub_usage);
+
+        let mut handoff_usage = selt_shared::usage::UsageTotals::default();
+        handoff_usage.record_turn(3_000, 0, 0, 400, Some(0.03));
+        engine.record_handoff_usage("sess-child", handoff_usage);
+        engine.record_handoff_usage("sess-child", handoff_usage);
+
+        // Sidecar / tab_usage_totals includes own + subagent ONLY (never handoff).
+        let tab = engine.tab_usage_totals();
+        assert_eq!(tab.input_tokens, 3_000);
+        assert_eq!(tab.output_tokens, 400);
+        assert_eq!(tab.cost_nano_usd, Some(30_000_000));
+
+        // Combined includes own + subagent + handoff.
+        let combined = engine.combined_usage_totals();
+        assert_eq!(combined.input_tokens, 6_000);
+        assert_eq!(combined.output_tokens, 800);
+        assert_eq!(combined.cost_nano_usd, Some(60_000_000));
+        assert_eq!(engine.delegated_worker_count(), 2);
+
+        // Resuming from SessionBundle restores all 3 maps identically.
+        let mut resumed = make_engine();
+        resumed.replay_existing().unwrap();
+        assert_eq!(resumed.own_usage(), engine.own_usage());
+        assert_eq!(resumed.tab_usage_totals(), tab);
+        assert_eq!(resumed.combined_usage_totals(), combined);
+        assert_eq!(resumed.delegated_worker_count(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

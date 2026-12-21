@@ -46,7 +46,7 @@ pub(super) enum LoopEvent {
     StdinEof,
     #[allow(dead_code)]
     Resize,
-    Bg(BgWorkerMsg),
+    Bg(Box<BgWorkerMsg>),
 }
 
 #[derive(Clone)]
@@ -58,7 +58,7 @@ impl BgSender {
     }
 
     pub(super) fn send(&self, msg: BgWorkerMsg) -> Result<(), Box<mpsc::SendError<LoopEvent>>> {
-        self.0.send(LoopEvent::Bg(msg)).map_err(Box::new)
+        self.0.send(LoopEvent::Bg(Box::new(msg))).map_err(Box::new)
     }
 }
 
@@ -747,7 +747,12 @@ pub(super) fn submit_inbox_turn_to_actor(
     let raw_msgs: Vec<SessionInboxMessage> = msgs.into_iter().map(|(m, _)| m).collect();
     let completed_subagents: Vec<SessionInboxMessage> = raw_msgs
         .iter()
-        .filter(|m| m.kind == SessionInboxKind::SubagentCompleted)
+        .filter(|m| {
+            matches!(
+                m.kind,
+                SessionInboxKind::SubagentCompleted | SessionInboxKind::HandoffCompleted
+            )
+        })
         .cloned()
         .collect();
     let prompt = format_inbox_messages_for_prompt(&raw_msgs);

@@ -735,6 +735,8 @@ pub fn execute_slash_command(
                     app.cache_share = None;
                     app.estimated_context_tokens = 0;
                     app.last_call_cost_usd = None;
+                    app.session_usage = selt_shared::usage::UsageTotals::default();
+                    app.delegated_workers = 0;
                     app.single_turn_plan = false;
                     if let Some(meta) = read_session_meta(bundle.bundle_dir())
                         && meta.custom

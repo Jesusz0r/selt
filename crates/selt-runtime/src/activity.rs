@@ -31,6 +31,7 @@ pub struct TerminalActivity {
     pub model: Option<String>,
     pub thinking_level: Option<String>,
     pub usage: Option<String>,
+    pub usage_totals: Option<selt_shared::usage::UsageTotals>,
     pub permission_mode: Option<AgentPermissionMode>,
 }
 
@@ -48,6 +49,7 @@ impl TerminalActivity {
             model: None,
             thinking_level: None,
             usage: None,
+            usage_totals: None,
             permission_mode: None,
         }
     }
@@ -183,6 +185,7 @@ impl ActivityReducer {
                 model,
                 thinking_level,
                 usage,
+                usage_totals,
                 permissions,
             } => {
                 if model.is_some() {
@@ -193,6 +196,9 @@ impl ActivityReducer {
                 }
                 if usage.is_some() {
                     entry.usage = usage.clone();
+                }
+                if usage_totals.is_some() {
+                    entry.usage_totals = *usage_totals;
                 }
                 if let Some(raw) = permissions.as_deref()
                     && let Some(mode) = AgentPermissionMode::parse(raw)
@@ -353,6 +359,7 @@ mod tests {
                 model: Some("openai/gpt-5.4".into()),
                 thinking_level: Some("high".into()),
                 usage: None,
+                usage_totals: None,
                 permissions: Some("always".into()),
             },
         ));

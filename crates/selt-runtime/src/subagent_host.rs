@@ -148,6 +148,26 @@ impl SubagentHost {
             .unwrap_or_default()
     }
 
+    /// Atomically persist a rejection decision and best-effort failed result file so the
+    /// waiting parent `selt-agent` receives the real rejection reason immediately instead
+    /// of stalling until admission timeout.
+    pub fn reject_spawn(
+        events_dir: &Path,
+        parent_tid: &str,
+        run_id: &str,
+        task_created_at: u64,
+        reason: &str,
+    ) {
+        let _ = commit_subagent_admission(
+            events_dir,
+            parent_tid,
+            run_id,
+            task_created_at,
+            Err(reason.to_string()),
+        );
+        write_failed_result_best_effort(events_dir, parent_tid, run_id, reason);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn handle_spawn(
         &self,
@@ -180,8 +200,7 @@ impl SubagentHost {
 
         if is_worldline {
             let err = "subagents are disabled in worldline candidates";
-            let _ = commit_subagent_admission(events_dir, parent_tid, run_id, 0, Err(err.into()));
-            write_failed_result_best_effort(events_dir, parent_tid, run_id, err);
+            Self::reject_spawn(events_dir, parent_tid, run_id, 0, err);
             return Err(err.to_string());
         }
 
@@ -189,34 +208,18 @@ impl SubagentHost {
         let task = match read_subagent_task_file(&task_path) {
             Ok(t) => t,
             Err(e) => {
-                let _ =
-                    commit_subagent_admission(events_dir, parent_tid, run_id, 0, Err(e.clone()));
-                write_failed_result_best_effort(events_dir, parent_tid, run_id, &e);
+                Self::reject_spawn(events_dir, parent_tid, run_id, 0, &e);
                 return Err(e);
             }
         };
         if task.parent_terminal_id != parent_tid || task.run_id != run_id {
             let err = "subagent task identity mismatch";
-            let _ = commit_subagent_admission(
-                events_dir,
-                parent_tid,
-                run_id,
-                task.created_at,
-                Err(err.into()),
-            );
-            write_failed_result_best_effort(events_dir, parent_tid, run_id, err);
+            Self::reject_spawn(events_dir, parent_tid, run_id, task.created_at, err);
             return Err(err.to_string());
         }
 
         if let Err(err) = verify_cwd_inside_workspace(workspace_root, Path::new(&task.cwd)) {
-            let _ = commit_subagent_admission(
-                events_dir,
-                parent_tid,
-                run_id,
-                task.created_at,
-                Err(err.clone()),
-            );
-            write_failed_result_best_effort(events_dir, parent_tid, run_id, &err);
+            Self::reject_spawn(events_dir, parent_tid, run_id, task.created_at, &err);
             return Err(err);
         }
 
@@ -258,14 +261,7 @@ impl SubagentHost {
         };
 
         if let Err(reason) = proposal {
-            let _ = commit_subagent_admission(
-                events_dir,
-                parent_tid,
-                run_id,
-                task.created_at,
-                Err(reason.clone()),
-            );
-            write_failed_result_best_effort(events_dir, parent_tid, run_id, &reason);
+            Self::reject_spawn(events_dir, parent_tid, run_id, task.created_at, &reason);
             return Err(reason);
         }
         self.publish_owner_claims(events_dir, parent_tid);
@@ -518,6 +514,7 @@ fn write_failed_result_best_effort(events_dir: &Path, parent_tid: &str, run_id: 
         flags: Vec::new(),
         touched: Vec::new(),
         settled_at: now_ms(),
+        usage: None,
     };
     let _ = write_subagent_result_file(events_dir, parent_tid, &file);
 }
@@ -597,6 +594,7 @@ fn run_supervised_child(
                 flags: Vec::new(),
                 touched: Vec::new(),
                 settled_at: now_ms(),
+                usage: None,
             };
         }
 
@@ -696,10 +694,14 @@ fn run_supervised_child(
                 flags: Vec::new(),
                 touched,
                 settled_at: now_ms(),
+                usage: collect_child_last_usage(events_dir, &child_tid),
             };
         }
 
         if let Some(frame) = extract_last_frame(&stdout) {
+            let usage = frame
+                .usage
+                .or_else(|| collect_child_last_usage(events_dir, &child_tid));
             if frame.ok {
                 let raw_text = frame.result.unwrap_or_default();
                 let scanned = scan_subagent_output(&raw_text);
@@ -712,6 +714,7 @@ fn run_supervised_child(
                     flags: scanned.flags,
                     touched,
                     settled_at: now_ms(),
+                    usage,
                 };
             }
             last_err = frame.error.unwrap_or_else(|| "subagent failed".into());
@@ -724,6 +727,7 @@ fn run_supervised_child(
                 flags: Vec::new(),
                 touched,
                 settled_at: now_ms(),
+                usage,
             };
         }
 
@@ -749,7 +753,38 @@ fn run_supervised_child(
         flags: Vec::new(),
         touched: collect_child_touched_paths(events_dir, &child_tid),
         settled_at: now_ms(),
+        usage: collect_child_last_usage(events_dir, &child_tid),
     }
+}
+
+/// Salvage the latest `usageTotals` snapshot emitted by a child subagent's sidecar JSONL
+/// (used when a child crashes, times out, or is SIGKILLed without a result frame).
+pub fn collect_child_last_usage(
+    events_dir: &Path,
+    child_tid: &str,
+) -> Option<selt_shared::usage::UsageTotals> {
+    let path = events_dir.join(format!("{child_tid}.jsonl"));
+    let raw = fs::read_to_string(&path).ok()?;
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(serde_json::Value::as_str) != Some("agent_settings") {
+            continue;
+        }
+        if let Some(totals) = val
+            .get("usageTotals")
+            .or_else(|| val.get("usage_totals"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        {
+            return Some(totals);
+        }
+    }
+    None
 }
 
 /// Extract distinct mutated paths recorded in a child subagent's sidecar JSONL.
@@ -999,6 +1034,32 @@ mod tests {
             "unexpected mailbox: {mailbox}"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_child_last_usage_salvages_latest_agent_settings_usage() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-subagent-usage-salvage-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("term-1-bg-1.jsonl");
+        let lines = [
+            r#"{"type":"agent_settings","model":"openrouter/meta/muse-ember-1.1","usageTotals":{"inputTokens":500,"outputTokens":100,"turns":1,"costNanoUsd":2000000}}"#,
+            r#"{"type":"tool_start","name":"bash"}"#,
+            r#"{"type":"agent_settings","model":"openrouter/meta/muse-ember-1.1","usageTotals":{"inputTokens":1200,"outputTokens":300,"turns":2,"costNanoUsd":5500000}}"#,
+            r#"{"type":"agent_settled","outcome":"failure"}"#,
+        ]
+        .join("\n");
+        fs::write(&path, lines).unwrap();
+
+        let salvaged = collect_child_last_usage(&root, "term-1-bg-1").unwrap();
+        assert_eq!(salvaged.input_tokens, 1200);
+        assert_eq!(salvaged.output_tokens, 300);
+        assert_eq!(salvaged.turns, 2);
+        assert_eq!(salvaged.cost_nano_usd, Some(5_500_000));
         let _ = fs::remove_dir_all(&root);
     }
 }

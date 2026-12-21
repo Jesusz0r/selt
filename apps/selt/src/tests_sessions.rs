@@ -298,6 +298,7 @@ fn agent_settings_persists_per_tab_roster_model() {
             model: Some("opencode-go/deepseek-v3.2".to_string()),
             thinking_level: None,
             usage: None,
+            usage_totals: None,
             permissions: None,
         },
     };
@@ -311,6 +312,7 @@ fn agent_settings_persists_per_tab_roster_model() {
             model: Some("openai/gpt-5.4".to_string()),
             thinking_level: None,
             usage: None,
+            usage_totals: None,
             permissions: None,
         },
     };

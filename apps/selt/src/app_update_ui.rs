@@ -452,6 +452,7 @@ mod tests {
                     usage: Some(
                         "tokens 1.9M in/45.6k out · cache last 98% · recent10 92% · session 94% · context ~118.4k/272k 44% · last $0.0769 · session $3.01".into(),
                     ),
+                    usage_totals: None,
                     permissions: None,
                 },
             });

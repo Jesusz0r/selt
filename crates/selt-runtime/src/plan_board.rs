@@ -190,6 +190,25 @@ pub fn clean_plan_path_token(token: &str, cwd: Option<&Path>) -> String {
     clean.to_string()
 }
 
+const CONVENTIONAL_ROOT_DIRS: &[&str] = &[
+    "src", "crates", "apps", "packages", "tests", "test", "docs", "scripts", "lib", "bin", "cmd",
+    "pkg", "internal", "web", "api", "client", "server", "config", "public", "assets", ".github",
+    ".agents",
+];
+
+fn has_file_extension(token: &str) -> bool {
+    let leaf = token.rsplit('/').next().unwrap_or(token);
+    if let Some((stem, ext)) = leaf.rsplit_once('.') {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 5
+            && ext.as_bytes()[0].is_ascii_alphabetic()
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    } else {
+        false
+    }
+}
+
 pub fn looks_like_path(token: &str) -> bool {
     if token.is_empty() || token.len() > 200 {
         return false;
@@ -218,14 +237,22 @@ pub fn looks_like_path(token: &str) -> bool {
     {
         return false;
     }
-    if token.contains('/') {
-        return !token.ends_with(':');
+    if token.ends_with(':') {
+        return false;
     }
-    if let Some((_, ext)) = token.rsplit_once('.') {
-        return !ext.is_empty()
-            && ext.len() <= 5
-            && ext.as_bytes()[0].is_ascii_alphabetic()
-            && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    if has_file_extension(token) {
+        return !token.starts_with('.') || token.contains('/');
+    }
+    if token.contains('/') {
+        let segments: Vec<&str> = token.split('/').collect();
+        if segments.iter().any(|s| s.is_empty()) {
+            return false;
+        }
+        if token.starts_with("./") || token.starts_with("../") {
+            return true;
+        }
+        let first = segments[0];
+        return CONVENTIONAL_ROOT_DIRS.contains(&first);
     }
     false
 }
@@ -323,7 +350,22 @@ pub fn extract_task_paths(body: &str, cwd: Option<&Path>) -> Vec<String> {
     let mut out = Vec::new();
     for tok in stripped.split_whitespace() {
         let clean = clean_plan_path_token(tok, cwd);
-        if looks_like_path(&clean) && seen.insert(clean.clone()) {
+        if !looks_like_path(&clean) {
+            continue;
+        }
+        if let Some(root) = cwd
+            && clean.contains('/')
+            && !has_file_extension(&clean)
+        {
+            let first = clean.split('/').next().unwrap_or("");
+            let exists_on_disk = root.join(&clean).exists();
+            let root_dir_exists =
+                !first.is_empty() && first != "." && first != ".." && root.join(first).is_dir();
+            if !exists_on_disk && !root_dir_exists {
+                continue;
+            }
+        }
+        if seen.insert(clean.clone()) {
             out.push(clean);
             if out.len() >= MAX_PATHS_PER_TASK {
                 break;
@@ -885,7 +927,8 @@ pub fn add_plan_tasks(
                 }
             }
         }
-        if paths.len() < MAX_PATHS_PER_TASK {
+        // Only fall back to heuristic text extraction when the caller did not supply explicit paths.
+        if paths.is_empty() {
             for extracted in extract_task_paths(trimmed, cwd) {
                 if seen_paths.insert(extracted.clone()) {
                     paths.push(extracted);
@@ -2725,5 +2768,58 @@ mod tests {
         let ctx = format_board_peers_context(&sessions, &[], &parsed, "p1", None).unwrap();
         assert!(ctx.contains("(stand-by waiting: schema)"));
         assert!(ctx.contains("[id:svc] [after:schema]"));
+    }
+
+    #[test]
+    fn extract_task_paths_rejects_prose_slash_tokens_and_preserves_real_paths() {
+        let tmp = std::env::temp_dir().join(format!("selt-plan-paths-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("packages/api")).unwrap();
+        fs::create_dir_all(tmp.join("packages/client")).unwrap();
+
+        let p1 = extract_task_paths(
+            "backend store/router endpoints in packages/api and packages/shared",
+            Some(&tmp),
+        );
+        assert_eq!(p1, vec!["packages/api", "packages/shared"]);
+
+        let p2 = extract_task_paths(
+            "Client SDK methods (addComment/listComments/deleteComment) in packages/client and tests/comments.test.ts",
+            Some(&tmp),
+        );
+        assert_eq!(p2, vec!["packages/client", "tests/comments.test.ts"]);
+
+        // Without cwd, conventional dirs and files with extensions are still accepted; prose slashes rejected.
+        let p3 = extract_task_paths(
+            "Fix store/router and addComment/listComments/deleteComment inside packages/client and Cargo.toml",
+            None,
+        );
+        assert_eq!(p3, vec!["packages/client", "Cargo.toml"]);
+
+        // Explicit `api/foo` is rejected when `api/` does not exist on disk.
+        let p4 = extract_task_paths("Check api/foo endpoint", Some(&tmp));
+        assert!(p4.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn add_plan_tasks_does_not_pollute_explicit_paths_with_prose_tokens() {
+        let mut tasks = Vec::new();
+        let added = add_plan_tasks(
+            &mut tasks,
+            &[NewPlanTaskSpec {
+                id: Some("backend".to_string()),
+                text: "Implement store/router and read/write endpoints in packages/api".to_string(),
+                paths: vec!["packages/api/store.ts".to_string()],
+                depends_on: Vec::new(),
+                model: None,
+            }],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(added, vec![0]);
+        assert_eq!(tasks[0].paths, vec!["packages/api/store.ts"]);
     }
 }

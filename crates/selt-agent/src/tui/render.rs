@@ -744,7 +744,13 @@ fn build_status_bar(app: &TuiApp, w: usize, scroll_up: usize) -> String {
     if !app.thinking_visible {
         extras.push("thinking (off)".to_string());
     }
-    if let Some(cost) = app.last_call_cost_usd
+    if let Some(cost_label) = app.session_usage.format_cost_label() {
+        if app.delegated_workers > 0 {
+            extras.push(format!("{cost_label} (+{})", app.delegated_workers));
+        } else {
+            extras.push(cost_label);
+        }
+    } else if let Some(cost) = app.last_call_cost_usd
         && cost.is_finite()
         && cost > 0.0
     {
