@@ -627,8 +627,16 @@ pub fn run_compact_session(app: &mut TuiApp, bundle: &SessionBundle) {
     if let Some(plan) =
         plan_summarization_span(&replayed.messages, app.context_window, current_tokens, true)
     {
-        let serialized =
-            crate::compaction::serialize_for_summary(&replayed.messages[..plan.evict_count], 2_000);
+        let evicted_chars = (plan.estimated_evicted_tokens as usize).saturating_mul(4);
+        let excerpt_budget = (evicted_chars / 3).min(1_200);
+        let serialized = if excerpt_budget >= 160 {
+            crate::compaction::serialize_for_summary(
+                &replayed.messages[..plan.evict_count],
+                excerpt_budget,
+            )
+        } else {
+            String::new()
+        };
         let summary = if serialized.is_empty() {
             format!(
                 "Compacted {} earlier messages (~{} tokens).",
