@@ -23,6 +23,8 @@ const UNDERLINE: &str = "\x1b[4m";
 const STRIKE: &str = "\x1b[9m";
 const AMBER_BOLD: &str = "\x1b[1;33m";
 const CYAN: &str = "\x1b[36m";
+const CYAN_BOLD: &str = "\x1b[1;36m";
+const GREEN: &str = "\x1b[32m";
 
 /// Strip untrusted ESC/CSI/OSC/DCS/C1 escape sequences and control characters `< 0x20`
 /// (preserving `\n` and `\t`) so model/tool output cannot inject raw TTY escapes.
@@ -598,11 +600,14 @@ fn find_closing_stars(chars: &[char], start: usize, delim_len: usize) -> Option<
     }
     let mut fallback: Option<usize> = None;
     while k < chars.len() {
-        // Skip inline code spans so `*` inside backticks does not close emphasis.
-        if chars[k] == '`'
-            && let Some(end) = chars[k + 1..].iter().position(|&c| c == '`')
-        {
-            k += end + 2;
+        // Skip inline code spans (single or multi-backtick) so `*` inside backticks does not close emphasis.
+        if chars[k] == '`' {
+            let tick_len = chars[k..].iter().take_while(|&&c| c == '`').count();
+            if let Some(end) = find_closing_backticks(chars, k + tick_len, tick_len) {
+                k += tick_len + end + tick_len;
+                continue;
+            }
+            k += tick_len;
             continue;
         }
         // Skip inline LaTeX `\(...\)` and `\[...\]` so `*` inside math does not close emphasis.
@@ -676,28 +681,173 @@ fn find_closing_stars(chars: &[char], start: usize, delim_len: usize) -> Option<
     fallback
 }
 
-/// Format inline markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, inline LaTeX math, and clickable OSC 8 web/file links).
-fn format_inline_md(line: &str) -> String {
+fn is_underscore_open_boundary(ch: Option<char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | '[' | '{' | '"' | '\'' | '—' | '–' | '«' | '¿' | '¡' | ':' | ';' | ','
+                )
+        }
+    }
+}
+
+fn is_underscore_close_boundary(ch: Option<char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ')' | ']'
+                        | '}'
+                        | '"'
+                        | '\''
+                        | ','
+                        | '.'
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | '—'
+                        | '–'
+                        | '»'
+                )
+        }
+    }
+}
+
+fn is_common_dunder(inner: &str) -> bool {
+    matches!(
+        inner,
+        "init"
+            | "new"
+            | "del"
+            | "repr"
+            | "str"
+            | "len"
+            | "iter"
+            | "next"
+            | "call"
+            | "enter"
+            | "exit"
+            | "eq"
+            | "ne"
+            | "lt"
+            | "le"
+            | "gt"
+            | "ge"
+            | "hash"
+            | "main"
+            | "name"
+            | "file"
+            | "doc"
+            | "dict"
+            | "class"
+            | "init_subclass"
+            | "post_init"
+            | "getattr"
+            | "setattr"
+            | "getitem"
+            | "setitem"
+            | "contains"
+            | "all"
+            | "path"
+            | "version"
+            | "future"
+    )
+}
+
+fn underscore_run_len(chars: &[char], start: usize) -> usize {
+    chars[start..].iter().take_while(|&&c| c == '_').count()
+}
+
+fn find_closing_underscores(chars: &[char], start: usize, delim_len: usize) -> Option<usize> {
+    let mut k = start;
+    while k < chars.len() {
+        if chars[k] == '`' {
+            let run = chars[k..].iter().take_while(|&&c| c == '`').count();
+            if let Some(end) = find_closing_backticks(chars, k + run, run) {
+                k = k + run + end + run;
+                continue;
+            }
+        }
+        if chars[k] == '\\' {
+            k += 2;
+            continue;
+        }
+        if chars[k] == '_' {
+            let run = underscore_run_len(chars, k);
+            if run == delim_len
+                && k > start
+                && !chars[k - 1].is_whitespace()
+                && !is_escaped(chars, k)
+                && is_underscore_close_boundary(chars.get(k + run).copied())
+            {
+                return Some(k - start);
+            }
+            k += run;
+            continue;
+        }
+        k += 1;
+    }
+    None
+}
+
+fn find_closing_backticks(chars: &[char], start: usize, tick_len: usize) -> Option<usize> {
+    let mut k = start;
+    while k < chars.len() {
+        if chars[k] == '`' {
+            let run = chars[k..].iter().take_while(|&&c| c == '`').count();
+            if run == tick_len {
+                return Some(k - start);
+            }
+            k += run;
+            continue;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Format inline markdown (`**bold**`, `*italic*`, `__bold__`, `_italic_`, `` `code` ``,
+/// `~~strike~~`, inline LaTeX math, and clickable OSC 8 web/file links).
+pub(super) fn format_inline_md(line: &str) -> String {
     let mut out = String::with_capacity(line.len() + 16);
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
-        // Inline code: `...` (file paths also receive an OSC 8 link so wrapped paths stay clickable).
-        if chars[i] == '`'
-            && let Some(end) = chars[i + 1..].iter().position(|&c| c == '`')
-        {
-            let code: String = chars[i + 1..i + 1 + end].iter().collect();
-            if looks_like_file_link_target(&code) {
-                let uri = selt_file_osc8_uri(&code);
-                out.push_str(&format!(
-                    "\x1b]8;;{uri}\x1b\\{CYAN}{code}{RESET}\x1b]8;;\x1b\\"
-                ));
-            } else {
-                out.push_str(CYAN);
-                out.push_str(&code);
-                out.push_str(RESET);
+        // Inline code: single or multi-backtick spans (file paths also receive an OSC 8 link).
+        if chars[i] == '`' {
+            let tick_len = chars[i..].iter().take_while(|&&c| c == '`').count();
+            if let Some(end) = find_closing_backticks(&chars, i + tick_len, tick_len) {
+                let mut code: String = chars[i + tick_len..i + tick_len + end].iter().collect();
+                if code.len() >= 2
+                    && code.starts_with(' ')
+                    && code.ends_with(' ')
+                    && !code.trim().is_empty()
+                {
+                    code = code[1..code.len() - 1].to_string();
+                }
+                if looks_like_file_link_target(&code) {
+                    let uri = selt_file_osc8_uri(&code);
+                    out.push_str(&format!(
+                        "\x1b]8;;{uri}\x1b\\{CYAN}{code}{RESET}\x1b]8;;\x1b\\"
+                    ));
+                } else {
+                    out.push_str(CYAN);
+                    out.push_str(&code);
+                    out.push_str(RESET);
+                }
+                i += tick_len + end + tick_len;
+                continue;
             }
-            i += end + 2;
+            for _ in 0..tick_len {
+                out.push('`');
+            }
+            i += tick_len;
             continue;
         }
         // Inline LaTeX math: \(...\) or single-line \[...\] embedded mid-line.
@@ -718,8 +868,13 @@ fn format_inline_md(line: &str) -> String {
                 continue;
             }
         }
-        // Escaped dollar or asterisk in prose (e.g. `\$0.0768` -> `$0.0768`, `\*foo\*` -> `*foo*`).
-        if chars[i] == '\\' && matches!(chars.get(i + 1), Some('$' | '*')) {
+        // Escaped markdown punctuation in prose (e.g. `\$0.0768` -> `$0.0768`, `\*foo\*` -> `*foo*`).
+        if chars[i] == '\\'
+            && matches!(
+                chars.get(i + 1),
+                Some('$' | '*' | '_' | '`' | '|' | '~' | '[' | ']' | '\\')
+            )
+        {
             out.push(chars[i + 1]);
             i += 2;
             continue;
@@ -788,6 +943,39 @@ fn format_inline_md(line: &str) -> String {
                 if matched {
                     continue;
                 }
+            }
+        }
+        // Emphasis with underscores: `__bold__` or `_italic_` (strict outer boundaries so
+        // `snake_case`, `__init__`, and `${A}_${B}_${C}` stay literal).
+        if chars[i] == '_'
+            && (i == 0 || chars[i - 1] != '_')
+            && !is_escaped(&chars, i)
+            && is_underscore_open_boundary(i.checked_sub(1).and_then(|idx| chars.get(idx)).copied())
+        {
+            let run = underscore_run_len(&chars, i);
+            if matches!(run, 1 | 2)
+                && chars
+                    .get(i + run)
+                    .is_some_and(|c| !c.is_whitespace() && *c != '_')
+                && let Some(end) = find_closing_underscores(&chars, i + run, run)
+                && end > 0
+            {
+                let inner_raw: String = chars[i + run..i + run + end].iter().collect();
+                if run == 2 && is_common_dunder(&inner_raw) {
+                    out.push_str("__");
+                    out.push_str(&inner_raw);
+                    out.push_str("__");
+                    i += run + end + run;
+                    continue;
+                }
+                let prefix = if run == 2 { BOLD } else { ITALIC };
+                let inner =
+                    format_inline_md(&inner_raw).replace(RESET, &format!("{RESET}{prefix}"));
+                out.push_str(prefix);
+                out.push_str(&inner);
+                out.push_str(RESET);
+                i += run + end + run;
+                continue;
             }
         }
         // Strikethrough: ~~...~~
@@ -862,13 +1050,13 @@ fn format_inline_md(line: &str) -> String {
     out
 }
 
-enum StyledToken {
+pub(super) enum StyledToken {
     Sgr(String),
     Osc8(Option<String>),
     Char(char, usize),
 }
 
-fn tokenize_ansi(styled: &str) -> Vec<StyledToken> {
+pub(super) fn tokenize_ansi(styled: &str) -> Vec<StyledToken> {
     let mut tokens = Vec::with_capacity(styled.len());
     let mut chars = styled.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -922,7 +1110,11 @@ fn tokenize_ansi(styled: &str) -> Vec<StyledToken> {
     tokens
 }
 
-fn close_active_styles(line: &mut String, active_sgr: &[String], active_osc8: &Option<String>) {
+pub(super) fn close_active_styles(
+    line: &mut String,
+    active_sgr: &[String],
+    active_osc8: &Option<String>,
+) {
     if !active_sgr.is_empty() {
         line.push_str(RESET);
     }
@@ -931,7 +1123,11 @@ fn close_active_styles(line: &mut String, active_sgr: &[String], active_osc8: &O
     }
 }
 
-fn reopen_active_styles(line: &mut String, active_sgr: &[String], active_osc8: &Option<String>) {
+pub(super) fn reopen_active_styles(
+    line: &mut String,
+    active_sgr: &[String],
+    active_osc8: &Option<String>,
+) {
     if let Some(url) = active_osc8 {
         line.push_str("\x1b]8;;");
         line.push_str(url);
@@ -945,7 +1141,15 @@ fn reopen_active_styles(line: &mut String, active_sgr: &[String], active_osc8: &
 /// Word-wrap an already ANSI/OSC8-styled single line to `max_w` visible columns,
 /// closing and reopening active SGR and OSC 8 spans across wrapped lines.
 pub fn wrap_ansi_cols_with_meta(styled: &str, max_w: usize) -> Vec<(String, LineWrapKind)> {
-    let limit = max_w.max(8);
+    wrap_ansi_cols_inner(styled, max_w.max(8), true)
+}
+
+pub(super) fn wrap_ansi_cols_inner(
+    styled: &str,
+    limit: usize,
+    preserve_first_leading_space: bool,
+) -> Vec<(String, LineWrapKind)> {
+    let limit = limit.max(1);
     if styled.is_empty() {
         return vec![(String::new(), LineWrapKind::Hard)];
     }
@@ -990,7 +1194,7 @@ pub fn wrap_ansi_cols_with_meta(styled: &str, max_w: usize) -> Vec<(String, Line
             StyledToken::Char(ch, w) if *ch == ' ' => {
                 if cols == 0 {
                     // Preserve leading indentation only on the very first line of the paragraph.
-                    if lines.is_empty() && cols + *w <= limit {
+                    if preserve_first_leading_space && lines.is_empty() && cols + *w <= limit {
                         cur.push(' ');
                         cols += *w;
                     }
@@ -1192,7 +1396,7 @@ fn find_unescaped_double_dollar(s: &str, stop_on_backtick: bool) -> Option<usize
     None
 }
 
-fn is_horizontal_rule(trimmed: &str) -> bool {
+pub(super) fn is_horizontal_rule(trimmed: &str) -> bool {
     let t = trimmed.trim_end();
     if t.len() < 3 {
         return false;
@@ -1218,12 +1422,54 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3
 }
 
-fn push_code_fence_line(lines: &mut Vec<RenderedTranscriptLine>, raw_line: &str, limit: usize) {
-    let wrapped = wrap_plain_cols(raw_line, limit.saturating_sub(2));
+struct ActiveFence {
+    fence_char: char,
+    fence_len: usize,
+    lang: String,
+    is_diagram: bool,
+    lines: Vec<String>,
+}
+
+pub(super) fn parse_fence_opener(trimmed: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed[count..].trim();
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count, info))
+}
+
+fn is_fence_closer(trimmed: &str, ch: char, min_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    count >= min_len && trimmed[count..].trim().is_empty()
+}
+
+fn extract_fence_lang(info: &str) -> &str {
+    info.split(|c: char| c.is_whitespace() || matches!(c, ':' | '{' | ','))
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
+fn push_highlighted_code_line(
+    lines: &mut Vec<RenderedTranscriptLine>,
+    lang: &str,
+    raw_line: &str,
+    limit: usize,
+) {
+    let styled = super::highlight::highlight_code_line(lang, raw_line);
+    let wrapped = super::highlight::wrap_code_ansi_line(&styled, limit.saturating_sub(2));
     let last_idx = wrapped.len().saturating_sub(1);
     for (idx, part) in wrapped.into_iter().enumerate() {
         lines.push(RenderedTranscriptLine {
-            text: format!("  {CYAN}{part}{RESET}"),
+            text: format!("  {part}"),
             wrap_kind: if idx < last_idx {
                 LineWrapKind::SoftDirect
             } else {
@@ -1234,19 +1480,107 @@ fn push_code_fence_line(lines: &mut Vec<RenderedTranscriptLine>, raw_line: &str,
     }
 }
 
+fn flush_code_fence(
+    lines: &mut Vec<RenderedTranscriptLine>,
+    fence: ActiveFence,
+    closed: bool,
+    limit: usize,
+) {
+    if closed && fence.lines.iter().all(|l| l.trim().is_empty()) {
+        return;
+    }
+    if closed && fence.is_diagram {
+        let is_flowchart_tag = fence.lang.eq_ignore_ascii_case("flowchart");
+        if let Some(diagram_lines) = crate::tui::flowchart::render_mermaid_flowchart_for_tag(
+            &fence.lines.join("\n"),
+            limit,
+            is_flowchart_tag,
+        ) {
+            for dline in diagram_lines {
+                lines.push(RenderedTranscriptLine::hard(dline));
+            }
+            return;
+        }
+    }
+    if !super::highlight::is_plain_text_lang(&fence.lang) {
+        let label = truncate_middle(&fence.lang, limit.saturating_sub(2).max(8));
+        lines.push(RenderedTranscriptLine::hard(format!(
+            "  {DIM}{label}{RESET}"
+        )));
+    }
+    for line in &fence.lines {
+        push_highlighted_code_line(lines, &fence.lang, line, limit);
+    }
+}
+
+fn parse_blockquote_prefix(trimmed: &str) -> Option<(usize, &str)> {
+    if !trimmed.starts_with('>') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut rest = trimmed;
+    while let Some(after) = rest.strip_prefix('>') {
+        if after.is_empty() {
+            depth += 1;
+            rest = "";
+            break;
+        }
+        if let Some(after_sp) = after.strip_prefix(' ') {
+            depth += 1;
+            rest = after_sp;
+            continue;
+        }
+        if after.starts_with('>') {
+            depth += 1;
+            rest = after;
+            continue;
+        }
+        return None;
+    }
+    (depth > 0).then_some((depth.min(6), rest))
+}
+
+fn parse_ordered_list_item(trimmed: &str) -> Option<(&str, &str)> {
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=4).contains(&digit_len) {
+        return None;
+    }
+    let after_digits = &trimmed[digit_len..];
+    if after_digits.starts_with(". ") || after_digits.starts_with(") ") {
+        let marker = &trimmed[..digit_len + 1];
+        let rest = &trimmed[digit_len + 2..];
+        return Some((marker, rest));
+    }
+    None
+}
+
 /// Render sanitized assistant markdown into wrapped, styled terminal lines with wrap metadata.
 pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedTranscriptLine> {
     let clean = sanitize_terminal_text(raw);
     let limit = max_w.max(12);
     let mut lines: Vec<RenderedTranscriptLine> = Vec::new();
-    let mut in_fence = false;
-    let mut diagram_buf: Option<(String, Vec<String>)> = None;
+    let mut active_fence: Option<ActiveFence> = None;
     let mut in_math: Option<MathBlockDelim> = None;
     let mut math_buf: Vec<String> = Vec::new();
 
-    for raw_line in clean.split('\n') {
+    let raw_lines: Vec<&str> = clean.split('\n').collect();
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let raw_line = raw_lines[idx];
         let trimmed = raw_line.trim_start();
-        if in_math.is_some() && trimmed.starts_with("```") {
+
+        if let Some(fence) = active_fence.as_mut() {
+            if is_fence_closer(trimmed, fence.fence_char, fence.fence_len) {
+                let finished = active_fence.take().unwrap();
+                flush_code_fence(&mut lines, finished, true, limit);
+            } else {
+                fence.lines.push(raw_line.to_string());
+            }
+            idx += 1;
+            continue;
+        }
+
+        if in_math.is_some() && parse_fence_opener(trimmed).is_some() {
             for buf_line in math_buf.drain(..) {
                 for wrapped in wrap_plain_cols(&buf_line, limit) {
                     lines.push(RenderedTranscriptLine::hard(wrapped));
@@ -1255,52 +1589,19 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
             in_math = None;
         }
         if in_math.is_none()
-            && let Some(lang) = trimmed.strip_prefix("```")
+            && let Some((fence_char, fence_len, info)) = parse_fence_opener(trimmed)
         {
-            in_fence = !in_fence;
-            if in_fence {
-                let tag = lang.trim();
-                if tag.eq_ignore_ascii_case("mermaid") || tag.eq_ignore_ascii_case("flowchart") {
-                    diagram_buf = Some((tag.to_string(), Vec::new()));
-                } else {
-                    let label = if tag.is_empty() {
-                        "───".to_string()
-                    } else {
-                        format!("─── {tag} ───")
-                    };
-                    lines.push(RenderedTranscriptLine::hard(format!("{DIM}{label}{RESET}")));
-                }
-            } else if let Some((tag, buf)) = diagram_buf.take() {
-                if let Some(diagram_lines) =
-                    crate::tui::flowchart::render_mermaid_flowchart(&buf.join("\n"), limit)
-                {
-                    lines.push(RenderedTranscriptLine::hard(format!(
-                        "{DIM}─── flowchart ───{RESET}"
-                    )));
-                    for dline in diagram_lines {
-                        lines.push(RenderedTranscriptLine::hard(dline));
-                    }
-                    lines.push(RenderedTranscriptLine::hard(format!("{DIM}───{RESET}")));
-                } else {
-                    lines.push(RenderedTranscriptLine::hard(format!(
-                        "{DIM}─── {tag} ───{RESET}"
-                    )));
-                    for line in &buf {
-                        push_code_fence_line(&mut lines, line, limit);
-                    }
-                    lines.push(RenderedTranscriptLine::hard(format!("{DIM}───{RESET}")));
-                }
-            } else {
-                lines.push(RenderedTranscriptLine::hard(format!("{DIM}───{RESET}")));
-            }
-            continue;
-        }
-        if in_fence {
-            if let Some((_, buf)) = &mut diagram_buf {
-                buf.push(raw_line.to_string());
-                continue;
-            }
-            push_code_fence_line(&mut lines, raw_line, limit);
+            let lang = extract_fence_lang(info);
+            let is_diagram =
+                lang.eq_ignore_ascii_case("mermaid") || lang.eq_ignore_ascii_case("flowchart");
+            active_fence = Some(ActiveFence {
+                fence_char,
+                fence_len,
+                lang: lang.to_string(),
+                is_diagram,
+                lines: Vec::new(),
+            });
+            idx += 1;
             continue;
         }
         if let Some(delim) = in_math {
@@ -1320,11 +1621,23 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
                 math_buf.clear();
                 in_math = None;
                 push_trailing_prose(&mut lines, after, limit);
+                idx += 1;
                 continue;
             }
             math_buf.push(raw_line.to_string());
+            idx += 1;
             continue;
         }
+
+        // GFM pipe tables outside fences and display math.
+        if let Some((consumed, table_lines)) =
+            super::table::try_render_markdown_table(&raw_lines[idx..], limit)
+        {
+            lines.extend(table_lines);
+            idx += consumed;
+            continue;
+        }
+
         let trimmed_both = trimmed.trim_end();
         // Single-line or multi-line display math blocks: `\[ ... \]` or `$$ ... $$`.
         if let Some(rest) = trimmed_both.strip_prefix(r"\[") {
@@ -1337,6 +1650,7 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
                     math_buf.push(rest.to_string());
                 }
             }
+            idx += 1;
             continue;
         }
         if let Some(rest) = trimmed_both.strip_prefix("$$") {
@@ -1345,6 +1659,7 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
                 if looks_like_inline_double_dollar_math(inner) {
                     push_display_math_lines(&mut lines, inner, limit);
                     push_trailing_prose(&mut lines, &rest[pos + 2..], limit);
+                    idx += 1;
                     continue;
                 }
             } else if looks_like_display_math_rest(rest) {
@@ -1352,25 +1667,35 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
                 if !rest.trim().is_empty() {
                     math_buf.push(rest.to_string());
                 }
+                idx += 1;
                 continue;
             }
         }
         if trimmed_both.is_empty() {
             lines.push(RenderedTranscriptLine::hard(String::new()));
+            idx += 1;
             continue;
         }
         if is_horizontal_rule(trimmed_both) {
             lines.push(RenderedTranscriptLine::hard(format!(
-                "{DIM}────────────{RESET}"
+                "{DIM}{}{RESET}",
+                "─".repeat(limit.min(48))
             )));
+            idx += 1;
             continue;
         }
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
             let rest = &trimmed[hashes + 1..];
-            let styled = format_inline_md(rest).replace(RESET, &format!("{RESET}{AMBER_BOLD}"));
+            let heading_style = match hashes {
+                1 => format!("{AMBER_BOLD}{UNDERLINE}"),
+                2 => AMBER_BOLD.to_string(),
+                3 => CYAN_BOLD.to_string(),
+                _ => BOLD.to_string(),
+            };
+            let styled = format_inline_md(rest).replace(RESET, &format!("{RESET}{heading_style}"));
             for (wrapped, wrap_kind) in
-                wrap_ansi_cols_with_meta(&format!("{AMBER_BOLD}{styled}{RESET}"), limit)
+                wrap_ansi_cols_with_meta(&format!("{heading_style}{styled}{RESET}"), limit)
             {
                 lines.push(RenderedTranscriptLine {
                     text: wrapped,
@@ -1378,42 +1703,89 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
                     continuation_prefix_cols: 0,
                 });
             }
+            idx += 1;
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("> ") {
-            let styled = format_inline_md(rest);
-            for (idx, (wrapped, wrap_kind)) in
-                wrap_ansi_cols_with_meta(&styled, limit.saturating_sub(2))
-                    .into_iter()
-                    .enumerate()
-            {
-                lines.push(RenderedTranscriptLine {
-                    text: format!("{DIM}│ {RESET}{wrapped}"),
-                    wrap_kind,
-                    continuation_prefix_cols: if idx > 0 { 2 } else { 0 },
-                });
+        if let Some((depth, rest)) = parse_blockquote_prefix(trimmed) {
+            let prefix = format!("{DIM}{}{RESET}", "│ ".repeat(depth));
+            let prefix_cols = depth * 2;
+            if rest.trim().is_empty() {
+                lines.push(RenderedTranscriptLine::hard(prefix));
+            } else {
+                let styled = format_inline_md(rest);
+                for (w_idx, (wrapped, wrap_kind)) in
+                    wrap_ansi_cols_with_meta(&styled, limit.saturating_sub(prefix_cols))
+                        .into_iter()
+                        .enumerate()
+                {
+                    lines.push(RenderedTranscriptLine {
+                        text: format!("{prefix}{wrapped}"),
+                        wrap_kind,
+                        continuation_prefix_cols: if w_idx > 0 { prefix_cols } else { 0 },
+                    });
+                }
             }
+            idx += 1;
             continue;
         }
         if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
         {
             let indent_len = raw_line.len() - trimmed.len();
             let indent = " ".repeat(indent_len.min(6));
-            let styled = format_inline_md(rest);
-            for (idx, (wrapped, wrap_kind)) in
-                wrap_ansi_cols_with_meta(&styled, limit.saturating_sub(indent.len() + 2))
+            let (marker, body) = if let Some(after) = rest.strip_prefix("[ ] ") {
+                (format!("{DIM}☐{RESET} "), after)
+            } else if let Some(after) = rest
+                .strip_prefix("[x] ")
+                .or_else(|| rest.strip_prefix("[X] "))
+            {
+                (format!("{GREEN}☑{RESET} "), after)
+            } else {
+                ("• ".to_string(), rest)
+            };
+            let styled = format_inline_md(body);
+            let cont_cols = indent.len() + 2;
+            for (w_idx, (wrapped, wrap_kind)) in
+                wrap_ansi_cols_with_meta(&styled, limit.saturating_sub(cont_cols))
                     .into_iter()
                     .enumerate()
             {
-                let bullet = if idx == 0 { "• " } else { "  " };
+                let lead = if w_idx == 0 { &marker } else { "  " };
                 lines.push(RenderedTranscriptLine {
-                    text: format!("{indent}{bullet}{wrapped}"),
+                    text: format!("{indent}{lead}{wrapped}"),
                     wrap_kind,
-                    continuation_prefix_cols: if idx > 0 { indent.len() + 2 } else { 0 },
+                    continuation_prefix_cols: if w_idx > 0 { cont_cols } else { 0 },
                 });
             }
+            idx += 1;
+            continue;
+        }
+        if let Some((marker, body)) = parse_ordered_list_item(trimmed) {
+            let indent_len = raw_line.len() - trimmed.len();
+            let indent = " ".repeat(indent_len.min(6));
+            let marker_cols = marker.len() + 1;
+            let cont_cols = indent.len() + marker_cols;
+            let styled = format_inline_md(body);
+            let pad_marker = " ".repeat(marker_cols);
+            for (w_idx, (wrapped, wrap_kind)) in
+                wrap_ansi_cols_with_meta(&styled, limit.saturating_sub(cont_cols))
+                    .into_iter()
+                    .enumerate()
+            {
+                let lead = if w_idx == 0 {
+                    format!("{DIM}{marker}{RESET} ")
+                } else {
+                    pad_marker.clone()
+                };
+                lines.push(RenderedTranscriptLine {
+                    text: format!("{indent}{lead}{wrapped}"),
+                    wrap_kind,
+                    continuation_prefix_cols: if w_idx > 0 { cont_cols } else { 0 },
+                });
+            }
+            idx += 1;
             continue;
         }
         let styled = format_inline_md(raw_line);
@@ -1424,14 +1796,10 @@ pub fn render_markdown_lines_with_meta(raw: &str, max_w: usize) -> Vec<RenderedT
                 continuation_prefix_cols: 0,
             });
         }
+        idx += 1;
     }
-    if let Some((tag, buf)) = diagram_buf.take() {
-        lines.push(RenderedTranscriptLine::hard(format!(
-            "{DIM}─── {tag} ───{RESET}"
-        )));
-        for line in &buf {
-            push_code_fence_line(&mut lines, line, limit);
-        }
+    if let Some(fence) = active_fence.take() {
+        flush_code_fence(&mut lines, fence, false, limit);
     }
     if in_math.is_some() && !math_buf.is_empty() {
         push_display_math_lines(&mut lines, &math_buf.join("\n"), limit);
@@ -1643,9 +2011,12 @@ mod tests {
         let unclosed = render_markdown_lines("$$\nx = 1\n```rust\nlet y = 2;\n```", 80);
         assert_eq!(unclosed[0], "x = 1");
         assert!(!unclosed[0].contains(CYAN));
-        assert!(unclosed[1].contains("─── rust ───"));
-        assert!(unclosed[2].contains("let y = 2;"));
-        assert!(unclosed[3].contains("───"));
+        assert_eq!(crate::tui::selection::strip_ansi(&unclosed[1]), "  rust");
+        assert_eq!(
+            crate::tui::selection::strip_ansi(&unclosed[2]),
+            "  let y = 2;"
+        );
+        assert_eq!(unclosed.len(), 3);
 
         // Mid-line inline `$$expr$$` without stray `$`.
         let mid = render_markdown_lines("The formula $$E = mc^2$$ is famous.", 80).join("\n");
@@ -1834,25 +2205,132 @@ mod tests {
         let md = "```mermaid\nflowchart TD\n  A[Start] --> B{OK?}\n  B -->|yes| C(Done)\n```";
         let rendered = render_markdown_lines(md, 80).join("\n");
         let plain = crate::tui::selection::strip_ansi(&rendered);
-        assert!(plain.contains("─── flowchart ───"));
+        assert!(!plain.contains("─── flowchart ───"));
         assert!(plain.contains("Start"));
         assert!(plain.contains("OK?"));
         assert!(plain.contains("Done"));
         assert!(plain.contains('▼'));
         assert!(plain.contains('╭'));
 
-        // Unclosed streaming mermaid fence renders raw code without crashing.
+        // Empty closed flowchart fence emits nothing (no empty box borders).
+        let empty_fc = render_markdown_lines("```flowchart\n   \n```", 80);
+        assert_eq!(empty_fc, vec![""]);
+
+        // Unclosed streaming mermaid fence renders raw code without crashing or `───` chrome.
         let streaming = "```mermaid\nflowchart TD\n  A[Start] --> B[Next]";
         let stream_plain =
             crate::tui::selection::strip_ansi(&render_markdown_lines(streaming, 80).join("\n"));
-        assert!(stream_plain.contains("─── mermaid ───"));
+        assert!(stream_plain.contains("  mermaid"));
+        assert!(!stream_plain.contains("───"));
         assert!(stream_plain.contains("A[Start] --> B[Next]"));
 
-        // Unsupported Mermaid diagram type falls back to raw cyan code fence.
+        // Unsupported Mermaid diagram type falls back cleanly to labeled code block.
         let seq = "```mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n```";
         let seq_plain =
             crate::tui::selection::strip_ansi(&render_markdown_lines(seq, 80).join("\n"));
-        assert!(seq_plain.contains("─── mermaid ───"));
+        assert!(seq_plain.contains("  mermaid"));
+        assert!(!seq_plain.contains("───"));
         assert!(seq_plain.contains("Alice->>Bob: Hello"));
+    }
+
+    #[test]
+    fn renders_user_reported_table_json_barchart_and_extended_markdown() {
+        let sample = "\
+| Situación | Comportamiento |
+|---|---|
+| Timeout de una escritura semántica | Resultado desconocido |
+| Error lógico oculto por responsePick | Devolver un error seguro |
+
+```json
+{
+  \"status\": \"unknown\",
+  \"success\": false
+}
+```
+
+```text
+Antes   ██████████████████████████  10.221 B
+Ahora   ████████████████████         7.977 B
+```
+
+```flowchart
+```";
+        let lines = render_markdown_lines(sample, 80);
+        let joined = lines.join("\n");
+        let plain = crate::tui::selection::strip_ansi(&joined);
+
+        assert!(plain.contains('┌') && plain.contains('│') && plain.contains('┘'));
+        assert!(plain.contains("Situación") && plain.contains("Comportamiento"));
+        assert!(!plain.contains("─── json ───"));
+        assert!(!plain.contains("─── text ───"));
+        assert!(!plain.contains("─── flowchart ───"));
+        assert!(plain.contains("  json"));
+        assert!(joined.contains("\x1b[36m\"status\"\x1b[0m"));
+        assert!(joined.contains("\x1b[32m\"unknown\"\x1b[0m"));
+        assert!(joined.contains("\x1b[35mfalse\x1b[0m"));
+        assert!(plain.contains("Antes   ██████████████████████████  10.221 B"));
+        assert!(plain.contains("Ahora   ████████████████████         7.977 B"));
+
+        // Nested 4-backtick fence and tilde fence.
+        let nested = "````md\n```rust\nlet x = 1;\n```\n````\n~~~sh\necho ok\n~~~";
+        let nested_plain =
+            crate::tui::selection::strip_ansi(&render_markdown_lines(nested, 80).join("\n"));
+        assert!(nested_plain.contains("```rust"));
+        assert!(nested_plain.contains("echo ok"));
+
+        // Ordered lists, task checkboxes, nested/bare blockquotes, heading hierarchy.
+        let blocks = "# H1\n## H2\n### H3\n#### H4\n> > nested\n>\n1. first\n2) second\n- [ ] todo\n- [x] done\n+ plus";
+        let b_lines = render_markdown_lines(blocks, 80);
+        let b_joined = b_lines.join("\n");
+        let b_plain = crate::tui::selection::strip_ansi(&b_joined);
+        assert!(b_lines[0].contains(UNDERLINE) && b_lines[0].contains(AMBER_BOLD));
+        assert!(b_lines[1].contains(AMBER_BOLD));
+        assert!(b_lines[2].contains(CYAN_BOLD));
+        assert!(b_lines[3].contains(BOLD));
+        assert!(b_plain.contains("│ │ nested"));
+        assert!(b_plain.contains("│ "));
+        assert!(b_plain.contains("1. first") && b_plain.contains("2) second"));
+        assert!(b_plain.contains("☐ todo") && b_plain.contains("☑ done"));
+        assert!(b_plain.contains("• plus"));
+
+        // Underscore emphasis guards and multi-backtick code.
+        let inline = render_markdown_lines(
+            "Keep snake_case, __init__, and ${A}_${B}_${C}; render _em_, __strong__, and ``a `b` c``.",
+            120,
+        )
+        .join("\n");
+        assert!(inline.contains("snake_case"));
+        assert!(inline.contains("__init__"));
+        assert!(inline.contains("${A}_${B}_${C}"));
+        assert!(inline.contains(&format!("{ITALIC}em{RESET}")));
+        assert!(inline.contains(&format!("{BOLD}strong{RESET}")));
+        assert!(inline.contains(&format!("{CYAN}a `b` c{RESET}")));
+
+        // Blockquote false-positive guards (`>100ms`, `>= 10`) and depth capping.
+        let bq_guards = render_markdown_lines(
+            ">100ms latency\n>= 10 retries\n>\n> quote\n>> nested\n>>>>>>>>>> deep",
+            24,
+        );
+        let bq_plain: Vec<String> = bq_guards
+            .iter()
+            .map(|l| crate::tui::selection::strip_ansi(l))
+            .collect();
+        assert_eq!(bq_plain[0], ">100ms latency");
+        assert_eq!(bq_plain[1], ">= 10 retries");
+        assert_eq!(bq_plain[2], "│ ");
+        assert_eq!(bq_plain[3], "│ quote");
+        assert_eq!(bq_plain[4], "│ │ nested");
+        assert!(bq_guards.iter().all(|l| visible_width(l) <= 24));
+
+        // Multi-backtick code span containing `*` inside bold emphasis.
+        let multi_bt_bold = render_markdown_lines("**bold ``a * b`` end**", 80).join("\n");
+        assert!(multi_bt_bold.starts_with(BOLD));
+        assert!(multi_bt_bold.contains("a * b"));
+        assert!(multi_bt_bold.ends_with(&format!("end{RESET}")));
+
+        // Overly long fence language tag stays bounded within `limit`.
+        let long_lang = format!("```{}\nx\n```", "lang".repeat(20));
+        let long_lines = render_markdown_lines(&long_lang, 24);
+        assert!(long_lines.iter().all(|l| visible_width(l) <= 24));
     }
 }

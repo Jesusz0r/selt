@@ -77,11 +77,22 @@ pub(super) struct FlowGraph {
 /// Render a Mermaid `flowchart`/`graph` source block into ANSI-styled Unicode lines.
 /// Returns `None` if the source is not a supported flowchart, exceeds bounds, or cannot
 /// fit cleanly within `max_w`.
+#[cfg(test)]
 pub(crate) fn render_mermaid_flowchart(source: &str, max_w: usize) -> Option<Vec<String>> {
+    render_mermaid_flowchart_for_tag(source, max_w, false)
+}
+
+/// Like [`render_mermaid_flowchart`], optionally assuming `flowchart TD` when the opening
+/// line omits an explicit header (used for ` ```flowchart ` fences).
+pub(crate) fn render_mermaid_flowchart_for_tag(
+    source: &str,
+    max_w: usize,
+    default_flowchart: bool,
+) -> Option<Vec<String>> {
     if max_w < MIN_USABLE_WIDTH || source.len() > MAX_INPUT_BYTES {
         return None;
     }
-    let graph = parser::parse_flowchart(source)?;
+    let graph = parser::parse_flowchart(source, default_flowchart)?;
     let (layers, layer_of, back_edges) = layout::assign_layers(&graph);
     if layers.is_empty() {
         return None;
@@ -228,5 +239,27 @@ mod tests {
         assert!(plain.contains("日本語"));
         assert!(plain.contains("Lanzar"));
         assert!(lines.iter().all(|l| visible_width(l) <= 60));
+    }
+
+    #[test]
+    fn supports_implicit_header_unicode_ids_classes_frontmatter_and_compact_layout() {
+        let implicit = "Decisión{¿Reintentar?} -. sí .-> Acción[Confirmar]:::ok";
+        let lines = render_mermaid_flowchart_for_tag(implicit, 60, true)
+            .expect("implicit flowchart header should render");
+        let plain = strip_ansi(&lines.join("\n"));
+        assert!(plain.contains("¿Reintentar?"));
+        assert!(plain.contains("Confirmar"));
+        assert!(plain.contains("sí"));
+
+        let fm = "---\ntitle: Flujo\n---\nflowchart TD;\n  Inicio([Start]) ----> Fin((Done))";
+        let fm_lines = render_mermaid_flowchart(fm, 60).expect("frontmatter + semicolon header");
+        let fm_plain = strip_ansi(&fm_lines.join("\n"));
+        assert!(fm_plain.contains("Start"));
+        assert!(fm_plain.contains("Done"));
+
+        // Compact narrow vertical layout (h_gap=1, left_pad=0 fallback).
+        let compact = "flowchart TD\n  A[Alpha] --> B[Beta]\n  A --> C[Gamma]";
+        let narrow = render_mermaid_flowchart(compact, 24).expect("compact narrow fallback");
+        assert!(narrow.iter().all(|l| visible_width(l) <= 24));
     }
 }

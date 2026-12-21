@@ -563,9 +563,20 @@ pub(super) fn layout_vertical(
     back_edges: &BTreeSet<usize>,
     max_w: usize,
 ) -> Option<Vec<String>> {
+    layout_vertical_with_spacing(graph, layers, layer_of, back_edges, max_w, 3, 2)
+        .or_else(|| layout_vertical_with_spacing(graph, layers, layer_of, back_edges, max_w, 1, 0))
+}
+
+fn layout_vertical_with_spacing(
+    graph: &FlowGraph,
+    layers: &[Vec<usize>],
+    layer_of: &[usize],
+    back_edges: &BTreeSet<usize>,
+    max_w: usize,
+    h_gap: usize,
+    left_pad: usize,
+) -> Option<Vec<String>> {
     let max_cols_in_layer = layers.iter().map(Vec::len).max().unwrap_or(1);
-    let h_gap = 3usize;
-    let left_pad = 2usize;
     let skip_or_back_count = count_skip_or_back_edges(graph, layer_of, back_edges);
     let gutter_reserve = if skip_or_back_count > 0 {
         (skip_or_back_count * 2 + 4).min(max_w / 3)

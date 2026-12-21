@@ -47,15 +47,30 @@ fn split_semicolons(line: &str) -> Vec<&str> {
 }
 
 fn is_ignored_directive(stmt: &str) -> bool {
-    let first = stmt.split_whitespace().next().unwrap_or("");
+    let first = stmt
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(':');
     matches!(
         first.to_ascii_lowercase().as_str(),
-        "subgraph" | "end" | "classdef" | "class" | "style" | "linkstyle" | "click" | "direction"
+        "subgraph"
+            | "end"
+            | "classdef"
+            | "class"
+            | "style"
+            | "linkstyle"
+            | "click"
+            | "direction"
+            | "acctitle"
+            | "accdescr"
+            | "title"
     )
 }
 
 fn parse_header(line: &str) -> Option<Direction> {
-    let mut parts = line.split_whitespace();
+    let cleaned = line.trim().trim_end_matches(';').trim();
+    let mut parts = cleaned.split_whitespace();
     let kind = parts.next()?.to_ascii_lowercase();
     if kind != "flowchart" && kind != "graph" {
         return None;
@@ -70,20 +85,52 @@ fn parse_header(line: &str) -> Option<Direction> {
     Some(dir)
 }
 
-pub(super) fn parse_flowchart(source: &str) -> Option<FlowGraph> {
+fn strip_yaml_frontmatter(source: &str) -> &str {
+    let trimmed = source.trim_start();
+    if !trimmed.starts_with("---") {
+        return source;
+    }
+    let mut lines = trimmed.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return source;
+    }
+    let mut offset = 0usize;
+    let mut found_open = false;
+    for chunk in trimmed.split_inclusive('\n') {
+        offset += chunk.len();
+        if !found_open {
+            found_open = true;
+            continue;
+        }
+        if chunk.trim() == "---" {
+            return &trimmed[offset..];
+        }
+    }
+    source
+}
+
+pub(super) fn parse_flowchart(source: &str, default_flowchart: bool) -> Option<FlowGraph> {
     let mut direction: Option<Direction> = None;
     let mut nodes: Vec<FlowNode> = Vec::new();
     let mut node_ids: BTreeMap<String, usize> = BTreeMap::new();
     let mut edges: Vec<FlowEdge> = Vec::new();
+    let body = strip_yaml_frontmatter(source);
 
-    for raw_line in source.lines() {
+    for raw_line in body.lines() {
         let line = strip_inline_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
         if direction.is_none() {
-            direction = Some(parse_header(line)?);
-            continue;
+            if let Some(dir) = parse_header(line) {
+                direction = Some(dir);
+                continue;
+            }
+            if default_flowchart {
+                direction = Some(Direction::Td);
+            } else {
+                return None;
+            }
         }
         for stmt in split_semicolons(line) {
             if is_ignored_directive(stmt) {
@@ -177,26 +224,25 @@ fn find_closing_delim(s: &str, open_len: usize, close: &str) -> Option<usize> {
 }
 
 fn scan_node_id_len(s: &str) -> usize {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
-            i += 1;
+    let mut chars = s.char_indices().peekable();
+    let mut consumed = 0usize;
+    while let Some((idx, ch)) = chars.next() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '.' {
+            consumed = idx + ch.len_utf8();
             continue;
         }
         // Allow single hyphens inside node IDs (e.g. `auth-check`) without eating arrows (`-->`, `->`, `-.->`, `---`).
-        if b == b'-'
-            && i > 0
-            && let Some(&next) = bytes.get(i + 1)
-            && (next.is_ascii_alphanumeric() || next == b'_')
+        if ch == '-'
+            && idx > 0
+            && let Some(&(_, next)) = chars.peek()
+            && (next.is_alphanumeric() || next == '_')
         {
-            i += 1;
+            consumed = idx + ch.len_utf8();
             continue;
         }
         break;
     }
-    i
+    consumed
 }
 
 fn parse_node_ref(
@@ -221,15 +267,21 @@ fn parse_node_ref(
     let mut consumed = id_len;
     let after_id = &s[id_len..];
 
-    const DELIMS: [(&str, &str, NodeShape); 8] = [
+    const DELIMS: [(&str, &str, NodeShape); 14] = [
+        ("(((", ")))", NodeShape::Rounded),
         ("[(", ")]", NodeShape::Cylinder),
         ("([", "])", NodeShape::Rounded),
         ("((", "))", NodeShape::Rounded),
         ("{{", "}}", NodeShape::Decision),
         ("[[", "]]", NodeShape::Rect),
+        ("[/", "/]", NodeShape::Rect),
+        ("[\\", "\\]", NodeShape::Rect),
+        ("[/", "\\]", NodeShape::Rect),
+        ("[\\", "/]", NodeShape::Rect),
         ("{", "}", NodeShape::Decision),
         ("[", "]", NodeShape::Rect),
         ("(", ")", NodeShape::Rounded),
+        (">", "]", NodeShape::Rect),
     ];
 
     let mut label: Option<String> = None;
@@ -243,6 +295,14 @@ fn parse_node_ref(
             shape = Some(shp);
             consumed += close_pos + close.len();
             break;
+        }
+    }
+
+    // Consume optional Mermaid class shorthand (`:::className`).
+    if let Some(cls_rest) = s[consumed..].strip_prefix(":::") {
+        let cls_len = scan_node_id_len(cls_rest);
+        if cls_len > 0 {
+            consumed += 3 + cls_len;
         }
     }
 
@@ -297,11 +357,12 @@ fn parse_edge_op(input: &str) -> Option<ParsedEdge> {
     let s = input.trim_start();
     let ws = input.len() - s.len();
 
-    const INLINE_LABEL_OPS: [(&str, &str, EdgeStyle, bool); 4] = [
+    const INLINE_LABEL_OPS: [(&str, &str, EdgeStyle, bool); 5] = [
         ("-- ", "-->", EdgeStyle::Solid, true),
         ("-- ", "---", EdgeStyle::Solid, false),
         ("== ", "==>", EdgeStyle::Thick, true),
         ("-.- ", ".->", EdgeStyle::Dashed, true),
+        ("-. ", ".->", EdgeStyle::Dashed, true),
     ];
 
     for (open, close, style, directed) in INLINE_LABEL_OPS {
@@ -319,12 +380,19 @@ fn parse_edge_op(input: &str) -> Option<ParsedEdge> {
         }
     }
 
-    const OPS: [(&str, EdgeStyle, bool, bool); 9] = [
+    const OPS: [(&str, EdgeStyle, bool, bool); 16] = [
         ("<-->", EdgeStyle::Solid, true, true),
+        ("---->", EdgeStyle::Solid, true, false),
+        ("====>", EdgeStyle::Thick, true, false),
+        ("-..->", EdgeStyle::Dashed, true, false),
         ("--->", EdgeStyle::Solid, true, false),
         ("-.->", EdgeStyle::Dashed, true, false),
         ("==>", EdgeStyle::Thick, true, false),
+        ("o--o", EdgeStyle::Solid, false, false),
+        ("x--x", EdgeStyle::Solid, false, false),
         ("-->", EdgeStyle::Solid, true, false),
+        ("--o", EdgeStyle::Solid, false, false),
+        ("--x", EdgeStyle::Solid, false, false),
         ("-.-", EdgeStyle::Dashed, false, false),
         ("===", EdgeStyle::Thick, false, false),
         ("---", EdgeStyle::Solid, false, false),
