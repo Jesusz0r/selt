@@ -240,7 +240,7 @@ impl CellCanvas {
         (x..x + width).all(|col| matches!(self.cells[y * self.width + col], Cell::Empty))
     }
 
-    fn put_text(&mut self, x: usize, y: usize, text: &str, style: Style, overwrite_wires: bool) {
+    fn put_text(&mut self, x: usize, y: usize, text: &str, style: Style) {
         if y >= self.height {
             return;
         }
@@ -254,10 +254,6 @@ impl CellCanvas {
                 break;
             }
             let idx = y * self.width + col;
-            if !overwrite_wires && !matches!(self.cells[idx], Cell::Empty) {
-                col += w;
-                continue;
-            }
             self.cells[idx] = Cell::Char { ch, style };
             if w == 2 && col + 1 < self.width {
                 self.cells[idx + 1] = Cell::WideCont;
@@ -270,17 +266,18 @@ impl CellCanvas {
         let mut out = Vec::with_capacity(self.height);
         for y in 0..self.height {
             let row_start = y * self.width;
+            let row = &self.cells[row_start..row_start + self.width];
             let mut last_non_empty = 0usize;
-            for x in 0..self.width {
-                if !matches!(self.cells[row_start + x], Cell::Empty) {
+            for (x, cell) in row.iter().enumerate() {
+                if !matches!(cell, Cell::Empty) {
                     last_non_empty = x + 1;
                 }
             }
             let limit = last_non_empty.min(max_w);
             let mut line = String::new();
             let mut cur_style = Style::Plain;
-            for x in 0..limit {
-                let (ch, style) = match self.cells[row_start + x] {
+            for cell in &row[..limit] {
+                let (ch, style) = match *cell {
                     Cell::Empty => (' ', Style::Plain),
                     Cell::WideCont => continue,
                     Cell::Char { ch, style } => (ch, style),
@@ -521,11 +518,10 @@ fn intern_node(
 
 fn normalize_label_text(raw: &str) -> String {
     let trimmed = raw.trim();
-    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
     unquoted
         .replace("<br/>", "\n")
         .replace("<br />", "\n")
@@ -579,12 +575,13 @@ fn parse_node_ref(
     let mut consumed = id_len;
     let after_id = &s[id_len..];
 
-    const DELIMS: [(&str, &str, NodeShape); 7] = [
+    const DELIMS: [(&str, &str, NodeShape); 8] = [
         ("[(", ")]", NodeShape::Cylinder),
         ("([", "])", NodeShape::Rounded),
         ("((", "))", NodeShape::Rounded),
         ("{{", "}}", NodeShape::Decision),
         ("[[", "]]", NodeShape::Rect),
+        ("{", "}", NodeShape::Decision),
         ("[", "]", NodeShape::Rect),
         ("(", ")", NodeShape::Rounded),
     ];
@@ -592,22 +589,14 @@ fn parse_node_ref(
     let mut label: Option<String> = None;
     let mut shape: Option<NodeShape> = None;
 
-    if after_id.starts_with('{') && !after_id.starts_with("{{") {
-        if let Some(close_pos) = find_closing_delim(after_id, 1, "}") {
-            label = Some(normalize_label_text(&after_id[1..close_pos]));
-            shape = Some(NodeShape::Decision);
-            consumed += close_pos + 1;
-        }
-    } else {
-        for (open, close, shp) in DELIMS {
-            if after_id.starts_with(open)
-                && let Some(close_pos) = find_closing_delim(after_id, open.len(), close)
-            {
-                label = Some(normalize_label_text(&after_id[open.len()..close_pos]));
-                shape = Some(shp);
-                consumed += close_pos + close.len();
-                break;
-            }
+    for (open, close, shp) in DELIMS {
+        if after_id.starts_with(open)
+            && let Some(close_pos) = find_closing_delim(after_id, open.len(), close)
+        {
+            label = Some(normalize_label_text(&after_id[open.len()..close_pos]));
+            shape = Some(shp);
+            consumed += close_pos + close.len();
+            break;
         }
     }
 
@@ -899,6 +888,7 @@ fn assign_layers(graph: &FlowGraph) -> (Vec<Vec<usize>>, Vec<usize>, BTreeSet<us
 // Node box rendering
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct NodeBox {
     x: usize,
     y: usize,
@@ -984,16 +974,16 @@ fn draw_box(canvas: &mut CellCanvas, b: &NodeBox) {
             && b.shape == NodeShape::Decision
             && i == 0
         {
-            canvas.put_text(tx, ty, "◆", Style::Amber, true);
-            canvas.put_text(tx + char_display_width('◆'), ty, rest, text_style, true);
+            canvas.put_text(tx, ty, "◆", Style::Amber);
+            canvas.put_text(tx + char_display_width('◆'), ty, rest, text_style);
         } else if let Some(rest) = line.strip_prefix('⛁')
             && b.shape == NodeShape::Cylinder
             && i == 0
         {
-            canvas.put_text(tx, ty, "⛁", Style::Cyan, true);
-            canvas.put_text(tx + char_display_width('⛁'), ty, rest, text_style, true);
+            canvas.put_text(tx, ty, "⛁", Style::Cyan);
+            canvas.put_text(tx + char_display_width('⛁'), ty, rest, text_style);
         } else {
-            canvas.put_text(tx, ty, line, text_style, true);
+            canvas.put_text(tx, ty, line, text_style);
         }
     }
 }
@@ -1070,7 +1060,7 @@ fn layout_vertical(
         .iter()
         .map(|ls| {
             let max_lw = ls.iter().map(|s| visible_width(s)).max().unwrap_or(1);
-            (max_lw + 4).max(8).min(inner_w + 4)
+            (max_lw + 4).clamp(8, inner_w + 4)
         })
         .collect();
     let box_hs: Vec<usize> = node_lines.iter().map(|ls| ls.len() + 2).collect();
@@ -1215,7 +1205,7 @@ fn layout_vertical(
                 } else {
                     mid_y
                 };
-                canvas.put_text(lx, ly, &text, Style::Amber, true);
+                canvas.put_text(lx, ly, &text, Style::Amber);
             }
         } else {
             // Skip-layer or back-edge routed in right gutter.
@@ -1246,7 +1236,7 @@ fn layout_vertical(
                 let room = gx.saturating_sub(src.right() + 2);
                 if room >= 2 {
                     let text = truncate_cols(lbl, room);
-                    canvas.put_text(src.right() + 2, sy, &text, Style::Amber, true);
+                    canvas.put_text(src.right() + 2, sy, &text, Style::Amber);
                 }
             }
         }
@@ -1417,7 +1407,7 @@ fn layout_horizontal(
                 } else {
                     sy
                 };
-                canvas.put_text(lx, ly, &text, Style::Amber, true);
+                canvas.put_text(lx, ly, &text, Style::Amber);
             }
         } else {
             // Skip-layer or back-edge routed along bottom gutter.
