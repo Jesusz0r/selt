@@ -719,6 +719,9 @@ pub fn reconcile_subagent_runs(
         if let Ok(done) =
             registry.settle_run(&run_id, &file.result, file.outcome, file.error.as_deref())
         {
+            if let Some(name) = subagent_result_file_name(parent_tid, &run_id) {
+                let _ = std::fs::remove_file(events_dir.join(name));
+            }
             settled.push(done);
         }
     }
@@ -821,5 +824,55 @@ mod tests {
         assert_eq!(r4.provider, ProviderId::OpenAiCodex);
         assert_eq!(r4.model, "gpt-6.3-astra");
         assert_eq!(r4.effort, EffortLevel::Low);
+    }
+
+    #[test]
+    fn reconcile_subagent_runs_removes_result_file_and_keeps_outbox_until_consumed() {
+        use crate::subagents::protocol::append_subagent_outbox_message;
+        use selt_shared::subagent_wire::{SUBAGENT_RESULT_VERSION, write_subagent_result_file};
+
+        let dir = std::env::temp_dir().join(format!(
+            "selt-reconcile-consume-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tid = "term-reconcile";
+        let parent = sample_parent();
+        let mut reg = SubagentRegistry::new();
+        let run = reg
+            .spawn_with_defaults(
+                base_req(None, None),
+                &parent,
+                &DelegatedDefaults::default(),
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        append_subagent_outbox_message(&dir, tid, &run.id, "working step 1").unwrap();
+        let res = SubagentResultFile {
+            version: SUBAGENT_RESULT_VERSION,
+            run_id: run.id.clone(),
+            outcome: SubagentOutcome::Settled,
+            result: "done".into(),
+            error: None,
+            flags: Vec::new(),
+            touched: Vec::new(),
+            settled_at: now_ms(),
+        };
+        write_subagent_result_file(&dir, tid, &res).unwrap();
+        let result_path = dir.join(subagent_result_file_name(tid, &run.id).unwrap());
+        let outbox_path = dir.join(subagent_outbox_file_name(tid, &run.id).unwrap());
+        assert!(result_path.exists());
+        assert!(outbox_path.exists());
+
+        let settled = reconcile_subagent_runs(&dir, tid, &mut reg);
+        assert_eq!(settled.len(), 1);
+        assert!(!result_path.exists());
+        assert!(outbox_path.exists());
+        assert!(reg.has_undelivered_results());
+
+        consume_subagent_result_file(&dir, tid, &run.id);
+        assert!(!outbox_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

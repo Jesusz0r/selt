@@ -32,7 +32,6 @@ use crate::app::AppState;
 use crate::plan_board_panel::{BgSessionCloseCheck, BgSessionSendOutcome, PeerExchangeEvent};
 
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 4_000;
-const ASYNC_SUBAGENT_BUSY_GRACE: Duration = Duration::from_secs(2);
 const MAX_RECENT_SESSION_SENDS: usize = 32;
 const SESSION_SEND_DEDUPE_TTL: Duration = Duration::from_secs(60);
 
@@ -2073,18 +2072,22 @@ impl AppState {
             let Some(parent_proj_key) = parent_proj_key else {
                 continue;
             };
-            if self.is_terminal_busy(&parent_tid) && queued_at.elapsed() < ASYNC_SUBAGENT_BUSY_GRACE
-            {
-                still_pending.push((parent_tid, res, queued_at));
-                continue;
-            }
             let Some(events_dir) = self.terminals.events_dir().cloned() else {
                 continue;
             };
+            let Some(result_name) = subagent_result_file_name(&parent_tid, &res.run_id) else {
+                continue;
+            };
+            if self.is_terminal_busy(&parent_tid) {
+                // Synchronous fan-in in the active parent turn owns `result.json`.
+                // Keep queued only while `result.json` has not been consumed yet;
+                // never delete it out from under a running turn.
+                if events_dir.join(&result_name).exists() {
+                    still_pending.push((parent_tid, res, queued_at));
+                }
+                continue;
+            }
             let deliver = move || {
-                let Some(result_name) = subagent_result_file_name(&parent_tid, &res.run_id) else {
-                    return;
-                };
                 let result_path = events_dir.join(&result_name);
                 // Gate delivery on winning the removal so synchronous fan-in never double-delivers.
                 if std::fs::remove_file(&result_path).is_err() {

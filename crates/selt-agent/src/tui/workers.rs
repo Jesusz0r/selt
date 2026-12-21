@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use selt_shared::session_inbox::{
-    SessionInboxMessage, apply_inbox_batch_hop, drain_session_inbox,
+    SessionInboxKind, SessionInboxMessage, apply_inbox_batch_hop, drain_session_inbox,
     format_inbox_messages_for_prompt, has_unread_session_inbox, sweep_stale_session_inbox_claims,
 };
 use serde_json::Value;
@@ -109,6 +109,7 @@ pub(super) enum BgWorkerMsg {
 struct RunPromptJob {
     prompt: String,
     images: Vec<Value>,
+    completed_subagents: Vec<SessionInboxMessage>,
     no_progress_hops: u8,
     provider: ProviderId,
     model: String,
@@ -600,6 +601,15 @@ fn run_engine_actor(
                 let res = if let Some(ref mut eng) = engine {
                     match eng.sync_bundle_if_newer() {
                         Ok(()) => {
+                            if !job.completed_subagents.is_empty()
+                                && eng.reconcile_completed_subagent_inbox_messages(
+                                    &job.completed_subagents,
+                                ) > 0
+                            {
+                                let _ = bg_tx.send(BgWorkerMsg::EngineEvent(
+                                    EngineEvent::SubagentCount(eng.active_subagent_count()),
+                                ));
+                            }
                             eng.set_no_progress_hops(job.no_progress_hops);
                             eng.run_prompt_with_images(&job.prompt, &job.images, None, &mut |ev| {
                                 let _ = bg_tx.send(BgWorkerMsg::EngineEvent(ev));
@@ -671,6 +681,7 @@ pub(super) fn submit_turn_to_actor(
         .send(EngineCmd::RunPrompt(Box::new(RunPromptJob {
             prompt: effective_prompt,
             images: image_blocks,
+            completed_subagents: Vec::new(),
             no_progress_hops: 0,
             provider,
             model: app.model.clone(),
@@ -734,6 +745,11 @@ pub(super) fn submit_inbox_turn_to_actor(
         }
     }
     let raw_msgs: Vec<SessionInboxMessage> = msgs.into_iter().map(|(m, _)| m).collect();
+    let completed_subagents: Vec<SessionInboxMessage> = raw_msgs
+        .iter()
+        .filter(|m| m.kind == SessionInboxKind::SubagentCompleted)
+        .cloned()
+        .collect();
     let prompt = format_inbox_messages_for_prompt(&raw_msgs);
     let no_progress_hops = max_inbox_batch_hop(&raw_msgs);
 
@@ -757,6 +773,7 @@ pub(super) fn submit_inbox_turn_to_actor(
         .send(EngineCmd::RunPrompt(Box::new(RunPromptJob {
             prompt,
             images: Vec::new(),
+            completed_subagents,
             no_progress_hops,
             provider,
             model: app.model.clone(),

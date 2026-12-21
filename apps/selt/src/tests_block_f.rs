@@ -667,6 +667,7 @@ fn subagent_spawn_works_in_general_workspace_without_open_project() {
 
 #[test]
 fn handoff_child_settle_notifies_parent_once_with_summary_and_sibling_count() {
+    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 
@@ -778,6 +779,7 @@ fn handoff_child_settle_notifies_parent_once_with_summary_and_sibling_count() {
 
 #[test]
 fn handoff_child_unexpected_exit_notifies_parent_via_poll_exited() {
+    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 
@@ -829,6 +831,7 @@ fn cli_session_send_enforces_guards_and_arms_notify_on_done() {
     use std::sync::mpsc;
 
     use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::TerminalTabKind;
     use serde_json::json;
@@ -1104,6 +1107,7 @@ fn cli_session_list_live_filters_by_project_and_reports_busy_exited_parent() {
 fn async_subagent_wakeup_delivers_when_result_file_exists_and_skips_when_consumed() {
     use std::time::Instant;
 
+    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_shared::subagent_wire::{
         SUBAGENT_RESULT_VERSION, SubagentOutcome, SubagentResultFile, subagent_result_file_name,
@@ -1174,6 +1178,80 @@ fn async_subagent_wakeup_delivers_when_result_file_exists_and_skips_when_consume
     state.poll_pending_async_subagent_wakeups();
     assert!(drain_session_inbox(&events_dir, &parent_tid, "test").is_empty());
 
+    // Case 3: Parent is busy (past old 2s grace) -> never steal result.json while active;
+    // keep queued while result.json exists, drop immediately once fan-in consumes it,
+    // and deliver only when parent becomes idle with result.json still present.
+    let res3 = SubagentResultFile {
+        version: SUBAGENT_RESULT_VERSION,
+        run_id: "bg-3".into(),
+        outcome: SubagentOutcome::Settled,
+        result: "Finished while parent busy.".into(),
+        error: None,
+        flags: Vec::new(),
+        touched: Vec::new(),
+        settled_at: 300,
+    };
+    write_subagent_result_file(&events_dir, &parent_tid, &res3).unwrap();
+    let res3_path = events_dir.join(subagent_result_file_name(&parent_tid, "bg-3").unwrap());
+    let old_queued_at = Instant::now() - std::time::Duration::from_secs(30);
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: parent_tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentStart {
+            run_id: Some("run-parent".into()),
+        },
+    });
+    state.plan_board_ui.pending_async_subagent_wakeups.push((
+        parent_tid.clone(),
+        res3.clone(),
+        old_queued_at,
+    ));
+
+    state.poll_pending_async_subagent_wakeups();
+    assert!(
+        res3_path.exists(),
+        "busy parent must retain ownership of result.json"
+    );
+    assert!(drain_session_inbox(&events_dir, &parent_tid, "test").is_empty());
+    assert_eq!(state.plan_board_ui.pending_async_subagent_wakeups.len(), 1);
+
+    // Parent goes idle while result.json is still present -> wakeup delivers now.
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: parent_tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentSettled {
+            outcome: Some("success".into()),
+            critical_class: None,
+        },
+    });
+    state.poll_pending_async_subagent_wakeups();
+    let msgs3 = drain_session_inbox(&events_dir, &parent_tid, "test");
+    assert_eq!(msgs3.len(), 1);
+    assert_eq!(msgs3[0].from_session_id.as_deref(), Some("bg-3"));
+    assert!(!res3_path.exists());
+
+    // Parent is busy and synchronous fan-in already removed result.json -> drop queued wakeup.
+    state.terminals.activity.apply_sidecar_event(&SidecarEvent {
+        terminal_id: parent_tid.clone(),
+        generation: 1,
+        kind: SidecarEventKind::AgentStart {
+            run_id: Some("run-parent-2".into()),
+        },
+    });
+    state.plan_board_ui.pending_async_subagent_wakeups.push((
+        parent_tid.clone(),
+        res3,
+        old_queued_at,
+    ));
+    state.poll_pending_async_subagent_wakeups();
+    assert!(
+        state
+            .plan_board_ui
+            .pending_async_subagent_wakeups
+            .is_empty()
+    );
+    assert!(drain_session_inbox(&events_dir, &parent_tid, "test").is_empty());
+
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
@@ -1183,6 +1261,7 @@ fn multi_waiter_notify_on_done_delivers_to_parent_and_peer() {
     use std::sync::mpsc;
 
     use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
     use serde_json::json;
@@ -1321,6 +1400,7 @@ fn plan_board_post_and_read_upsert_isolate_broadcast_and_render() {
 
     use selt_runtime::cli_server::PendingCliCommand;
     use selt_runtime::plan_board::{BoardSessionEntry, BoardSessionStatus};
+    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::TerminalTabKind;
     use serde_json::json;
@@ -1506,6 +1586,7 @@ fn plan_board_post_and_read_upsert_isolate_broadcast_and_render() {
 
 #[test]
 fn submit_human_board_note_parses_topic_and_broadcasts_hop_zero() {
+    use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
     use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
     use selt_terminal::state::TerminalTabKind;
 

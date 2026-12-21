@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use selt_shared::session_inbox::{
-    MAX_SESSION_INBOX_MSGS, SessionInboxMessage, apply_inbox_batch_hop,
+    MAX_SESSION_INBOX_MSGS, SessionInboxKind, SessionInboxMessage, apply_inbox_batch_hop,
     format_inbox_messages_for_prompt,
 };
 use serde_json::{Value, json};
@@ -54,8 +54,8 @@ use crate::sidecar::SidecarWriter;
 use crate::stall::{StallMonitor, StallVerdict, ToolTurnCall};
 use crate::subagents::protocol::take_subagent_outbox_lines;
 use crate::subagents::{
-    MAX_SUBAGENT_DEPTH, SubagentRegistry, reconcile_subagent_runs, subagent_tool_schemas,
-    visible_subagent_tools,
+    MAX_SUBAGENT_DEPTH, SubagentOutcome, SubagentRegistry, SubagentRunState,
+    reconcile_subagent_runs, subagent_tool_schemas, visible_subagent_tools,
 };
 use crate::tool_dispatch::{
     ToolDispatchCall, ToolSchema, plan_tool_waves_with_read_only, provider_tool_admission_error,
@@ -451,11 +451,56 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.no_progress_hops
     }
 
+    pub fn active_subagent_count(&self) -> usize {
+        self.subagent_registry.active_runs().len()
+    }
+
+    /// Reconcile any `SubagentCompleted` inbox messages delivered asynchronously by the host
+    /// so `subagent_registry` never retains zombie `Active` runs whose `result.json` was
+    /// already consumed into the session inbox.
+    pub fn reconcile_completed_subagent_inbox_messages(
+        &mut self,
+        msgs: &[SessionInboxMessage],
+    ) -> usize {
+        let mut reconciled = 0usize;
+        for msg in msgs {
+            if msg.kind != SessionInboxKind::SubagentCompleted {
+                continue;
+            }
+            let Some(run_id) = msg.from_session_id.as_deref() else {
+                continue;
+            };
+            let is_active = self
+                .subagent_registry
+                .get(run_id)
+                .is_some_and(|r| r.state == SubagentRunState::Active);
+            if !is_active {
+                continue;
+            }
+            let outcome = match msg.outcome.as_deref() {
+                Some("failed") => SubagentOutcome::Failed,
+                Some("killed") => SubagentOutcome::Killed,
+                _ => SubagentOutcome::Settled,
+            };
+            let err = (outcome != SubagentOutcome::Settled).then_some(msg.body.as_str());
+            if self
+                .subagent_registry
+                .settle_run(run_id, &msg.body, outcome, err)
+                .is_ok()
+            {
+                self.subagent_registry.mark_result_delivered(run_id);
+                reconciled += 1;
+            }
+        }
+        reconciled
+    }
+
     fn drain_mid_turn_inbox(&mut self) -> Result<bool, String> {
         let msgs = self.mid_turn_inbox.drain_all();
         if msgs.is_empty() {
             return Ok(false);
         }
+        let _ = self.reconcile_completed_subagent_inbox_messages(&msgs);
         self.no_progress_hops = apply_inbox_batch_hop(self.no_progress_hops, &msgs);
         let mut text = format_inbox_messages_for_prompt(&msgs);
         if text.len() > MAX_MID_TURN_INBOX_TEXT_BYTES {
@@ -760,7 +805,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 && retry_recovery_at.is_none()
                 && !self.config.plan_mode
             {
+                let before_active = self.subagent_registry.active_runs().len();
                 let _ = self.drain_mid_turn_inbox()?;
+                let after_active = self.subagent_registry.active_runs().len();
+                if after_active != before_active {
+                    on_event(EngineEvent::SubagentCount(after_active));
+                }
             }
 
             let cur_fingerprint = CacheTurnFingerprint {
@@ -1119,19 +1169,26 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 if !self.config.plan_mode
                     && !self.config.read_only
                     && !history_has_pending_server_tools(&self.history)
-                    && self.drain_mid_turn_inbox()?
                 {
-                    self.record_turn_trace(
-                        false,
-                        "mid_turn_inbox",
-                        Some(format!("{:?}", response.stop_reason)),
-                        prompt,
-                        &final_text,
-                        &response.usage,
-                        Some(turn_cost),
-                        Vec::new(),
-                    );
-                    continue;
+                    let before_active = self.subagent_registry.active_runs().len();
+                    let drained = self.drain_mid_turn_inbox()?;
+                    let after_active = self.subagent_registry.active_runs().len();
+                    if after_active != before_active {
+                        on_event(EngineEvent::SubagentCount(after_active));
+                    }
+                    if drained {
+                        self.record_turn_trace(
+                            false,
+                            "mid_turn_inbox",
+                            Some(format!("{:?}", response.stop_reason)),
+                            prompt,
+                            &final_text,
+                            &response.usage,
+                            Some(turn_cost),
+                            Vec::new(),
+                        );
+                        continue;
+                    }
                 }
                 let had_active_subagents = !self.subagent_registry.active_runs().is_empty();
                 if wait_and_fan_in_subagents(
@@ -1788,5 +1845,59 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.0, "Message to Backend (term-2) (skipped)");
         assert_eq!(parsed.1, "ping schema");
+    }
+
+    #[test]
+    fn reconcile_completed_subagent_inbox_messages_clears_zombie_active_runs() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-subagent-inbox-reconcile-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut engine = make_engine(
+            &root,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            ScriptedTransport::new(vec![]),
+        );
+        let parent = SubagentParent {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-4-5".to_string(),
+            protocol: ProviderProtocol::AnthropicMessages,
+            effort: EffortLevel::Off,
+            permission_mode: AgentPermissionMode::Ask,
+            depth: 0,
+        };
+        let run = engine
+            .subagent_registry
+            .spawn_with_defaults(
+                SubagentSpawnRequest {
+                    task: "investigate".to_string(),
+                    read_only: Some(json!(true)),
+                    ..Default::default()
+                },
+                &parent,
+                &crate::subagents::DelegatedDefaults::default(),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(engine.active_subagent_count(), 1);
+
+        let mut msg = SessionInboxMessage::new(SessionInboxKind::SubagentCompleted, "done!");
+        msg.from_session_id = Some(run.id.clone());
+        msg.outcome = Some("settled".to_string());
+        assert_eq!(
+            engine.reconcile_completed_subagent_inbox_messages(&[msg]),
+            1
+        );
+        assert_eq!(engine.active_subagent_count(), 0);
+        assert!(!engine.subagent_registry.has_undelivered_results());
+        assert_eq!(
+            engine.subagent_registry.get(&run.id).unwrap().state,
+            SubagentRunState::Settled
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
