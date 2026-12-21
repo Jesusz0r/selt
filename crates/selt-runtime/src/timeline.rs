@@ -1063,19 +1063,21 @@ impl TimelineReviewStore {
         scope: &ReviewScope,
         project_root: Option<&Path>,
     ) -> usize {
-        let Some(rv) = self.review_scopes.get_mut(scope) else {
-            return 0;
-        };
-        let count = rv.modified.len();
-        if let Some(root) = project_root {
-            let paths: Vec<String> = rv.modified.keys().cloned().collect();
-            for rel in paths {
-                let sha = disk_sha256_or_empty(&root.join(&rel));
-                rv.accepted_hashes.insert(rel, sha);
+        let count = if let Some(rv) = self.review_scopes.get_mut(scope) {
+            let count = rv.modified.len();
+            if let Some(root) = project_root {
+                let paths: Vec<String> = rv.modified.keys().cloned().collect();
+                for rel in paths {
+                    let sha = disk_sha256_or_empty(&root.join(&rel));
+                    rv.accepted_hashes.insert(rel, sha);
+                }
             }
-        }
-        rv.modified.clear();
-        rv.baselines.clear();
+            rv.modified.clear();
+            rv.baselines.clear();
+            count
+        } else {
+            0
+        };
         self.clear_last_snapshot_for_scope(scope, None);
         count
     }

@@ -848,6 +848,7 @@ mod tests {
         index.add_path(Path::new("unborn.txt")).unwrap();
         index.add_path(Path::new("src/mod.rs")).unwrap();
         index.add_path(Path::new("src/del.rs")).unwrap();
+        index.write().unwrap();
         let tree_id = index.write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
         let sig = git2::Signature::now("Selt", "dev@selt.local").unwrap();
