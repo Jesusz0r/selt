@@ -2,7 +2,7 @@
 //!
 //! Vertical hierarchy:
 //! 1. Transcript viewport (top, sanitized markdown + OSC 8 links + foldable tool/thinking cards)
-//! 2. Hairline flat composer (`───` top rule, ` › ` prompt lead, `!` bash tint)
+//! 2. Hairline flat composer (`───` top & bottom rules, ` › ` prompt lead, `!` bash tint)
 //! 3. Dropdown picker / choice list (below composer, inverse highlight)
 //! 4. Single-row bottom status bar (`▸ selt  ·  <provider>/<model> · <effort>  ·  perm <mode>`)
 //! 5. Real underline hardware cursor placed inside composer (`\x1b[4 q\x1b[<row>;<col>H\x1b[?25h`).
@@ -525,8 +525,8 @@ fn render_screen_rows(app: &TuiApp, cols: usize, rows: usize) -> RenderedScreen 
             }
         };
 
-    let top_rule = format!("{border_style}{}{RESET}", "─".repeat(w));
-    let mut box_lines = Vec::with_capacity(composer_rows.len() + 2);
+    let rule = format!("{border_style}{}{RESET}", "─".repeat(w));
+    let mut box_lines = Vec::with_capacity(composer_rows.len() + 3);
     if !app.attached_images.is_empty() {
         let chips: Vec<String> = app
             .attached_images
@@ -538,7 +538,7 @@ fn render_screen_rows(app: &TuiApp, cols: usize, rows: usize) -> RenderedScreen 
             chips.join(" ")
         ));
     }
-    box_lines.push(top_rule);
+    box_lines.push(rule.clone());
     for (row_idx, row) in composer_rows.iter().enumerate() {
         let clipped = truncate_ansi_line(row, inner_w);
         let pad = " ".repeat(inner_w.saturating_sub(visible_width(&clipped)));
@@ -555,6 +555,7 @@ fn render_screen_rows(app: &TuiApp, cols: usize, rows: usize) -> RenderedScreen 
             box_lines.push(format!("{lead}{clipped}{pad}"));
         }
     }
+    box_lines.push(rule);
 
     // 3. Compute exact transcript viewport height so total output is always exactly `h` rows.
     // +1 status_bar row.
@@ -1211,12 +1212,35 @@ mod tests {
         });
         let frame = render_frame(&app, 80, 16);
         let plain = strip_ansi(&frame);
-        assert!(plain.contains(&"─".repeat(80)));
+        let rule = "─".repeat(80);
+        assert!(plain.contains(&rule));
         assert!(plain.contains(" › "));
         assert!(!plain.contains('╭'));
         assert!(!plain.contains('╰'));
         assert!(frame.contains(CURSOR_UNDERLINE));
         assert!(frame.contains(";4H\x1b[?25h"));
+
+        let screen = render_screen_rows(&app, 80, 16);
+        let rule_indices: Vec<usize> = screen
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (strip_ansi(r) == rule).then_some(i))
+            .collect();
+        assert_eq!(
+            rule_indices.len(),
+            2,
+            "composer must render both top and bottom hairline rules"
+        );
+        let prompt_idx = screen
+            .rows
+            .iter()
+            .position(|r| strip_ansi(r).contains(" › "))
+            .expect("prompt row");
+        assert!(
+            rule_indices[0] < prompt_idx && prompt_idx < rule_indices[1],
+            "prompt row must sit between top and bottom hairline rules"
+        );
 
         // Ensure slash-picker rows aren't clipped by an off-by-one margin below the composer.
         app.composer = "/".to_string();
