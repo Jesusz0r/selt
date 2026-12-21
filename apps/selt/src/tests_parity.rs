@@ -1343,7 +1343,7 @@ fn toasts_and_notification_notices_arm_wake_and_auto_expire_without_reappearing(
 
 #[test]
 fn unified_notifications_dedup_preview_handoff_schedule_and_dispatch_os_targets() {
-    use selt_runtime::plan_board::{PlanTaskState, parse_plan_tasks};
+    use selt_runtime::plan_board::{PlanTask, PlanTaskState};
     use selt_runtime::scheduler::{NewScheduledTask, TaskSchedule};
     use selt_runtime::verify::VerifyState;
 
@@ -1459,13 +1459,21 @@ fn unified_notifications_dedup_preview_handoff_schedule_and_dispatch_os_targets(
         std::thread::sleep(Duration::from_millis(15));
     }
     assert_eq!(rt.state.verify.info_for(&tid_bg).state, VerifyState::Fail);
-    let mut plan_task = parse_plan_tasks("- [ ] Fix failing check\n", None)
-        .into_iter()
-        .next()
-        .expect("parsed plan task");
-    plan_task.state = PlanTaskState::Active;
-    plan_task.owner_terminal_id = Some(tid_bg.clone());
-    rt.state.plan_board_ui.tasks.push(plan_task);
+    rt.state.plan_board_ui.tasks.push(PlanTask {
+        text: "Fix failing check".into(),
+        paths: Vec::new(),
+        state: PlanTaskState::Active,
+        model: None,
+        worker_id: None,
+        claimed: None,
+        candidate: None,
+        source: None,
+        dispatch_result: None,
+        owner_terminal_id: Some(tid_bg.clone()),
+        owner_session_id: None,
+        reviewer_terminal_id: None,
+        blocked_reason: None,
+    });
     rt.state.sync_attention_and_notifications();
     let verify_toasts: Vec<_> = rt
         .state
