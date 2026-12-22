@@ -32,6 +32,7 @@ One responsibility → one owner. Reuse, extend, or replace — never add a para
 - `crates/selt-terminal` — GPU terminal widget on `alacritty_terminal` + `rune` (`#![forbid(unsafe_code)]`).
 - `crates/selt-agent` — native Rust agent kernel, providers, prompt caching, OAuth/auth, MCP, skills, sessions, TUI, and `--subagent-task` (zero `rune*` deps).
 - `apps/selt` owns the Rune desktop shell (`#![forbid(unsafe_code)]`), layout composition, explorer rail, command palette, Change Review, Checks, Worldlines, and Plan Board panes. Only UI crates (`apps/selt`, `crates/selt-editor`, and `crates/selt-terminal`) may depend on `rune*`.
+- `apps/selt/src/copy_button.rs` — canonical clipboard copy controls (`copy_icon_button`, `copy_text_button`). Every user-facing error surface (toasts, banners, overlay cards, modals) must reuse these helpers rather than shipping uncopyable error text or hand-rolling duplicate copy buttons.
 - Working-tree state (such as Change Review) is owned once per working tree via `ReviewScope` (`Project(key)` vs `Terminal(tid)` for isolated Worldline candidates), never merged ad hoc across per-terminal maps. For Worldline candidate terminals, resolve filesystem roots from `tab.cwd` / `review_root_for_scope` rather than `active_root()`.
 - `apps/selt-browser-engine` — lazy out-of-process CEF (`cef-rs`) sidecar for isolated Web Preview.
 
@@ -53,7 +54,7 @@ Use KISS + YAGNI by default, selective SOLID at architectural boundaries, and on
 
 **Dependencies must earn their cost:** language → stdlib → Rune / existing workspace deps → small local impl → new crate. Keep `rune` pinned to an exact `rev` with matching `[patch.crates-io]` entries in root `Cargo.toml`, and keep UI dependencies out of domain crates.
 
-**Product:** sensible defaults over config; progressive disclosure; terminal stays source of truth; never expose sidecars/leases/core protocol in UI.
+**Product:** sensible defaults over config; progressive disclosure; terminal stays source of truth; never expose sidecars/leases/core protocol in UI; never introduce hardcoded concurrency caps for subagents or sub-sessions.
 
 **User-facing harness:** `~/.agents/AGENTS.md`, project `AGENTS.md`, and skills (`~/.agents/skills` then `<cwd>/.agents/skills`). Skill bodies stay out of zone 1; the index lists names and the model loads `SKILL.md` with `read_file`. Future harness experiments land as a skill, a project instruction, or a change to the single `FROZEN_IDENTITY`.
 
@@ -108,7 +109,7 @@ Run = one agent session (`agent_start` → `agent_settled`). Sidecar = JSONL per
     - `cargo fmt --all -- --check`
     - `cargo update --workspace --offline` (lockfile updates without building `target/`)
   - Run compiling checks in CI or a remote sandbox, or locally only when explicitly requested. Never claim unrun checks passed — state clearly what ran locally and what is deferred to CI.
-- **Static pre-commit check when compilation is deferred to CI:** Before committing Rust edits or tests without running `cargo check`, read the defining source file to verify every referenced struct/enum field, trait impl (e.g. `Default`), parser contract, import, and borrow lifetime — never assume them from memory. Keep test fixtures deterministic and host-independent (`git -c commit.gpgsign=false`, explicit `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env, no reliance on host CLIs or host `~/.selt`).
+- **Static pre-commit check when compilation is deferred to CI:** Before committing Rust edits or tests without running `cargo check`, read the defining source file to verify every referenced struct/enum field, trait impl (e.g. `Default`), parser contract, import, and borrow lifetime — never assume them from memory. Use UTF-8-safe slicing (`is_char_boundary`, `char_indices`, `strip_prefix`, `chars().take()`) on user/chat/plan text. Keep test fixtures deterministic and host-independent (`git -c commit.gpgsign=false`, explicit `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env, no reliance on host CLIs or host `~/.selt`).
 - When builds/tests are run in CI, a remote sandbox, or by explicit user request:
   - `cargo test --offline -p selt-core`
   - `cargo test --offline -p selt-shared`
