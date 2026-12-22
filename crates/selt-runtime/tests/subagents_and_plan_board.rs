@@ -137,7 +137,7 @@ esac
     assert!(res1.flags.contains(&"control-tag".to_string()));
     assert!(res1.flags.contains(&"turn-boundary".to_string()));
 
-    // Spawn 4 sleeping runs (bg-2..bg-5), verify live claims.json, cap 4 enforcement, then kill all.
+    // Spawn 4 sleeping runs (bg-2..bg-5), verify live claims.json, verify 5th spawn (bg-6) succeeds, then kill all.
     for (idx, path) in [
         (2, "src/b.rs"),
         (3, "src/c.rs"),
@@ -167,22 +167,21 @@ esac
 
     let t6 = make_task("term-1", "bg-6", &proj, vec![], 206);
     let f6 = write_subagent_task_file(&events, &t6).unwrap();
-    assert!(
-        host.handle_spawn(
-            &events,
-            "term-1",
-            "bg-6",
-            &f6,
-            &proj,
-            false,
-            false,
-            BTreeMap::new()
-        )
-        .is_err()
-    );
+    host.handle_spawn(
+        &events,
+        "term-1",
+        "bg-6",
+        &f6,
+        &proj,
+        false,
+        false,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(host.active_count(), 5);
 
-    assert_eq!(host.kill_owner_runs("term-1", "cleared"), 4);
-    for idx in 2..=5 {
+    assert_eq!(host.kill_owner_runs("term-1", "cleared"), 5);
+    for idx in 2..=6 {
         let rid = format!("bg-{idx}");
         let res = host
             .wait_for_run("term-1", &rid, &events, Duration::from_secs(5))
