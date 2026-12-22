@@ -247,6 +247,11 @@ impl WebPreviewManager {
         }
         self.applied_scale_millis.insert(id.clone(), scale_millis);
         self.last_desktop_resize = Some((id.clone(), w, h, scale_millis));
+        // Passive layout resizes must never spawn or auto-restart a crashed sidecar;
+        // the cached size is applied once the user/session restarts the engine.
+        if self.sidecar_crashed || self.process.is_none() {
+            return;
+        }
         let _ = self.send_cmd(&BrowserEngineCommand::Resize {
             preview_id: id,
             width: w,
@@ -311,6 +316,9 @@ impl WebPreviewManager {
     }
 
     pub fn set_tab_visibility(&mut self, preview_id: &str, visible: bool, muted: bool) {
+        if self.sidecar_crashed || self.process.is_none() {
+            return;
+        }
         let _ = self.send_cmd(&BrowserEngineCommand::SetTabVisibility {
             preview_id: preview_id.to_string(),
             visible,
@@ -438,6 +446,9 @@ impl WebPreviewManager {
     }
 
     pub fn hover_with(&mut self, preview_id: &str, x: i32, y: i32, leave: bool, modifiers: u32) {
+        if self.sidecar_crashed || self.process.is_none() {
+            return;
+        }
         let _ = self.send_cmd(&BrowserEngineCommand::Hover {
             preview_id: preview_id.to_string(),
             x,
