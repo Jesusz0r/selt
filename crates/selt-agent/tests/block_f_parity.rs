@@ -160,7 +160,7 @@ fn engine_fans_in_settled_subagent_results_and_tui_renders_sub_badge() {
                         result: "Found 2 bugs in parser.rs".into(),
                         error: None,
                         flags: Vec::new(),
-                        touched: vec!["src/parser.rs".into()],
+                        touched: Vec::new(),
                         settled_at: created_at + 50,
                         usage: None,
                     },

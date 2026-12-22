@@ -35,7 +35,7 @@ fn is_file_edit(o: &ToolOutcomeRecord) -> bool {
     !o.is_error
         && matches!(
             o.tool_name.as_str(),
-            "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+            "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file" | "delegated_edit"
         )
 }
 
@@ -129,5 +129,47 @@ impl TicketRunGuard {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delegated_edit_requires_post_edit_bash_check() {
+        let delegated = ToolOutcomeRecord {
+            tool_name: "delegated_edit".to_string(),
+            is_error: false,
+            exit_code: None,
+        };
+        let failing_bash = ToolOutcomeRecord {
+            tool_name: "bash".to_string(),
+            is_error: true,
+            exit_code: Some(1),
+        };
+        let passing_bash = ToolOutcomeRecord {
+            tool_name: "bash".to_string(),
+            is_error: false,
+            exit_code: Some(0),
+        };
+
+        let unverified = apply_no_quiet_wins("success", Some(std::slice::from_ref(&delegated)));
+        assert_eq!(unverified.status, "failure");
+        assert_eq!(
+            unverified.critical_class.as_deref(),
+            Some(NO_QUIET_WINS_CLASS)
+        );
+
+        let failed_check = apply_no_quiet_wins("success", Some(&[delegated.clone(), failing_bash]));
+        assert_eq!(failed_check.status, "failure");
+        assert_eq!(
+            failed_check.critical_class.as_deref(),
+            Some(NO_QUIET_WINS_CLASS)
+        );
+
+        let verified = apply_no_quiet_wins("success", Some(&[delegated, passing_bash]));
+        assert_eq!(verified.status, "success");
+        assert!(verified.critical_class.is_none());
     }
 }

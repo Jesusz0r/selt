@@ -36,7 +36,7 @@ pub fn subagent_tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "spawn_subagent",
-            "description": "Default for silent background subtasks that integrate into your current turn (batch in one turn for parallel work). Do NOT spawn for 1-2 file reads/greps, small local edits, or sequential steps you can finish faster directly—each subagent starts with a cold cache and your parent turn must wait for it. Set read_only=true for local read/search/audit; pass paths for exclusive write claims (sibling writes refused) and a complete brief. Results auto-deliver before settle (never poll); pass resume=<run_id> to continue or message_subagent to redirect. Subagents are non-interactive and cannot message siblings or post to the Plan Board—use handoff instead when the user wants separate tabs/sessions, interactive supervision, an external CLI, or peer/Plan Board coordination.",
+            "description": "Default for silent background subtasks that integrate into your current turn (batch in one turn for parallel work). Do NOT spawn for 1-2 file reads/greps, small local edits, or sequential steps you can finish faster directly—each subagent starts with a cold cache and your parent turn must wait for it. Set read_only=true for local read/search/audit; pass paths for exclusive write claims (sibling writes refused) and a complete brief. Parallel workers sharing types/APIs must follow published Plan Board contracts verbatim (or receive exact shared signatures in their brief). Results auto-deliver before settle (never poll); after editing subagents finish, run an integration build/typecheck/test check before reporting done. Pass resume=<run_id> to continue or message_subagent to redirect. Subagents are non-interactive and cannot message siblings or post to the Plan Board—use handoff instead when the user wants separate tabs/sessions, interactive supervision, an external CLI, or peer/Plan Board coordination.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -316,6 +316,7 @@ pub struct SubagentRun {
     pub flags: Vec<String>,
     pub result_delivered: bool,
     pub usage: Option<selt_shared::usage::UsageTotals>,
+    pub touched: Vec<String>,
     pub created_at: u64,
 }
 
@@ -538,6 +539,7 @@ impl SubagentRegistry {
             flags: Vec::new(),
             result_delivered: false,
             usage: None,
+            touched: Vec::new(),
             created_at: now_ms(),
         };
         self.next_id += 1;
@@ -552,16 +554,17 @@ impl SubagentRegistry {
         outcome: SubagentOutcome,
         error: Option<&str>,
     ) -> Result<SubagentRun, String> {
-        self.settle_run_with_usage(run_id, result, outcome, error, None)
+        self.settle_run_with_details(run_id, result, outcome, error, None, Vec::new())
     }
 
-    pub fn settle_run_with_usage(
+    pub fn settle_run_with_details(
         &mut self,
         run_id: &str,
         result: &str,
         outcome: SubagentOutcome,
         error: Option<&str>,
         usage: Option<selt_shared::usage::UsageTotals>,
+        touched: Vec<String>,
     ) -> Result<SubagentRun, String> {
         let pos = self
             .runs
@@ -586,6 +589,7 @@ impl SubagentRegistry {
         run.result = Some(scanned.text);
         run.flags = scanned.flags;
         run.usage = usage;
+        run.touched = touched;
         run.error = if outcome == SubagentOutcome::Settled {
             None
         } else {
@@ -727,12 +731,13 @@ pub fn reconcile_subagent_runs(
         let Ok(Some(file)) = read_subagent_result_file(events_dir, parent_tid, &run_id) else {
             continue;
         };
-        if let Ok(done) = registry.settle_run_with_usage(
+        if let Ok(done) = registry.settle_run_with_details(
             &run_id,
             &file.result,
             file.outcome,
             file.error.as_deref(),
             file.usage,
+            file.touched,
         ) {
             if let Some(name) = subagent_result_file_name(parent_tid, &run_id) {
                 let _ = std::fs::remove_file(events_dir.join(name));

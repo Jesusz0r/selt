@@ -474,6 +474,12 @@ pub(crate) fn record_child_outbox_turn(config: &AgentConfig, text: &str) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FanInOutcome {
+    pub(crate) continued: bool,
+    pub(crate) delegated_edits: bool,
+}
+
 /// Wait for active background subagents to settle and fan their results into a
 /// follow-up user turn so the parent synthesizes child work before settling.
 /// Breaks early if mid-task user steering arrives so the parent can respond immediately.
@@ -487,15 +493,21 @@ pub(crate) fn wait_and_fan_in_subagents(
     outbox_seen: &mut BTreeMap<String, u64>,
     settled_usages: &mut Vec<(String, selt_shared::usage::UsageTotals)>,
     on_progress: &mut dyn FnMut(String),
-) -> Result<bool, String> {
+) -> Result<FanInOutcome, String> {
     let (Some(dir), Some(tid)) = (
         config.subagent.events_dir.as_deref(),
         config.subagent.terminal_id.as_deref(),
     ) else {
-        return Ok(false);
+        return Ok(FanInOutcome {
+            continued: false,
+            delegated_edits: false,
+        });
     };
     if registry.active_runs().is_empty() && !registry.has_undelivered_results() {
-        return Ok(false);
+        return Ok(FanInOutcome {
+            continued: false,
+            delegated_edits: false,
+        });
     }
     let timeout_ms = config
         .subagent
@@ -553,7 +565,10 @@ pub(crate) fn wait_and_fan_in_subagents(
             );
             registry.mark_result_delivered(&run_id);
         }
-        return Ok(false);
+        return Ok(FanInOutcome {
+            continued: false,
+            delegated_edits: false,
+        });
     }
 
     let mut timed_out_ids = BTreeSet::new();
@@ -579,9 +594,13 @@ pub(crate) fn wait_and_fan_in_subagents(
 
     let pending = registry.take_undelivered_results();
     if pending.is_empty() {
-        return Ok(!steering.is_empty());
+        return Ok(FanInOutcome {
+            continued: !steering.is_empty(),
+            delegated_edits: false,
+        });
     }
     let mut sections = vec!["[Subagent results]".to_string()];
+    let mut delegated_edits = false;
     for run in pending {
         if let Some(usage) = run.usage
             && !usage.is_empty()
@@ -600,7 +619,25 @@ pub(crate) fn wait_and_fan_in_subagents(
                 .or(run.result)
                 .unwrap_or_else(|| format!("subagent {state}"))
         };
-        sections.push(format!("### {} ({state})\n{}", run.id, body.trim()));
+        let mut section = format!("### {} ({state})\n{}", run.id, body.trim());
+        if !run.touched.is_empty() {
+            delegated_edits = true;
+            const MAX_SHOWN: usize = 20;
+            let shown = run.touched.len().min(MAX_SHOWN);
+            let mut touched_line = format!("\nTouched files: {}", run.touched[..shown].join(", "));
+            let hidden = run.touched.len().saturating_sub(shown);
+            if hidden > 0 {
+                touched_line.push_str(&format!(" (+{hidden} more)"));
+            }
+            section.push_str(&touched_line);
+        }
+        sections.push(section);
+    }
+    if delegated_edits {
+        sections.push(
+            "Integration check required: review the touched files above for cross-module contract/import mismatches and run a full integration build/typecheck/test command (exit 0) before finalizing."
+                .to_string(),
+        );
     }
     let text = sections.join("\n\n");
     let sseq = *next_seq;
@@ -618,7 +655,10 @@ pub(crate) fn wait_and_fan_in_subagents(
             message: msg.clone(),
         })?;
     history.push(msg);
-    Ok(true)
+    Ok(FanInOutcome {
+        continued: true,
+        delegated_edits,
+    })
 }
 
 pub(crate) fn prepare_mcp_tool_call(
@@ -821,7 +861,8 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
-            assert!(!fanned);
+            assert!(!fanned.continued);
+            assert!(!fanned.delegated_edits);
             assert!(history.is_empty());
         }
 
@@ -848,7 +889,8 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
-            assert!(!fanned);
+            assert!(!fanned.continued);
+            assert!(!fanned.delegated_edits);
             assert!(history.is_empty());
         }
 
@@ -889,7 +931,8 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
-            assert!(!fanned);
+            assert!(!fanned.continued);
+            assert!(!fanned.delegated_edits);
             assert!(history.is_empty());
         }
 
@@ -922,7 +965,8 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
-            assert!(!fanned);
+            assert!(!fanned.continued);
+            assert!(!fanned.delegated_edits);
             assert!(history.is_empty());
             assert!(
                 to_events.join(&cancel_marker).exists(),
@@ -994,7 +1038,11 @@ mod tests {
         .unwrap();
         handle.join().unwrap();
 
-        assert!(!fanned, "cancel during fan-in must return Ok(false)");
+        assert!(
+            !fanned.continued,
+            "cancel during fan-in must return continued=false"
+        );
+        assert!(!fanned.delegated_edits);
         assert!(history.is_empty(), "cancel must not append a fan-in turn");
         assert!(reg.active_runs().is_empty(), "active runs must be killed");
         assert!(
@@ -1072,7 +1120,8 @@ mod tests {
         )
         .unwrap();
 
-        assert!(fanned);
+        assert!(fanned.continued);
+        assert!(!fanned.delegated_edits);
         assert_eq!(
             progress,
             vec![
@@ -1085,6 +1134,115 @@ mod tests {
         let err = settled.error.as_deref().unwrap_or("");
         assert!(err.contains("timed out waiting for subagent"));
         assert!(err.contains("Last progress: step 2: waiting on check"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fan_in_reports_touched_files_and_delegated_edits_flag() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-subagent-touched-fanin-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let events_dir = root.join("events");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        let tid = "term-1";
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cfg = test_config(&root, events_dir, tid, cancel, Some(50), Some(100));
+        let parent = SubagentParent {
+            provider: cfg.provider,
+            model: cfg.model.clone(),
+            protocol: crate::providers::ProviderProtocol::AnthropicMessages,
+            effort: cfg.effort,
+            permission_mode: cfg.permission_mode,
+            depth: 0,
+        };
+        let steering = SteeringQueue::default();
+        let mut next_seq = 1u64;
+        let mut history = Vec::new();
+        let mut outbox_seen = BTreeMap::new();
+
+        // Editing child sets delegated_edits=true and lists touched files.
+        let mut reg = SubagentRegistry::new();
+        let run = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    task: "edit module".to_string(),
+                    ..Default::default()
+                },
+                &parent,
+                |_| Ok(()),
+            )
+            .unwrap();
+        reg.settle_run_with_details(
+            &run.id,
+            "implemented",
+            SubagentOutcome::Settled,
+            None,
+            None,
+            vec!["src/a.rs".into(), "src/b.rs".into()],
+        )
+        .unwrap();
+        let fanned = wait_and_fan_in_subagents(
+            &cfg,
+            &mut reg,
+            &steering,
+            &mut next_seq,
+            &mut history,
+            &mut outbox_seen,
+            &mut Vec::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(fanned.continued);
+        assert!(fanned.delegated_edits);
+        let ReplayContent::Text(ref text) = history.last().unwrap().content else {
+            panic!("expected text fan-in message");
+        };
+        assert!(text.contains("Touched files: src/a.rs, src/b.rs"));
+        assert!(text.contains("Integration check required:"));
+
+        // Read-only child leaves delegated_edits=false.
+        let mut ro_reg = SubagentRegistry::new();
+        let ro_run = ro_reg
+            .spawn(
+                SubagentSpawnRequest {
+                    task: "audit only".to_string(),
+                    read_only: Some(json!(true)),
+                    ..Default::default()
+                },
+                &parent,
+                |_| Ok(()),
+            )
+            .unwrap();
+        ro_reg
+            .settle_run_with_details(
+                &ro_run.id,
+                "looks good",
+                SubagentOutcome::Settled,
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        let ro_fanned = wait_and_fan_in_subagents(
+            &cfg,
+            &mut ro_reg,
+            &steering,
+            &mut next_seq,
+            &mut history,
+            &mut outbox_seen,
+            &mut Vec::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(ro_fanned.continued);
+        assert!(!ro_fanned.delegated_edits);
+        let ReplayContent::Text(ref ro_text) = history.last().unwrap().content else {
+            panic!("expected text fan-in message");
+        };
+        assert!(!ro_text.contains("Touched files:"));
+        assert!(!ro_text.contains("Integration check required:"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

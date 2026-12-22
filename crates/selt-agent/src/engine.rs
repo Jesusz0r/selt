@@ -273,6 +273,9 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub(crate) last_mailbox_hash: Option<String>,
     pub(crate) no_progress_hops: u8,
     child_inbox_seq: u64,
+    pending_delegated_integration_check: bool,
+    awaiting_more_handoff_siblings: bool,
+    turn_has_delegated_completion: bool,
     pub(crate) history: Vec<ReplayMessage>,
     pub(crate) overlays: RequestOverlays,
     pub(crate) next_seq: u64,
@@ -374,6 +377,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
             last_mailbox_hash: None,
             no_progress_hops: 0,
             child_inbox_seq: 0,
+            pending_delegated_integration_check: false,
+            awaiting_more_handoff_siblings: false,
+            turn_has_delegated_completion: false,
             history: Vec::new(),
             overlays: RequestOverlays::default(),
             next_seq: 1,
@@ -574,36 +580,118 @@ impl<T: ProviderTransport> AgentEngine<T> {
     ) -> usize {
         self.ingest_inbox_usage(msgs);
         let mut reconciled = 0usize;
+        let mut saw_all_siblings_done = false;
         for msg in msgs {
-            if msg.kind != SessionInboxKind::SubagentCompleted {
-                continue;
-            }
-            let Some(run_id) = msg.from_session_id.as_deref() else {
-                continue;
-            };
-            let is_active = self
-                .subagent_registry
-                .get(run_id)
-                .is_some_and(|r| r.state == SubagentRunState::Active);
-            if !is_active {
-                continue;
-            }
-            let outcome = match msg.outcome.as_deref() {
-                Some("failed") => SubagentOutcome::Failed,
-                Some("killed") => SubagentOutcome::Killed,
-                _ => SubagentOutcome::Settled,
-            };
-            let err = (outcome != SubagentOutcome::Settled).then_some(msg.body.as_str());
-            if self
-                .subagent_registry
-                .settle_run(run_id, &msg.body, outcome, err)
-                .is_ok()
-            {
-                self.subagent_registry.mark_result_delivered(run_id);
-                reconciled += 1;
+            match msg.kind {
+                SessionInboxKind::HandoffCompleted => {
+                    self.turn_has_delegated_completion = true;
+                    if !msg.touched_paths.is_empty() {
+                        self.pending_delegated_integration_check = true;
+                    }
+                    match msg.remaining_siblings {
+                        Some(0) => {
+                            self.awaiting_more_handoff_siblings = false;
+                            saw_all_siblings_done = true;
+                        }
+                        Some(_) => {
+                            self.awaiting_more_handoff_siblings = true;
+                        }
+                        None => {
+                            self.awaiting_more_handoff_siblings = false;
+                        }
+                    }
+                }
+                SessionInboxKind::SubagentCompleted => {
+                    self.turn_has_delegated_completion = true;
+                    if !msg.touched_paths.is_empty() {
+                        self.pending_delegated_integration_check = true;
+                    }
+                    let Some(run_id) = msg.from_session_id.as_deref() else {
+                        continue;
+                    };
+                    let is_active = self
+                        .subagent_registry
+                        .get(run_id)
+                        .is_some_and(|r| r.state == SubagentRunState::Active);
+                    if !is_active {
+                        continue;
+                    }
+                    let outcome = match msg.outcome.as_deref() {
+                        Some("failed") => SubagentOutcome::Failed,
+                        Some("killed") => SubagentOutcome::Killed,
+                        _ => SubagentOutcome::Settled,
+                    };
+                    let err = (outcome != SubagentOutcome::Settled).then_some(msg.body.as_str());
+                    if self
+                        .subagent_registry
+                        .settle_run_with_details(
+                            run_id,
+                            &msg.body,
+                            outcome,
+                            err,
+                            None,
+                            msg.touched_paths.clone(),
+                        )
+                        .is_ok()
+                    {
+                        self.subagent_registry.mark_result_delivered(run_id);
+                        reconciled += 1;
+                    }
+                }
+                _ => {}
             }
         }
+        if saw_all_siblings_done {
+            self.awaiting_more_handoff_siblings = false;
+        }
         reconciled
+    }
+
+    fn push_delegated_edit_if_ready(&mut self, outcomes: &mut Vec<ToolOutcomeRecord>) -> bool {
+        if std::mem::take(&mut self.turn_has_delegated_completion)
+            && self.pending_delegated_integration_check
+            && !self.awaiting_more_handoff_siblings
+        {
+            outcomes.push(ToolOutcomeRecord {
+                tool_name: "delegated_edit".to_string(),
+                is_error: false,
+                exit_code: None,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_tool_outcome_side_effects(
+        &mut self,
+        name: &str,
+        input: &Value,
+        record: &ToolOutcomeRecord,
+        outcomes: &mut Vec<ToolOutcomeRecord>,
+        bash_refused_since_last_edit: &mut bool,
+    ) {
+        if has_file_edits(std::slice::from_ref(record))
+            || has_observed_check(std::slice::from_ref(record))
+        {
+            *bash_refused_since_last_edit = false;
+        }
+        if has_observed_check(std::slice::from_ref(record)) {
+            self.pending_delegated_integration_check = false;
+        }
+        if !record.is_error && matches!(name, "edit" | "edit_file" | "write_file") {
+            self.no_progress_hops = 0;
+        }
+        if !record.is_error
+            && (name == "handoff"
+                || (name == "sessions"
+                    && matches!(
+                        input.get("action").and_then(Value::as_str),
+                        Some("send" | "plan_wait")
+                    )))
+        {
+            outcomes.retain(|o| o.tool_name != "delegated_edit");
+        }
     }
 
     fn drain_mid_turn_inbox(&mut self) -> Result<bool, String> {
@@ -863,6 +951,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut stall = StallMonitor::new();
         let mut pause_tracker = PauseTurnTracker::new();
         let mut outcomes: Vec<ToolOutcomeRecord> = Vec::new();
+        self.push_delegated_edit_if_ready(&mut outcomes);
         let mut turns = 0usize;
         let mut steer_count = 0usize;
         let mut last_billed: Option<u64> = self.last_billed_input;
@@ -920,7 +1009,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 && !self.config.plan_mode
             {
                 let before_active = self.subagent_registry.active_runs().len();
-                let _ = self.drain_mid_turn_inbox()?;
+                let drained = self.drain_mid_turn_inbox()?;
+                if drained && self.push_delegated_edit_if_ready(&mut outcomes) {
+                    no_quiet_wins_retries = 0;
+                }
                 let after_active = self.subagent_registry.active_runs().len();
                 if after_active != before_active {
                     on_event(EngineEvent::SubagentCount(after_active));
@@ -1293,6 +1385,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         on_event(EngineEvent::SubagentCount(after_active));
                     }
                     if drained {
+                        if self.push_delegated_edit_if_ready(&mut outcomes) {
+                            no_quiet_wins_retries = 0;
+                        }
                         self.record_turn_trace(
                             false,
                             "mid_turn_inbox",
@@ -1308,7 +1403,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 }
                 let had_active_subagents = !self.subagent_registry.active_runs().is_empty();
                 let mut settled_usages = Vec::new();
-                let fan_in_continued = wait_and_fan_in_subagents(
+                let fan_in = wait_and_fan_in_subagents(
                     &self.config,
                     &mut self.subagent_registry,
                     &self.steering,
@@ -1321,7 +1416,18 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 for (run_id, usage) in settled_usages {
                     self.record_subagent_usage(&run_id, usage);
                 }
-                if fan_in_continued {
+                if fan_in.delegated_edits {
+                    self.pending_delegated_integration_check = true;
+                    if !self.awaiting_more_handoff_siblings {
+                        outcomes.push(ToolOutcomeRecord {
+                            tool_name: "delegated_edit".to_string(),
+                            is_error: false,
+                            exit_code: None,
+                        });
+                        no_quiet_wins_retries = 0;
+                    }
+                }
+                if fan_in.continued {
                     on_event(EngineEvent::SubagentCount(
                         self.subagent_registry.active_runs().len(),
                     ));
@@ -1451,15 +1557,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         is_error: res.is_error,
                         exit_code: res.exit_code,
                     };
-                    if has_file_edits(std::slice::from_ref(&record))
-                        || has_observed_check(std::slice::from_ref(&record))
-                    {
-                        bash_refused_since_last_edit = false;
-                    }
-                    if !res.is_error && matches!(name.as_str(), "edit" | "edit_file" | "write_file")
-                    {
-                        self.no_progress_hops = 0;
-                    }
+                    self.record_tool_outcome_side_effects(
+                        name,
+                        input,
+                        &record,
+                        &mut outcomes,
+                        &mut bash_refused_since_last_edit,
+                    );
                     outcomes.push(record);
                 } else if name == "bash"
                     && res.is_error
@@ -2107,6 +2211,214 @@ mod tests {
         assert_eq!(resumed.tab_usage_totals(), tab);
         assert_eq!(resumed.combined_usage_totals(), combined);
         assert_eq!(resumed.delegated_worker_count(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delegated_handoff_final_sibling_triggers_no_quiet_wins_until_bash_passes() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-engine-delegated-gate-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let transport = ScriptedTransport::new(vec![
+            Box::new(|_| ModelResponse {
+                blocks: vec![json!({ "type": "text", "text": "All done!" })],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }),
+            Box::new(|_| ModelResponse {
+                blocks: vec![json!({
+                    "type": "tool_use",
+                    "id": "call-bash-1",
+                    "name": "bash",
+                    "input": { "command": "true" }
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: ResponseUsage::default(),
+            }),
+            Box::new(|_| ModelResponse {
+                blocks: vec![json!({ "type": "text", "text": "Verified and done!" })],
+                stop_reason: StopReason::EndTurn,
+                usage: ResponseUsage::default(),
+            }),
+        ]);
+        let mut engine = make_engine(
+            &root,
+            None,
+            Some("term-1".into()),
+            Arc::new(AtomicBool::new(false)),
+            transport,
+        );
+        let mut msg = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "finished");
+        msg.remaining_siblings = Some(0);
+        msg.touched_paths = vec!["src/api.rs".into()];
+        engine.mid_turn_inbox.push_batch(vec![msg]);
+
+        let mut recoveries = Vec::new();
+        let summary = engine
+            .run_prompt("coordinate", None, &mut |ev| {
+                if let EngineEvent::StallRecovery(line) = ev {
+                    recoveries.push(line);
+                }
+            })
+            .unwrap();
+        assert_eq!(recoveries.len(), 1);
+        assert!(recoveries[0].contains("Unverified file edits"));
+        assert_eq!(summary.status, "success");
+        assert!(summary.critical_class.is_none());
+        assert!(!engine.pending_delegated_integration_check);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_handoff_waits_for_final_sibling_even_if_final_is_read_only() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-engine-partial-sibling-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut engine = make_engine(
+            &root,
+            None,
+            Some("term-1".into()),
+            Arc::new(AtomicBool::new(false)),
+            ScriptedTransport::new(vec![]),
+        );
+
+        let mut first = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "part 1");
+        first.remaining_siblings = Some(1);
+        first.touched_paths = vec!["src/backend.rs".into()];
+        engine.reconcile_completed_subagent_inbox_messages(&[first]);
+        let mut outcomes1 = Vec::new();
+        assert!(!engine.push_delegated_edit_if_ready(&mut outcomes1));
+        assert!(outcomes1.is_empty());
+        assert!(engine.pending_delegated_integration_check);
+        assert!(engine.awaiting_more_handoff_siblings);
+
+        let mut last_ro = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "audit ok");
+        last_ro.remaining_siblings = Some(0);
+        last_ro.touched_paths = Vec::new();
+        engine.reconcile_completed_subagent_inbox_messages(&[last_ro]);
+        let mut outcomes2 = Vec::new();
+        assert!(engine.push_delegated_edit_if_ready(&mut outcomes2));
+        assert_eq!(outcomes2.len(), 1);
+        assert_eq!(outcomes2[0].tool_name, "delegated_edit");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_only_child_and_later_user_questions_do_not_trigger_delegated_gate() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-engine-ro-child-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut engine = make_engine(
+            &root,
+            None,
+            Some("term-1".into()),
+            Arc::new(AtomicBool::new(false)),
+            ScriptedTransport::new(vec![]),
+        );
+
+        let mut ro_msg = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "read only");
+        ro_msg.remaining_siblings = Some(0);
+        ro_msg.touched_paths = Vec::new();
+        engine.reconcile_completed_subagent_inbox_messages(&[ro_msg]);
+        let mut outcomes_ro = Vec::new();
+        assert!(!engine.push_delegated_edit_if_ready(&mut outcomes_ro));
+        assert!(outcomes_ro.is_empty());
+        assert!(!engine.pending_delegated_integration_check);
+
+        // Even if a prior aborted turn left pending_delegated_integration_check=true,
+        // a later plain user question with no delegated completion never triggers it.
+        engine.pending_delegated_integration_check = true;
+        engine.awaiting_more_handoff_siblings = false;
+        let mut outcomes_followup = Vec::new();
+        assert!(!engine.push_delegated_edit_if_ready(&mut outcomes_followup));
+        assert!(outcomes_followup.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn follow_up_handoff_or_send_strips_delegated_edit_while_keeping_pending_check() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-engine-followup-strip-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut engine = make_engine(
+            &root,
+            None,
+            Some("term-1".into()),
+            Arc::new(AtomicBool::new(false)),
+            ScriptedTransport::new(vec![]),
+        );
+
+        let local_edit = ToolOutcomeRecord {
+            tool_name: "edit_file".to_string(),
+            is_error: false,
+            exit_code: None,
+        };
+        let delegated_edit = ToolOutcomeRecord {
+            tool_name: "delegated_edit".to_string(),
+            is_error: false,
+            exit_code: None,
+        };
+        let send_ok = ToolOutcomeRecord {
+            tool_name: "sessions".to_string(),
+            is_error: false,
+            exit_code: None,
+        };
+        let handoff_ok = ToolOutcomeRecord {
+            tool_name: "handoff".to_string(),
+            is_error: false,
+            exit_code: None,
+        };
+
+        engine.pending_delegated_integration_check = true;
+        let mut outcomes = vec![local_edit.clone(), delegated_edit.clone()];
+        let mut bash_refused = false;
+        engine.record_tool_outcome_side_effects(
+            "sessions",
+            &json!({ "action": "send", "terminal_id": "term-2", "message": "fix import" }),
+            &send_ok,
+            &mut outcomes,
+            &mut bash_refused,
+        );
+        assert_eq!(outcomes, vec![local_edit.clone()]);
+        assert!(engine.pending_delegated_integration_check);
+
+        outcomes.push(delegated_edit.clone());
+        engine.record_tool_outcome_side_effects(
+            "handoff",
+            &json!({ "prompt": "fix build" }),
+            &handoff_ok,
+            &mut outcomes,
+            &mut bash_refused,
+        );
+        assert_eq!(outcomes, vec![local_edit]);
+        assert!(engine.pending_delegated_integration_check);
+
+        // Passing bash clears pending_delegated_integration_check.
+        let bash_ok = ToolOutcomeRecord {
+            tool_name: "bash".to_string(),
+            is_error: false,
+            exit_code: Some(0),
+        };
+        engine.record_tool_outcome_side_effects(
+            "bash",
+            &json!({ "command": "cargo test" }),
+            &bash_ok,
+            &mut outcomes,
+            &mut bash_refused,
+        );
+        assert!(!engine.pending_delegated_integration_check);
 
         let _ = std::fs::remove_dir_all(&root);
     }
