@@ -16,14 +16,15 @@ pub use selt_shared::subagent_wire::{
     MAX_SUBAGENT_MESSAGE_CHARS, MAX_SUBAGENT_RESULT_CHARS, MAX_SUBAGENT_TASK_CHARS,
     MAX_SUBAGENT_TOUCHED, SUBAGENT_CANCEL_RECORD, SUBAGENT_RESULT_PREFIX, SUBAGENT_SPAWN_RECORD,
     SubagentDecisionRead, SubagentOutcome, SubagentResultFile, SubagentResultFrame, SubagentScan,
-    SubagentTaskFile, format_subagent_result_frame, is_valid_run_id, is_valid_terminal_id,
-    normalize_claim_path, parse_subagent_result_frame, read_subagent_decision_file,
-    read_subagent_result_file, read_subagent_task_file, remove_subagent_marker,
-    scan_subagent_output, subagent_cancel_file_name, subagent_child_tid, subagent_commit_lock_name,
-    subagent_decision_file_name, subagent_inbox_file_name, subagent_live_file_name,
-    subagent_marker_exists, subagent_outbox_file_name, subagent_paths_overlap,
-    subagent_result_file_name, subagent_settling_file_name, subagent_task_file_name, truncate_utf8,
-    write_subagent_marker, write_subagent_task_file,
+    SubagentTaskFile, clear_subagent_pre_spawn_artifacts, format_subagent_result_frame,
+    is_valid_run_id, is_valid_terminal_id, normalize_claim_path, parse_subagent_result_frame,
+    read_subagent_decision_file, read_subagent_result_file, read_subagent_task_file,
+    remove_subagent_marker, scan_subagent_output, subagent_cancel_file_name, subagent_child_tid,
+    subagent_commit_lock_name, subagent_decision_file_name, subagent_inbox_file_name,
+    subagent_live_file_name, subagent_marker_exists, subagent_outbox_file_name,
+    subagent_paths_overlap, subagent_result_file_name, subagent_settling_file_name,
+    subagent_task_file_name, truncate_utf8, write_subagent_cancel_marker, write_subagent_marker,
+    write_subagent_task_file,
 };
 use serde_json::{Value, json};
 
@@ -749,16 +750,9 @@ pub fn reconcile_subagent_runs(
 }
 
 pub fn consume_subagent_result_file(events_dir: &Path, parent_tid: &str, run_id: &str) {
-    if let Some(name) = subagent_result_file_name(parent_tid, run_id) {
-        let _ = std::fs::remove_file(events_dir.join(name));
-    }
+    clear_subagent_pre_spawn_artifacts(events_dir, parent_tid, run_id);
     for marker in [
-        subagent_inbox_file_name(parent_tid, run_id),
-        subagent_outbox_file_name(parent_tid, run_id),
         subagent_decision_file_name(parent_tid, run_id),
-        subagent_live_file_name(parent_tid, run_id),
-        subagent_cancel_file_name(parent_tid, run_id),
-        subagent_settling_file_name(parent_tid, run_id),
         subagent_commit_lock_name(parent_tid, run_id),
     ] {
         remove_subagent_marker(events_dir, marker.as_deref());

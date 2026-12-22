@@ -108,6 +108,15 @@ pub struct SubagentDecisionFile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SubagentCancelFile {
+    pub version: u32,
+    pub run_id: String,
+    #[serde(default)]
+    pub created_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubagentClaimSet {
     pub run_id: String,
     pub paths: Vec<String>,
@@ -597,6 +606,84 @@ pub fn remove_subagent_marker(events_dir: &Path, name: Option<&str>) {
     }
 }
 
+/// Remove leftover per-run state files (`result`, `inbox`, `outbox`, `live`, `cancel`,
+/// `settling`) for `(parent_tid, run_id)` before publishing a brand-new `SubagentTaskFile`.
+/// Intentionally preserves `commit_lock` (for `flock` mutual exclusion) and `decision`
+/// (which is superseded atomically via `SubagentDecisionRead::Stale`).
+pub fn clear_subagent_pre_spawn_artifacts(events_dir: &Path, parent_tid: &str, run_id: &str) {
+    for marker in [
+        subagent_result_file_name(parent_tid, run_id),
+        subagent_inbox_file_name(parent_tid, run_id),
+        subagent_outbox_file_name(parent_tid, run_id),
+        subagent_live_file_name(parent_tid, run_id),
+        subagent_cancel_file_name(parent_tid, run_id),
+        subagent_settling_file_name(parent_tid, run_id),
+    ] {
+        remove_subagent_marker(events_dir, marker.as_deref());
+    }
+}
+
+/// Write a run-scoped cancel marker tagged with `created_at` so stale cancellations from
+/// an earlier session/run reusing the same `(parent_tid, run_id)` cannot poison a newer spawn.
+pub fn write_subagent_cancel_marker(
+    events_dir: &Path,
+    parent_tid: &str,
+    run_id: &str,
+    created_at: u64,
+) -> bool {
+    let Some(name) = subagent_cancel_file_name(parent_tid, run_id) else {
+        return false;
+    };
+    let payload = SubagentCancelFile {
+        version: 1,
+        run_id: run_id.to_string(),
+        created_at: Some(created_at),
+    };
+    let Ok(body) = serde_json::to_string(&payload) else {
+        return false;
+    };
+    atomic_write_json_0600(events_dir, &name, &body).is_ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentCancelRead {
+    Missing,
+    Stale,
+    Cancelled,
+}
+
+/// Inspect the cancel marker for `(parent_tid, run_id)` against `expected_created_at`.
+/// Empty legacy markers and unreadable/malformed non-empty markers fail closed as `Cancelled`;
+/// valid markers tagged with a different `created_at` report `Stale`.
+pub fn read_subagent_cancel_marker(
+    events_dir: &Path,
+    parent_tid: &str,
+    run_id: &str,
+    expected_created_at: u64,
+) -> SubagentCancelRead {
+    let Some(name) = subagent_cancel_file_name(parent_tid, run_id) else {
+        return SubagentCancelRead::Missing;
+    };
+    let raw = match read_bounded_file(&events_dir.join(name), MAX_SUBAGENT_FILE_BYTES) {
+        BoundedRead::Missing => return SubagentCancelRead::Missing,
+        BoundedRead::Invalid(_) => return SubagentCancelRead::Cancelled,
+        BoundedRead::Ok(s) => s,
+    };
+    if raw.trim().is_empty() {
+        return SubagentCancelRead::Cancelled;
+    }
+    let Ok(cancel) = serde_json::from_str::<SubagentCancelFile>(&raw) else {
+        return SubagentCancelRead::Cancelled;
+    };
+    if cancel.version != 1 || cancel.run_id != run_id {
+        return SubagentCancelRead::Cancelled;
+    }
+    match cancel.created_at {
+        Some(got) if got != expected_created_at => SubagentCancelRead::Stale,
+        _ => SubagentCancelRead::Cancelled,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubagentDecisionRead {
     Missing,
@@ -628,7 +715,6 @@ pub fn read_subagent_decision_file(
     }
     if let (Some(exp), Some(got)) = (expected_created_at, dec.created_at)
         && got != exp
-        && dec.admitted
     {
         return SubagentDecisionRead::Stale;
     }
@@ -794,13 +880,16 @@ pub fn commit_subagent_admission(
         SubagentDecisionRead::Missing => {}
     }
 
+    let cancel_state = read_subagent_cancel_marker(events_dir, parent_tid, run_id, created_at);
+    if cancel_state == SubagentCancelRead::Stale {
+        remove_subagent_marker(
+            events_dir,
+            subagent_cancel_file_name(parent_tid, run_id).as_deref(),
+        );
+    }
+
     let final_err = match proposal {
-        Ok(())
-            if subagent_marker_exists(
-                events_dir,
-                subagent_cancel_file_name(parent_tid, run_id).as_deref(),
-            ) =>
-        {
+        Ok(()) if cancel_state == SubagentCancelRead::Cancelled => {
             Some("subagent cancelled before admission".to_string())
         }
         Ok(()) => None,
@@ -1018,6 +1107,56 @@ mod tests {
 
             let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_cancel_and_stale_rejection_do_not_poison_new_subagent_run() {
+        let dir =
+            std::env::temp_dir().join(format!("selt-wire-stale-cancel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Previous bg-1 (created_at=1000) left both a cancel marker and a rejected decision.
+        assert!(write_subagent_cancel_marker(&dir, "term-1", "bg-1", 1000));
+        assert_eq!(
+            commit_subagent_admission(&dir, "term-1", "bg-1", 1000, Ok(())),
+            Err("subagent cancelled before admission".to_string())
+        );
+
+        // Stale rejection for created_at=1000 must read as Stale for a fresh bg-1 (created_at=2000).
+        assert_eq!(
+            read_subagent_decision_file(&dir, "term-1", "bg-1", Some(2000)),
+            SubagentDecisionRead::Stale
+        );
+        assert_eq!(
+            read_subagent_cancel_marker(&dir, "term-1", "bg-1", 2000),
+            SubagentCancelRead::Stale
+        );
+
+        // Fresh bg-1 (created_at=2000) clears both stale artifacts and admits cleanly.
+        assert_eq!(
+            commit_subagent_admission(&dir, "term-1", "bg-1", 2000, Ok(())),
+            Ok(())
+        );
+        assert_eq!(
+            read_subagent_decision_file(&dir, "term-1", "bg-1", Some(2000)),
+            SubagentDecisionRead::Admitted
+        );
+        assert!(
+            !subagent_marker_exists(&dir, subagent_cancel_file_name("term-1", "bg-1").as_deref()),
+            "stale cancel marker should be cleaned up on fresh admission"
+        );
+
+        // Legacy empty .cancel marker still fails closed when no created_at tag is present.
+        assert!(write_subagent_marker(
+            &dir,
+            subagent_cancel_file_name("term-1", "bg-2").as_deref()
+        ));
+        assert_eq!(
+            commit_subagent_admission(&dir, "term-1", "bg-2", 3000, Ok(())),
+            Err("subagent cancelled before admission".to_string())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

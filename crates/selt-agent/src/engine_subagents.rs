@@ -22,11 +22,11 @@ use crate::subagents::protocol::{
 };
 use crate::subagents::{
     SubagentDecisionRead, SubagentOutcome, SubagentParent, SubagentRegistry, SubagentRunState,
-    SubagentSpawnRequest, SubagentTaskFile, consume_subagent_result_file, format_subagent_brief,
-    permission_mode_str, protocol_str, read_subagent_decision_file, read_subagent_result_file,
-    reconcile_subagent_runs, subagent_cancel_file_name, subagent_live_file_name,
-    subagent_marker_exists, subagent_settling_file_name, write_subagent_marker,
-    write_subagent_task_file,
+    SubagentSpawnRequest, SubagentTaskFile, clear_subagent_pre_spawn_artifacts,
+    consume_subagent_result_file, format_subagent_brief, permission_mode_str, protocol_str,
+    read_subagent_decision_file, read_subagent_result_file, reconcile_subagent_runs,
+    subagent_live_file_name, subagent_marker_exists, subagent_settling_file_name,
+    write_subagent_cancel_marker, write_subagent_task_file,
 };
 use crate::tool_dispatch::decode_tool_call_arguments;
 use crate::tools::ToolExecResult;
@@ -258,6 +258,10 @@ pub(crate) fn execute_spawn_subagent_batch(
             user_requested: run.user_requested,
             created_at: run.created_at,
         };
+        // Clear any leftover per-run artifacts (`cancel`, `result`, `inbox`, `outbox`, `live`,
+        // `settling`) for this `(tid, run_id)` before publishing the new task so an earlier
+        // session in the same terminal tab cannot poison admission or settle with stale output.
+        clear_subagent_pre_spawn_artifacts(events_dir, tid, &run.id);
         let task_name = match write_subagent_task_file(events_dir, &task_file) {
             Ok(n) => n,
             Err(e) => {
@@ -316,10 +320,7 @@ pub(crate) fn execute_spawn_subagent_batch(
         } else {
             "timed out waiting for subagent admission"
         };
-        let _ = write_subagent_marker(
-            events_dir,
-            subagent_cancel_file_name(tid, &run.id).as_deref(),
-        );
+        let _ = write_subagent_cancel_marker(events_dir, tid, &run.id, run.created_at);
         config.sidecar.emit_subagent_cancel(&run.id);
         let _ = registry.settle_run(&run.id, err, SubagentOutcome::Failed, Some(err));
         registry.mark_result_delivered(&run.id);
@@ -549,13 +550,13 @@ pub(crate) fn wait_and_fan_in_subagents(
     }
 
     if config.cancel.load(Ordering::Relaxed) {
-        let remaining: Vec<String> = registry
+        let remaining: Vec<(String, u64)> = registry
             .active_runs()
             .into_iter()
-            .map(|r| r.id.clone())
+            .map(|r| (r.id.clone(), r.created_at))
             .collect();
-        for run_id in remaining {
-            let _ = write_subagent_marker(dir, subagent_cancel_file_name(tid, &run_id).as_deref());
+        for (run_id, created_at) in remaining {
+            let _ = write_subagent_cancel_marker(dir, tid, &run_id, created_at);
             config.sidecar.emit_subagent_cancel(&run_id);
             let _ = registry.settle_run(
                 &run_id,
@@ -573,13 +574,13 @@ pub(crate) fn wait_and_fan_in_subagents(
 
     let mut timed_out_ids = BTreeSet::new();
     if !registry.active_runs().is_empty() && steering.is_empty() {
-        let remaining: Vec<String> = registry
+        let remaining: Vec<(String, u64)> = registry
             .active_runs()
             .into_iter()
-            .map(|r| r.id.clone())
+            .map(|r| (r.id.clone(), r.created_at))
             .collect();
-        for run_id in remaining {
-            let _ = write_subagent_marker(dir, subagent_cancel_file_name(tid, &run_id).as_deref());
+        for (run_id, created_at) in remaining {
+            let _ = write_subagent_cancel_marker(dir, tid, &run_id, created_at);
             config.sidecar.emit_subagent_cancel(&run_id);
             let err_msg = match last_progress.get(&run_id) {
                 Some(last_note) => {
@@ -774,7 +775,9 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
-    use selt_shared::subagent_wire::{SubagentDecisionFile, subagent_decision_file_name};
+    use selt_shared::subagent_wire::{
+        SubagentDecisionFile, subagent_cancel_file_name, subagent_decision_file_name,
+    };
 
     use crate::catalog::CatalogRouteHints;
     use crate::engine::SubagentRuntimeConfig;
@@ -971,6 +974,82 @@ mod tests {
             assert!(
                 to_events.join(&cancel_marker).exists(),
                 "wait_and_fan_in_subagents must not delete the live .cancel marker"
+            );
+
+            // 5) Fresh session reusing `bg-1` in the same terminal tab clears stale `.cancel`,
+            //    `result`, and `inbox` artifacts from the earlier run and admits cleanly.
+            let stale_dec = SubagentDecisionFile {
+                version: 1,
+                run_id: "bg-1".to_string(),
+                admitted: false,
+                error: Some("subagent cancelled before admission".to_string()),
+                created_at: Some(1),
+            };
+            std::fs::write(
+                to_events.join(subagent_decision_file_name(tid, "bg-1").unwrap()),
+                serde_json::to_string(&stale_dec).unwrap(),
+            )
+            .unwrap();
+            let stale_result = crate::subagents::subagent_result_file_name(tid, "bg-1").unwrap();
+            std::fs::write(
+                to_events.join(&stale_result),
+                r#"{"version":1,"runId":"bg-1","outcome":"settled","result":"stale"}"#,
+            )
+            .unwrap();
+            let stale_inbox = crate::subagents::subagent_inbox_file_name(tid, "bg-1").unwrap();
+            std::fs::write(
+                to_events.join(&stale_inbox),
+                "{\"seq\":1,\"text\":\"old\"}\n",
+            )
+            .unwrap();
+            let ev_bg = to_events.clone();
+            let tid_bg = tid.to_string();
+            let host = std::thread::spawn(move || {
+                let task_name = crate::subagents::subagent_task_file_name(&tid_bg, "bg-1").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if let Ok(task) =
+                        crate::subagents::read_subagent_task_file(&ev_bg.join(&task_name))
+                        && task.task == "fresh retry task"
+                    {
+                        let _ = selt_shared::subagent_wire::commit_subagent_admission(
+                            &ev_bg,
+                            &tid_bg,
+                            "bg-1",
+                            task.created_at,
+                            Ok(()),
+                        );
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let fresh_cfg = test_config(
+                &root,
+                to_events.clone(),
+                tid,
+                Arc::new(AtomicBool::new(false)),
+                Some(2_000),
+                Some(50),
+            );
+            let mut fresh_reg = SubagentRegistry::new();
+            let fresh_batch = vec![(0usize, json!({ "task": "fresh retry task" }))];
+            let fresh_res =
+                execute_spawn_subagent_batch(&fresh_cfg, &mut fresh_reg, &fresh_batch, None);
+            host.join().unwrap();
+            assert_eq!(fresh_res.len(), 1);
+            assert!(
+                !fresh_res[0].1.is_error,
+                "fresh bg-1 after stale cancel/rejection must be admitted, got: {}",
+                fresh_res[0].1.content
+            );
+            assert!(
+                !to_events.join(&stale_result).exists(),
+                "stale result file from prior session must be cleared before fresh spawn"
+            );
+            assert!(
+                !to_events.join(&stale_inbox).exists(),
+                "stale inbox file from prior session must be cleared before fresh spawn"
             );
         }
 
