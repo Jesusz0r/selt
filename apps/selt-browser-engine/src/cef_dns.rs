@@ -233,7 +233,7 @@ impl Drop for IoCallback {
 
 wrap_task! {
     struct ResumeCallbackTask {
-        callback: Mutex<IoCallback>,
+        callback: Arc<Mutex<IoCallback>>,
         verdict: Result<(), String>,
         deny_ctx: Option<DnsDenyContext>,
     }
@@ -327,7 +327,7 @@ fn dns_worker_tx() -> Option<SyncSender<DnsJob>> {
                         break;
                     }
                     let mut task = ResumeCallbackTask::new(
-                        Mutex::new(IoCallback(Some(callback))),
+                        Arc::new(Mutex::new(IoCallback(Some(callback)))),
                         verdict,
                         job.deny_ctx,
                     );
