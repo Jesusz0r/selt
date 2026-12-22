@@ -101,25 +101,23 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
-      - name: Check CEF runtime cache on main
-        id: cef-cache-check
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Restore CEF runtime cache
+        id: cef-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          lookup-only: true
           path: |
             ~/.local/share/cef
             ~/.cargo/bin/export-cef-dir
           key: cef-158.1.1-158.0.7-macos-15-${{ runner.arch }}
-      - name: Seed CEF runtime cache on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache-check.outputs.cache-hit != 'true'
+      - name: Seed CEF runtime cache
+        if: steps.cef-cache.outputs.cache-hit != 'true'
         run: |
           if [ ! -x "$HOME/.cargo/bin/export-cef-dir" ]; then
             cargo install export-cef-dir --version 158.1.1 --locked
           fi
           export-cef-dir --force "$HOME/.local/share/cef"
       - name: Save CEF runtime cache on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache-check.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -145,3 +143,7 @@ jobs:
           test -s /tmp/selt-ci.png
           test -s /tmp/selt-ci.json
           rm -f /tmp/selt-ci.png /tmp/selt-ci.json
+      - name: macOS CEF browser-engine smoke check
+        run: |
+          CEF_PATH="$HOME/.local/share/cef" bash scripts/bundle-browser-engine.sh debug --copy-framework
+          python3 scripts/verify-macos-cef-no-clone.py target/debug/SeltBrowserEngine.app/Contents/MacOS/selt-browser-engine

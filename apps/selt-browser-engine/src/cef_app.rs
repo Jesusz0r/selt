@@ -228,9 +228,13 @@ wrap_app! {
                     Some(&cef::CefString::from("media-cache-size")),
                     Some(&cef::CefString::from("4194304")),
                 );
+                // Chromium's 2-arg `BASE_FEATURE(kMacAppCodeSignClone, ...)` registers the
+                // runtime feature name as `"MacAppCodeSignClone"` (without the leading `k`).
+                // Disabling it stops `CodeSignCloneManager` from APFS-cloning
+                // `SeltBrowserEngine.app` into `/private/var/folders/.../X/com.selt.browser-engine.code_sign_clone/`.
                 #[cfg(target_os = "macos")]
                 const DISABLED_FEATURES: &str =
-                    "HistoryManipulationIntervention,kMacAppCodeSignClone";
+                    "HistoryManipulationIntervention,MacAppCodeSignClone";
                 #[cfg(not(target_os = "macos"))]
                 const DISABLED_FEATURES: &str = "HistoryManipulationIntervention";
                 cmd.append_switch_with_value(
