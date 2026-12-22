@@ -370,6 +370,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             if let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone()) {
                 s.terminals.activity.clear_failure(&tid);
             }
+            s.reset_external_hops_on_terminal_enter(ev);
             s.terminals.send_key(ev)
         }),
         on_paste: Rc::new(|s, txt, _| {

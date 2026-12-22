@@ -702,6 +702,7 @@ fn route_direct_terminal_key(
     let (sent, viewport_key) = if is_shell {
         (state.shells.send_key(event), "shell-terminal-viewport")
     } else {
+        state.reset_external_hops_on_terminal_enter(event);
         (state.terminals.send_key(event), "terminal-viewport")
     };
     if sent {
@@ -894,6 +895,11 @@ fn main() {
     }
     if !std::env::args().any(|a| a == "--snap" || a == "--scene") {
         selt_runtime::terminal::warm_login_shell_env();
+        if let Ok(exe) = std::env::current_exe() {
+            let data_dir = crate::app::default_data_dir();
+            let bin_dir = selt_runtime::cli_install::ensure_bundled_cli_bin_dir(&data_dir, &exe);
+            selt_runtime::terminal::set_bundled_cli_bin_dir(bin_dir);
+        }
     }
     let spec = AppSpec::<AppState> {
         min_size: Some((960.0, 600.0)),

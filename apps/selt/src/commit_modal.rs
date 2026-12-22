@@ -121,7 +121,7 @@ impl AppState {
         }
         if self.bg_wake.is_some() && self.terminals.tabs.is_empty() {
             let cwd = self.default_terminal_cwd();
-            let _ = self.terminals.spawn_shell(cwd);
+            self.spawn_default_shell(cwd);
         }
         if self
             .terminals

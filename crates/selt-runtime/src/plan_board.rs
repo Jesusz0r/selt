@@ -1659,12 +1659,40 @@ pub fn delete_board_note(
     Ok(idx.map(|i| notes.remove(i)))
 }
 
+pub const MAX_EXTERNAL_HANDOFF_BOARD_CONTEXT_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerContextStyle {
+    NativeTool,
+    CliCommands,
+}
+
 pub fn format_board_peers_context(
     sessions: &[BoardSessionEntry],
     notes: &[BoardNote],
     tasks: &[PlanTask],
     project_key: &str,
     exclude_terminal_id: Option<&str>,
+) -> Option<String> {
+    format_board_peers_context_with_style(
+        sessions,
+        notes,
+        tasks,
+        project_key,
+        exclude_terminal_id,
+        None,
+        PeerContextStyle::NativeTool,
+    )
+}
+
+pub fn format_board_peers_context_with_style(
+    sessions: &[BoardSessionEntry],
+    notes: &[BoardNote],
+    tasks: &[PlanTask],
+    project_key: &str,
+    exclude_terminal_id: Option<&str>,
+    parent_terminal_id: Option<&str>,
+    style: PeerContextStyle,
 ) -> Option<String> {
     const MAX_BRIEFING_NOTES: usize = 10;
     const MAX_BRIEFING_TASKS: usize = 10;
@@ -1678,7 +1706,7 @@ pub fn format_board_peers_context(
                     s.status,
                     BoardSessionStatus::Working | BoardSessionStatus::StandBy
                 )
-                && s.messageable
+                && (style == PeerContextStyle::CliCommands || s.messageable)
                 && Some(s.terminal_id.as_str()) != exclude_terminal_id
         })
         .collect();
@@ -1699,11 +1727,18 @@ pub fn format_board_peers_context(
         .take(MAX_BRIEFING_TASKS)
         .collect();
 
-    if active_siblings.is_empty() && recent_notes.is_empty() && open_tasks.is_empty() {
+    if style == PeerContextStyle::NativeTool
+        && active_siblings.is_empty()
+        && recent_notes.is_empty()
+        && open_tasks.is_empty()
+    {
         return None;
     }
 
-    let mut lines = vec!["### Plan Board active peers & shared contracts".to_string()];
+    let mut lines = Vec::new();
+    if !(active_siblings.is_empty() && recent_notes.is_empty() && open_tasks.is_empty()) {
+        lines.push("### Plan Board active peers & shared contracts".to_string());
+    }
 
     for peer in active_siblings {
         let mut meta = format!("terminal=`{}`", peer.terminal_id);
@@ -1741,6 +1776,9 @@ pub fn format_board_peers_context(
             } else {
                 line.push_str(" (stand-by)");
             }
+        }
+        if style == PeerContextStyle::CliCommands && !peer.messageable {
+            line.push_str(" (board-only)");
         }
         lines.push(line);
     }
@@ -1832,12 +1870,44 @@ pub fn format_board_peers_context(
         }
     }
 
-    lines.push(
-        "Use sessions(action=\"board_read\"|\"board_post\") to share contracts/notes or sessions(action=\"send\") to message a sibling."
-            .to_string(),
-    );
+    let footer = match style {
+        PeerContextStyle::NativeTool => {
+            "Use sessions(action=\"board_read\"|\"board_post\") to share contracts/notes or sessions(action=\"send\") to message a sibling.".to_string()
+        }
+        PeerContextStyle::CliCommands => {
+            let parent_hint = parent_terminal_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|ptid| format!(" Parent session: `{ptid}`."))
+                .unwrap_or_default();
+            format!(
+                "Selt Plan Board & peers:{parent_hint} Run `selt board read`, `selt board post --topic <t> \"<msg>\"`, `selt sessions list`, or `selt sessions send --terminal <id> \"<msg>\"`."
+            )
+        }
+    };
 
-    Some(lines.join("\n"))
+    if style == PeerContextStyle::NativeTool {
+        lines.push(footer);
+        return Some(lines.join("\n"));
+    }
+
+    if lines.is_empty() {
+        return Some(footer);
+    }
+    let sep = "\n";
+    let body = lines.join("\n");
+    let budget = MAX_EXTERNAL_HANDOFF_BOARD_CONTEXT_BYTES.saturating_sub(footer.len() + sep.len());
+    if body.len() <= budget {
+        return Some(format!("{body}{sep}{footer}"));
+    }
+    let suffix = "\n…(truncated)";
+    let max_body = budget.saturating_sub(suffix.len());
+    let mut cut = max_body.min(body.len());
+    while cut > 0 && !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let trimmed = body[..cut].trim_end();
+    Some(format!("{trimmed}{suffix}{sep}{footer}"))
 }
 
 const MAX_BOARD_NOTES_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -2377,6 +2447,73 @@ mod tests {
         assert!(ctx.contains("- **[general]** (Backend worker): msg 2"));
         assert!(ctx.contains(&format!("{}…", "b".repeat(300))));
         assert!(ctx.contains("sessions(action=\"board_read\"|\"board_post\")"));
+    }
+
+    #[test]
+    fn format_board_peers_context_cli_commands_handles_empty_board_only_and_cap() {
+        let empty = format_board_peers_context_with_style(
+            &[],
+            &[],
+            &[],
+            "p1",
+            None,
+            Some("term-parent"),
+            PeerContextStyle::CliCommands,
+        )
+        .expect("CliCommands always emits footer even on empty board");
+        assert!(empty.contains("Parent session: `term-parent`."));
+        assert!(empty.contains("selt board read"));
+        assert!(empty.contains("selt sessions send --terminal <id>"));
+
+        let sessions = vec![BoardSessionEntry {
+            terminal_id: "term-ext".to_string(),
+            project_key: "p1".to_string(),
+            session_id: Some("ext-1".to_string()),
+            title: "Codex".to_string(),
+            parent_terminal_id: None,
+            task_text: Some("Inspect logs".to_string()),
+            paths: vec![],
+            status: BoardSessionStatus::Working,
+            messageable: false,
+            waiting_on_tasks: Vec::new(),
+        }];
+        let with_ext = format_board_peers_context_with_style(
+            &sessions,
+            &[],
+            &[],
+            "p1",
+            None,
+            None,
+            PeerContextStyle::CliCommands,
+        )
+        .unwrap();
+        assert!(with_ext.contains("**Codex**"));
+        assert!(with_ext.contains("(board-only)"));
+
+        // Enforce 8 KiB cap cleanly without splitting multibyte UTF-8 characters.
+        let mut big_notes = Vec::new();
+        for i in 0..10 {
+            big_notes.push(sample_note(
+                &format!("big-{i}"),
+                "p1",
+                &format!("topic-🚀-{i}-{}", "é".repeat(450)),
+                &"ñ".repeat(400),
+                i as u64,
+            ));
+        }
+        let capped = format_board_peers_context_with_style(
+            &sessions,
+            &big_notes,
+            &[],
+            "p1",
+            None,
+            Some("term-parent"),
+            PeerContextStyle::CliCommands,
+        )
+        .unwrap();
+        assert!(capped.len() <= MAX_EXTERNAL_HANDOFF_BOARD_CONTEXT_BYTES);
+        assert!(capped.contains("selt board read"));
+        assert!(capped.contains("Parent session: `term-parent`."));
     }
 
     #[test]

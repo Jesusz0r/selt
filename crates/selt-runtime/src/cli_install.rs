@@ -70,6 +70,26 @@ pub fn uninstall_cli_symlink(target: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Keeps a refreshed `<data_dir>/bin/selt` symlink pointing at `current_exe`
+/// so child PTYs can invoke `selt board` / `selt sessions` even when launched
+/// from Finder/Dock with a minimal system `PATH`.
+pub fn ensure_bundled_cli_bin_dir(data_dir: &Path, current_exe: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let bin_dir = data_dir.join("bin");
+        let target = bin_dir.join("selt");
+        if !is_cli_installed(&target, current_exe) {
+            install_cli_symlink(current_exe, &target).ok()?;
+        }
+        Some(bin_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, current_exe);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +125,27 @@ mod tests {
         fs::write(&target, "other binary").unwrap();
         assert!(install_cli_symlink(&bin, &target).is_err());
         assert!(uninstall_cli_symlink(&target).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_bundled_cli_bin_dir_creates_and_refreshes_symlink() {
+        let root = temp_root("bundled");
+        let bin_v1 = root.join("selt-v1");
+        let bin_v2 = root.join("selt-v2");
+        fs::write(&bin_v1, "#!/bin/sh\n").unwrap();
+        fs::write(&bin_v2, "#!/bin/sh\n").unwrap();
+
+        let dir1 = ensure_bundled_cli_bin_dir(&root, &bin_v1).unwrap();
+        assert_eq!(dir1, root.join("bin"));
+        assert!(is_cli_installed(&dir1.join("selt"), &bin_v1));
+
+        // Idempotent refresh when executable moves/updates.
+        let dir2 = ensure_bundled_cli_bin_dir(&root, &bin_v2).unwrap();
+        assert_eq!(dir2, dir1);
+        assert!(is_cli_installed(&dir2.join("selt"), &bin_v2));
 
         let _ = fs::remove_dir_all(&root);
     }

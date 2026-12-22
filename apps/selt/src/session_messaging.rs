@@ -92,6 +92,18 @@ impl AppState {
             })
     }
 
+    pub(crate) fn reset_external_hops_on_terminal_enter(&mut self, ev: &rune::KeyEvent) {
+        if ev.key == rune::Key::Enter
+            && !ev.mods.ctrl
+            && !ev.mods.alt
+            && !ev.mods.cmd
+            && !ev.mods.logo
+            && let Some(tid) = self.terminals.active_tab().map(|t| t.id.as_str())
+        {
+            self.plan_board_ui.external_no_progress_hops.remove(tid);
+        }
+    }
+
     pub(crate) fn handle_cli_session_send(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
         let message = cmd
@@ -118,7 +130,7 @@ impl AppState {
             return;
         }
 
-        let hop: u8 = match cmd.get("hop") {
+        let mut hop: u8 = match cmd.get("hop") {
             None => 1,
             Some(v) => match v.as_u64() {
                 Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS)).contains(&n) => n as u8,
@@ -157,7 +169,8 @@ impl AppState {
 
         let source_tid = non_empty_trimmed(
             cmd.get("sourceTerminalId")
-                .or_else(|| cmd.get("source_terminal_id")),
+                .or_else(|| cmd.get("source_terminal_id"))
+                .or_else(|| cmd.get("terminalId")),
         )
         .map(ToString::to_string);
         let source_sid = non_empty_trimmed(
@@ -171,22 +184,46 @@ impl AppState {
 
         let source_tab_info = source_tid.as_deref().and_then(|stid| {
             self.terminals.tabs.iter().find(|t| t.id == stid).map(|t| {
+                let sid = match &t.kind {
+                    TerminalTabKind::Agent { session_id, .. }
+                    | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+                    TerminalTabKind::Shell { .. } => None,
+                };
+                let is_external = matches!(t.kind, TerminalTabKind::ExternalCli { .. });
                 (
                     t.project_key.clone(),
                     t.title.clone(),
                     t.exited_code.is_none() && matches!(t.kind, TerminalTabKind::Agent { .. }),
+                    sid,
+                    is_external,
                 )
             })
         });
+        if source_tid.is_some() && source_tab_info.is_none() && explicit_project.is_none() {
+            let _ = pending
+                .reply_tx
+                .send(CliControlResponse::err("Source terminal not found"));
+            return;
+        }
         let source_project = source_tab_info
             .as_ref()
-            .map(|(pk, _, _)| pk.clone())
+            .map(|(pk, _, _, _, _)| pk.clone())
             .or(explicit_project)
             .unwrap_or_else(|| self.active_project_key());
-        let source_title = source_tab_info.as_ref().map(|(_, title, _)| title.clone());
+        let source_title = source_tab_info
+            .as_ref()
+            .map(|(_, title, _, _, _)| title.clone());
         let source_can_receive_done = source_tab_info
             .as_ref()
-            .is_some_and(|(_, _, can_recv)| *can_recv);
+            .is_some_and(|(_, _, can_recv, _, _)| *can_recv);
+        let source_sid = source_sid.or_else(|| {
+            source_tab_info
+                .as_ref()
+                .and_then(|(_, _, _, sid, _)| sid.clone())
+        });
+        let source_is_external = source_tab_info
+            .as_ref()
+            .is_some_and(|(_, _, _, _, is_ext)| *is_ext);
 
         if self.is_collab_paused(&source_project) {
             let _ = pending.reply_tx.send(CliControlResponse::err(
@@ -206,6 +243,9 @@ impl AppState {
                 return matches!(
                     &t.kind,
                     TerminalTabKind::Agent {
+                        session_id: Some(s),
+                        ..
+                    } | TerminalTabKind::ExternalCli {
                         session_id: Some(s),
                         ..
                     } if s == sid
@@ -245,6 +285,12 @@ impl AppState {
                 let _ = pending
                     .reply_tx
                     .send(CliControlResponse::err("Target session has already exited"));
+                return;
+            }
+            if matches!(target.kind, TerminalTabKind::ExternalCli { .. }) {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Target terminal is an external CLI session (outbound-only; coordinate via Plan Board notes)",
+                ));
                 return;
             }
             if !matches!(target.kind, TerminalTabKind::Agent { .. }) {
@@ -299,6 +345,26 @@ impl AppState {
                 })),
             ));
             return;
+        }
+
+        if source_is_external && let Some(ref stid) = source_tid {
+            let current = self
+                .plan_board_ui
+                .external_no_progress_hops
+                .get(stid)
+                .copied()
+                .unwrap_or(0);
+            let next_hop = current.saturating_add(1);
+            if next_hop > MAX_NO_PROGRESS_HOPS {
+                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                    "External CLI message hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); edit a file or wait for user input before sending more messages"
+                )));
+                return;
+            }
+            hop = hop.max(next_hop);
+            self.plan_board_ui
+                .external_no_progress_hops
+                .insert(stid.clone(), hop);
         }
 
         let (arm_parent, disarm_parent_tid, rollback_waiter_tid) = if notify_on_done
@@ -964,7 +1030,11 @@ impl AppState {
 
     pub(crate) fn handle_cli_session_list_live(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
-        let source_tid = non_empty_trimmed(cmd.get("terminalId"));
+        let source_tid = non_empty_trimmed(
+            cmd.get("terminalId")
+                .or_else(|| cmd.get("sourceTerminalId"))
+                .or_else(|| cmd.get("source_terminal_id")),
+        );
         let explicit_project =
             non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
                 .map(canonicalize_project_key);
@@ -985,13 +1055,18 @@ impl AppState {
             .iter()
             .filter(|t| t.project_key == source_project)
             .map(|tab| {
-                let (kind, session_id) = match &tab.kind {
-                    TerminalTabKind::Agent { session_id, .. } => ("agent", session_id.clone()),
-                    TerminalTabKind::ExternalCli { session_id, .. } => {
-                        ("external_cli", session_id.clone())
+                let (kind, session_id, cli_id) = match &tab.kind {
+                    TerminalTabKind::Agent { session_id, .. } => {
+                        ("agent", session_id.clone(), None)
                     }
-                    TerminalTabKind::Shell { .. } => ("shell", None),
+                    TerminalTabKind::ExternalCli { id, session_id, .. } => {
+                        ("external_cli", session_id.clone(), Some(id.as_str()))
+                    }
+                    TerminalTabKind::Shell { .. } => ("shell", None, None),
                 };
+                let messageable =
+                    tab.exited_code.is_none() && matches!(tab.kind, TerminalTabKind::Agent { .. });
+                let is_self = source_tid == Some(tab.id.as_str());
                 let busy = self.is_terminal_busy(&tab.id);
                 let parent_terminal_id = tab.handoff_parent.as_ref().map(|p| p.terminal_id.clone());
                 json!({
@@ -999,6 +1074,9 @@ impl AppState {
                     "sessionId": session_id,
                     "title": tab.title,
                     "kind": kind,
+                    "cli": cli_id,
+                    "messageable": messageable,
+                    "isSelf": is_self,
                     "busy": busy,
                     "exited": tab.exited_code.is_some(),
                     "parentTerminalId": parent_terminal_id,
@@ -1090,6 +1168,18 @@ impl AppState {
         let (stored, changed) =
             upsert_board_note(&mut self.plan_board_ui.board_notes, note, expected_revision)?;
         if changed {
+            if is_human_post {
+                let project_tids: Vec<String> = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .filter(|t| t.project_key == project_key)
+                    .map(|t| t.id.clone())
+                    .collect();
+                for tid in project_tids {
+                    self.plan_board_ui.external_no_progress_hops.remove(&tid);
+                }
+            }
             self.persist_board_notes_for_project(project_key);
         }
         let has_explicit_targets = notify_terminals.is_some_and(|list| !list.is_empty());
@@ -1351,7 +1441,7 @@ impl AppState {
             .get("broadcast")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let hop: u8 = match cmd.get("hop") {
+        let mut hop: u8 = match cmd.get("hop") {
             None => 1,
             Some(v) => match v.as_u64() {
                 Some(n) if !broadcast && n <= u64::from(u8::MAX) => n as u8,
@@ -1390,11 +1480,15 @@ impl AppState {
             non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
                 .map(canonicalize_project_key);
         let source_tab_info = source_tid.as_deref().and_then(|stid| {
-            self.terminals
-                .tabs
-                .iter()
-                .find(|t| t.id == stid)
-                .map(|t| (t.project_key.clone(), t.title.clone()))
+            self.terminals.tabs.iter().find(|t| t.id == stid).map(|t| {
+                let sid = match &t.kind {
+                    TerminalTabKind::Agent { session_id, .. }
+                    | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+                    TerminalTabKind::Shell { .. } => None,
+                };
+                let is_external = matches!(t.kind, TerminalTabKind::ExternalCli { .. });
+                (t.project_key.clone(), t.title.clone(), sid, is_external)
+            })
         });
         if source_tid.is_some() && source_tab_info.is_none() && explicit_project.is_none() {
             let _ = pending
@@ -1404,10 +1498,20 @@ impl AppState {
         }
         let source_project = source_tab_info
             .as_ref()
-            .map(|(pk, _)| pk.clone())
+            .map(|(pk, _, _, _)| pk.clone())
             .or(explicit_project)
             .unwrap_or_else(|| self.active_project_key());
-        let source_title = source_tab_info.as_ref().map(|(_, title)| title.clone());
+        let source_title = source_tab_info
+            .as_ref()
+            .map(|(_, title, _, _)| title.clone());
+        let source_sid = source_sid.or_else(|| {
+            source_tab_info
+                .as_ref()
+                .and_then(|(_, _, sid, _)| sid.clone())
+        });
+        let source_is_external = source_tab_info
+            .as_ref()
+            .is_some_and(|(_, _, _, is_ext)| *is_ext);
         let notify_terminals: Option<Vec<String>> = cmd
             .get("notifyTerminals")
             .or_else(|| cmd.get("notify_terminals"))
@@ -1420,6 +1524,26 @@ impl AppState {
                     .map(ToString::to_string)
                     .collect()
             });
+        let has_explicit_targets = notify_terminals.as_ref().is_some_and(|l| !l.is_empty());
+        if source_is_external
+            && (broadcast || has_explicit_targets)
+            && let Some(ref stid) = source_tid
+        {
+            let current = self
+                .plan_board_ui
+                .external_no_progress_hops
+                .get(stid)
+                .copied()
+                .unwrap_or(0);
+            let next_hop = current.saturating_add(1);
+            if next_hop > MAX_NO_PROGRESS_HOPS {
+                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                    "External CLI broadcast hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); edit a file, wait for user input, or pass --no-broadcast"
+                )));
+                return;
+            }
+            hop = hop.max(next_hop);
+        }
 
         match self.post_plan_board_note_for_project_with_targets(
             &source_project,
@@ -1436,6 +1560,14 @@ impl AppState {
             notify_terminals.as_deref(),
         ) {
             Ok((stored, notified, broadcast_suppressed)) => {
+                if source_is_external
+                    && (broadcast || has_explicit_targets)
+                    && let Some(ref stid) = source_tid
+                {
+                    self.plan_board_ui
+                        .external_no_progress_hops
+                        .insert(stid.clone(), hop);
+                }
                 let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                     format!(
                         "Posted Plan Board note [{}] (v{})",

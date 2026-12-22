@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,16 @@ const AGENT_ENV_DENY_EXACT: &[&str] = &[
 const AGENT_ENV_DENY_PREFIX: &[&str] = &["PI_", "SELT_CORE_SESSION_", "DYLD_", "ELECTRON_"];
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+static BUNDLED_CLI_BIN_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Registers `<data_dir>/bin` to be appended to child PTY `PATH` so `selt`
+/// subcommands resolve even when Selt is launched with a minimal GUI `PATH`.
+pub fn set_bundled_cli_bin_dir(dir: Option<PathBuf>) {
+    if let Ok(mut guard) = BUNDLED_CLI_BIN_DIR.lock() {
+        *guard = dir;
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PtySpawnSpec {
@@ -270,6 +280,16 @@ fn finalize_sanitized_env(
         if !k.starts_with("PI_") {
             env.insert((*k).to_string(), (*v).to_string());
         }
+    }
+    if let Some(dir_str) = BUNDLED_CLI_BIN_DIR
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|p| p.to_str().map(ToString::to_string)))
+        .filter(|s| !s.is_empty())
+    {
+        let existing = env.get("PATH").map(String::as_str).unwrap_or("");
+        let merged = crate::shell_env::merge_paths(existing, &dir_str);
+        env.insert("PATH".to_string(), merged);
     }
     if env
         .get("TERM")

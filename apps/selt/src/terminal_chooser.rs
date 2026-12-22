@@ -712,7 +712,26 @@ pub(crate) fn spawn_external_cli_handoff(
             cli.binary()
         ));
     };
-    let args = external_cli_handoff_args(cli, prompt, model, effort);
+    let target_proj = project_key_override
+        .clone()
+        .unwrap_or_else(|| state.active_project_key());
+    state.ensure_board_notes_loaded_for_project(&target_proj);
+    let effective_sessions = state.effective_board_sessions_for_project(&target_proj);
+    let plan_tasks = state.load_plan_tasks_for_project(&target_proj);
+    let mut full_prompt = prompt.to_string();
+    if let Some(ctx) = selt_runtime::plan_board::format_board_peers_context_with_style(
+        &effective_sessions,
+        &state.plan_board_ui.board_notes,
+        &plan_tasks,
+        &target_proj,
+        None,
+        source_terminal_id.as_deref(),
+        selt_runtime::plan_board::PeerContextStyle::CliCommands,
+    ) {
+        full_prompt.push_str("\n\n");
+        full_prompt.push_str(&ctx);
+    }
+    let args = external_cli_handoff_args(cli, &full_prompt, model, effort);
     let default_title = title_override
         .filter(|t| !t.trim().is_empty())
         .map(ToString::to_string)
@@ -825,6 +844,16 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
     }
 
     let facts = hook_facts(cli, &payload);
+    if selt_runtime::external_cli::activity::is_external_file_mutating_tool_success(&payload) {
+        state
+            .plan_board_ui
+            .external_no_progress_hops
+            .remove(&msg.terminal_id);
+        state
+            .plan_board_ui
+            .recent_session_sends
+            .retain(|(src, _, _, _)| src != &msg.terminal_id);
+    }
     let events = hook_facts_to_sidecar_events(&msg.terminal_id, msg.generation, &facts);
     for ev in &events {
         state.terminals.activity.apply_sidecar_event(ev);

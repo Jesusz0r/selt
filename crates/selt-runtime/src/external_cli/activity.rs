@@ -284,6 +284,36 @@ fn tool_errored(map: &Map<String, Value>, force: bool) -> bool {
     }
 }
 
+/// Returns `true` when an external CLI hook reports a successful file-mutating
+/// tool call (inspecting `tool_name` before `tool_target` replaces it with `tool_use_id`).
+pub fn is_external_file_mutating_tool_success(payload: &Value) -> bool {
+    let Some(map) = payload.as_object() else {
+        return false;
+    };
+    if event_name(map) != Some("PostToolUse") || tool_errored(map, false) {
+        return false;
+    }
+    matches!(
+        tool_name(map).to_ascii_lowercase().as_str(),
+        "edit"
+            | "multiedit"
+            | "write"
+            | "notebookedit"
+            | "edit_file"
+            | "write_file"
+            | "apply_patch"
+            | "patch"
+            | "str_replace"
+            | "str_replace_editor"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_to_file"
+            | "create_file"
+            | "delete_file"
+            | "rename_file"
+    )
+}
+
 fn tool_end_facts(cli: ExternalCli, map: &Map<String, Value>, force_error: bool) -> Vec<HookFact> {
     let mut facts = vec![
         HookFact::ExternalTurn,
@@ -476,5 +506,42 @@ mod tests {
             vec![HookFact::ExternalTurn]
         );
         assert!(hook_facts(ExternalCli::Grok, &gem_pre).is_empty());
+    }
+
+    #[test]
+    fn detects_successful_external_file_mutating_tools_by_tool_name() {
+        let edit_ok = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PostToolUse","tool_name":"Edit","tool_use_id":"u1"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(is_external_file_mutating_tool_success(&edit_ok));
+
+        let edit_err = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"PostToolUse","tool_name":"write_file","tool_use_id":"u2","tool_response":{"is_error":true}}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!is_external_file_mutating_tool_success(&edit_err));
+
+        let read_ok = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PostToolUse","tool_name":"Read","tool_use_id":"u3"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!is_external_file_mutating_tool_success(&read_ok));
+
+        let pre_edit = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_use_id":"u4"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!is_external_file_mutating_tool_success(&pre_edit));
     }
 }

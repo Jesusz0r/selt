@@ -562,6 +562,7 @@ impl AppState {
         self.plan_board_ui
             .recent_session_sends
             .retain(|(src, dst, _, _)| src != tid && dst != tid);
+        self.plan_board_ui.external_no_progress_hops.remove(tid);
         self.plan_board_ui.terminal_tool_outcomes.remove(tid);
         self.plan_board_ui
             .subagent_host

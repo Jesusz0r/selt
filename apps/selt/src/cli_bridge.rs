@@ -22,8 +22,262 @@ use crate::app::AppState;
 use crate::bg_ops::PendingPreviewRpc;
 use crate::notifications::collect_attention_entries;
 
+fn prepare_cli_command_with_env(
+    mut command: Value,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(Value, bool), String> {
+    let cmd_type = command
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let get_non_empty = |key: &str| {
+        lookup(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let mut want_json = false;
+    match cmd_type.as_str() {
+        "plan_board_read" | "plan_board_post" | "session_list_live" | "session_send"
+        | "session_close" => {
+            let is_mutating = matches!(
+                cmd_type.as_str(),
+                "plan_board_post" | "session_send" | "session_close"
+            );
+            let project_key = get_non_empty("SELT_PROJECT_KEY");
+            let terminal_id = get_non_empty("SELT_TERMINAL_ID");
+            let worldline_candidate = get_non_empty("SELT_WORLDLINE_CANDIDATE");
+            if is_mutating {
+                if worldline_candidate.as_deref() == Some("1") {
+                    return Err(
+                        "Cannot mutate the Plan Board or sibling sessions from an isolated Worldline candidate terminal."
+                            .to_string(),
+                    );
+                }
+                if project_key.is_none() && terminal_id.is_none() {
+                    return Err(
+                        "Refusing unscoped mutating command: run from inside a Selt terminal (missing SELT_PROJECT_KEY and SELT_TERMINAL_ID)."
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(map) = command.as_object_mut() {
+                want_json = map
+                    .remove("json")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(pk) = project_key {
+                    map.entry("projectKey".to_string())
+                        .or_insert_with(|| Value::String(canonicalize_project_key(&pk)));
+                }
+                if let Some(tid) = terminal_id {
+                    map.entry("terminalId".to_string())
+                        .or_insert_with(|| Value::String(tid.clone()));
+                    map.entry("sourceTerminalId".to_string())
+                        .or_insert_with(|| Value::String(tid));
+                }
+            }
+        }
+        "preview" => {
+            if let Some(map) = command.as_object_mut() {
+                if let Some(project_key) = get_non_empty("SELT_PROJECT_KEY") {
+                    map.entry("projectId".to_string())
+                        .or_insert_with(|| Value::String(canonicalize_project_key(&project_key)));
+                }
+                if let Some(terminal_id) = get_non_empty("SELT_TERMINAL_ID") {
+                    map.entry("terminalId".to_string())
+                        .or_insert_with(|| Value::String(terminal_id));
+                }
+            }
+        }
+        "verify" => {
+            want_json = command
+                .get("json")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        }
+        _ => {}
+    }
+    Ok((command, want_json))
+}
+
+fn format_plan_board_read_text(data: &Value) -> String {
+    let mut lines = Vec::new();
+    let project_key = data
+        .get("projectKey")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let paused = data.get("paused").and_then(Value::as_bool).unwrap_or(false);
+    if paused {
+        lines.push(format!("Plan Board ({project_key}) [PAUSED]"));
+    } else {
+        lines.push(format!("Plan Board ({project_key})"));
+    }
+    if let Some(err) = data
+        .get("notesLoadError")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("WARNING: notes load error: {err}"));
+    }
+    if let Some(sessions) = data.get("sessions").and_then(Value::as_array)
+        && !sessions.is_empty()
+    {
+        lines.push("Sessions:".to_string());
+        for s in sessions {
+            let tid = s.get("terminalId").and_then(Value::as_str).unwrap_or("?");
+            let title = s.get("title").and_then(Value::as_str).unwrap_or("session");
+            let status = s.get("status").and_then(Value::as_str).unwrap_or("unknown");
+            let messageable = s
+                .get("messageable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut line = format!("- {tid} {title} [{status}]");
+            if !messageable {
+                line.push_str(" (board-only)");
+            }
+            if let Some(paths) = s.get("paths").and_then(Value::as_array)
+                && !paths.is_empty()
+            {
+                let joined: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
+                if !joined.is_empty() {
+                    line.push_str(&format!(" paths=[{}]", joined.join(", ")));
+                }
+            }
+            lines.push(line);
+        }
+    }
+    if let Some(tasks) = data.get("tasks").and_then(Value::as_array) {
+        let open: Vec<&Value> = tasks
+            .iter()
+            .filter(|t| t.get("state").and_then(Value::as_str) != Some("done"))
+            .collect();
+        if !open.is_empty() {
+            lines.push("Open tasks:".to_string());
+            for t in open {
+                let state = t.get("state").and_then(Value::as_str).unwrap_or("pending");
+                let text = t.get("text").and_then(Value::as_str).unwrap_or("");
+                let mut line = format!("- [{state}] {text}");
+                if let Some(id) = t
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    line.push_str(&format!(" [id:{id}]"));
+                }
+                lines.push(line);
+            }
+        }
+    }
+    if let Some(notes) = data.get("notes").and_then(Value::as_array)
+        && !notes.is_empty()
+    {
+        lines.push("Notes:".to_string());
+        for n in notes {
+            let topic = n.get("topic").and_then(Value::as_str).unwrap_or("general");
+            let rev = n.get("revision").and_then(Value::as_u64).unwrap_or(1);
+            let kind = n.get("kind").and_then(Value::as_str);
+            let author = n
+                .get("authorTitle")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| n.get("authorTerminalId").and_then(Value::as_str))
+                .unwrap_or("unknown");
+            let body = n.get("body").and_then(Value::as_str).unwrap_or("");
+            let meta = match kind {
+                Some(k) => format!("{k} v{rev}, {author}"),
+                None => format!("v{rev}, {author}"),
+            };
+            lines.push(format!("- [{topic}] ({meta}): {body}"));
+        }
+    }
+    if lines.len() == 1 {
+        lines.push("(no active sessions, open tasks, or shared notes)".to_string());
+    }
+    lines.join("\n")
+}
+
+fn format_session_list_text(data: &Value) -> String {
+    let Some(sessions) = data.get("sessions").and_then(Value::as_array) else {
+        return "No live sessions in this project.".to_string();
+    };
+    if sessions.is_empty() {
+        return "No live sessions in this project.".to_string();
+    }
+    let mut lines = Vec::with_capacity(sessions.len());
+    for s in sessions {
+        let tid = s.get("terminalId").and_then(Value::as_str).unwrap_or("?");
+        let title = s.get("title").and_then(Value::as_str).unwrap_or("session");
+        let kind = s.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+        let cli = s.get("cli").and_then(Value::as_str);
+        let busy = s.get("busy").and_then(Value::as_bool).unwrap_or(false);
+        let exited = s.get("exited").and_then(Value::as_bool).unwrap_or(false);
+        let messageable = s
+            .get("messageable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_self = s.get("isSelf").and_then(Value::as_bool).unwrap_or(false);
+        let state = if exited {
+            "exited"
+        } else if busy {
+            "busy"
+        } else {
+            "idle"
+        };
+        let kind_label = match cli {
+            Some(c) => format!("{kind}:{c}"),
+            None => kind.to_string(),
+        };
+        let mut line = format!("- {tid} {title} ({kind_label}) [{state}]");
+        if is_self {
+            line.push_str(" (self)");
+        }
+        if !messageable {
+            line.push_str(" (board-only)");
+        }
+        if let Some(sid) = s
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            line.push_str(&format!(" session={sid}"));
+        }
+        if let Some(ptid) = s
+            .get("parentTerminalId")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            line.push_str(&format!(" parent={ptid}"));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn format_cli_response_output(
+    cmd_type: &str,
+    want_json: bool,
+    resp: &CliControlResponse,
+) -> Option<String> {
+    if want_json {
+        if let Some(data) = &resp.data {
+            return Some(serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string()));
+        }
+        return resp.message.clone();
+    }
+    match (cmd_type, resp.data.as_ref()) {
+        ("plan_board_read", Some(data)) => Some(format_plan_board_read_text(data)),
+        ("session_list_live", Some(data)) => Some(format_session_list_text(data)),
+        _ => resp.message.clone().or_else(|| {
+            resp.data
+                .as_ref()
+                .map(|data| serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string()))
+        }),
+    }
+}
+
 /// If the process was invoked as a `selt` CLI subcommand (`open`, `verify`, `preview`,
-/// `attention`), dispatch it to the running Selt desktop instance and return the exit code.
+/// `attention`, `board`, `sessions`), dispatch it to the running Selt desktop instance and return the exit code.
 /// Returns `None` when the process should launch the Rune desktop GUI normally.
 pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,36 +289,30 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
             return Some(2);
         }
     };
+    let (command, want_json) =
+        match prepare_cli_command_with_env(command, |k| std::env::var(k).ok()) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("{err}");
+                return Some(1);
+            }
+        };
+    let cmd_type = command
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let data_dir = crate::app::default_data_dir();
     let Some((sock, token)) = discover_cli_control(Some(&data_dir)) else {
         eprintln!("Selt desktop is not running (no CLI control socket found).");
         return Some(1);
     };
-    let mut command = command;
-    if command.get("type").and_then(Value::as_str) == Some("preview")
-        && let Some(map) = command.as_object_mut()
-    {
-        if let Ok(project_key) = std::env::var("SELT_PROJECT_KEY")
-            && !project_key.trim().is_empty()
-        {
-            map.entry("projectId".to_string())
-                .or_insert_with(|| Value::String(canonicalize_project_key(project_key.trim())));
-        }
-        if let Ok(terminal_id) = std::env::var("SELT_TERMINAL_ID")
-            && !terminal_id.trim().is_empty()
-        {
-            map.entry("terminalId".to_string())
-                .or_insert_with(|| Value::String(terminal_id.trim().to_string()));
-        }
-    }
-    let is_long_wait = (command.get("type").and_then(Value::as_str) == Some("preview")
+    let is_long_wait = (cmd_type == "preview"
         && command.get("action").and_then(Value::as_str) == Some("handoff"))
-        || (command.get("type").and_then(Value::as_str) == Some("verify")
-            && command.get("wait").and_then(Value::as_bool) == Some(true));
+        || (cmd_type == "verify" && command.get("wait").and_then(Value::as_bool) == Some(true));
     let timeout = if is_long_wait {
         Duration::from_secs(300)
-    } else if command.get("type").and_then(Value::as_str) == Some("preview")
-        && command.get("action").and_then(Value::as_str) == Some("wait")
+    } else if cmd_type == "preview" && command.get("action").and_then(Value::as_str) == Some("wait")
     {
         let ms = command.get("ms").and_then(Value::as_u64).unwrap_or(0);
         let timeout_ms = command
@@ -78,13 +326,8 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
     };
     match send_cli_command(&sock, &token, &command, timeout) {
         Ok(resp) => {
-            if let Some(msg) = &resp.message {
-                println!("{msg}");
-            } else if let Some(data) = &resp.data {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string())
-                );
+            if let Some(out) = format_cli_response_output(&cmd_type, want_json, &resp) {
+                println!("{out}");
             }
             if let Some(err) = &resp.error {
                 eprintln!("{err}");
@@ -374,6 +617,15 @@ impl AppState {
             env.push(("SELT_TERMINAL_GENERATION".to_string(), next_gen.to_string()));
         }
         env
+    }
+
+    pub(crate) fn spawn_default_shell(&mut self, cwd: PathBuf) {
+        let env = self.shell_hook_and_cli_env();
+        let _ = self.terminals.spawn_shell_path_with_env(
+            cwd,
+            selt_runtime::terminal::default_shell(),
+            env,
+        );
     }
 
     pub(crate) fn resolve_preview_handoff_action(
@@ -1316,6 +1568,300 @@ mod tests {
         });
         assert!(rx.recv().unwrap().ok);
         assert_eq!(state.right_pane, RightPane::Editor);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cli_bridge_prepares_context_blocks_worldline_and_formats_output() {
+        let (cmd, want_json) =
+            prepare_cli_command_with_env(json!({ "type": "plan_board_read", "json": true }), |k| {
+                match k {
+                    "SELT_PROJECT_KEY" => Some("proj-a".into()),
+                    "SELT_TERMINAL_ID" => Some("term-7".into()),
+                    _ => None,
+                }
+            })
+            .unwrap();
+        assert!(want_json);
+        assert_eq!(cmd["projectKey"], "proj-a");
+        assert_eq!(cmd["terminalId"], "term-7");
+        assert_eq!(cmd["sourceTerminalId"], "term-7");
+        assert!(cmd.get("json").is_none());
+
+        // Mutating commands rejected inside worldline candidate or when unscoped.
+        assert!(
+            prepare_cli_command_with_env(
+                json!({ "type": "plan_board_post", "message": "hi" }),
+                |k| match k {
+                    "SELT_PROJECT_KEY" => Some("proj-a".into()),
+                    "SELT_WORLDLINE_CANDIDATE" => Some("1".into()),
+                    _ => None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_cli_command_with_env(
+                json!({ "type": "session_send", "targetTerminalId": "term-2", "message": "hi" }),
+                |_| None,
+            )
+            .is_err()
+        );
+
+        // --json must print resp.data even when resp.message is Some(...).
+        let resp = CliControlResponse::ok_msg(
+            "Plan Board",
+            Some(json!({
+                "projectKey": "proj-a",
+                "paused": false,
+                "sessions": [{
+                    "terminalId": "term-1",
+                    "title": "Claude",
+                    "status": "working",
+                    "messageable": false,
+                    "paths": ["src/main.rs"],
+                }],
+                "tasks": [{ "id": "t1", "state": "active", "text": "Wire CLI" }],
+                "notes": [{
+                    "topic": "contract:api",
+                    "kind": "contract",
+                    "revision": 2,
+                    "authorTitle": "Root",
+                    "body": "GET /health -> ok",
+                }],
+            })),
+        );
+        let json_out = format_cli_response_output("plan_board_read", true, &resp).unwrap();
+        assert!(json_out.contains("\"projectKey\": \"proj-a\""));
+        assert!(!json_out.eq("Plan Board"));
+        let text_out = format_cli_response_output("plan_board_read", false, &resp).unwrap();
+        assert!(text_out.contains("Plan Board (proj-a)"));
+        assert!(text_out.contains("(board-only)"));
+        assert!(text_out.contains("[active] Wire CLI [id:t1]"));
+        assert!(text_out.contains("[contract:api] (contract v2, Root): GET /health -> ok"));
+
+        let list_resp = CliControlResponse::ok_msg(
+            "Live sessions",
+            Some(json!({
+                "sessions": [{
+                    "terminalId": "term-9",
+                    "sessionId": "ext-9",
+                    "title": "Claude · Handoff",
+                    "kind": "external_cli",
+                    "cli": "claude",
+                    "busy": true,
+                    "exited": false,
+                    "messageable": false,
+                    "isSelf": true,
+                    "parentTerminalId": "term-1",
+                }],
+            })),
+        );
+        let list_out = format_cli_response_output("session_list_live", false, &list_resp).unwrap();
+        assert!(list_out.contains("external_cli:claude"));
+        assert!(list_out.contains("(self)"));
+        assert!(list_out.contains("(board-only)"));
+        assert!(list_out.contains("parent=term-1"));
+    }
+
+    #[test]
+    fn external_cli_session_normalization_and_host_hop_guard() {
+        use selt_runtime::external_cli::ExternalCli;
+        use selt_runtime::external_cli::activity::parse_hook_payload;
+        use selt_runtime::external_cli::server::HookMessage;
+        use selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS;
+        use selt_terminal::state::TerminalTabKind;
+
+        let data_dir = temp_dir("cli-ext-hops");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        let events_dir = state.terminals.events_dir().cloned().unwrap();
+        fs::create_dir_all(&events_dir).unwrap();
+        let proj = state.active_project_key();
+        let ext_tid = state.terminals.seed_demo_tab("Claude", b"");
+        let agent_tid = state.terminals.seed_demo_tab("Agent", b"");
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == ext_tid) {
+            tab.project_key = proj.clone();
+            tab.kind = TerminalTabKind::ExternalCli {
+                id: "claude".into(),
+                label: "Claude".into(),
+                program: "claude".into(),
+                session_id: Some("ext-sess-1".into()),
+            };
+        }
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == agent_tid) {
+            tab.project_key = proj.clone();
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some("agent-sess-1".into()),
+                session_file: None,
+            };
+        }
+
+        // session_list_live accepts sourceTerminalId and includes cli, messageable, isSelf.
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({ "type": "session_list_live", "sourceTerminalId": ext_tid }),
+            reply_tx: tx,
+        });
+        let list_data = rx.recv().unwrap().data.unwrap();
+        let entries = list_data["sessions"].as_array().unwrap();
+        let ext_entry = entries
+            .iter()
+            .find(|e| e["terminalId"] == ext_tid.as_str())
+            .unwrap();
+        assert_eq!(ext_entry["cli"], "claude");
+        assert_eq!(ext_entry["messageable"], false);
+        assert_eq!(ext_entry["isSelf"], true);
+        let agent_entry = entries
+            .iter()
+            .find(|e| e["terminalId"] == agent_tid.as_str())
+            .unwrap();
+        assert!(agent_entry["cli"].is_null());
+        assert_eq!(agent_entry["messageable"], true);
+        assert_eq!(agent_entry["isSelf"], false);
+
+        // Unknown sourceTerminalId fails cleanly.
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "session_send",
+                "sourceTerminalId": "term-missing",
+                "targetTerminalId": agent_tid,
+                "message": "hello",
+            }),
+            reply_tx: tx,
+        });
+        assert_eq!(
+            rx.recv().unwrap().error.as_deref(),
+            Some("Source terminal not found")
+        );
+
+        // Targeting an external CLI by targetSessionId returns the accurate outbound-only error.
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "session_send",
+                "sourceTerminalId": agent_tid,
+                "targetSessionId": "ext-sess-1",
+                "message": "hello ext",
+            }),
+            reply_tx: tx,
+        });
+        assert_eq!(
+            rx.recv().unwrap().error.as_deref(),
+            Some(
+                "Target terminal is an external CLI session (outbound-only; coordinate via Plan Board notes)"
+            )
+        );
+
+        // Host-side hop guard enforces MAX_NO_PROGRESS_HOPS across varied outbound sends.
+        for i in 1..=MAX_NO_PROGRESS_HOPS {
+            let (tx, rx) = mpsc::channel();
+            state.handle_cli_command(PendingCliCommand {
+                command: json!({
+                    "type": "session_send",
+                    "sourceTerminalId": ext_tid,
+                    "targetTerminalId": agent_tid,
+                    "message": format!("ping {i}"),
+                }),
+                reply_tx: tx,
+            });
+            let resp = rx.recv().unwrap();
+            assert!(resp.ok, "send {i} should succeed: {:?}", resp.error);
+            assert_eq!(resp.data.unwrap()["hop"], i);
+        }
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "session_send",
+                "sourceTerminalId": ext_tid,
+                "targetTerminalId": agent_tid,
+                "message": "ping overflow",
+            }),
+            reply_tx: tx,
+        });
+        assert!(!rx.recv().unwrap().ok);
+
+        // Reset via successful file-mutating external hook (with tool_use_id overriding tool_target).
+        let tab_gen = state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == ext_tid)
+            .unwrap()
+            .generation;
+        let payload = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PostToolUse","tool_name":"Edit","tool_use_id":"u1"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        let hook_msg = HookMessage {
+            token: String::new(),
+            terminal_id: ext_tid.clone(),
+            generation: tab_gen,
+            cli: Some(ExternalCli::Claude),
+            payload: Some(payload.to_string()),
+            head: None,
+            tail: None,
+        };
+        crate::terminal_chooser::apply_external_hook_message(&mut state, &hook_msg);
+        assert!(
+            !state
+                .plan_board_ui
+                .external_no_progress_hops
+                .contains_key(&ext_tid)
+        );
+
+        // Fill hops again, then reset via human BoardNote.
+        state
+            .plan_board_ui
+            .external_no_progress_hops
+            .insert(ext_tid.clone(), MAX_NO_PROGRESS_HOPS);
+        state
+            .post_plan_board_note_for_project(
+                &proj,
+                Some("human"),
+                "continue",
+                None,
+                None,
+                None,
+                None,
+                Some("User"),
+                0,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(
+            !state
+                .plan_board_ui
+                .external_no_progress_hops
+                .contains_key(&ext_tid)
+        );
+
+        // Fill hops again, then reset via user Enter in active tab.
+        state
+            .plan_board_ui
+            .external_no_progress_hops
+            .insert(ext_tid.clone(), MAX_NO_PROGRESS_HOPS);
+        let ext_idx = state
+            .terminals
+            .tabs
+            .iter()
+            .position(|t| t.id == ext_tid)
+            .unwrap();
+        state.terminals.activate_tab(ext_idx);
+        state.reset_external_hops_on_terminal_enter(&rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        assert!(
+            !state
+                .plan_board_ui
+                .external_no_progress_hops
+                .contains_key(&ext_tid)
+        );
+
         let _ = fs::remove_dir_all(&data_dir);
     }
 }

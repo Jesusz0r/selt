@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::terminal::WakeCallback;
 
 const MAX_CLI_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CLI_STDIN_BYTES: usize = 128 * 1024;
 const MAX_CONCURRENT_CLI_CLIENTS: usize = 32;
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(25);
 const HANDOFF_CLI_TIMEOUT: Duration = Duration::from_secs(300);
@@ -126,16 +127,15 @@ pub fn cli_discovery_path(data_dir: &Path) -> PathBuf {
     data_dir.join("cli-control.json")
 }
 
-/// Discover active desktop control socket from env (`SELT_CLI_SOCK`/`SELT_CLI_TOKEN`)
-/// or `<data_dir>/cli-control.json`.
-pub fn discover_cli_control(data_dir: Option<&Path>) -> Option<(PathBuf, String)> {
-    if let (Ok(sock), Ok(tok)) = (
-        std::env::var("SELT_CLI_SOCK"),
-        std::env::var("SELT_CLI_TOKEN"),
-    ) {
+fn discover_cli_control_with_env(
+    data_dir: Option<&Path>,
+    env_sock: Option<&str>,
+    env_tok: Option<&str>,
+) -> Option<(PathBuf, String)> {
+    if let (Some(sock), Some(tok)) = (env_sock, env_tok) {
         let s = sock.trim();
         let t = tok.trim();
-        if !s.is_empty() && !t.is_empty() {
+        if !s.is_empty() && !t.is_empty() && Path::new(s).exists() {
             return Some((PathBuf::from(s), t.to_string()));
         }
     }
@@ -147,6 +147,14 @@ pub fn discover_cli_control(data_dir: Option<&Path>) -> Option<(PathBuf, String)
     }
     let path = PathBuf::from(parsed.socket_path);
     path.exists().then_some((path, parsed.token))
+}
+
+/// Discover active desktop control socket from env (`SELT_CLI_SOCK`/`SELT_CLI_TOKEN`)
+/// or `<data_dir>/cli-control.json`.
+pub fn discover_cli_control(data_dir: Option<&Path>) -> Option<(PathBuf, String)> {
+    let env_sock = std::env::var("SELT_CLI_SOCK").ok();
+    let env_tok = std::env::var("SELT_CLI_TOKEN").ok();
+    discover_cli_control_with_env(data_dir, env_sock.as_deref(), env_tok.as_deref())
 }
 
 #[cfg(unix)]
@@ -717,9 +725,325 @@ fn handle_cli_client(
 /// Parse `selt open|verify|preview|attention ...` CLI subcommand arguments into
 /// a canonical JSON command for `CliControlServer`. Returns `None` when the
 /// arguments represent normal GUI launch (including `--snap`/`--tree` or a folder path).
-pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
+const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--no-broadcast] (--stdin | <message...>)";
+const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions send (--terminal <id> | --session <id>) (--stdin | <message...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((flag, val)) if flag.starts_with("--") => (flag, Some(val)),
+        _ => (arg, None),
+    }
+}
+
+fn take_flag_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+) -> Result<&'a str, String> {
+    if let Some(val) = inline {
+        *i += 1;
+        return Ok(val);
+    }
+    let Some(val) = args.get(*i + 1).map(String::as_str) else {
+        return Err(format!("Missing value for {flag}"));
+    };
+    *i += 2;
+    Ok(val)
+}
+
+fn resolve_message_arg<F: FnOnce() -> Result<String, String>>(
+    use_stdin: bool,
+    pos: Vec<&str>,
+    usage: &str,
+    read_stdin: F,
+) -> Result<String, String> {
+    if use_stdin && !pos.is_empty() {
+        return Err(format!(
+            "Cannot combine --stdin with positional message arguments\n{usage}"
+        ));
+    }
+    let raw = if use_stdin {
+        read_stdin()?
+    } else {
+        pos.join(" ")
+    };
+    if raw.trim().is_empty() {
+        return Err(format!("Message must not be empty\n{usage}"));
+    }
+    Ok(raw)
+}
+
+fn parse_board_subcommand<F: FnOnce() -> Result<String, String>>(
+    args: &[String],
+    read_stdin: F,
+) -> Result<Value, String> {
+    let Some(action) = args.get(1).map(String::as_str) else {
+        return Err(BOARD_USAGE.to_string());
+    };
+    match action {
+        "-h" | "--help" => Err(BOARD_USAGE.to_string()),
+        "read" => {
+            let mut want_json = false;
+            let mut topic: Option<&str> = None;
+            let mut kind: Option<&str> = None;
+            let mut i = 2;
+            while i < args.len() {
+                let (flag, inline) = split_flag(&args[i]);
+                match flag {
+                    "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    "--topic" => {
+                        topic = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    "--kind" => {
+                        kind = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown argument for 'selt board read': {other}\n{BOARD_USAGE}"
+                        ));
+                    }
+                }
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("plan_board_read"));
+            obj.insert("json".into(), json!(want_json));
+            if let Some(t) = topic {
+                obj.insert("topic".into(), json!(t));
+            }
+            if let Some(k) = kind {
+                obj.insert("kind".into(), json!(k));
+            }
+            Ok(Value::Object(obj))
+        }
+        "post" => {
+            let mut topic = "general";
+            let mut kind: Option<&str> = None;
+            let mut broadcast = true;
+            let mut use_stdin = false;
+            let mut after_double_dash = false;
+            let mut pos: Vec<&str> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                let raw = args[i].as_str();
+                if after_double_dash {
+                    pos.push(raw);
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag(raw);
+                match flag {
+                    "--" if inline.is_none() => {
+                        after_double_dash = true;
+                        i += 1;
+                    }
+                    "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+                    "--topic" => {
+                        topic = take_flag_value(args, &mut i, flag, inline)?;
+                    }
+                    "--kind" => {
+                        kind = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    "--no-broadcast" if inline.is_none() => {
+                        broadcast = false;
+                        i += 1;
+                    }
+                    "--stdin" if inline.is_none() => {
+                        use_stdin = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "Unknown flag for 'selt board post': {other}\n{BOARD_USAGE}"
+                        ));
+                    }
+                    _ => {
+                        pos.push(raw);
+                        i += 1;
+                    }
+                }
+            }
+            let message = resolve_message_arg(use_stdin, pos, BOARD_USAGE, read_stdin)?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("plan_board_post"));
+            obj.insert("topic".into(), json!(topic));
+            obj.insert("broadcast".into(), json!(broadcast));
+            obj.insert("message".into(), json!(message));
+            if let Some(k) = kind {
+                obj.insert("kind".into(), json!(k));
+            }
+            Ok(Value::Object(obj))
+        }
+        other => Err(format!(
+            "Unknown 'selt board' subcommand: {other}\n{BOARD_USAGE}"
+        )),
+    }
+}
+
+fn parse_sessions_subcommand<F: FnOnce() -> Result<String, String>>(
+    args: &[String],
+    read_stdin: F,
+) -> Result<Value, String> {
+    let Some(action) = args.get(1).map(String::as_str) else {
+        return Err(SESSIONS_USAGE.to_string());
+    };
+    match action {
+        "-h" | "--help" => Err(SESSIONS_USAGE.to_string()),
+        "list" => {
+            let mut want_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-h" | "--help" => return Err(SESSIONS_USAGE.to_string()),
+                    "--json" => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown argument for 'selt sessions list': {other}\n{SESSIONS_USAGE}"
+                        ));
+                    }
+                }
+            }
+            Ok(json!({ "type": "session_list_live", "json": want_json }))
+        }
+        "send" => {
+            let mut terminal: Option<&str> = None;
+            let mut session: Option<&str> = None;
+            let mut use_stdin = false;
+            let mut after_double_dash = false;
+            let mut pos: Vec<&str> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                let raw = args[i].as_str();
+                if after_double_dash {
+                    pos.push(raw);
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag(raw);
+                match flag {
+                    "--" if inline.is_none() => {
+                        after_double_dash = true;
+                        i += 1;
+                    }
+                    "-h" | "--help" => return Err(SESSIONS_USAGE.to_string()),
+                    "--terminal" => {
+                        terminal = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    "--session" => {
+                        session = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    "--stdin" if inline.is_none() => {
+                        use_stdin = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "Unknown flag for 'selt sessions send': {other}\n{SESSIONS_USAGE}"
+                        ));
+                    }
+                    _ => {
+                        pos.push(raw);
+                        i += 1;
+                    }
+                }
+            }
+            match (
+                terminal.filter(|s| !s.trim().is_empty()),
+                session.filter(|s| !s.trim().is_empty()),
+            ) {
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "Specify either --terminal or --session, not both\n{SESSIONS_USAGE}"
+                    ));
+                }
+                (None, None) => {
+                    return Err(format!(
+                        "Missing target (--terminal <id> or --session <id>)\n{SESSIONS_USAGE}"
+                    ));
+                }
+                (Some(tid), None) => {
+                    let message = resolve_message_arg(use_stdin, pos, SESSIONS_USAGE, read_stdin)?;
+                    Ok(json!({
+                        "type": "session_send",
+                        "targetTerminalId": tid.trim(),
+                        "message": message,
+                    }))
+                }
+                (None, Some(sid)) => {
+                    let message = resolve_message_arg(use_stdin, pos, SESSIONS_USAGE, read_stdin)?;
+                    Ok(json!({
+                        "type": "session_send",
+                        "targetSessionId": sid.trim(),
+                        "message": message,
+                    }))
+                }
+            }
+        }
+        "close" => {
+            let mut terminal: Option<&str> = None;
+            let mut session: Option<&str> = None;
+            let mut force = false;
+            let mut i = 2;
+            while i < args.len() {
+                let (flag, inline) = split_flag(&args[i]);
+                match flag {
+                    "-h" | "--help" => return Err(SESSIONS_USAGE.to_string()),
+                    "--terminal" => {
+                        terminal = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    "--session" => {
+                        session = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    "--force" if inline.is_none() => {
+                        force = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown argument for 'selt sessions close': {other}\n{SESSIONS_USAGE}"
+                        ));
+                    }
+                }
+            }
+            let terminal = terminal.map(str::trim).filter(|s| !s.is_empty());
+            let session = session.map(str::trim).filter(|s| !s.is_empty());
+            if terminal.is_none() && session.is_none() {
+                return Err(format!(
+                    "Missing target (--terminal <id> or --session <id>)\n{SESSIONS_USAGE}"
+                ));
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("session_close"));
+            obj.insert("force".into(), json!(force));
+            if let Some(tid) = terminal {
+                obj.insert("targetTerminalId".into(), json!(tid));
+            }
+            if let Some(sid) = session {
+                obj.insert("targetSessionId".into(), json!(sid));
+            }
+            Ok(Value::Object(obj))
+        }
+        other => Err(format!(
+            "Unknown 'selt sessions' subcommand: {other}\n{SESSIONS_USAGE}"
+        )),
+    }
+}
+
+pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
+    args: &[String],
+    read_stdin: F,
+) -> Option<Result<Value, String>> {
     let sub = args.first()?.as_str();
     match sub {
+        "board" => Some(parse_board_subcommand(args, read_stdin)),
+        "sessions" => Some(parse_sessions_subcommand(args, read_stdin)),
         "open" => {
             let mut raw = ".";
             let mut no_focus = false;
@@ -985,6 +1309,20 @@ pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
         }
         _ => None,
     }
+}
+
+pub fn parse_cli_subcommand(args: &[String]) -> Option<Result<Value, String>> {
+    parse_cli_subcommand_with_stdin(args, || {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .take((MAX_CLI_STDIN_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to read stdin: {e}"))?;
+        if buf.len() > MAX_CLI_STDIN_BYTES {
+            return Err(format!("stdin exceeds {MAX_CLI_STDIN_BYTES} bytes"));
+        }
+        String::from_utf8(buf).map_err(|e| format!("stdin is not valid UTF-8: {e}"))
+    })
 }
 
 #[cfg(test)]
@@ -1278,5 +1616,170 @@ mod tests {
 
         drop(srv);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_cli_control_rejects_stale_env_socket_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!("selt-cli-disc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let live_sock = dir.join("live.sock");
+        fs::write(&live_sock, "").unwrap();
+        let stale_sock = dir.join("missing.sock");
+        let disc = CliDiscoveryFile {
+            socket_path: live_sock.to_string_lossy().into_owned(),
+            token: "file-tok".to_string(),
+        };
+        fs::write(
+            cli_discovery_path(&dir),
+            serde_json::to_string(&disc).unwrap(),
+        )
+        .unwrap();
+
+        let found = discover_cli_control_with_env(Some(&dir), stale_sock.to_str(), Some("env-tok"))
+            .expect("should fall back to discovery file");
+        assert_eq!(found, (live_sock.clone(), "file-tok".to_string()));
+
+        assert!(
+            discover_cli_control_with_env(None, stale_sock.to_str(), Some("env-tok")).is_none()
+        );
+
+        let found_env =
+            discover_cli_control_with_env(Some(&dir), live_sock.to_str(), Some("env-tok"))
+                .expect("existing env socket should win");
+        assert_eq!(found_env, (live_sock, "env-tok".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_board_and_sessions_subcommands_and_edge_cases() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        // Bare, help, and unknown sub-actions must return Some(Err(_)), never None.
+        for bad in [
+            &["board"][..],
+            &["board", "--help"][..],
+            &["board", "-h"][..],
+            &["board", "bogus"][..],
+            &["sessions"][..],
+            &["sessions", "--help"][..],
+            &["sessions", "-h"][..],
+            &["sessions", "bogus"][..],
+        ] {
+            let res = parse_cli_subcommand(&s(bad));
+            assert!(
+                matches!(res, Some(Err(_))),
+                "expected Some(Err(_)) for {bad:?}, got {res:?}"
+            );
+        }
+
+        // board read
+        let br = parse_cli_subcommand(&s(&[
+            "board",
+            "read",
+            "--json",
+            "--topic=contract:api",
+            "--kind",
+            "contract",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(br["type"], "plan_board_read");
+        assert_eq!(br["json"], true);
+        assert_eq!(br["topic"], "contract:api");
+        assert_eq!(br["kind"], "contract");
+
+        // board post: multi-word, --, --topic=, --no-broadcast
+        let bp = parse_cli_subcommand(&s(&[
+            "board",
+            "post",
+            "--topic=status",
+            "--no-broadcast",
+            "--",
+            "-leading",
+            "dash",
+            "msg",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(bp["type"], "plan_board_post");
+        assert_eq!(bp["topic"], "status");
+        assert_eq!(bp["broadcast"], false);
+        assert_eq!(bp["message"], "-leading dash msg");
+
+        // board post --stdin
+        let bp_stdin = parse_cli_subcommand_with_stdin(&s(&["board", "post", "--stdin"]), || {
+            Ok("line1\nline2".to_string())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(bp_stdin["topic"], "general");
+        assert_eq!(bp_stdin["broadcast"], true);
+        assert_eq!(bp_stdin["message"], "line1\nline2");
+
+        // Reject --stdin combined with positional args.
+        assert!(
+            parse_cli_subcommand_with_stdin(&s(&["board", "post", "--stdin", "extra"]), || {
+                Ok("from stdin".to_string())
+            })
+            .unwrap()
+            .is_err()
+        );
+
+        // sessions list
+        let sl = parse_cli_subcommand(&s(&["sessions", "list", "--json"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sl["type"], "session_list_live");
+        assert_eq!(sl["json"], true);
+
+        // sessions send: --terminal and --session mutually exclusive
+        assert!(
+            parse_cli_subcommand(&s(&[
+                "sessions",
+                "send",
+                "--terminal=term-1",
+                "--session",
+                "sess-1",
+                "hi",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            parse_cli_subcommand(&s(&["sessions", "send", "hi"]))
+                .unwrap()
+                .is_err()
+        );
+        let ss = parse_cli_subcommand_with_stdin(
+            &s(&["sessions", "send", "--terminal=term-2", "--stdin"]),
+            || Ok("hello\npeer".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ss["type"], "session_send");
+        assert_eq!(ss["targetTerminalId"], "term-2");
+        assert_eq!(ss["message"], "hello\npeer");
+
+        // sessions close
+        let sc = parse_cli_subcommand(&s(&[
+            "sessions",
+            "close",
+            "--terminal",
+            "term-3",
+            "--session=sess-3",
+            "--force",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(sc["type"], "session_close");
+        assert_eq!(sc["targetTerminalId"], "term-3");
+        assert_eq!(sc["targetSessionId"], "sess-3");
+        assert_eq!(sc["force"], true);
+        assert!(
+            parse_cli_subcommand(&s(&["sessions", "close"]))
+                .unwrap()
+                .is_err()
+        );
     }
 }
