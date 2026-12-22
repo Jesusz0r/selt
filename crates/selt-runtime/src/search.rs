@@ -1,10 +1,13 @@
 //! Project-wide quick-open fuzzy file search and literal/regex content search.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read as _;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
+use regex::bytes::RegexBuilder as BytesRegexBuilder;
 use regex::{Regex, RegexBuilder};
 
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -66,14 +69,28 @@ fn fuzzy_score(rel_path: &str, query: &str) -> Option<i32> {
     Some(score)
 }
 
+fn search_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+}
+
+#[inline]
+fn count_newlines(slice: &[u8]) -> usize {
+    slice.iter().filter(|&&b| b == b'\n').count()
+}
+
 pub fn list_project_files(root: &Path, max_files: usize) -> Vec<String> {
+    if max_files == 0 {
+        return Vec::new();
+    }
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .filter_entry(|e| e.file_name() != ".git")
-        .sort_by_file_path(|a, b| a.cmp(b))
         .build();
 
     let mut files = Vec::new();
@@ -123,23 +140,6 @@ pub fn quick_open_search(root: &Path, query: &str, max_results: usize) -> Vec<Qu
     score_project_files(&files, query, max_results)
 }
 
-fn is_probably_binary(path: &Path) -> bool {
-    let Ok(meta) = path.metadata() else {
-        return true;
-    };
-    if meta.len() > MAX_SEARCH_FILE_BYTES {
-        return true;
-    }
-    let Ok(mut file) = File::open(path) else {
-        return true;
-    };
-    let mut buf = [0u8; BINARY_PROBE_BYTES];
-    let Ok(n) = file.read(&mut buf) else {
-        return true;
-    };
-    buf[..n].contains(&0)
-}
-
 fn truncate_preview(line: &str) -> String {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let mut out = String::new();
@@ -153,6 +153,128 @@ fn truncate_preview(line: &str) -> String {
     out
 }
 
+fn pattern_needs_line_scan(pattern: &str) -> bool {
+    pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("(?-m")
+}
+
+fn scan_file_for_content_matches(
+    path: &Path,
+    rel_path: &str,
+    bytes_re: Option<&regex::bytes::Regex>,
+    str_re: &Regex,
+    max_file_hits: usize,
+    buf: &mut Vec<u8>,
+) -> Vec<ContentMatch> {
+    if max_file_hits == 0 {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    buf.clear();
+    if let Ok(meta) = file.metadata() {
+        let len = meta.len();
+        if len == 0 || len > MAX_SEARCH_FILE_BYTES {
+            return Vec::new();
+        }
+        buf.reserve((len as usize).min(MAX_SEARCH_FILE_BYTES as usize));
+    }
+    if file
+        .take(MAX_SEARCH_FILE_BYTES + 1)
+        .read_to_end(buf)
+        .is_err()
+        || buf.is_empty()
+        || buf.len() as u64 > MAX_SEARCH_FILE_BYTES
+    {
+        return Vec::new();
+    }
+    let probe_len = buf.len().min(BINARY_PROBE_BYTES);
+    if buf[..probe_len].contains(&0) {
+        return Vec::new();
+    }
+
+    let Some(bytes_re) = bytes_re else {
+        let mut hits = Vec::new();
+        let mut start = 0usize;
+        let mut line_no = 0usize;
+        while start < buf.len() {
+            line_no += 1;
+            let end = buf[start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(buf.len(), |off| start + off);
+            let raw_line = &buf[start..end];
+            let trimmed_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if let Ok(line_str) = std::str::from_utf8(trimmed_bytes)
+                && let Some(lm) = str_re.find(line_str)
+            {
+                hits.push(ContentMatch {
+                    rel_path: rel_path.to_string(),
+                    line: line_no,
+                    col: lm.start() + 1,
+                    preview: truncate_preview(line_str),
+                });
+                if hits.len() >= max_file_hits {
+                    break;
+                }
+            }
+            start = if end < buf.len() { end + 1 } else { buf.len() };
+        }
+        return hits;
+    };
+
+    let Some(first) = bytes_re.find(buf) else {
+        return Vec::new();
+    };
+
+    let mut hits = Vec::new();
+    let mut next_match = Some(first);
+    let mut line_no = 1usize;
+    let mut counted_up_to = 0usize;
+
+    while let Some(m) = next_match {
+        let line_start = buf[..m.start()]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |pos| pos + 1);
+        if line_start == buf.len() {
+            break;
+        }
+        let line_end = buf[m.start()..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(buf.len(), |off| m.start() + off);
+
+        line_no += count_newlines(&buf[counted_up_to..line_start]);
+        counted_up_to = line_start;
+
+        let raw_line = &buf[line_start..line_end];
+        let trimmed_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Ok(line_str) = std::str::from_utf8(trimmed_bytes)
+            && let Some(lm) = str_re.find(line_str)
+        {
+            hits.push(ContentMatch {
+                rel_path: rel_path.to_string(),
+                line: line_no,
+                col: lm.start() + 1,
+                preview: truncate_preview(line_str),
+            });
+            if hits.len() >= max_file_hits {
+                break;
+            }
+        }
+
+        let search_from = if line_end < buf.len() {
+            line_end + 1
+        } else {
+            break;
+        };
+        next_match = bytes_re.find_at(buf, search_from);
+    }
+
+    hits
+}
+
 pub fn content_search(
     root: &Path,
     query: &str,
@@ -160,76 +282,99 @@ pub fn content_search(
     max_matches: usize,
 ) -> Result<Vec<ContentMatch>, String> {
     let trimmed = query.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || max_matches == 0 {
         return Ok(Vec::new());
     }
 
-    let regex: Option<Regex> = if use_regex {
+    let pattern = if use_regex {
+        trimmed.to_string()
+    } else {
+        regex::escape(trimmed)
+    };
+    let str_re = RegexBuilder::new(&pattern)
+        .case_insensitive(true)
+        .size_limit(1024 * 1024)
+        .build()
+        .map_err(|e| format!("invalid regex: {e}"))?;
+    let bytes_re = if use_regex && pattern_needs_line_scan(&pattern) {
+        None
+    } else {
         Some(
-            RegexBuilder::new(trimmed)
+            BytesRegexBuilder::new(&pattern)
                 .case_insensitive(true)
+                .multi_line(true)
+                .crlf(true)
                 .size_limit(1024 * 1024)
                 .build()
                 .map_err(|e| format!("invalid regex: {e}"))?,
         )
-    } else {
-        None
     };
-    let needle_lower = trimmed.to_ascii_lowercase();
 
-    let walker = WalkBuilder::new(root)
+    let collected: Mutex<Vec<ContentMatch>> = Mutex::new(Vec::new());
+    let found = AtomicUsize::new(0);
+    let mut builder = WalkBuilder::new(root);
+    builder
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(|e| e.file_name() != ".git")
-        .sort_by_file_path(|a, b| a.cmp(b))
-        .build();
+        .threads(search_worker_threads())
+        .filter_entry(|e| e.file_name() != ".git");
 
-    let mut out = Vec::new();
-    for dent in walker.flatten() {
-        if out.len() >= max_matches {
-            break;
-        }
-        if !dent.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = dent.path();
-        if is_probably_binary(path) {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel_path = rel.to_string_lossy().replace('\\', "/");
-        let Ok(file) = File::open(path) else {
-            continue;
-        };
-        let reader = BufReader::new(file);
-        for (line_idx, line_res) in reader.lines().enumerate() {
-            if out.len() >= max_matches {
-                break;
+    let collected_ref = &collected;
+    let found_ref = &found;
+    let bytes_re_ref = bytes_re.as_ref();
+    let str_re_ref = &str_re;
+
+    builder.build_parallel().run(|| {
+        let mut buf: Vec<u8> = Vec::new();
+        Box::new(move |dent_res| {
+            let cur_found = found_ref.load(Ordering::Relaxed);
+            if cur_found >= max_matches {
+                return WalkState::Quit;
             }
-            let Ok(line) = line_res else {
-                continue;
+            let Ok(dent) = dent_res else {
+                return WalkState::Continue;
             };
-            let found_col = if let Some(re) = &regex {
-                re.find(&line).map(|m| m.start() + 1)
-            } else {
-                line.to_ascii_lowercase()
-                    .find(&needle_lower)
-                    .map(|idx| idx + 1)
-            };
-            if let Some(col) = found_col {
-                out.push(ContentMatch {
-                    rel_path: rel_path.clone(),
-                    line: line_idx + 1,
-                    col,
-                    preview: truncate_preview(&line),
-                });
+            if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
             }
-        }
-    }
+            let path = dent.path();
+            let Ok(rel) = path.strip_prefix(root) else {
+                return WalkState::Continue;
+            };
+            let rel_path = rel.to_string_lossy().replace('\\', "/");
+            let remaining = max_matches.saturating_sub(cur_found);
+            let mut file_hits = scan_file_for_content_matches(
+                path,
+                &rel_path,
+                bytes_re_ref,
+                str_re_ref,
+                remaining,
+                &mut buf,
+            );
+            if !file_hits.is_empty() {
+                let added = file_hits.len();
+                let prev = found_ref.fetch_add(added, Ordering::Relaxed);
+                if let Ok(mut guard) = collected_ref.lock() {
+                    guard.append(&mut file_hits);
+                }
+                if prev + added >= max_matches {
+                    return WalkState::Quit;
+                }
+            }
+            WalkState::Continue
+        })
+    });
+
+    let mut out = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+    out.sort_by(|a, b| {
+        a.rel_path
+            .cmp(&b.rel_path)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.col.cmp(&b.col))
+    });
+    out.truncate(max_matches);
     Ok(out)
 }
 
@@ -267,6 +412,18 @@ mod tests {
         assert_eq!(regex_hits.len(), 1);
         assert_eq!(regex_hits[0].rel_path, "src/editor.rs");
         assert_eq!(regex_hits[0].line, 1);
+
+        // Case-insensitive literal search on CRLF returns exact 1-based line and column.
+        fs::write(
+            root.join("src/crlf.rs"),
+            "first line\r\n  fn Handle_Key_Crlf() {}\r\n",
+        )
+        .unwrap();
+        let crlf_hits = content_search(&root, "handle_key_crlf", false, 20).unwrap();
+        assert_eq!(crlf_hits.len(), 1);
+        assert_eq!(crlf_hits[0].rel_path, "src/crlf.rs");
+        assert_eq!(crlf_hits[0].line, 2);
+        assert_eq!(crlf_hits[0].col, 6);
 
         let _ = fs::remove_dir_all(&root);
     }

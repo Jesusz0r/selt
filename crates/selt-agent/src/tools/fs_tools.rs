@@ -2,15 +2,10 @@
 //! Writes, edits, `grep`, `glob`, and Worldline candidates are strictly confined to `cwd`;
 //! non-Worldline reads may access external files/directories except hard-blocked sensitive paths.
 
-use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
 
-use globset::GlobBuilder;
-use ignore::WalkBuilder;
-use regex::Regex;
 use selt_shared::permissions::AgentPermissionMode;
 use serde_json::Value;
 
@@ -18,14 +13,14 @@ use crate::permissions::{
     is_blocked_external_read_path, is_blocked_selt_internal_path, is_secret_credential_read_path,
     is_sensitive_path,
 };
-use crate::skills::{is_under_root, is_valid_path_rule};
-use crate::stall::GREP_NO_MATCHES_PREFIX;
+use crate::skills::is_under_root;
 use crate::tools::fs_instructions::{attach_nested_agents_for_files, mark_instruction_file_seen};
 use crate::tools::{ToolContext, ToolExecResult};
 
 pub use crate::tools::fs_edit::{apply_atomic_edits, run_edit, run_write_file};
 pub use crate::tools::fs_instructions::clear_injected_path_rules;
 pub(super) use crate::tools::fs_instructions::{attach_rule_bodies, attach_rule_bodies_for_files};
+pub use crate::tools::fs_search::{run_glob, run_grep};
 
 pub const READ_CAP_BYTES: usize = 40 * 1024;
 pub const READ_FILES_BATCH_CAP_BYTES: usize = 160 * 1024;
@@ -33,13 +28,8 @@ pub const GREP_CAP_BYTES: usize = 64 * 1024;
 pub const MAX_GREP_VISITS: usize = 2_000;
 pub const FILE_TAG_ATTACH_CAP: usize = 8;
 pub const FILE_TAG_TOTAL_CAP_BYTES: usize = 160 * 1024;
-const MAX_GLOB_RESULTS: usize = 200;
 const DIR_LIST_CAP: usize = 200;
 const MAX_LINE_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const GREP_MAX_HITS_PER_FILE: usize = 8;
-const GREP_MAX_LINE_CHARS: usize = 240;
-const SEARCH_WALL_BUDGET: Duration = Duration::from_secs(2);
 
 fn lexical_normalize(base: &Path, raw: &str) -> Result<PathBuf, String> {
     let cand = if Path::new(raw).is_absolute() {
@@ -472,240 +462,6 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     res
 }
 
-pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
-    let pattern = input.get("pattern").and_then(Value::as_str).unwrap_or("");
-    let sub_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
-    let glob_filter = input.get("glob").and_then(Value::as_str);
-
-    let re = match Regex::new(pattern) {
-        Ok(r) => r,
-        Err(e) => return ToolExecResult::err(format!("error: invalid regex '{pattern}': {e}")),
-    };
-    let (glob_negated, glob_pattern) = match glob_filter {
-        Some(g) => match g.strip_prefix('!') {
-            Some(inner) => (true, Some(inner)),
-            None => (false, Some(g)),
-        },
-        None => (false, None),
-    };
-    let glob_is_basename = glob_pattern.is_some_and(|g| !g.contains('/'));
-    let matcher = if let Some(g) = glob_pattern {
-        if !is_valid_path_rule(g) {
-            return ToolExecResult::err("error: glob only supports * ** ?");
-        }
-        match GlobBuilder::new(g).literal_separator(true).build() {
-            Ok(built) => Some(built.compile_matcher()),
-            Err(e) => return ToolExecResult::err(format!("error: invalid glob: {e}")),
-        }
-    } else {
-        None
-    };
-
-    let (root, search_root) = match confine_existing_path(ctx, sub_path, false) {
-        Ok(pair) => pair,
-        Err(e) => return ToolExecResult::err(e),
-    };
-
-    let started = Instant::now();
-    let mut hits = Vec::new();
-    let mut bytes_used = 0usize;
-    let mut files_with_hits = 0usize;
-    let mut truncated = false;
-    let walker = WalkBuilder::new(&search_root)
-        .hidden(false)
-        .filter_entry(|e| {
-            e.depth() == 0
-                || (e.file_name() != OsStr::new(".git") && !is_blocked_selt_internal_path(e.path()))
-        })
-        .build();
-    'walk: for (visits, entry) in walker.flatten().enumerate() {
-        if visits >= MAX_GREP_VISITS || started.elapsed() >= SEARCH_WALL_BUDGET {
-            truncated = true;
-            break;
-        }
-        let p = entry.path();
-        let Ok(meta) = fs::metadata(p) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
-            continue;
-        }
-        let Ok(canon) = fs::canonicalize(p) else {
-            continue;
-        };
-        if !is_under_root(&canon, &root) || is_blocked_selt_internal_path(&canon) {
-            continue;
-        }
-        let rel = canon
-            .strip_prefix(&root)
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        if ctx.permission_mode != AgentPermissionMode::Always
-            && is_secret_credential_read_path(&rel)
-        {
-            continue;
-        }
-        if let Some(m) = &matcher {
-            let target = if glob_is_basename {
-                rel.rsplit('/').next().unwrap_or(&rel)
-            } else {
-                &rel
-            };
-            if m.is_match(target) == glob_negated {
-                continue;
-            }
-        }
-        let Ok(mut file) = File::open(&canon) else {
-            continue;
-        };
-        let mut probe = [0u8; 512];
-        let probe_n = file.read(&mut probe).unwrap_or(0);
-        if probe[..probe_n].contains(&0) {
-            continue;
-        }
-        if file.seek(SeekFrom::Start(0)).is_err() {
-            continue;
-        }
-        let mut reader = BufReader::new(file);
-        let mut line_buf = String::new();
-        let mut line_no = 0usize;
-        let mut file_hits = 0usize;
-        loop {
-            line_buf.clear();
-            match reader.read_line(&mut line_buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    line_no += 1;
-                    let trimmed = line_buf.trim_end_matches(['\r', '\n']);
-                    if re.is_match(trimmed) {
-                        if file_hits == 0 {
-                            files_with_hits += 1;
-                        }
-                        file_hits += 1;
-                        let clipped: String = trimmed.chars().take(GREP_MAX_LINE_CHARS).collect();
-                        let hit = format!("{rel}:{line_no}: {clipped}");
-                        if bytes_used + hit.len() > GREP_CAP_BYTES {
-                            truncated = true;
-                            break 'walk;
-                        }
-                        bytes_used += hit.len() + 1;
-                        hits.push(hit);
-                        if file_hits >= GREP_MAX_HITS_PER_FILE {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if hits.is_empty() {
-        let mut res = ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
-        res.repro = Some(format!("grep {pattern}"));
-        return res;
-    }
-    let mut header = format!("{} hits in {} files", hits.len(), files_with_hits);
-    if truncated {
-        header.push_str(" (truncated — narrow path or glob)");
-    }
-    let mut out = Vec::with_capacity(hits.len() + 1);
-    out.push(header);
-    out.extend(hits);
-    let mut res = ToolExecResult::ok(out.join("\n"));
-    res.repro = Some(format!("grep {pattern}"));
-    res
-}
-
-fn literal_glob_prefix(pattern: &str) -> PathBuf {
-    let mut prefix = PathBuf::new();
-    for seg in pattern.split('/') {
-        if seg.contains('*') || seg.contains('?') {
-            break;
-        }
-        if !seg.is_empty() && seg != "." {
-            prefix.push(seg);
-        }
-    }
-    prefix
-}
-
-pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
-    let pattern = input.get("pattern").and_then(Value::as_str).unwrap_or("");
-    if !is_valid_path_rule(pattern) {
-        return ToolExecResult::err("error: glob only supports * ** ?");
-    }
-    let matcher = match GlobBuilder::new(pattern).literal_separator(true).build() {
-        Ok(g) => g.compile_matcher(),
-        Err(e) => return ToolExecResult::err(format!("error: invalid glob: {e}")),
-    };
-
-    let sub_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
-    let (root, base_dir) = match confine_existing_path(ctx, sub_path, false) {
-        Ok(pair) => pair,
-        Err(e) => return ToolExecResult::err(e),
-    };
-    let prefix = literal_glob_prefix(pattern);
-    let walk_start = if prefix.as_os_str().is_empty() {
-        base_dir.clone()
-    } else {
-        let joined = base_dir.join(&prefix);
-        if joined.exists() {
-            joined
-        } else {
-            base_dir.clone()
-        }
-    };
-
-    let started = Instant::now();
-    let mut matched = Vec::new();
-    for (visits, entry) in WalkBuilder::new(&walk_start)
-        .hidden(false)
-        .filter_entry(|e| {
-            e.depth() == 0
-                || (e.file_name() != OsStr::new(".git") && !is_blocked_selt_internal_path(e.path()))
-        })
-        .build()
-        .flatten()
-        .enumerate()
-    {
-        if visits >= MAX_GREP_VISITS || started.elapsed() >= SEARCH_WALL_BUDGET {
-            break;
-        }
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let Ok(canon) = fs::canonicalize(p) else {
-            continue;
-        };
-        if !is_under_root(&canon, &root) || is_blocked_selt_internal_path(&canon) {
-            continue;
-        }
-        let Ok(rel_base) = canon.strip_prefix(&base_dir) else {
-            continue;
-        };
-        let rel_str = rel_base.to_string_lossy().replace('\\', "/");
-        if matcher.is_match(&rel_str) {
-            let rel_root = canon
-                .strip_prefix(&root)
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or(rel_str);
-            matched.push(rel_root);
-            if matched.len() >= MAX_GLOB_RESULTS {
-                break;
-            }
-        }
-    }
-
-    if matched.is_empty() {
-        return ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
-    }
-    matched.sort();
-    let mut res = ToolExecResult::ok(matched.join("\n"));
-    res.repro = Some(format!("glob {pattern}"));
-    res
-}
-
 /// Decode a POSIX single-quoted token starting at the opening `'` (`'\''` -> `'`).
 /// Returns `(decoded, next_byte_index)` when cleanly closed before whitespace/EOF/punctuation.
 fn parse_posix_single_quoted(prompt: &str, quote_idx: usize) -> Option<(String, usize)> {
@@ -962,6 +718,7 @@ fn expand_file_tags_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stall::GREP_NO_MATCHES_PREFIX;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

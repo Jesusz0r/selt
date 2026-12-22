@@ -6,6 +6,7 @@ pub mod browser;
 pub mod desktop;
 pub mod fs_edit;
 pub(crate) mod fs_instructions;
+pub(crate) mod fs_search;
 pub mod fs_tools;
 pub mod handoff;
 pub mod memory;
