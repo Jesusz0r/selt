@@ -1751,7 +1751,7 @@ impl WebPreviewManager {
         terminal_id: Option<&str>,
     ) -> Vec<(String, bool)> {
         let tid = terminal_id.map(str::trim).filter(|s| !s.is_empty());
-        let mut out = Vec::new();
+        let mut out: Vec<(String, bool)> = Vec::new();
         let mut push_url = |raw_url: &str| {
             if let Ok(norm) = normalize_preview_url(raw_url)
                 && let Some(origin) =
