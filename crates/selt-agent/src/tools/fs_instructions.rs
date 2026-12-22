@@ -172,7 +172,7 @@ pub(super) fn attach_rule_bodies(
     attach_rule_bodies_for_files(ctx, root, &[canon], output);
 }
 
-fn attach_rule_bodies_for_files(
+pub(super) fn attach_rule_bodies_for_files(
     ctx: &ToolContext,
     root: &Path,
     canon_files: &[&Path],

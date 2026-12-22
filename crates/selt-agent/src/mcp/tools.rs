@@ -10,8 +10,9 @@ use crate::mcp::config::{
     MAX_MCP_TOOL_BYTES, MAX_MCP_TOOLS, MCP_RESULT_BYTES, SCHEMA_CAP, SCHEMA_MAX_DEPTH,
 };
 
-pub const KERNEL_TOOL_NAMES: [&str; 10] = [
+pub const KERNEL_TOOL_NAMES: [&str; 11] = [
     "read_file",
+    "read_files",
     "write_file",
     "edit",
     "grep",

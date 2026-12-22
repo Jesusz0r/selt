@@ -508,11 +508,7 @@ fn push_replay_message_entries(
                             entry_id,
                             call_id,
                             name,
-                            path: b
-                                .get("input")
-                                .and_then(|i| i.get("path"))
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string),
+                            path: b.get("input").and_then(crate::tools::tool_input_path_hint),
                             output: "completed".into(),
                             ok: true,
                             expanded: false,

@@ -1,4 +1,4 @@
-//! Filesystem tools (`read_file`, `edit`, `write_file`, `grep`, `glob`).
+//! Filesystem tools (`read_file`, `read_files`, `edit`, `write_file`, `grep`, `glob`).
 //! Writes, edits, `grep`, `glob`, and Worldline candidates are strictly confined to `cwd`;
 //! non-Worldline reads may access external files/directories except hard-blocked sensitive paths.
 
@@ -24,10 +24,11 @@ use crate::tools::fs_instructions::{attach_nested_agents_for_files, mark_instruc
 use crate::tools::{ToolContext, ToolExecResult};
 
 pub use crate::tools::fs_edit::{apply_atomic_edits, run_edit, run_write_file};
-pub(super) use crate::tools::fs_instructions::attach_rule_bodies;
 pub use crate::tools::fs_instructions::clear_injected_path_rules;
+pub(super) use crate::tools::fs_instructions::{attach_rule_bodies, attach_rule_bodies_for_files};
 
 pub const READ_CAP_BYTES: usize = 40 * 1024;
+pub const READ_FILES_BATCH_CAP_BYTES: usize = 160 * 1024;
 pub const GREP_CAP_BYTES: usize = 64 * 1024;
 pub const MAX_GREP_VISITS: usize = 2_000;
 pub const FILE_TAG_ATTACH_CAP: usize = 8;
@@ -394,6 +395,80 @@ pub fn run_read_file(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let mut res = ToolExecResult::ok(text);
     res.touched_path = Some(canon.display().to_string());
     res.repro = Some(format!("read_file {path}"));
+    res
+}
+
+pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
+    let Some(paths) = input.get("paths").and_then(Value::as_array) else {
+        return ToolExecResult::err("error: read_files.paths is required");
+    };
+    let requested_paths: Vec<&str> = paths
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if requested_paths.is_empty() {
+        return ToolExecResult::err("error: read_files.paths is required");
+    }
+    let mut sections = Vec::new();
+    let mut read_targets: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut seen_canons: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
+    let mut any_ok = false;
+    let mut any_refused = false;
+    for (idx, &p) in requested_paths.iter().enumerate() {
+        let (root, canon) = match resolve_read_path(ctx, p) {
+            Ok(pair) => pair,
+            Err(err) => {
+                sections.push(format!("=== {p} ===\n{err}"));
+                continue;
+            }
+        };
+        if !seen_canons.insert(canon.clone()) {
+            continue;
+        }
+        if let Err(err) = gate_secret_read(ctx, &root, &canon) {
+            any_refused = true;
+            sections.push(format!("=== {p} ===\n{err}"));
+            continue;
+        }
+        let body = match read_bounded_text(p, &canon, None, None, None) {
+            Ok(b) => b,
+            Err(err) => {
+                sections.push(format!("=== {p} ===\n{err}"));
+                continue;
+            }
+        };
+        let sec = format!("=== {p} ===\n{body}");
+        if total_bytes + sec.len() > READ_FILES_BATCH_CAP_BYTES {
+            let omitted = requested_paths[idx..].join(", ");
+            sections.push(format!(
+                "...[omitted due to batch cap — read with read_file: {omitted}]"
+            ));
+            break;
+        }
+        any_ok = true;
+        total_bytes += sec.len();
+        sections.push(sec);
+        if !body.contains("...[truncated at") {
+            mark_instruction_file_seen(ctx.current_session_id.as_deref(), &root, &canon);
+        }
+        read_targets.push((root, canon));
+    }
+    let mut combined = sections.join("\n\n");
+    if let Some((first_root, _)) = read_targets.first() {
+        let canons: Vec<&Path> = read_targets.iter().map(|(_, c)| c.as_path()).collect();
+        attach_rule_bodies_for_files(ctx, first_root, &canons, &mut combined);
+    }
+    let mut res = if any_ok {
+        ToolExecResult::ok(combined)
+    } else if any_refused {
+        ToolExecResult::refused(combined)
+    } else {
+        ToolExecResult::err(combined)
+    };
+    res.repro = Some(format!("read_files {}", requested_paths.join(" ")));
     res
 }
 
@@ -1284,6 +1359,132 @@ mod tests {
         clear_injected_path_rules(ctx.current_session_id.as_deref(), Some(&dir));
         let third = run_read_file(&ctx, &serde_json::json!({ "path": "src/f1.rs" }));
         assert_eq!(third.content.matches("<path_rule ").count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_files_reads_batch_deduplicates_rules_and_honors_batch_cap() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("selt-rfs-batch-{}-{ns}", std::process::id()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("dir_sample")).unwrap();
+        fs::create_dir_all(dir.join("big")).unwrap();
+        fs::write(dir.join("dir_sample/a.txt"), "hello\n").unwrap();
+        let skill_dir = dir.join(".agents/skills/rust-rule");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            format!(
+                "---\nname: rust-rule\npaths: [\"src/**/*.rs\"]\n---\nBATCH_RULE_{}",
+                "R".repeat(5_000)
+            ),
+        )
+        .unwrap();
+        // 5 x ~10 KiB = ~50 KiB > 40 KiB single-file cap, under 160 KiB batch cap.
+        for i in 1..=5 {
+            fs::write(
+                dir.join(format!("src/f{i}.rs")),
+                format!("// file {i}\n{}", "a".repeat(10_000)),
+            )
+            .unwrap();
+        }
+        // 6 x 35 KiB = 210 KiB > 160 KiB batch cap.
+        for i in 1..=6 {
+            fs::write(dir.join(format!("big/b{i}.txt")), "b".repeat(35_000)).unwrap();
+        }
+        let skills = crate::skills::scan_skills(&[dir.join(".agents/skills")]).skills;
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: std::collections::BTreeSet::new(),
+            protected_paths: std::collections::BTreeSet::new(),
+            skills,
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: Some(format!("sess-rfs-batch-{ns}")),
+            provider: None,
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+
+        let missing_err = run_read_files(&ctx, &serde_json::json!({}));
+        assert!(missing_err.is_error);
+        assert_eq!(missing_err.content, "error: read_files.paths is required");
+
+        let empty_err = run_read_files(&ctx, &serde_json::json!({ "paths": [] }));
+        assert!(empty_err.is_error);
+        assert_eq!(empty_err.content, "error: read_files.paths is required");
+
+        let all_missing = run_read_files(
+            &ctx,
+            &serde_json::json!({ "paths": ["nope1.rs", "nope2.rs"] }),
+        );
+        assert!(all_missing.is_error);
+        assert!(all_missing.executed);
+
+        // Secret refusal when no files succeed marks result as refused (executed = false).
+        fs::write(dir.join(".env"), "API_KEY=secret\n").unwrap();
+        let ask_ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: std::collections::BTreeSet::new(),
+            protected_paths: std::collections::BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Ask,
+            permission_rules: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+        let refused = run_read_files(&ask_ctx, &serde_json::json!({ "paths": [".env"] }));
+        assert!(refused.is_error);
+        assert!(!refused.executed);
+
+        // Duplicate paths within one call are deduplicated before emitting sections.
+        let batch = run_read_files(
+            &ctx,
+            &serde_json::json!({
+                "paths": ["src/f1.rs", "./src/f1.rs", "src/f2.rs", "src/f3.rs", "src/f4.rs", "src/f5.rs", "dir_sample", "missing.rs"]
+            }),
+        );
+        assert!(!batch.is_error);
+        assert_eq!(batch.content.matches("// file 1").count(), 1);
+        for i in 1..=5 {
+            assert!(batch.content.contains(&format!("=== src/f{i}.rs ===")));
+        }
+        assert!(batch.content.contains("a.txt"));
+        assert!(batch.content.contains("=== missing.rs ==="));
+        assert!(batch.content.contains("error:"));
+        assert_eq!(batch.content.matches("<path_rule ").count(), 1);
+        assert!(batch.content.contains("BATCH_RULE_"));
+
+        let capped = run_read_files(
+            &ctx,
+            &serde_json::json!({
+                "paths": ["big/b1.txt", "big/b2.txt", "big/b3.txt", "big/b4.txt", "big/b5.txt", "big/b6.txt"]
+            }),
+        );
+        assert!(!capped.is_error);
+        assert!(capped.content.contains("=== big/b1.txt ==="));
+        assert!(
+            capped
+                .content
+                .contains("...[omitted due to batch cap — read with read_file:")
+        );
+        assert!(capped.content.contains("big/b6.txt"));
 
         let _ = fs::remove_dir_all(&dir);
     }

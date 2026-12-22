@@ -896,10 +896,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
             for (idx, name, inp) in runnable_builtins.iter().chain(runnable_mcp.iter()) {
                 let call_id = tool_uses[*idx].0.clone();
-                let path_hint = inp
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
+                let path_hint = crate::tools::tool_input_path_hint(inp);
                 self.config
                     .sidecar
                     .emit_tool_start(name, path_hint.as_deref());

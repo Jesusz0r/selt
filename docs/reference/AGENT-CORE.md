@@ -374,7 +374,7 @@ footprint, not these numbers.
   write/edit bodies are errors, never implicit empty writes. Domain-specific
   validation stays with each tool's owner; MCP schemas stay server-owned.
 - `read_file` reads one path (with optional line range or byte continuation).
-  `read_files` reads 1–10 whole files or lists directories through the same
+  `read_files` reads 1–20 whole files or lists directories through the same
   bounded reader; it does not accept offsets or line ranges. Tool schemas also drive runtime argument
   validation; unsupported fields are rejected rather than silently ignored.
 - Glob traversal starts at the literal path prefix, preserving ancestor ignore

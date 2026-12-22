@@ -1,5 +1,5 @@
 //! Built-in tool schemas, execution context, and dispatcher (`read_file`,
-//! `edit`, `write_file`, `grep`, `glob`, `bash`, `fetch`, `preview`).
+//! `read_files`, `edit`, `write_file`, `grep`, `glob`, `bash`, `fetch`, `preview`).
 
 pub mod bash;
 pub mod browser;
@@ -150,7 +150,7 @@ fn obj_schema(required: Vec<&str>, props: Vec<(&str, ToolSchema)>) -> ToolSchema
     }
 }
 
-/// All 8 built-in core tools with paired wire schemas and runtime validation schemas.
+/// Built-in core tools with paired wire schemas and runtime validation schemas.
 pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
     vec![
         BuiltinToolDef {
@@ -178,6 +178,39 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                     ("end_line", int_prop(Some(1.0), None)),
                     ("offset", int_prop(Some(0.0), None)),
                 ],
+            ),
+        },
+        BuiltinToolDef {
+            name: "read_files",
+            wire_definition: json!({
+                "name": "read_files",
+                "description": "Read 1-20 files or list dirs in one batch call (prefer over multiple read_file calls or shell cat/ls when reading several whole files).",
+                "input_schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["paths"],
+                    "properties": {
+                        "paths": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 20,
+                            "items": { "type": "string", "minLength": 1 }
+                        }
+                    }
+                }
+            }),
+            schema: obj_schema(
+                vec!["paths"],
+                vec![(
+                    "paths",
+                    ToolSchema {
+                        kind: SchemaType::Array,
+                        min_items: Some(1),
+                        max_items: Some(20),
+                        items: Some(Box::new(str_prop(Some(1)))),
+                        ..Default::default()
+                    },
+                )],
             ),
         },
         BuiltinToolDef {
@@ -317,7 +350,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "bash",
             wire_definition: json!({
                 "name": "bash",
-                "description": "Run a shell command in the project dir. Prefer read_file, grep, glob, edit, write_file over cat/sed/grep/find; use bash for builds, tests, git, and CLIs.",
+                "description": "Run a shell command in the project dir. Prefer read_file/read_files, grep, glob, edit, write_file over cat/sed/grep/find; use bash for builds, tests, git, and CLIs.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -523,10 +556,37 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
     ]
 }
 
+/// Compact path display label for live TUI/sidecar `ToolStart` and resumed transcripts.
+/// Supports single-path tools (`path`) and multi-path batch tools (`paths`, e.g. `read_files`).
+pub(crate) fn tool_input_path_hint(input: &Value) -> Option<String> {
+    if let Some(p) = input
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(p.to_string());
+    }
+    let paths: Vec<&str> = input
+        .get("paths")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    match paths.as_slice() {
+        [] => None,
+        [only] => Some((*only).to_string()),
+        [first, rest @ ..] => Some(format!("{first} (+{} more)", rest.len())),
+    }
+}
+
 /// Execute one validated built-in tool call under `ctx`.
 pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolExecResult {
     match name {
         "read_file" => fs_tools::run_read_file(ctx, input),
+        "read_files" => fs_tools::run_read_files(ctx, input),
         "edit" | "edit_file" => fs_tools::run_edit(ctx, input),
         "write_file" => fs_tools::run_write_file(ctx, input),
         "grep" => fs_tools::run_grep(ctx, input),
@@ -542,5 +602,29 @@ pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> Too
         "schedule" => schedule::run_schedule(ctx, input),
         "secret" => secret::run_secret(ctx, input),
         other => ToolExecResult::refused(format!("error: unknown tool '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_input_path_hint_formats_single_and_batch_paths() {
+        assert_eq!(
+            tool_input_path_hint(&json!({ "path": " src/lib.rs " })).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            tool_input_path_hint(&json!({ "paths": ["src/a.rs"] })).as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            tool_input_path_hint(&json!({ "paths": ["src/a.rs", "src/b.rs", "src/c.rs"] }))
+                .as_deref(),
+            Some("src/a.rs (+2 more)")
+        );
+        assert_eq!(tool_input_path_hint(&json!({ "paths": [] })), None);
+        assert_eq!(tool_input_path_hint(&json!({ "command": "ls" })), None);
     }
 }
