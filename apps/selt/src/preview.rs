@@ -493,8 +493,8 @@ fn overlay_card<S: 'static>(
         .padding(20.0)
         .child(
             col()
-                .w(340.0)
-                .max_w(420.0)
+                .w_full()
+                .max_w(400.0)
                 .padding(18.0)
                 .gap(10.0)
                 .radius(radius::LG)
@@ -520,6 +520,7 @@ fn overlay_card<S: 'static>(
                         .w_full()
                         .pt(4.0)
                         .gap(8.0)
+                        .center_y()
                         .justify_end()
                         .child(crate::copy_button::copy_text_button::<S>(
                             copy_key,

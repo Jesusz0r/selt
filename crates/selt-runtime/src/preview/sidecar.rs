@@ -173,9 +173,9 @@ pub(crate) fn wait_for_profile_shutdown(cache_dir: Option<&Path>) {
     }
 }
 
+use crate::process_cleanup::{ChildExitKind, format_exit_kind};
 #[cfg(unix)]
-use crate::process_cleanup::child_exit_unreaped;
-use crate::process_cleanup::{ChildExitKind, child_has_exited_unreaped, format_exit_kind};
+use crate::process_cleanup::{child_exit_unreaped, child_has_exited_unreaped};
 
 pub(crate) enum SidecarRecv {
     Event(BrowserEngineEvent),
@@ -443,19 +443,59 @@ impl BrowserEngineProcess {
         &self.backend_name
     }
 
-    pub(crate) fn crash_diagnostic(&self) -> String {
-        let exit = self.last_exit.or_else(|| {
+    fn probe_exit_for_diagnostic(&mut self) -> Option<ChildExitKind> {
+        let probe_once = |child: &mut Child, reaped: &mut bool| -> Option<ChildExitKind> {
             #[cfg(unix)]
             {
-                self.child
-                    .as_ref()
-                    .and_then(|child| child_exit_unreaped(child.id()))
+                let _ = reaped;
+                child_exit_unreaped(child.id())
             }
             #[cfg(not(unix))]
             {
-                None
+                match child.try_wait() {
+                    Ok(None) => None,
+                    Ok(Some(status)) => {
+                        *reaped = true;
+                        status
+                            .code()
+                            .map(ChildExitKind::Exited)
+                            .or(Some(ChildExitKind::Unknown))
+                    }
+                    Err(_) => Some(ChildExitKind::Unknown),
+                }
             }
-        });
+        };
+        let dead = self.dead.load(Ordering::Acquire);
+        let child = self.child.as_mut()?;
+        if let Some(kind) = probe_once(child, &mut self.reaped) {
+            return Some(kind);
+        }
+        if !dead {
+            return None;
+        }
+        // On macOS stdout EOF can arrive a few ms before the kernel transitions a
+        // crashed child into zombie/corpse state; wait briefly for the exit status.
+        let deadline = Instant::now() + Duration::from_millis(25);
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+            if let Some(kind) = probe_once(child, &mut self.reaped) {
+                return Some(kind);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn crash_diagnostic(&mut self) -> String {
+        let exit = match self.last_exit {
+            Some(kind) => Some(kind),
+            None => {
+                let probed = self.probe_exit_for_diagnostic();
+                if probed.is_some() {
+                    self.last_exit = probed;
+                }
+                probed
+            }
+        };
         let lines: Vec<String> = self
             .stderr_tail
             .lock()

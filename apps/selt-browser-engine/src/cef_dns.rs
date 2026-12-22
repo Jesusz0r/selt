@@ -215,6 +215,10 @@ pub(crate) struct DnsDenyContext {
 struct IoCallback(Option<Callback>);
 
 impl IoCallback {
+    fn new(cb: Callback) -> Self {
+        Self(Some(cb))
+    }
+
     fn take(&mut self) -> Option<Callback> {
         self.0.take()
     }
@@ -222,10 +226,12 @@ impl IoCallback {
 
 impl Drop for IoCallback {
     fn drop(&mut self) {
-        if let Some(cb) = self.0.take()
-            && DNS_SHUTTING_DOWN.load(Ordering::Acquire)
-        {
-            // Never release CEF handles off-thread during shutdown.
+        if let Some(cb) = self.0.take() {
+            // Every normal path explicitly takes `cb` on `ThreadId::IO` (in
+            // `ResumeCallbackTask::execute` or in `resolve_async` on `try_send`
+            // error). Any untaken handle reaching `Drop` occurs during shutdown
+            // drain, worker unwind, or a torn-down task where releasing off-thread
+            // crashes Chromium.
             std::mem::forget(cb);
         }
     }
@@ -270,7 +276,7 @@ wrap_task! {
 
 struct DnsJob {
     host: String,
-    callback: Option<Callback>,
+    callback: Option<IoCallback>,
     deny_ctx: Option<DnsDenyContext>,
 }
 
@@ -312,10 +318,8 @@ fn dns_worker_tx() -> Option<SyncSender<DnsJob>> {
                         break;
                     };
                     if DNS_SHUTTING_DOWN.load(Ordering::Acquire) {
-                        // Never call `callback.cancel()` or release CEF handles off-thread during shutdown.
-                        if let Some(cb) = job.callback {
-                            std::mem::forget(cb);
-                        }
+                        // Dropping `job` invokes `IoCallback::drop`, which forgets the
+                        // handle so it is never cancelled or released off-thread.
                         break;
                     }
                     let verdict = check_dns_rebinding_guard(&job.host, false);
@@ -323,11 +327,10 @@ fn dns_worker_tx() -> Option<SyncSender<DnsJob>> {
                         continue;
                     };
                     if DNS_SHUTTING_DOWN.load(Ordering::Acquire) {
-                        std::mem::forget(callback);
                         break;
                     }
                     let mut task = ResumeCallbackTask::new(
-                        Arc::new(Mutex::new(IoCallback(Some(callback)))),
+                        Arc::new(Mutex::new(callback)),
                         verdict,
                         job.deny_ctx,
                     );
@@ -351,11 +354,7 @@ pub(crate) fn shutdown_dns_pool() {
     if let Some(pool) = pool {
         drop(pool.tx);
         if let Ok(rx) = pool.rx.try_lock() {
-            while let Ok(mut job) = rx.try_recv() {
-                if let Some(cb) = job.callback.take() {
-                    std::mem::forget(cb);
-                }
-            }
+            while rx.try_recv().is_ok() {}
         }
     }
 }
@@ -373,11 +372,16 @@ pub(crate) fn resolve_async(
     };
     match tx.try_send(DnsJob {
         host,
-        callback: Some(callback),
+        callback: Some(IoCallback::new(callback)),
         deny_ctx,
     }) {
         Ok(()) => true,
-        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        Err(TrySendError::Full(mut job)) | Err(TrySendError::Disconnected(mut job)) => {
+            if let Some(mut io_cb) = job.callback.take() {
+                drop(io_cb.take());
+            }
+            false
+        }
     }
 }
 
@@ -398,7 +402,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shutdown_flag_rejects_new_jobs() {
+    fn host_normalization_and_literal_checks_work() {
         // Verify normalize_dns_host and literal checks are unaffected.
         assert_eq!(normalize_dns_host("  [::1%lo0] "), ("::1%lo0", "::1"));
         assert!(

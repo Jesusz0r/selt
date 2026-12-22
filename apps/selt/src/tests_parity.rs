@@ -197,7 +197,29 @@ fn attention_toast_and_clickable_attention_item_jump_to_terminal() {
     // Attention popover items are also clickable to focus that terminal
     rt.update(|s, _| s.terminals.activate_tab(0));
     rt.click("topbar-attention-pill");
-    assert!(rt.presented("attention-popover").is_some());
+    let popover_rect = rt
+        .presented("attention-popover")
+        .expect("attention-popover")
+        .0;
+    let item_rect = rt
+        .presented("attention-item-0")
+        .expect("attention-item-0")
+        .0;
+    let copy_rect = rt
+        .presented("attention-item-copy-0")
+        .expect("attention-item-copy-0")
+        .0;
+    assert!(
+        copy_rect[2] >= 17.5
+            && copy_rect[0] + copy_rect[2] <= popover_rect[0] + popover_rect[2] + 0.5
+            && item_rect[0] + item_rect[2] <= copy_rect[0] + 0.5,
+        "attention copy button out of bounds or overlaps row: {copy_rect:?} vs {item_rect:?} in {popover_rect:?}"
+    );
+    rt.click("attention-item-copy-0");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_modal, ActiveModal::Attention);
+    assert_eq!(rt.state.terminals.active, Some(0));
+
     rt.click("attention-item-0");
     assert_eq!(rt.state.terminals.active, Some(1));
     assert_ne!(rt.state.active_modal, ActiveModal::Attention);
@@ -1149,16 +1171,35 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
             .presented("schedules-load-error-text")
             .expect("schedules-load-error-text")
             .0;
+        let load_copy_rect = rt
+            .presented("schedules-load-error-copy")
+            .expect("schedules-load-error-copy")
+            .0;
         assert!(
             load_err_rect[0] + load_err_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5
                 && load_err_rect[3] > 24.0,
             "load error text must wrap within schedules-pane: {load_err_rect:?} vs {pane_rect:?}"
         );
+        assert!(
+            load_copy_rect[2] >= 17.5
+                && load_copy_rect[0] + load_copy_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5,
+            "load error copy button out of bounds: {load_copy_rect:?} vs {pane_rect:?}"
+        );
         if let Some((form_err_rect, _)) = rt.presented("schedules-form-error") {
+            let form_copy_rect = rt
+                .presented("schedules-form-error-copy")
+                .expect("schedules-form-error-copy")
+                .0;
             assert!(
                 form_err_rect[0] + form_err_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5
                     && form_err_rect[3] > 24.0,
                 "form error text must wrap within schedules-pane: {form_err_rect:?} vs {pane_rect:?}"
+            );
+            assert!(
+                form_copy_rect[2] >= 17.5
+                    && form_copy_rect[0] + form_copy_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5
+                    && form_err_rect[0] + form_err_rect[2] <= form_copy_rect[0] + 0.5,
+                "form error copy button out of bounds or overlaps text: {form_copy_rect:?} vs {form_err_rect:?} in {pane_rect:?}"
             );
         }
 
@@ -1166,6 +1207,87 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.stacked_toasts.len(), 2);
     }
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn preview_error_and_crash_cards_expose_copy_button_within_bounds() {
+    let data_dir = temp_dir("preview-error-copy");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.seed_preview_scene();
+    let preview_id = state
+        .previews
+        .active_session()
+        .expect("seeded preview session")
+        .state
+        .preview_id
+        .clone();
+    state.previews.seed_demo_preview_failure(
+        &preview_id,
+        Some("Web Preview browser engine exited unexpectedly (signal SIGTRAP (5))"),
+        None,
+    );
+
+    let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
+    let card_rect = rt
+        .presented("preview-crash-card")
+        .expect("preview-crash-card")
+        .0;
+    let copy_rect = rt
+        .presented("preview-crash-copy")
+        .expect("preview-crash-copy")
+        .0;
+    let restart_rect = rt
+        .presented("preview-restart-sidecar")
+        .expect("preview-restart-sidecar")
+        .0;
+    assert!(
+        copy_rect[0] >= card_rect[0] - 0.5
+            && copy_rect[0] + copy_rect[2] <= restart_rect[0] + 0.5
+            && restart_rect[0] + restart_rect[2] <= card_rect[0] + card_rect[2] + 0.5,
+        "crash card buttons out of bounds or overlapping: copy={copy_rect:?} restart={restart_rect:?} card={card_rect:?}"
+    );
+    rt.click("preview-crash-copy");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.previews.sidecar_crashed());
+
+    rt.update(|s, _| {
+        s.previews.seed_demo_preview_failure(
+            &preview_id,
+            None,
+            Some("ERR_CONNECTION_REFUSED at http://localhost:3000/dashboard"),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let err_card_rect = rt
+        .presented("preview-error-card")
+        .expect("preview-error-card")
+        .0;
+    let err_copy_rect = rt
+        .presented("preview-error-copy")
+        .expect("preview-error-copy")
+        .0;
+    let retry_rect = rt
+        .presented("preview-retry-load")
+        .expect("preview-retry-load")
+        .0;
+    assert!(
+        err_copy_rect[0] >= err_card_rect[0] - 0.5
+            && err_copy_rect[0] + err_copy_rect[2] <= retry_rect[0] + 0.5
+            && retry_rect[0] + retry_rect[2] <= err_card_rect[0] + err_card_rect[2] + 0.5,
+        "error card buttons out of bounds or overlapping: copy={err_copy_rect:?} retry={retry_rect:?} card={err_card_rect:?}"
+    );
+    rt.click("preview-error-copy");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .previews
+            .session_by_id(&preview_id)
+            .and_then(|s| s.state.last_load_error.as_deref()),
+        Some("ERR_CONNECTION_REFUSED at http://localhost:3000/dashboard"),
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
 }

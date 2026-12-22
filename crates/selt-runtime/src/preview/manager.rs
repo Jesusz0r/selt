@@ -1307,9 +1307,9 @@ impl WebPreviewManager {
         self.last_hover = None;
     }
 
-    fn sidecar_crash_diagnostic(&self) -> String {
+    fn sidecar_crash_diagnostic(&mut self) -> String {
         self.process
-            .as_ref()
+            .as_mut()
             .map(BrowserEngineProcess::crash_diagnostic)
             .unwrap_or_else(|| "Web Preview browser engine exited unexpectedly".to_string())
     }
@@ -2918,6 +2918,24 @@ impl WebPreviewManager {
         self.last_active_by_project
             .insert(project_id.to_string(), preview_id.clone());
         preview_id
+    }
+
+    /// Sets simulated sidecar crash and/or load-error state for headless UI tests.
+    pub fn seed_demo_preview_failure(
+        &mut self,
+        preview_id: &str,
+        sidecar_crash: Option<&str>,
+        load_error: Option<&str>,
+    ) {
+        self.sidecar_crashed = sidecar_crash.is_some();
+        self.sidecar_crash_message = sidecar_crash.map(str::to_string);
+        if let Some(sess) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.state.preview_id == preview_id)
+        {
+            sess.state.last_load_error = load_error.map(str::to_string);
+        }
     }
 
     fn ensure_sidecar(&mut self) -> Result<(), String> {

@@ -1324,13 +1324,27 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
 
     if let Some(err) = &state.schedules_ui.form_error {
         form = form.child(
-            text(err.clone())
-                .key("schedules-form-error")
-                .font(TextStyle::new(11.0, 500.0))
-                .color(p.red)
+            row()
                 .w_full()
                 .min_w(0.0)
-                .wrap_anywhere(),
+                .items_start()
+                .gap(8.0)
+                .child(
+                    text(err.clone())
+                        .key("schedules-form-error")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(p.red)
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+                .child(crate::copy_button::copy_icon_button::<AppState>(
+                    "schedules-form-error-copy",
+                    "Copy error",
+                    err.clone(),
+                    p,
+                )),
         );
     }
 
