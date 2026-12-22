@@ -88,6 +88,9 @@ fn prepare_cli_command_with_env(
                     map.entry("terminalId".to_string())
                         .or_insert_with(|| Value::String(terminal_id));
                 }
+                if get_non_empty("SELT_EXTERNAL_CLI").is_some() {
+                    map.insert("externalCli".to_string(), Value::Bool(true));
+                }
             }
         }
         "verify" => {
@@ -383,6 +386,39 @@ fn parse_log_kind(raw: Option<&str>) -> PreviewLogKind {
         Some("errors") => PreviewLogKind::Errors,
         _ => PreviewLogKind::All,
     }
+}
+
+fn check_external_cli_preview_origin(
+    data_dir: &std::path::Path,
+    target_project: &str,
+    expected_origin: Option<&str>,
+    target_origins: &[(String, bool)],
+) -> Result<(), String> {
+    let mut external_origins = Vec::new();
+    if let Some(exp) = expected_origin.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(norm) = selt_shared::web_preview::normalize_preview_url(exp)
+        && !norm.is_localhost
+        && let Some(origin) = selt_shared::permissions::normalize_preview_origin_rule(&norm.url)
+    {
+        external_origins.push(origin);
+    }
+    for (origin, is_localhost) in target_origins {
+        if !*is_localhost && !external_origins.iter().any(|o| o == origin) {
+            external_origins.push(origin.clone());
+        }
+    }
+    if external_origins.is_empty() {
+        return Ok(());
+    }
+    let rules = selt_runtime::permissions_store::load_project_permissions(data_dir, target_project);
+    for origin in external_origins {
+        if !rules.preview_origins.iter().any(|r| r == &origin) {
+            return Err(format!(
+                "External preview origin {origin} is not allowed for external CLIs. Localhost URLs are allowed automatically; to allow {origin}, add it under Selt Settings -> Permissions -> Preview Origins."
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgentRequest, String> {
@@ -903,22 +939,6 @@ impl AppState {
                         return;
                     }
                 };
-                // Resolve `{{secret:sec_...}}` handles blindly inside Fill / Type before CEF sees them.
-                match &mut req {
-                    PreviewAgentRequest::Fill { text, .. }
-                    | PreviewAgentRequest::Type { text, .. }
-                        if text.contains("{{secret:") =>
-                    {
-                        match self.secret_vault.resolve_tokens(text) {
-                            Ok((resolved, _)) => *text = resolved,
-                            Err(err) => {
-                                let _ = pending.reply_tx.send(CliControlResponse::err(err));
-                                return;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
                 let is_handoff = matches!(req, PreviewAgentRequest::Handoff { .. });
                 let is_close = matches!(req, PreviewAgentRequest::Close { .. });
                 let is_open = matches!(req, PreviewAgentRequest::Open { .. });
@@ -936,6 +956,70 @@ impl AppState {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
+                let is_external_cli_caller =
+                    pending.command.get("mcpBridge").and_then(Value::as_bool) == Some(true)
+                        || pending.command.get("externalCli").and_then(Value::as_bool)
+                            == Some(true)
+                        || terminal_id.as_deref().is_some_and(|tid| {
+                            self.terminals.tabs.iter().any(|tab| {
+                                tab.id == tid
+                                    && matches!(
+                                        tab.kind,
+                                        selt_terminal::state::TerminalTabKind::ExternalCli { .. }
+                                    )
+                            })
+                        });
+                let mut effective_expected_origin = expected_origin;
+                if is_external_cli_caller {
+                    if matches!(
+                        &req,
+                        PreviewAgentRequest::Fill { text, .. }
+                            | PreviewAgentRequest::Type { text, .. }
+                            if text.contains("{{secret:")
+                    ) {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(
+                            "Vaulted {{secret:...}} handles are not supported for external CLI preview calls.",
+                        ));
+                        return;
+                    }
+                    let target_origins = self.previews.target_origins_for_request(
+                        &req,
+                        Some(&target_project),
+                        terminal_id.as_deref(),
+                    );
+                    if let Err(err) = check_external_cli_preview_origin(
+                        self.workspace.data_dir(),
+                        &target_project,
+                        effective_expected_origin.as_deref(),
+                        &target_origins,
+                    ) {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                        return;
+                    }
+                    if effective_expected_origin.is_none()
+                        && !is_open
+                        && !is_close
+                        && let Some((origin, _)) = target_origins.first()
+                    {
+                        effective_expected_origin = Some(origin.clone());
+                    }
+                }
+                // Resolve `{{secret:sec_...}}` handles blindly inside Fill / Type before CEF sees them.
+                match &mut req {
+                    PreviewAgentRequest::Fill { text, .. }
+                    | PreviewAgentRequest::Type { text, .. }
+                        if text.contains("{{secret:") =>
+                    {
+                        match self.secret_vault.resolve_tokens(text) {
+                            Ok((resolved, _)) => *text = resolved,
+                            Err(err) => {
+                                let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 let handoff_request_id = pending
                     .command
                     .get("handoffRequestId")
@@ -945,7 +1029,7 @@ impl AppState {
                     match self.previews.submit_agent_rpc(
                         req,
                         Some(&target_project),
-                        expected_origin.as_deref(),
+                        effective_expected_origin.as_deref(),
                         terminal_id.as_deref(),
                     ) {
                         Ok(rpc_id) => {
@@ -980,7 +1064,7 @@ impl AppState {
                 let resp = self.previews.handle_agent_request_with_context(
                     req,
                     Some(&target_project),
-                    expected_origin.as_deref(),
+                    effective_expected_origin.as_deref(),
                     terminal_id.as_deref(),
                 );
                 self.finish_agent_preview_response(
@@ -1863,6 +1947,197 @@ mod tests {
                 .plan_board_ui
                 .external_no_progress_hops
                 .contains_key(&ext_tid)
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn external_cli_preview_enforces_origin_allowlist_and_blocks_secrets() {
+        use selt_runtime::permissions_store::add_project_permission_rule;
+        use selt_shared::permissions::PermissionRuleKind;
+        use selt_terminal::state::TerminalTabKind;
+
+        // `prepare_cli_command_with_env` marks `externalCli: true` when `SELT_EXTERNAL_CLI` is set.
+        let (prepared, _) =
+            prepare_cli_command_with_env(json!({ "type": "preview", "action": "status" }), |k| {
+                match k {
+                    "SELT_PROJECT_KEY" => Some("proj-ext".into()),
+                    "SELT_TERMINAL_ID" => Some("term-4".into()),
+                    "SELT_EXTERNAL_CLI" => Some("gemini".into()),
+                    _ => None,
+                }
+            })
+            .unwrap();
+        assert_eq!(prepared["externalCli"], true);
+        assert_eq!(prepared["projectId"], "proj-ext");
+        assert_eq!(prepared["terminalId"], "term-4");
+
+        let data_dir = temp_dir("cli-bridge-ext-preview");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        let proj = state.active_project_key();
+        let ext_tid = state.terminals.seed_demo_tab("Claude", b"");
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == ext_tid) {
+            tab.project_key = proj.clone();
+            tab.kind = TerminalTabKind::ExternalCli {
+                id: "claude".into(),
+                label: "Claude".into(),
+                program: "claude".into(),
+                session_id: None,
+            };
+        }
+
+        let send = |state: &mut AppState, command: Value| -> CliControlResponse {
+            let (tx, rx) = mpsc::channel();
+            state.handle_cli_command(PendingCliCommand {
+                command,
+                reply_tx: tx,
+            });
+            rx.recv().unwrap()
+        };
+
+        // 1. Localhost tab works automatically via MCP bridge and external CLI tab.
+        let local_id =
+            state
+                .previews
+                .seed_demo_preview(&proj, "http://localhost:3000/app", "Local");
+        let local_status = send(
+            &mut state,
+            json!({
+                "type": "preview",
+                "action": "status",
+                "previewId": local_id,
+                "mcpBridge": true,
+            }),
+        );
+        assert!(local_status.ok, "localhost status should be allowed");
+
+        // 2. Vaulted `{{secret:...}}` handles are blocked for external CLI callers (both mcpBridge
+        //    and terminalId belonging to an ExternalCli tab).
+        let secret_mcp = send(
+            &mut state,
+            json!({
+                "type": "preview",
+                "action": "fill",
+                "selector": "#pw",
+                "text": "{{secret:sec_123}}",
+                "mcpBridge": true,
+            }),
+        );
+        assert!(!secret_mcp.ok);
+        assert!(
+            secret_mcp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("{{secret:...}}")
+        );
+        let secret_tab = send(
+            &mut state,
+            json!({
+                "type": "preview",
+                "action": "type",
+                "selector": "#pw",
+                "text": "{{secret:sec_123}}",
+                "terminalId": ext_tid,
+            }),
+        );
+        assert!(!secret_tab.ok);
+
+        // 3. Unapproved external origin is rejected for `open` and for reading an open external tab.
+        let open_ext = send(
+            &mut state,
+            json!({
+                "type": "preview",
+                "action": "open",
+                "url": "https://example.com/docs",
+                "mcpBridge": true,
+            }),
+        );
+        assert!(!open_ext.ok);
+        assert!(
+            open_ext
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("https://example.com")
+        );
+
+        let close_local = send(
+            &mut state,
+            json!({
+                "type": "preview",
+                "action": "close",
+                "previewId": local_id,
+                "mcpBridge": true,
+            }),
+        );
+        assert!(close_local.ok);
+
+        let ext_pid =
+            state
+                .previews
+                .seed_demo_preview(&proj, "https://example.com/app", "External");
+        let ext_status_denied = send(
+            &mut state,
+            json!({
+                "type": "preview",
+                "action": "status",
+                "previewId": ext_pid,
+                "terminalId": ext_tid,
+            }),
+        );
+        assert!(!ext_status_denied.ok);
+        assert!(
+            ext_status_denied
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Preview Origins")
+        );
+
+        // 3b. Navigating an existing unapproved external tab to localhost via explicit `preview_id`
+        //     must also be blocked so an external CLI cannot hijack it or read its old logs.
+        let hijack_ext = send(
+            &mut state,
+            json!({
+                "type": "preview",
+                "action": "open",
+                "url": "http://localhost:3000/app",
+                "previewId": ext_pid,
+                "mcpBridge": true,
+            }),
+        );
+        assert!(!hijack_ext.ok);
+        assert!(
+            hijack_ext
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("https://example.com")
+        );
+
+        // 4. Allowlisting permits `status` on that external origin.
+        add_project_permission_rule(
+            state.workspace.data_dir(),
+            &proj,
+            PermissionRuleKind::Preview,
+            "https://example.com",
+        )
+        .unwrap();
+        let ext_status_allowed = send(
+            &mut state,
+            json!({
+                "type": "preview",
+                "action": "status",
+                "previewId": ext_pid,
+                "mcpBridge": true,
+            }),
+        );
+        assert!(
+            ext_status_allowed.ok,
+            "allowlisted external origin should succeed: {:?}",
+            ext_status_allowed.error
         );
 
         let _ = fs::remove_dir_all(&data_dir);

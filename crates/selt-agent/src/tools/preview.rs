@@ -288,8 +288,168 @@ fn insert_opt_str(map: &mut Map<String, Value>, key: &str, val: Option<String>) 
     }
 }
 
+/// Canonical JSON Schema for the `preview` tool's input parameters.
+/// Shared by `selt-agent` (`input_schema`) and the stdio MCP bridge (`inputSchema`).
+pub(crate) fn preview_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": [
+                    "open",
+                    "reload",
+                    "status",
+                    "screenshot",
+                    "viewport",
+                    "close",
+                    "snapshot",
+                    "click",
+                    "fill",
+                    "type",
+                    "press",
+                    "wait",
+                    "select_option",
+                    "get",
+                    "scroll",
+                    "hover",
+                    "back",
+                    "forward",
+                    "logs",
+                    "handoff"
+                ]
+            },
+            "url": {
+                "type": "string",
+                "description": "Target http(s) URL (open)."
+            },
+            "viewport": {
+                "type": "string",
+                "enum": ["desktop", "tablet", "mobile"]
+            },
+            "selector": {
+                "type": "string",
+                "description": "CSS selector or snapshot @ref."
+            },
+            "text": {
+                "type": "string",
+                "description": "Text for fill/type ('' clears fill) or wait."
+            },
+            "key": {
+                "type": "string",
+                "description": "Key name/chord for press (paste blocked)."
+            },
+            "value": {
+                "type": "string",
+                "description": "Option value (select_option)."
+            },
+            "label": {
+                "type": "string",
+                "description": "Option visible label (select_option)."
+            },
+            "property": {
+                "type": "string",
+                "enum": ["text", "html", "value", "title", "url"]
+            },
+            "direction": {
+                "type": "string",
+                "enum": ["up", "down", "left", "right", "top", "bottom"],
+                "description": "Scroll direction; omit with selector to scroll into view."
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["all", "console", "network", "errors"]
+            },
+            "format": {
+                "type": "string",
+                "enum": ["jpeg", "png"]
+            },
+            "state": {
+                "type": "string",
+                "enum": ["visible", "hidden", "detached"]
+            },
+            "url_contains": {
+                "type": "string",
+                "description": "URL substring (wait)."
+            },
+            "reason": {
+                "type": "string",
+                "description": "Short handoff reason shown to user."
+            },
+            "preview_id": {
+                "type": "string",
+                "description": "Tab ID (e.g. preview-1); omit for active tab."
+            },
+            "expected_origin": {
+                "type": "string",
+                "description": "Origin guard checked before action."
+            },
+            "ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20000,
+                "description": "Fixed wait ms (1-20000)."
+            },
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20000,
+                "description": "Condition wait timeout ms (1-20000)."
+            },
+            "amount": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000,
+                "description": "Scroll px (1-10000)."
+            },
+            "interactive": {
+                "type": "boolean",
+                "description": "Snapshot interactive elements + @refs (default true)."
+            },
+            "compact": {
+                "type": "boolean",
+                "description": "Omit empty wrappers in snapshot (default true)."
+            },
+            "urls": {
+                "type": "boolean",
+                "description": "Include link/media URLs in snapshot (default false)."
+            },
+            "full_scale": {
+                "type": "boolean",
+                "description": "Native-res screenshot (default false)."
+            },
+            "clear": {
+                "type": "boolean",
+                "description": "Clear buffered logs after read (default false)."
+            },
+            "clear_errors": {
+                "type": "boolean",
+                "description": "Clear page errors (open/reload/status)."
+            },
+            "new_tab": {
+                "type": "boolean",
+                "description": "Open in new tab instead of reusing (default false)."
+            },
+            "all": {
+                "type": "boolean",
+                "description": "Close all non-handoff project tabs (default false)."
+            }
+        }
+    })
+}
+
 /// Validate raw model `preview` arguments and return canonical CLI IPC command JSON.
 pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
+    parse_preview_request_with_env(input, &|k| std::env::var(k).ok())
+}
+
+/// Validate raw model `preview` arguments using an injectable env lookup (used by tests & MCP bridge).
+pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
+    input: &Value,
+    env_lookup: &F,
+) -> Result<Value, String> {
     let obj = input
         .as_object()
         .ok_or_else(|| "preview arguments must be an object".to_string())?;
@@ -311,7 +471,7 @@ pub fn parse_preview_request(input: &Value) -> Result<Value, String> {
     let mut cmd = Map::new();
     cmd.insert("type".into(), json!("preview"));
     cmd.insert("action".into(), json!(action));
-    if let Ok(project_key) = std::env::var("SELT_PROJECT_KEY") {
+    if let Some(project_key) = env_lookup("SELT_PROJECT_KEY") {
         let trimmed = project_key.trim();
         if !trimmed.is_empty() {
             cmd.insert("projectId".into(), json!(trimmed));
@@ -643,7 +803,7 @@ pub fn send_cli_request_with_cancel(
     Err("Web Preview IPC requires Unix domain sockets".to_string())
 }
 
-fn bound_preview_output(raw: &str) -> String {
+pub(crate) fn bound_preview_output(raw: &str) -> String {
     // Request 4 extra bytes so we can detect truncation even across a 4-byte UTF-8 boundary.
     let probe = sanitize_preview_multiline_text(raw, PREVIEW_OUTPUT_BYTES.saturating_add(4));
     if probe.len() <= PREVIEW_OUTPUT_BYTES {
@@ -656,7 +816,7 @@ fn bound_preview_output(raw: &str) -> String {
     format!("{}\n[truncated preview output]", &probe[..end])
 }
 
-fn frame_preview_output(body: &str) -> String {
+pub(crate) fn frame_preview_output(body: &str) -> String {
     format!("{PREVIEW_OUTPUT_HEADER}\n{body}\n{PREVIEW_OUTPUT_FOOTER}")
 }
 
@@ -763,7 +923,7 @@ fn attach_preview_runtime_context(obj: &mut Map<String, Value>, cwd: &std::path:
     }
 }
 
-fn extract_sidecar_crash_error(resp: &CliResponseEnvelope) -> Option<String> {
+pub(crate) fn extract_sidecar_crash_error(resp: &CliResponseEnvelope) -> Option<String> {
     let parsed_msg;
     let data = if let Some(d) = resp.data.as_ref() {
         Some(d)
@@ -841,7 +1001,15 @@ pub(crate) fn preflight_preview_status(
     Ok((resp, origin))
 }
 
-fn preview_request_timeout(action: &str, cmd: &Value) -> Duration {
+pub(crate) fn preview_cmd_uses_secret_handle(action: &str, cmd: &Value) -> bool {
+    matches!(action, "fill" | "type")
+        && cmd
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("{{secret:"))
+}
+
+pub(crate) fn preview_request_timeout(action: &str, cmd: &Value) -> Duration {
     match action {
         "handoff" => Duration::from_secs(305),
         "wait" => {
@@ -872,6 +1040,52 @@ fn read_bounded_screenshot(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(crate) struct EncodedScreenshot {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+/// Read, bound-check, base64-encode, and unconditionally unlink the temporary screenshot file
+/// returned by `WebPreviewManager` for `action == "screenshot"`.
+pub(crate) fn read_and_unlink_screenshot(
+    resp: &CliResponseEnvelope,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<EncodedScreenshot>, String> {
+    let screenshot_path = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("imagePath"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    // Create the unlink guard BEFORE checking cancel so the temp file is never leaked.
+    let _screenshot_guard = TempFileGuard(screenshot_path.clone());
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("error: preview cancelled".to_string());
+    }
+    let Some(img_path) = screenshot_path.as_deref() else {
+        return Ok(None);
+    };
+    let media_type = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("mediaType"))
+        .and_then(Value::as_str)
+        .unwrap_or("image/png")
+        .to_string();
+    match read_bounded_screenshot(img_path) {
+        Ok(bytes) if bytes.len() > MAX_SCREENSHOT_BYTES => Err(format!(
+            "error: screenshot exceeds the {} MiB limit; retry with format=\"jpeg\" or a smaller selector",
+            MAX_SCREENSHOT_BYTES / (1024 * 1024)
+        )),
+        Ok(bytes) if bytes.is_empty() => Err("error: screenshot file was empty".to_string()),
+        Ok(bytes) => Ok(Some(EncodedScreenshot {
+            media_type,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        })),
+        Err(e) => Err(format!("error: failed to read screenshot file: {e}")),
+    }
+}
+
 fn format_preview_error_response(resp: CliResponseEnvelope) -> ToolExecResult {
     let msg = resp
         .error
@@ -885,53 +1099,24 @@ fn format_preview_ok_response(
     resp: CliResponseEnvelope,
     cancel: &AtomicBool,
 ) -> ToolExecResult {
-    let screenshot_path = if action == "screenshot" {
-        resp.data
-            .as_ref()
-            .and_then(|d| d.get("imagePath"))
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-    } else {
-        None
-    };
-    // Create the unlink guard BEFORE checking cancel so the temp file is never leaked.
-    let _screenshot_guard = TempFileGuard(screenshot_path.clone());
-    if cancel.load(Ordering::Relaxed) {
-        return ToolExecResult::err("error: preview cancelled");
-    }
     let mut images = Vec::new();
-    if let Some(img_path) = screenshot_path.as_deref() {
-        let media_type = resp
-            .data
-            .as_ref()
-            .and_then(|d| d.get("mediaType"))
-            .and_then(Value::as_str)
-            .unwrap_or("image/png");
-        match read_bounded_screenshot(img_path) {
-            Ok(bytes) if bytes.len() > MAX_SCREENSHOT_BYTES => {
-                return ToolExecResult::err(format!(
-                    "error: screenshot exceeds the {} MiB limit; retry with format=\"jpeg\" or a smaller selector",
-                    MAX_SCREENSHOT_BYTES / (1024 * 1024)
-                ));
-            }
-            Ok(bytes) if bytes.is_empty() => {
-                return ToolExecResult::err("error: screenshot file was empty");
-            }
-            Ok(bytes) => {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    if action == "screenshot" {
+        match read_and_unlink_screenshot(&resp, Some(cancel)) {
+            Ok(Some(shot)) => {
                 images.push(json!({
                     "type": "image",
                     "source": {
                         "type": "base64",
-                        "media_type": media_type,
-                        "data": b64,
+                        "media_type": shot.media_type,
+                        "data": shot.data_base64,
                     }
                 }));
             }
-            Err(e) => {
-                return ToolExecResult::err(format!("error: failed to read screenshot file: {e}"));
-            }
+            Ok(None) => {}
+            Err(err) => return ToolExecResult::err(err),
         }
+    } else if cancel.load(Ordering::Relaxed) {
+        return ToolExecResult::err("error: preview cancelled");
     }
     let raw_text = resp
         .message
@@ -1030,11 +1215,7 @@ fn run_preview_inner(
     } else {
         None
     };
-    let needs_secret_approval = matches!(action.as_str(), "fill" | "type")
-        && cmd
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.contains("{{secret:"))
+    let needs_secret_approval = preview_cmd_uses_secret_handle(&action, &cmd)
         && ctx.permission_mode != AgentPermissionMode::Always;
     let needs_origin_approval = if ctx.permission_mode != AgentPermissionMode::Always {
         origin_to_gate.filter(|origin| !is_external_origin_allowed(ctx, origin))

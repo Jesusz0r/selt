@@ -727,6 +727,7 @@ fn handle_cli_client(
 /// arguments represent normal GUI launch (including `--snap`/`--tree` or a folder path).
 const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--no-broadcast] (--stdin | <message...>)";
 const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions send (--terminal <id> | --session <id>) [--notify-on-done] (--stdin | <message...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
+const PREVIEW_USAGE: &str = "Usage:\n  selt preview [open] <url> [--new-tab] [--clear-errors] [--preview-id <id>]\n  selt preview [status|reload|back|forward|close] [--preview-id <id>] [--all] [--clear-errors] [--expected-origin <origin>]\n  selt preview screenshot [--format png|jpeg] [--full-scale] [--selector <sel>] [--preview-id <id>]\n  selt preview snapshot [--interactive] [--compact] [--urls] [--selector <sel>] [--preview-id <id>]\n  selt preview (click|hover) <selector> [--preview-id <id>]\n  selt preview (fill|type) <selector> <text> [--preview-id <id>]\n  selt preview press <key> [selector] [--preview-id <id>]\n  selt preview select_option <selector> (--value <v> | --label <l>) [--preview-id <id>]\n  selt preview get <text|html|value|title|url> [selector] [--preview-id <id>]\n  selt preview wait (<ms>|<selector>|--text <t>|--url-contains <u>) [--state visible|hidden|detached] [--timeout-ms <ms>]\n  selt preview scroll <up|down|left|right|top|bottom> [px] [--selector <sel>]\n  selt preview viewport <desktop|tablet|mobile> [--preview-id <id>]\n  selt preview logs [all|console|network|errors] [--clear] [--preview-id <id>]\n  selt preview handoff <reason> [--preview-id <id>]";
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     match arg.split_once('=') {
@@ -1093,6 +1094,12 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
         }
         "attention" => Some(Ok(json!({ "type": "attention" }))),
         "preview" => {
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("-h" | "--help" | "help")
+            ) {
+                return Some(Err(PREVIEW_USAGE.to_string()));
+            }
             let mut cmd = serde_json::Map::new();
             cmd.insert("type".into(), json!("preview"));
             // Shorthand `selt preview http://localhost:3000 [--new-tab] ...`
@@ -1121,13 +1128,15 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
                         after_double_dash = true;
                         i += 1;
                     }
-                    "--preview-id" | "--selector" | "--text" | "--format" | "--state"
-                    | "--url-contains" | "--value" | "--label" => {
+                    "-h" | "--help" => return Some(Err(PREVIEW_USAGE.to_string())),
+                    "--preview-id" | "--expected-origin" | "--selector" | "--text" | "--format"
+                    | "--state" | "--url-contains" | "--value" | "--label" => {
                         let Some(val) = args.get(i + 1) else {
                             return Some(Err(format!("Missing value for {arg}")));
                         };
                         let key = match arg {
                             "--preview-id" => "previewId",
+                            "--expected-origin" => "expectedOrigin",
                             "--selector" => "selector",
                             "--text" => "text",
                             "--format" => "format",
@@ -1543,6 +1552,25 @@ mod tests {
         .unwrap();
         assert_eq!(scroll["direction"], "down");
         assert_eq!(scroll["amount"], -120);
+
+        // Help and `--expected-origin` support.
+        let help = parse_cli_subcommand(&["preview".into(), "--help".into()])
+            .unwrap()
+            .unwrap_err();
+        assert!(help.contains("selt preview [open] <url>"));
+        let sub_help = parse_cli_subcommand(&["preview".into(), "screenshot".into(), "-h".into()])
+            .unwrap()
+            .unwrap_err();
+        assert!(sub_help.contains("selt preview screenshot"));
+        let exp = parse_cli_subcommand(&[
+            "preview".into(),
+            "status".into(),
+            "--expected-origin".into(),
+            "http://localhost:3000".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(exp["expectedOrigin"], "http://localhost:3000");
 
         // Dangling and unknown flags are rejected cleanly.
         assert!(

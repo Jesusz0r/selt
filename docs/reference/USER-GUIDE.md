@@ -162,6 +162,15 @@ or an unconfirmed stop) comes from an observational hook. A prompt alone does
 not count as started work, and a stop event does not mean the task succeeded.
 Grok has no documented permission hook, so a Grok approval may not show as
 waiting. File changes still come from the project watcher.
+Claude and Codex tabs automatically connect to Selt's stdio MCP bridge
+(`board_read`, `board_post`, `sessions_list`, `sessions_send`, `sessions_close`,
+and `preview` with multimodal screenshots). All external CLI tabs—including
+Grok, Gemini (`agy`), and Muse—can also run `selt preview` (see
+`selt preview --help`), `selt board`, and `selt sessions` from the terminal.
+External CLI preview access allows `localhost` automatically and checks
+non-localhost origins against the project's **Settings → Permissions → Preview
+Origins** allowlist (vaulted `{{secret:...}}` handles are blocked for external
+CLIs).
 The menu supports arrow keys, Home/End and Enter;
 Escape cancels and returns focus to `＋`. Shell tabs show the shell name
 as a badge. A refused creation shows the actual error and permits an explicit

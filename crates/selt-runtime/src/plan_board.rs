@@ -1990,7 +1990,7 @@ pub fn format_board_peers_context_with_style(
                 .map(|ptid| format!(" Parent session: `{ptid}`."))
                 .unwrap_or_default();
             format!(
-                "Selt Plan Board & peers:{parent_hint} Run `selt board read`, `selt board post --topic <t> \"<msg>\"`, `selt sessions list`, or `selt sessions send --terminal <id> \"<msg>\"`. Follow published contracts verbatim; do not invent duplicate local types."
+                "Selt Plan Board & peers:{parent_hint} Run `selt board read`, `selt board post --topic <t> \"<msg>\"`, `selt sessions list`, `selt sessions send --terminal <id> \"<msg>\"`, or `selt preview --help` for the live Web Preview. Follow published contracts verbatim; do not invent duplicate local types."
             )
         }
     };

@@ -1736,6 +1736,76 @@ impl WebPreviewManager {
         Ok(())
     }
 
+    /// Resolve normalized `(origin, is_localhost)` entries touched by an incoming preview
+    /// request without mutating preview state.
+    ///
+    /// - `Close` returns empty (closing tabs never reads page content).
+    /// - `Open` returns the destination `url` origin plus, when targeting an existing tab
+    ///   (via explicit `preview_id` or implicit `!new_tab` reuse), that existing tab's current
+    ///   origin so callers cannot hijack or read logs from an unapproved external tab.
+    /// - All other actions return the resolved target session's current origin.
+    pub fn target_origins_for_request(
+        &self,
+        req: &PreviewAgentRequest,
+        project_scope: Option<&str>,
+        terminal_id: Option<&str>,
+    ) -> Vec<(String, bool)> {
+        let tid = terminal_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        let mut push_url = |raw_url: &str| {
+            if let Ok(norm) = normalize_preview_url(raw_url)
+                && let Some(origin) =
+                    selt_shared::permissions::normalize_preview_origin_rule(&norm.url)
+                && !out.iter().any(|(o, _)| o.as_str() == origin)
+            {
+                out.push((origin, norm.is_localhost));
+            }
+        };
+        match req {
+            PreviewAgentRequest::Close { .. } => {}
+            PreviewAgentRequest::Open {
+                url,
+                preview_id,
+                project_id,
+                new_tab,
+                ..
+            } => {
+                push_url(url);
+                let target_project = project_id
+                    .as_deref()
+                    .or(project_scope)
+                    .unwrap_or(&self.active_project_key);
+                if let Some(id) = preview_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(session) = self.session_by_id(id)
+                        && session.state.project_id == target_project
+                    {
+                        push_url(&session.state.url);
+                    }
+                } else if !new_tab
+                    && let Some(reuse_id) =
+                        self.find_reusable_tab_for_project_and_terminal(target_project, tid)
+                    && let Some(session) = self.session_by_id(&reuse_id)
+                {
+                    push_url(&session.state.url);
+                }
+            }
+            _ => {
+                let pid = request_preview_id(req);
+                if let Ok(resolved) =
+                    self.resolve_id_for_project_and_terminal(pid, project_scope, tid)
+                    && let Some(session) = self.session_by_id(&resolved)
+                {
+                    push_url(&session.state.url);
+                }
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn begin_agent_open(
         &mut self,

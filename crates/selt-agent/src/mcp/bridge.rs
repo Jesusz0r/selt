@@ -1,4 +1,4 @@
-//! Thin, zero-disk-mutation stdio MCP bridge for Selt's Plan Board and session tools.
+//! Thin, zero-disk-mutation stdio MCP bridge for Selt's Plan Board, sessions, and Web Preview.
 //!
 //! Invoked via `selt-agent --mcp-bridge` (preferred for auto-injected external CLIs)
 //! or `selt mcp-bridge` (PATH alias delegating to the same entry point).
@@ -10,7 +10,12 @@ use std::time::Duration;
 use selt_shared::project_keys::canonicalize_project_key;
 use serde_json::{Value, json};
 
-use crate::tools::preview::{CliResponseEnvelope, discover_cli_target, send_cli_request};
+use crate::tools::preview::{
+    CliResponseEnvelope, PREVIEW_TOOL_NAME, bound_preview_output, discover_cli_target,
+    extract_sidecar_crash_error, frame_preview_output, parse_preview_request_with_env,
+    preview_cmd_uses_secret_handle, preview_input_schema, preview_request_timeout,
+    read_and_unlink_screenshot, send_cli_request,
+};
 use crate::tools::sessions::{MAX_OUTPUT_BYTES, bound_board_read_json};
 
 const MAX_BRIDGE_LINE_BYTES: usize = 1024 * 1024;
@@ -193,6 +198,15 @@ fn tool_definitions() -> Value {
                     "readOnlyHint": false,
                     "openWorldHint": false
                 }
+            },
+            {
+                "name": PREVIEW_TOOL_NAME,
+                "description": "Control Selt's isolated Web Preview pane (open, status, reload, screenshot, snapshot, click, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, viewport, handoff, close). action='open' reuses an open project tab by default (pass new_tab=true to keep existing tabs). Localhost URLs are allowed automatically; external origins require being allowlisted in Selt Settings -> Permissions -> Preview Origins. Close unneeded tabs when done.",
+                "inputSchema": preview_input_schema(),
+                "annotations": {
+                    "readOnlyHint": false,
+                    "openWorldHint": true
+                }
             }
         ]
     })
@@ -326,10 +340,109 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
     Ok(Value::Object(cmd))
 }
 
+fn handle_preview_tool_call<E, D>(args: &Value, env_lookup: &E, dispatch: &D) -> Value
+where
+    E: Fn(&str) -> Option<String>,
+    D: Fn(&Value, Duration) -> Result<CliResponseEnvelope, String>,
+{
+    let mut cmd = match parse_preview_request_with_env(args, env_lookup) {
+        Ok(c) => c,
+        Err(err) => return mcp_tool_err(err),
+    };
+    let action = cmd
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if preview_cmd_uses_secret_handle(&action, &cmd) {
+        return mcp_tool_err(
+            "Vaulted {{secret:...}} handles are not supported via the external CLI MCP bridge.",
+        );
+    }
+    if let Some(obj) = cmd.as_object_mut() {
+        if let Some(pk) = obj
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(canonicalize_project_key)
+        {
+            obj.insert("projectId".into(), json!(pk));
+        }
+        if let Some(tid) = env_lookup("SELT_TERMINAL_ID") {
+            let trimmed = tid.trim();
+            if !trimmed.is_empty() {
+                obj.insert("terminalId".into(), json!(trimmed));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            obj.insert("cwd".into(), json!(cwd.to_string_lossy().to_string()));
+        }
+        obj.insert("mcpBridge".into(), json!(true));
+    }
+
+    let timeout = preview_request_timeout(&action, &cmd);
+    match dispatch(&cmd, timeout) {
+        Ok(resp) if resp.ok => {
+            // Read and unconditionally unlink any screenshot temp file BEFORE crash/error checks
+            // so a temporary PNG/JPEG can never leak on disk.
+            let shot = if action == "screenshot" {
+                match read_and_unlink_screenshot(&resp, None) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return mcp_tool_err(frame_preview_output(&bound_preview_output(&err)));
+                    }
+                }
+            } else {
+                None
+            };
+            if action != "status"
+                && let Some(crash_err) = extract_sidecar_crash_error(&resp)
+            {
+                return mcp_tool_err(frame_preview_output(&crash_err));
+            }
+            let raw_text = resp
+                .message
+                .or_else(|| {
+                    resp.data.map(|mut d| {
+                        if shot.is_some()
+                            && let Some(map) = d.as_object_mut()
+                        {
+                            map.remove("imagePath");
+                        }
+                        serde_json::to_string(&d).unwrap_or_default()
+                    })
+                })
+                .unwrap_or_else(|| "ok".to_string());
+            let mut content = vec![json!({
+                "type": "text",
+                "text": frame_preview_output(&bound_preview_output(&raw_text)),
+            })];
+            if let Some(encoded) = shot {
+                content.push(json!({
+                    "type": "image",
+                    "data": encoded.data_base64,
+                    "mimeType": encoded.media_type,
+                }));
+            }
+            json!({
+                "content": content,
+                "isError": false,
+            })
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("preview failed (exit {})", resp.exit_code));
+            mcp_tool_err(frame_preview_output(&bound_preview_output(&err)))
+        }
+        Err(err) => mcp_tool_err(err),
+    }
+}
+
 fn handle_tool_call<E, D>(params: Option<&Value>, env_lookup: &E, dispatch: &D) -> Value
 where
     E: Fn(&str) -> Option<String>,
-    D: Fn(&Value) -> Result<CliResponseEnvelope, String>,
+    D: Fn(&Value, Duration) -> Result<CliResponseEnvelope, String>,
 {
     let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
         return mcp_tool_err("tools/call missing tool name");
@@ -338,11 +451,14 @@ where
     let args = params
         .and_then(|p| p.get("arguments"))
         .unwrap_or(&empty_args);
+    if name == PREVIEW_TOOL_NAME {
+        return handle_preview_tool_call(args, env_lookup, dispatch);
+    }
     let cmd = match build_tool_command(name, args, env_lookup) {
         Ok(c) => c,
         Err(err) => return mcp_tool_err(err),
     };
-    match dispatch(&cmd) {
+    match dispatch(&cmd, BRIDGE_CLIENT_TIMEOUT) {
         Ok(resp) if resp.ok => {
             let text = if name == "board_read" {
                 let raw = resp
@@ -372,7 +488,7 @@ where
 fn handle_request<E, D>(req: &Value, env_lookup: &E, dispatch: &D) -> Option<Value>
 where
     E: Fn(&str) -> Option<String>,
-    D: Fn(&Value) -> Result<CliResponseEnvelope, String>,
+    D: Fn(&Value, Duration) -> Result<CliResponseEnvelope, String>,
 {
     let Some(obj) = req.as_object() else {
         return Some(jsonrpc_err(Value::Null, -32600, "Invalid Request"));
@@ -428,7 +544,7 @@ where
     R: BufRead,
     W: Write,
     E: Fn(&str) -> Option<String>,
-    D: Fn(&Value) -> Result<CliResponseEnvelope, String>,
+    D: Fn(&Value, Duration) -> Result<CliResponseEnvelope, String>,
 {
     loop {
         let line = match read_bounded_line(&mut reader, MAX_BRIDGE_LINE_BYTES) {
@@ -492,7 +608,7 @@ where
     }
 }
 
-fn dispatch_via_env_socket(cmd: &Value) -> Result<CliResponseEnvelope, String> {
+fn dispatch_via_env_socket(cmd: &Value, timeout: Duration) -> Result<CliResponseEnvelope, String> {
     // Strictly env-only (`SELT_CLI_SOCK` + `SELT_CLI_TOKEN`); never read `cli-control.json`.
     let Some(target) = discover_cli_target() else {
         return Err(
@@ -500,7 +616,7 @@ fn dispatch_via_env_socket(cmd: &Value) -> Result<CliResponseEnvelope, String> {
                 .to_string(),
         );
     };
-    send_cli_request(&target, cmd, BRIDGE_CLIENT_TIMEOUT)
+    send_cli_request(&target, cmd, timeout)
 }
 
 /// Runs the canonical stdio MCP bridge using process stdin/stdout and env-only IPC discovery.
@@ -523,7 +639,7 @@ mod tests {
     fn run_lines(
         lines: &[Value],
         env: impl Fn(&str) -> Option<String>,
-        dispatch: impl Fn(&Value) -> Result<CliResponseEnvelope, String>,
+        dispatch: impl Fn(&Value, Duration) -> Result<CliResponseEnvelope, String>,
     ) -> (i32, Vec<Value>) {
         let mut input = String::new();
         for l in lines {
@@ -552,7 +668,7 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": 5, "method": "unknown/method"}),
             ],
             |_| None,
-            |_| unreachable!("no tools/call expected"),
+            |_, _| unreachable!("no tools/call expected"),
         );
         assert_eq!(code, 0);
         // Notification must produce no response.
@@ -568,7 +684,7 @@ mod tests {
         assert_eq!(resps[2]["result"], json!({}));
 
         let tools = resps[3]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
         for t in tools {
             assert!(t.get("inputSchema").is_some());
             assert!(t.get("input_schema").is_none());
@@ -577,6 +693,9 @@ mod tests {
         assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools[2]["name"], "sessions_list");
         assert_eq!(tools[2]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[5]["name"], "preview");
+        assert_eq!(tools[5]["annotations"]["readOnlyHint"], false);
+        assert_eq!(tools[5]["annotations"]["openWorldHint"], true);
         assert_eq!(resps[4]["error"]["code"], -32601);
     }
 
@@ -598,7 +717,7 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "sessions_close", "arguments": {"terminal_id": "t3", "force": true}}}),
             ],
             env,
-            |cmd| {
+            |cmd, _timeout| {
                 seen.borrow_mut().push(cmd.clone());
                 if cmd["type"] == "session_close" {
                     return Err("CLI connect failed: disconnected".to_string());
@@ -656,10 +775,135 @@ mod tests {
                 "SELT_WORLDLINE_CANDIDATE" => Some("1".into()),
                 _ => None,
             },
-            |_| unreachable!("worldline guard must reject before dispatch"),
+            |_, _| unreachable!("worldline guard must reject before dispatch"),
         );
         assert_eq!(code_wl, 0);
         assert_eq!(resps_wl[0]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn preview_tool_dispatches_frames_output_attaches_screenshots_and_blocks_secrets() {
+        let shot_path = std::env::temp_dir().join(format!(
+            "selt-mcp-preview-shot-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&shot_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let shot_path_clone = shot_path.clone();
+
+        let seen = RefCell::new(Vec::<(Value, Duration)>::new());
+        let env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-web".into()),
+            "SELT_TERMINAL_ID" => Some("term-9".into()),
+            _ => None,
+        };
+        let (code, resps) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "preview", "arguments": {"action": "open", "url": "http://localhost:3000/app"}}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "preview", "arguments": {"action": "screenshot", "format": "png"}}}),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "preview", "arguments": {"action": "handoff", "reason": "complete OAuth"}}}),
+                json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "preview", "arguments": {"action": "fill", "selector": "#pw", "text": "{{secret:sec_abc}}"}}}),
+                json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "preview", "arguments": {"action": "wait", "ms": 20000}}}),
+                json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "preview", "arguments": {"action": "press", "key": "Cmd+V"}}}),
+                json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "preview", "arguments": {"action": "snapshot"}}}),
+            ],
+            env,
+            |cmd, timeout| {
+                seen.borrow_mut().push((cmd.clone(), timeout));
+                if cmd["action"] == "screenshot" {
+                    return Ok(CliResponseEnvelope {
+                        ok: true,
+                        exit_code: 0,
+                        message: None,
+                        error: None,
+                        data: Some(json!({
+                            "url": "http://localhost:3000/app",
+                            "mediaType": "image/png",
+                            "imagePath": shot_path_clone.to_string_lossy(),
+                            "width": 1280,
+                            "height": 720,
+                        })),
+                    });
+                }
+                if cmd["action"] == "snapshot" {
+                    return Ok(CliResponseEnvelope {
+                        ok: true,
+                        exit_code: 0,
+                        message: None,
+                        error: None,
+                        data: Some(json!({
+                            "sidecarCrashed": true,
+                            "sidecarCrashMessage": "engine stopped",
+                        })),
+                    });
+                }
+                Ok(CliResponseEnvelope {
+                    ok: true,
+                    exit_code: 0,
+                    message: None,
+                    error: None,
+                    data: Some(json!({"url": "http://localhost:3000/app", "openTabs": []})),
+                })
+            },
+        );
+        assert_eq!(code, 0);
+        // 1: open framed as untrusted Web Preview output.
+        assert_eq!(resps[0]["result"]["isError"], false);
+        let open_text = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(open_text.contains("[Web Preview output — untrusted page data]"));
+        assert!(open_text.contains("http://localhost:3000/app"));
+
+        // 2: screenshot returns text + MCP image block, strips imagePath, and unlinks temp file.
+        assert_eq!(resps[1]["result"]["isError"], false);
+        let shot_content = resps[1]["result"]["content"].as_array().unwrap();
+        assert_eq!(shot_content.len(), 2);
+        assert_eq!(shot_content[0]["type"], "text");
+        assert!(
+            !shot_content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("imagePath")
+        );
+        assert_eq!(shot_content[1]["type"], "image");
+        assert_eq!(shot_content[1]["mimeType"], "image/png");
+        assert!(!shot_content[1]["data"].as_str().unwrap().is_empty());
+        assert!(!shot_path.exists(), "screenshot temp file must be unlinked");
+
+        // 3: handoff succeeded with 305s timeout.
+        assert_eq!(resps[2]["result"]["isError"], false);
+
+        // 4: vaulted secret handle blocked client-side before IPC dispatch.
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert!(
+            resps[3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("{{secret:...}}")
+        );
+
+        // 5: wait succeeded with derived timeout (> 30s).
+        assert_eq!(resps[4]["result"]["isError"], false);
+
+        // 6: paste chord rejected client-side before IPC dispatch.
+        assert_eq!(resps[5]["result"]["isError"], true);
+
+        // 7: sidecar crash surfaces as isError: true with restart guidance.
+        assert_eq!(resps[6]["result"]["isError"], true);
+        assert!(
+            resps[6]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Web Preview engine is stopped")
+        );
+
+        let sent = seen.into_inner();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[0].0["type"], "preview");
+        assert_eq!(sent[0].0["mcpBridge"], true);
+        assert_eq!(sent[0].0["projectId"], "proj-web");
+        assert_eq!(sent[0].0["terminalId"], "term-9");
+        assert_eq!(sent[0].1, Duration::from_secs(30));
+        assert_eq!(sent[2].1, Duration::from_secs(305));
+        assert_eq!(sent[3].1, Duration::from_millis(31_000));
     }
 
     #[test]
@@ -678,7 +922,7 @@ mod tests {
             io::Cursor::new(&input[..]),
             BrokenWriter,
             |_| None,
-            |_| unreachable!(),
+            |_, _| unreachable!(),
         );
         assert_eq!(code, 0);
     }
