@@ -1795,7 +1795,7 @@ fn ordered_contract_and_decision_notes<'a>(
     contracts
 }
 
-const MAX_CONTRACT_NOTE_PREVIEW_CHARS: usize = 1_200;
+const MAX_CONTRACT_NOTE_PREVIEW_CHARS: usize = 2_400;
 
 /// Format published `Contract` and `Decision` notes for `project_key`, ordered with
 /// contracts before decisions and bounded safely to `max_bytes`.
@@ -2553,7 +2553,7 @@ mod tests {
     #[test]
     fn contract_and_decision_notes_are_retained_past_chatter_and_preserve_long_body() {
         let mut notes = Vec::new();
-        let mut contract = sample_note("c1", "p1", "api-types", &"x".repeat(600), 1);
+        let mut contract = sample_note("c1", "p1", "api-types", &"x".repeat(1_500), 1);
         contract.kind = Some(BoardNoteKind::Contract);
         notes.push(contract);
         let mut decision = sample_note("d1", "p1", "decision:state-store", "Use Zustand", 2);
@@ -2578,8 +2578,9 @@ mod tests {
         let c_pos = ctx.find("[contract] **[api-types]**").unwrap();
         let d_pos = ctx.find("**[decision:state-store]**").unwrap();
         assert!(c_pos < d_pos, "contracts must precede decisions");
-        assert!(ctx.contains(&"x".repeat(600)));
+        assert!(ctx.contains(&"x".repeat(1_500)));
         assert!(!ctx.contains(&format!("{}…", "x".repeat(300))));
+        assert!(!ctx.contains(&format!("{}…", "x".repeat(1_200))));
         assert!(ctx.contains(&format!("{}…", "g".repeat(300))));
         assert!(ctx.contains("chatter 10"));
         assert!(!ctx.contains("chatter 0\n"));
@@ -2589,7 +2590,7 @@ mod tests {
             "Published contracts & decisions (follow verbatim; do not invent duplicate local types):"
         ));
         assert!(summary.find("api-types").unwrap() < summary.find("decision:state-store").unwrap());
-        assert!(summary.contains(&"x".repeat(600)));
+        assert!(summary.contains(&"x".repeat(1_500)));
         assert!(!summary.contains("chatter"));
 
         assert!(format_contract_notes_summary(&notes, "other-proj", 4_096).is_none());

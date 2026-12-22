@@ -42,7 +42,7 @@ const SESSION_SEND_DEDUPE_TTL: Duration = Duration::from_secs(60);
 const MAX_INBOX_TOUCHED_PATHS: usize = 64;
 const MAX_INBOX_TOUCHED_PATH_CHARS: usize = 256;
 const MAX_DISPLAYED_TOUCHED_PATHS: usize = 20;
-const MAX_CLAIM_CONTRACTS_BYTES: usize = 3_072;
+const MAX_CLAIM_CONTRACTS_BYTES: usize = 4_096;
 
 fn bound_inbox_touched_paths(paths: &[String]) -> Vec<String> {
     paths
@@ -2840,7 +2840,14 @@ impl AppState {
             return false;
         }
 
-        let (child_proj_key, child_title, child_sid, child_session_file, is_external_cli) = {
+        let (
+            child_proj_key,
+            child_title,
+            child_cwd,
+            child_sid,
+            child_session_file,
+            is_external_cli,
+        ) = {
             let child = &self.terminals.tabs[child_idx];
             match &child.kind {
                 TerminalTabKind::Agent {
@@ -2849,6 +2856,7 @@ impl AppState {
                 } => (
                     child.project_key.clone(),
                     child.title.clone(),
+                    child.cwd.clone(),
                     session_id.clone(),
                     session_file.clone(),
                     false,
@@ -2856,6 +2864,7 @@ impl AppState {
                 TerminalTabKind::ExternalCli { session_id, .. } => (
                     child.project_key.clone(),
                     child.title.clone(),
+                    child.cwd.clone(),
                     session_id.clone(),
                     None,
                     true,
@@ -2863,6 +2872,7 @@ impl AppState {
                 TerminalTabKind::Shell { .. } => (
                     child.project_key.clone(),
                     child.title.clone(),
+                    child.cwd.clone(),
                     None,
                     None,
                     false,
@@ -2915,6 +2925,7 @@ impl AppState {
             let sidecar_summary = selt_runtime::subagent_host::collect_child_sidecar_summary(
                 &events_dir_for_scan,
                 &child_tid_for_scan,
+                Some(child_cwd.as_path()),
             );
             let touched = bound_inbox_touched_paths(&sidecar_summary.touched_paths);
             if !touched.is_empty() {

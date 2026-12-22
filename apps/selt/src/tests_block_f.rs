@@ -165,7 +165,7 @@ fn approval_relay_ui_scheduler_triggers_and_host_mailbox_helpers_work() {
     )
     .unwrap();
     assert_eq!(
-        collect_child_touched_paths(&events_dir, "term-1-bg-1"),
+        collect_child_touched_paths(&events_dir, "term-1-bg-1", None),
         vec!["src/app.rs".to_string()]
     );
     append_owner_mailbox(
@@ -5862,10 +5862,10 @@ fn plan_claim_and_task_unblocked_include_contract_bodies_and_handoff_records_ver
         rx.recv().unwrap()
     };
 
-    // Publish a contract note longer than 300 chars.
+    // Publish a contract note longer than the previous 1,200-char preview cap.
     let contract_body = format!(
         "export interface OrderDto {{ id: string; note: '{}'; }}",
-        "k".repeat(320)
+        "k".repeat(1_450)
     );
     let post = send_cmd(
         &mut state,
@@ -5962,8 +5962,12 @@ fn plan_claim_and_task_unblocked_include_contract_bodies_and_handoff_records_ver
     assert_eq!(unblocked[0].kind, SessionInboxKind::TaskUnblocked);
     assert!(unblocked[0].body.contains(&contract_body));
 
-    // notify_handoff_parent_if_armed attaches verified touched_paths + child bash check counts.
+    // notify_handoff_parent_if_armed normalizes workspace paths, drops deleted scratch files,
+    // and attaches child bash check counts.
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::write(proj_dir.join("src/api.rs"), "pub fn handle() {}\n").unwrap();
     if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_worker) {
+        tab.cwd = proj_dir.clone();
         tab.handoff_parent = Some(TerminalHandoffParent {
             terminal_id: t_parent.clone(),
             session_id: Some("s-lead".into()),
@@ -5971,10 +5975,24 @@ fn plan_claim_and_task_unblocked_include_contract_bodies_and_handoff_records_ver
         });
     }
     let child_sidecar = [
-        r#"{"type":"tool_end","name":"edit_file","ok":true,"path":"src/api.rs"}"#,
-        r#"{"type":"tool_end","name":"bash","ok":true}"#,
-        r#"{"type":"tool_end","name":"bash","ok":false}"#,
+        json!({
+            "type": "tool_end",
+            "name": "edit_file",
+            "ok": true,
+            "path": proj_dir.join("src/api.rs").to_string_lossy(),
+        }),
+        json!({
+            "type": "tool_end",
+            "name": "write_file",
+            "ok": true,
+            "path": proj_dir.join("scratch-check.ts").to_string_lossy(),
+        }),
+        json!({ "type": "tool_end", "name": "bash", "ok": true }),
+        json!({ "type": "tool_end", "name": "bash", "ok": false }),
     ]
+    .into_iter()
+    .map(|v| serde_json::to_string(&v).unwrap())
+    .collect::<Vec<_>>()
     .join("\n");
     fs::write(events_dir.join(format!("{t_worker}.jsonl")), child_sidecar).unwrap();
     assert!(state.notify_handoff_parent_if_armed(&t_worker, "success"));
@@ -5987,6 +6005,7 @@ fn plan_claim_and_task_unblocked_include_contract_bodies_and_handoff_records_ver
             .body
             .contains("Touched files (verified): src/api.rs")
     );
+    assert!(!delivered[0].body.contains("scratch-check.ts"));
     assert!(
         delivered[0]
             .body

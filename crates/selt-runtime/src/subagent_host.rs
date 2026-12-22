@@ -695,7 +695,8 @@ fn run_supervised_child(
         let stdout = h_out.and_then(|h| h.join().ok()).unwrap_or_default();
         let stderr = h_err.and_then(|h| h.join().ok()).unwrap_or_default();
 
-        let touched = collect_child_touched_paths(events_dir, &child_tid);
+        let touched =
+            collect_child_touched_paths(events_dir, &child_tid, Some(Path::new(&task.cwd)));
 
         if killed.load(Ordering::Acquire) {
             let reason = kill_reason
@@ -769,7 +770,7 @@ fn run_supervised_child(
         result: String::new(),
         error: Some(last_err),
         flags: Vec::new(),
-        touched: collect_child_touched_paths(events_dir, &child_tid),
+        touched: collect_child_touched_paths(events_dir, &child_tid, Some(Path::new(&task.cwd))),
         settled_at: now_ms(),
         usage: collect_child_last_usage(events_dir, &child_tid),
     }
@@ -812,13 +813,82 @@ pub struct ChildSidecarSummary {
     pub bash_checks_failed: usize,
 }
 
+fn clean_rel_display(raw: &str) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn normalize_child_touched_path(
+    raw: &str,
+    root: Option<&Path>,
+    canon_root: Option<&Path>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        let mut rel = canon_root
+            .and_then(|r| candidate.strip_prefix(r).ok())
+            .or_else(|| root.and_then(|r| candidate.strip_prefix(r).ok()))
+            .map(Path::to_path_buf);
+        if rel.is_none()
+            && let Some(cr) = canon_root
+        {
+            if let Ok(canon_cand) = fs::canonicalize(candidate)
+                && let Ok(s) = canon_cand.strip_prefix(cr)
+            {
+                rel = Some(s.to_path_buf());
+            } else if let (Some(parent), Some(fname)) = (candidate.parent(), candidate.file_name())
+                && let Ok(canon_parent) = fs::canonicalize(parent)
+            {
+                let joined = canon_parent.join(fname);
+                if let Ok(s) = joined.strip_prefix(cr) {
+                    rel = Some(s.to_path_buf());
+                }
+            }
+        }
+        return match rel {
+            Some(p) => clean_rel_display(&p.to_string_lossy()),
+            None => Some(trimmed.to_string()),
+        };
+    }
+    clean_rel_display(trimmed)
+}
+
 /// Summarize distinct mutated paths and bash check outcomes recorded in a child's sidecar JSONL.
-pub fn collect_child_sidecar_summary(events_dir: &Path, child_tid: &str) -> ChildSidecarSummary {
+///
+/// When `workspace_root` points to an existing directory, absolute paths inside the workspace are
+/// normalized to relative forward-slash paths and transient scratch files created via `write_file`
+/// that no longer exist on disk are filtered out (while preserving edits/deletions/renames of
+/// pre-existing files).
+pub fn collect_child_sidecar_summary(
+    events_dir: &Path,
+    child_tid: &str,
+    workspace_root: Option<&Path>,
+) -> ChildSidecarSummary {
     let path = events_dir.join(format!("{child_tid}.jsonl"));
     let Ok(raw) = fs::read_to_string(&path) else {
         return ChildSidecarSummary::default();
     };
-    let mut seen = BTreeSet::new();
+    let active_root = workspace_root.filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+    let canon_root = active_root.and_then(|r| fs::canonicalize(r).ok());
+    let max_tracked = MAX_SUBAGENT_TOUCHED.saturating_mul(2);
+    let mut order: Vec<String> = Vec::new();
+    // Value is `true` iff the first recorded mutation on this path was `write_file`.
+    let mut first_op_was_write: BTreeMap<String, bool> = BTreeMap::new();
     let mut summary = ChildSidecarSummary::default();
     for line in raw.lines() {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
@@ -842,26 +912,47 @@ pub fn collect_child_sidecar_summary(events_dir: &Path, child_tid: &str) -> Chil
                 tool,
                 "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
             )
-            || summary.touched_paths.len() >= MAX_SUBAGENT_TOUCHED
         {
             continue;
         }
-        if let Some(p) = val
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && seen.insert(p.to_string())
+        if let Some(raw_p) = val.get("path").and_then(|v| v.as_str())
+            && let Some(norm) =
+                normalize_child_touched_path(raw_p, active_root, canon_root.as_deref())
+            && !first_op_was_write.contains_key(&norm)
+            && order.len() < max_tracked
         {
-            summary.touched_paths.push(p.to_string());
+            first_op_was_write.insert(norm.clone(), tool == "write_file");
+            order.push(norm);
         }
+    }
+    for norm in order {
+        if summary.touched_paths.len() >= MAX_SUBAGENT_TOUCHED {
+            break;
+        }
+        if let Some(root) = active_root {
+            let created_by_write = first_op_was_write.get(&norm).copied().unwrap_or(false);
+            let disk_path = if Path::new(&norm).is_absolute() {
+                PathBuf::from(&norm)
+            } else {
+                root.join(&norm)
+            };
+            let exists = fs::symlink_metadata(&disk_path).is_ok();
+            if created_by_write && !exists {
+                continue;
+            }
+        }
+        summary.touched_paths.push(norm);
     }
     summary
 }
 
 /// Extract distinct mutated paths recorded in a child subagent's sidecar JSONL.
-pub fn collect_child_touched_paths(events_dir: &Path, child_tid: &str) -> Vec<String> {
-    collect_child_sidecar_summary(events_dir, child_tid).touched_paths
+pub fn collect_child_touched_paths(
+    events_dir: &Path,
+    child_tid: &str,
+    workspace_root: Option<&Path>,
+) -> Vec<String> {
+    collect_child_sidecar_summary(events_dir, child_tid, workspace_root).touched_paths
 }
 
 fn detect_sibling_conflicts(
@@ -1122,12 +1213,112 @@ mod tests {
         .join("\n");
         fs::write(&path, lines).unwrap();
 
-        let summary = collect_child_sidecar_summary(&root, "term-child");
+        let summary = collect_child_sidecar_summary(&root, "term-child", None);
         assert_eq!(summary.touched_paths, vec!["src/a.rs", "src/old.rs"]);
         assert_eq!(summary.bash_checks_passed, 2);
         assert_eq!(summary.bash_checks_failed, 1);
         assert_eq!(
-            collect_child_touched_paths(&root, "term-child"),
+            collect_child_touched_paths(&root, "term-child", None),
+            summary.touched_paths
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_child_sidecar_summary_normalizes_workspace_paths_and_drops_deleted_scratch() {
+        let root =
+            std::env::temp_dir().join(format!("selt-child-sidecar-norm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let events = root.join("events");
+        let ws = root.join("ws");
+        fs::create_dir_all(&events).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/real.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(ws.join("src/rel.rs"), "pub fn b() {}\n").unwrap();
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+
+        let lines = [
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "edit_file",
+                "ok": true,
+                "path": canon_ws.join("src/real.rs").to_string_lossy(),
+            }),
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "write_file",
+                "ok": true,
+                "path": "./src/./real.rs",
+            }),
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "edit_file",
+                "ok": true,
+                "path": ws.join("src/rel.rs").to_string_lossy(),
+            }),
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "write_file",
+                "ok": true,
+                "path": canon_ws.join("scratch-check.ts").to_string_lossy(),
+            }),
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "write_file",
+                "ok": true,
+                "path": ws.join("uncanon-scratch.ts").to_string_lossy(),
+            }),
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "write_file",
+                "ok": true,
+                "path": "tmp-created.ts",
+            }),
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "delete_file",
+                "ok": true,
+                "path": "tmp-created.ts",
+            }),
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "edit_file",
+                "ok": true,
+                "path": "src/edited-then-deleted.rs",
+            }),
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "delete_file",
+                "ok": true,
+                "path": "src/edited-then-deleted.rs",
+            }),
+            serde_json::json!({
+                "type": "tool_end",
+                "name": "delete_file",
+                "ok": true,
+                "path": "src/removed.rs",
+            }),
+        ]
+        .into_iter()
+        .map(|v| serde_json::to_string(&v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(events.join("term-child.jsonl"), lines).unwrap();
+
+        // Pass canonicalized workspace root too so un-canonicalized `ws.join("uncanon-scratch.ts")`
+        // exercises the parent-directory canonicalization fallback for deleted scratch files.
+        let summary = collect_child_sidecar_summary(&events, "term-child", Some(&canon_ws));
+        assert_eq!(
+            summary.touched_paths,
+            vec![
+                "src/real.rs",
+                "src/rel.rs",
+                "src/edited-then-deleted.rs",
+                "src/removed.rs",
+            ]
+        );
+        assert_eq!(
+            collect_child_touched_paths(&events, "term-child", Some(&ws)),
             summary.touched_paths
         );
         let _ = fs::remove_dir_all(&root);
