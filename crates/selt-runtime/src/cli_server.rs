@@ -958,16 +958,12 @@ fn parse_sessions_subcommand<F: FnOnce() -> Result<String, String>>(
                 terminal.filter(|s| !s.trim().is_empty()),
                 session.filter(|s| !s.trim().is_empty()),
             ) {
-                (Some(_), Some(_)) => {
-                    return Err(format!(
-                        "Specify either --terminal or --session, not both\n{SESSIONS_USAGE}"
-                    ));
-                }
-                (None, None) => {
-                    return Err(format!(
-                        "Missing target (--terminal <id> or --session <id>)\n{SESSIONS_USAGE}"
-                    ));
-                }
+                (Some(_), Some(_)) => Err(format!(
+                    "Specify either --terminal or --session, not both\n{SESSIONS_USAGE}"
+                )),
+                (None, None) => Err(format!(
+                    "Missing target (--terminal <id> or --session <id>)\n{SESSIONS_USAGE}"
+                )),
                 (Some(tid), None) => {
                     let message = resolve_message_arg(use_stdin, pos, SESSIONS_USAGE, read_stdin)?;
                     Ok(json!({
@@ -1628,6 +1624,7 @@ mod tests {
         let disc = CliDiscoveryFile {
             socket_path: live_sock.to_string_lossy().into_owned(),
             token: "file-tok".to_string(),
+            pid: std::process::id(),
         };
         fs::write(
             cli_discovery_path(&dir),
