@@ -605,7 +605,7 @@ fn spawn_external_cli_tab_with_args(
     label: &str,
     program: String,
     session_id: Option<String>,
-    mut launch_opts: ExternalCliLaunchOpts<'_>,
+    launch_opts: ExternalCliLaunchOpts<'_>,
     title_override: Option<&str>,
     focus: bool,
     announce: bool,
@@ -620,10 +620,15 @@ fn spawn_external_cli_tab_with_args(
     let (next_id, next_gen) = state.terminals.next_tab_meta();
     let cli_kind = ExternalCli::from_id(cli_id);
     let mcp_bridge_bin = resolve_mcp_bridge_binary();
-    launch_opts.session_id = session_id.as_deref();
-    launch_opts.mcp_bridge_bin = mcp_bridge_bin.as_deref();
+    let effective_opts = ExternalCliLaunchOpts {
+        session_id: session_id.as_deref(),
+        prompt: launch_opts.prompt,
+        model: launch_opts.model,
+        effort: launch_opts.effort,
+        mcp_bridge_bin: mcp_bridge_bin.as_deref(),
+    };
     let args = cli_kind
-        .map(|cli| external_cli_launch_args(cli, &launch_opts))
+        .map(|cli| external_cli_launch_args(cli, &effective_opts))
         .unwrap_or_default();
     if let Some(cli) = cli_kind
         && let Some(srv) = &state.hook_server
