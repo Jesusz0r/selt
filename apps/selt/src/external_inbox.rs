@@ -9,7 +9,6 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::term::TermMode;
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::plan_board::BoardSessionStatus;
 use selt_shared::session_inbox::{
@@ -181,11 +180,7 @@ impl AppState {
         let Some(idle_since) = activity.idle_since else {
             return ExternalGateStatus::Blocked;
         };
-        if !tab
-            .emulator
-            .mode_flags()
-            .contains(TermMode::BRACKETED_PASTE)
-        {
+        if !tab.emulator.bracketed_paste_enabled() {
             return ExternalGateStatus::Blocked;
         }
         if tab.user_input_dirty {
@@ -473,10 +468,7 @@ impl AppState {
             && tab.pty.is_none()
             && tab.exited_code.is_none()
         {
-            let bracketed = tab
-                .emulator
-                .mode_flags()
-                .contains(TermMode::BRACKETED_PASTE);
+            let bracketed = tab.emulator.bracketed_paste_enabled();
             let bytes = selt_terminal::input::encode_paste(payload, bracketed);
             self.plan_board_ui
                 .test_external_pty_writes
@@ -1000,7 +992,7 @@ mod tests {
         state.terminals.active = Some(active_idx);
         state
             .terminals
-            .handle_ime(&rune::Ime::Preedit("ni".into(), None, None));
+            .handle_ime(&rune::Ime::Preedit("ni".into(), None, Vec::new()));
         assert_eq!(
             state.external_inbox_gate_status(&claude_ok, now),
             ExternalGateStatus::Blocked
@@ -1024,9 +1016,10 @@ mod tests {
         let events_dir = state.terminals.events_dir().unwrap().clone();
 
         let (ext_tid, ext_gen) = seed_ext_tab(&mut state, "Claude", "claude", true, Some("c-1"));
+        let proj = state.active_project_key();
         let agent_tid = state.terminals.seed_demo_tab("Agent", b"");
         if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == agent_tid) {
-            tab.project_key = state.active_project_key();
+            tab.project_key = proj;
             tab.kind = TerminalTabKind::Agent {
                 session_id: Some("a-1".into()),
                 session_file: None,
@@ -1165,9 +1158,10 @@ mod tests {
         let events_dir = state.terminals.events_dir().unwrap().clone();
 
         let (ext_tid, ext_gen) = seed_ext_tab(&mut state, "Claude", "claude", true, Some("c-1"));
+        let proj = state.active_project_key();
         let agent_tid = state.terminals.seed_demo_tab("Agent", b"");
         if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == agent_tid) {
-            tab.project_key = state.active_project_key();
+            tab.project_key = proj;
             tab.kind = TerminalTabKind::Agent {
                 session_id: Some("a-1".into()),
                 session_file: None,
@@ -1296,9 +1290,10 @@ mod tests {
         let events_dir = state.terminals.events_dir().unwrap().clone();
 
         let (ext_tid, ext_gen) = seed_ext_tab(&mut state, "Claude", "claude", true, Some("c-1"));
+        let proj = state.active_project_key();
         let parent_tid = state.terminals.seed_demo_tab("Parent", b"");
         if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == parent_tid) {
-            tab.project_key = state.active_project_key();
+            tab.project_key = proj;
             tab.kind = TerminalTabKind::Agent {
                 session_id: Some("p-1".into()),
                 session_file: None,

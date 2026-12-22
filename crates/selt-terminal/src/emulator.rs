@@ -523,6 +523,10 @@ impl TerminalEmulator {
         *self.term.mode()
     }
 
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.mode_flags().contains(TermMode::BRACKETED_PASTE)
+    }
+
     pub fn cols(&self) -> usize {
         self.cols
     }
