@@ -18,7 +18,7 @@ use selt_runtime::external_cli::config::{
 };
 use selt_runtime::external_cli::server::{HookMessage, HookServer, hook_socket_path};
 use selt_runtime::external_cli::session::{
-    external_cli_handoff_args, external_cli_resume_args, hook_session_id,
+    ExternalCliLaunchOpts, external_cli_launch_args, hook_session_id,
 };
 use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
 use selt_runtime::terminal::{
@@ -541,6 +541,36 @@ pub(crate) fn init_external_hooks(
     }
 }
 
+fn resolve_mcp_bridge_binary() -> Option<String> {
+    let bin_name = if cfg!(windows) {
+        "selt-agent.exe"
+    } else {
+        "selt-agent"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling.to_string_lossy().into_owned());
+        }
+        // Unit test executables live in `target/debug/deps/`.
+        if let Some(parent) = dir.parent() {
+            let parent_sibling = parent.join(bin_name);
+            if parent_sibling.is_file() {
+                return Some(parent_sibling.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if std::env::var_os("SELT_CORE_BIN").is_none_or(|v| v.is_empty()) {
+        let fallback = crate::plan_board_workers::resolve_core_agent_binary();
+        if fallback.is_file() {
+            return Some(fallback.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 fn spawn_external_cli_tab(
     state: &mut AppState,
     cwd: PathBuf,
@@ -550,11 +580,18 @@ fn spawn_external_cli_tab(
     session_id: Option<String>,
     announce: bool,
 ) -> Option<String> {
-    let args = ExternalCli::from_id(cli_id)
-        .map(|cli| external_cli_resume_args(cli, session_id.as_deref()))
-        .unwrap_or_default();
     spawn_external_cli_tab_with_args(
-        state, cwd, None, cli_id, label, program, args, session_id, None, true, announce,
+        state,
+        cwd,
+        None,
+        cli_id,
+        label,
+        program,
+        session_id,
+        ExternalCliLaunchOpts::default(),
+        None,
+        true,
+        announce,
     )
     .ok()
 }
@@ -567,8 +604,8 @@ fn spawn_external_cli_tab_with_args(
     cli_id: &str,
     label: &str,
     program: String,
-    args: Vec<String>,
     session_id: Option<String>,
+    mut launch_opts: ExternalCliLaunchOpts<'_>,
     title_override: Option<&str>,
     focus: bool,
     announce: bool,
@@ -582,6 +619,12 @@ fn spawn_external_cli_tab_with_args(
     env.extend(state.cli_env_vars_for_project(&target_proj_key));
     let (next_id, next_gen) = state.terminals.next_tab_meta();
     let cli_kind = ExternalCli::from_id(cli_id);
+    let mcp_bridge_bin = resolve_mcp_bridge_binary();
+    launch_opts.session_id = session_id.as_deref();
+    launch_opts.mcp_bridge_bin = mcp_bridge_bin.as_deref();
+    let args = cli_kind
+        .map(|cli| external_cli_launch_args(cli, &launch_opts))
+        .unwrap_or_default();
     if let Some(cli) = cli_kind
         && let Some(srv) = &state.hook_server
     {
@@ -731,7 +774,6 @@ pub(crate) fn spawn_external_cli_handoff(
         full_prompt.push_str("\n\n");
         full_prompt.push_str(&ctx);
     }
-    let args = external_cli_handoff_args(cli, &full_prompt, model, effort);
     let default_title = title_override
         .filter(|t| !t.trim().is_empty())
         .map(ToString::to_string)
@@ -743,8 +785,13 @@ pub(crate) fn spawn_external_cli_handoff(
         cli.id(),
         cli.label(),
         program,
-        args,
         None,
+        ExternalCliLaunchOpts {
+            prompt: Some(&full_prompt),
+            model,
+            effort,
+            ..Default::default()
+        },
         Some(&default_title),
         focus,
         true,

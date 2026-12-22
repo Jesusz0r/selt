@@ -2,9 +2,39 @@
 //!
 //! 1:1 port of `v0.1.80:electron/external-cli/session.ts`.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::ExternalCli;
+
+/// Launch options assembled centrally across fresh launch, resume, and handoff.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ExternalCliLaunchOpts<'a> {
+    pub session_id: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub mcp_bridge_bin: Option<&'a str>,
+}
+
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 
 /// Leading alphanumeric keeps a saved ID from ever parsing as a CLI flag.
 pub fn is_external_session_id(value: &str) -> bool {
@@ -34,17 +64,118 @@ pub fn hook_session_id(cli: ExternalCli, payload: &Value) -> Option<String> {
     is_external_session_id(val).then(|| val.to_string())
 }
 
+/// Build canonical CLI launch arguments across fresh launch, resume, and handoff.
+///
+/// Only Claude and Codex accept per-launch MCP flags without mutating global config;
+/// Grok, Gemini (`agy`), and Muse cleanly fall back to Phase 1 `selt board`/`selt sessions`.
+pub fn external_cli_launch_args(cli: ExternalCli, opts: &ExternalCliLaunchOpts<'_>) -> Vec<String> {
+    let mut args = Vec::new();
+    let session_id = opts.session_id.filter(|s| is_external_session_id(s));
+    let prompt = opts.prompt.map(str::trim).filter(|s| !s.is_empty());
+    let model = opts.model.filter(|m| is_safe_cli_flag_value(m));
+    let effort = opts.effort.filter(|e| is_safe_cli_flag_value(e));
+    let mcp_bin = opts.mcp_bridge_bin.map(str::trim).filter(|s| !s.is_empty());
+
+    match cli {
+        ExternalCli::Claude => {
+            if let Some(bin) = mcp_bin {
+                let cfg = json!({
+                    "mcpServers": {
+                        "selt": {
+                            "command": bin,
+                            "args": ["--mcp-bridge"],
+                        }
+                    }
+                });
+                // Use `--mcp-config=<json>` (`=` syntax) so positional prompts cannot be swallowed.
+                args.push(format!("--mcp-config={cfg}"));
+            }
+            if let Some(id) = session_id {
+                args.push("--resume".into());
+                args.push(id.into());
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            if let Some(p) = prompt {
+                args.push("--".into());
+                args.push(p.into());
+            }
+        }
+        ExternalCli::Codex => {
+            if let Some(bin) = mcp_bin {
+                // Codex strips host env from stdio MCP children unless explicitly allowlisted.
+                let override_toml = format!(
+                    "mcp_servers.selt={{command={},args=[\"--mcp-bridge\"],env_vars=[\"SELT_CLI_SOCK\",\"SELT_CLI_TOKEN\",\"SELT_TERMINAL_ID\",\"SELT_PROJECT_KEY\"]}}",
+                    toml_basic_string(bin),
+                );
+                args.push("-c".into());
+                args.push(override_toml);
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            if let Some(id) = session_id {
+                args.push("resume".into());
+                args.push(id.into());
+            } else if let Some(p) = prompt {
+                args.push("--".into());
+                args.push(p.into());
+            }
+        }
+        ExternalCli::Grok => {
+            if let Some(id) = session_id {
+                args.push("--resume".into());
+                args.push(id.into());
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            if let Some(p) = prompt {
+                args.push("--".into());
+                args.push(p.into());
+            }
+        }
+        ExternalCli::Gemini => {
+            if let Some(id) = session_id {
+                args.push("--conversation".into());
+                args.push(id.into());
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            if let Some(e) = effort {
+                let mapped = if e == "off" { "none" } else { e };
+                args.push("--effort".into());
+                args.push(mapped.into());
+            }
+            if let Some(p) = prompt {
+                args.push(format!("--prompt-interactive={p}"));
+            }
+        }
+        ExternalCli::Muse => {
+            if let Some(p) = prompt {
+                args.push("--".into());
+                args.push(p.into());
+            }
+        }
+    }
+    args
+}
+
 /// Build CLI resume arguments when the CLI and saved session ID support resume.
 pub fn external_cli_resume_args(cli: ExternalCli, session_id: Option<&str>) -> Vec<String> {
-    let Some(id) = session_id.filter(|s| is_external_session_id(s)) else {
-        return Vec::new();
-    };
-    match cli {
-        ExternalCli::Claude | ExternalCli::Grok => vec!["--resume".into(), id.into()],
-        ExternalCli::Codex => vec!["resume".into(), id.into()],
-        ExternalCli::Gemini => vec!["--conversation".into(), id.into()],
-        ExternalCli::Muse => Vec::new(),
-    }
+    external_cli_launch_args(
+        cli,
+        &ExternalCliLaunchOpts {
+            session_id,
+            ..Default::default()
+        },
+    )
 }
 
 fn is_safe_cli_flag_value(value: &str) -> bool {
@@ -63,41 +194,15 @@ pub fn external_cli_handoff_args(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Vec<String> {
-    let mut args = Vec::new();
-    let prompt = prompt.trim();
-    match cli {
-        ExternalCli::Claude | ExternalCli::Codex | ExternalCli::Grok => {
-            if let Some(m) = model.filter(|m| is_safe_cli_flag_value(m)) {
-                args.push("--model".into());
-                args.push(m.into());
-            }
-            if !prompt.is_empty() {
-                args.push("--".into());
-                args.push(prompt.into());
-            }
-        }
-        ExternalCli::Gemini => {
-            if let Some(m) = model.filter(|m| is_safe_cli_flag_value(m)) {
-                args.push("--model".into());
-                args.push(m.into());
-            }
-            if let Some(e) = effort.filter(|e| is_safe_cli_flag_value(e)) {
-                let mapped = if e == "off" { "none" } else { e };
-                args.push("--effort".into());
-                args.push(mapped.into());
-            }
-            if !prompt.is_empty() {
-                args.push(format!("--prompt-interactive={prompt}"));
-            }
-        }
-        ExternalCli::Muse => {
-            if !prompt.is_empty() {
-                args.push("--".into());
-                args.push(prompt.into());
-            }
-        }
-    }
-    args
+    external_cli_launch_args(
+        cli,
+        &ExternalCliLaunchOpts {
+            prompt: Some(prompt),
+            model,
+            effort,
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -170,5 +275,84 @@ mod tests {
             external_cli_handoff_args(ExternalCli::Codex, "-flag-like", Some("--bad"), None),
             vec!["--", "-flag-like"]
         );
+    }
+
+    #[test]
+    fn launch_args_inject_mcp_only_for_claude_and_codex_with_escaping() {
+        let bin = "/Applications/My \"Selt\"\\selt-agent";
+
+        // Claude: inline --mcp-config= with valid JSON, before --resume and -- prompt.
+        let claude = external_cli_launch_args(
+            ExternalCli::Claude,
+            &ExternalCliLaunchOpts {
+                session_id: Some("sess-1"),
+                prompt: Some("-dash prompt"),
+                model: Some("claude-sonnet-4-6"),
+                mcp_bridge_bin: Some(bin),
+                ..Default::default()
+            },
+        );
+        let cfg_raw = claude[0].strip_prefix("--mcp-config=").unwrap();
+        let cfg: Value = serde_json::from_str(cfg_raw).unwrap();
+        assert_eq!(cfg["mcpServers"]["selt"]["command"], bin);
+        assert_eq!(cfg["mcpServers"]["selt"]["args"], json!(["--mcp-bridge"]));
+        assert_eq!(
+            &claude[1..],
+            &[
+                "--resume",
+                "sess-1",
+                "--model",
+                "claude-sonnet-4-6",
+                "--",
+                "-dash prompt"
+            ]
+        );
+        assert!(!claude.iter().any(|a| a == "--strict-mcp-config"));
+
+        // Codex: TOML-escaped -c with mandatory env_vars allowlist, ordered before `resume <id>`.
+        let codex = external_cli_launch_args(
+            ExternalCli::Codex,
+            &ExternalCliLaunchOpts {
+                session_id: Some("codex-9"),
+                model: Some("o4-mini"),
+                mcp_bridge_bin: Some(bin),
+                ..Default::default()
+            },
+        );
+        assert_eq!(codex[0], "-c");
+        assert!(codex[1].contains(r#"command="/Applications/My \"Selt\"\\selt-agent""#));
+        assert!(codex[1].contains(
+            r#"env_vars=["SELT_CLI_SOCK","SELT_CLI_TOKEN","SELT_TERMINAL_ID","SELT_PROJECT_KEY"]"#
+        ));
+        assert_eq!(&codex[2..], &["--model", "o4-mini", "resume", "codex-9"]);
+        assert!(!codex.iter().any(|a| a.contains("secret-token")));
+
+        // Codex fresh handoff uses `-- <prompt>` after `-c`.
+        let codex_ho = external_cli_launch_args(
+            ExternalCli::Codex,
+            &ExternalCliLaunchOpts {
+                prompt: Some("ship it"),
+                mcp_bridge_bin: Some("/usr/local/bin/selt-agent"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(codex_ho[0], "-c");
+        assert_eq!(&codex_ho[2..], &["--", "ship it"]);
+
+        // Grok, Gemini, and Muse receive zero MCP flags.
+        for cli in [ExternalCli::Grok, ExternalCli::Gemini, ExternalCli::Muse] {
+            let args = external_cli_launch_args(
+                cli,
+                &ExternalCliLaunchOpts {
+                    mcp_bridge_bin: Some(bin),
+                    prompt: Some("hi"),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !args.iter().any(|a| a.contains("mcp")),
+                "{cli:?} must not receive MCP flags: {args:?}"
+            );
+        }
     }
 }

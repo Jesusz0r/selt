@@ -281,6 +281,9 @@ fn format_cli_response_output(
 /// Returns `None` when the process should launch the Rune desktop GUI normally.
 pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("mcp-bridge") {
+        return Some(selt_agent::mcp::bridge::run_mcp_bridge());
+    }
     let parsed = parse_cli_subcommand(&args)?;
     let command = match parsed {
         Ok(c) => c,

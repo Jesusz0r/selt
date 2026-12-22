@@ -1,0 +1,685 @@
+//! Thin, zero-disk-mutation stdio MCP bridge for Selt's Plan Board and session tools.
+//!
+//! Invoked via `selt-agent --mcp-bridge` (preferred for auto-injected external CLIs)
+//! or `selt mcp-bridge` (PATH alias delegating to the same entry point).
+//! Strictly env-only (`SELT_CLI_SOCK` + `SELT_CLI_TOKEN`); never reads `cli-control.json`.
+
+use std::io::{self, BufRead, ErrorKind, Write};
+use std::time::Duration;
+
+use selt_shared::project_keys::canonicalize_project_key;
+use serde_json::{Value, json};
+
+use crate::tools::preview::{CliResponseEnvelope, discover_cli_target, send_cli_request};
+use crate::tools::sessions::{MAX_OUTPUT_BYTES, bound_board_read_json};
+
+const MAX_BRIDGE_LINE_BYTES: usize = 1024 * 1024;
+const BRIDGE_CLIENT_TIMEOUT: Duration = Duration::from_secs(28);
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+
+enum LineRead {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
+    let mut out = Vec::new();
+    let mut overflowed = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return if overflowed {
+                Ok(LineRead::TooLong)
+            } else if out.is_empty() {
+                Ok(LineRead::Eof)
+            } else {
+                Ok(LineRead::Line(out))
+            };
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            if !overflowed {
+                if out.len().saturating_add(pos) > max_bytes {
+                    overflowed = true;
+                } else {
+                    out.extend_from_slice(&chunk[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            return if overflowed {
+                Ok(LineRead::TooLong)
+            } else {
+                Ok(LineRead::Line(out))
+            };
+        }
+        let len = chunk.len();
+        if !overflowed {
+            if out.len().saturating_add(len) > max_bytes {
+                overflowed = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+fn write_json_line<W: Write>(writer: &mut W, payload: &Value) -> io::Result<()> {
+    let encoded = serde_json::to_vec(payload)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    writer.write_all(&encoded)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        },
+    })
+}
+
+fn mcp_tool_ok(text: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+    })
+}
+
+fn mcp_tool_err(text: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text.into() }],
+        "isError": true,
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "board_read",
+                "description": "Read the current project's Selt Plan Board (active peer sessions, open tasks, and shared notes).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "topic": { "type": "string", "description": "Optional case-insensitive topic substring filter." },
+                        "kind": { "type": "string", "enum": ["contract", "decision", "status", "blocker"], "description": "Optional note kind filter." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "board_post",
+                "description": "Post or upsert a shared note on the current project's Selt Plan Board. Named topics upsert case-insensitively; 'general' appends.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "topic": { "type": "string", "description": "Note topic (default: 'general')." },
+                        "kind": { "type": "string", "enum": ["contract", "decision", "status", "blocker"], "description": "Optional note kind." },
+                        "message": { "type": "string", "description": "Note body text." },
+                        "broadcast": { "type": "boolean", "description": "Whether to notify active peers (default: true). Pass false for passive status notes." }
+                    },
+                    "required": ["message"],
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "sessions_list",
+                "description": "List live Selt agent, external CLI, and shell sessions in the current project.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "sessions_send",
+                "description": "Send a message to a live Selt agent session in the current project. External CLI tabs are currently outbound-only and notify_on_done is ignored for external callers until Phase 3.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "terminal_id": { "type": "string", "description": "Target terminal ID (mutually exclusive with session_id)." },
+                        "session_id": { "type": "string", "description": "Target session ID (mutually exclusive with terminal_id)." },
+                        "message": { "type": "string", "description": "Message body to send." },
+                        "notify_on_done": { "type": "boolean", "description": "Ask to be notified when the target settles (native Selt agent callers only until Phase 3)." }
+                    },
+                    "required": ["message"],
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "sessions_close",
+                "description": "Close a descendant or orphaned session tab in the current project.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "terminal_id": { "type": "string", "description": "Target terminal ID." },
+                        "session_id": { "type": "string", "description": "Target session ID." },
+                        "force": { "type": "boolean", "description": "Force close even if running or holding unread mail (default: false)." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "openWorldHint": false
+                }
+            }
+        ]
+    })
+}
+
+fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn build_tool_command<E: Fn(&str) -> Option<String>>(
+    tool_name: &str,
+    args: &Value,
+    env_lookup: &E,
+) -> Result<Value, String> {
+    let get_env = |key: &str| {
+        env_lookup(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let is_mutating = matches!(tool_name, "board_post" | "sessions_send" | "sessions_close");
+    let project_key = get_env("SELT_PROJECT_KEY");
+    let terminal_id = get_env("SELT_TERMINAL_ID");
+    if is_mutating {
+        if get_env("SELT_WORLDLINE_CANDIDATE").as_deref() == Some("1") {
+            return Err(
+                "Cannot mutate the Plan Board or sibling sessions from an isolated Worldline candidate terminal."
+                    .to_string(),
+            );
+        }
+        if project_key.is_none() && terminal_id.is_none() {
+            return Err(
+                "Refusing unscoped mutating tool call: missing SELT_PROJECT_KEY and SELT_TERMINAL_ID."
+                    .to_string(),
+            );
+        }
+    }
+
+    let mut cmd = serde_json::Map::new();
+    match tool_name {
+        "board_read" => {
+            cmd.insert("type".into(), json!("plan_board_read"));
+            if let Some(topic) = non_empty_trimmed(args.get("topic")) {
+                cmd.insert("topic".into(), json!(topic));
+            }
+            if let Some(kind) = non_empty_trimmed(args.get("kind")) {
+                cmd.insert("kind".into(), json!(kind));
+            }
+        }
+        "board_post" => {
+            let Some(message) = non_empty_trimmed(args.get("message")) else {
+                return Err("board_post requires non-empty 'message'".to_string());
+            };
+            let topic = non_empty_trimmed(args.get("topic")).unwrap_or("general");
+            let broadcast = args
+                .get("broadcast")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            cmd.insert("type".into(), json!("plan_board_post"));
+            cmd.insert("topic".into(), json!(topic));
+            cmd.insert("message".into(), json!(message));
+            cmd.insert("broadcast".into(), json!(broadcast));
+            if let Some(kind) = non_empty_trimmed(args.get("kind")) {
+                cmd.insert("kind".into(), json!(kind));
+            }
+            // Deliberately omit `hop` so broadcast:false stays uncounted and broadcast:true
+            // lets the host stamp from `external_no_progress_hops`.
+        }
+        "sessions_list" => {
+            cmd.insert("type".into(), json!("session_list_live"));
+        }
+        "sessions_send" => {
+            let Some(message) = non_empty_trimmed(args.get("message")) else {
+                return Err("sessions_send requires non-empty 'message'".to_string());
+            };
+            let target_tid = non_empty_trimmed(args.get("terminal_id"));
+            let target_sid = non_empty_trimmed(args.get("session_id"));
+            match (target_tid, target_sid) {
+                (Some(_), Some(_)) => {
+                    return Err("Specify either terminal_id or session_id, not both".to_string());
+                }
+                (None, None) => {
+                    return Err(
+                        "sessions_send requires either terminal_id or session_id".to_string()
+                    );
+                }
+                (Some(tid), None) => {
+                    cmd.insert("targetTerminalId".into(), json!(tid));
+                }
+                (None, Some(sid)) => {
+                    cmd.insert("targetSessionId".into(), json!(sid));
+                }
+            }
+            cmd.insert("type".into(), json!("session_send"));
+            cmd.insert("message".into(), json!(message));
+            if let Some(notify) = args.get("notify_on_done").and_then(Value::as_bool) {
+                cmd.insert("notifyOnDone".into(), json!(notify));
+            }
+        }
+        "sessions_close" => {
+            let target_tid = non_empty_trimmed(args.get("terminal_id"));
+            let target_sid = non_empty_trimmed(args.get("session_id"));
+            if target_tid.is_none() && target_sid.is_none() {
+                return Err(
+                    "sessions_close requires at least one of terminal_id or session_id".to_string(),
+                );
+            }
+            cmd.insert("type".into(), json!("session_close"));
+            cmd.insert(
+                "force".into(),
+                json!(args.get("force").and_then(Value::as_bool).unwrap_or(false)),
+            );
+            if let Some(tid) = target_tid {
+                cmd.insert("targetTerminalId".into(), json!(tid));
+            }
+            if let Some(sid) = target_sid {
+                cmd.insert("targetSessionId".into(), json!(sid));
+            }
+        }
+        other => return Err(format!("Unknown tool: {other}")),
+    }
+
+    if let Some(pk) = project_key {
+        cmd.insert("projectKey".into(), json!(canonicalize_project_key(&pk)));
+    }
+    if let Some(tid) = terminal_id {
+        cmd.insert("terminalId".into(), json!(tid));
+        cmd.insert("sourceTerminalId".into(), json!(tid));
+    }
+    Ok(Value::Object(cmd))
+}
+
+fn handle_tool_call<E, D>(params: Option<&Value>, env_lookup: &E, dispatch: &D) -> Value
+where
+    E: Fn(&str) -> Option<String>,
+    D: Fn(&Value) -> Result<CliResponseEnvelope, String>,
+{
+    let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
+        return mcp_tool_err("tools/call missing tool name");
+    };
+    let empty_args = json!({});
+    let args = params
+        .and_then(|p| p.get("arguments"))
+        .unwrap_or(&empty_args);
+    let cmd = match build_tool_command(name, args, env_lookup) {
+        Ok(c) => c,
+        Err(err) => return mcp_tool_err(err),
+    };
+    match dispatch(&cmd) {
+        Ok(resp) if resp.ok => {
+            let text = if name == "board_read" {
+                let raw = resp
+                    .data
+                    .as_ref()
+                    .map(|d| serde_json::to_string(d).unwrap_or_default())
+                    .unwrap_or_else(|| "{}".to_string());
+                bound_board_read_json(&raw, MAX_OUTPUT_BYTES)
+            } else if let Some(data) = resp.data {
+                serde_json::to_string(&data).unwrap_or_else(|_| data.to_string())
+            } else {
+                resp.message.unwrap_or_else(|| "ok".to_string())
+            };
+            mcp_tool_ok(text)
+        }
+        Ok(resp) => {
+            let err = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| format!("{name} failed (exit {})", resp.exit_code));
+            mcp_tool_err(err)
+        }
+        Err(err) => mcp_tool_err(err),
+    }
+}
+
+fn handle_request<E, D>(req: &Value, env_lookup: &E, dispatch: &D) -> Option<Value>
+where
+    E: Fn(&str) -> Option<String>,
+    D: Fn(&Value) -> Result<CliResponseEnvelope, String>,
+{
+    let Some(obj) = req.as_object() else {
+        return Some(jsonrpc_err(Value::Null, -32600, "Invalid Request"));
+    };
+    // Notifications omit `id` and must never receive a response.
+    let id = obj.get("id").cloned()?;
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(jsonrpc_err(id, -32600, "Invalid Request: missing method"));
+    };
+    let params = obj.get("params");
+    match method {
+        "initialize" => {
+            let requested = params
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str);
+            let negotiated = requested
+                .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            Some(jsonrpc_ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "selt",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            ))
+        }
+        "ping" => Some(jsonrpc_ok(id, json!({}))),
+        "tools/list" => Some(jsonrpc_ok(id, tool_definitions())),
+        "tools/call" => Some(jsonrpc_ok(
+            id,
+            handle_tool_call(params, env_lookup, dispatch),
+        )),
+        _ => Some(jsonrpc_err(
+            id,
+            -32601,
+            format!("Method not found: {method}"),
+        )),
+    }
+}
+
+/// Core testable stdio MCP loop. Exits `0` on stdin EOF or stdout `BrokenPipe`.
+pub fn run_mcp_bridge_io<R, W, E, D>(
+    mut reader: R,
+    mut writer: W,
+    env_lookup: E,
+    dispatch: D,
+) -> i32
+where
+    R: BufRead,
+    W: Write,
+    E: Fn(&str) -> Option<String>,
+    D: Fn(&Value) -> Result<CliResponseEnvelope, String>,
+{
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_BRIDGE_LINE_BYTES) {
+            Ok(LineRead::Eof) => return 0,
+            Ok(LineRead::TooLong) => {
+                let err = jsonrpc_err(
+                    Value::Null,
+                    -32600,
+                    format!("Request exceeds {MAX_BRIDGE_LINE_BYTES} bytes"),
+                );
+                if let Err(e) = write_json_line(&mut writer, &err) {
+                    return if e.kind() == ErrorKind::BrokenPipe {
+                        0
+                    } else {
+                        1
+                    };
+                }
+                continue;
+            }
+            Ok(LineRead::Line(bytes)) => bytes,
+            Err(_) => return 0,
+        };
+        let Ok(text) = std::str::from_utf8(&line) else {
+            let err = jsonrpc_err(Value::Null, -32700, "Parse error: invalid UTF-8");
+            if let Err(e) = write_json_line(&mut writer, &err) {
+                return if e.kind() == ErrorKind::BrokenPipe {
+                    0
+                } else {
+                    1
+                };
+            }
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}"));
+                if let Err(io_err) = write_json_line(&mut writer, &err) {
+                    return if io_err.kind() == ErrorKind::BrokenPipe {
+                        0
+                    } else {
+                        1
+                    };
+                }
+                continue;
+            }
+        };
+        if let Some(resp) = handle_request(&req, &env_lookup, &dispatch)
+            && let Err(e) = write_json_line(&mut writer, &resp)
+        {
+            return if e.kind() == ErrorKind::BrokenPipe {
+                0
+            } else {
+                1
+            };
+        }
+    }
+}
+
+fn dispatch_via_env_socket(cmd: &Value) -> Result<CliResponseEnvelope, String> {
+    // Strictly env-only (`SELT_CLI_SOCK` + `SELT_CLI_TOKEN`); never read `cli-control.json`.
+    let Some(target) = discover_cli_target() else {
+        return Err(
+            "Selt CLI control environment unavailable (missing SELT_CLI_SOCK or SELT_CLI_TOKEN)"
+                .to_string(),
+        );
+    };
+    send_cli_request(&target, cmd, BRIDGE_CLIENT_TIMEOUT)
+}
+
+/// Runs the canonical stdio MCP bridge using process stdin/stdout and env-only IPC discovery.
+pub fn run_mcp_bridge() -> i32 {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_mcp_bridge_io(
+        stdin.lock(),
+        stdout.lock(),
+        |k| std::env::var(k).ok(),
+        dispatch_via_env_socket,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn run_lines(
+        lines: &[Value],
+        env: impl Fn(&str) -> Option<String>,
+        dispatch: impl Fn(&Value) -> Result<CliResponseEnvelope, String>,
+    ) -> (i32, Vec<Value>) {
+        let mut input = String::new();
+        for l in lines {
+            input.push_str(&serde_json::to_string(l).unwrap());
+            input.push('\n');
+        }
+        let mut out = Vec::new();
+        let code = run_mcp_bridge_io(io::Cursor::new(input.into_bytes()), &mut out, env, dispatch);
+        let parsed = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|ln| serde_json::from_str::<Value>(ln).unwrap())
+            .collect();
+        (code, parsed)
+    }
+
+    #[test]
+    fn handles_initialize_ping_notifications_and_tools_list() {
+        let (code, resps) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+                json!({"jsonrpc": "2.0", "id": "init-2", "method": "initialize", "params": {"protocolVersion": "2099-01-01"}}),
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json!({"jsonrpc": "2.0", "id": "p-1", "method": "ping"}),
+                json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+                json!({"jsonrpc": "2.0", "id": 5, "method": "unknown/method"}),
+            ],
+            |_| None,
+            |_| unreachable!("no tools/call expected"),
+        );
+        assert_eq!(code, 0);
+        // Notification must produce no response.
+        assert_eq!(resps.len(), 5);
+        assert_eq!(resps[0]["id"], 1);
+        assert_eq!(resps[0]["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(resps[1]["id"], "init-2");
+        assert_eq!(
+            resps[1]["result"]["protocolVersion"],
+            DEFAULT_PROTOCOL_VERSION
+        );
+        assert_eq!(resps[2]["id"], "p-1");
+        assert_eq!(resps[2]["result"], json!({}));
+
+        let tools = resps[3]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        for t in tools {
+            assert!(t.get("inputSchema").is_some());
+            assert!(t.get("input_schema").is_none());
+        }
+        assert_eq!(tools[0]["name"], "board_read");
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[2]["name"], "sessions_list");
+        assert_eq!(tools[2]["annotations"]["readOnlyHint"], true);
+        assert_eq!(resps[4]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn dispatches_all_five_tools_guards_scope_and_survives_disconnect() {
+        let seen = RefCell::new(Vec::<Value>::new());
+        let env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-x".into()),
+            "SELT_TERMINAL_ID" => Some("term-5".into()),
+            _ => None,
+        };
+        let (code, resps) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "board_read", "arguments": {"topic": "api"}}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "board_post", "arguments": {"topic": "contract:api", "message": "ok", "broadcast": true}}}),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "sessions_list", "arguments": {}}}),
+                json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "sessions_send", "arguments": {"terminal_id": "t1", "session_id": "s1", "message": "bad"}}}),
+                json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "sessions_send", "arguments": {"terminal_id": "t2", "message": "hi"}}}),
+                json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "sessions_close", "arguments": {"terminal_id": "t3", "force": true}}}),
+            ],
+            env,
+            |cmd| {
+                seen.borrow_mut().push(cmd.clone());
+                if cmd["type"] == "session_close" {
+                    return Err("CLI connect failed: disconnected".to_string());
+                }
+                if cmd["type"] == "plan_board_read" {
+                    let mut notes = Vec::new();
+                    for i in 0..120 {
+                        notes.push(json!({"topic": format!("t{i}"), "body": "x".repeat(300)}));
+                    }
+                    return Ok(CliResponseEnvelope {
+                        ok: true,
+                        exit_code: 0,
+                        message: None,
+                        error: None,
+                        data: Some(json!({"notes": notes})),
+                    });
+                }
+                Ok(CliResponseEnvelope {
+                    ok: true,
+                    exit_code: 0,
+                    message: Some("ok".into()),
+                    error: None,
+                    data: Some(json!({"ack": true})),
+                })
+            },
+        );
+        assert_eq!(code, 0);
+        assert_eq!(resps[0]["result"]["isError"], false);
+        let board_text = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(board_text.len() <= MAX_OUTPUT_BYTES);
+        assert_eq!(resps[1]["result"]["isError"], false);
+        assert_eq!(resps[2]["result"]["isError"], false);
+        // Conflicting terminal_id + session_id rejected client-side.
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(resps[4]["result"]["isError"], false);
+        // Socket disconnect yields isError: true without crashing the bridge loop.
+        assert_eq!(resps[5]["result"]["isError"], true);
+
+        let sent = seen.into_inner();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[1]["type"], "plan_board_post");
+        assert!(sent[1].get("hop").is_none());
+        assert_eq!(sent[1]["projectKey"], "proj-x");
+        assert_eq!(sent[1]["sourceTerminalId"], "term-5");
+        assert_eq!(sent[3]["type"], "session_send");
+        assert_eq!(sent[3]["targetTerminalId"], "t2");
+
+        // Worldline candidate and unscoped callers cannot run mutating tools.
+        let (code_wl, resps_wl) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "board_post", "arguments": {"message": "nope"}}}),
+            ],
+            |k| match k {
+                "SELT_PROJECT_KEY" => Some("proj-x".into()),
+                "SELT_WORLDLINE_CANDIDATE" => Some("1".into()),
+                _ => None,
+            },
+            |_| unreachable!("worldline guard must reject before dispatch"),
+        );
+        assert_eq!(code_wl, 0);
+        assert_eq!(resps_wl[0]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn broken_pipe_exits_zero() {
+        struct BrokenWriter;
+        impl Write for BrokenWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(ErrorKind::BrokenPipe, "closed"))
+            }
+        }
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let code = run_mcp_bridge_io(
+            io::Cursor::new(&input[..]),
+            BrokenWriter,
+            |_| None,
+            |_| unreachable!(),
+        );
+        assert_eq!(code, 0);
+    }
+}
