@@ -747,12 +747,13 @@ mod tests {
             "[1:2:ERROR:base/mac/process_requirement.cc:159] Unable to derive validation category for current process.".to_string(),
             "[1:2:ERROR:base/mac/process_requirement.cc:542] ProcessIsSignedAndFulfillsRequirement: -67030".to_string(),
         ];
+        #[cfg(unix)]
+        let expected_trap = "Web Preview browser engine exited unexpectedly (signal SIGTRAP (5))";
+        #[cfg(not(unix))]
+        let expected_trap = "Web Preview browser engine exited unexpectedly (signal 5)";
         assert_eq!(
             format_crash_diagnostic(Some(ChildExitKind::Signaled(5)), &noisy),
-            #[cfg(unix)]
-            "Web Preview browser engine exited unexpectedly (signal SIGTRAP (5))",
-            #[cfg(not(unix))]
-            "Web Preview browser engine exited unexpectedly (signal 5)",
+            expected_trap,
         );
 
         let mut fatal = noisy;
