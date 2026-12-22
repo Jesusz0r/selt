@@ -58,7 +58,7 @@ use crate::subagents::{
     reconcile_subagent_runs, subagent_tool_schemas, visible_subagent_tools,
 };
 use crate::tool_dispatch::{
-    ToolDispatchCall, ToolSchema, plan_tool_waves_with_read_only, provider_tool_admission_error,
+    ToolDispatchCall, ToolSchema, plan_tool_waves_with_options, provider_tool_admission_error,
 };
 use crate::tool_eligibility::{SessionToolScope, session_omits_tool_for_mode, subagent_omits_tool};
 use crate::tools::{BashApprovalHook, BuiltinToolDef, ToolExecResult, builtin_tool_definitions};
@@ -111,6 +111,11 @@ pub enum EngineEvent {
         call_id: String,
         name: String,
         path: Option<String>,
+    },
+    ToolProgress {
+        call_id: String,
+        name: String,
+        output: String,
     },
     ToolEnd {
         call_id: String,
@@ -1063,6 +1068,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             let preferences_path = self.preferences_path.clone();
             let hints = self.config.catalog_hints.clone();
             let sid = self.config.session_id.clone();
+            let mut streaming_exec = self.new_streaming_read_executor(&schema_by_name);
             let cancel_ref = &self.config.cancel;
             let transport_ref = &self.transport;
             let mut compact_ctx = CompactionCtx {
@@ -1138,6 +1144,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &stream_ctx,
                 &mut compact_ctx,
                 &mut followed_revision,
+                Some(&mut streaming_exec),
                 on_event,
             )?;
             if followed_revision {
@@ -1518,13 +1525,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
             let waves = if truncated_turn {
                 Vec::new()
             } else {
-                plan_tool_waves_with_read_only(&dispatch_calls, &read_only_mcp)?
+                let parallel_ro_bash = self.config.permission_mode != AgentPermissionMode::Ask;
+                plan_tool_waves_with_options(&dispatch_calls, &read_only_mcp, parallel_ro_bash)?
             };
             let (mut exec_results, steered_now) = self.execute_tool_waves(
                 &tool_uses,
                 &waves,
                 truncated_turn,
                 &schema_by_name,
+                (!truncated_turn).then_some(&mut streaming_exec),
                 on_event,
             );
 

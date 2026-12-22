@@ -13,8 +13,21 @@ use crate::providers::ProviderProtocol;
 pub enum StreamDelta {
     Thinking(String),
     Text(String),
-    ToolCallStart { id: String, name: String },
-    ToolCallDelta { id: String, args_delta: String },
+    ToolCallStart {
+        id: String,
+        name: String,
+    },
+    ToolCallDelta {
+        id: String,
+        args_delta: String,
+    },
+    /// Emitted once a `tool_use` block's JSON arguments are complete during SSE streaming
+    /// so read-only tools can begin executing concurrently before the turn stream ends.
+    ToolCallReady {
+        id: String,
+        name: String,
+        input: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +104,7 @@ pub struct StreamAccumulator {
     protocol: ProviderProtocol,
     pub(super) blocks: Vec<PartialBlock>,
     pub(super) tool_index_by_id: BTreeMap<String, usize>,
+    pub(super) ready_tool_ids: BTreeSet<String>,
     pub(super) google_seen_calls: BTreeSet<String>,
     pub(super) google_last_thought: String,
     pub(super) google_candidates_tokens: Option<u64>,
@@ -106,6 +120,7 @@ impl StreamAccumulator {
             protocol,
             blocks: Vec::new(),
             tool_index_by_id: BTreeMap::new(),
+            ready_tool_ids: BTreeSet::new(),
             google_seen_calls: BTreeSet::new(),
             google_last_thought: String::new(),
             google_candidates_tokens: None,
@@ -113,6 +128,49 @@ impl StreamAccumulator {
             stop_reason: StopReason::EndTurn,
             usage: ResponseUsage::default(),
             saw_terminal: false,
+        }
+    }
+
+    pub(super) fn emit_tool_call_ready_at(
+        &mut self,
+        block_idx: usize,
+        on_delta: &mut dyn FnMut(StreamDelta),
+    ) {
+        let Some(PartialBlock::ToolUse {
+            id,
+            name,
+            raw_args,
+            direct_input,
+            ..
+        }) = self.blocks.get(block_idx)
+        else {
+            return;
+        };
+        if id.trim().is_empty() || name.trim().is_empty() || self.ready_tool_ids.contains(id) {
+            return;
+        }
+        let parsed = if let Some(val) = direct_input {
+            val.as_object().cloned().map(Value::Object)
+        } else if raw_args.trim().is_empty() {
+            Some(json!({}))
+        } else {
+            crate::tool_dispatch::decode_tool_call_arguments(
+                &Value::String(raw_args.clone()),
+                true,
+                true,
+            )
+            .ok()
+            .map(Value::Object)
+        };
+        if let Some(input) = parsed {
+            let id_owned = id.clone();
+            let name_owned = name.clone();
+            self.ready_tool_ids.insert(id_owned.clone());
+            on_delta(StreamDelta::ToolCallReady {
+                id: id_owned,
+                name: name_owned,
+                input,
+            });
         }
     }
 
@@ -297,6 +355,11 @@ impl StreamAccumulator {
                         }
                         _ => {}
                     }
+                }
+            }
+            "content_block_stop" => {
+                if let Some(idx) = payload.get("index").and_then(Value::as_u64) {
+                    self.emit_tool_call_ready_at(idx as usize, on_delta);
                 }
             }
             "message_delta" => {
@@ -525,6 +588,9 @@ impl StreamAccumulator {
                     *raw_args = args.to_string();
                 }
             }
+            if authoritative {
+                self.emit_tool_call_ready_at(idx, on_delta);
+            }
             return;
         }
         let name = item
@@ -554,6 +620,9 @@ impl StreamAccumulator {
             id: call_id.to_string(),
             name,
         });
+        if authoritative {
+            self.emit_tool_call_ready_at(idx, on_delta);
+        }
     }
 
     fn resolve_responses_tool_index(&self, id: &str) -> Option<usize> {
@@ -685,9 +754,11 @@ impl StreamAccumulator {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     && let Some(idx) = self.resolve_responses_tool_index(id)
-                    && let PartialBlock::ToolUse { raw_args, .. } = &mut self.blocks[idx]
                 {
-                    *raw_args = args.to_string();
+                    if let PartialBlock::ToolUse { raw_args, .. } = &mut self.blocks[idx] {
+                        *raw_args = args.to_string();
+                    }
+                    self.emit_tool_call_ready_at(idx, on_delta);
                 }
             }
             "response.output_item.done" => {
@@ -1260,5 +1331,115 @@ mod tests {
         assert_eq!(resp.blocks[0]["reasoning_id"], "rs_no_enc");
         assert_eq!(resp.blocks[1]["type"], "text");
         assert_eq!(resp.blocks[1]["text"], "Final answer.");
+    }
+
+    #[test]
+    fn tool_call_ready_emits_once_per_completed_tool_across_protocols() {
+        // Anthropic: emits on content_block_stop.
+        let mut acc = StreamAccumulator::new(ProviderProtocol::AnthropicMessages);
+        let mut ready = Vec::new();
+        for data in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"read_file","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: data.to_string(),
+                },
+                &mut |d| {
+                    if let StreamDelta::ToolCallReady { id, name, input } = d {
+                        ready.push((id, name, input));
+                    }
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, "tu_1");
+        assert_eq!(ready[0].1, "read_file");
+        assert_eq!(ready[0].2["path"], "a.rs");
+
+        // OpenAI Responses: emits once even when both arguments.done and output_item.done fire.
+        let mut acc = StreamAccumulator::new(ProviderProtocol::OpenAiResponses);
+        ready.clear();
+        for data in [
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"grep","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\"pattern\":\"foo\"}"}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"grep","arguments":"{\"pattern\":\"foo\"}"}}"#,
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        ] {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: data.to_string(),
+                },
+                &mut |d| {
+                    if let StreamDelta::ToolCallReady { id, name, input } = d {
+                        ready.push((id, name, input));
+                    }
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, "call_1");
+        assert_eq!(ready[0].2["pattern"], "foo");
+
+        // OpenAI Completions: emits previous tool when next starts, and final tool on finish_reason.
+        let mut acc = StreamAccumulator::new(ProviderProtocol::OpenAiCompletions);
+        ready.clear();
+        for data in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_1","function":{"name":"read_file","arguments":"{\"path\":\"x.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c_2","function":{"name":"glob","arguments":"{\"pattern\":\"*.rs\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: data.to_string(),
+                },
+                &mut |d| {
+                    if let StreamDelta::ToolCallReady { id, name, input } = d {
+                        ready.push((id, name, input));
+                    }
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ready[0].0, "c_1");
+        assert_eq!(ready[1].0, "c_2");
+        assert_eq!(ready[1].2["pattern"], "*.rs");
+
+        // Interleaved OpenAI Completions chunks: partial tool 0 when tool 1 starts must not
+        // poison ready_tool_ids, and finish_reason flushes both completed tools.
+        let mut acc = StreamAccumulator::new(ProviderProtocol::OpenAiCompletions);
+        ready.clear();
+        for data in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"i_1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"i_2","function":{"name":"glob","arguments":"{\"pattern\":\"*.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: data.to_string(),
+                },
+                &mut |d| {
+                    if let StreamDelta::ToolCallReady { id, name, input } = d {
+                        ready.push((id, name, input));
+                    }
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ready[0].0, "i_1");
+        assert_eq!(ready[0].2["path"], "a.rs");
+        assert_eq!(ready[1].0, "i_2");
+        assert_eq!(ready[1].2["pattern"], "*.rs");
     }
 }

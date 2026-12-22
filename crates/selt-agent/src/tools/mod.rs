@@ -350,14 +350,15 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "bash",
             wire_definition: json!({
                 "name": "bash",
-                "description": "Run a shell command in the project dir. Prefer read_file/read_files, grep, glob, edit, write_file over cat/sed/grep/find; use bash for builds, tests, git, and CLIs.",
+                "description": "Run a shell command in the project dir. Prefer read_file/read_files, grep, glob, edit, write_file over cat/sed/grep/find; use bash for builds, tests, git, and CLIs. Chain dependent steps with '&&' (e.g. build && test) to save turns; independent read-only commands (e.g. git status, git log, git diff) run in parallel when emitted together. Pass background=true for dev servers or long-running daemons (returns pid, log file, initial output, and stop command).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["command"],
                     "properties": {
                         "command": { "type": "string", "minLength": 1 },
-                        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 1800 }
+                        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 1800 },
+                        "background": { "type": "boolean" }
                     }
                 }
             }),
@@ -366,6 +367,13 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                 vec![
                     ("command", str_prop(Some(1))),
                     ("timeout_s", int_prop(Some(1.0), Some(1800.0))),
+                    (
+                        "background",
+                        ToolSchema {
+                            kind: SchemaType::Boolean,
+                            ..Default::default()
+                        },
+                    ),
                 ],
             ),
         },
@@ -436,8 +444,43 @@ pub(crate) fn tool_input_path_hint(input: &Value) -> Option<String> {
     }
 }
 
+/// Compact user-facing display label for TUI `ToolStart` and resumed transcripts.
+/// Preserves filesystem path labels via `tool_input_path_hint`, and adds a compact
+/// single-line command snippet for `bash` without leaking commands into sidecar `path` fields.
+pub(crate) fn tool_input_display_hint(name: &str, input: &Value) -> Option<String> {
+    if let Some(p) = tool_input_path_hint(input) {
+        return Some(p);
+    }
+    if name == "bash"
+        && let Some(raw_cmd) = input.get("command").and_then(Value::as_str)
+    {
+        let compact: String = raw_cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            return None;
+        }
+        const MAX_CMD_CHARS: usize = 72;
+        if compact.chars().count() <= MAX_CMD_CHARS {
+            return Some(compact);
+        }
+        let head: String = compact.chars().take(MAX_CMD_CHARS - 1).collect();
+        return Some(format!("{head}…"));
+    }
+    None
+}
+
 /// Execute one validated built-in tool call under `ctx`.
 pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolExecResult {
+    execute_builtin_tool_with_progress(ctx, name, input, None)
+}
+
+/// Execute one validated built-in tool call under `ctx`, forwarding optional live progress lines
+/// (currently emitted by `bash`) to `on_progress`.
+pub fn execute_builtin_tool_with_progress(
+    ctx: &ToolContext,
+    name: &str,
+    input: &Value,
+    on_progress: Option<&mut dyn FnMut(&str)>,
+) -> ToolExecResult {
     match name {
         "read_file" => fs_tools::run_read_file(ctx, input),
         "read_files" => fs_tools::run_read_files(ctx, input),
@@ -445,7 +488,7 @@ pub fn execute_builtin_tool(ctx: &ToolContext, name: &str, input: &Value) -> Too
         "write_file" => fs_tools::run_write_file(ctx, input),
         "grep" => fs_tools::run_grep(ctx, input),
         "glob" => fs_tools::run_glob(ctx, input),
-        "bash" => bash::run_bash(ctx, input),
+        "bash" => bash::run_bash_with_progress(ctx, input, on_progress),
         "fetch" => net::run_fetch(ctx, input),
         "preview" => preview::run_preview(ctx, input),
         "browser" => browser::run_browser(ctx, input),

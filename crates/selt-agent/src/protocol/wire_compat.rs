@@ -140,6 +140,9 @@ impl StreamAccumulator {
                             }
                             idx
                         } else {
+                            if let Some(prev_idx) = self.blocks.len().checked_sub(1) {
+                                self.emit_tool_call_ready_at(prev_idx, on_delta);
+                            }
                             let idx = self.blocks.len();
                             self.tool_index_by_id.insert(key, idx);
                             self.blocks.push(PartialBlock::ToolUse {
@@ -169,6 +172,11 @@ impl StreamAccumulator {
                             });
                         }
                     }
+                }
+            }
+            if c0.get("finish_reason").and_then(Value::as_str) == Some("tool_calls") {
+                for idx in 0..self.blocks.len() {
+                    self.emit_tool_call_ready_at(idx, on_delta);
                 }
             }
         }
@@ -287,6 +295,8 @@ impl StreamAccumulator {
                         thought_signature: sig,
                         completions_index: None,
                     });
+                    let idx = self.blocks.len() - 1;
+                    self.emit_tool_call_ready_at(idx, on_delta);
                     self.stop_reason = StopReason::ToolUse;
                 }
             }

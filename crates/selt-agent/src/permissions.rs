@@ -47,12 +47,19 @@ fn strip_env_prefix(mut tokens: &[String]) -> Option<&[String]> {
 /// Quote-aware bash command segmenter (`v0.1.80:main/permissions.ts:scanBashCommand`).
 /// Returns `None` if shell command substitution or output redirection is detected outside single quotes.
 fn scan_bash_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
+    scan_bash_segments_meta(cmd).map(|(segments, _)| segments)
+}
+
+/// Same quote-aware scanner as `scan_bash_segments`, also reporting whether any unquoted
+/// single `&` (background operator or `|&` / `&>` style token) appeared outside `&&`.
+fn scan_bash_segments_meta(cmd: &str) -> Option<(Vec<Vec<String>>, bool)> {
     let mut segments: Vec<Vec<String>> = Vec::new();
     let mut cur_seg: Vec<String> = Vec::new();
     let mut cur_tok = String::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut has_bg_amp = false;
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0usize;
 
@@ -95,7 +102,20 @@ fn scan_bash_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
             '"' => in_double = true,
             '>' | '(' | ')' | '{' | '}' => return None,
             '<' if chars.get(i + 1) == Some(&'(') => return None,
-            ';' | '|' | '&' | '\n' => {
+            '&' => {
+                if !cur_tok.is_empty() {
+                    cur_seg.push(std::mem::take(&mut cur_tok));
+                }
+                if !cur_seg.is_empty() {
+                    segments.push(std::mem::take(&mut cur_seg));
+                }
+                if chars.get(i + 1) == Some(&'&') {
+                    i += 2;
+                    continue;
+                }
+                has_bg_amp = true;
+            }
+            ';' | '|' | '\n' => {
                 if !cur_tok.is_empty() {
                     cur_seg.push(std::mem::take(&mut cur_tok));
                 }
@@ -121,7 +141,7 @@ fn scan_bash_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
     if !cur_seg.is_empty() {
         segments.push(cur_seg);
     }
-    Some(segments)
+    Some((segments, has_bg_amp))
 }
 
 /// Extract canonical `"<bin> [subcommand]"` prefix for "Always allow" rules.
@@ -234,6 +254,205 @@ fn matches_allow_prefix(command: &str, allow_rules: &[String]) -> bool {
                 .strip_prefix(&clean_rule)
                 .is_some_and(|rest| rest.starts_with(' '))
     })
+}
+
+const READ_ONLY_BASH_BINS: [&str; 30] = [
+    "ls", "ll", "pwd", "echo", "printf", "cat", "head", "wc", "stat", "file", "which", "type",
+    "whoami", "uname", "date", "env", "printenv", "true", "false", "test", "[", "grep", "egrep",
+    "fgrep", "ag", "diff", "cmp", "comm", "cut", "tr",
+];
+
+const READ_ONLY_BASH_EXTRA_BINS: [&str; 9] = [
+    "basename", "dirname", "realpath", "readlink", "du", "df", "ps", "pgrep", "lsof",
+];
+
+const READ_ONLY_GIT_SUBCOMMANDS: [&str; 12] = [
+    "status",
+    "log",
+    "diff",
+    "show",
+    "rev-parse",
+    "rev-list",
+    "describe",
+    "ls-files",
+    "ls-tree",
+    "blame",
+    "shortlog",
+    "merge-base",
+];
+
+fn is_read_only_git_segment(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-C" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if matches!(a, "--no-pager" | "-P" | "--paginate")
+            || a.starts_with("--git-dir=")
+            || a.starts_with("--work-tree=")
+        {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return false;
+        }
+        break;
+    }
+    let Some(sub) = args.get(i).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[i + 1..];
+    if READ_ONLY_GIT_SUBCOMMANDS.contains(&sub) {
+        return !rest
+            .iter()
+            .any(|a| a == "--output" || a.starts_with("--output=") || a == "--ext-diff");
+    }
+    match sub {
+        "branch" => rest.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "-l"
+                    | "--list"
+                    | "--show-current"
+                    | "--no-color"
+                    | "--color"
+                    | "--merged"
+                    | "--no-merged"
+            )
+        }),
+        "tag" => {
+            rest.is_empty()
+                || rest
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "-l" | "--list" | "-n" | "--sort"))
+        }
+        "cat-file" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` strictly when every segment of `command` is a verified read-only shell command
+/// with no redirections, command substitutions, subshells, background `&`, or file mutations.
+/// Safe to execute concurrently alongside other read tools in `plan_tool_waves`.
+pub fn is_read_only_bash_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some((segments, has_bg_amp)) = scan_bash_segments_meta(trimmed) else {
+        return false;
+    };
+    if has_bg_amp || segments.is_empty() {
+        return false;
+    }
+    for seg in &segments {
+        let Some(core) = strip_env_prefix(seg) else {
+            return false;
+        };
+        let Some(bin) = core.first() else {
+            return false;
+        };
+        let bin_lower = bin
+            .rsplit('/')
+            .next()
+            .unwrap_or(bin.as_str())
+            .to_ascii_lowercase();
+        let bin_name = bin_lower.as_str();
+        let args = &core[1..];
+        let ok = if READ_ONLY_BASH_BINS.contains(&bin_name)
+            || READ_ONLY_BASH_EXTRA_BINS.contains(&bin_name)
+        {
+            true
+        } else {
+            match bin_name {
+                "git" => is_read_only_git_segment(args),
+                "rg" => !args.iter().any(|a| {
+                    a == "--pre"
+                        || a.starts_with("--pre=")
+                        || a == "--pre-glob"
+                        || a.starts_with("--pre-glob=")
+                }),
+                "fd" => !args.iter().any(|a| {
+                    matches!(a.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
+                        || a.starts_with("--exec=")
+                        || a.starts_with("--exec-batch=")
+                }),
+                "tail" => !args.iter().any(|a| {
+                    a == "--follow"
+                        || a.starts_with("--follow=")
+                        || (a.starts_with('-')
+                            && !a.starts_with("--")
+                            && a[1..].chars().any(|c| matches!(c, 'f' | 'F')))
+                }),
+                "find" => !args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-delete"
+                            | "-exec"
+                            | "-execdir"
+                            | "-ok"
+                            | "-okdir"
+                            | "-fprint"
+                            | "-fprint0"
+                            | "-fprintf"
+                            | "-fls"
+                    )
+                }),
+                "sort" => !args.iter().any(|a| {
+                    a.starts_with("--output")
+                        || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('o'))
+                }),
+                "tree" => !args.iter().any(|a| {
+                    a.starts_with("--output")
+                        || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('o'))
+                }),
+                // `uniq [flags] [input [output]]` writes to its 2nd positional arg if given.
+                "uniq" => {
+                    let mut positional = 0usize;
+                    let mut skip_next = false;
+                    let mut ok_uniq = true;
+                    for a in args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if a == "--" {
+                            ok_uniq = false;
+                            break;
+                        }
+                        if matches!(a.as_str(), "-f" | "-s" | "-w") {
+                            skip_next = true;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            continue;
+                        }
+                        positional += 1;
+                        if positional > 1 {
+                            ok_uniq = false;
+                            break;
+                        }
+                    }
+                    ok_uniq
+                }
+                "jq" => !args.iter().any(|a| a == "-i" || a == "--in-place"),
+                _ => false,
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// Evaluate whether `command` may execute directly or must prompt the user.
@@ -520,5 +739,62 @@ mod tests {
         assert!(is_sensitive_path("sub/.netrc"));
         assert!(is_sensitive_path(".gitmodules"));
         assert!(is_sensitive_path("sub/.gitmodules"));
+    }
+
+    #[test]
+    fn read_only_bash_classifier_allows_pure_reads_and_blocks_mutations() {
+        for ro in [
+            "git status -s",
+            "git -C /tmp/repo log -n 10 --oneline",
+            "git diff --stat HEAD~3..HEAD",
+            "git branch --show-current",
+            "git show HEAD:src/lib.rs",
+            "find crates apps -name '*.rs' | wc -l",
+            "ls -la && pwd",
+            "rg -n foo crates/ | head -n 20",
+            "tail -n 20 Cargo.toml",
+            "fd -e rs crates/",
+            "sort Cargo.toml | uniq",
+        ] {
+            assert!(is_read_only_bash_command(ro), "expected read-only: {ro}");
+            assert_eq!(
+                classify_bash_command(ro),
+                BashSafety::Safe,
+                "every read-only bash command must also classify Safe: {ro}"
+            );
+        }
+
+        for mutating in [
+            "",
+            "cargo test",
+            "npm run build",
+            "rm -f foo.txt",
+            "git commit -m 'msg'",
+            "git branch new-feature",
+            "git checkout main",
+            "sed -i '' 's/a/b/' file.txt",
+            "sed -n '1,10w out.txt' file.txt",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} +",
+            "fd -x rm {}",
+            "fd --exec-batch rm",
+            "rg --pre sh foo crates/",
+            "tail -f app.log",
+            "tail -n 20 -F app.log",
+            "git diff --output=out.patch",
+            "sort -o out.txt in.txt",
+            "sort -uo out.txt in.txt",
+            "tree -o tree.txt",
+            "uniq in.txt out.txt",
+            "echo hi > out.txt",
+            "ls & echo hi",
+            "echo $(whoami)",
+            "git status && cargo test",
+        ] {
+            assert!(
+                !is_read_only_bash_command(mutating),
+                "expected non-read-only: {mutating}"
+            );
+        }
     }
 }

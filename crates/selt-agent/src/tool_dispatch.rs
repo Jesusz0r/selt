@@ -297,11 +297,11 @@ pub struct ToolExecutionEntry {
     pub reuse_result: bool,
 }
 
-/// Partition tool calls into bounded concurrent waves (`READ_TOOLS` + read-only MCP <= 8 with
-/// within-wave dedup without splitting, disjoint `FILE_WRITE_TOOLS` <= 4, consecutive
-/// `spawn_subagent` batched <= 4, adjacent duplicates refused).
+/// Partition tool calls into bounded concurrent waves (`READ_TOOLS` + read-only MCP +
+/// read-only `bash` <= 8 with within-wave dedup without splitting, disjoint `FILE_WRITE_TOOLS`
+/// <= 4, consecutive `spawn_subagent` batched <= 4, adjacent duplicates refused).
 pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecutionEntry>>, String> {
-    plan_tool_waves_with_read_only(calls, &BTreeSet::new())
+    plan_tool_waves_with_options(calls, &BTreeSet::new(), true)
 }
 
 /// Same as `plan_tool_waves`, additionally treating any tool name in `extra_read_only`
@@ -309,6 +309,17 @@ pub fn plan_tool_waves(calls: &[ToolDispatchCall]) -> Result<Vec<Vec<ToolExecuti
 pub fn plan_tool_waves_with_read_only(
     calls: &[ToolDispatchCall],
     extra_read_only: &BTreeSet<String>,
+) -> Result<Vec<Vec<ToolExecutionEntry>>, String> {
+    plan_tool_waves_with_options(calls, extra_read_only, true)
+}
+
+/// Same as `plan_tool_waves_with_read_only`, with an explicit toggle for batching
+/// verified read-only `bash` commands in read waves (disabled in `Ask` permission mode
+/// so interactive bash approval prompts stay strictly serial).
+pub fn plan_tool_waves_with_options(
+    calls: &[ToolDispatchCall],
+    extra_read_only: &BTreeSet<String>,
+    parallel_read_only_bash: bool,
 ) -> Result<Vec<Vec<ToolExecutionEntry>>, String> {
     let mut seen_ids = BTreeSet::new();
     for call in calls {
@@ -384,10 +395,19 @@ pub fn plan_tool_waves_with_read_only(
                     .map(str::trim),
                 Some("save" | "delete")
             );
+        let is_read_only_bash = parallel_read_only_bash
+            && call.name == "bash"
+            && call.input.get("background").and_then(Value::as_bool) != Some(true)
+            && call
+                .input
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(crate::permissions::is_read_only_bash_command);
         let is_read = (!is_sessions_mutating
             && !is_memory_mutating
             && READ_TOOLS.contains(&call.name.as_str()))
-            || extra_read_only.contains(call.name.as_str());
+            || extra_read_only.contains(call.name.as_str())
+            || is_read_only_bash;
         if is_read {
             flush_writes(&mut writes, &mut write_targets, &mut waves);
             flush_spawns(&mut spawns, &mut waves);
@@ -701,5 +721,46 @@ mod tests {
         assert_eq!(waves[2][0].index, 2);
         assert_eq!(waves[2][0].duplicate_of, None);
         assert!(!waves[2][0].reuse_result);
+    }
+
+    #[test]
+    fn read_only_bash_batches_in_read_waves_when_enabled_and_mutating_bash_is_barrier() {
+        let calls = vec![
+            ToolDispatchCall {
+                id: "1".into(),
+                name: "bash".into(),
+                input: json!({ "command": "git status -s" }),
+            },
+            ToolDispatchCall {
+                id: "2".into(),
+                name: "bash".into(),
+                input: json!({ "command": "git log -n 5 --oneline" }),
+            },
+            ToolDispatchCall {
+                id: "3".into(),
+                name: "read_file".into(),
+                input: json!({ "path": "Cargo.toml" }),
+            },
+            ToolDispatchCall {
+                id: "4".into(),
+                name: "bash".into(),
+                input: json!({ "command": "cargo test" }),
+            },
+            ToolDispatchCall {
+                id: "5".into(),
+                name: "bash".into(),
+                input: json!({ "command": "git status -s" }),
+            },
+        ];
+
+        let parallel = plan_tool_waves_with_options(&calls, &BTreeSet::new(), true).unwrap();
+        assert_eq!(parallel.len(), 3);
+        assert_eq!(parallel[0].len(), 3); // 2 read-only bash + 1 read_file batched together!
+        assert_eq!(parallel[1].len(), 1); // cargo test barrier
+        assert_eq!(parallel[2].len(), 1); // post-barrier read_only bash does NOT reuse stale pre-barrier output
+        assert_eq!(parallel[2][0].duplicate_of, None);
+
+        let serial = plan_tool_waves_with_options(&calls, &BTreeSet::new(), false).unwrap();
+        assert_eq!(serial.len(), 5);
     }
 }

@@ -1,8 +1,11 @@
 //! Interruptible bash tool with process-group ownership, bounded output, and timeout/cancel kill.
 
+use std::fs::OpenOptions;
+use std::io::Read as _;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -15,7 +18,228 @@ pub const BASH_CAP_BYTES: usize = 20 * 1024;
 pub const BASH_MIN_TIMEOUT_S: u64 = 1;
 pub const BASH_MAX_TIMEOUT_S: u64 = 1_800;
 pub const BASH_DEFAULT_TIMEOUT_S: u64 = 600;
-const BASH_GROUP_REAP_MS: u64 = 2_000;
+const BASH_PIPE_DRAIN_MS: u64 = 250;
+const BASH_POLL_MIN_MS: u64 = 1;
+const BASH_POLL_MAX_MS: u64 = 15;
+const BASH_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const BASH_LIVE_PREVIEW_CHARS: usize = 160;
+const BASH_BG_STARTUP_PROBE_MS: u64 = 300;
+const BASH_BG_INITIAL_LOG_BYTES: usize = 4 * 1024;
+static BG_LOG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct BgRegistry {
+    pids: Mutex<Vec<u32>>,
+    logs: Mutex<Vec<PathBuf>>,
+}
+
+impl BgRegistry {
+    fn new() -> Self {
+        Self {
+            pids: Mutex::new(Vec::new()),
+            logs: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn track(&self, pid: u32, log_path: PathBuf) {
+        if pid > 1
+            && let Ok(mut guard) = self.pids.lock()
+        {
+            guard.push(pid);
+        }
+        if let Ok(mut guard) = self.logs.lock() {
+            guard.push(log_path);
+        }
+    }
+
+    fn untrack_pid(&self, pid: u32) {
+        if let Ok(mut guard) = self.pids.lock() {
+            guard.retain(|&p| p != pid);
+        }
+    }
+
+    fn reap_all(&self) {
+        if let Ok(mut guard) = self.pids.lock() {
+            for pid in guard.drain(..) {
+                let _ = selt_shared::kill_process_group(pid, true);
+            }
+        }
+        if let Ok(mut guard) = self.logs.lock() {
+            for path in guard.drain(..) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn bg_registry() -> &'static BgRegistry {
+    static REG: OnceLock<BgRegistry> = OnceLock::new();
+    REG.get_or_init(BgRegistry::new)
+}
+
+/// Terminate any background `bash(background=true)` process groups still alive in this agent.
+pub fn reap_background_bash_jobs() {
+    bg_registry().reap_all();
+}
+
+fn create_private_bg_log() -> Result<(PathBuf, std::fs::File), String> {
+    let seq = BG_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("selt-bash-bg-{}-{seq}.log", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true).read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&path)
+        .map_err(|e| format!("failed to create background log {}: {e}", path.display()))?;
+    Ok((path, file))
+}
+
+fn read_bg_log_preview(path: &std::path::Path) -> String {
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file
+        .take((BASH_BG_INITIAL_LOG_BYTES + 1) as u64)
+        .read_to_end(&mut buf);
+    let truncated = buf.len() > BASH_BG_INITIAL_LOG_BYTES;
+    if truncated {
+        buf.truncate(BASH_BG_INITIAL_LOG_BYTES);
+    }
+    let text = String::from_utf8_lossy(&buf).trim().to_string();
+    if truncated {
+        format!("{text}\n...[truncated]")
+    } else {
+        text
+    }
+}
+
+fn run_bash_background(
+    ctx: &ToolContext,
+    command: &str,
+    sandbox_profile: Option<&str>,
+) -> ToolExecResult {
+    let (log_path, log_out) = match create_private_bg_log() {
+        Ok(pair) => pair,
+        Err(err) => return ToolExecResult::err(format!("error: {err}")),
+    };
+    let log_err = match log_out.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&log_path);
+            return ToolExecResult::err(format!("error: failed to clone log fd: {e}"));
+        }
+    };
+    let mut cmd = if let Some(profile) = sandbox_profile {
+        let mut c = Command::new(SANDBOX_EXEC);
+        c.args(["-p", profile, "bash"]);
+        c
+    } else {
+        Command::new("bash")
+    };
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(&ctx.cwd)
+        .env("PATH", trusted_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
+
+    strip_sensitive_env(&mut cmd);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&log_path);
+            return ToolExecResult::err(format!("error: failed to spawn bash: {e}"));
+        }
+    };
+
+    let pid = child.id();
+    let probe_deadline = Instant::now() + Duration::from_millis(BASH_BG_STARTUP_PROBE_MS);
+    let mut poll_ms = 2u64;
+    let early_exit = loop {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            kill_process_group(&mut child);
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&log_path);
+            return ToolExecResult::err("error: command cancelled");
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= probe_deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(15);
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let preview = read_bg_log_preview(&log_path);
+    if let Some(status) = early_exit {
+        let _ = std::fs::remove_file(&log_path);
+        let ok = status.success();
+        let exit_code = status.code();
+        let body = if preview.is_empty() {
+            if ok {
+                "(no output)".to_string()
+            } else {
+                format!("exit {}", exit_code.unwrap_or(-1))
+            }
+        } else if ok {
+            preview
+        } else {
+            format!("{preview}\n[exit {}]", exit_code.unwrap_or(-1))
+        };
+        return ToolExecResult {
+            content: body,
+            images: Vec::new(),
+            is_error: !ok,
+            executed: true,
+            exit_code,
+            touched_path: None,
+            repro: Some(command.to_string()),
+        };
+    }
+
+    bg_registry().track(pid, log_path.clone());
+    // Detach reaper thread so the child doesn't linger as a zombie and its PID is
+    // untracked immediately on exit (preventing PID-reuse hazards in long TUI sessions).
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        bg_registry().untrack_pid(pid);
+    });
+
+    let mut lines = vec![
+        format!("Started background process (pid={pid}, pgid={pid})."),
+        format!("Log file: {}", log_path.display()),
+        format!("Stop with: kill -- -{pid}"),
+    ];
+    if !preview.is_empty() {
+        lines.push(format!("Initial output:\n{preview}"));
+    }
+    ToolExecResult {
+        content: lines.join("\n"),
+        images: Vec::new(),
+        is_error: false,
+        executed: true,
+        exit_code: None,
+        touched_path: None,
+        repro: Some(command.to_string()),
+    }
+}
 
 pub fn resolve_bash_timeout(timeout_s: Option<u64>) -> Duration {
     let secs = timeout_s
@@ -77,6 +301,32 @@ impl TailCapture {
         self.buf.extend_from_slice(chunk);
     }
 
+    fn live_tail_line(&self, max_chars: usize) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let mut start = 0usize;
+        if self.truncated {
+            while start < self.buf.len() && (self.buf[start] & 0b1100_0000) == 0b1000_0000 {
+                start += 1;
+            }
+        }
+        let text = String::from_utf8_lossy(&self.buf[start..]);
+        let line = text
+            .split(['\n', '\r'])
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())?;
+        let count = line.chars().count();
+        if count <= max_chars {
+            Some(line.to_string())
+        } else {
+            let skip = count - max_chars.saturating_sub(1);
+            let tail: String = line.chars().skip(skip).collect();
+            Some(format!("…{tail}"))
+        }
+    }
+
     fn into_string(self) -> (String, bool, usize) {
         let mut start = 0usize;
         if self.truncated {
@@ -111,17 +361,64 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     })
 }
 
-fn join_with_budget(handle: Option<std::thread::JoinHandle<()>>, budget: Duration) {
-    let Some(h) = handle else {
-        return;
-    };
+/// Drain one or more pipe reader threads concurrently under a single shared deadline.
+/// Exits immediately once all readers reach EOF, and bounds lingering open-fd grandchildren
+/// to `budget` total instead of multiplying the wait per stream.
+pub(crate) fn join_pipe_readers(
+    handles: &mut [Option<std::thread::JoinHandle<()>>],
+    budget: Duration,
+) {
     let deadline = Instant::now() + budget;
-    while !h.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
+    let mut sleep_ms = 1u64;
+    loop {
+        let mut pending = false;
+        for slot in handles.iter_mut() {
+            if let Some(h) = slot.as_ref() {
+                if h.is_finished() {
+                    if let Some(done) = slot.take() {
+                        let _ = done.join();
+                    }
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        if !pending {
+            return;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(sleep_ms)));
+        sleep_ms = (sleep_ms * 2).min(8);
     }
-    if h.is_finished() {
-        let _ = h.join();
-    }
+}
+
+fn format_live_bash_progress(
+    elapsed: Duration,
+    stdout_cap: &Arc<Mutex<TailCapture>>,
+    stderr_cap: &Arc<Mutex<TailCapture>>,
+) -> (usize, String) {
+    let (out_bytes, out_line) = stdout_cap
+        .lock()
+        .map(|g| (g.total_bytes, g.live_tail_line(BASH_LIVE_PREVIEW_CHARS)))
+        .unwrap_or((0, None));
+    let (err_bytes, err_line) = stderr_cap
+        .lock()
+        .map(|g| (g.total_bytes, g.live_tail_line(BASH_LIVE_PREVIEW_CHARS)))
+        .unwrap_or((0, None));
+    let total = out_bytes.saturating_add(err_bytes);
+    let secs = elapsed.as_secs_f64();
+    let line = out_line.or(err_line);
+    let label = match line {
+        Some(tail) if secs >= 0.5 => format!("{secs:.1}s · {tail}"),
+        Some(tail) => tail,
+        None => format!("running ({secs:.1}s)..."),
+    };
+    (total, label)
 }
 
 fn kill_process_group(child: &mut Child) {
@@ -151,6 +448,14 @@ pub(crate) fn strip_sensitive_env(cmd: &mut Command) {
 }
 
 pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
+    run_bash_with_progress(ctx, input, None)
+}
+
+pub fn run_bash_with_progress(
+    ctx: &ToolContext,
+    input: &Value,
+    mut on_progress: Option<&mut dyn FnMut(&str)>,
+) -> ToolExecResult {
     let command = input.get("command").and_then(Value::as_str).unwrap_or("");
     if command.trim().is_empty() {
         return ToolExecResult::refused("error: bash command cannot be empty");
@@ -187,8 +492,11 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         None
     };
 
+    if input.get("background").and_then(Value::as_bool) == Some(true) {
+        return run_bash_background(ctx, command, sandbox_profile.as_deref());
+    }
+
     let timeout = resolve_bash_timeout(input.get("timeout_s").and_then(Value::as_u64));
-    let script = format!("trap -- wait EXIT\n{command}");
     let mut cmd = if let Some(ref profile) = sandbox_profile {
         let mut c = Command::new(SANDBOX_EXEC);
         c.args(["-p", profile, "bash"]);
@@ -197,7 +505,7 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Command::new("bash")
     };
     cmd.arg("-c")
-        .arg(&script)
+        .arg(command)
         .current_dir(&ctx.cwd)
         .env("PATH", trusted_path())
         .stdin(Stdio::null())
@@ -231,6 +539,9 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let start = Instant::now();
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut poll_ms = BASH_POLL_MIN_MS;
+    let mut last_progress_at = Instant::now();
+    let mut last_progress_bytes = 0usize;
     let exit_status = loop {
         if ctx.cancel.load(Ordering::Relaxed) {
             cancelled = true;
@@ -240,20 +551,32 @@ pub fn run_bash(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
                     timed_out = true;
                     kill_process_group(&mut child);
                     break child.wait().ok();
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                if let Some(cb) = on_progress.as_deref_mut()
+                    && last_progress_at.elapsed() >= BASH_PROGRESS_INTERVAL
+                {
+                    let (total_bytes, label) =
+                        format_live_bash_progress(elapsed, &stdout_cap, &stderr_cap);
+                    if total_bytes != last_progress_bytes || elapsed >= Duration::from_secs(1) {
+                        last_progress_bytes = total_bytes;
+                        cb(&label);
+                    }
+                    last_progress_at = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(BASH_POLL_MAX_MS);
             }
             Err(_) => break child.wait().ok(),
         }
     };
 
-    let reap_budget = Duration::from_millis(BASH_GROUP_REAP_MS);
-    join_with_budget(h_out, reap_budget);
-    join_with_budget(h_err, reap_budget);
+    let mut readers = [h_out, h_err];
+    join_pipe_readers(&mut readers, Duration::from_millis(BASH_PIPE_DRAIN_MS));
 
     let (out_text, out_trunc, out_total) = stdout_cap
         .lock()
@@ -392,5 +715,102 @@ mod tests {
         ] {
             assert!(!is_stripped_child_env_key(kept), "expected kept: {kept}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_background_and_open_pipe_children_do_not_hang_or_stall() {
+        use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+        use std::sync::atomic::AtomicBool;
+
+        let ctx = ToolContext {
+            cwd: std::env::temp_dir(),
+            allow_paths: Default::default(),
+            protected_paths: Default::default(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+
+        // Detached background child with redirected stdio returns immediately (no `trap -- wait EXIT` hang).
+        let t0 = Instant::now();
+        let bg = run_bash(
+            &ctx,
+            &serde_json::json!({
+                "command": "sleep 2 >/dev/null 2>&1 & echo done",
+                "timeout_s": 5
+            }),
+        );
+        assert!(!bg.is_error, "unexpected error: {}", bg.content);
+        assert!(bg.content.contains("done"));
+        assert!(
+            t0.elapsed() < Duration::from_millis(1_000),
+            "detached bg command should not wait for child: {:?}",
+            t0.elapsed()
+        );
+
+        // Grandchild keeping stdout/stderr pipes open shares a single bounded 250ms drain window.
+        let t1 = Instant::now();
+        let open_fd = run_bash(
+            &ctx,
+            &serde_json::json!({
+                "command": "(sleep 3 &) ; echo piped",
+                "timeout_s": 5
+            }),
+        );
+        assert!(!open_fd.is_error, "unexpected error: {}", open_fd.content);
+        assert!(open_fd.content.contains("piped"));
+        assert!(
+            t1.elapsed() < Duration::from_millis(1_200),
+            "open-fd drain should finish within shared budget, took {:?}",
+            t1.elapsed()
+        );
+
+        // Live progress callback fires during a multi-step bash command.
+        let mut updates = Vec::new();
+        let mut cb = |line: &str| updates.push(line.to_string());
+        let streamed = run_bash_with_progress(
+            &ctx,
+            &serde_json::json!({
+                "command": "echo step-one; sleep 0.16; echo step-two",
+                "timeout_s": 5
+            }),
+            Some(&mut cb),
+        );
+        assert!(!streamed.is_error);
+        assert!(
+            updates.iter().any(|u| u.contains("step-one")),
+            "expected live progress update containing step-one, got: {updates:?}"
+        );
+
+        // Carriage-return progress bars (`\r`) surface the latest segment cleanly.
+        let mut cap = TailCapture::default();
+        cap.push(b"downloading 10%\rdownloading 50%\rdownloading 100%");
+        assert_eq!(cap.live_tail_line(80).as_deref(), Some("downloading 100%"));
+
+        // `background: true` returns quickly with pid, log path, initial output, and kill hint.
+        let t2 = Instant::now();
+        let bg_mode = run_bash(
+            &ctx,
+            &serde_json::json!({
+                "command": "echo server-ready; sleep 10",
+                "background": true
+            }),
+        );
+        assert!(!bg_mode.is_error, "unexpected error: {}", bg_mode.content);
+        assert!(bg_mode.content.contains("Started background process"));
+        assert!(bg_mode.content.contains("server-ready"));
+        assert!(bg_mode.content.contains("Stop with: kill -- -"));
+        assert!(t2.elapsed() < Duration::from_millis(1_500));
+        reap_background_bash_jobs();
     }
 }

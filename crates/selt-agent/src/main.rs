@@ -878,8 +878,17 @@ fn run_complete(args: &[String]) -> ExitCode {
     }
 }
 
+struct BackgroundJobReaper;
+
+impl Drop for BackgroundJobReaper {
+    fn drop(&mut self) {
+        selt_agent::tools::bash::reap_background_bash_jobs();
+    }
+}
+
 fn main() -> ExitCode {
     selt_shared::crash_log::install_panic_hook("selt-agent", env!("CARGO_PKG_VERSION"));
+    let _bg_reaper = BackgroundJobReaper;
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--mcp-bridge") {
         let code = selt_agent::mcp::bridge::run_mcp_bridge();

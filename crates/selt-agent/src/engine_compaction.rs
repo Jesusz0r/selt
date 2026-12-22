@@ -538,6 +538,7 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
     stream_ctx: &StreamTurnCtx<'_, T>,
     compact_ctx: &mut CompactionCtx<'_>,
     followed_revision: &mut bool,
+    mut streaming_exec: Option<&mut crate::engine_runtime::StreamingReadExecutor>,
     on_event: &mut dyn FnMut(crate::engine::EngineEvent),
 ) -> Result<crate::protocol::wire::ModelResponse, String> {
     let mut overflow_retried = false;
@@ -603,13 +604,25 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
                 crate::protocol::wire::StreamDelta::Text(t) => {
                     on_event(crate::engine::EngineEvent::TextDelta(t))
                 }
-                crate::protocol::wire::StreamDelta::ToolCallStart { .. }
-                | crate::protocol::wire::StreamDelta::ToolCallDelta { .. } => {}
+                crate::protocol::wire::StreamDelta::ToolCallStart { id, name } => {
+                    if let Some(exec) = streaming_exec.as_deref_mut() {
+                        exec.on_tool_call_start(&id, &name);
+                    }
+                }
+                crate::protocol::wire::StreamDelta::ToolCallReady { id, name, input } => {
+                    if let Some(exec) = streaming_exec.as_deref_mut() {
+                        exec.on_tool_call_ready(id, name, input);
+                    }
+                }
+                crate::protocol::wire::StreamDelta::ToolCallDelta { .. } => {}
             }) {
             Ok(resp) => return Ok(resp),
             Err(err)
                 if !overflow_retried && crate::compaction::is_context_overflow_message(&err) =>
             {
+                if let Some(exec) = streaming_exec.as_deref_mut() {
+                    exec.reset();
+                }
                 overflow_retried = true;
                 compact_ctx.followed_revision = true;
                 if recover_from_context_overflow(compact_ctx)? {
@@ -618,7 +631,12 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
                 }
                 return Err(err);
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                if let Some(exec) = streaming_exec.as_deref_mut() {
+                    exec.reset();
+                }
+                return Err(err);
+            }
         }
     }
 }

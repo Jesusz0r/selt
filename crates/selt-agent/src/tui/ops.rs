@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use selt_shared::durable_write::durable_atomic_write;
 use selt_shared::permissions::{
@@ -503,12 +503,15 @@ fn push_replay_message_entries(
                         if let Some(cid) = call_id.clone() {
                             tool_indices.insert(cid, idx);
                         }
+                        let display_path = b
+                            .get("input")
+                            .and_then(|inp| crate::tools::tool_input_display_hint(&name, inp));
                         let entry_id = app.alloc_entry_id();
                         app.entries.push(TranscriptEntry::Tool {
                             entry_id,
                             call_id,
                             name,
-                            path: b.get("input").and_then(crate::tools::tool_input_path_hint),
+                            path: display_path,
                             output: "completed".into(),
                             ok: true,
                             expanded: false,
@@ -749,19 +752,6 @@ fn spawn_bang_reader<R: std::io::Read + Send + 'static>(
     })
 }
 
-fn join_bang_reader(handle: Option<std::thread::JoinHandle<()>>, budget: Duration) {
-    let Some(h) = handle else {
-        return;
-    };
-    let deadline = Instant::now() + budget;
-    while !h.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if h.is_finished() {
-        let _ = h.join();
-    }
-}
-
 #[cfg(unix)]
 fn kill_bang_process_group(child: &mut Child) {
     let pid = child.id();
@@ -810,17 +800,21 @@ pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> 
         .stderr
         .take()
         .map(|pipe| spawn_bang_reader(pipe, Arc::clone(&stderr_cap)));
+    let mut poll_ms = 1u64;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             kill_bang_process_group(&mut child);
             let _ = child.wait();
-            join_bang_reader(stdout_handle, Duration::from_millis(250));
-            join_bang_reader(stderr_handle, Duration::from_millis(250));
+            let mut readers = [stdout_handle, stderr_handle];
+            crate::tools::bash::join_pipe_readers(&mut readers, Duration::from_millis(250));
             return (false, "[command cancelled]".to_string());
         }
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(15);
+            }
             Err(e) => {
                 kill_bang_process_group(&mut child);
                 let _ = child.wait();
@@ -828,8 +822,8 @@ pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> 
             }
         }
     };
-    join_bang_reader(stdout_handle, Duration::from_millis(1_500));
-    join_bang_reader(stderr_handle, Duration::from_millis(1_500));
+    let mut readers = [stdout_handle, stderr_handle];
+    crate::tools::bash::join_pipe_readers(&mut readers, Duration::from_millis(250));
     let (stdout_str, stdout_trunc) = stdout_cap
         .lock()
         .map(|mut g| std::mem::take(&mut *g))

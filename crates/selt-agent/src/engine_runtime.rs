@@ -40,12 +40,15 @@ use crate::session::{
     trailing_tool_use_ids,
 };
 use crate::tool_dispatch::{
-    ToolExecutionEntry, ToolSchema, decode_tool_call_arguments, validate_builtin_input,
+    READ_TOOL_CONCURRENCY, ToolExecutionEntry, ToolSchema, decode_tool_call_arguments,
+    validate_builtin_input,
 };
 use crate::tool_eligibility::{
     plan_turn_rejects_tool, read_only_rejects_tool, session_omits_tool_for_mode,
 };
-use crate::tools::{ToolContext, ToolExecResult, execute_builtin_tool};
+#[cfg(test)]
+use crate::tools::execute_builtin_tool;
+use crate::tools::{ToolContext, ToolExecResult, execute_builtin_tool_with_progress};
 use crate::trace::{TRACE_SCHEMA_VERSION, TraceRecord, TraceToolOutcome};
 
 const SUMMARY_SYSTEM_PROMPT: &str = "You summarize an earlier coding-agent conversation span into a concise, factual handoff. Preserve file paths, symbol names, commands run, test outcomes, errors, and unresolved TODOs. Omit chatter. Plain markdown only.";
@@ -307,7 +310,286 @@ pub(crate) fn summarize_evicted_with_transport<T: ProviderTransport>(
     Some((summary, in_tok, resp.usage.output_tokens, used_label))
 }
 
+fn emit_tool_completion_preview(
+    on_event: &mut dyn FnMut(EngineEvent),
+    tool_use: &(String, String, Value),
+    res: &ToolExecResult,
+) {
+    let preview: String = res.content.chars().take(240).collect();
+    on_event(EngineEvent::ToolProgress {
+        call_id: tool_use.0.clone(),
+        name: tool_use.1.clone(),
+        output: preview,
+    });
+}
+
+/// Speculative executor that starts pure read-only built-in tool calls as soon as their
+/// `tool_use` JSON arguments complete during SSE streaming (`StreamDelta::ToolCallReady`).
+///
+/// Halts immediately at the first non-read-only tool call (observed on either `ToolCallStart`
+/// or `ToolCallReady`) and refuses to speculate past any earlier unverified `bash` call, so no
+/// read ever runs out of order after a mutation even under malformed JSON or out-of-order SSE
+/// completion. Discards results safely if the turn is truncated, retried on overflow,
+/// interrupted, or steered.
+pub(crate) struct StreamingReadExecutor {
+    tool_ctx: Arc<ToolContext>,
+    schema_by_name: BTreeMap<String, ToolSchema>,
+    scope: crate::tool_eligibility::SessionToolScope,
+    read_only: bool,
+    plan_mode: bool,
+    parallel_read_only_bash: bool,
+    halted: bool,
+    /// Ordered `(call_id, verified_pure_read)` recorded on `ToolCallStart`.
+    /// Pure local read tools start verified (`true`); `bash` starts `false` until its
+    /// `ToolCallReady` confirms it is read-only and allowed without prompting.
+    ordered_calls: Vec<(String, bool)>,
+    inflight: BTreeMap<String, (String, Value, std::thread::JoinHandle<ToolExecResult>)>,
+}
+
+impl StreamingReadExecutor {
+    pub(crate) fn new(
+        tool_ctx: ToolContext,
+        schema_by_name: BTreeMap<String, ToolSchema>,
+        scope: crate::tool_eligibility::SessionToolScope,
+        read_only: bool,
+        plan_mode: bool,
+        parallel_read_only_bash: bool,
+    ) -> Self {
+        Self {
+            tool_ctx: Arc::new(tool_ctx),
+            schema_by_name,
+            scope,
+            read_only,
+            plan_mode,
+            parallel_read_only_bash,
+            halted: false,
+            ordered_calls: Vec::new(),
+            inflight: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn on_tool_call_start(&mut self, id: &str, name: &str) {
+        if self.halted {
+            return;
+        }
+        match name {
+            "read_file" | "read_files" | "grep" | "glob" => {
+                self.ordered_calls.push((id.to_string(), true));
+            }
+            "bash" if self.parallel_read_only_bash && !self.plan_mode && !self.read_only => {
+                self.ordered_calls.push((id.to_string(), false));
+            }
+            _ => {
+                self.halted = true;
+            }
+        }
+    }
+
+    pub(crate) fn on_tool_call_ready(&mut self, id: String, name: String, input: Value) {
+        if self.halted
+            || self.inflight.len() >= READ_TOOL_CONCURRENCY
+            || self.inflight.contains_key(&id)
+        {
+            return;
+        }
+        let is_pure_read = match name.as_str() {
+            "read_file" | "read_files" | "grep" | "glob" => true,
+            "bash" => {
+                self.parallel_read_only_bash
+                    && !self.plan_mode
+                    && !self.read_only
+                    && input.get("background").and_then(Value::as_bool) != Some(true)
+                    && input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|cmd| {
+                            crate::permissions::is_read_only_bash_command(cmd)
+                                && crate::permissions::evaluate_bash_permission(
+                                    self.tool_ctx.permission_mode,
+                                    &self.tool_ctx.permission_rules,
+                                    cmd,
+                                ) == crate::permissions::PermissionDecision::Allow
+                        })
+            }
+            _ => false,
+        };
+        if !is_pure_read {
+            self.halted = true;
+            return;
+        }
+        // Mark this call verified in start order, and refuse to speculate if any earlier
+        // started `bash` call has not yet been proven read-only.
+        if let Some(pos) = self.ordered_calls.iter().position(|(cid, _)| cid == &id) {
+            self.ordered_calls[pos].1 = true;
+            if self.ordered_calls[..pos].iter().any(|(_, ok)| !ok) {
+                return;
+            }
+        } else if self.ordered_calls.iter().any(|(_, ok)| !ok) {
+            return;
+        }
+        if self
+            .inflight
+            .values()
+            .any(|(n, inp, _)| n == &name && inp == &input)
+        {
+            return;
+        }
+        if session_omits_tool_for_mode(&name, self.scope, self.read_only) {
+            return;
+        }
+        if let Some(schema) = self.schema_by_name.get(name.as_str())
+            && validate_builtin_input(&name, &input, schema).is_some()
+        {
+            return;
+        }
+        let ctx = Arc::clone(&self.tool_ctx);
+        let tool_name = name.clone();
+        let tool_input = input.clone();
+        let handle = std::thread::spawn(move || {
+            crate::tools::execute_builtin_tool(&ctx, &tool_name, &tool_input)
+        });
+        self.inflight.insert(id, (name, input, handle));
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.halted = false;
+        self.ordered_calls.clear();
+        let old = std::mem::take(&mut self.inflight);
+        let mut discarded_read_file = false;
+        for (_, (name, _, h)) in old {
+            if matches!(name.as_str(), "read_file" | "read_files") {
+                discarded_read_file = true;
+            }
+            let _ = h.join();
+        }
+        if discarded_read_file {
+            crate::tools::fs_tools::clear_injected_path_rules(
+                self.tool_ctx.current_session_id.as_deref(),
+                Some(&self.tool_ctx.cwd),
+            );
+        }
+    }
+
+    pub(crate) fn take_prefetched(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        input: &Value,
+    ) -> Option<std::thread::JoinHandle<ToolExecResult>> {
+        let (pref_name, pref_input, handle) = self.inflight.remove(call_id)?;
+        if pref_name == name && pref_input == *input {
+            Some(handle)
+        } else {
+            let _ = handle.join();
+            None
+        }
+    }
+}
+
+impl Drop for StreamingReadExecutor {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
 impl<T: ProviderTransport> AgentEngine<T> {
+    pub(crate) fn build_turn_tool_context(
+        &mut self,
+    ) -> (
+        ToolContext,
+        Option<(std::path::PathBuf, String, Option<String>)>,
+    ) {
+        let subagent_claims_ctx = self
+            .config
+            .subagent
+            .events_dir
+            .as_ref()
+            .zip(self.config.subagent.terminal_id.as_ref())
+            .map(|(dir, tid)| {
+                (
+                    dir.clone(),
+                    tid.clone(),
+                    self.config.subagent.active_run_id.clone(),
+                )
+            });
+        let protected_paths = self
+            .config
+            .subagent
+            .events_dir
+            .as_deref()
+            .zip(self.config.subagent.terminal_id.as_deref())
+            .map(|(dir, tid)| read_protected_paths(dir, tid))
+            .unwrap_or_default();
+        let sessions_root = self
+            .config
+            .session_bundle
+            .bundle_dir()
+            .parent()
+            .filter(|parent| {
+                let tmp = std::env::temp_dir();
+                let p_canon =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                let tmp_canon = std::fs::canonicalize(&tmp).unwrap_or(tmp);
+                p_canon != tmp_canon
+            })
+            .map(std::path::Path::to_path_buf);
+        self.sync_live_permission_mode();
+        let project_key = (!self.config.worldline_candidate)
+            .then(|| {
+                std::env::var("SELT_PROJECT_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| selt_shared::project_keys::canonicalize_project_key(&s))
+            })
+            .flatten();
+        let ctx = ToolContext {
+            cwd: self.config.cwd.clone(),
+            allow_paths: self.allow_paths.clone(),
+            protected_paths,
+            skills: self.skills.clone(),
+            permission_mode: self.config.permission_mode,
+            permission_rules: self.config.permission_rules.clone(),
+            cancel: Arc::clone(&self.config.cancel),
+            approve_bash: self.config.approve_bash.clone(),
+            subagent_claims_ctx: subagent_claims_ctx.clone(),
+            sessions_root,
+            current_session_id: Some(self.config.session_id.clone()),
+            provider: Some(self.config.provider),
+            worldline_candidate: self.config.worldline_candidate,
+            project_key: project_key.or_else(|| {
+                (!self.config.worldline_candidate)
+                    .then(|| self.memory_project_key.clone())
+                    .flatten()
+            }),
+            memory_root: self.memory_root.clone(),
+        };
+        (ctx, subagent_claims_ctx)
+    }
+
+    pub(crate) fn new_streaming_read_executor(
+        &mut self,
+        schema_by_name: &BTreeMap<String, ToolSchema>,
+    ) -> StreamingReadExecutor {
+        let (mut tool_ctx, _) = self.build_turn_tool_context();
+        tool_ctx.approve_bash = None;
+        let scope = crate::tool_eligibility::SessionToolScope {
+            worldline_candidate: self.config.worldline_candidate,
+            subagent_tools_visible: self.config.subagent.depth
+                < crate::subagents::MAX_SUBAGENT_DEPTH
+                && !self.config.read_only,
+        };
+        let parallel_ro_bash = self.config.permission_mode != AgentPermissionMode::Ask;
+        StreamingReadExecutor::new(
+            tool_ctx,
+            schema_by_name.clone(),
+            scope,
+            self.config.read_only,
+            self.config.plan_mode,
+            parallel_ro_bash,
+        )
+    }
+
     pub fn set_rate_catalog(&mut self, catalog: Arc<RateCatalog>) {
         self.rate_catalog = Some(catalog);
     }
@@ -580,12 +862,14 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let _ = self.trace_writer.write_turn(&rec);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_tool_waves(
         &mut self,
         tool_uses: &[(String, String, Value)],
         waves: &[Vec<ToolExecutionEntry>],
         truncated_turn: bool,
         schema_by_name: &BTreeMap<String, ToolSchema>,
+        mut streaming_exec: Option<&mut StreamingReadExecutor>,
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> (Vec<Option<ToolExecResult>>, Vec<String>) {
         let mut exec_results: Vec<Option<ToolExecResult>> = if truncated_turn {
@@ -600,71 +884,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         } else {
             vec![None; tool_uses.len()]
         };
-        let subagent_claims_ctx = self
-            .config
-            .subagent
-            .events_dir
-            .as_ref()
-            .zip(self.config.subagent.terminal_id.as_ref())
-            .map(|(dir, tid)| {
-                (
-                    dir.clone(),
-                    tid.clone(),
-                    self.config.subagent.active_run_id.clone(),
-                )
-            });
-        let protected_paths = self
-            .config
-            .subagent
-            .events_dir
-            .as_deref()
-            .zip(self.config.subagent.terminal_id.as_deref())
-            .map(|(dir, tid)| read_protected_paths(dir, tid))
-            .unwrap_or_default();
-        let sessions_root = self
-            .config
-            .session_bundle
-            .bundle_dir()
-            .parent()
-            .filter(|parent| {
-                let tmp = std::env::temp_dir();
-                let p_canon =
-                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-                let tmp_canon = std::fs::canonicalize(&tmp).unwrap_or(tmp);
-                p_canon != tmp_canon
-            })
-            .map(std::path::Path::to_path_buf);
-        self.sync_live_permission_mode();
-        let project_key = (!self.config.worldline_candidate)
-            .then(|| {
-                std::env::var("SELT_PROJECT_KEY")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| selt_shared::project_keys::canonicalize_project_key(&s))
-            })
-            .flatten();
-        let mut tool_ctx = ToolContext {
-            cwd: self.config.cwd.clone(),
-            allow_paths: self.allow_paths.clone(),
-            protected_paths,
-            skills: self.skills.clone(),
-            permission_mode: self.config.permission_mode,
-            permission_rules: self.config.permission_rules.clone(),
-            cancel: Arc::clone(&self.config.cancel),
-            approve_bash: self.config.approve_bash.clone(),
-            subagent_claims_ctx: subagent_claims_ctx.clone(),
-            sessions_root,
-            current_session_id: Some(self.config.session_id.clone()),
-            provider: Some(self.config.provider),
-            worldline_candidate: self.config.worldline_candidate,
-            project_key: project_key.or_else(|| {
-                (!self.config.worldline_candidate)
-                    .then(|| self.memory_project_key.clone())
-                    .flatten()
-            }),
-            memory_root: self.memory_root.clone(),
-        };
+        let (mut tool_ctx, subagent_claims_ctx) = self.build_turn_tool_context();
 
         let mut steered_now: Vec<String> = Vec::new();
         let mut ui_halted = false;
@@ -897,13 +1117,14 @@ impl<T: ProviderTransport> AgentEngine<T> {
             for (idx, name, inp) in runnable_builtins.iter().chain(runnable_mcp.iter()) {
                 let call_id = tool_uses[*idx].0.clone();
                 let path_hint = crate::tools::tool_input_path_hint(inp);
+                let display_hint = crate::tools::tool_input_display_hint(name, inp);
                 self.config
                     .sidecar
                     .emit_tool_start(name, path_hint.as_deref());
                 on_event(EngineEvent::ToolStart {
                     call_id,
                     name: name.clone(),
-                    path: path_hint,
+                    path: display_hint,
                 });
             }
             for (idx, _) in &runnable_spawns {
@@ -941,17 +1162,73 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 .filter(|(_, name, _)| matches!(name.as_str(), "edit" | "edit_file" | "write_file"))
                 .map(|(idx, _, _)| *idx)
                 .collect();
+            let mut prefetched_handles = Vec::new();
+            if wave_idx == 0
+                && let Some(exec) = streaming_exec.as_deref_mut()
+            {
+                let mut remaining = Vec::with_capacity(runnable_builtins.len());
+                for (idx, name, inp) in runnable_builtins {
+                    let call_id = &tool_uses[idx].0;
+                    let bash_still_allowed = name != "bash"
+                        || (tool_ctx.permission_mode != AgentPermissionMode::Ask
+                            && inp
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .is_some_and(|cmd| {
+                                    crate::permissions::evaluate_bash_permission(
+                                        tool_ctx.permission_mode,
+                                        &tool_ctx.permission_rules,
+                                        cmd,
+                                    ) == crate::permissions::PermissionDecision::Allow
+                                }));
+                    if bash_still_allowed
+                        && let Some(handle) = exec.take_prefetched(call_id, &name, &inp)
+                    {
+                        prefetched_handles.push((idx, handle));
+                    } else {
+                        remaining.push((idx, name, inp));
+                    }
+                }
+                runnable_builtins = remaining;
+            }
             if runnable_builtins.len() > 1 {
                 let batch = run_builtin_batch(&tool_ctx, &runnable_builtins);
                 for (idx, res) in batch {
+                    emit_tool_completion_preview(on_event, &tool_uses[idx], &res);
                     exec_results[idx] = Some(res);
                 }
             } else if let Some((idx, name, inp)) = runnable_builtins.into_iter().next() {
-                let res = execute_builtin_tool(&tool_ctx, &name, &inp);
+                let call_id = tool_uses[idx].0.clone();
+                let mut progress_cb = |preview: &str| {
+                    on_event(EngineEvent::ToolProgress {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        output: preview.to_string(),
+                    });
+                };
+                let res = execute_builtin_tool_with_progress(
+                    &tool_ctx,
+                    &name,
+                    &inp,
+                    Some(&mut progress_cb),
+                );
                 if res.is_error && matches!(name.as_str(), "preview" | "browser" | "desktop") {
                     ui_halted = true;
                 }
+                emit_tool_completion_preview(on_event, &tool_uses[idx], &res);
                 exec_results[idx] = Some(res);
+            }
+            for (idx, handle) in prefetched_handles {
+                let res = handle
+                    .join()
+                    .unwrap_or_else(|_| ToolExecResult::err("error: worker panicked"));
+                emit_tool_completion_preview(on_event, &tool_uses[idx], &res);
+                exec_results[idx] = Some(res);
+            }
+            if wave_idx == 0
+                && let Some(exec) = streaming_exec.as_deref_mut()
+            {
+                exec.reset();
             }
             if edit_indices.iter().any(|&idx| {
                 exec_results[idx]
@@ -1482,6 +1759,119 @@ mod tests {
             "compact_now must clear injected_path_rules"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_read_executor_prefetches_reads_and_halts_at_mutation_barrier() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-stream-exec-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello-a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "hello-b\n").unwrap();
+
+        let tool_ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: Default::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: Some(ProviderId::Anthropic),
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+        let schema_by_name: BTreeMap<String, ToolSchema> = crate::tools::builtin_tool_definitions()
+            .into_iter()
+            .map(|d| (d.name.to_string(), d.schema))
+            .collect();
+        let scope = crate::tool_eligibility::SessionToolScope {
+            worldline_candidate: false,
+            subagent_tools_visible: false,
+        };
+        let mut exec =
+            StreamingReadExecutor::new(tool_ctx, schema_by_name, scope, false, false, true);
+
+        // First pure read + duplicate read + read-only bash.
+        exec.on_tool_call_ready("c1".into(), "read_file".into(), json!({ "path": "a.txt" }));
+        exec.on_tool_call_ready(
+            "c1_dup".into(),
+            "read_file".into(),
+            json!({ "path": "a.txt" }),
+        );
+        exec.on_tool_call_ready(
+            "c2".into(),
+            "bash".into(),
+            json!({ "command": "cat b.txt" }),
+        );
+        // Mutation barrier halts all subsequent speculative execution.
+        exec.on_tool_call_ready(
+            "c3".into(),
+            "write_file".into(),
+            json!({ "path": "c.txt", "content": "x" }),
+        );
+        exec.on_tool_call_ready("c4".into(), "read_file".into(), json!({ "path": "b.txt" }));
+
+        let h1 = exec
+            .take_prefetched("c1", "read_file", &json!({ "path": "a.txt" }))
+            .expect("c1 prefetched");
+        assert!(h1.join().unwrap().content.contains("hello-a"));
+        assert!(
+            exec.take_prefetched("c1_dup", "read_file", &json!({ "path": "a.txt" }))
+                .is_none(),
+            "duplicate read should not spawn a second thread"
+        );
+        let h2 = exec
+            .take_prefetched("c2", "bash", &json!({ "command": "cat b.txt" }))
+            .expect("read-only bash prefetched");
+        assert!(h2.join().unwrap().content.contains("hello-b"));
+        assert!(
+            exec.take_prefetched(
+                "c3",
+                "write_file",
+                &json!({ "path": "c.txt", "content": "x" })
+            )
+            .is_none(),
+            "mutation must never prefetch"
+        );
+        assert!(
+            exec.take_prefetched("c4", "read_file", &json!({ "path": "b.txt" }))
+                .is_none(),
+            "read after mutation barrier must not prefetch"
+        );
+        exec.reset();
+
+        // Start-time mutation barrier: if tool 0 starts as `write_file` (even if its JSON
+        // never finishes), a later `read_file` must NOT speculate past it.
+        exec.on_tool_call_start("m0", "write_file");
+        exec.on_tool_call_start("r1", "read_file");
+        exec.on_tool_call_ready("r1".into(), "read_file".into(), json!({ "path": "a.txt" }));
+        assert!(
+            exec.take_prefetched("r1", "read_file", &json!({ "path": "a.txt" }))
+                .is_none(),
+            "read must not speculate past an earlier mutating ToolCallStart"
+        );
+        exec.reset();
+
+        // Out-of-order completion past an unverified `bash`: if tool 0 is `bash` still
+        // streaming, tool 1 (`read_file`) finishing first must NOT speculate past it.
+        exec.on_tool_call_start("b0", "bash");
+        exec.on_tool_call_start("r2", "read_file");
+        exec.on_tool_call_ready("r2".into(), "read_file".into(), json!({ "path": "a.txt" }));
+        assert!(
+            exec.take_prefetched("r2", "read_file", &json!({ "path": "a.txt" }))
+                .is_none(),
+            "read finishing out-of-order must not run before earlier bash is verified read-only"
+        );
+        exec.reset();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

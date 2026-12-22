@@ -459,6 +459,20 @@ impl TuiApp {
         }
     }
 
+    fn find_tool_entry_index(&self, call_id: &str, name: &str) -> Option<usize> {
+        if !call_id.is_empty() {
+            let by_id = self.entries.iter().rposition(
+                |e| matches!(e, TranscriptEntry::Tool { call_id: Some(cid), .. } if cid == call_id),
+            );
+            if by_id.is_some() {
+                return by_id;
+            }
+        }
+        self.entries
+            .iter()
+            .rposition(|e| matches!(e, TranscriptEntry::Tool { name: en, .. } if en == name))
+    }
+
     pub fn apply_engine_event(&mut self, ev: &EngineEvent) {
         match ev {
             EngineEvent::ThinkingDelta(delta) => {
@@ -517,6 +531,18 @@ impl TuiApp {
                     expanded: false,
                 });
             }
+            EngineEvent::ToolProgress {
+                call_id,
+                name,
+                output: live_out,
+            } => {
+                if let Some(i) = self.find_tool_entry_index(call_id, name)
+                    && let TranscriptEntry::Tool { output, .. } = &mut self.entries[i]
+                {
+                    *output = live_out.clone();
+                    self.render_cache.borrow_mut().invalidate_entry(i);
+                }
+            }
             EngineEvent::ToolEnd {
                 call_id,
                 name,
@@ -533,19 +559,7 @@ impl TuiApp {
                 } else {
                     tool_out.clone()
                 };
-                let idx = if !call_id.is_empty() {
-                    self.entries.iter().rposition(|e| {
-                        matches!(e, TranscriptEntry::Tool { call_id: Some(cid), .. } if cid == call_id)
-                    })
-                } else {
-                    None
-                }
-                .or_else(|| {
-                    self.entries.iter().rposition(|e| {
-                        matches!(e, TranscriptEntry::Tool { name: en, output, .. } if en == name && output == "running...")
-                    })
-                });
-                if let Some(i) = idx
+                if let Some(i) = self.find_tool_entry_index(call_id, name)
                     && let TranscriptEntry::Tool {
                         ok: e_ok, output, ..
                     } = &mut self.entries[i]
