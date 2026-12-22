@@ -562,6 +562,14 @@ fn os_notification_status_card(p: SeltPalette) -> El {
             },
         ));
     }
+    if let Some(err) = status.last_error.as_deref() {
+        actions = actions.child(crate::copy_button::copy_icon_button::<AppState>(
+            "settings-notify-error-copy",
+            "Copy notification error",
+            err.to_string(),
+            p,
+        ));
+    }
     if status.permission == OsNotificationPermission::Denied || status.last_error.is_some() {
         actions = actions.child(choice_pill(
             "settings-notify-open-os".to_string(),

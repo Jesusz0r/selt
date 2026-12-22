@@ -1033,9 +1033,33 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
 
     if let Some(err) = &state.review_ui.cached_error {
         body = body.child(
-            text(err.clone())
-                .font(TextStyle::new(12.0, 400.0))
-                .color(p.red),
+            row()
+                .key("review-error-banner")
+                .w_full()
+                .min_w(0.0)
+                .items_start()
+                .gap(8.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(radius::MD)
+                .continuous_corners()
+                .fill(p.red.alpha(0.08))
+                .border(1.0, p.red.alpha(0.35))
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.red)
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+                .child(crate::copy_button::copy_icon_button::<AppState>(
+                    "review-error-copy",
+                    "Copy error",
+                    err.clone(),
+                    p,
+                )),
         );
     } else if active_path.is_some() {
         let hunks = &state.review_ui.cached_hunks;

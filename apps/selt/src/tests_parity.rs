@@ -1088,6 +1088,10 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
                 .presented(&format!("stacked-toast-text-{id}"))
                 .expect("stacked-toast-text")
                 .0;
+            let copy_rect = rt
+                .presented(&format!("stacked-toast-copy-{id}"))
+                .expect("stacked-toast-copy")
+                .0;
             let dismiss_rect = rt
                 .presented(&format!("stacked-toast-dismiss-{id}"))
                 .expect("stacked-toast-dismiss")
@@ -1111,6 +1115,10 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
                 text_rect[3]
             );
             assert!(
+                copy_rect[2] >= 17.5 && copy_rect[0] + copy_rect[2] <= dismiss_rect[0] + 0.5,
+                "toast {id} copy button out of bounds or overlaps dismiss: {copy_rect:?} vs {dismiss_rect:?}"
+            );
+            assert!(
                 dismiss_rect[2] >= 17.5
                     && dismiss_rect[0] + dismiss_rect[2] <= row_rect[0] + row_rect[2] + 0.5,
                 "toast {id} dismiss out of bounds: {dismiss_rect:?}"
@@ -1127,10 +1135,10 @@ fn scheduled_task_long_toasts_wrap_and_stay_within_bounds() {
                 );
             } else {
                 assert!(
-                    text_rect[0] + text_rect[2] <= dismiss_rect[0] + 0.5,
-                    "toast {id} text right {} overlaps dismiss left {}",
+                    text_rect[0] + text_rect[2] <= copy_rect[0] + 0.5,
+                    "toast {id} text right {} overlaps copy left {}",
                     text_rect[0] + text_rect[2],
-                    dismiss_rect[0]
+                    copy_rect[0]
                 );
             }
         }
@@ -1182,6 +1190,15 @@ fn modal_scoped_toast_dismiss_does_not_close_settings_or_pierce_through() {
     let mut rt = test_runtime_with(state);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_modal, ActiveModal::Settings);
+
+    rt.click(&format!("stacked-toast-copy-{simple_id}"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.stacked_toasts.len(), 2);
+    assert_eq!(
+        rt.state.active_modal,
+        ActiveModal::Settings,
+        "copying a stacked toast must not dismiss Settings modal"
+    );
 
     rt.click(&format!("stacked-toast-dismiss-{simple_id}"));
     rt.frame(1.0 / 60.0);

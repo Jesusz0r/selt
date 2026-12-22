@@ -824,12 +824,26 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                 .fill(p.red.alpha(0.08))
                 .border(1.0, p.red.alpha(0.35))
                 .child(
-                    text("Schedules file could not be loaded (saves paused to prevent data loss)")
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(p.red)
+                    row()
                         .w_full()
                         .min_w(0.0)
-                        .wrap_anywhere(),
+                        .items_start()
+                        .gap(8.0)
+                        .child(
+                            text("Schedules file could not be loaded (saves paused to prevent data loss)")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(p.red)
+                                .grow(1.0)
+                                .shrink_by(1.0)
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        )
+                        .child(crate::copy_button::copy_icon_button::<AppState>(
+                            "schedules-load-error-copy",
+                            "Copy error",
+                            load_err.clone(),
+                            p,
+                        )),
                 )
                 .child(
                     text(load_err.clone())

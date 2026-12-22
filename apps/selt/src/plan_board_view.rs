@@ -1228,29 +1228,49 @@ fn render_notes_tab(
     }
     body = body.child(header_row);
 
-    if notes_load_error.is_some() {
+    if let Some(load_err) = notes_load_error {
         body = body.child(
-            el().key("plan-notes-load-error")
+            col()
+                .key("plan-notes-load-error")
                 .w_full()
                 .min_w(0.0)
+                .px(12.0)
+                .py(9.0)
+                .gap(4.0)
                 .radius(radius::MD)
                 .continuous_corners()
                 .clip_rounded(radius::MD)
                 .fill(p.yellow.alpha(0.08))
                 .border(1.0, p.yellow.alpha(0.35))
                 .child(
-                    el().w_full()
+                    row()
+                        .w_full()
                         .min_w(0.0)
-                        .px(12.0)
-                        .py(9.0)
+                        .items_start()
+                        .gap(8.0)
                         .child(
                             text("Shared notes file could not be read; writes are paused to prevent data loss.")
                                 .font(TextStyle::new(12.0, 400.0))
                                 .color(p.yellow)
-                                .w_full()
+                                .grow(1.0)
+                                .shrink_by(1.0)
                                 .min_w(0.0)
                                 .wrap_anywhere(),
-                        ),
+                        )
+                        .child(crate::copy_button::copy_icon_button::<AppState>(
+                            "plan-notes-load-error-copy",
+                            "Copy error",
+                            load_err.clone(),
+                            p,
+                        )),
+                )
+                .child(
+                    text(load_err.clone())
+                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .color(p.text_dim)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere(),
                 ),
         );
     }

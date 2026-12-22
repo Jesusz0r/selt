@@ -474,14 +474,16 @@ fn drawer_tab_btn<S: 'static>(
         )
 }
 
-fn overlay_card(
+fn overlay_card<S: 'static>(
     key: &'static str,
+    copy_key: &'static str,
     title: &str,
     body: &str,
     accent: Color,
     cta: El,
     p: SeltPalette,
 ) -> El {
+    let copy_payload = format!("{title}\n{body}");
     el().key(key)
         .absolute(0.0, 0.0)
         .w_full()
@@ -513,7 +515,21 @@ fn overlay_card(
                         .min_w(0.0)
                         .wrap_anywhere(),
                 )
-                .child(row().w_full().pt(4.0).justify_end().child(cta)),
+                .child(
+                    row()
+                        .w_full()
+                        .pt(4.0)
+                        .gap(8.0)
+                        .justify_end()
+                        .child(crate::copy_button::copy_text_button::<S>(
+                            copy_key,
+                            "Copy error",
+                            "Copy error message",
+                            copy_payload,
+                            p,
+                        ))
+                        .child(cta),
+                ),
         )
 }
 
@@ -1637,8 +1653,9 @@ pub fn web_preview_pane<S: 'static>(
                 p,
                 hooks.on_restart_sidecar.clone(),
             );
-            stage = stage.child(overlay_card(
+            stage = stage.child(overlay_card::<S>(
                 "preview-crash-card",
+                "preview-crash-copy",
                 "Preview engine stopped",
                 msg,
                 p.red,
@@ -1658,8 +1675,9 @@ pub fn web_preview_pane<S: 'static>(
                 p,
                 hooks.on_reload.clone(),
             );
-            stage = stage.child(overlay_card(
+            stage = stage.child(overlay_card::<S>(
                 "preview-error-card",
+                "preview-error-copy",
                 "Page failed to load",
                 err,
                 p.yellow,

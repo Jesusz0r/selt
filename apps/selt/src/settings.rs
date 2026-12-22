@@ -752,6 +752,13 @@ pub(crate) fn settings_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
             .child(
                 row()
                     .gap(8.0)
+                    .child(crate::copy_button::copy_text_button::<AppState>(
+                        "settings-prefs-error-copy",
+                        "Copy error",
+                        "Copy preferences error",
+                        err.clone(),
+                        p,
+                    ))
                     .child(
                         el().key("settings-prefs-retry")
                             .role("button")

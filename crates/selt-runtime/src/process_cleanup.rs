@@ -20,10 +20,17 @@ pub(crate) fn set_process_group(cmd: &mut Command) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildExitKind {
+    Exited(i32),
+    Signaled(i32),
+    Unknown,
+}
+
 /// Non-reaping child exit probe on Unix using `waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)`.
 /// Keeps the zombie alive until `kill_process_group` completes so the PID cannot be recycled first.
 #[cfg(unix)]
-pub(crate) fn child_has_exited_unreaped(pid: u32) -> bool {
+pub(crate) fn child_exit_unreaped(pid: u32) -> Option<ChildExitKind> {
     let id = libc::id_t::from(pid);
     // SAFETY: `siginfo_t` is POD; POSIX `waitid` requires zeroing so `si_pid == 0` when no child exited.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -38,12 +45,58 @@ pub(crate) fn child_has_exited_unreaped(pid: u32) -> bool {
     };
     if rc == 0 {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let si_pid = unsafe { info.si_pid() };
+        let (si_pid, si_status) = unsafe { (info.si_pid(), info.si_status()) };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let si_pid = info.si_pid;
-        si_pid != 0
+        let (si_pid, si_status) = (info.si_pid, info.si_status);
+        if si_pid == 0 {
+            return None;
+        }
+        match info.si_code {
+            libc::CLD_EXITED => Some(ChildExitKind::Exited(si_status)),
+            libc::CLD_KILLED | libc::CLD_DUMPED => Some(ChildExitKind::Signaled(si_status)),
+            _ => Some(ChildExitKind::Unknown),
+        }
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        Some(ChildExitKind::Unknown)
     } else {
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+        None
+    }
+}
+
+/// Non-reaping boolean wrapper around [`child_exit_unreaped`].
+#[cfg(unix)]
+pub(crate) fn child_has_exited_unreaped(pid: u32) -> bool {
+    child_exit_unreaped(pid).is_some()
+}
+
+pub(crate) fn format_exit_kind(kind: ChildExitKind) -> String {
+    match kind {
+        ChildExitKind::Exited(code) => format!("exit code {code}"),
+        ChildExitKind::Signaled(sig) => {
+            #[cfg(unix)]
+            let name = match sig {
+                libc::SIGABRT => Some("SIGABRT"),
+                libc::SIGBUS => Some("SIGBUS"),
+                libc::SIGFPE => Some("SIGFPE"),
+                libc::SIGILL => Some("SIGILL"),
+                libc::SIGKILL => Some("SIGKILL"),
+                libc::SIGPIPE => Some("SIGPIPE"),
+                libc::SIGSEGV => Some("SIGSEGV"),
+                libc::SIGTERM => Some("SIGTERM"),
+                libc::SIGTRAP => Some("SIGTRAP"),
+                libc::SIGSYS => Some("SIGSYS"),
+                libc::SIGHUP => Some("SIGHUP"),
+                libc::SIGINT => Some("SIGINT"),
+                _ => None,
+            };
+            #[cfg(not(unix))]
+            let name: Option<&str> = None;
+            match name {
+                Some(n) => format!("signal {n} ({sig})"),
+                None => format!("signal {sig}"),
+            }
+        }
+        ChildExitKind::Unknown => "unknown status".to_string(),
     }
 }
 
@@ -152,5 +205,44 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_exit_unreaped_reports_exit_code_and_signal() {
+        let mut exited = Command::new("/bin/sh")
+            .args(["-c", "exit 42"])
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let kind = loop {
+            if let Some(k) = child_exit_unreaped(exited.id()) {
+                break k;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for exit 42");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(kind, ChildExitKind::Exited(42));
+        assert_eq!(format_exit_kind(kind), "exit code 42");
+        let _ = exited.wait();
+
+        let mut aborted = Command::new("/bin/sh")
+            .args(["-c", "kill -ABRT $$"])
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let kind = loop {
+            if let Some(k) = child_exit_unreaped(aborted.id()) {
+                break k;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for SIGABRT");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(kind, ChildExitKind::Signaled(libc::SIGABRT));
+        assert_eq!(
+            format_exit_kind(kind),
+            format!("signal SIGABRT ({})", libc::SIGABRT)
+        );
+        let _ = aborted.wait();
     }
 }

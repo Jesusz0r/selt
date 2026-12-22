@@ -11,6 +11,7 @@ mod cli_bridge;
 mod commands;
 mod commit_modal;
 mod context_menu;
+mod copy_button;
 mod explorer;
 mod explorer_content;
 mod explorer_kbd;

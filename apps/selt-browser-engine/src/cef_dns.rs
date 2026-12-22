@@ -212,17 +212,39 @@ pub(crate) struct DnsDenyContext {
     pub(crate) shared: Arc<Mutex<SharedState>>,
 }
 
+struct IoCallback(Option<Callback>);
+
+impl IoCallback {
+    fn take(&mut self) -> Option<Callback> {
+        self.0.take()
+    }
+}
+
+impl Drop for IoCallback {
+    fn drop(&mut self) {
+        if let Some(cb) = self.0.take()
+            && DNS_SHUTTING_DOWN.load(Ordering::Acquire)
+        {
+            // Never release CEF handles off-thread during shutdown.
+            std::mem::forget(cb);
+        }
+    }
+}
+
 wrap_task! {
     struct ResumeCallbackTask {
-        callback: Callback,
+        callback: Mutex<IoCallback>,
         verdict: Result<(), String>,
         deny_ctx: Option<DnsDenyContext>,
     }
 
     impl Task {
         fn execute(&self) {
+            let Some(cb) = self.callback.lock().ok().and_then(|mut g| g.take()) else {
+                return;
+            };
             match &self.verdict {
-                Ok(()) => self.callback.cont(),
+                Ok(()) => cb.cont(),
                 Err(err) => {
                     if let Some(ctx) = &self.deny_ctx
                         && let Ok(shared) = ctx.shared.lock()
@@ -238,9 +260,10 @@ wrap_task! {
                             Some(&ctx.url),
                         );
                     }
-                    self.callback.cancel();
+                    cb.cancel();
                 }
             }
+            // `cb` drops right here on `ThreadId::IO`.
         }
     }
 }
@@ -303,12 +326,15 @@ fn dns_worker_tx() -> Option<SyncSender<DnsJob>> {
                         std::mem::forget(callback);
                         break;
                     }
-                    let mut task = ResumeCallbackTask::new(callback.clone(), verdict, job.deny_ctx);
+                    let mut task = ResumeCallbackTask::new(
+                        Mutex::new(IoCallback(Some(callback))),
+                        verdict,
+                        job.deny_ctx,
+                    );
                     if cef::post_task(ThreadId::IO, Some(&mut task)) == 0 {
                         // `post_task` fails when CEF's IO thread is tearing down; never call
-                        // `callback.cancel()` from a DNS worker thread.
+                        // `callback.cancel()` or drop it from a DNS worker thread.
                         std::mem::forget(task);
-                        std::mem::forget(callback);
                     }
                 }
             });
@@ -325,8 +351,10 @@ pub(crate) fn shutdown_dns_pool() {
     if let Some(pool) = pool {
         drop(pool.tx);
         if let Ok(rx) = pool.rx.try_lock() {
-            while let Ok(job) = rx.try_recv() {
-                drop(job);
+            while let Ok(mut job) = rx.try_recv() {
+                if let Some(cb) = job.callback.take() {
+                    std::mem::forget(cb);
+                }
             }
         }
     }

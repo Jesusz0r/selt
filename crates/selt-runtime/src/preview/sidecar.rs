@@ -17,7 +17,7 @@ use crate::terminal::{WakeCallback, sanitize_child_env};
 const SIDECAR_STDIN_QUEUE_CAP: usize = 256;
 const SIDECAR_STDERR_TAIL_LINES: usize = 8;
 const SIDECAR_STDERR_LINE_MAX_CHARS: usize = 240;
-const SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS: usize = 260;
+const SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS: usize = 420;
 
 type ShutdownSignal = Arc<(Mutex<bool>, Condvar)>;
 
@@ -174,7 +174,8 @@ pub(crate) fn wait_for_profile_shutdown(cache_dir: Option<&Path>) {
 }
 
 #[cfg(unix)]
-use crate::process_cleanup::child_has_exited_unreaped;
+use crate::process_cleanup::child_exit_unreaped;
+use crate::process_cleanup::{ChildExitKind, child_has_exited_unreaped, format_exit_kind};
 
 pub(crate) enum SidecarRecv {
     Event(BrowserEngineEvent),
@@ -193,6 +194,7 @@ pub(crate) struct BrowserEngineProcess {
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     dead: Arc<AtomicBool>,
     reaped: bool,
+    last_exit: Option<ChildExitKind>,
     backend_name: String,
 }
 
@@ -331,6 +333,7 @@ impl BrowserEngineProcess {
             stderr_tail,
             dead,
             reaped: false,
+            last_exit: None,
             backend_name: "local-http".to_string(),
         })
     }
@@ -410,12 +413,22 @@ impl BrowserEngineProcess {
             return false;
         };
         #[cfg(unix)]
-        let alive = !child_has_exited_unreaped(child.id());
+        let alive = match child_exit_unreaped(child.id()) {
+            Some(kind) => {
+                self.last_exit = Some(kind);
+                false
+            }
+            None => true,
+        };
         #[cfg(not(unix))]
         let alive = match child.try_wait() {
             Ok(None) => true,
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
                 self.reaped = true;
+                self.last_exit = status
+                    .code()
+                    .map(ChildExitKind::Exited)
+                    .or(Some(ChildExitKind::Unknown));
                 false
             }
             Err(_) => false,
@@ -431,26 +444,26 @@ impl BrowserEngineProcess {
     }
 
     pub(crate) fn crash_diagnostic(&self) -> String {
+        let exit = self.last_exit.or_else(|| {
+            #[cfg(unix)]
+            {
+                self.child
+                    .as_ref()
+                    .and_then(|child| child_exit_unreaped(child.id()))
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        });
         let lines: Vec<String> = self
             .stderr_tail
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .rev()
-            .take(2)
             .cloned()
             .collect();
-        if lines.is_empty() {
-            return "Web Preview browser engine exited unexpectedly".to_string();
-        }
-        let mut joined = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
-        if let Some((cut, _)) = joined
-            .char_indices()
-            .nth(SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS)
-        {
-            joined.truncate(cut);
-        }
-        format!("Web Preview browser engine exited unexpectedly ({joined})")
+        format_crash_diagnostic(exit, &lines)
     }
 }
 
@@ -685,4 +698,78 @@ pub fn resolve_browser_engine_bin() -> Result<PathBuf, String> {
     }
 
     Err("Could not locate selt-browser-engine binary (build it with `cargo build -p selt-browser-engine`)".to_string())
+}
+
+fn is_benign_chromium_stderr(line: &str) -> bool {
+    line.contains("SetApplicationIsDaemon:")
+        || line.contains("Failed to resolve address for stun.")
+        || line.contains("Unable to derive validation category for current process")
+        || line.contains("ProcessIsSignedAndFulfillsRequirement:")
+}
+
+fn format_crash_diagnostic(exit: Option<ChildExitKind>, stderr_lines: &[String]) -> String {
+    let exit_str = exit
+        .filter(|kind| !matches!(kind, ChildExitKind::Unknown))
+        .map(format_exit_kind);
+    let kept: Vec<&str> = stderr_lines
+        .iter()
+        .map(String::as_str)
+        .filter(|line| !is_benign_chromium_stderr(line))
+        .rev()
+        .take(2)
+        .collect();
+    let stderr_str =
+        (!kept.is_empty()).then(|| kept.into_iter().rev().collect::<Vec<_>>().join(" | "));
+    let mut detail = match (exit_str, stderr_str) {
+        (Some(e), Some(s)) => format!("{e} — {s}"),
+        (Some(e), None) => e,
+        (None, Some(s)) => s,
+        (None, None) => return "Web Preview browser engine exited unexpectedly".to_string(),
+    };
+    if let Some((cut, _)) = detail
+        .char_indices()
+        .nth(SIDECAR_CRASH_DIAGNOSTIC_MAX_CHARS)
+    {
+        detail.truncate(cut);
+    }
+    format!("Web Preview browser engine exited unexpectedly ({detail})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_crash_diagnostic_reports_signal_and_filters_benign_stderr() {
+        let noisy = vec![
+            "[1:2:ERROR:sandbox/mac/system_services.cc:31] SetApplicationIsDaemon: Error Domain=NSOSStatusErrorDomain Code=-50".to_string(),
+            "[1:2:ERROR:services/network/p2p/socket_manager.cc:146] Failed to resolve address for stun.l.google.com., errorcode: -105".to_string(),
+            "[1:2:ERROR:base/mac/process_requirement.cc:159] Unable to derive validation category for current process.".to_string(),
+            "[1:2:ERROR:base/mac/process_requirement.cc:542] ProcessIsSignedAndFulfillsRequirement: -67030".to_string(),
+        ];
+        assert_eq!(
+            format_crash_diagnostic(Some(ChildExitKind::Signaled(5)), &noisy),
+            #[cfg(unix)]
+            "Web Preview browser engine exited unexpectedly (signal SIGTRAP (5))",
+            #[cfg(not(unix))]
+            "Web Preview browser engine exited unexpectedly (signal 5)",
+        );
+
+        let mut fatal = noisy;
+        fatal.push("FATAL:check_failed: bad callback thread".to_string());
+        let msg = format_crash_diagnostic(Some(ChildExitKind::Signaled(6)), &fatal);
+        assert!(msg.contains("FATAL:check_failed: bad callback thread"));
+        assert!(!msg.contains("stun.l.google.com"));
+        #[cfg(unix)]
+        assert!(msg.contains("signal SIGABRT (6) — "));
+
+        assert_eq!(
+            format_crash_diagnostic(Some(ChildExitKind::Exited(1)), &[]),
+            "Web Preview browser engine exited unexpectedly (exit code 1)",
+        );
+        assert_eq!(
+            format_crash_diagnostic(None, &[]),
+            "Web Preview browser engine exited unexpectedly",
+        );
+    }
 }

@@ -266,8 +266,12 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
 
     if let Some(err) = &state.github_modal.error {
         body = body.child(
-            el().key("github-error-card")
+            row()
+                .key("github-error-card")
                 .w_full()
+                .min_w(0.0)
+                .items_start()
+                .gap(8.0)
                 .px(12.0)
                 .py(8.0)
                 .radius(radius::MD)
@@ -278,8 +282,18 @@ pub(crate) fn github_intake_overlay(state: &AppState, p: SeltPalette) -> Option<
                 .child(
                     text(err.clone())
                         .font(TextStyle::new(12.0, 400.0))
-                        .color(p.red),
-                ),
+                        .color(p.red)
+                        .grow(1.0)
+                        .shrink_by(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+                .child(crate::copy_button::copy_icon_button::<AppState>(
+                    "github-error-copy",
+                    "Copy error",
+                    err.clone(),
+                    p,
+                )),
         );
     }
 

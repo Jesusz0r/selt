@@ -326,39 +326,62 @@ pub fn topbar_popovers<S: 'static>(
             } else {
                 format!("Focus {}: {}", item.terminal_id, item.summary)
             };
+            let copy_payload = format!("{header_line}: {}", item.summary);
             group = group.child(
-                col()
-                    .key(format!("attention-item-{idx}"))
-                    .role("button")
-                    .label(a11y_label)
-                    .focusable(true)
+                row()
+                    .key(format!("attention-item-row-{idx}"))
                     .w_full()
-                    .px(12.0)
-                    .py(10.0)
-                    .gap(5.0)
-                    .cursor(Cursor::Pointer)
+                    .min_w(0.0)
+                    .items_start()
                     .fill(p.yellow.alpha(0.04))
-                    .hover(p.bg_hover)
-                    .on_press(move |s: &mut S, tx: &mut Tx| on_focus(s, entry.clone(), tx))
                     .child(
-                        el().w_fit()
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(p.yellow.alpha(0.14))
-                            .a11y_hidden()
+                        col()
+                            .key(format!("attention-item-{idx}"))
+                            .role("button")
+                            .label(a11y_label)
+                            .focusable(true)
+                            .grow(1.0)
+                            .shrink_by(1.0)
+                            .min_w(0.0)
+                            .px(12.0)
+                            .py(10.0)
+                            .gap(5.0)
+                            .cursor(Cursor::Pointer)
+                            .hover(p.bg_hover)
+                            .on_press(move |s: &mut S, tx: &mut Tx| on_focus(s, entry.clone(), tx))
                             .child(
-                                text(header_line)
-                                    .font(TextStyle::new(10.5, 600.0).mono())
-                                    .color(p.yellow)
-                                    .truncate(),
+                                el().w_fit()
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(p.yellow.alpha(0.14))
+                                    .a11y_hidden()
+                                    .child(
+                                        text(header_line)
+                                            .font(TextStyle::new(10.5, 600.0).mono())
+                                            .color(p.yellow)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                text(item.summary.clone())
+                                    .font(type_::BODY)
+                                    .color(p.text)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .wrap_anywhere()
+                                    .a11y_hidden(),
                             ),
                     )
                     .child(
-                        text(item.summary.clone())
-                            .font(type_::BODY)
-                            .color(p.text)
-                            .a11y_hidden(),
+                        crate::copy_button::copy_icon_button::<S>(
+                            format!("attention-item-copy-{idx}"),
+                            "Copy attention item",
+                            copy_payload,
+                            p,
+                        )
+                        .mt(8.0)
+                        .mr(8.0),
                     ),
             );
         }

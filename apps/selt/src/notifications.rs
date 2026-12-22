@@ -1053,6 +1053,26 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
         .pin(None, None, Some(54.0), Some(40.0));
     for toast in &state.stacked_toasts {
         let tid = toast.id;
+        let copy_payload = match toast.title {
+            Some(t) => format!("{t}: {}", toast.message),
+            None => toast.message.clone(),
+        };
+        let toast_actions = row()
+            .shrink_by(0.0)
+            .center_y()
+            .gap(2.0)
+            .child(crate::copy_button::copy_icon_button::<AppState>(
+                format!("stacked-toast-copy-{tid}"),
+                "Copy notification",
+                copy_payload,
+                p,
+            ))
+            .child(toast_close_button(
+                format!("stacked-toast-dismiss-{tid}"),
+                "Dismiss notification",
+                p,
+                move |s: &mut AppState| s.dismiss_stacked_toast(tid),
+            ));
         if toast.title.is_some() || toast.action.is_some() {
             let header_title = toast.title.unwrap_or(match toast.tone {
                 ToastTone::Error => "Error",
@@ -1123,14 +1143,9 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
                     .w_full()
                     .min_w(0.0)
                     .items_start()
-                    .gap(8.0)
+                    .gap(6.0)
                     .child(content)
-                    .child(toast_close_button(
-                        format!("stacked-toast-dismiss-{tid}"),
-                        "Dismiss notification",
-                        p,
-                        move |s: &mut AppState| s.dismiss_stacked_toast(tid),
-                    )),
+                    .child(toast_actions),
             );
 
             if let Some(action) = toast.action.clone() {
@@ -1198,14 +1213,9 @@ pub(crate) fn stacked_toasts_overlay(state: &AppState, p: SeltPalette) -> Option
                 card.px(12.0)
                     .py(10.0)
                     .items_start()
-                    .gap(8.0)
+                    .gap(6.0)
                     .child(content)
-                    .child(toast_close_button(
-                        format!("stacked-toast-dismiss-{tid}"),
-                        "Dismiss notification",
-                        p,
-                        move |s: &mut AppState| s.dismiss_stacked_toast(tid),
-                    )),
+                    .child(toast_actions),
             );
         }
     }
