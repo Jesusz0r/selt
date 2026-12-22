@@ -200,13 +200,14 @@ def main() -> int:
                 return 1
             if ev.get("event") == "ready":
                 backend = ev.get("backend")
-                if backend != "cef":
+                if backend not in ("cef", "cef-osr"):
                     _dump_diagnostics(
-                        f"expected backend='cef', got {backend!r}",
+                        f"expected backend='cef-osr', got {backend!r}",
                         stderr_lines,
                         seen_events,
                     )
                     return 1
+                ready_backend = str(backend)
                 ready = True
                 break
 
@@ -343,7 +344,7 @@ def main() -> int:
 
         roots_str = ", ".join(str(r) for r in clone_roots)
         print(
-            f"PASS backend=cef roots=[{roots_str}] "
+            f"PASS backend={ready_backend} roots=[{roots_str}] "
             f"created_during=0 created_after=0 exit_code={exit_code}"
         )
         return 0
