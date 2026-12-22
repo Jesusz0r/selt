@@ -7,11 +7,13 @@ import test from "node:test";
 import {
   aggregateResults,
   buildPiCommand,
+  classifyVerifyFailure,
   collectSeltDesktopMetrics,
   formatMarkdownReport,
   parseTasksFile,
   type TaskRunResult,
 } from "../bench-compare.ts";
+import { setupCollabFixture } from "./collab-fixture.ts";
 import { setupFixture } from "./setup-fixture.ts";
 
 test("setupFixture creates a repo passing existing tests and failing all 3 hidden patches", () => {
@@ -229,4 +231,165 @@ test("buildPiCommand includes --no-extensions and parseTasksFile rejects bad exp
     rmSync(dir, { recursive: true, force: true });
   }
   assert.ok(readFileSync(new URL("../bench-compare.ts", import.meta.url), "utf8").includes("sendSeltCliCommand"));
+});
+
+test("setupCollabFixture passes baseline tests, fails all 3 hidden patches, and seeds c2 chatter", () => {
+  const dir = mkdtempSync(join(tmpdir(), "selt-bench-test-collab-"));
+  try {
+    const res = setupCollabFixture(dir);
+    const tasks = parseTasksFile(res.tasksPath);
+    assert.equal(tasks.length, 4);
+    assert.deepEqual(
+      tasks.map((t) => [t.id, t.expectedDelegation]),
+      [
+        ["c1_handoff_dag_webhooks", 2],
+        ["c2_chatter_contract_drift", 2],
+        ["c3_subagent_fanout_gate", 1],
+        ["c4_silent_delegation_wiring", 2],
+      ],
+    );
+    const c2 = tasks.find((t) => t.id === "c2_chatter_contract_drift")!;
+    assert.equal(c2.boardSeed?.length, 14);
+    assert.equal(c2.boardSeed?.[0]?.kind, "contract");
+    assert.equal(c2.boardSeed?.[1]?.kind, "decision");
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.NODE_TEST_CONTEXT;
+    execFileSync("npm", ["test"], { cwd: res.repoDir, env: cleanEnv, stdio: "pipe" });
+
+    for (const task of tasks) {
+      const ws = mkdtempSync(join(tmpdir(), `selt-bench-cpatch-${task.id}-`));
+      try {
+        const archive = execFileSync("git", ["-C", res.repoDir, "archive", "--format=tar", res.baseCommit], {
+          maxBuffer: 16 * 1024 * 1024,
+        });
+        execFileSync("tar", ["-xf", "-", "-C", ws], { input: archive, stdio: ["pipe", "pipe", "pipe"] });
+        execFileSync("git", ["-C", ws, "-c", "commit.gpgsign=false", "init", "-q"], { stdio: "pipe" });
+        execFileSync("git", ["-C", ws, "apply", task.verifyPatch!], { stdio: "pipe" });
+        assert.throws(
+          () => execFileSync("npm", ["test"], { cwd: ws, env: cleanEnv, stdio: "pipe" }),
+          `Expected hidden patch for ${task.id} to fail on baseCommit`,
+        );
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("classifyVerifyFailure distinguishes pass, wiring, logic, timeout, and error", () => {
+  assert.equal(classifyVerifyFailure({ verified: true, timedOut: false, verifyLog: "" }), "pass");
+  assert.equal(classifyVerifyFailure({ verified: false, timedOut: true, verifyLog: "" }), "timeout");
+  assert.equal(
+    classifyVerifyFailure({ verified: false, timedOut: false, runError: "boom", verifyLog: "" }),
+    "error",
+  );
+  assert.equal(
+    classifyVerifyFailure({
+      verified: false,
+      timedOut: false,
+      verifyLog: "SyntaxError: The requested module '../packages/api/webhooks.ts' does not provide an export named 'foo'",
+    }),
+    "wiring",
+  );
+  assert.equal(
+    classifyVerifyFailure({
+      verified: false,
+      timedOut: false,
+      verifyLog: "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal: 200 !== 201",
+    }),
+    "logic",
+  );
+});
+
+test("collectSeltDesktopMetrics extracts contract, gate, and post-child bash telemetry from transcripts", () => {
+  const root = mkdtempSync(join(tmpdir(), "selt-bench-test-collab-metrics-"));
+  try {
+    const seltHome = join(root, "selt-home");
+    const eventsDir = join(root, "selt-events");
+    const leaderCurrent = join(seltHome, ".selt", "agent-sessions", "proj-a", "core-leader", "current");
+    const leaderTraces = join(seltHome, ".selt", "agent-sessions", "proj-a", "core-leader", "traces");
+    mkdirSync(leaderCurrent, { recursive: true });
+    mkdirSync(leaderTraces, { recursive: true });
+    mkdirSync(eventsDir, { recursive: true });
+
+    const lines = [
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "u1",
+              name: "sessions",
+              input: { action: "board_post", kind: "contract", topic: "contract:webhooks", message: "spec" },
+            },
+            { type: "tool_use", id: "u2", name: "sessions", input: { action: "plan_wait", task_ids: ["backend"] } },
+            { type: "tool_use", id: "u3", name: "sessions", input: { action: "plan_claim_next" } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "u3",
+              content: "Claimed plan task #1\n\nPublished contracts & decisions (follow verbatim; do not invent duplicate local types):\n- [contract] **[contract:webhooks]**",
+              is_error: false,
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "user",
+          content:
+            "[Task unblocked: \"backend\"]\n[Handoff completed: \"Client\" | outcome=success | all siblings done]\nTouched files (verified): packages/client/webhooks-client.ts\nShell checks observed in child: 2 passed, 0 failed\nAll handed-off siblings have finished. Before responding...",
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "b1", name: "bash", input: { command: "npm test" } }],
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "b1", content: "pass 2", is_error: false }],
+        },
+      }),
+    ];
+    writeFileSync(join(leaderCurrent, "session.jsonl"), `${lines.join("\n")}\n`, "utf8");
+
+    const metrics = collectSeltDesktopMetrics({
+      seltHome,
+      eventsDir,
+      observed: { standbyObserved: true, taskUnblockedObserved: true, touchedPathsObserved: 1, allSiblingsDoneObserved: true },
+      desktopStderr: "Unverified file edits; requesting a post-edit check (1/1)…",
+    });
+
+    assert.equal(metrics.orchestration?.contractNotesPosted, 1);
+    assert.equal(metrics.orchestration?.planWaitCalls, 1);
+    assert.equal(metrics.orchestration?.planClaimCalls, 1);
+    assert.equal(metrics.orchestration?.contractContextInjected, 1);
+    assert.equal(metrics.orchestration?.touchedSummaryInjected, 1);
+    assert.equal(metrics.orchestration?.childShellChecksSeen, 1);
+    assert.equal(metrics.orchestration?.allSiblingsFooterSeen, true);
+    assert.equal(metrics.orchestration?.integrationGateTriggered, true);
+    assert.equal(metrics.orchestration?.postChildBashChecks, 1);
+    assert.equal(metrics.orchestration?.standbyObserved, true);
+    assert.equal(metrics.orchestration?.taskUnblockedObserved, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

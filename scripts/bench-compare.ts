@@ -30,6 +30,12 @@ import { fileURLToPath } from "node:url";
 export type AgentName = "selt" | "selt-base" | "opencode" | "pi";
 export type SeltMode = "headless" | "desktop";
 
+export interface BoardSeedNote {
+  readonly topic: string;
+  readonly message: string;
+  readonly kind?: "contract" | "decision" | "status" | "blocker";
+}
+
 export interface BenchTask {
   readonly id: string;
   readonly repo: string;
@@ -40,6 +46,7 @@ export interface BenchTask {
   readonly verifyPatch?: string;
   readonly timeoutS?: number;
   readonly expectedDelegation?: 0 | 1 | 2;
+  readonly boardSeed?: readonly BoardSeedNote[];
 }
 
 export interface BenchOptions {
@@ -57,6 +64,7 @@ export interface BenchOptions {
   readonly seltBin: string;
   readonly seltAppBin?: string;
   readonly seltBaseBin?: string;
+  readonly seltBaseAppBin?: string;
   readonly opencodeBin?: string;
   readonly piBin?: string;
   readonly judge?: boolean;
@@ -86,7 +94,20 @@ export interface OrchestrationMetrics {
   readonly standbyObserved: boolean | null;
   readonly taskUnblockedObserved: boolean | null;
   readonly modelsUsed: Record<string, ModelUsageBreakdown> | null;
+  readonly contractNotesPosted?: number | null;
+  readonly decisionNotesPosted?: number | null;
+  readonly contractContextInjected?: number | null;
+  readonly touchedSummaryInjected?: number | null;
+  readonly childShellChecksSeen?: number | null;
+  readonly allSiblingsFooterSeen?: boolean | null;
+  readonly integrationGateTriggered?: boolean | null;
+  readonly postChildBashChecks?: number | null;
+  readonly planWaitCalls?: number | null;
+  readonly planClaimCalls?: number | null;
+  readonly boardReadCalls?: number | null;
 }
+
+export type FailureKind = "pass" | "wiring" | "logic" | "timeout" | "error";
 
 export interface QualityScore {
   readonly score: number;
@@ -131,6 +152,7 @@ export interface TaskRunResult {
   readonly diff: DiffStats;
   readonly metrics: AgentMetrics;
   readonly expectedDelegation?: 0 | 1 | 2;
+  readonly failureKind?: FailureKind;
   readonly quality?: QualityScore;
   readonly error?: string;
 }
@@ -140,6 +162,8 @@ export interface AgentSummary {
   readonly totalRuns: number;
   readonly passedRuns: number;
   readonly passRate: number;
+  readonly wiringFailures: number;
+  readonly wiringFailureRate: number;
   readonly medianDurationS: number;
   readonly totalTurns: number;
   readonly inputTokens: number | null;
@@ -169,9 +193,25 @@ const DEFAULT_INSTALLED_SELT_APP = "/Applications/Selt.app/Contents/MacOS/selt";
 const DESKTOP_STARTUP_TIMEOUT_MS = 20_000;
 const DESKTOP_POLL_INTERVAL_MS = 1_500;
 const DESKTOP_IDLE_POLLS_NORMAL = 3;
-const DESKTOP_IDLE_POLLS_STANDBY = 6;
+const DESKTOP_IDLE_POLLS_STANDBY = 8;
 const MAX_JUDGE_DIFF_CHARS = 40_000;
 const MUTATING_TOOLS = new Set(["edit", "edit_file", "write_file", "delete_file"]);
+const VALID_BOARD_NOTE_KINDS = new Set(["contract", "decision", "status", "blocker"]);
+const WIRING_FAILURE_RE =
+  /does not provide an export named|ERR_MODULE_NOT_FOUND|Cannot find module|is not a function|is not a constructor|Cannot read propert(y|ies) of (undefined|null)|ReferenceError:|SyntaxError:|\[WIRING\]/i;
+
+export function classifyVerifyFailure(opts: {
+  readonly verified: boolean;
+  readonly timedOut: boolean;
+  readonly runError?: string;
+  readonly verifyLog: string;
+}): FailureKind {
+  if (opts.verified) return "pass";
+  if (opts.timedOut) return "timeout";
+  if (opts.runError !== undefined) return "error";
+  if (WIRING_FAILURE_RE.test(opts.verifyLog)) return "wiring";
+  return "logic";
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -252,6 +292,31 @@ export function parseTasksFile(filePath: string): BenchTask[] {
       expectedDelegation = item.expectedDelegation;
     }
 
+    let boardSeed: BoardSeedNote[] | undefined;
+    if (item.boardSeed !== undefined) {
+      if (!Array.isArray(item.boardSeed)) {
+        throw new Error(`task[${i}].boardSeed must be an array`);
+      }
+      boardSeed = item.boardSeed.map((entry, j) => {
+        if (!isRecord(entry)) {
+          throw new Error(`task[${i}].boardSeed[${j}] must be an object`);
+        }
+        const topic = nonEmptyString(entry.topic, `task[${i}].boardSeed[${j}].topic`);
+        const message = nonEmptyString(entry.message, `task[${i}].boardSeed[${j}].message`);
+        const kindRaw = optionalString(entry.kind, `task[${i}].boardSeed[${j}].kind`);
+        if (kindRaw !== undefined && !VALID_BOARD_NOTE_KINDS.has(kindRaw)) {
+          throw new Error(
+            `task[${i}].boardSeed[${j}].kind '${kindRaw}' must be contract, decision, status, or blocker`,
+          );
+        }
+        return {
+          topic,
+          message,
+          ...(kindRaw !== undefined ? { kind: kindRaw as BoardSeedNote["kind"] } : {}),
+        };
+      });
+    }
+
     tasks.push({
       id,
       repo: resolveTaskPath(baseDir, repoRaw),
@@ -262,6 +327,7 @@ export function parseTasksFile(filePath: string): BenchTask[] {
       ...(verifyPatchRaw !== undefined ? { verifyPatch: resolveTaskPath(baseDir, verifyPatchRaw) } : {}),
       ...(timeoutS !== undefined ? { timeoutS } : {}),
       ...(expectedDelegation !== undefined ? { expectedDelegation } : {}),
+      ...(boardSeed !== undefined ? { boardSeed } : {}),
     });
   }
   return tasks;
@@ -849,19 +915,64 @@ function collectTurnTraceFiles(rootDir: string, out: string[] = []): string[] {
   return out;
 }
 
+export interface DesktopObservedEvents {
+  readonly standbyObserved?: boolean;
+  readonly taskUnblockedObserved?: boolean;
+  readonly touchedPathsObserved?: number;
+  readonly allSiblingsDoneObserved?: boolean;
+  readonly contractNotesSeen?: readonly string[];
+  readonly decisionNotesSeen?: readonly string[];
+  readonly allNoteTopicsSeen?: readonly string[];
+}
+
+function collectSessionTranscriptFiles(rootDir: string, out: string[] = []): string[] {
+  if (!rootDir || !existsSync(rootDir)) return out;
+  let entries;
+  try {
+    entries = readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const full = join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      collectSessionTranscriptFiles(full, out);
+    } else if (entry.isFile() && entry.name === "session.jsonl") {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function isContractNote(note: Record<string, unknown>): boolean {
+  const kind = typeof note.kind === "string" ? note.kind.toLowerCase() : "";
+  if (kind === "contract") return true;
+  const topic = typeof note.topic === "string" ? note.topic.trim().toLowerCase() : "";
+  return topic.startsWith("contract:");
+}
+
+function isDecisionNote(note: Record<string, unknown>): boolean {
+  const kind = typeof note.kind === "string" ? note.kind.toLowerCase() : "";
+  if (kind === "decision") return true;
+  const topic = typeof note.topic === "string" ? note.topic.trim().toLowerCase() : "";
+  return topic.startsWith("decision:");
+}
+
 /**
  * Aggregate metrics across EVERY Selt agent session created under `<seltHome>/.selt/agent-sessions/`
- * (leader + every `handoff` worker tab), plus sidecar events and final Plan Board state.
+ * (leader + every `handoff` worker tab), plus sidecar events, transcripts, and final Plan Board state.
  */
 export function collectSeltDesktopMetrics(opts: {
   readonly seltHome: string;
   readonly eventsDir: string;
   readonly boardFinal?: Record<string, unknown> | null;
   readonly standbyObserved?: boolean;
+  readonly observed?: DesktopObservedEvents;
   readonly desktopStderr?: string;
 }): AgentMetrics {
   const sessionsRoot = join(opts.seltHome, ".selt", "agent-sessions");
   const traceFiles = collectTurnTraceFiles(sessionsRoot).sort();
+  const transcriptFiles = collectSessionTranscriptFiles(sessionsRoot).sort();
 
   const sessionDirs = new Set<string>();
   let turns = 0;
@@ -872,7 +983,19 @@ export function collectSeltDesktopMetrics(opts: {
   let sawBashCheck = false;
   let handoffsFromTraces = 0;
   let subagentsFromTraces = 0;
-  let taskUnblockedObserved = false;
+  let taskUnblockedObserved = Boolean(opts.observed?.taskUnblockedObserved);
+  let contractContextInjected = 0;
+  let transcriptTouchedCount = 0;
+  let childShellChecksSeen = 0;
+  let inboxTouchedCount = opts.observed?.touchedPathsObserved ?? 0;
+  let allSiblingsFooterSeen = Boolean(opts.observed?.allSiblingsDoneObserved);
+  let integrationGateTriggered = false;
+  let postChildBashChecks = 0;
+  let planWaitCalls = 0;
+  let planClaimCalls = 0;
+  let boardReadCalls = 0;
+  const contractTopicsSeen = new Set<string>(opts.observed?.contractNotesSeen ?? []);
+  const decisionTopicsSeen = new Set<string>(opts.observed?.decisionNotesSeen ?? []);
   const input: NullableCounterAcc = { seen: false, sum: 0 };
   const cacheRead: NullableCounterAcc = { seen: false, sum: 0 };
   const cacheWrite: NullableCounterAcc = { seen: false, sum: 0 };
@@ -937,6 +1060,9 @@ export function collectSeltDesktopMetrics(opts: {
     if (parsed.settled === true && parsed.disposition === "failure") {
       settledFailures += 1;
     }
+    if (typeof parsed.reason === "string" && parsed.reason.includes("no_quiet_wins")) {
+      integrationGateTriggered = true;
+    }
     if (Array.isArray(parsed.tools)) {
       toolCalls += parsed.tools.length;
       for (const t of parsed.tools) {
@@ -946,11 +1072,117 @@ export function collectSeltDesktopMetrics(opts: {
         if (t.ok === true && toolName === "bash") sawBashCheck = true;
         if (t.ok === true && toolName === "handoff") handoffsFromTraces += 1;
         if (t.ok === true && toolName === "spawn_subagent") subagentsFromTraces += 1;
+        if (transcriptFiles.length === 0 && typeof t.outputPreview === "string") {
+          if (t.outputPreview.includes("Published contracts & decisions")) contractContextInjected += 1;
+          if (t.outputPreview.includes("Touched files (verified):") || t.outputPreview.includes("Touched files:")) {
+            transcriptTouchedCount += 1;
+          }
+          if (t.outputPreview.includes("Shell checks observed in child:")) childShellChecksSeen += 1;
+        }
+      }
+    }
+  }
+
+  // Inspect session transcripts for exact coordination signals, contract notes, and post-child checks.
+  for (const tf of transcriptFiles) {
+    let raw = "";
+    try {
+      raw = readFileSync(tf, "utf8");
+    } catch {
+      continue;
+    }
+    let sawChildCompletionInSession = false;
+    const pendingBashToolIds = new Set<string>();
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let rec: unknown;
+      try {
+        rec = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isRecord(rec) || rec.type !== "message" || !isRecord(rec.message)) continue;
+      const role = rec.message.role;
+      const content = rec.message.content;
+
+      const scanText = (text: string) => {
+        if (text.includes("Published contracts & decisions")) contractContextInjected += 1;
+        if (text.includes("Touched files (verified):") || text.includes("Touched files:")) {
+          transcriptTouchedCount += 1;
+        }
+        if (text.includes("Shell checks observed in child:")) childShellChecksSeen += 1;
+        if (text.includes("All handed-off siblings have finished.")) allSiblingsFooterSeen = true;
+        if (text.includes("Integration check required:") || text.includes("Unverified file edits; requesting a post-edit check")) {
+          integrationGateTriggered = true;
+        }
+        if (
+          text.includes("[Handoff completed:") ||
+          text.includes("Handoff finished:") ||
+          text.includes("Subagent completed") ||
+          /Subagent\s+\S+\s+(?:done|settled|failed|killed)/.test(text) ||
+          text.includes("[Subagent results]") ||
+          text.includes("All handed-off siblings have finished.")
+        ) {
+          sawChildCompletionInSession = true;
+        }
+        if (
+          text.includes("[Task unblocked:") ||
+          text.includes("TaskUnblocked") ||
+          text.includes("task_unblocked")
+        ) {
+          taskUnblockedObserved = true;
+        }
+      };
+
+      if (typeof content === "string") {
+        scanText(content);
+      } else if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!isRecord(block)) continue;
+          if (typeof block.text === "string") scanText(block.text);
+          if (block.type === "tool_result" && typeof block.content === "string") {
+            scanText(block.content);
+            if (
+              typeof block.tool_use_id === "string" &&
+              pendingBashToolIds.has(block.tool_use_id) &&
+              block.is_error !== true
+            ) {
+              postChildBashChecks += 1;
+              pendingBashToolIds.delete(block.tool_use_id);
+            }
+          }
+          if (role === "assistant" && block.type === "tool_use") {
+            const toolName = typeof block.name === "string" ? block.name : "";
+            const inputObj = isRecord(block.input) ? block.input : null;
+            if (toolName === "bash" && sawChildCompletionInSession && typeof block.id === "string") {
+              pendingBashToolIds.add(block.id);
+            }
+            if (toolName === "sessions" && inputObj) {
+              const action = typeof inputObj.action === "string" ? inputObj.action : "";
+              if (action === "plan_wait") planWaitCalls += 1;
+              if (action === "plan_claim" || action === "plan_claim_next") planClaimCalls += 1;
+              if (action === "board_read") boardReadCalls += 1;
+              if (action === "board_post") {
+                const topic = typeof inputObj.topic === "string" ? inputObj.topic.trim() : "";
+                const kind = typeof inputObj.kind === "string" ? inputObj.kind.trim().toLowerCase() : "";
+                if (kind === "contract" || topic.toLowerCase().startsWith("contract:")) {
+                  contractTopicsSeen.add(topic || "contract");
+                } else if (kind === "decision" || topic.toLowerCase().startsWith("decision:")) {
+                  decisionTopicsSeen.add(topic || "decision");
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
 
   let nqwFailures = (opts.desktopStderr ?? "").includes("no-quiet-wins") ? 1 : 0;
+  if ((opts.desktopStderr ?? "").includes("Unverified file edits")) {
+    integrationGateTriggered = true;
+  }
   let subagentsFromSidecar = 0;
   let tracedSubagentLogsCount = 0;
   const subagentSidecarRe = /^term-\d+-bg-\d+\.jsonl$/;
@@ -972,7 +1204,10 @@ export function collectSeltDesktopMetrics(opts: {
           try {
             const ev = JSON.parse(trimmed) as Record<string, unknown>;
             if (ev.type === "subagent_spawn") subagentsFromSidecar += 1;
-            if (ev.type === "agent_settled" && ev.criticalClass === "no-quiet-wins") nqwFailures += 1;
+            if (ev.type === "agent_settled" && ev.criticalClass === "no-quiet-wins") {
+              nqwFailures += 1;
+              integrationGateTriggered = true;
+            }
             if (isSubagentLog && ev.type === "agent_settings" && isRecord(ev.usageTotals)) {
               const m = typeof ev.model === "string" && ev.model.trim() ? ev.model.trim() : "unknown";
               lastChildUsage = { model: m, totals: ev.usageTotals };
@@ -1019,11 +1254,35 @@ export function collectSeltDesktopMetrics(opts: {
           entry.output += outTok;
           if (childCost !== null) addNullable(entry.costUsd, childCost);
         }
+      } else if (name.startsWith("inbox-")) {
+        try {
+          const st = statSync(full);
+          if (st.isDirectory()) {
+            for (const entry of readdirSync(full)) {
+              if (!entry.endsWith(".json")) continue;
+              const raw = readFileSync(join(full, entry), "utf8");
+              if (raw.includes("task_unblocked") || raw.includes("TaskUnblocked")) {
+                taskUnblockedObserved = true;
+              }
+              if (raw.includes("touchedPaths")) {
+                inboxTouchedCount += 1;
+              }
+              if (raw.includes('"remainingSiblings":0') || raw.includes('"remainingSiblings": 0')) {
+                allSiblingsFooterSeen = true;
+              }
+            }
+          }
+        } catch {
+          /* ignore */
+        }
       } else if (name.startsWith("session-inbox-")) {
         try {
           const raw = readFileSync(full, "utf8");
           if (raw.includes("task_unblocked") || raw.includes("TaskUnblocked")) {
             taskUnblockedObserved = true;
+          }
+          if (raw.includes("touchedPaths")) {
+            inboxTouchedCount += 1;
           }
         } catch {
           /* ignore */
@@ -1040,11 +1299,17 @@ export function collectSeltDesktopMetrics(opts: {
   const planTasksDone = boardTasks.filter(
     (t) => isRecord(t) && typeof t.state === "string" && t.state.toLowerCase() === "done",
   ).length;
-  const boardNotesPosted = boardNotes.length;
+  for (const n of boardNotes) {
+    if (!isRecord(n)) continue;
+    const topic = typeof n.topic === "string" ? n.topic.trim() : "";
+    if (isContractNote(n)) contractTopicsSeen.add(topic || "contract");
+    else if (isDecisionNote(n)) decisionTopicsSeen.add(topic || "decision");
+  }
+  const boardNotesPosted = Math.max(boardNotes.length, opts.observed?.allNoteTopicsSeen?.length ?? 0);
   const standbyFromBoard = boardSessions.some(
     (s) => isRecord(s) && typeof s.status === "string" && s.status.toLowerCase() === "standby",
   );
-  const standbyObserved = Boolean(opts.standbyObserved || standbyFromBoard);
+  const standbyObserved = Boolean(opts.standbyObserved || opts.observed?.standbyObserved || standbyFromBoard);
 
   const sessionsList =
     opts.boardFinal && isRecord(opts.boardFinal.sessions) && Array.isArray(opts.boardFinal.sessions.sessions)
@@ -1096,6 +1361,17 @@ export function collectSeltDesktopMetrics(opts: {
       standbyObserved,
       taskUnblockedObserved,
       modelsUsed,
+      contractNotesPosted: contractTopicsSeen.size,
+      decisionNotesPosted: decisionTopicsSeen.size,
+      contractContextInjected,
+      touchedSummaryInjected: Math.max(transcriptTouchedCount, inboxTouchedCount),
+      childShellChecksSeen,
+      allSiblingsFooterSeen,
+      integrationGateTriggered,
+      postChildBashChecks,
+      planWaitCalls,
+      planClaimCalls,
+      boardReadCalls,
     },
   };
 }
@@ -1144,6 +1420,13 @@ function hasActiveSidecarWork(eventsDir: string): boolean {
   try {
     for (const name of readdirSync(eventsDir)) {
       if (name.startsWith("subagent-live-")) return true;
+      if (name.startsWith("inbox-")) {
+        const full = join(eventsDir, name);
+        if (statSync(full).isDirectory()) {
+          const files = readdirSync(full).filter((f) => f.endsWith(".json"));
+          if (files.length > 0) return true;
+        }
+      }
       if (name.startsWith("session-inbox-")) {
         const st = statSync(join(eventsDir, name));
         if (st.size > 0) {
@@ -1166,6 +1449,61 @@ function hasActiveSidecarWork(eventsDir: string): boolean {
     /* ignore */
   }
   return false;
+}
+
+function snapshotTransientInbox(
+  eventsDir: string,
+  state: {
+    taskUnblockedObserved: boolean;
+    touchedPathsObserved: number;
+    allSiblingsDoneObserved: boolean;
+    seenInboxIds: Set<string>;
+  },
+): void {
+  if (!existsSync(eventsDir)) return;
+  try {
+    for (const name of readdirSync(eventsDir)) {
+      const full = join(eventsDir, name);
+      if (name.startsWith("inbox-") && statSync(full).isDirectory()) {
+        for (const entry of readdirSync(full)) {
+          if (!entry.endsWith(".json")) continue;
+          const raw = readFileSync(join(full, entry), "utf8").trim();
+          if (!raw) continue;
+          const item = JSON.parse(raw) as unknown;
+          if (!isRecord(item)) continue;
+          const id = typeof item.id === "string" ? item.id : `${name}/${entry}`;
+          if (state.seenInboxIds.has(id)) continue;
+          state.seenInboxIds.add(id);
+          const kind = typeof item.kind === "string" ? item.kind : "";
+          if (kind === "task_unblocked" || kind === "TaskUnblocked") state.taskUnblockedObserved = true;
+          if (Array.isArray(item.touchedPaths) && item.touchedPaths.length > 0) state.touchedPathsObserved += 1;
+          if (item.remainingSiblings === 0) state.allSiblingsDoneObserved = true;
+        }
+        continue;
+      }
+      if (!name.startsWith("session-inbox-")) continue;
+      const raw = readFileSync(join(eventsDir, name), "utf8").trim();
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as unknown;
+      const items = Array.isArray(parsed)
+        ? parsed
+        : isRecord(parsed) && Array.isArray(parsed.messages)
+          ? parsed.messages
+          : [];
+      for (const item of items) {
+        if (!isRecord(item)) continue;
+        const id = typeof item.id === "string" ? item.id : `${name}:${JSON.stringify(item).slice(0, 80)}`;
+        if (state.seenInboxIds.has(id)) continue;
+        state.seenInboxIds.add(id);
+        const kind = typeof item.kind === "string" ? item.kind : "";
+        if (kind === "task_unblocked" || kind === "TaskUnblocked") state.taskUnblockedObserved = true;
+        if (Array.isArray(item.touchedPaths) && item.touchedPaths.length > 0) state.touchedPathsObserved += 1;
+        if (item.remainingSiblings === 0) state.allSiblingsDoneObserved = true;
+      }
+    }
+  } catch {
+    /* ignore partial write */
+  }
 }
 
 async function runSeltDesktopTask(opts: {
@@ -1264,12 +1602,43 @@ async function runSeltDesktopTask(opts: {
   let standbyObserved = false;
   let boardFinal: Record<string, unknown> | null = null;
   let agentExitCode: number | null = 0;
+  const inboxSnap = {
+    taskUnblockedObserved: false,
+    touchedPathsObserved: 0,
+    allSiblingsDoneObserved: false,
+    seenInboxIds: new Set<string>(),
+  };
+  const contractNotesSeen = new Set<string>();
+  const decisionNotesSeen = new Set<string>();
+  const allNoteTopicsSeen = new Set<string>();
 
   try {
     const discovery = await waitForCliDiscovery(
       join(seltAppData, "cli-control.json"),
       DESKTOP_STARTUP_TIMEOUT_MS,
     );
+
+    if (opts.task.boardSeed && opts.task.boardSeed.length > 0) {
+      for (const seed of opts.task.boardSeed) {
+        const postCmd: Record<string, unknown> = {
+          type: "plan_board_post",
+          topic: seed.topic,
+          message: seed.message,
+          broadcast: false,
+        };
+        if (seed.kind) postCmd.kind = seed.kind;
+        const seedResp = await sendSeltCliCommand(discovery.socketPath, discovery.token, postCmd);
+        if (!seedResp.ok) {
+          throw new Error(`boardSeed '${seed.topic}' failed: ${seedResp.error ?? "unknown error"}`);
+        }
+        allNoteTopicsSeen.add(seed.topic);
+        if (seed.kind === "contract" || seed.topic.toLowerCase().startsWith("contract:")) {
+          contractNotesSeen.add(seed.topic);
+        } else if (seed.kind === "decision" || seed.topic.toLowerCase().startsWith("decision:")) {
+          decisionNotesSeen.add(seed.topic);
+        }
+      }
+    }
 
     const initialListResp = await sendSeltCliCommand(discovery.socketPath, discovery.token, {
       type: "session_list_live",
@@ -1333,6 +1702,16 @@ async function runSeltDesktopTask(opts: {
         liveResp?.data && Array.isArray(liveResp.data.sessions) ? liveResp.data.sessions : [];
       const boardSessions =
         boardResp?.data && Array.isArray(boardResp.data.sessions) ? boardResp.data.sessions : [];
+      const boardNotes =
+        boardResp?.data && Array.isArray(boardResp.data.notes) ? boardResp.data.notes : [];
+      for (const n of boardNotes) {
+        if (!isRecord(n)) continue;
+        const topic = typeof n.topic === "string" ? n.topic.trim() : "";
+        if (topic) allNoteTopicsSeen.add(topic);
+        if (isContractNote(n)) contractNotesSeen.add(topic || "contract");
+        else if (isDecisionNote(n)) decisionNotesSeen.add(topic || "decision");
+      }
+      snapshotTransientInbox(seltEventsDir, inboxSnap);
 
       const anyStandByNow = boardSessions.some(
         (s) => isRecord(s) && typeof s.status === "string" && s.status.toLowerCase() === "standby",
@@ -1409,12 +1788,24 @@ async function runSeltDesktopTask(opts: {
     writeFileSync(join(opts.artifactDir, "selt-desktop.stderr.log"), stderrText, "utf8");
   }
 
+  const observed: DesktopObservedEvents = {
+    standbyObserved,
+    taskUnblockedObserved: inboxSnap.taskUnblockedObserved,
+    touchedPathsObserved: inboxSnap.touchedPathsObserved,
+    allSiblingsDoneObserved: inboxSnap.allSiblingsDoneObserved,
+    contractNotesSeen: [...contractNotesSeen],
+    decisionNotesSeen: [...decisionNotesSeen],
+    allNoteTopicsSeen: [...allNoteTopicsSeen],
+  };
+  writeFileSync(join(opts.artifactDir, "observed-events.json"), JSON.stringify(observed, null, 2), "utf8");
+
   const desktopStderr = Buffer.concat(errChunks).toString("utf8");
   const metrics = collectSeltDesktopMetrics({
     seltHome,
     eventsDir: seltEventsDir,
     boardFinal,
     standbyObserved,
+    observed,
     desktopStderr,
   });
   return { agentExitCode, timedOut, durationMs, metrics };
@@ -1529,7 +1920,7 @@ async function runBlindQualityJudge(opts: {
     sessionDir: judgeDir,
     provider: opts.provider,
     model: opts.model,
-    effort: opts.effort,
+    effort: opts.effort ? "low" : undefined,
     baseEnv: opts.baseEnv,
   });
 
@@ -1538,7 +1929,7 @@ async function runBlindQualityJudge(opts: {
     args: spec.args,
     cwd: opts.outDir,
     env: spec.env,
-    timeoutMs: 120_000,
+    timeoutMs: 180_000,
   });
 
   const rawText = outcome.stdout.trim();
@@ -1614,6 +2005,7 @@ export function aggregateResults(runs: readonly TaskRunResult[]): AgentSummary[]
     const group = runs.filter((r) => r.agent === agent);
     const totalRuns = group.length;
     const passedRuns = group.filter((r) => r.verified).length;
+    const wiringFailures = group.filter((r) => r.failureKind === "wiring").length;
     const inputTokens = sumKnown(group.map((r) => r.metrics.input));
     const cacheReadTokens = sumKnown(group.map((r) => r.metrics.cacheRead));
     const cacheWriteTokens = sumKnown(group.map((r) => r.metrics.cacheWrite));
@@ -1640,6 +2032,8 @@ export function aggregateResults(runs: readonly TaskRunResult[]): AgentSummary[]
       totalRuns,
       passedRuns,
       passRate: totalRuns > 0 ? Math.round((passedRuns / totalRuns) * 10_000) / 10_000 : 0,
+      wiringFailures,
+      wiringFailureRate: totalRuns > 0 ? Math.round((wiringFailures / totalRuns) * 10_000) / 10_000 : 0,
       medianDurationS: Math.round((median(group.map((r) => r.durationMs)) / 1000) * 100) / 100,
       totalTurns: group.reduce((acc, r) => acc + r.metrics.turns, 0),
       inputTokens,
@@ -1679,13 +2073,13 @@ export function formatMarkdownReport(
   lines.push("## Overall");
   lines.push("");
   lines.push(
-    "| Agent | Pass@1 | Avg Quality | Median s | Turns | Input | Cache Read | Cache % | Output | Reasoning | Cost USD | NQW Fails | Avg Files |",
+    "| Agent | Pass@1 | Wiring Fails | Avg Quality | Median s | Turns | Input | Cache Read | Cache % | Output | Reasoning | Cost USD | NQW Fails | Avg Files |",
   );
-  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const row of summary) {
     const qStr = row.avgQualityScore === null ? "n/a" : `${row.avgQualityScore.toFixed(2)}/5`;
     lines.push(
-      `| ${row.agent} | ${row.passedRuns}/${row.totalRuns} (${fmtPct(row.passRate)}) | ${qStr} | ${row.medianDurationS.toFixed(2)} | ${row.totalTurns} | ${fmtInt(row.inputTokens)} | ${fmtInt(row.cacheReadTokens)} | ${fmtPct(row.cacheHitRate)} | ${fmtInt(row.outputTokens)} | ${fmtInt(row.reasoningTokens)} | ${fmtCost(row.totalCostUsd)} | ${fmtInt(row.unverifiedFailures)} | ${row.avgFilesChanged.toFixed(2)} |`,
+      `| ${row.agent} | ${row.passedRuns}/${row.totalRuns} (${fmtPct(row.passRate)}) | ${row.wiringFailures}/${row.totalRuns} (${fmtPct(row.wiringFailureRate)}) | ${qStr} | ${row.medianDurationS.toFixed(2)} | ${row.totalTurns} | ${fmtInt(row.inputTokens)} | ${fmtInt(row.cacheReadTokens)} | ${fmtPct(row.cacheHitRate)} | ${fmtInt(row.outputTokens)} | ${fmtInt(row.reasoningTokens)} | ${fmtCost(row.totalCostUsd)} | ${fmtInt(row.unverifiedFailures)} | ${row.avgFilesChanged.toFixed(2)} |`,
     );
   }
   lines.push("");
@@ -1702,7 +2096,9 @@ export function formatMarkdownReport(
         : (run.metrics.settledFailures ?? 0) > 0
           ? " (settled-fail)"
           : "";
-    const status = (run.timedOut ? "TIMEOUT" : run.verified ? "PASS" : "FAIL") + settleSuffix;
+    const failTag =
+      !run.verified && !run.timedOut && run.failureKind ? ` [${run.failureKind}]` : "";
+    const status = (run.timedOut ? "TIMEOUT" : run.verified ? "PASS" : "FAIL") + failTag + settleSuffix;
     const qStr = run.quality ? `${run.quality.score.toFixed(2)}/5` : "n/a";
     const durS = (run.durationMs / 1000).toFixed(2);
     const diffSummary = `${run.diff.filesChanged}f (+${run.diff.insertions}/-${run.diff.deletions})`;
@@ -1717,9 +2113,9 @@ export function formatMarkdownReport(
     lines.push("## Orchestration & Model Split");
     lines.push("");
     lines.push(
-      "| Task | Run | Agent | Level (Exp) | Sessions | Handoffs | Subagents (Untraced) | Plan Tasks | Notes | StandBy | Unblocked | Models Used |",
+      "| Task | Run | Agent | Level (Exp) | Sessions | Handoffs | Subagents (Untraced) | Plan Tasks | Notes (C/D) | BoardRead | Ctx Inj | Touched | ShellChk | AllDone | Gate | PostChildBash | Wait/Claim | StandBy | Unblocked | Models Used |",
     );
-    lines.push("| --- | ---: | --- | :---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | --- |");
+    lines.push("| --- | ---: | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | :---: | :---: | --- |");
     for (const run of orchRuns) {
       const o = run.metrics.orchestration!;
       const exp = run.expectedDelegation !== undefined ? `L${run.expectedDelegation}` : "n/a";
@@ -1729,8 +2125,10 @@ export function formatMarkdownReport(
             .map(([m, u]) => `${m} (${u.turns}t, ${fmtInt(u.output)} out)`)
             .join("; ")
         : "n/a";
+      const notesStr = `${fmtInt(o.boardNotesPosted)} (${fmtInt(o.contractNotesPosted ?? null)}/${fmtInt(o.decisionNotesPosted ?? null)})`;
+      const waitClaimStr = `${fmtInt(o.planWaitCalls ?? null)}/${fmtInt(o.planClaimCalls ?? null)}`;
       lines.push(
-        `| ${run.taskId} | ${run.run} | ${run.agent} | ${lvl} | ${fmtInt(o.sessionsOpened)} | ${fmtInt(o.handoffsOpened)} | ${fmtInt(o.subagentsSpawned)} (${fmtInt(o.untracedSubagents)}) | ${fmtInt(o.planTasksDone)}/${fmtInt(o.planTasksTotal)} | ${fmtInt(o.boardNotesPosted)} | ${o.standbyObserved ? "yes" : "no"} | ${o.taskUnblockedObserved ? "yes" : "no"} | ${modelsStr || "none"} |`,
+        `| ${run.taskId} | ${run.run} | ${run.agent} | ${lvl} | ${fmtInt(o.sessionsOpened)} | ${fmtInt(o.handoffsOpened)} | ${fmtInt(o.subagentsSpawned)} (${fmtInt(o.untracedSubagents)}) | ${fmtInt(o.planTasksDone)}/${fmtInt(o.planTasksTotal)} | ${notesStr} | ${fmtInt(o.boardReadCalls ?? null)} | ${fmtInt(o.contractContextInjected ?? null)} | ${fmtInt(o.touchedSummaryInjected ?? null)} | ${fmtInt(o.childShellChecksSeen ?? null)} | ${o.allSiblingsFooterSeen ? "yes" : "no"} | ${o.integrationGateTriggered ? "yes" : "no"} | ${fmtInt(o.postChildBashChecks ?? null)} | ${waitClaimStr} | ${o.standbyObserved ? "yes" : "no"} | ${o.taskUnblockedObserved ? "yes" : "no"} | ${modelsStr || "none"} |`,
       );
     }
   }
@@ -1807,6 +2205,12 @@ export async function runBenchmark(
       `Selt baseline binary not found or not executable at ${seltBaseBin} (pass --selt-base-bin)`,
     );
   }
+  const seltBaseAppBin = opts.seltBaseAppBin ? resolve(opts.seltBaseAppBin) : seltAppBin;
+  if (opts.agents.includes("selt-base") && seltMode === "desktop" && !isExecutableFile(seltBaseAppBin)) {
+    throw new Error(
+      `Selt baseline desktop app binary not found or not executable at ${seltBaseAppBin} (pass --selt-base-app-bin)`,
+    );
+  }
   const opencodeBin = opts.agents.includes("opencode")
     ? (opts.opencodeBin ?? resolveDefaultOpencodeBin(opts.baseEnv))
     : null;
@@ -1861,6 +2265,7 @@ export async function runBenchmark(
           malformedLines: 0,
         };
         let runError: string | undefined;
+        let verifyLog = "";
 
         try {
           const timeoutMs = (task.timeoutS ?? defaultTimeoutS) * 1000;
@@ -1880,13 +2285,13 @@ export async function runBenchmark(
             }
           }
 
-          if (agent === "selt" && seltMode === "desktop") {
+          if ((agent === "selt" || agent === "selt-base") && seltMode === "desktop") {
             const desktopRes = await runSeltDesktopTask({
               task,
               worktreeDir,
               artifactDir,
-              seltAppBin,
-              seltBin,
+              seltAppBin: agent === "selt" ? seltAppBin : seltBaseAppBin,
+              seltBin: agent === "selt" ? seltBin : seltBaseBin,
               provider: opts.provider,
               model: opts.model,
               effort: opts.effort,
@@ -1996,7 +2401,8 @@ export async function runBenchmark(
               timeoutMs,
             });
             verifyExitCode = verifyOut.exitCode;
-            writeFileSync(join(artifactDir, "verify.log"), `${verifyOut.stdout}\n${verifyOut.stderr}`, "utf8");
+            verifyLog = `${verifyOut.stdout}\n${verifyOut.stderr}`;
+            writeFileSync(join(artifactDir, "verify.log"), verifyLog, "utf8");
           }
         } catch (err) {
           runError = err instanceof Error ? err.message : String(err);
@@ -2007,6 +2413,7 @@ export async function runBenchmark(
         }
 
         const verified = !timedOut && runError === undefined && verifyExitCode === 0;
+        const failureKind = classifyVerifyFailure({ verified, timedOut, runError, verifyLog });
         const result: TaskRunResult = {
           taskId: task.id,
           agent,
@@ -2018,6 +2425,7 @@ export async function runBenchmark(
           durationMs,
           diff,
           metrics,
+          failureKind,
           ...(task.expectedDelegation !== undefined ? { expectedDelegation: task.expectedDelegation } : {}),
           ...(runError !== undefined ? { error: runError } : {}),
         };
@@ -2083,6 +2491,7 @@ function printHelp(): void {
     "  --out <dir>              Output directory for logs, results.json, summary.md (default: ./bench-out)",
     "  --selt-bin <path>        Path to Selt agent binary (default: target/release/selt-agent or installed app)",
     "  --selt-base-bin <path>   Path to baseline Selt binary (default: /Applications/Selt.app/Contents/MacOS/selt-agent)",
+    "  --selt-base-app-bin <p>  Path to baseline Selt desktop app binary (required for selt-base in desktop mode)",
     "  --opencode-bin <path>    Path to opencode CLI binary (default: auto-detect PATH or ~/.opencode/bin/opencode)",
     "  --pi-bin <path>          Path to pi CLI binary (default: auto-detect PATH or ~/.local/bin/pi)",
     "  --keep-worktrees         Keep detached worktrees after the run for inspection",
@@ -2113,6 +2522,7 @@ export function parseCliArgs(argv: readonly string[]): {
   let outDir = resolve("bench-out");
   let seltBin = resolveDefaultSeltBin();
   let seltBaseBin: string | undefined;
+  let seltBaseAppBin: string | undefined;
   let opencodeBin: string | undefined;
   let piBin: string | undefined;
   let keepWorktrees = false;
@@ -2175,6 +2585,8 @@ export function parseCliArgs(argv: readonly string[]): {
       seltBin = resolve(takeValue(i++, arg));
     } else if (arg === "--selt-base-bin") {
       seltBaseBin = resolve(takeValue(i++, arg));
+    } else if (arg === "--selt-base-app-bin") {
+      seltBaseAppBin = resolve(takeValue(i++, arg));
     } else if (arg === "--opencode-bin") {
       opencodeBin = takeValue(i++, arg);
     } else if (arg === "--pi-bin") {
@@ -2204,6 +2616,7 @@ export function parseCliArgs(argv: readonly string[]): {
       seltBin,
       seltAppBin,
       seltBaseBin,
+      seltBaseAppBin,
       opencodeBin,
       piBin,
       judge,
