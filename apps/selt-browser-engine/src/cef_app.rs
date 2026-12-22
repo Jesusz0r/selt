@@ -228,9 +228,14 @@ wrap_app! {
                     Some(&cef::CefString::from("media-cache-size")),
                     Some(&cef::CefString::from("4194304")),
                 );
+                #[cfg(target_os = "macos")]
+                const DISABLED_FEATURES: &str =
+                    "HistoryManipulationIntervention,kMacAppCodeSignClone";
+                #[cfg(not(target_os = "macos"))]
+                const DISABLED_FEATURES: &str = "HistoryManipulationIntervention";
                 cmd.append_switch_with_value(
                     Some(&cef::CefString::from("disable-features")),
-                    Some(&cef::CefString::from("HistoryManipulationIntervention")),
+                    Some(&cef::CefString::from(DISABLED_FEATURES)),
                 );
                 cmd.append_switch_with_value(
                     Some(&cef::CefString::from("autoplay-policy")),

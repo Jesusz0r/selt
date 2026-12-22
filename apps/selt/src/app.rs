@@ -587,6 +587,7 @@ impl AppState {
             .name("selt-housekeeping".into())
             .spawn(move || {
                 selt_runtime::preview::manager::prune_legacy_preview_cache(&preview_cache_dir);
+                selt_runtime::preview::manager::prune_stale_code_sign_clones(&preview_cache_dir);
                 selt_runtime::sidecar::SidecarTailer::reap_stale_files(
                     &events_dir,
                     std::time::Duration::from_secs(24 * 3600),

@@ -3845,6 +3845,13 @@ impl WebPreviewManager {
             .iter_mut()
             .find(|s| s.state.preview_id == preview_id)
     }
+
+    /// Synchronously requests sidecar shutdown and waits (bounded by the reaper barrier)
+    /// for CEF to flush storage and exit before process termination (`libc::_exit`).
+    pub fn shutdown_blocking(&mut self) {
+        self.process.take();
+        wait_for_profile_shutdown(Some(&self.cache_dir));
+    }
 }
 
 impl Drop for WebPreviewManager {
@@ -4007,6 +4014,82 @@ pub fn prune_legacy_preview_cache(cache_dir: &std::path::Path) -> u64 {
         }
     }
     reclaimed
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn code_sign_clone_dir_from_tmpdir(tmpdir: &std::path::Path) -> Option<PathBuf> {
+    if !(tmpdir.starts_with("/var/folders") || tmpdir.starts_with("/private/var/folders")) {
+        return None;
+    }
+    if tmpdir.file_name().and_then(|n| n.to_str()) != Some("T") {
+        return None;
+    }
+    tmpdir
+        .parent()
+        .map(|p| p.join("X").join("com.selt.browser-engine.code_sign_clone"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn prune_stale_code_sign_clones_in(clone_root: &std::path::Path) -> u64 {
+    if !is_real_dir(clone_root) {
+        return 0;
+    }
+    let mut reclaimed = 0u64;
+    if let Ok(entries) = std::fs::read_dir(clone_root) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if !name.starts_with("code_sign_clone.") {
+                continue;
+            }
+            let path = entry.path();
+            if !is_real_dir(&path) {
+                continue;
+            }
+            let sz = dir_size_bytes(&path);
+            if std::fs::remove_dir_all(&path).is_ok() {
+                reclaimed = reclaimed.saturating_add(sz);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(clone_root);
+    reclaimed
+}
+
+/// Removes orphaned macOS Chromium `code_sign_clone.*` directories left behind by
+/// crashed or hard-killed `SeltBrowserEngine` runs when no live preview profile owns them.
+pub fn prune_stale_code_sign_clones(cache_dir: &std::path::Path) -> u64 {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cache_dir;
+        0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let lock = profile_cache_lock(cache_dir);
+        let _guard = lock.lock().ok();
+        if is_profile_active_or_stopping(cache_dir) || has_live_singleton_lock(cache_dir) {
+            return 0;
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let default_cache = PathBuf::from(home)
+                .join(".selt")
+                .join("app")
+                .join("preview-shots")
+                .join("cef-profiles");
+            if default_cache != cache_dir && has_live_singleton_lock(&default_cache) {
+                return 0;
+            }
+        }
+        let Some(raw_tmpdir) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) else {
+            return 0;
+        };
+        let Some(clone_root) = code_sign_clone_dir_from_tmpdir(std::path::Path::new(&raw_tmpdir))
+        else {
+            return 0;
+        };
+        prune_stale_code_sign_clones_in(&clone_root)
+    }
 }
 
 /// Removes the shared browser profile (`shared/`), any legacy per-project
@@ -4665,6 +4748,65 @@ mod unit_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_sign_clone_dir_from_tmpdir_validates_darwin_folders_path() {
+        assert_eq!(
+            code_sign_clone_dir_from_tmpdir(std::path::Path::new("/var/folders/jv/abc/T/")),
+            Some(PathBuf::from(
+                "/var/folders/jv/abc/X/com.selt.browser-engine.code_sign_clone"
+            ))
+        );
+        assert_eq!(
+            code_sign_clone_dir_from_tmpdir(std::path::Path::new("/private/var/folders/jv/abc/T")),
+            Some(PathBuf::from(
+                "/private/var/folders/jv/abc/X/com.selt.browser-engine.code_sign_clone"
+            ))
+        );
+        assert_eq!(
+            code_sign_clone_dir_from_tmpdir(std::path::Path::new("/tmp")),
+            None
+        );
+        assert_eq!(
+            code_sign_clone_dir_from_tmpdir(std::path::Path::new("/var/folders/jv/abc/C")),
+            None
+        );
+        assert_eq!(
+            code_sign_clone_dir_from_tmpdir(std::path::Path::new("/Users/foo/T")),
+            None
+        );
+    }
+
+    #[test]
+    fn prune_stale_code_sign_clones_in_removes_only_clone_dirs_and_preserves_unrelated() {
+        let base = std::env::temp_dir().join(format!(
+            "selt-clone-prune-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let clone_root = base.join("com.selt.browser-engine.code_sign_clone");
+        let c1 = clone_root.join("code_sign_clone.AAA");
+        let c2 = clone_root.join("code_sign_clone.BBB");
+        let keep = clone_root.join("keep-me");
+        std::fs::create_dir_all(&c1).unwrap();
+        std::fs::create_dir_all(&c2).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(c1.join("a.bin"), vec![1u8; 1024]).unwrap();
+        std::fs::write(c2.join("b.bin"), vec![2u8; 2048]).unwrap();
+        std::fs::write(keep.join("note.txt"), b"stay").unwrap();
+
+        let reclaimed = prune_stale_code_sign_clones_in(&clone_root);
+        assert_eq!(reclaimed, 3072);
+        assert!(!c1.exists());
+        assert!(!c2.exists());
+        assert!(keep.exists());
+        assert!(clone_root.exists());
+
+        std::fs::remove_dir_all(&keep).unwrap();
+        assert_eq!(prune_stale_code_sign_clones_in(&clone_root), 0);
+        assert!(!clone_root.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

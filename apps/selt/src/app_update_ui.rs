@@ -167,7 +167,8 @@ impl AppState {
                 .subagent_host
                 .kill_owner_runs(tid, "app-exit");
         }
-        // Replace preview manager so `BrowserEngineProcess::drop` tears down the CEF sidecar now.
+        // Wait synchronously for CEF to flush storage and exit before `fast_exit` (`libc::_exit`).
+        self.previews.shutdown_blocking();
         self.previews = WebPreviewManager::new(None);
         // Release cross-process session retention claims before clearing tabs.
         let claims: Vec<_> = self
