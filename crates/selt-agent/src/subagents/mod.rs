@@ -13,17 +13,17 @@ use selt_shared::permissions::AgentPermissionMode;
 pub use selt_shared::subagent_wire::{
     MAX_SETTLED_SUBAGENT_RUNS, MAX_SUBAGENT_BRIEF_CHARS, MAX_SUBAGENT_CLAIM_PATHS,
     MAX_SUBAGENT_DEPTH, MAX_SUBAGENT_ERROR_CHARS, MAX_SUBAGENT_FILE_BYTES, MAX_SUBAGENT_INBOX_MSGS,
-    MAX_SUBAGENT_MESSAGE_CHARS, MAX_SUBAGENT_RESULT_CHARS, MAX_SUBAGENT_RUNS,
-    MAX_SUBAGENT_TASK_CHARS, MAX_SUBAGENT_TOUCHED, SUBAGENT_CANCEL_RECORD, SUBAGENT_RESULT_PREFIX,
-    SUBAGENT_SPAWN_RECORD, SubagentDecisionRead, SubagentOutcome, SubagentResultFile,
-    SubagentResultFrame, SubagentScan, SubagentTaskFile, format_subagent_result_frame,
-    is_valid_run_id, is_valid_terminal_id, normalize_claim_path, parse_subagent_result_frame,
-    read_subagent_decision_file, read_subagent_result_file, read_subagent_task_file,
-    remove_subagent_marker, scan_subagent_output, subagent_cancel_file_name, subagent_child_tid,
-    subagent_commit_lock_name, subagent_decision_file_name, subagent_inbox_file_name,
-    subagent_live_file_name, subagent_marker_exists, subagent_outbox_file_name,
-    subagent_paths_overlap, subagent_result_file_name, subagent_settling_file_name,
-    subagent_task_file_name, truncate_utf8, write_subagent_marker, write_subagent_task_file,
+    MAX_SUBAGENT_MESSAGE_CHARS, MAX_SUBAGENT_RESULT_CHARS, MAX_SUBAGENT_TASK_CHARS,
+    MAX_SUBAGENT_TOUCHED, SUBAGENT_CANCEL_RECORD, SUBAGENT_RESULT_PREFIX, SUBAGENT_SPAWN_RECORD,
+    SubagentDecisionRead, SubagentOutcome, SubagentResultFile, SubagentResultFrame, SubagentScan,
+    SubagentTaskFile, format_subagent_result_frame, is_valid_run_id, is_valid_terminal_id,
+    normalize_claim_path, parse_subagent_result_frame, read_subagent_decision_file,
+    read_subagent_result_file, read_subagent_task_file, remove_subagent_marker,
+    scan_subagent_output, subagent_cancel_file_name, subagent_child_tid, subagent_commit_lock_name,
+    subagent_decision_file_name, subagent_inbox_file_name, subagent_live_file_name,
+    subagent_marker_exists, subagent_outbox_file_name, subagent_paths_overlap,
+    subagent_result_file_name, subagent_settling_file_name, subagent_task_file_name, truncate_utf8,
+    write_subagent_marker, write_subagent_task_file,
 };
 use serde_json::{Value, json};
 
@@ -36,7 +36,7 @@ pub fn subagent_tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "spawn_subagent",
-            "description": "Default for silent background subtasks that integrate into your current turn (max 4 concurrent; batch in one turn for parallel work). Do NOT spawn for 1-2 file reads/greps, small local edits, or sequential steps you can finish faster directly—each subagent starts with a cold cache and your parent turn must wait for it. Set read_only=true for local read/search/audit; pass paths for exclusive write claims (sibling writes refused) and a complete brief. Results auto-deliver before settle (never poll); pass resume=<run_id> to continue or message_subagent to redirect. Subagents are non-interactive and cannot message siblings or post to the Plan Board—use handoff instead when the user wants separate tabs/sessions, interactive supervision, an external CLI, or peer/Plan Board coordination.",
+            "description": "Default for silent background subtasks that integrate into your current turn (batch in one turn for parallel work). Do NOT spawn for 1-2 file reads/greps, small local edits, or sequential steps you can finish faster directly—each subagent starts with a cold cache and your parent turn must wait for it. Set read_only=true for local read/search/audit; pass paths for exclusive write claims (sibling writes refused) and a complete brief. Results auto-deliver before settle (never poll); pass resume=<run_id> to continue or message_subagent to redirect. Subagents are non-interactive and cannot message siblings or post to the Plan Board—use handoff instead when the user wants separate tabs/sessions, interactive supervision, an external CLI, or peer/Plan Board coordination.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -507,9 +507,6 @@ impl SubagentRegistry {
         };
 
         let active = self.active_runs();
-        if active.len() >= MAX_SUBAGENT_RUNS {
-            return Err(format!("at most {MAX_SUBAGENT_RUNS} subagent runs at once"));
-        }
         for other in active {
             for p in &paths {
                 if let Some(hit) = other.paths.iter().find(|q| subagent_paths_overlap(p, q)) {

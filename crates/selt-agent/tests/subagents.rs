@@ -28,9 +28,9 @@ use selt_agent::subagents::protocol::{
     rewind_subagent_inbox_message, take_subagent_outbox_lines,
 };
 use selt_agent::subagents::{
-    MAX_SETTLED_SUBAGENT_RUNS, MAX_SUBAGENT_RESULT_CHARS, MAX_SUBAGENT_RUNS, SubagentOutcome,
-    SubagentParent, SubagentRegistry, SubagentSpawnRequest, format_subagent_brief,
-    parse_subagent_result_frame, resolve_subagent_permission_mode, scan_subagent_output,
+    MAX_SETTLED_SUBAGENT_RUNS, MAX_SUBAGENT_RESULT_CHARS, SubagentOutcome, SubagentParent,
+    SubagentRegistry, SubagentSpawnRequest, format_subagent_brief, parse_subagent_result_frame,
+    resolve_subagent_permission_mode, scan_subagent_output,
 };
 use selt_agent::tools::{ToolContext, execute_builtin_tool};
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
@@ -143,9 +143,9 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
             |_| Ok(()),
         )
         .unwrap();
-    assert_eq!(reg.active_runs().len(), MAX_SUBAGENT_RUNS);
-    assert!(
-        reg.spawn(
+    // No hardcoded concurrent subagent limit: a 5th concurrent spawn succeeds.
+    let _r5_extra = reg
+        .spawn(
             SubagentSpawnRequest {
                 task: "Task 5".into(),
                 ..Default::default()
@@ -153,9 +153,8 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
             &parent,
             |_| Ok(()),
         )
-        .unwrap_err()
-        .contains("at most 4")
-    );
+        .unwrap();
+    assert_eq!(reg.active_runs().len(), 5);
 
     // Oversized settle_run result truncates via truncate_utf8 instead of rejecting with Err.
     let huge_result = "R".repeat(MAX_SUBAGENT_RESULT_CHARS + 500);
@@ -193,8 +192,12 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
     reg.mark_result_delivered("bg-3");
     reg.settle_run("bg-4", "ok", SubagentOutcome::Settled, None)
         .unwrap();
+    reg.settle_run(&_r5_extra.id, "ok", SubagentOutcome::Settled, None)
+        .unwrap();
+    reg.mark_result_delivered(&_r5_extra.id);
     reg.settle_run(&r5.id, "ok", SubagentOutcome::Settled, None)
         .unwrap();
+    let mut last_id = String::new();
     for i in 0..8 {
         let r = reg
             .spawn(
@@ -211,6 +214,7 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
         if i < 6 {
             reg.mark_result_delivered(&r.id);
         }
+        last_id = r.id;
     }
     // Delivered r2 and bg-3 were evicted before undelivered r1!
     assert!(reg.get(&r2.id).is_none());
@@ -219,7 +223,7 @@ fn subagent_registry_caps_claims_resume_and_output_scan() {
         reg.get(&r1.id).is_some(),
         "undelivered r1 must survive eviction while delivered runs can be evicted first"
     );
-    assert!(reg.get("bg-13").is_some());
+    assert!(reg.get(&last_id).is_some());
     let _ = MAX_SETTLED_SUBAGENT_RUNS;
 
     // Permission downgrade unless SELT_CORE_APPROVE == "all".

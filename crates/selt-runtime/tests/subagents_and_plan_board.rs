@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use selt_runtime::plan_board::{
-    DispatchOutcome, MAX_DISPATCH_WORKERS, PlanTask, PlanTaskSource, PlanTaskState, ScheduleSpec,
-    dispatch_worker_model, finalize_plan_tasks, format_dispatch_briefing, is_review_task,
-    looks_like_path, mark_plan_progress, merge_plan_with_external_tasks, parse_plan_model_marker,
-    parse_plan_tasks, parse_schedule_marker, pick_dispatch_tasks, settle_dispatch_task,
+    DispatchOutcome, PlanTask, PlanTaskSource, PlanTaskState, ScheduleSpec, dispatch_worker_model,
+    finalize_plan_tasks, format_dispatch_briefing, is_review_task, looks_like_path,
+    mark_plan_progress, merge_plan_with_external_tasks, parse_plan_model_marker, parse_plan_tasks,
+    parse_schedule_marker, pick_dispatch_tasks, settle_dispatch_task,
 };
 use selt_runtime::subagent_host::{SubagentHost, SubagentHostConfig};
 use selt_shared::plan_task::plan_list_present;
@@ -234,7 +234,7 @@ fn plan_board_parsing_dispatch_selection_and_finalization() {
     assert!(parse_plan_model_marker("run @model /bad").is_none());
 
     // Scoped dispatch skips task[1] (overlaps task[0]) and task[3] (no files).
-    let picked = pick_dispatch_tasks(&tasks, MAX_DISPATCH_WORKERS, &[], None).unwrap();
+    let picked = pick_dispatch_tasks(&tasks, &[], None).unwrap();
     assert_eq!(picked.len(), 2);
     assert_eq!(picked[0].text, tasks[0].text);
     assert_eq!(picked[1].text, tasks[2].text);

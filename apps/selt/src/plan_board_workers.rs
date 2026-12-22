@@ -10,10 +10,9 @@ use std::time::{Duration, Instant};
 use selt_shared::now_ms;
 
 use selt_runtime::plan_board::{
-    BoardSessionStatus, MAX_BOARD_SESSION_PATHS, MAX_DISPATCH_WORKERS, MAX_PLAN_TASKS, PlanTask,
-    PlanTaskState, SCHEDULE_TICK_MS, dispatch_worker_model, finalize_plan_tasks,
-    format_dispatch_briefing, merge_plan_with_external_tasks, parse_plan_tasks,
-    pick_dispatch_tasks, settle_dispatch_task,
+    BoardSessionStatus, MAX_BOARD_SESSION_PATHS, MAX_PLAN_TASKS, PlanTask, PlanTaskState,
+    SCHEDULE_TICK_MS, dispatch_worker_model, finalize_plan_tasks, format_dispatch_briefing,
+    merge_plan_with_external_tasks, parse_plan_tasks, pick_dispatch_tasks, settle_dispatch_task,
 };
 use selt_runtime::sidecar::{SidecarEvent, SidecarEventKind};
 use selt_runtime::subagent_host::{SubagentHost, SubagentHostConfig};
@@ -832,30 +831,6 @@ impl AppState {
         let Some(task_text) = self.plan_board_ui.tasks.get(idx).map(|t| t.text.clone()) else {
             return;
         };
-        let remaining = MAX_DISPATCH_WORKERS.saturating_sub(self.plan_board_ui.workers.len());
-        let in_flight: Vec<String> = self
-            .plan_board_ui
-            .workers
-            .values()
-            .flat_map(|w| w.paths.iter().cloned())
-            .collect();
-        let chosen = match pick_dispatch_tasks(
-            &self.plan_board_ui.tasks,
-            remaining,
-            &in_flight,
-            Some(&task_text),
-        ) {
-            Ok(list) => list,
-            Err(err) => {
-                self.push_toast(crate::notifications::ToastTone::Warning, err);
-                return;
-            }
-        };
-        self.dispatch_chosen_plan_tasks(chosen);
-    }
-
-    pub(crate) fn dispatch_plan_batch(&mut self) {
-        let remaining = MAX_DISPATCH_WORKERS.saturating_sub(self.plan_board_ui.workers.len());
         let in_flight: Vec<String> = self
             .plan_board_ui
             .workers
@@ -863,13 +838,30 @@ impl AppState {
             .flat_map(|w| w.paths.iter().cloned())
             .collect();
         let chosen =
-            match pick_dispatch_tasks(&self.plan_board_ui.tasks, remaining, &in_flight, None) {
+            match pick_dispatch_tasks(&self.plan_board_ui.tasks, &in_flight, Some(&task_text)) {
                 Ok(list) => list,
                 Err(err) => {
                     self.push_toast(crate::notifications::ToastTone::Warning, err);
                     return;
                 }
             };
+        self.dispatch_chosen_plan_tasks(chosen);
+    }
+
+    pub(crate) fn dispatch_plan_batch(&mut self) {
+        let in_flight: Vec<String> = self
+            .plan_board_ui
+            .workers
+            .values()
+            .flat_map(|w| w.paths.iter().cloned())
+            .collect();
+        let chosen = match pick_dispatch_tasks(&self.plan_board_ui.tasks, &in_flight, None) {
+            Ok(list) => list,
+            Err(err) => {
+                self.push_toast(crate::notifications::ToastTone::Warning, err);
+                return;
+            }
+        };
         self.dispatch_chosen_plan_tasks(chosen);
     }
 

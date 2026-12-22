@@ -5196,10 +5196,8 @@ fn handoff_guardrails_depth_cap_child_cap_and_path_conflict() {
         "expected conflict error"
     );
 
-    // Live child cap: fill up to MAX_LIVE_HANDOFF_WORKERS, next handoff is rejected.
-    let missing = selt_runtime::plan_board::MAX_LIVE_HANDOFF_WORKERS
-        .saturating_sub(state.live_handoff_child_count(&proj_key));
-    for i in 0..missing {
+    // No hardcoded live handoff worker cap: seeding 5 children still allows a 6th handoff.
+    for i in 0..5 {
         let cid = state.terminals.seed_demo_tab("agent", b"child\r\n");
         if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == cid) {
             tab.project_key = proj_key.clone();
@@ -5214,21 +5212,20 @@ fn handoff_guardrails_depth_cap_child_cap_and_path_conflict() {
             });
         }
     }
-    assert_eq!(
-        state.live_handoff_child_count(&proj_key),
-        selt_runtime::plan_board::MAX_LIVE_HANDOFF_WORKERS
-    );
-    let capped = send_cmd(
+    let sixth = send_cmd(
         &mut state,
         json!({
             "type": "handoff",
             "target": "agent",
             "terminalId": t_root,
-            "prompt": "one too many",
+            "prompt": "sixth child",
         }),
     );
-    assert!(!capped.ok);
-    assert!(capped.error.unwrap_or_default().contains("cap reached"));
+    assert!(
+        sixth.ok,
+        "expected handoff beyond former cap to succeed, got {:?}",
+        sixth.error
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

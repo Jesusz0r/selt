@@ -978,16 +978,6 @@ impl AppState {
                     ));
                     return;
                 }
-                if source_tid.is_some()
-                    && self.live_handoff_child_count(&target_project)
-                        >= selt_runtime::plan_board::MAX_LIVE_HANDOFF_WORKERS
-                {
-                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                        "Handoff worker cap reached ({} live child workers in this project); wait for an existing worker to finish before spawning another.",
-                        selt_runtime::plan_board::MAX_LIVE_HANDOFF_WORKERS
-                    )));
-                    return;
-                }
                 const MAX_HANDOFF_PATHS: usize = 8;
                 let mut handoff_paths: Vec<String> = Vec::new();
                 if let Some(raw_paths) = pending.command.get("paths").and_then(Value::as_array) {

@@ -13,10 +13,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_PLAN_TASKS: usize = 20;
 pub const MAX_PATHS_PER_TASK: usize = 5;
 pub const MAX_PLAN_TASK_TEXT: usize = 500;
-pub const MAX_DISPATCH_WORKERS: usize = 3;
 pub const MAX_TASK_ID_CHARS: usize = 32;
 pub const MAX_TASK_DEPS: usize = 8;
-pub const MAX_LIVE_HANDOFF_WORKERS: usize = 4;
 pub const MIN_SCHEDULE_INTERVAL_MS: u64 = 5 * 60_000;
 pub const SCHEDULE_TICK_MS: u64 = 60_000;
 
@@ -1239,15 +1237,9 @@ pub fn preserve_task_collab_metadata(next_tasks: &mut [PlanTask], previous: &[Pl
 
 pub fn pick_dispatch_tasks(
     plan: &[PlanTask],
-    remaining_slots: usize,
     in_flight_paths: &[String],
     task_text: Option<&str>,
 ) -> Result<Vec<PlanTask>, String> {
-    if remaining_slots == 0 {
-        return Err(format!(
-            "at most {MAX_DISPATCH_WORKERS} dispatch workers run at once"
-        ));
-    }
     if let Some(needle) = task_text {
         let task = plan
             .iter()
@@ -1275,9 +1267,6 @@ pub fn pick_dispatch_tasks(
     let mut used = in_flight_paths.to_vec();
     let mut chosen = Vec::new();
     for task in plan {
-        if chosen.len() >= remaining_slots {
-            break;
-        }
         if dispatch_unavailable(task) || task.paths.is_empty() {
             continue;
         }

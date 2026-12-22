@@ -10,19 +10,19 @@ description: Choose subagents vs interactive sessions/tabs, coordinate via Plan 
 | Level | When to use | Tool | Key behavior |
 | --- | --- | --- | --- |
 | **Level 0 — Do it directly** | 1–2 file reads/greps, small local edits, or strictly sequential steps you can finish faster in the current turn | Built-in tools | Zero cold-cache startup overhead and no inter-session coordination cost. Default choice for simple work. |
-| **Level 1 — Silent background subagent** | Parallel read/search/audit or isolated file edits that integrate back into your current turn without sibling coordination | `spawn_subagent` | Max 4 concurrent; batch in one turn for parallel work. Cold cache + parent waits for results before settle (never poll). Use `read_only=true` for research/audits and `paths` for exclusive write claims. Cannot message siblings or post to the Plan Board. |
+| **Level 1 — Silent background subagent** | Parallel read/search/audit or isolated file edits that integrate back into your current turn without sibling coordination | `spawn_subagent` | Batch in one turn for parallel work. Cold cache + parent waits for results before settle (never poll). Use `read_only=true` for research/audits and `paths` for exclusive write claims. Cannot message siblings or post to the Plan Board. |
 | **Level 2 — Interactive worker tabs + Plan Board** | User asks for separate tabs/sessions, needs an external CLI (`claude`, `codex`, `grok`, `gemini`/`agy`, `muse`), or a multi-layer feature has parallelizable branches (`parallel_width >= 2`) needing sibling coordination | `handoff` + `sessions` | Opens visible Selt tabs. Default `target="agent"` supports live `sessions(action="send")`, Plan Board tasks (`plan_add`, `plan_claim_next`, `plan_wait`, `plan_complete`), and notes (`board_read`/`board_post`). Pass `focus=false` for parallel workers and optional `paths` for upfront file claims. |
 
 ## Worker Sizing Rule
 
 - Compute `parallel_width` = maximum number of independent, non-overlapping Plan Board branches that can execute concurrently (disjoint write paths, no unmet `depends_on`).
 - Skip Plan Board orchestration when `parallel_width < 2` unless explicitly requested.
-- Spawn at most `min(4, parallel_width)` parallel worker tabs via `handoff(focus=false, paths=[...])`.
+- Spawn up to `parallel_width` parallel worker tabs via `handoff(focus=false, paths=[...])`.
 
 ## Standard Multi-Worker Loop
 
 1. **Orchestrator seeds tasks:** Call `sessions(action="plan_add", tasks=[{ id, text, paths, depends_on, model? }], replace=...)`.
-2. **Orchestrator launches workers:** Spawn `min(4, parallel_width)` tabs with `handoff(target="agent", focus=false, paths=[...], prompt="...")`.
+2. **Orchestrator launches workers:** Spawn `parallel_width` tabs with `handoff(target="agent", focus=false, paths=[...], prompt="...")`.
 3. **Worker claims next ready task:** Call `sessions(action="plan_claim_next")` to atomically claim an unblocked task.
 4. **Worker reads contracts:** Call `sessions(action="board_read")` before editing shared boundaries to stay aligned with sibling contracts.
 5. **Implement & verify:** Make scoped edits within claimed paths and run relevant checks.

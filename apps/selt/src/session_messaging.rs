@@ -10,8 +10,8 @@ use selt_runtime::activity::ActivityStatus;
 use selt_runtime::cli_server::{CliControlResponse, PendingCliCommand};
 use selt_runtime::plan_board::{
     BoardNote, BoardNoteKind, BoardNoteUpsertError, BoardSessionEntry, BoardSessionStatus,
-    MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_SESSION_PATHS, MAX_LIVE_HANDOFF_WORKERS, MAX_TASK_DEPS,
-    NewPlanTaskSpec, PlanTask, PlanTaskCompleteOutcome, PlanTaskState, add_plan_tasks,
+    MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_SESSION_PATHS, MAX_TASK_DEPS, NewPlanTaskSpec, PlanTask,
+    PlanTaskCompleteOutcome, PlanTaskState, add_plan_tasks,
     blocking_dependencies_for_pending_tasks, claim_plan_task, complete_plan_task,
     compute_dag_parallel_width, delete_board_note, normalize_task_id, ready_plan_task_indices,
     resolve_plan_task_selector, submit_plan_task_review, upsert_board_note,
@@ -620,21 +620,6 @@ impl AppState {
             cur = parent;
         }
         depth
-    }
-
-    pub(crate) fn live_handoff_child_count(&self, project_key: &str) -> usize {
-        self.terminals
-            .tabs
-            .iter()
-            .filter(|t| {
-                t.project_key == project_key
-                    && t.exited_code.is_none()
-                    && !matches!(t.kind, TerminalTabKind::Shell { .. })
-                    && self
-                        .session_parent_terminal_id(&t.id, project_key)
-                        .is_some()
-            })
-            .count()
     }
 
     pub(crate) fn notify_existing_handoff_siblings(
@@ -1766,7 +1751,7 @@ impl AppState {
         }
         let ready_count = ready_plan_task_indices(&self.plan_board_ui.tasks).len();
         let parallel_width = compute_dag_parallel_width(&self.plan_board_ui.tasks);
-        let recommended_workers = parallel_width.min(MAX_LIVE_HANDOFF_WORKERS);
+        let recommended_workers = parallel_width;
         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
             format!("Added {} plan task(s)", added_indices.len()),
             Some(json!({

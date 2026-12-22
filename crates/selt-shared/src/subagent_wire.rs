@@ -10,7 +10,6 @@ use serde_json::json;
 
 use crate::durable_write::durable_atomic_write;
 
-pub const MAX_SUBAGENT_RUNS: usize = 4;
 pub const MAX_SUBAGENT_DEPTH: u32 = 1;
 pub const MAX_SUBAGENT_TASK_CHARS: usize = 8_000;
 pub const MAX_SUBAGENT_BRIEF_CHARS: usize = 12_000;

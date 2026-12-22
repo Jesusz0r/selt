@@ -20,7 +20,6 @@ use selt_shared::subagent_wire::{
     write_subagent_claims_file, write_subagent_marker, write_subagent_result_file,
 };
 
-pub const MAX_SUBAGENT_HOST_CHILDREN: usize = 4;
 pub const SUBAGENT_MAX_ATTEMPTS: usize = 3;
 pub const SUBAGENT_STDOUT_CAP_BYTES: usize = 256 * 1024;
 pub const SUBAGENT_STDERR_CAP_BYTES: usize = 8 * 1024;
@@ -29,7 +28,6 @@ const MAX_SETTLED_RUNS: usize = 256;
 #[derive(Debug, Clone)]
 pub struct SubagentHostConfig {
     pub core_binary: PathBuf,
-    pub max_children: usize,
     pub max_attempts: usize,
     pub backoff_ms: Vec<u64>,
 }
@@ -38,7 +36,6 @@ impl SubagentHostConfig {
     pub fn new(core_binary: impl Into<PathBuf>) -> Self {
         Self {
             core_binary: core_binary.into(),
-            max_children: MAX_SUBAGENT_HOST_CHILDREN,
             max_attempts: SUBAGENT_MAX_ATTEMPTS,
             backoff_ms: vec![1_000, 2_000],
         }
@@ -236,12 +233,7 @@ impl SubagentHost {
             if st.runs.contains_key(&key) || st.settling.contains(&key) {
                 return Ok(());
             }
-            if st.runs.len() >= self.config.max_children {
-                Err(format!(
-                    "at most {} subagent runs at once",
-                    self.config.max_children
-                ))
-            } else if let Some(hit) = overlapping_owner_claim(&st, parent_tid, &task.paths) {
+            if let Some(hit) = overlapping_owner_claim(&st, parent_tid, &task.paths) {
                 Err(hit)
             } else {
                 st.runs.insert(
