@@ -212,6 +212,20 @@ impl AppState {
                             .capture_baseline_for_scope(&scope, &root, path);
                     }
                 }
+                let board_ctx = if !is_worldline {
+                    self.ensure_board_notes_loaded_for_project(&proj_key);
+                    let effective_sessions = self.effective_board_sessions_for_project(&proj_key);
+                    let plan_tasks = self.load_plan_tasks_for_project(&proj_key);
+                    selt_runtime::plan_board::format_board_peers_context(
+                        &effective_sessions,
+                        &self.plan_board_ui.board_notes,
+                        &plan_tasks,
+                        &proj_key,
+                        Some(&ev.terminal_id),
+                    )
+                } else {
+                    None
+                };
                 if let Err(err) = self.plan_board_ui.subagent_host.handle_spawn(
                     &events_dir,
                     &ev.terminal_id,
@@ -221,6 +235,7 @@ impl AppState {
                     is_worldline,
                     auto_approve,
                     extra_env,
+                    board_ctx.as_deref(),
                 ) {
                     self.push_toast(
                         ToastTone::Warning,

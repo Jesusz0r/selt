@@ -13,7 +13,8 @@ use selt_runtime::plan_board::{
     MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_SESSION_PATHS, MAX_TASK_DEPS, NewPlanTaskSpec, PlanTask,
     PlanTaskCompleteOutcome, PlanTaskState, add_plan_tasks,
     blocking_dependencies_for_pending_tasks, claim_plan_task, complete_plan_task,
-    compute_dag_parallel_width, delete_board_note, normalize_task_id, ready_plan_task_indices,
+    compute_dag_parallel_width, delete_board_note, format_contract_notes_summary,
+    is_contract_or_decision_note, normalize_task_id, ready_plan_task_indices,
     resolve_plan_task_selector, submit_plan_task_review, upsert_board_note,
     validate_claim_plan_task,
 };
@@ -38,6 +39,57 @@ use crate::plan_board_panel::{BgSessionCloseCheck, BgSessionSendOutcome, PeerExc
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 4_000;
 const MAX_RECENT_SESSION_SENDS: usize = 32;
 const SESSION_SEND_DEDUPE_TTL: Duration = Duration::from_secs(60);
+const MAX_INBOX_TOUCHED_PATHS: usize = 64;
+const MAX_INBOX_TOUCHED_PATH_CHARS: usize = 256;
+const MAX_DISPLAYED_TOUCHED_PATHS: usize = 20;
+const MAX_CLAIM_CONTRACTS_BYTES: usize = 3_072;
+
+fn bound_inbox_touched_paths(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.chars().count() > MAX_INBOX_TOUCHED_PATH_CHARS
+            {
+                return None;
+            }
+            Some(trimmed.to_string())
+        })
+        .take(MAX_INBOX_TOUCHED_PATHS)
+        .collect()
+}
+
+const MAX_INBOX_BODY_BYTES: usize = 20 * 1024;
+
+fn bound_inbox_body(body: String) -> String {
+    const SUFFIX: &str = "\n…(truncated)";
+    if body.chars().count() <= MAX_SESSION_INBOX_BODY_CHARS && body.len() <= MAX_INBOX_BODY_BYTES {
+        return body;
+    }
+    let max_chars = MAX_SESSION_INBOX_BODY_CHARS.saturating_sub(SUFFIX.chars().count());
+    let mut cut: String = body.chars().take(max_chars).collect();
+    let max_bytes = MAX_INBOX_BODY_BYTES.saturating_sub(SUFFIX.len());
+    if cut.len() > max_bytes {
+        let mut byte_cut = max_bytes;
+        while byte_cut > 0 && !cut.is_char_boundary(byte_cut) {
+            byte_cut -= 1;
+        }
+        cut.truncate(byte_cut);
+    }
+    format!("{}{SUFFIX}", cut.trim_end())
+}
+
+fn format_touched_paths_summary(label: &str, touched: &[String]) -> String {
+    let shown = touched.len().min(MAX_DISPLAYED_TOUCHED_PATHS);
+    let mut out = format!("{label}: {}", touched[..shown].join(", "));
+    let hidden = touched.len().saturating_sub(shown);
+    if hidden > 0 {
+        out.push_str(&format!(" (+{hidden} more)"));
+    }
+    out
+}
 
 fn normalized_message_fingerprint(text: &str) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2003,13 +2055,31 @@ impl AppState {
                 &source_title,
                 &task_snapshot,
             );
+            self.ensure_board_notes_loaded_for_project(&source_project);
+            let contract_topics: Vec<String> = self
+                .plan_board_ui
+                .board_notes
+                .iter()
+                .filter(|n| n.project_key == source_project && is_contract_or_decision_note(n))
+                .map(|n| n.topic.clone())
+                .collect();
+            let mut msg = format!("Claimed plan task #{}: {}", idx + 1, task_snapshot.text);
+            if let Some(summary) = format_contract_notes_summary(
+                &self.plan_board_ui.board_notes,
+                &source_project,
+                MAX_CLAIM_CONTRACTS_BYTES,
+            ) {
+                msg.push_str("\n\n");
+                msg.push_str(&summary);
+            }
             let ok_resp = CliControlResponse::ok_msg(
-                format!("Claimed plan task #{}: {}", idx + 1, task_snapshot.text),
+                msg,
                 Some(json!({
                     "claimed": true,
                     "taskIndex": idx,
                     "task": task_snapshot,
                     "claim": acquired_claim,
+                    "contractTopics": contract_topics,
                 })),
             );
             if acquired_claim.is_some() {
@@ -2286,12 +2356,30 @@ impl AppState {
             }
         };
 
+        self.ensure_board_notes_loaded_for_project(&source_project);
+        let contract_topics: Vec<String> = self
+            .plan_board_ui
+            .board_notes
+            .iter()
+            .filter(|n| n.project_key == source_project && is_contract_or_decision_note(n))
+            .map(|n| n.topic.clone())
+            .collect();
+        let mut msg = format!("Claimed plan task #{}: {}", idx + 1, task_snapshot.text);
+        if let Some(summary) = format_contract_notes_summary(
+            &self.plan_board_ui.board_notes,
+            &source_project,
+            MAX_CLAIM_CONTRACTS_BYTES,
+        ) {
+            msg.push_str("\n\n");
+            msg.push_str(&summary);
+        }
         let ok_resp = CliControlResponse::ok_msg(
-            format!("Claimed plan task #{}: {}", idx + 1, task_snapshot.text),
+            msg,
             Some(json!({
                 "taskIndex": idx,
                 "task": task_snapshot,
                 "claim": acquired_claim,
+                "contractTopics": contract_topics,
             })),
         );
         self.mark_board_session_working_on_task(
@@ -2583,25 +2671,18 @@ impl AppState {
                     if !wake_tids.is_empty() {
                         unblocked_terminals = wake_tids.clone();
                         if let Some(events_dir) = self.terminals.events_dir().cloned() {
-                            let contract_topics: Vec<String> = self
-                                .plan_board_ui
-                                .board_notes
-                                .iter()
-                                .filter(|n| {
-                                    n.project_key == source_project
-                                        && n.kind == Some(BoardNoteKind::Contract)
-                                })
-                                .map(|n| n.topic.clone())
-                                .collect();
-                            let contracts_suffix = if contract_topics.is_empty() {
-                                String::new()
-                            } else {
-                                format!("\nContract notes on board: {}", contract_topics.join(", "))
-                            };
-                            let body = format!(
+                            self.ensure_board_notes_loaded_for_project(&source_project);
+                            let contracts_suffix = format_contract_notes_summary(
+                                &self.plan_board_ui.board_notes,
+                                &source_project,
+                                MAX_CLAIM_CONTRACTS_BYTES,
+                            )
+                            .map(|summary| format!("\n\n{summary}"))
+                            .unwrap_or_default();
+                            let body = bound_inbox_body(format!(
                                 "Task [{completed_id}] completed: {}{contracts_suffix}",
                                 task_snapshot.text
-                            );
+                            ));
                             let mut msg =
                                 SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
                             msg.hop = 0;
@@ -2820,15 +2901,38 @@ impl AppState {
         let child_tid_owned = child_tid.to_string();
         let child_title_for_msg = child_title.clone();
         let outcome_owned = outcome.to_string();
-        let build_body = move || {
-            if is_external_cli {
+        let child_tid_for_scan = child_tid_owned.clone();
+        let events_dir_for_scan = events_dir.clone();
+        let build_payload = move || {
+            let mut body = if is_external_cli {
                 "(external CLI session finished; inspect its tab for output)".to_string()
             } else if let Some(file) = child_session_file {
                 read_last_assistant_message_from_bundle(&file, HANDOFF_SUMMARY_MAX_CHARS)
                     .unwrap_or_else(|| "(completed with no recorded assistant summary)".to_string())
             } else {
                 "(completed with no recorded assistant summary)".to_string()
+            };
+            let sidecar_summary = selt_runtime::subagent_host::collect_child_sidecar_summary(
+                &events_dir_for_scan,
+                &child_tid_for_scan,
+            );
+            let touched = bound_inbox_touched_paths(&sidecar_summary.touched_paths);
+            if !touched.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&format_touched_paths_summary(
+                    "Touched files (verified)",
+                    &touched,
+                ));
             }
+            if sidecar_summary.bash_checks_passed > 0 || sidecar_summary.bash_checks_failed > 0 {
+                body.push_str(&format!(
+                    "\nShell checks observed in child: {} passed, {} failed",
+                    sidecar_summary.bash_checks_passed, sidecar_summary.bash_checks_failed
+                ));
+            } else if !is_external_cli && !touched.is_empty() {
+                body.push_str("\nShell checks observed in child: none (unverified child edits)");
+            }
+            (bound_inbox_body(body), touched)
         };
 
         if let Some(wake) = self.bg_wake.clone() {
@@ -2837,7 +2941,7 @@ impl AppState {
             let _ = std::thread::Builder::new()
                 .name("selt-handoff-notify".into())
                 .spawn(move || {
-                    let body = build_body();
+                    let (body, touched) = build_payload();
                     for (recipient_tid, remaining_siblings) in live_recipients {
                         let mut msg = SessionInboxMessage::new(
                             SessionInboxKind::HandoffCompleted,
@@ -2848,6 +2952,7 @@ impl AppState {
                         msg.from_title = Some(child_title_for_msg.clone());
                         msg.outcome = Some(outcome_owned.clone());
                         msg.remaining_siblings = remaining_siblings;
+                        msg.touched_paths = touched.clone();
                         // Only roll up child usage to the primary handoff parent, never to peer waiters.
                         if primary_tid_for_usage.as_deref() == Some(recipient_tid.as_str()) {
                             msg.usage = child_usage_totals;
@@ -2862,7 +2967,7 @@ impl AppState {
                     wake();
                 });
         } else {
-            let body = build_body();
+            let (body, touched) = build_payload();
             for (recipient_tid, remaining_siblings) in live_recipients {
                 let mut msg =
                     SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, body.clone());
@@ -2871,6 +2976,7 @@ impl AppState {
                 msg.from_title = Some(child_title_for_msg.clone());
                 msg.outcome = Some(outcome_owned.clone());
                 msg.remaining_siblings = remaining_siblings;
+                msg.touched_paths = touched.clone();
                 if primary_tid_for_usage.as_deref() == Some(recipient_tid.as_str()) {
                     msg.usage = child_usage_totals;
                 }
@@ -3035,21 +3141,25 @@ impl AppState {
                     body.push_str("Error: ");
                     body.push_str(err.trim());
                 }
-                if !res.touched.is_empty() {
+                let touched = bound_inbox_touched_paths(&res.touched);
+                if !touched.is_empty() {
                     if !body.is_empty() {
                         body.push_str("\n\n");
                     }
-                    body.push_str("Touched: ");
-                    body.push_str(&res.touched.join(", "));
+                    body.push_str(&format_touched_paths_summary("Touched", &touched));
                 }
                 if body.is_empty() {
                     body.push_str("(subagent completed with no output)");
                 }
-                let mut msg = SessionInboxMessage::new(SessionInboxKind::SubagentCompleted, body);
+                let mut msg = SessionInboxMessage::new(
+                    SessionInboxKind::SubagentCompleted,
+                    bound_inbox_body(body),
+                );
                 msg.from_session_id = Some(res.run_id.clone());
                 msg.from_title = Some(format!("subagent {}", res.run_id));
                 msg.outcome = Some(res.outcome.as_str().to_string());
                 msg.usage = res.usage;
+                msg.touched_paths = touched;
                 let _ = append_session_inbox_message(&events_dir, &parent_tid, &msg);
             };
             if self.bg_wake.is_some() {

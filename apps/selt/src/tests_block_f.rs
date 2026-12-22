@@ -5821,3 +5821,178 @@ fn delegated_timeline_dots_propagate_to_ancestors_and_survive_child_close() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn plan_claim_and_task_unblocked_include_contract_bodies_and_handoff_records_verified_summary() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("coord-contracts-data");
+    let proj_dir = temp_dir("coord-contracts-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+    state.open_project_dir(&proj_dir).unwrap();
+
+    let t_parent = state.terminals.seed_demo_tab("agent", b"lead\r\n");
+    let t_worker = state.terminals.seed_demo_tab("agent", b"worker\r\n");
+    let t_waiter = state.terminals.seed_demo_tab("agent", b"waiter\r\n");
+    for (tid, sid) in [
+        (&t_parent, "s-lead"),
+        (&t_worker, "s-worker"),
+        (&t_waiter, "s-waiter"),
+    ] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // Publish a contract note longer than 300 chars.
+    let contract_body = format!(
+        "export interface OrderDto {{ id: string; note: '{}'; }}",
+        "k".repeat(320)
+    );
+    let post = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t_parent,
+            "sourceSessionId": "s-lead",
+            "topic": "contract:OrderDto",
+            "kind": "contract",
+            "message": contract_body,
+            "broadcast": false,
+        }),
+    );
+    assert!(post.ok, "{:?}", post.error);
+
+    let add = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": t_parent,
+            "replace": true,
+            "tasks": [
+                { "id": "api", "text": "Build API", "paths": ["src/api.rs"] },
+                { "id": "ui", "text": "Build UI", "paths": ["src/ui.rs"] },
+            ],
+        }),
+    );
+    assert!(add.ok, "{:?}", add.error);
+
+    // plan_claim_next returns contract body in message and contractTopics in data.
+    let c_next = send_cmd(
+        &mut state,
+        json!({ "type": "plan_task_claim_next", "sourceTerminalId": t_worker, "sourceSessionId": "s-worker" }),
+    );
+    assert!(c_next.ok, "{:?}", c_next.error);
+    assert!(
+        c_next
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(&contract_body)
+    );
+    assert_eq!(
+        c_next.data.as_ref().unwrap()["contractTopics"],
+        json!(["contract:OrderDto"])
+    );
+
+    // Explicit plan_claim also returns contract body in message and contractTopics in data.
+    let c_explicit = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim",
+            "sourceTerminalId": t_waiter,
+            "sourceSessionId": "s-waiter",
+            "taskId": "ui",
+        }),
+    );
+    assert!(c_explicit.ok, "{:?}", c_explicit.error);
+    assert!(
+        c_explicit
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(&contract_body)
+    );
+    assert_eq!(
+        c_explicit.data.as_ref().unwrap()["contractTopics"],
+        json!(["contract:OrderDto"])
+    );
+
+    // TaskUnblocked carries the full contract body rather than topic names alone.
+    let wait = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_waiter,
+            "sourceSessionId": "s-waiter",
+            "taskIds": ["api"],
+        }),
+    );
+    assert!(wait.ok, "{:?}", wait.error);
+    let done = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_worker,
+            "taskId": "api",
+            "outcome": "done",
+        }),
+    );
+    assert!(done.ok, "{:?}", done.error);
+    let unblocked = drain_session_inbox(&events_dir, &t_waiter, "test");
+    assert_eq!(unblocked.len(), 1);
+    assert_eq!(unblocked[0].kind, SessionInboxKind::TaskUnblocked);
+    assert!(unblocked[0].body.contains(&contract_body));
+
+    // notify_handoff_parent_if_armed attaches verified touched_paths + child bash check counts.
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_worker) {
+        tab.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_parent.clone(),
+            session_id: Some("s-lead".into()),
+            notify_on_settle: true,
+        });
+    }
+    let child_sidecar = [
+        r#"{"type":"tool_end","name":"edit_file","ok":true,"path":"src/api.rs"}"#,
+        r#"{"type":"tool_end","name":"bash","ok":true}"#,
+        r#"{"type":"tool_end","name":"bash","ok":false}"#,
+    ]
+    .join("\n");
+    fs::write(events_dir.join(format!("{t_worker}.jsonl")), child_sidecar).unwrap();
+    assert!(state.notify_handoff_parent_if_armed(&t_worker, "success"));
+    let delivered = drain_session_inbox(&events_dir, &t_parent, "test");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].kind, SessionInboxKind::HandoffCompleted);
+    assert_eq!(delivered[0].touched_paths, vec!["src/api.rs"]);
+    assert!(
+        delivered[0]
+            .body
+            .contains("Touched files (verified): src/api.rs")
+    );
+    assert!(
+        delivered[0]
+            .body
+            .contains("Shell checks observed in child: 1 passed, 1 failed")
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

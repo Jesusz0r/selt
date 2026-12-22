@@ -19,6 +19,12 @@ description: Choose subagents vs interactive sessions/tabs, coordinate via Plan 
 - Skip Plan Board orchestration when `parallel_width < 2` unless explicitly requested.
 - Spawn up to `parallel_width` parallel worker tabs via `handoff(focus=false, paths=[...])`.
 
+## Contract-First Before Parallel Fan-Out
+
+1. Before launching parallel tabs (`handoff`) or editing subagents (`spawn_subagent`) that touch shared APIs, types, routes, or schemas, publish the exact shared contracts on the Plan Board with `sessions(action="board_post", kind="contract", topic="contract:<area>", message="...")` (or include exact signatures verbatim in each subagent brief).
+2. Workers must follow published contracts verbatim — never invent duplicate local types or conflicting payload shapes. `plan_claim_next`, `plan_claim`, and `TaskUnblocked` automatically attach published contracts and decisions.
+3. Contract and decision notes stay pinned ahead of general/status chatter in spawned peer briefings.
+
 ## Standard Multi-Worker Loop
 
 1. **Orchestrator seeds tasks:** Call `sessions(action="plan_add", tasks=[{ id, text, paths, depends_on, model? }], replace=...)`.
@@ -37,6 +43,12 @@ When a worker or orchestrator cannot proceed until specific Plan Board tasks fin
 2. Notify the blocking peer directly if action is needed via `sessions(action="send", terminal_id="..." | session_id="...", message="...")` (no empty acknowledgments).
 3. Conclude your turn cleanly (idle turn — never poll in a loop).
 4. Resume automatically when the host delivers the `TaskUnblocked` wakeup.
+
+## Coordinator Integration Gate
+
+- When all handed-off siblings or editing subagents complete, inspect the verified `Touched files` and child shell-check summaries before responding or closing tabs.
+- Review cross-module imports, exports, and contract shapes, and run a full integration build/typecheck/test check (exit 0) in the coordinator session.
+- If an integration check fails, send targeted fixes to the owning open tab (`sessions(action="send", ...)`) or fix directly, then re-run the integration check before closing tabs.
 
 ## Tab closure lifecycle
 

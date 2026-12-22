@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::durable_write::atomic_write_no_sync;
-use crate::subagent_wire::{BoundedRead, is_valid_terminal_id, read_bounded_file};
+use crate::subagent_wire::{
+    BoundedRead, MAX_SUBAGENT_TOUCHED, is_valid_terminal_id, read_bounded_file,
+};
 
 pub const SESSION_INBOX_VERSION: u32 = 1;
 pub const MAX_SESSION_INBOX_MSGS: usize = 64;
@@ -64,6 +66,8 @@ pub struct SessionInboxMessage {
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::usage::UsageTotals>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched_paths: Vec<String>,
 }
 
 impl SessionInboxMessage {
@@ -85,6 +89,7 @@ impl SessionInboxMessage {
             hop: 0,
             created_at,
             usage: None,
+            touched_paths: Vec::new(),
         }
     }
 }
@@ -180,6 +185,22 @@ fn validate_inbox_message(msg: &SessionInboxMessage) -> Result<(), String> {
         return Err(format!(
             "session inbox message body exceeds {MAX_SESSION_INBOX_BODY_CHARS} characters"
         ));
+    }
+    if msg.touched_paths.len() > MAX_SUBAGENT_TOUCHED {
+        return Err(format!(
+            "session inbox touched_paths exceeds {MAX_SUBAGENT_TOUCHED} entries"
+        ));
+    }
+    for path in &msg.touched_paths {
+        if path.contains('\0') {
+            return Err("session inbox touched path must not contain NUL bytes".to_string());
+        }
+        if path.trim().is_empty() {
+            return Err("session inbox touched path must not be empty".to_string());
+        }
+        if path.chars().count() > 512 {
+            return Err("session inbox touched path exceeds 512 characters".to_string());
+        }
     }
     Ok(())
 }
@@ -574,6 +595,7 @@ fn parse_inbox_section_header(line: &str) -> String {
 fn is_inbox_instruction_footer(line: &str) -> bool {
     line.starts_with("Reply with sessions(action=\"send\", ")
         || line.starts_with("Use sessions(action=\"read\", ")
+        || line.starts_with("All handed-off siblings have finished. ")
         || line.starts_with("This is an informational update; ")
         || line.starts_with("Call sessions(action=\"board_read\") to inspect published contracts")
         || line.starts_with("Use `selt sessions list` ")
@@ -705,11 +727,17 @@ pub fn format_inbox_messages_for_prompt_with_style(
                     Some(n) => format!("{n} siblings remaining"),
                     None => "standalone".to_string(),
                 };
-                let footer = match style {
-                    InboxPromptFooterStyle::NativeTool => format!(
+                let footer = match (msg.remaining_siblings, style) {
+                    (Some(0), InboxPromptFooterStyle::NativeTool) => format!(
+                        "All handed-off siblings have finished. Before responding to the user or closing tabs, review the touched files for cross-module contract/import mismatches and run a full integration build/typecheck/test check (exit 0). Use sessions(action=\"read\", session_id=\"{sid}\") to inspect output, sessions(action=\"send\", ...) to fix mismatches, or sessions(action=\"close\", terminal_id=\"{tid}\") once verified."
+                    ),
+                    (Some(0), InboxPromptFooterStyle::ExternalCli) => format!(
+                        "All handed-off siblings have finished. Before responding to the user or closing tabs, review the touched files for cross-module contract/import mismatches and run a full integration build/typecheck/test check (exit 0). Use `selt sessions list` / `selt sessions send --terminal \"{tid}\" \"...\"` to follow up, or `selt sessions close --terminal \"{tid}\"` once verified."
+                    ),
+                    (_, InboxPromptFooterStyle::NativeTool) => format!(
                         "Use sessions(action=\"read\", session_id=\"{sid}\") for the full transcript, sessions(action=\"send\", ...) to follow up, or sessions(action=\"close\", terminal_id=\"{tid}\") once verified and no longer needed."
                     ),
-                    InboxPromptFooterStyle::ExternalCli => format!(
+                    (_, InboxPromptFooterStyle::ExternalCli) => format!(
                         "Use `selt sessions list` / `selt sessions send --terminal \"{tid}\" \"...\"` (or the `selt` MCP tools) to follow up, or `selt sessions close --terminal \"{tid}\"` once verified and no longer needed."
                     ),
                 };
@@ -1308,5 +1336,90 @@ mod tests {
                 (format_inbox_card_header(&unblocked), unblocked.body),
             ]
         );
+    }
+
+    #[test]
+    fn touched_paths_round_trip_default_empty_and_validate() {
+        let mut legacy = serde_json::json!({
+            "version": SESSION_INBOX_VERSION,
+            "id": "msg-legacy",
+            "kind": "handoff_completed",
+            "body": "Done.",
+            "createdAt": 1
+        });
+        let decoded_legacy: SessionInboxMessage = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(decoded_legacy.touched_paths.is_empty());
+        let reencoded = serde_json::to_value(&decoded_legacy).unwrap();
+        assert!(reencoded.get("touchedPaths").is_none());
+
+        legacy["touchedPaths"] = serde_json::json!(["src/a.rs", "src/b.rs"]);
+        let decoded_with_paths: SessionInboxMessage = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            decoded_with_paths.touched_paths,
+            vec!["src/a.rs", "src/b.rs"]
+        );
+        assert!(validate_inbox_message(&decoded_with_paths).is_ok());
+
+        let mut bad = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "Done.");
+        bad.touched_paths = vec!["   ".to_string()];
+        assert!(validate_inbox_message(&bad).is_err());
+
+        bad.touched_paths = vec!["src/\0bad.rs".to_string()];
+        assert!(validate_inbox_message(&bad).is_err());
+
+        bad.touched_paths = vec!["a".repeat(513)];
+        assert!(validate_inbox_message(&bad).is_err());
+
+        bad.touched_paths = (0..=MAX_SUBAGENT_TOUCHED)
+            .map(|i| format!("src/f{i}.rs"))
+            .collect();
+        assert!(validate_inbox_message(&bad).is_err());
+    }
+
+    #[test]
+    fn handoff_completed_all_siblings_done_emits_integration_footer_and_parses_cleanly() {
+        let mut last = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "All wired.");
+        last.from_title = Some("Frontend".into());
+        last.from_session_id = Some("s-last".into());
+        last.from_terminal_id = Some("term-4".into());
+        last.remaining_siblings = Some(0);
+
+        let native = format_inbox_messages_for_prompt_with_style(
+            std::slice::from_ref(&last),
+            InboxPromptFooterStyle::NativeTool,
+        );
+        assert!(native.contains("All handed-off siblings have finished."));
+        assert!(native.contains("sessions(action=\"read\", session_id=\"s-last\")"));
+        assert_eq!(
+            parse_inbox_prompt_sections(&native),
+            vec![(format_inbox_card_header(&last), last.body.clone())]
+        );
+
+        let external = format_inbox_messages_for_prompt_with_style(
+            std::slice::from_ref(&last),
+            InboxPromptFooterStyle::ExternalCli,
+        );
+        assert!(external.contains("All handed-off siblings have finished."));
+        assert!(external.contains("selt sessions send --terminal \"term-4\""));
+        assert!(!external.contains("sessions(action="));
+        assert_eq!(
+            parse_inbox_prompt_sections(&external),
+            vec![(format_inbox_card_header(&last), last.body.clone())]
+        );
+
+        let mut mid = last.clone();
+        mid.remaining_siblings = Some(1);
+        let mid_prompt =
+            format_inbox_messages_for_prompt_with_style(&[mid], InboxPromptFooterStyle::NativeTool);
+        assert!(!mid_prompt.contains("All handed-off siblings have finished."));
+        assert!(mid_prompt.contains("Use sessions(action=\"read\", session_id=\"s-last\")"));
+
+        let mut standalone = last;
+        standalone.remaining_siblings = None;
+        let standalone_prompt = format_inbox_messages_for_prompt_with_style(
+            &[standalone],
+            InboxPromptFooterStyle::NativeTool,
+        );
+        assert!(!standalone_prompt.contains("All handed-off siblings have finished."));
     }
 }

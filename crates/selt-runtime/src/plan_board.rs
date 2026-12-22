@@ -1685,6 +1685,151 @@ pub fn format_board_peers_context(
     )
 }
 
+pub fn is_contract_or_decision_note(note: &BoardNote) -> bool {
+    if matches!(
+        note.kind,
+        Some(BoardNoteKind::Contract | BoardNoteKind::Decision)
+    ) {
+        return true;
+    }
+    let topic_lower = note.topic.trim().to_ascii_lowercase();
+    topic_lower.starts_with("contract:") || topic_lower.starts_with("decision:")
+}
+
+fn note_author_label(note: &BoardNote) -> &str {
+    note.author_title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            note.author_terminal_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            note.author_session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("unknown")
+}
+
+fn format_board_note_line(note: &BoardNote, max_preview_chars: usize) -> String {
+    let author = note_author_label(note);
+    let collapsed: String = note
+        .body
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let preview = if collapsed.chars().count() > max_preview_chars {
+        let mut truncated: String = collapsed.chars().take(max_preview_chars).collect();
+        truncated.push('…');
+        truncated
+    } else {
+        collapsed
+    };
+    let kind_tag = note
+        .kind
+        .map(|k| format!("[{}] ", k.as_str()))
+        .unwrap_or_default();
+    let rev_tag = if note.revision > 1 {
+        format!(" v{}", note.revision)
+    } else {
+        String::new()
+    };
+    format!(
+        "- {kind_tag}**[{}]**{rev_tag} ({author}): {preview}",
+        note.topic
+    )
+}
+
+fn truncate_utf8_with_suffix(text: &str, max_bytes: usize, suffix: &str) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= suffix.len() {
+        let mut cut = max_bytes.min(text.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return text[..cut].to_string();
+    }
+    let max_body = max_bytes.saturating_sub(suffix.len());
+    let mut cut = max_body.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let trimmed = text[..cut].trim_end();
+    format!("{trimmed}{suffix}")
+}
+
+fn is_contract_note_bucket(note: &BoardNote) -> bool {
+    note.kind == Some(BoardNoteKind::Contract)
+        || (note.kind.is_none()
+            && note
+                .topic
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("contract:"))
+}
+
+fn ordered_contract_and_decision_notes<'a>(
+    notes: &'a [BoardNote],
+    project_key: &str,
+) -> Vec<&'a BoardNote> {
+    let mut contracts = Vec::new();
+    let mut decisions = Vec::new();
+    for note in notes {
+        if note.project_key != project_key || !is_contract_or_decision_note(note) {
+            continue;
+        }
+        if is_contract_note_bucket(note) {
+            contracts.push(note);
+        } else {
+            decisions.push(note);
+        }
+    }
+    contracts.extend(decisions);
+    contracts
+}
+
+const MAX_CONTRACT_NOTE_PREVIEW_CHARS: usize = 1_200;
+
+/// Format published `Contract` and `Decision` notes for `project_key`, ordered with
+/// contracts before decisions and bounded safely to `max_bytes`.
+pub fn format_contract_notes_summary(
+    notes: &[BoardNote],
+    project_key: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let selected = ordered_contract_and_decision_notes(notes, project_key);
+    if selected.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(selected.len() + 1);
+    lines.push(
+        "Published contracts & decisions (follow verbatim; do not invent duplicate local types):"
+            .to_string(),
+    );
+    for note in selected {
+        lines.push(format_board_note_line(
+            note,
+            MAX_CONTRACT_NOTE_PREVIEW_CHARS,
+        ));
+    }
+    let joined = lines.join("\n");
+    Some(truncate_utf8_with_suffix(
+        &joined,
+        max_bytes,
+        "\n…(truncated)",
+    ))
+}
+
 pub fn format_board_peers_context_with_style(
     sessions: &[BoardSessionEntry],
     notes: &[BoardNote],
@@ -1711,15 +1856,17 @@ pub fn format_board_peers_context_with_style(
         })
         .collect();
 
-    let project_notes: Vec<&BoardNote> = notes
-        .iter()
-        .filter(|n| n.project_key == project_key)
-        .collect();
-    let recent_notes = if project_notes.len() > MAX_BRIEFING_NOTES {
-        &project_notes[project_notes.len() - MAX_BRIEFING_NOTES..]
-    } else {
-        &project_notes[..]
-    };
+    let mut selected_notes = ordered_contract_and_decision_notes(notes, project_key);
+    selected_notes.truncate(MAX_BRIEFING_NOTES);
+    let remaining_note_slots = MAX_BRIEFING_NOTES.saturating_sub(selected_notes.len());
+    if remaining_note_slots > 0 {
+        let other_notes: Vec<&BoardNote> = notes
+            .iter()
+            .filter(|n| n.project_key == project_key && !is_contract_or_decision_note(n))
+            .collect();
+        let start = other_notes.len().saturating_sub(remaining_note_slots);
+        selected_notes.extend(&other_notes[start..]);
+    }
 
     let open_tasks: Vec<&PlanTask> = tasks
         .iter()
@@ -1729,14 +1876,14 @@ pub fn format_board_peers_context_with_style(
 
     if style == PeerContextStyle::NativeTool
         && active_siblings.is_empty()
-        && recent_notes.is_empty()
+        && selected_notes.is_empty()
         && open_tasks.is_empty()
     {
         return None;
     }
 
     let mut lines = Vec::new();
-    if !(active_siblings.is_empty() && recent_notes.is_empty() && open_tasks.is_empty()) {
+    if !(active_siblings.is_empty() && selected_notes.is_empty() && open_tasks.is_empty()) {
         lines.push("### Plan Board active peers & shared contracts".to_string());
     }
 
@@ -1820,59 +1967,21 @@ pub fn format_board_peers_context_with_style(
         }
     }
 
-    if !recent_notes.is_empty() {
+    if !selected_notes.is_empty() {
         lines.push("Shared notes:".to_string());
-        for note in recent_notes {
-            let author = note
-                .author_title
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    note.author_terminal_id
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .or_else(|| {
-                    note.author_session_id
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .unwrap_or("unknown");
-            let collapsed: String = note
-                .body
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let preview = if collapsed.chars().count() > MAX_NOTE_PREVIEW_CHARS {
-                let mut truncated: String =
-                    collapsed.chars().take(MAX_NOTE_PREVIEW_CHARS).collect();
-                truncated.push('…');
-                truncated
+        for note in selected_notes {
+            let cap = if is_contract_or_decision_note(note) {
+                MAX_CONTRACT_NOTE_PREVIEW_CHARS
             } else {
-                collapsed
+                MAX_NOTE_PREVIEW_CHARS
             };
-            let kind_tag = note
-                .kind
-                .map(|k| format!("[{}] ", k.as_str()))
-                .unwrap_or_default();
-            let rev_tag = if note.revision > 1 {
-                format!(" v{}", note.revision)
-            } else {
-                String::new()
-            };
-            lines.push(format!(
-                "- {kind_tag}**[{}]**{rev_tag} ({author}): {preview}",
-                note.topic
-            ));
+            lines.push(format_board_note_line(note, cap));
         }
     }
 
     let footer = match style {
         PeerContextStyle::NativeTool => {
-            "Use sessions(action=\"board_read\"|\"board_post\") to share contracts/notes or sessions(action=\"send\") to message a sibling.".to_string()
+            "Follow published contracts verbatim; do not invent duplicate local types or conflicting shapes. Use sessions(action=\"board_read\"|\"board_post\") to share contracts/notes or sessions(action=\"send\") to message a sibling.".to_string()
         }
         PeerContextStyle::CliCommands => {
             let parent_hint = parent_terminal_id
@@ -1881,7 +1990,7 @@ pub fn format_board_peers_context_with_style(
                 .map(|ptid| format!(" Parent session: `{ptid}`."))
                 .unwrap_or_default();
             format!(
-                "Selt Plan Board & peers:{parent_hint} Run `selt board read`, `selt board post --topic <t> \"<msg>\"`, `selt sessions list`, or `selt sessions send --terminal <id> \"<msg>\"`."
+                "Selt Plan Board & peers:{parent_hint} Run `selt board read`, `selt board post --topic <t> \"<msg>\"`, `selt sessions list`, or `selt sessions send --terminal <id> \"<msg>\"`. Follow published contracts verbatim; do not invent duplicate local types."
             )
         }
     };
@@ -1897,17 +2006,8 @@ pub fn format_board_peers_context_with_style(
     let sep = "\n";
     let body = lines.join("\n");
     let budget = MAX_EXTERNAL_HANDOFF_BOARD_CONTEXT_BYTES.saturating_sub(footer.len() + sep.len());
-    if body.len() <= budget {
-        return Some(format!("{body}{sep}{footer}"));
-    }
-    let suffix = "\n…(truncated)";
-    let max_body = budget.saturating_sub(suffix.len());
-    let mut cut = max_body.min(body.len());
-    while cut > 0 && !body.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let trimmed = body[..cut].trim_end();
-    Some(format!("{trimmed}{suffix}{sep}{footer}"))
+    let bounded_body = truncate_utf8_with_suffix(&body, budget, "\n…(truncated)");
+    Some(format!("{bounded_body}{sep}{footer}"))
 }
 
 const MAX_BOARD_NOTES_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -2447,6 +2547,59 @@ mod tests {
         assert!(ctx.contains("- **[general]** (Backend worker): msg 2"));
         assert!(ctx.contains(&format!("{}…", "b".repeat(300))));
         assert!(ctx.contains("sessions(action=\"board_read\"|\"board_post\")"));
+        assert!(ctx.contains("Follow published contracts verbatim"));
+    }
+
+    #[test]
+    fn contract_and_decision_notes_are_retained_past_chatter_and_preserve_long_body() {
+        let mut notes = Vec::new();
+        let mut contract = sample_note("c1", "p1", "api-types", &"x".repeat(600), 1);
+        contract.kind = Some(BoardNoteKind::Contract);
+        notes.push(contract);
+        let mut decision = sample_note("d1", "p1", "decision:state-store", "Use Zustand", 2);
+        decision.kind = None;
+        notes.push(decision);
+        for i in 0..12 {
+            let body = if i == 11 {
+                "g".repeat(350)
+            } else {
+                format!("chatter {i}")
+            };
+            notes.push(sample_note(
+                &format!("g{i}"),
+                "p1",
+                "general",
+                &body,
+                10 + i as u64,
+            ));
+        }
+
+        let ctx = format_board_peers_context(&[], &notes, &[], "p1", None).unwrap();
+        let c_pos = ctx.find("[contract] **[api-types]**").unwrap();
+        let d_pos = ctx.find("**[decision:state-store]**").unwrap();
+        assert!(c_pos < d_pos, "contracts must precede decisions");
+        assert!(ctx.contains(&"x".repeat(600)));
+        assert!(!ctx.contains(&format!("{}…", "x".repeat(300))));
+        assert!(ctx.contains(&format!("{}…", "g".repeat(300))));
+        assert!(ctx.contains("chatter 10"));
+        assert!(!ctx.contains("chatter 0\n"));
+
+        let summary = format_contract_notes_summary(&notes, "p1", 4_096).unwrap();
+        assert!(summary.starts_with(
+            "Published contracts & decisions (follow verbatim; do not invent duplicate local types):"
+        ));
+        assert!(summary.find("api-types").unwrap() < summary.find("decision:state-store").unwrap());
+        assert!(summary.contains(&"x".repeat(600)));
+        assert!(!summary.contains("chatter"));
+
+        assert!(format_contract_notes_summary(&notes, "other-proj", 4_096).is_none());
+        assert!(format_contract_notes_summary(&notes, "p1", 0).is_none());
+
+        let mut utf8_contract = sample_note("c-utf8", "p2", "contract:i18n", &"é🚀".repeat(200), 1);
+        utf8_contract.kind = Some(BoardNoteKind::Contract);
+        let bounded = format_contract_notes_summary(&[utf8_contract], "p2", 180).unwrap();
+        assert!(bounded.len() <= 180);
+        assert!(bounded.ends_with("\n…(truncated)"));
     }
 
     #[test]

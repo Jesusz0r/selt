@@ -106,7 +106,8 @@ esac
             &proj,
             true,
             false,
-            BTreeMap::new()
+            BTreeMap::new(),
+            None
         )
         .is_err()
     );
@@ -123,6 +124,7 @@ esac
         false,
         false,
         BTreeMap::new(),
+        None,
     )
     .unwrap();
     assert!(matches!(
@@ -156,6 +158,7 @@ esac
             false,
             false,
             BTreeMap::new(),
+            None,
         )
         .unwrap();
     }
@@ -176,6 +179,7 @@ esac
         false,
         false,
         BTreeMap::new(),
+        None,
     )
     .unwrap();
     assert_eq!(host.active_count(), 5);

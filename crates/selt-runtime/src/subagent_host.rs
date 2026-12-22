@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 use selt_shared::durable_write::durable_atomic_write;
 use selt_shared::now_ms;
 use selt_shared::subagent_wire::{
-    MAX_SUBAGENT_TOUCHED, SUBAGENT_RESULT_PREFIX, SubagentClaimSet, SubagentOutcome,
-    SubagentResultFile, SubagentTaskFile, commit_subagent_admission, is_valid_run_id,
-    parse_subagent_result_frame, read_subagent_result_file, read_subagent_task_file,
-    remove_subagent_marker, scan_subagent_output, subagent_child_tid, subagent_live_file_name,
-    subagent_paths_overlap, subagent_settling_file_name, subagent_task_file_name,
-    write_subagent_claims_file, write_subagent_marker, write_subagent_result_file,
+    MAX_SUBAGENT_BRIEF_CHARS, MAX_SUBAGENT_TOUCHED, SUBAGENT_RESULT_PREFIX, SubagentClaimSet,
+    SubagentOutcome, SubagentResultFile, SubagentTaskFile, commit_subagent_admission,
+    is_valid_run_id, parse_subagent_result_frame, read_subagent_result_file,
+    read_subagent_task_file, remove_subagent_marker, scan_subagent_output, subagent_child_tid,
+    subagent_live_file_name, subagent_paths_overlap, subagent_settling_file_name,
+    subagent_task_file_name, truncate_utf8, write_subagent_claims_file, write_subagent_marker,
+    write_subagent_result_file, write_subagent_task_file,
 };
 
 pub const SUBAGENT_MAX_ATTEMPTS: usize = 3;
@@ -176,6 +177,7 @@ impl SubagentHost {
         is_worldline: bool,
         auto_approve_allowed: bool,
         extra_env: BTreeMap<String, String>,
+        board_context: Option<&str>,
     ) -> Result<(), String> {
         if !is_valid_run_id(run_id) {
             return Err("invalid run id".to_string());
@@ -202,7 +204,7 @@ impl SubagentHost {
         }
 
         let task_path = events_dir.join(&expected_name);
-        let task = match read_subagent_task_file(&task_path) {
+        let mut task = match read_subagent_task_file(&task_path) {
             Ok(t) => t,
             Err(e) => {
                 Self::reject_spawn(events_dir, parent_tid, run_id, 0, &e);
@@ -218,6 +220,30 @@ impl SubagentHost {
         if let Err(err) = verify_cwd_inside_workspace(workspace_root, Path::new(&task.cwd)) {
             Self::reject_spawn(events_dir, parent_tid, run_id, task.created_at, &err);
             return Err(err);
+        }
+
+        if let Some(ctx) = board_context.map(str::trim).filter(|s| !s.is_empty()) {
+            const MAX_INJECTED_BOARD_CTX_BYTES: usize = 3_072;
+            const MIN_INJECTED_BOARD_CTX_CHARS: usize = 128;
+            let sep = "\n\n";
+            let avail_chars = MAX_SUBAGENT_BRIEF_CHARS
+                .saturating_sub(task.brief.chars().count())
+                .saturating_sub(sep.len());
+            if avail_chars >= MIN_INJECTED_BOARD_CTX_CHARS {
+                let mut bounded = truncate_utf8(ctx, MAX_INJECTED_BOARD_CTX_BYTES);
+                if bounded.chars().count() > avail_chars {
+                    bounded = bounded.chars().take(avail_chars).collect();
+                    bounded = bounded.trim_end().to_string();
+                }
+                if !bounded.is_empty() {
+                    task.brief.push_str(sep);
+                    task.brief.push_str(&bounded);
+                    if let Err(err) = write_subagent_task_file(events_dir, &task) {
+                        Self::reject_spawn(events_dir, parent_tid, run_id, task.created_at, &err);
+                        return Err(err);
+                    }
+                }
+            }
         }
 
         let key = format!("{parent_tid}/{run_id}");
@@ -779,28 +805,45 @@ pub fn collect_child_last_usage(
     None
 }
 
-/// Extract distinct mutated paths recorded in a child subagent's sidecar JSONL.
-pub fn collect_child_touched_paths(events_dir: &Path, child_tid: &str) -> Vec<String> {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChildSidecarSummary {
+    pub touched_paths: Vec<String>,
+    pub bash_checks_passed: usize,
+    pub bash_checks_failed: usize,
+}
+
+/// Summarize distinct mutated paths and bash check outcomes recorded in a child's sidecar JSONL.
+pub fn collect_child_sidecar_summary(events_dir: &Path, child_tid: &str) -> ChildSidecarSummary {
     let path = events_dir.join(format!("{child_tid}.jsonl"));
     let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+        return ChildSidecarSummary::default();
     };
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut summary = ChildSidecarSummary::default();
     for line in raw.lines() {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue;
         };
-        if val.get("type").and_then(|v| v.as_str()) != Some("tool_end")
-            || val.get("ok").and_then(|v| v.as_bool()) != Some(true)
-        {
+        if val.get("type").and_then(|v| v.as_str()) != Some("tool_end") {
             continue;
         }
+        let ok = val.get("ok").and_then(|v| v.as_bool()) == Some(true);
         let tool = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if !matches!(
-            tool,
-            "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
-        ) {
+        if tool == "bash" {
+            if ok {
+                summary.bash_checks_passed += 1;
+            } else {
+                summary.bash_checks_failed += 1;
+            }
+            continue;
+        }
+        if !ok
+            || !matches!(
+                tool,
+                "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+            )
+            || summary.touched_paths.len() >= MAX_SUBAGENT_TOUCHED
+        {
             continue;
         }
         if let Some(p) = val
@@ -810,13 +853,15 @@ pub fn collect_child_touched_paths(events_dir: &Path, child_tid: &str) -> Vec<St
             .filter(|s| !s.is_empty())
             && seen.insert(p.to_string())
         {
-            out.push(p.to_string());
-            if out.len() >= MAX_SUBAGENT_TOUCHED {
-                break;
-            }
+            summary.touched_paths.push(p.to_string());
         }
     }
-    out
+    summary
+}
+
+/// Extract distinct mutated paths recorded in a child subagent's sidecar JSONL.
+pub fn collect_child_touched_paths(events_dir: &Path, child_tid: &str) -> Vec<String> {
+    collect_child_sidecar_summary(events_dir, child_tid).touched_paths
 }
 
 fn detect_sibling_conflicts(
@@ -1006,6 +1051,7 @@ mod tests {
             false,
             false,
             BTreeMap::new(),
+            None,
         )
         .unwrap();
 
@@ -1052,6 +1098,126 @@ mod tests {
         assert_eq!(salvaged.output_tokens, 300);
         assert_eq!(salvaged.turns, 2);
         assert_eq!(salvaged.cost_nano_usd, Some(5_500_000));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_child_sidecar_summary_tracks_touched_paths_and_bash_checks() {
+        let root =
+            std::env::temp_dir().join(format!("selt-child-sidecar-summary-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("term-child.jsonl");
+        let lines = [
+            "not valid json",
+            r#"{"type":"tool_end","name":"edit_file","ok":true,"path":"src/a.rs"}"#,
+            r#"{"type":"tool_end","name":"write_file","ok":true,"path":"src/a.rs"}"#,
+            r#"{"type":"tool_end","name":"edit","ok":false,"path":"src/fail.rs"}"#,
+            r#"{"type":"tool_end","name":"bash","ok":true}"#,
+            r#"{"type":"tool_end","name":"bash","ok":false}"#,
+            r#"{"type":"tool_end","name":"bash","ok":true}"#,
+            r#"{"type":"tool_end","name":"delete_file","ok":true,"path":"src/old.rs"}"#,
+            r#"{"type":"tool_start","name":"bash","ok":true}"#,
+        ]
+        .join("\n");
+        fs::write(&path, lines).unwrap();
+
+        let summary = collect_child_sidecar_summary(&root, "term-child");
+        assert_eq!(summary.touched_paths, vec!["src/a.rs", "src/old.rs"]);
+        assert_eq!(summary.bash_checks_passed, 2);
+        assert_eq!(summary.bash_checks_failed, 1);
+        assert_eq!(
+            collect_child_touched_paths(&root, "term-child"),
+            summary.touched_paths
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handle_spawn_appends_board_context_and_respects_brief_cap() {
+        let root =
+            std::env::temp_dir().join(format!("selt-subagent-board-ctx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let events = root.join("events");
+        let proj = root.join("proj");
+        fs::create_dir_all(&events).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        let mock_bin = root.join("mock-agent.sh");
+        fs::write(
+            &mock_bin,
+            "#!/bin/sh\necho 'SUBAGENT_RESULT {\"outcome\":\"settled\",\"result\":\"ok\"}'\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let host = SubagentHost::new(SubagentHostConfig::new(&mock_bin));
+
+        let task = SubagentTaskFile {
+            version: 1,
+            run_id: "bg-1".into(),
+            task: "do work".into(),
+            brief: "initial brief".into(),
+            resume_run_id: None,
+            provider: "openai".into(),
+            model: "gpt-5.4".into(),
+            protocol: "openai-responses".into(),
+            effort: "medium".into(),
+            paths: vec![],
+            permission_mode: "ask".into(),
+            read_only: true,
+            parent_terminal_id: "term-1".into(),
+            cwd: proj.to_string_lossy().into_owned(),
+            depth: 1,
+            user_requested: false,
+            created_at: 1,
+        };
+        let task_file = write_subagent_task_file(&events, &task).unwrap();
+        let board_ctx = format!("### Plan Board\n[contract] {}", "c".repeat(4_000));
+        host.handle_spawn(
+            &events,
+            "term-1",
+            "bg-1",
+            &task_file,
+            &proj,
+            false,
+            false,
+            BTreeMap::new(),
+            Some(&board_ctx),
+        )
+        .unwrap();
+        let _ = host.wait_for_run("term-1", "bg-1", &events, Duration::from_secs(5));
+        let updated = read_subagent_task_file(&events.join(&task_file)).unwrap();
+        assert!(updated.brief.starts_with("initial brief\n\n### Plan Board"));
+        assert!(updated.brief.len() <= "initial brief\n\n".len() + 3_072);
+
+        // When brief is already within 127 chars of MAX_SUBAGENT_BRIEF_CHARS, skip appending cleanly.
+        let near_cap = "b".repeat(MAX_SUBAGENT_BRIEF_CHARS - 100);
+        let task2 = SubagentTaskFile {
+            run_id: "bg-2".into(),
+            brief: near_cap.clone(),
+            created_at: 2,
+            ..task
+        };
+        let task_file2 = write_subagent_task_file(&events, &task2).unwrap();
+        host.handle_spawn(
+            &events,
+            "term-1",
+            "bg-2",
+            &task_file2,
+            &proj,
+            false,
+            false,
+            BTreeMap::new(),
+            Some("### Plan Board\n[contract] should not be appended"),
+        )
+        .unwrap();
+        let _ = host.wait_for_run("term-1", "bg-2", &events, Duration::from_secs(5));
+        let unchanged = read_subagent_task_file(&events.join(&task_file2)).unwrap();
+        assert_eq!(unchanged.brief, near_cap);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
