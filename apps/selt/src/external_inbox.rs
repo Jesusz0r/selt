@@ -998,8 +998,12 @@ mod tests {
             ExternalGateStatus::Blocked
         );
         state.terminals.handle_ime(&rune::Ime::Disabled);
-        assert_eq!(
+        assert!(matches!(
             state.external_inbox_gate_status(&claude_ok, now),
+            ExternalGateStatus::Wait(_)
+        ));
+        assert_eq!(
+            state.external_inbox_gate_status(&claude_ok, now + Duration::from_secs(4)),
             ExternalGateStatus::Ready
         );
 
@@ -1197,6 +1201,7 @@ mod tests {
         append_session_inbox_message(&events_dir, &ext_tid, &dm).unwrap();
         state.note_external_inbox_enqueued(&ext_tid, 1);
         assert!(state.poll_external_inbox_delivery_at(now));
+        assert!(state.poll_external_inbox_delivery_at(now + Duration::from_millis(120)));
         assert_eq!(
             state
                 .plan_board_ui
