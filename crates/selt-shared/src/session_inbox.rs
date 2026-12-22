@@ -250,6 +250,30 @@ pub fn has_unread_session_inbox(events_dir: &Path, terminal_id: &str) -> bool {
     })
 }
 
+/// Non-mutating count of unread non-symlink `.json` messages.
+/// Call on background threads only — never on the Rune UI thread.
+pub fn count_unread_session_inbox(events_dir: &Path, terminal_id: &str) -> usize {
+    let Some(dir) = session_inbox_dir(events_dir, terminal_id) else {
+        return 0;
+    };
+    if !is_non_symlink_dir(&dir) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return false;
+            };
+            is_valid_inbox_json_file(&entry.path(), name_str)
+        })
+        .count()
+}
+
 /// Non-mutating check for at least one pending unread non-symlink `.json` message.
 pub fn has_pending_session_inbox(events_dir: &Path, terminal_id: &str) -> bool {
     has_unread_session_inbox(events_dir, terminal_id)
@@ -552,6 +576,9 @@ fn is_inbox_instruction_footer(line: &str) -> bool {
         || line.starts_with("Use sessions(action=\"read\", ")
         || line.starts_with("This is an informational update; ")
         || line.starts_with("Call sessions(action=\"board_read\") to inspect published contracts")
+        || line.starts_with("Use `selt sessions list` ")
+        || line.starts_with("Reply with `selt sessions send ")
+        || line.starts_with("Use `selt board read` ")
 }
 
 /// Parse persisted [`format_inbox_messages_for_prompt`] output back into `(header, body)` pairs
@@ -644,8 +671,26 @@ pub fn is_session_inbox_prompt_text(text: &str) -> bool {
         || text.starts_with("[Task unblocked: ")
 }
 
-/// Format one or more inbox messages into a single user-role prompt string.
+/// Instruction footer style emitted by [`format_inbox_messages_for_prompt_with_style`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InboxPromptFooterStyle {
+    #[default]
+    NativeTool,
+    ExternalCli,
+}
+
+/// Format one or more inbox messages into a single user-role prompt string using
+/// native `sessions(...)` tool instructions.
 pub fn format_inbox_messages_for_prompt(msgs: &[SessionInboxMessage]) -> String {
+    format_inbox_messages_for_prompt_with_style(msgs, InboxPromptFooterStyle::NativeTool)
+}
+
+/// Format one or more inbox messages into a single user-role prompt string with
+/// the requested instruction footer style while keeping canonical headers intact.
+pub fn format_inbox_messages_for_prompt_with_style(
+    msgs: &[SessionInboxMessage],
+    style: InboxPromptFooterStyle,
+) -> String {
     let mut sections = Vec::with_capacity(msgs.len());
     for msg in msgs {
         let title = msg.from_title.as_deref().unwrap_or("untitled");
@@ -660,14 +705,30 @@ pub fn format_inbox_messages_for_prompt(msgs: &[SessionInboxMessage]) -> String 
                     Some(n) => format!("{n} siblings remaining"),
                     None => "standalone".to_string(),
                 };
+                let footer = match style {
+                    InboxPromptFooterStyle::NativeTool => format!(
+                        "Use sessions(action=\"read\", session_id=\"{sid}\") for the full transcript, sessions(action=\"send\", ...) to follow up, or sessions(action=\"close\", terminal_id=\"{tid}\") once verified and no longer needed."
+                    ),
+                    InboxPromptFooterStyle::ExternalCli => format!(
+                        "Use `selt sessions list` / `selt sessions send --terminal \"{tid}\" \"...\"` (or the `selt` MCP tools) to follow up, or `selt sessions close --terminal \"{tid}\"` once verified and no longer needed."
+                    ),
+                };
                 format!(
-                    "[Handoff completed: \"{title}\" | session={sid} | terminal={tid} | outcome={outcome} | {sibling_status}]\n{}\nUse sessions(action=\"read\", session_id=\"{sid}\") for the full transcript, sessions(action=\"send\", ...) to follow up, or sessions(action=\"close\", terminal_id=\"{tid}\") once verified and no longer needed.",
+                    "[Handoff completed: \"{title}\" | session={sid} | terminal={tid} | outcome={outcome} | {sibling_status}]\n{}\n{footer}",
                     msg.body
                 )
             }
             SessionInboxKind::SessionMessage => {
+                let footer = match style {
+                    InboxPromptFooterStyle::NativeTool => format!(
+                        "Reply with sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") only if you have new substantive information or a concrete question—do NOT send pure acknowledgments or thank-you replies."
+                    ),
+                    InboxPromptFooterStyle::ExternalCli => format!(
+                        "Reply with `selt sessions send --terminal \"{tid}\" \"...\"` (or MCP `sessions_send`) only if you have new substantive information or a concrete question—do NOT send pure acknowledgments or thank-you replies."
+                    ),
+                };
                 format!(
-                    "[Message from session \"{title}\" | session={sid} | terminal={tid}]\n{}\nReply with sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") only if you have new substantive information or a concrete question—do NOT send pure acknowledgments or thank-you replies.",
+                    "[Message from session \"{title}\" | session={sid} | terminal={tid}]\n{}\n{footer}",
                     msg.body
                 )
             }
@@ -680,15 +741,31 @@ pub fn format_inbox_messages_for_prompt(msgs: &[SessionInboxMessage]) -> String 
             SessionInboxKind::BoardNote => {
                 let topic = normalized_topic(msg).unwrap_or("general");
                 let sender = sender_label(msg);
+                let footer = match style {
+                    InboxPromptFooterStyle::NativeTool => {
+                        "This is an informational update; do NOT post an acknowledgment back. Use sessions(action=\"board_read\") to view all shared notes/contracts or sessions(action=\"board_post\", ...) only to publish new substantive updates."
+                    }
+                    InboxPromptFooterStyle::ExternalCli => {
+                        "This is an informational update; do NOT post an acknowledgment back. Use `selt board read` (or MCP `board_read`) to view all shared notes/contracts or `selt board post` (or MCP `board_post`) only to publish new substantive updates."
+                    }
+                };
                 format!(
-                    "[Plan Board note: \"{topic}\" | from=\"{sender}\" | session={sid} | terminal={tid}]\n{}\nThis is an informational update; do NOT post an acknowledgment back. Use sessions(action=\"board_read\") to view all shared notes/contracts or sessions(action=\"board_post\", ...) only to publish new substantive updates.",
+                    "[Plan Board note: \"{topic}\" | from=\"{sender}\" | session={sid} | terminal={tid}]\n{}\n{footer}",
                     msg.body
                 )
             }
             SessionInboxKind::TaskUnblocked => {
                 let topic = normalized_topic(msg).unwrap_or("plan");
+                let footer = match style {
+                    InboxPromptFooterStyle::NativeTool => {
+                        "Call sessions(action=\"board_read\") to inspect published contracts and sessions(action=\"plan_claim_next\") to claim the next ready task."
+                    }
+                    InboxPromptFooterStyle::ExternalCli => {
+                        "Use `selt board read` (or MCP `board_read`) to inspect published contracts and check ready tasks."
+                    }
+                };
                 format!(
-                    "[Task unblocked: \"{topic}\" | from=\"{title}\" | session={sid} | terminal={tid}]\n{}\nCall sessions(action=\"board_read\") to inspect published contracts and sessions(action=\"plan_claim_next\") to claim the next ready task.",
+                    "[Task unblocked: \"{topic}\" | from=\"{title}\" | session={sid} | terminal={tid}]\n{}\n{footer}",
                     msg.body
                 )
             }
@@ -1187,6 +1264,48 @@ mod tests {
             vec![
                 (format_inbox_card_header(&dm), dm.body),
                 (format_inbox_card_header(&sub), sub.body),
+            ]
+        );
+    }
+
+    #[test]
+    fn external_cli_footer_style_omits_native_tool_instructions_and_round_trips() {
+        let mut handoff = SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, "Done.");
+        handoff.from_title = Some("Worker".into());
+        handoff.from_session_id = Some("s-1".into());
+        handoff.from_terminal_id = Some("term-2".into());
+
+        let mut dm = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Ping.");
+        dm.from_title = Some("Peer".into());
+        dm.from_session_id = Some("s-2".into());
+        dm.from_terminal_id = Some("term-3".into());
+
+        let mut note = SessionInboxMessage::new(SessionInboxKind::BoardNote, "Contract v2.");
+        note.topic = Some("api".into());
+        note.from_title = Some("Lead".into());
+        note.from_terminal_id = Some("term-1".into());
+
+        let mut unblocked = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, "Ready.");
+        unblocked.topic = Some("t2".into());
+
+        let msgs = [handoff.clone(), dm.clone(), note.clone(), unblocked.clone()];
+        let prompt =
+            format_inbox_messages_for_prompt_with_style(&msgs, InboxPromptFooterStyle::ExternalCli);
+        assert!(is_session_inbox_prompt_text(&prompt));
+        assert!(!prompt.contains("sessions(action="));
+        assert!(prompt.contains("selt sessions send --terminal \"term-2\""));
+        assert!(prompt.contains("selt sessions send --terminal \"term-3\""));
+        assert!(prompt.contains("selt board read"));
+        assert!(prompt.contains("selt board post"));
+
+        let parsed = parse_inbox_prompt_sections(&prompt);
+        assert_eq!(
+            parsed,
+            vec![
+                (format_inbox_card_header(&handoff), handoff.body),
+                (format_inbox_card_header(&dm), dm.body),
+                (format_inbox_card_header(&note), note.body),
+                (format_inbox_card_header(&unblocked), unblocked.body),
             ]
         );
     }

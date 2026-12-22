@@ -81,6 +81,22 @@ struct PlanTaskSelector<'a> {
     text: Option<&'a str>,
 }
 
+pub(crate) fn tab_can_receive_inbox(tab: &selt_terminal::state::TerminalTab) -> bool {
+    if tab.exited_code.is_some() || tab.session_ending {
+        return false;
+    }
+    match &tab.kind {
+        TerminalTabKind::Agent { .. } => true,
+        TerminalTabKind::ExternalCli { id, .. } => {
+            tab.hooks_installed
+                && selt_runtime::external_cli::ExternalCli::from_id(id).is_some_and(
+                    selt_runtime::external_cli::ExternalCli::supports_idle_pty_injection,
+                )
+        }
+        TerminalTabKind::Shell { .. } => false,
+    }
+}
+
 impl AppState {
     pub(crate) fn is_terminal_busy(&self, terminal_id: &str) -> bool {
         self.terminals
@@ -193,7 +209,7 @@ impl AppState {
                 (
                     t.project_key.clone(),
                     t.title.clone(),
-                    t.exited_code.is_none() && matches!(t.kind, TerminalTabKind::Agent { .. }),
+                    tab_can_receive_inbox(t),
                     sid,
                     is_external,
                 )
@@ -287,16 +303,13 @@ impl AppState {
                     .send(CliControlResponse::err("Target session has already exited"));
                 return;
             }
-            if matches!(target.kind, TerminalTabKind::ExternalCli { .. }) {
-                let _ = pending.reply_tx.send(CliControlResponse::err(
-                    "Target terminal is an external CLI session (outbound-only; coordinate via Plan Board notes)",
-                ));
-                return;
-            }
-            if !matches!(target.kind, TerminalTabKind::Agent { .. }) {
-                let _ = pending.reply_tx.send(CliControlResponse::err(
-                    "Target terminal is not a live Selt agent session",
-                ));
+            if !tab_can_receive_inbox(target) {
+                let err = if matches!(target.kind, TerminalTabKind::ExternalCli { .. }) {
+                    "Target external CLI session does not support inbox delivery (requires Claude with hooks installed; coordinate via Plan Board notes)"
+                } else {
+                    "Target terminal is not a live Selt agent session"
+                };
+                let _ = pending.reply_tx.send(CliControlResponse::err(err));
                 return;
             }
             (target.id.clone(), target_sid, target.title.clone())
@@ -445,6 +458,7 @@ impl AppState {
         } else {
             let resp = match append_session_inbox_message(&events_dir, &target_tid, &msg) {
                 Ok(msg_id) => {
+                    self.note_external_inbox_enqueued(&target_tid, 1);
                     if let Some((src, dst, fp)) = dedupe_key {
                         while self.plan_board_ui.recent_session_sends.len()
                             >= MAX_RECENT_SESSION_SENDS
@@ -565,7 +579,14 @@ impl AppState {
             return;
         };
 
-        let (target_tid, target_sid, target_title, target_exited, target_is_agent) = {
+        let (
+            target_tid,
+            target_sid,
+            target_title,
+            target_exited,
+            target_can_receive_inbox,
+            target_is_external,
+        ) = {
             let target = &self.terminals.tabs[target_idx];
             if matches!(target.kind, TerminalTabKind::Shell { .. }) {
                 let _ = pending.reply_tx.send(CliControlResponse::err(
@@ -573,17 +594,18 @@ impl AppState {
                 ));
                 return;
             }
-            let (target_sid, target_is_agent) = match &target.kind {
-                TerminalTabKind::Agent { session_id, .. } => (session_id.clone(), true),
-                TerminalTabKind::ExternalCli { session_id, .. } => (session_id.clone(), false),
-                TerminalTabKind::Shell { .. } => (None, false),
+            let target_sid = match &target.kind {
+                TerminalTabKind::Agent { session_id, .. }
+                | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+                TerminalTabKind::Shell { .. } => None,
             };
             (
                 target.id.clone(),
                 target_sid,
                 target.title.clone(),
                 target.exited_code.is_some(),
-                target_is_agent,
+                tab_can_receive_inbox(target),
+                matches!(target.kind, TerminalTabKind::ExternalCli { .. }),
             )
         };
 
@@ -610,36 +632,47 @@ impl AppState {
                 let _ = pending.reply_tx.send(CliControlResponse::err(reason));
                 return;
             }
-            if !target_exited
-                && target_is_agent
-                && let Some(events_dir) = self.terminals.events_dir().cloned()
-            {
-                if let Some(wake) = self.bg_wake.clone() {
-                    let check_tx = self.plan_board_ui.bg_session_close_tx.clone();
-                    let target_tid_bg = target_tid.clone();
-                    let reply_tx = pending.reply_tx;
-                    let _ = std::thread::Builder::new()
-                        .name("selt-session-close-check".into())
-                        .spawn(move || {
-                            let has_pending_inbox =
-                                has_pending_session_inbox(&events_dir, &target_tid_bg);
-                            let _ = check_tx.send(BgSessionCloseCheck {
-                                target_tid: target_tid_bg,
-                                source_project,
-                                source_tid,
-                                source_sid,
-                                has_pending_inbox,
-                                reply_tx,
+            if !target_exited && target_can_receive_inbox {
+                if target_is_external {
+                    if self.external_queued_inbox_count(&target_tid) > 0
+                        || self
+                            .plan_board_ui
+                            .external_pending_submits
+                            .contains_key(&target_tid)
+                    {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                            "Target session '{target_title}' ({target_tid}) has unread inbox messages; wait for it to process them or pass force=true to close it"
+                        )));
+                        return;
+                    }
+                } else if let Some(events_dir) = self.terminals.events_dir().cloned() {
+                    if let Some(wake) = self.bg_wake.clone() {
+                        let check_tx = self.plan_board_ui.bg_session_close_tx.clone();
+                        let target_tid_bg = target_tid.clone();
+                        let reply_tx = pending.reply_tx;
+                        let _ = std::thread::Builder::new()
+                            .name("selt-session-close-check".into())
+                            .spawn(move || {
+                                let has_pending_inbox =
+                                    has_pending_session_inbox(&events_dir, &target_tid_bg);
+                                let _ = check_tx.send(BgSessionCloseCheck {
+                                    target_tid: target_tid_bg,
+                                    source_project,
+                                    source_tid,
+                                    source_sid,
+                                    has_pending_inbox,
+                                    reply_tx,
+                                });
+                                wake();
                             });
-                            wake();
-                        });
-                    return;
-                }
-                if has_pending_session_inbox(&events_dir, &target_tid) {
-                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                        "Target session '{target_title}' ({target_tid}) has unread inbox messages; wait for it to process them or pass force=true to close it"
-                    )));
-                    return;
+                        return;
+                    }
+                    if has_pending_session_inbox(&events_dir, &target_tid) {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                            "Target session '{target_title}' ({target_tid}) has unread inbox messages; wait for it to process them or pass force=true to close it"
+                        )));
+                        return;
+                    }
                 }
             }
         }
@@ -708,11 +741,7 @@ impl AppState {
             .tabs
             .iter()
             .filter(|t| {
-                if t.project_key != project_key
-                    || t.exited_code.is_some()
-                    || t.id == new_tid
-                    || !matches!(t.kind, TerminalTabKind::Agent { .. })
-                {
+                if t.project_key != project_key || t.id == new_tid || !tab_can_receive_inbox(t) {
                     return false;
                 }
                 if self
@@ -752,19 +781,11 @@ impl AppState {
         msg.from_title = Some("Selt".to_string());
         msg.hop = 0;
 
-        let deliver = move || {
-            for tid in sibling_tids {
-                let _ = append_session_inbox_message(&events_dir, &tid, &msg);
-            }
-        };
-        if self.bg_wake.is_some() {
-            self.arm_collab_grace(project_key);
-            let _ = std::thread::Builder::new()
-                .name("selt-peer-roster".into())
-                .spawn(deliver);
-        } else {
-            deliver();
-        }
+        let writes = sibling_tids
+            .into_iter()
+            .map(|tid| (tid, msg.clone()))
+            .collect();
+        self.dispatch_inbox_writes("selt-peer-roster", Some(project_key), events_dir, writes);
     }
 
     fn session_close_ownership_error(
@@ -1064,8 +1085,7 @@ impl AppState {
                     }
                     TerminalTabKind::Shell { .. } => ("shell", None, None),
                 };
-                let messageable =
-                    tab.exited_code.is_none() && matches!(tab.kind, TerminalTabKind::Agent { .. });
+                let messageable = tab_can_receive_inbox(tab);
                 let is_self = source_tid == Some(tab.id.as_str());
                 let busy = self.is_terminal_busy(&tab.id);
                 let parent_terminal_id = tab.handoff_parent.as_ref().map(|p| p.terminal_id.clone());
@@ -1209,8 +1229,7 @@ impl AppState {
                 .iter()
                 .filter(|t| {
                     if t.project_key != project_key
-                        || t.exited_code.is_some()
-                        || !matches!(t.kind, TerminalTabKind::Agent { .. })
+                        || !tab_can_receive_inbox(t)
                         || Some(t.id.as_str()) == author_terminal_id
                     {
                         return false;
@@ -1283,20 +1302,16 @@ impl AppState {
                 msg.from_session_id = stored.author_session_id.clone();
                 msg.from_title = stored.author_title.clone();
                 msg.hop = hop;
-                let targets = notified_tids.clone();
-                let deliver = move || {
-                    for tid in targets {
-                        let _ = append_session_inbox_message(&events_dir, &tid, &msg);
-                    }
-                };
-                if self.bg_wake.is_some() {
-                    self.arm_collab_grace(project_key);
-                    let _ = std::thread::Builder::new()
-                        .name("selt-board-broadcast".into())
-                        .spawn(deliver);
-                } else {
-                    deliver();
-                }
+                let writes = notified_tids
+                    .iter()
+                    .map(|tid| (tid.clone(), msg.clone()))
+                    .collect();
+                self.dispatch_inbox_writes(
+                    "selt-board-broadcast",
+                    Some(project_key),
+                    events_dir,
+                    writes,
+                );
             }
         }
         Ok((stored, notified_tids, broadcast_suppressed))
@@ -2296,9 +2311,9 @@ impl AppState {
                 ));
                 return;
             }
-            if rtab.exited_code.is_some() || !matches!(rtab.kind, TerminalTabKind::Agent { .. }) {
+            if !tab_can_receive_inbox(rtab) {
                 let _ = pending.reply_tx.send(CliControlResponse::err(
-                    "Reviewer terminal is not a live Selt agent session",
+                    "Reviewer terminal is not a live inbox-capable session",
                 ));
                 return;
             }
@@ -2391,17 +2406,12 @@ impl AppState {
                 rtitle,
                 &format!("review task #{}: {summary}", idx + 1),
             ));
-            let deliver = move || {
-                let _ = append_session_inbox_message(&events_dir, &rtid, &msg);
-            };
-            if self.bg_wake.is_some() {
-                self.arm_collab_grace(&source_project);
-                let _ = std::thread::Builder::new()
-                    .name("selt-plan-review-notify".into())
-                    .spawn(deliver);
-            } else {
-                deliver();
-            }
+            self.dispatch_inbox_writes(
+                "selt-plan-review-notify",
+                Some(&source_project),
+                events_dir,
+                vec![(rtid, msg)],
+            );
             notified_reviewer = true;
         }
 
@@ -2526,8 +2536,7 @@ impl AppState {
                             let is_live_agent = self.terminals.tabs.iter().any(|t| {
                                 t.id == entry.terminal_id
                                     && t.project_key == source_project
-                                    && t.exited_code.is_none()
-                                    && matches!(t.kind, TerminalTabKind::Agent { .. })
+                                    && tab_can_receive_inbox(t)
                             });
                             if is_live_agent {
                                 entry.status = BoardSessionStatus::Working;
@@ -2564,19 +2573,16 @@ impl AppState {
                             msg.from_terminal_id = Some(source_tid.clone());
                             msg.from_session_id = source_sid.clone();
                             msg.from_title = Some(source_title.clone());
-                            let deliver = move || {
-                                for tid in wake_tids {
-                                    let _ = append_session_inbox_message(&events_dir, &tid, &msg);
-                                }
-                            };
-                            if self.bg_wake.is_some() {
-                                self.arm_collab_grace(&source_project);
-                                let _ = std::thread::Builder::new()
-                                    .name("selt-task-unblocked".into())
-                                    .spawn(deliver);
-                            } else {
-                                deliver();
-                            }
+                            let writes = wake_tids
+                                .into_iter()
+                                .map(|tid| (tid, msg.clone()))
+                                .collect();
+                            self.dispatch_inbox_writes(
+                                "selt-task-unblocked",
+                                Some(&source_project),
+                                events_dir,
+                                writes,
+                            );
                         }
                     }
                 }
@@ -2589,9 +2595,8 @@ impl AppState {
                     && !self.is_collab_paused(&source_project)
                     && let Some(owner_tab) = self.terminals.tabs.iter().find(|t| {
                         t.id == *owner_tid
-                            && t.exited_code.is_none()
                             && t.project_key == source_project
-                            && matches!(t.kind, TerminalTabKind::Agent { .. })
+                            && tab_can_receive_inbox(t)
                     })
                     && let Some(events_dir) = self.terminals.events_dir().cloned()
                 {
@@ -2616,17 +2621,12 @@ impl AppState {
                         owner_title,
                         &format!("reopened task #{}: {feedback}", idx + 1),
                     ));
-                    let deliver = move || {
-                        let _ = append_session_inbox_message(&events_dir, &owner_tid_owned, &msg);
-                    };
-                    if self.bg_wake.is_some() {
-                        self.arm_collab_grace(&source_project);
-                        let _ = std::thread::Builder::new()
-                            .name("selt-plan-reopen-notify".into())
-                            .spawn(deliver);
-                    } else {
-                        deliver();
-                    }
+                    self.dispatch_inbox_writes(
+                        "selt-plan-reopen-notify",
+                        Some(&source_project),
+                        events_dir,
+                        vec![(owner_tid_owned, msg)],
+                    );
                     notified_owner = true;
                 }
                 self.sync_attention_and_notifications();
@@ -2678,12 +2678,21 @@ impl AppState {
         let Some(child_idx) = self.terminals.tabs.iter().position(|t| t.id == child_tid) else {
             return false;
         };
-        if outcome != "closed"
-            && self.terminals.tabs[child_idx].exited_code.is_none()
-            && let Some(events_dir) = self.terminals.events_dir()
-            && has_pending_session_inbox(events_dir, child_tid)
-        {
-            return false;
+        if outcome != "closed" && self.terminals.tabs[child_idx].exited_code.is_none() {
+            let is_external_child = matches!(
+                self.terminals.tabs[child_idx].kind,
+                TerminalTabKind::ExternalCli { .. }
+            );
+            let has_pending = if is_external_child {
+                self.external_tab_has_deliverable_inbox(child_tid)
+            } else {
+                self.terminals
+                    .events_dir()
+                    .is_some_and(|events_dir| has_pending_session_inbox(events_dir, child_tid))
+            };
+            if has_pending {
+                return false;
+            }
         }
         let mut raw_recipients: Vec<(String, bool)> = Vec::new();
         let mut primary_tid: Option<String> = None;
@@ -2747,11 +2756,10 @@ impl AppState {
         let live_recipients: Vec<(String, Option<usize>)> = raw_recipients
             .into_iter()
             .filter(|(rtid, _)| {
-                self.terminals.tabs.iter().any(|t| {
-                    t.id == *rtid
-                        && t.exited_code.is_none()
-                        && matches!(t.kind, TerminalTabKind::Agent { .. })
-                })
+                self.terminals
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == *rtid && tab_can_receive_inbox(t))
             })
             .map(|(rtid, is_primary)| {
                 let remaining =
@@ -2776,15 +2784,49 @@ impl AppState {
         let child_tid_owned = child_tid.to_string();
         let child_title_for_msg = child_title.clone();
         let outcome_owned = outcome.to_string();
-        let deliver = move || {
-            let body = if is_external_cli {
+        let build_body = move || {
+            if is_external_cli {
                 "(external CLI session finished; inspect its tab for output)".to_string()
             } else if let Some(file) = child_session_file {
                 read_last_assistant_message_from_bundle(&file, HANDOFF_SUMMARY_MAX_CHARS)
                     .unwrap_or_else(|| "(completed with no recorded assistant summary)".to_string())
             } else {
                 "(completed with no recorded assistant summary)".to_string()
-            };
+            }
+        };
+
+        if let Some(wake) = self.bg_wake.clone() {
+            self.arm_collab_grace(&child_proj_key);
+            let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("selt-handoff-notify".into())
+                .spawn(move || {
+                    let body = build_body();
+                    for (recipient_tid, remaining_siblings) in live_recipients {
+                        let mut msg = SessionInboxMessage::new(
+                            SessionInboxKind::HandoffCompleted,
+                            body.clone(),
+                        );
+                        msg.from_session_id = child_sid.clone();
+                        msg.from_terminal_id = Some(child_tid_owned.clone());
+                        msg.from_title = Some(child_title_for_msg.clone());
+                        msg.outcome = Some(outcome_owned.clone());
+                        msg.remaining_siblings = remaining_siblings;
+                        // Only roll up child usage to the primary handoff parent, never to peer waiters.
+                        if primary_tid_for_usage.as_deref() == Some(recipient_tid.as_str()) {
+                            msg.usage = child_usage_totals;
+                        }
+                        if append_session_inbox_message(&events_dir, &recipient_tid, &msg).is_ok() {
+                            let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
+                                terminal_id: recipient_tid,
+                                added: 1,
+                            });
+                        }
+                    }
+                    wake();
+                });
+        } else {
+            let body = build_body();
             for (recipient_tid, remaining_siblings) in live_recipients {
                 let mut msg =
                     SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, body.clone());
@@ -2793,21 +2835,13 @@ impl AppState {
                 msg.from_title = Some(child_title_for_msg.clone());
                 msg.outcome = Some(outcome_owned.clone());
                 msg.remaining_siblings = remaining_siblings;
-                // Only roll up child usage to the primary handoff parent, never to peer waiters.
                 if primary_tid_for_usage.as_deref() == Some(recipient_tid.as_str()) {
                     msg.usage = child_usage_totals;
                 }
-                let _ = append_session_inbox_message(&events_dir, &recipient_tid, &msg);
+                if append_session_inbox_message(&events_dir, &recipient_tid, &msg).is_ok() {
+                    self.note_external_inbox_enqueued(&recipient_tid, 1);
+                }
             }
-        };
-
-        if self.bg_wake.is_some() {
-            self.arm_collab_grace(&child_proj_key);
-            let _ = std::thread::Builder::new()
-                .name("selt-handoff-notify".into())
-                .spawn(deliver);
-        } else {
-            deliver();
         }
         true
     }

@@ -206,6 +206,12 @@ pub struct TerminalTab {
     pub agent_selection_active: bool,
     pub handoff_parent: Option<TerminalHandoffParent>,
     pub settle_waiters: Vec<TerminalHandoffParent>,
+    pub hooks_installed: bool,
+    pub suppress_initial_idle: bool,
+    pub session_ending: bool,
+    pub last_user_input_at: Option<Instant>,
+    pub user_input_dirty: bool,
+    pub last_injected_at: Option<Instant>,
 }
 
 impl TerminalTab {
@@ -451,6 +457,12 @@ impl TerminalManager {
             agent_selection_active: false,
             handoff_parent: None,
             settle_waiters: Vec::new(),
+            hooks_installed: false,
+            suppress_initial_idle: false,
+            session_ending: false,
+            last_user_input_at: None,
+            user_input_dirty: false,
+            last_injected_at: None,
         });
         self.active = Some(self.tabs.len() - 1);
         Ok(id)
@@ -746,6 +758,12 @@ impl TerminalManager {
             agent_selection_active: false,
             handoff_parent: None,
             settle_waiters: Vec::new(),
+            hooks_installed: false,
+            suppress_initial_idle: false,
+            session_ending: false,
+            last_user_input_at: None,
+            user_input_dirty: false,
+            last_injected_at: None,
         });
         self.active = Some(self.tabs.len() - 1);
         id

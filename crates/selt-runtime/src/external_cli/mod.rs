@@ -66,4 +66,10 @@ impl ExternalCli {
             _ => None,
         }
     }
+
+    /// Returns `true` for external CLIs with verified hook coverage for
+    /// idle-gated Phase 3 PTY inbox delivery.
+    pub fn supports_idle_pty_injection(self) -> bool {
+        matches!(self, Self::Claude)
+    }
 }

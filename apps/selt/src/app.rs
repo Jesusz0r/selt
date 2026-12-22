@@ -209,6 +209,7 @@ pub(crate) struct AppState {
     pub(crate) toast_seq: u64,
     pub(crate) toast_wake_armed: bool,
     pub(crate) collab_grace_wake_armed: bool,
+    pub(crate) external_inbox_wake_armed: bool,
     pub(crate) seen_attention_keys: HashSet<String>,
     pub(crate) previously_working_terminals: HashSet<String>,
     pub(crate) os_notify_cooldowns: HashMap<String, Instant>,
@@ -368,6 +369,7 @@ impl AppState {
             toast_seq: 0,
             toast_wake_armed: false,
             collab_grace_wake_armed: false,
+            external_inbox_wake_armed: false,
             seen_attention_keys: HashSet::new(),
             previously_working_terminals: HashSet::new(),
             os_notify_cooldowns: HashMap::new(),
@@ -1326,6 +1328,7 @@ impl AppState {
             changed = true;
         }
         changed |= self.poll_block_f_workflows();
+        changed |= self.poll_external_inbox_delivery();
         changed |= self.poll_app_update();
         changed |= self.flush_pending_drafts(false);
         changed |= self.step_timeline_replay();

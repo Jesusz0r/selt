@@ -160,14 +160,14 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "sessions_send",
-                "description": "Send a message to a live Selt agent session in the current project. External CLI tabs are currently outbound-only and notify_on_done is ignored for external callers until Phase 3.",
+                "description": "Send a message to a live Selt agent or hook-backed external CLI session (e.g. Claude) in the current project.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "terminal_id": { "type": "string", "description": "Target terminal ID (mutually exclusive with session_id)." },
                         "session_id": { "type": "string", "description": "Target session ID (mutually exclusive with terminal_id)." },
                         "message": { "type": "string", "description": "Message body to send." },
-                        "notify_on_done": { "type": "boolean", "description": "Ask to be notified when the target settles (native Selt agent callers only until Phase 3)." }
+                        "notify_on_done": { "type": "boolean", "description": "Ask to be notified when the target settles (requires an inbox-capable caller)." }
                     },
                     "required": ["message"],
                     "additionalProperties": false

@@ -1738,7 +1738,7 @@ mod tests {
             Some("Source terminal not found")
         );
 
-        // Targeting an external CLI by targetSessionId returns the accurate outbound-only error.
+        // Targeting an external CLI without hooks installed returns the accurate error.
         let (tx, rx) = mpsc::channel();
         state.handle_cli_command(PendingCliCommand {
             command: json!({
@@ -1752,7 +1752,7 @@ mod tests {
         assert_eq!(
             rx.recv().unwrap().error.as_deref(),
             Some(
-                "Target terminal is an external CLI session (outbound-only; coordinate via Plan Board notes)"
+                "Target external CLI session does not support inbox delivery (requires Claude with hooks installed; coordinate via Plan Board notes)"
             )
         );
 

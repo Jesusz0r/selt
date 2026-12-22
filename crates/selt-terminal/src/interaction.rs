@@ -18,6 +18,30 @@ use crate::state::{
 const WHEEL_IDLE_RESET_MS: u128 = 150;
 const AUTOSCROLL_INTERVAL_MS: u128 = 45;
 
+fn record_user_key_bytes(tab: &mut crate::state::TerminalTab, bytes: &[u8]) {
+    if bytes == b"\x1b[5~" || bytes == b"\x1b[6~" {
+        return;
+    }
+    tab.last_user_input_at = Some(Instant::now());
+    if bytes == b"\r" || bytes == b"\n" || bytes == b"\x03" || bytes == b"\x15" {
+        tab.user_input_dirty = false;
+        return;
+    }
+    let is_editing_esc = matches!(
+        bytes,
+        b"\x1b[3~" | b"\x1b\x7f" | b"\x1bd" | b"\x1b\r" | b"\x1b[13;2u"
+    );
+    let is_printable_or_editing = !bytes.is_empty()
+        && ((!bytes.starts_with(b"\x1b")
+            && bytes
+                .iter()
+                .any(|&b| b >= 0x20 || matches!(b, 0x08 | 0x0b | 0x17)))
+            || is_editing_esc);
+    if is_printable_or_editing {
+        tab.user_input_dirty = true;
+    }
+}
+
 impl TerminalManager {
     pub fn has_active_ime_session(&self) -> bool {
         self.ime_preedit.is_some() || self.ime_pending_commit
@@ -51,6 +75,7 @@ impl TerminalManager {
                     if bytes != b"\x1b[5~" && bytes != b"\x1b[6~" {
                         tab.agent_selection_active = false;
                     }
+                    record_user_key_bytes(tab, &bytes);
                     tab.emulator.scroll_to_bottom();
                     self.refresh_find();
                     true
@@ -70,6 +95,9 @@ impl TerminalManager {
                 } else {
                     self.ime_preedit = Some(text.clone());
                     self.ime_pending_commit = false;
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.last_user_input_at = Some(Instant::now());
+                    }
                 }
                 true
             }
@@ -85,6 +113,8 @@ impl TerminalManager {
                 {
                     tab.emulator.clear_selection();
                     tab.agent_selection_active = false;
+                    tab.last_user_input_at = Some(Instant::now());
+                    tab.user_input_dirty = true;
                     tab.emulator.scroll_to_bottom();
                 }
                 true
@@ -619,17 +649,59 @@ impl TerminalManager {
             .mode_flags()
             .contains(TermMode::BRACKETED_PASTE);
         let bytes = encode_paste(text, bracketed);
-        if let Some(pty) = tab.pty.as_mut() {
-            let _ = pty.write_bytes(&bytes);
+        if let Some(pty) = tab.pty.as_mut()
+            && pty.write_bytes(&bytes).is_ok()
+        {
+            if !text.is_empty() {
+                tab.last_user_input_at = Some(Instant::now());
+                tab.user_input_dirty = true;
+            }
             tab.emulator.scroll_to_bottom();
         }
+    }
+
+    /// Programmatically paste text into a specific tab (including background tabs)
+    /// without mutating user-typing collision-guard state.
+    pub fn send_paste_to_tab(&mut self, terminal_id: &str, text: &str) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == terminal_id) else {
+            return false;
+        };
+        if tab.exited_code.is_some() {
+            return false;
+        }
+        let bracketed = tab
+            .emulator
+            .mode_flags()
+            .contains(TermMode::BRACKETED_PASTE);
+        let bytes = encode_paste(text, bracketed);
+        let Some(pty) = tab.pty.as_mut() else {
+            return false;
+        };
+        pty.write_bytes(&bytes).is_ok()
+    }
+
+    /// Programmatically write raw bytes to a specific tab (including background tabs)
+    /// without mutating user-typing collision-guard state.
+    pub fn write_bytes_to_tab(&mut self, terminal_id: &str, bytes: &[u8]) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == terminal_id) else {
+            return false;
+        };
+        if tab.exited_code.is_some() {
+            return false;
+        }
+        let Some(pty) = tab.pty.as_mut() else {
+            return false;
+        };
+        pty.write_bytes(bytes).is_ok()
     }
 
     pub fn send_interrupt(&mut self) {
         if let Some(tab) = self.active_tab_mut()
             && let Some(pty) = tab.pty.as_mut()
+            && pty.send_interrupt().is_ok()
         {
-            let _ = pty.send_interrupt();
+            tab.last_user_input_at = Some(Instant::now());
+            tab.user_input_dirty = false;
         }
     }
 
@@ -812,5 +884,133 @@ mod tests {
             mgr.poll(),
             "poll() must return changed=true when capped find refreshes after scroll"
         );
+    }
+
+    #[test]
+    fn record_user_key_bytes_tracks_dirty_drafts_and_ignores_scroll_keys() {
+        let mut mgr = TerminalManager::new(None);
+        mgr.seed_demo_tab("claude", b"ready\r\n");
+        let tab = mgr.active_tab_mut().unwrap();
+
+        record_user_key_bytes(tab, b"\x1b[5~");
+        record_user_key_bytes(tab, b"\x1b[6~");
+        assert!(tab.last_user_input_at.is_none());
+        assert!(!tab.user_input_dirty);
+
+        record_user_key_bytes(tab, b"a");
+        assert!(tab.last_user_input_at.is_some());
+        assert!(tab.user_input_dirty);
+
+        let before_arrow = tab.last_user_input_at.unwrap();
+        record_user_key_bytes(tab, b"\x1b[D");
+        assert!(tab.last_user_input_at.unwrap() >= before_arrow);
+        assert!(tab.user_input_dirty);
+
+        record_user_key_bytes(tab, b"\r");
+        assert!(!tab.user_input_dirty);
+
+        record_user_key_bytes(tab, b"\x1b[13;2u");
+        assert!(tab.user_input_dirty);
+        record_user_key_bytes(tab, b"\x15");
+        assert!(!tab.user_input_dirty);
+
+        record_user_key_bytes(tab, b"\x7f");
+        assert!(tab.user_input_dirty);
+        record_user_key_bytes(tab, b"\x03");
+        assert!(!tab.user_input_dirty);
+
+        record_user_key_bytes(tab, b"\x1b[3~");
+        assert!(tab.user_input_dirty);
+        record_user_key_bytes(tab, b"\n");
+        assert!(!tab.user_input_dirty);
+
+        // Ctrl+L updates quiet-grace timestamp without falsely marking a draft dirty.
+        record_user_key_bytes(tab, b"\x0c");
+        assert!(tab.last_user_input_at.is_some());
+        assert!(!tab.user_input_dirty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_paste_to_tab_and_write_bytes_to_tab_target_background_tab() {
+        let out0 = std::env::temp_dir().join(format!("selt-bg-paste-0-{}.bin", std::process::id()));
+        let out1 = std::env::temp_dir().join(format!("selt-bg-paste-1-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&out0);
+        let _ = std::fs::remove_file(&out1);
+
+        let mut mgr = TerminalManager::new(None);
+        let script0 = format!(
+            "stty raw -echo; printf 'READY0\\n'; exec cat > '{}'",
+            out0.display()
+        );
+        let script1 = format!(
+            "stty raw -echo; printf 'READY1\\n'; exec cat > '{}'",
+            out1.display()
+        );
+        let t0 = mgr
+            .spawn_command_with_env(
+                "bg".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), script0],
+                std::env::temp_dir(),
+                Vec::new(),
+            )
+            .unwrap();
+        let _t1 = mgr
+            .spawn_command_with_env(
+                "fg".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), script1],
+                std::env::temp_dir(),
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(mgr.active, Some(1));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            mgr.poll();
+            let r0 = !mgr.tabs[0]
+                .emulator
+                .search_visible_and_scrollback("READY0")
+                .is_empty();
+            let r1 = !mgr.tabs[1]
+                .emulator
+                .search_visible_and_scrollback("READY1")
+                .is_empty();
+            if r0 && r1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        mgr.tabs[0].emulator.feed_bytes(b"\x1b[?2004h");
+        assert!(mgr.send_paste_to_tab(&t0, "hello\nworld"));
+        assert!(mgr.write_bytes_to_tab(&t0, b"\r"));
+        assert!(!mgr.tabs[0].user_input_dirty);
+        assert!(mgr.tabs[0].last_user_input_at.is_none());
+        assert!(!mgr.tabs[1].user_input_dirty);
+        assert!(mgr.tabs[1].last_user_input_at.is_none());
+
+        let expected = b"\x1b[200~hello\nworld\x1b[201~\r";
+        let wait_deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut got0 = Vec::new();
+        while Instant::now() < wait_deadline {
+            got0 = std::fs::read(&out0).unwrap_or_default();
+            if got0.len() >= expected.len() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let got1 = std::fs::read(&out1).unwrap_or_default();
+
+        // Terminate child cat processes cleanly via closing tabs.
+        mgr.close_tab(1);
+        mgr.close_tab(0);
+        let _ = std::fs::remove_file(&out0);
+        let _ = std::fs::remove_file(&out1);
+
+        assert_eq!(got0, expected);
+        assert!(got1.is_empty());
     }
 }

@@ -12,8 +12,11 @@ use super::ExternalCli;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookFact {
+    ExternalReady,
     ExternalTurn,
     ExternalStop,
+    ExternalStopFailure,
+    ExternalSessionEnd,
     ExternalPermission { request_id: String },
     ExternalPermissionClear { request_id: String },
     ExternalTool { target: String },
@@ -331,15 +334,23 @@ fn tool_end_facts(cli: ExternalCli, map: &Map<String, Value>, force_error: bool)
     facts
 }
 
+/// Returns `true` when an external CLI hook payload represents `UserPromptSubmit`.
+pub fn is_user_prompt_submit(payload: &Value) -> bool {
+    payload
+        .as_object()
+        .and_then(event_name)
+        .is_some_and(|name| name == "UserPromptSubmit")
+}
+
 /// Derive canonical observational `HookFact`s from one external CLI hook payload.
 pub fn hook_facts(cli: ExternalCli, payload: &Value) -> Vec<HookFact> {
     let Some(map) = payload.as_object() else {
         return Vec::new();
     };
     match event_name(map) {
-        Some("UserPromptSubmit" | "SessionStart" | "SubagentStart" | "PostInvocation") | None => {
-            Vec::new()
-        }
+        Some("UserPromptSubmit") => vec![HookFact::ExternalTurn],
+        Some("SessionStart") => vec![HookFact::ExternalReady],
+        Some("SubagentStart" | "PostInvocation") | None => Vec::new(),
         Some("PreInvocation") => {
             if cli == ExternalCli::Gemini {
                 vec![HookFact::ExternalTurn]
@@ -375,7 +386,9 @@ pub fn hook_facts(cli: ExternalCli, payload: &Value) -> Vec<HookFact> {
         }
         Some("PostToolUse") => tool_end_facts(cli, map, false),
         Some("PostToolUseFailure") => tool_end_facts(cli, map, true),
-        Some("Stop" | "StopFailure" | "SessionEnd") => vec![HookFact::ExternalStop],
+        Some("Stop") => vec![HookFact::ExternalStop],
+        Some("StopFailure") => vec![HookFact::ExternalStopFailure],
+        Some("SessionEnd") => vec![HookFact::ExternalSessionEnd],
         Some("SubagentStop") => vec![HookFact::ExternalSubagentStop],
         Some(_) => Vec::new(),
     }
@@ -390,6 +403,7 @@ pub fn hook_facts_to_sidecar_events(
     let mut events = Vec::with_capacity(facts.len());
     for fact in facts {
         let kind = match fact {
+            HookFact::ExternalReady => SidecarEventKind::SessionReady { session_id: None },
             HookFact::ExternalTurn => SidecarEventKind::AgentStart { run_id: None },
             HookFact::ExternalTool { target } => SidecarEventKind::ToolStart {
                 name: target.clone(),
@@ -412,10 +426,14 @@ pub fn hook_facts_to_sidecar_events(
                 }
             }
             HookFact::ExternalStop => SidecarEventKind::AgentSettled {
-                outcome: Some("external_stop".to_string()),
+                outcome: Some("success".to_string()),
                 critical_class: None,
             },
-            HookFact::ExternalSubagentStop => continue,
+            HookFact::ExternalStopFailure => SidecarEventKind::AgentSettled {
+                outcome: Some("failure".to_string()),
+                critical_class: None,
+            },
+            HookFact::ExternalSessionEnd | HookFact::ExternalSubagentStop => continue,
         };
         events.push(SidecarEvent {
             terminal_id: terminal_id.to_string(),
@@ -543,5 +561,80 @@ mod tests {
         )
         .unwrap();
         assert!(!is_external_file_mutating_tool_success(&pre_edit));
+    }
+
+    #[test]
+    fn splits_lifecycle_hooks_and_gates_phase3_opt_in_to_claude() {
+        assert!(ExternalCli::Claude.supports_idle_pty_injection());
+        assert!(!ExternalCli::Codex.supports_idle_pty_injection());
+        assert!(!ExternalCli::Grok.supports_idle_pty_injection());
+        assert!(!ExternalCli::Gemini.supports_idle_pty_injection());
+        assert!(!ExternalCli::Muse.supports_idle_pty_injection());
+
+        let prompt_submit = parse_hook_payload(
+            Some(r#"{"hook_event_name":"UserPromptSubmit"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(is_user_prompt_submit(&prompt_submit));
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &prompt_submit),
+            vec![HookFact::ExternalTurn]
+        );
+        assert_eq!(
+            hook_facts_to_sidecar_events("term-1", 1, &[HookFact::ExternalTurn])[0].kind,
+            SidecarEventKind::AgentStart { run_id: None }
+        );
+
+        let session_start =
+            parse_hook_payload(Some(r#"{"hook_event_name":"SessionStart"}"#), None, None).unwrap();
+        assert!(!is_user_prompt_submit(&session_start));
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &session_start),
+            vec![HookFact::ExternalReady]
+        );
+        assert_eq!(
+            hook_facts_to_sidecar_events("term-1", 1, &[HookFact::ExternalReady])[0].kind,
+            SidecarEventKind::SessionReady { session_id: None }
+        );
+
+        let stop_ok =
+            parse_hook_payload(Some(r#"{"hook_event_name":"Stop"}"#), None, None).unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &stop_ok),
+            vec![HookFact::ExternalStop]
+        );
+        assert_eq!(
+            hook_facts_to_sidecar_events("term-1", 1, &[HookFact::ExternalStop])[0].kind,
+            SidecarEventKind::AgentSettled {
+                outcome: Some("success".to_string()),
+                critical_class: None,
+            }
+        );
+
+        let stop_fail =
+            parse_hook_payload(Some(r#"{"hook_event_name":"StopFailure"}"#), None, None).unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &stop_fail),
+            vec![HookFact::ExternalStopFailure]
+        );
+        assert_eq!(
+            hook_facts_to_sidecar_events("term-1", 1, &[HookFact::ExternalStopFailure])[0].kind,
+            SidecarEventKind::AgentSettled {
+                outcome: Some("failure".to_string()),
+                critical_class: None,
+            }
+        );
+
+        let session_end =
+            parse_hook_payload(Some(r#"{"hook_event_name":"SessionEnd"}"#), None, None).unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &session_end),
+            vec![HookFact::ExternalSessionEnd]
+        );
+        assert!(
+            hook_facts_to_sidecar_events("term-1", 1, &[HookFact::ExternalSessionEnd]).is_empty()
+        );
     }
 }

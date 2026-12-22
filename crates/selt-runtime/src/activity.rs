@@ -2,6 +2,7 @@
 //! events and explicit process exits — never inferred from raw PTY bytes.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use selt_shared::permissions::AgentPermissionMode;
 
@@ -22,6 +23,7 @@ pub enum ActivityStatus {
 pub struct TerminalActivity {
     pub terminal_id: String,
     pub status: ActivityStatus,
+    pub idle_since: Option<Instant>,
     pub active_tool: Option<String>,
     pub blocked_reason: Option<String>,
     pub last_failure: Option<String>,
@@ -40,6 +42,7 @@ impl TerminalActivity {
         Self {
             terminal_id: terminal_id.to_string(),
             status: ActivityStatus::Unknown,
+            idle_since: None,
             active_tool: None,
             blocked_reason: None,
             last_failure: None,
@@ -87,6 +90,36 @@ impl ActivityReducer {
         }
     }
 
+    pub fn mark_working_optimistic(&mut self, terminal_id: &str) {
+        let entry = self
+            .by_terminal
+            .entry(terminal_id.to_string())
+            .or_insert_with(|| TerminalActivity::new(terminal_id));
+        entry.status = ActivityStatus::Working;
+        entry.run_active = true;
+        entry.idle_since = None;
+        entry.blocked_reason = None;
+    }
+
+    pub fn mark_exiting(&mut self, terminal_id: &str) {
+        let entry = self
+            .by_terminal
+            .entry(terminal_id.to_string())
+            .or_insert_with(|| TerminalActivity::new(terminal_id));
+        entry.status = ActivityStatus::Unknown;
+        entry.run_active = false;
+        entry.active_tool = None;
+        entry.pending_intervention_id = None;
+        entry.blocked_reason = None;
+        entry.idle_since = None;
+    }
+
+    pub fn set_idle_since(&mut self, terminal_id: &str, when: Option<Instant>) {
+        if let Some(entry) = self.by_terminal.get_mut(terminal_id) {
+            entry.idle_since = when;
+        }
+    }
+
     pub fn apply_sidecar_event(&mut self, event: &SidecarEvent) {
         let entry = self
             .by_terminal
@@ -97,6 +130,7 @@ impl ActivityReducer {
             SidecarEventKind::AgentStart { run_id } => {
                 let fresh_run = !entry.run_active || run_id.is_some();
                 entry.status = ActivityStatus::Working;
+                entry.idle_since = None;
                 entry.run_active = true;
                 entry.blocked_reason = None;
                 entry.last_failure = None;
@@ -106,6 +140,7 @@ impl ActivityReducer {
             }
             SidecarEventKind::ToolStart { name, .. } => {
                 entry.status = ActivityStatus::Working;
+                entry.idle_since = None;
                 entry.active_tool = Some(name.clone());
             }
             SidecarEventKind::ToolEnd { ok: true, .. } => {
@@ -119,16 +154,19 @@ impl ActivityReducer {
                 entry.consecutive_tool_failures += 1;
                 if entry.consecutive_tool_failures >= REPEATED_TOOL_FAILURE_THRESHOLD {
                     entry.status = ActivityStatus::Blocked;
+                    entry.idle_since = None;
                     entry.blocked_reason = Some(format!("Repeated failures in {name}"));
                 }
             }
             SidecarEventKind::AdmissionWait { reason }
             | SidecarEventKind::PermissionRequest { reason } => {
                 entry.status = ActivityStatus::Blocked;
+                entry.idle_since = None;
                 entry.blocked_reason = Some(reason.clone());
             }
             SidecarEventKind::InterventionRequested { request_id, reason } => {
                 entry.status = ActivityStatus::Blocked;
+                entry.idle_since = None;
                 entry.blocked_reason = Some(reason.clone());
                 entry.pending_intervention_id = Some(request_id.clone());
             }
@@ -140,11 +178,15 @@ impl ActivityReducer {
                 if matches || request_id.is_empty() {
                     entry.pending_intervention_id = None;
                     entry.blocked_reason = None;
-                    entry.status = if entry.run_active {
-                        ActivityStatus::Working
+                    if entry.run_active {
+                        entry.status = ActivityStatus::Working;
+                        entry.idle_since = None;
                     } else {
-                        ActivityStatus::Idle
-                    };
+                        entry.status = ActivityStatus::Idle;
+                        if entry.idle_since.is_none() {
+                            entry.idle_since = Some(Instant::now());
+                        }
+                    }
                 }
             }
             SidecarEventKind::AgentSettled {
@@ -152,6 +194,7 @@ impl ActivityReducer {
                 critical_class,
             } => {
                 entry.status = ActivityStatus::Idle;
+                entry.idle_since = Some(Instant::now());
                 entry.run_active = false;
                 entry.active_tool = None;
                 entry.blocked_reason = None;
@@ -174,6 +217,7 @@ impl ActivityReducer {
             }
             SidecarEventKind::SessionReady { .. } => {
                 entry.status = ActivityStatus::Idle;
+                entry.idle_since = Some(Instant::now());
                 entry.run_active = false;
                 entry.active_tool = None;
                 entry.blocked_reason = None;
@@ -218,6 +262,7 @@ impl ActivityReducer {
         let Some(entry) = self.by_terminal.get_mut(terminal_id) else {
             return;
         };
+        entry.idle_since = None;
         if entry.run_active {
             entry.run_active = false;
             entry.active_tool = None;
@@ -435,5 +480,71 @@ mod tests {
             Some("Process exited during active tool")
         );
         assert_eq!(r.working_count(), 0);
+    }
+
+    #[test]
+    fn tracks_idle_since_across_ready_working_blocked_settled_and_exit() {
+        let mut r = ActivityReducer::new();
+        r.ensure_terminal("term-1");
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_none());
+
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::SessionReady { session_id: None },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Idle);
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_some());
+
+        r.apply_sidecar_event(&ev("term-1", SidecarEventKind::AgentStart { run_id: None }));
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_none());
+
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::AgentSettled {
+                outcome: Some("success".into()),
+                critical_class: None,
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Idle);
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_some());
+
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::PermissionRequest {
+                reason: "approve".into(),
+            },
+        ));
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_none());
+
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::SessionReady { session_id: None },
+        ));
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_some());
+        r.mark_working_optimistic("term-1");
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Working);
+        assert!(r.activity_for("term-1").unwrap().run_active);
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_none());
+
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::AgentSettled {
+                outcome: Some("success".into()),
+                critical_class: None,
+            },
+        ));
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_some());
+        r.mark_exiting("term-1");
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Unknown);
+        assert!(!r.activity_for("term-1").unwrap().run_active);
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_none());
+
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::SessionReady { session_id: None },
+        ));
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_some());
+        r.on_process_exit("term-1", Some(0));
+        assert!(r.activity_for("term-1").unwrap().idle_since.is_none());
     }
 }

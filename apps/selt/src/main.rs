@@ -16,6 +16,7 @@ mod explorer;
 mod explorer_content;
 mod explorer_kbd;
 mod explorer_ops;
+mod external_inbox;
 mod github_modal;
 mod hooks;
 mod layout;
@@ -837,6 +838,12 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
         tx.wake_after_key(rune::WakeKey::new(6), delay);
     } else if std::mem::take(&mut state.collab_grace_wake_armed) {
         tx.cancel_wake(rune::WakeKey::new(6));
+    }
+    if let Some(delay) = state.next_external_inbox_wake_delay() {
+        state.external_inbox_wake_armed = true;
+        tx.wake_after_key(rune::WakeKey::new(7), delay);
+    } else if std::mem::take(&mut state.external_inbox_wake_armed) {
+        tx.cancel_wake(rune::WakeKey::new(7));
     }
     changed
 }

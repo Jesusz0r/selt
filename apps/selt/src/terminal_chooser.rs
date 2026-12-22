@@ -630,6 +630,8 @@ fn spawn_external_cli_tab_with_args(
     let args = cli_kind
         .map(|cli| external_cli_launch_args(cli, &effective_opts))
         .unwrap_or_default();
+    let suppress_initial_idle = effective_opts.prompt.is_some_and(|p| !p.trim().is_empty());
+    let mut hooks_installed = false;
     if let Some(cli) = cli_kind
         && let Some(srv) = &state.hook_server
     {
@@ -638,7 +640,7 @@ fn spawn_external_cli_tab_with_args(
         {
             let script_path = state.workspace.data_dir().join(HOOK_SCRIPT_NAME);
             let cmd = hook_command(&node, &script_path);
-            let _ = prepare_external_cli(cli, &cmd, &home);
+            hooks_installed = prepare_external_cli(cli, &cmd, &home).is_ok();
         }
         let token = srv.issue(&next_id, next_gen);
         env.push((
@@ -656,6 +658,8 @@ fn spawn_external_cli_tab_with_args(
         Ok(term_id) => {
             if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == term_id) {
                 tab.project_key = target_proj_key.clone();
+                tab.hooks_installed = hooks_installed;
+                tab.suppress_initial_idle = suppress_initial_idle;
                 if let Some(title) = title_override.filter(|t| !t.trim().is_empty()) {
                     tab.title = title.trim().to_string();
                     tab.custom_title = true;
@@ -813,6 +817,7 @@ pub(crate) fn spawn_external_cli_handoff(
         });
         let entry_title = tab.title.clone();
         let entry_project = tab.project_key.clone();
+        let messageable = crate::session_messaging::tab_can_receive_inbox(tab);
         state
             .plan_board_ui
             .board_sessions
@@ -830,7 +835,7 @@ pub(crate) fn spawn_external_cli_handoff(
                 paths: Vec::new(),
                 status: selt_runtime::plan_board::BoardSessionStatus::Working,
                 waiting_on_tasks: Vec::new(),
-                messageable: false,
+                messageable,
             });
     }
     Ok(term_id)
@@ -896,6 +901,15 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
     }
 
     let facts = hook_facts(cli, &payload);
+    if selt_runtime::external_cli::activity::is_user_prompt_submit(&payload)
+        && let Some(tab) = state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+    {
+        tab.user_input_dirty = false;
+    }
     if selt_runtime::external_cli::activity::is_external_file_mutating_tool_success(&payload) {
         state
             .plan_board_ui
@@ -906,7 +920,95 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
             .recent_session_sends
             .retain(|(src, _, _, _)| src != &msg.terminal_id);
     }
-    let events = hook_facts_to_sidecar_events(&msg.terminal_id, msg.generation, &facts);
+    let has_session_end = facts.iter().any(|f| {
+        matches!(
+            f,
+            selt_runtime::external_cli::activity::HookFact::ExternalSessionEnd
+        )
+    });
+    if has_session_end {
+        if let Some(tab) = state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+        {
+            tab.session_ending = true;
+        }
+        state.terminals.activity.mark_exiting(&msg.terminal_id);
+        state.release_agent_lease(&msg.terminal_id);
+        if let Some(entry) = state
+            .plan_board_ui
+            .board_sessions
+            .iter_mut()
+            .find(|s| s.terminal_id == msg.terminal_id)
+            && matches!(
+                entry.status,
+                selt_runtime::plan_board::BoardSessionStatus::Working
+                    | selt_runtime::plan_board::BoardSessionStatus::StandBy
+            )
+        {
+            entry.status = selt_runtime::plan_board::BoardSessionStatus::Done;
+            entry.waiting_on_tasks.clear();
+        }
+        return true;
+    }
+    let session_ending = state
+        .terminals
+        .tabs
+        .iter()
+        .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+        .is_some_and(|t| t.session_ending);
+    let has_stop = facts.iter().any(|f| {
+        matches!(
+            f,
+            selt_runtime::external_cli::activity::HookFact::ExternalStop
+                | selt_runtime::external_cli::activity::HookFact::ExternalStopFailure
+        )
+    });
+    let suppress_initial_idle = if has_stop {
+        if let Some(tab) = state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+        {
+            tab.suppress_initial_idle = false;
+        }
+        false
+    } else {
+        state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+            .is_some_and(|t| t.suppress_initial_idle)
+    };
+    let filtered_facts: Vec<selt_runtime::external_cli::activity::HookFact> = facts
+        .into_iter()
+        .filter(|f| {
+            if session_ending
+                && matches!(
+                    f,
+                    selt_runtime::external_cli::activity::HookFact::ExternalReady
+                        | selt_runtime::external_cli::activity::HookFact::ExternalStop
+                        | selt_runtime::external_cli::activity::HookFact::ExternalStopFailure
+                )
+            {
+                return false;
+            }
+            if suppress_initial_idle
+                && matches!(
+                    f,
+                    selt_runtime::external_cli::activity::HookFact::ExternalReady
+                )
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    let events = hook_facts_to_sidecar_events(&msg.terminal_id, msg.generation, &filtered_facts);
     for ev in &events {
         state.terminals.activity.apply_sidecar_event(ev);
         state.handle_sidecar_workflow_event(ev);

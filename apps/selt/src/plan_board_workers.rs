@@ -642,6 +642,7 @@ impl AppState {
         }
         while let Ok(outcome) = self.plan_board_ui.bg_session_send_rx.try_recv() {
             if outcome.ok {
+                self.note_external_inbox_enqueued(&outcome.target_tid, 1);
                 if let Some(key) = outcome.dedupe_key {
                     let now = Instant::now();
                     self.plan_board_ui

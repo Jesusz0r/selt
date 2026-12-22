@@ -563,6 +563,10 @@ impl AppState {
             .recent_session_sends
             .retain(|(src, dst, _, _)| src != tid && dst != tid);
         self.plan_board_ui.external_no_progress_hops.remove(tid);
+        self.plan_board_ui.external_inbox_on_disk.remove(tid);
+        self.plan_board_ui.external_pending_delivery.remove(tid);
+        self.plan_board_ui.external_drain_in_flight.remove(tid);
+        self.plan_board_ui.external_pending_submits.remove(tid);
         self.plan_board_ui.terminal_tool_outcomes.remove(tid);
         self.plan_board_ui
             .subagent_host
@@ -620,6 +624,35 @@ impl AppState {
             false
         };
         self.terminals.close_tab(idx);
+        if self.bg_wake.is_some()
+            && let Some(events_dir) = self.terminals.events_dir().cloned()
+        {
+            let remaining_ext: Vec<String> = self
+                .terminals
+                .tabs
+                .iter()
+                .filter(|t| {
+                    t.exited_code.is_none()
+                        && matches!(
+                            t.kind,
+                            selt_terminal::state::TerminalTabKind::ExternalCli { .. }
+                        )
+                })
+                .map(|t| t.id.clone())
+                .collect();
+            if !remaining_ext.is_empty() {
+                let _ = std::thread::Builder::new()
+                    .name("selt-ext-inbox-sweep".into())
+                    .spawn(move || {
+                        for other_tid in remaining_ext {
+                            let _ = selt_shared::session_inbox::sweep_stale_session_inbox_claims(
+                                &events_dir,
+                                &other_tid,
+                            );
+                        }
+                    });
+            }
+        }
         if self.right_pane == RightPane::Review {
             self.refresh_review_hunks();
         }

@@ -24,10 +24,12 @@ use selt_runtime::project_claims::ProjectClaimsRegistry;
 use selt_runtime::scheduler::ScheduleRunner;
 use selt_runtime::subagent_host::SubagentHost;
 use selt_runtime::workspace::WorkspaceManager;
+use selt_shared::session_inbox::SessionInboxMessage;
 use selt_shared::subagent_approval::SubagentApprovalRequest;
 use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActivePane, AppState, RightPane};
+use crate::external_inbox::{BgExternalDrainResult, BgInboxEnqueued, PendingExternalSubmit};
 use crate::plan_board_workers::{DispatchedWorker, default_subagent_host};
 
 const PLAN_CANDIDATE_FILES: [&str; 3] = ["PLAN.md", ".selt/plan.md", "TODO.md"];
@@ -306,6 +308,16 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) terminal_tool_outcomes: BTreeMap<String, BTreeMap<String, bool>>,
     pub(crate) recent_session_sends: VecDeque<(String, String, u64, Instant)>,
     pub(crate) external_no_progress_hops: BTreeMap<String, u8>,
+    pub(crate) external_inbox_on_disk: BTreeMap<String, usize>,
+    pub(crate) external_pending_delivery: BTreeMap<String, Vec<SessionInboxMessage>>,
+    pub(crate) external_drain_in_flight: HashSet<String>,
+    pub(crate) external_pending_submits: BTreeMap<String, PendingExternalSubmit>,
+    pub(crate) bg_external_drain_tx: mpsc::Sender<BgExternalDrainResult>,
+    pub(crate) bg_external_drain_rx: mpsc::Receiver<BgExternalDrainResult>,
+    pub(crate) bg_external_inbox_tx: mpsc::Sender<BgInboxEnqueued>,
+    pub(crate) bg_external_inbox_rx: mpsc::Receiver<BgInboxEnqueued>,
+    #[cfg(test)]
+    pub(crate) test_external_pty_writes: Vec<(String, Vec<u8>)>,
     pub(crate) delegated_usage_by_parent: std::collections::HashMap<
         String,
         std::collections::BTreeMap<String, selt_shared::usage::UsageTotals>,
@@ -334,6 +346,8 @@ impl Default for PlanBoardUiState {
     fn default() -> Self {
         let (bg_session_send_tx, bg_session_send_rx) = mpsc::channel();
         let (bg_session_close_tx, bg_session_close_rx) = mpsc::channel();
+        let (bg_external_drain_tx, bg_external_drain_rx) = mpsc::channel();
+        let (bg_external_inbox_tx, bg_external_inbox_rx) = mpsc::channel();
         Self {
             source_file: None,
             tasks: Vec::new(),
@@ -363,6 +377,16 @@ impl Default for PlanBoardUiState {
             terminal_tool_outcomes: BTreeMap::new(),
             recent_session_sends: VecDeque::new(),
             external_no_progress_hops: BTreeMap::new(),
+            external_inbox_on_disk: BTreeMap::new(),
+            external_pending_delivery: BTreeMap::new(),
+            external_drain_in_flight: HashSet::new(),
+            external_pending_submits: BTreeMap::new(),
+            bg_external_drain_tx,
+            bg_external_drain_rx,
+            bg_external_inbox_tx,
+            bg_external_inbox_rx,
+            #[cfg(test)]
+            test_external_pty_writes: Vec::new(),
             delegated_usage_by_parent: std::collections::HashMap::new(),
             bg_session_send_tx,
             bg_session_send_rx,
@@ -790,8 +814,11 @@ impl AppState {
                 continue;
             }
             let (messageable, tab_session_id) = match &tab.kind {
-                TerminalTabKind::Agent { session_id, .. } => (true, session_id.clone()),
-                TerminalTabKind::ExternalCli { session_id, .. } => (false, session_id.clone()),
+                TerminalTabKind::Agent { session_id, .. }
+                | TerminalTabKind::ExternalCli { session_id, .. } => (
+                    crate::session_messaging::tab_can_receive_inbox(tab),
+                    session_id.clone(),
+                ),
                 TerminalTabKind::Shell { .. } => continue,
             };
             let meta = self
@@ -965,11 +992,20 @@ impl AppState {
             {
                 return true;
             }
-            if matches!(tab.kind, TerminalTabKind::Agent { .. })
-                && events_dir.is_some_and(|dir| {
+            let has_pending = match &tab.kind {
+                TerminalTabKind::Agent { .. } => events_dir.is_some_and(|dir| {
                     selt_shared::session_inbox::has_pending_session_inbox(dir, &tab.id)
-                })
-            {
+                }),
+                TerminalTabKind::ExternalCli { .. } => {
+                    self.external_queued_inbox_count(&tab.id) > 0
+                        || self
+                            .plan_board_ui
+                            .external_pending_submits
+                            .contains_key(&tab.id)
+                }
+                TerminalTabKind::Shell { .. } => false,
+            };
+            if has_pending {
                 return true;
             }
         }

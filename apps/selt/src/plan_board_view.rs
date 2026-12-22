@@ -14,6 +14,7 @@ use selt_runtime::plan_board::{
 };
 use selt_runtime::scheduler::format_schedule_badge;
 use selt_shared::project_claims::ProjectPathClaim;
+use selt_terminal::state::TerminalTabKind;
 
 use crate::app::AppState;
 use crate::plan_board_panel::{
@@ -905,7 +906,23 @@ fn render_session_row(
         .gap(8.0)
         .child(title_btn);
 
-    if !sess.messageable {
+    let tab_opt = state
+        .terminals
+        .tabs
+        .iter()
+        .find(|t| t.id == sess.terminal_id);
+    let is_external_cli = tab_opt
+        .map(|t| matches!(t.kind, TerminalTabKind::ExternalCli { .. }))
+        .unwrap_or(!sess.messageable);
+    let queued_count = if is_external_cli {
+        state.external_queued_inbox_count(&sess.terminal_id)
+    } else {
+        0
+    };
+    let held_by_user_input =
+        is_external_cli && queued_count > 0 && tab_opt.is_some_and(|t| t.user_input_dirty);
+
+    if is_external_cli {
         top = top.child(
             el().key(format!("plan-session-cli-{key_idx}"))
                 .px(6.0)
@@ -920,6 +937,34 @@ fn render_session_row(
                         .a11y_hidden(),
                 ),
         );
+    }
+
+    if queued_count > 0 {
+        top = top.child(
+            el().key(format!("plan-session-queued-{key_idx}"))
+                .px(7.0)
+                .py(2.0)
+                .radius(999.0)
+                .shrink_by(0.0)
+                .fill(p.yellow.alpha(0.14))
+                .child(
+                    text(format!("queued ({queued_count})"))
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(p.yellow)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    if held_by_user_input {
+        let tid_deliver = sess.terminal_id.clone();
+        top = top.child(action_pill(
+            format!("plan-session-deliver-{key_idx}"),
+            "Deliver",
+            ButtonStyle::Ghost,
+            p,
+            move |s| s.request_manual_external_inbox_delivery(&tid_deliver),
+        ));
     }
 
     if !sess.paths.is_empty() {
